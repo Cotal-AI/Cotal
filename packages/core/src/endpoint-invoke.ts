@@ -197,7 +197,7 @@ export async function resolveService(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; signal?: AbortSignal; commands?: readonly string[]; optionalCommands?: readonly string[] } = {},
+  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; minEpoch?: number; signal?: AbortSignal; commands?: readonly string[]; optionalCommands?: readonly string[] } = {},
 ): Promise<ResolvedService> {
   if (opts.commands !== undefined) {
     if (!Array.isArray(opts.commands) || opts.commands.length === 0)

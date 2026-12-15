@@ -122,8 +122,6 @@ const UNGATED: Record<string, UngatedExemption> = {
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
-  "smoke:daemon-unbound-signout": { reason: BROKEN + " written on 2026-12-15 as a red reproduction, not yet run: a local sign-out of a space whose hosted Manager record names no instance, beside a saved refusal that names one, leaves no notice that a registration may stay at the space; held out until a fix is decided", recheckBy: "2026-12-29" },
-  "smoke:daemon-unbound-cleanup": { reason: BROKEN + " written on 2026-12-15 as a red reproduction, not yet run: a Remove or a Repair of a space whose cleanup record was written without an instance, beside an identity of an earlier life, is refused and then changes nothing; held out until a fix is decided", recheckBy: "2026-12-29" },
   "smoke:seed-tarball:live": { reason: BROKEN + " run on 2026-12-14 at f17d698501 on a hosted runner: the suite ended on ENOENT for extensions/extensions.json of a connector copy that `ext remove` had replaced, because it reads `ext root` before the remove; it needs a machine with no other Manager visible and does not fit a shard", recheckBy: "2026-12-22" },
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a
   // missing explicit `tls` and stopped after 14 of its 66 cells, and being ungated is why nobody

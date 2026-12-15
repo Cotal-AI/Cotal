@@ -51,9 +51,43 @@ import {
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { contractDigest } from "@cotal-ai/core";
-import type { LinearAccount } from "./account.js";
+import { checkedToken, type LinearAccount } from "./account.js";
 import { credentialFor, type LinearCredential } from "./oauth.js";
 import { linearMcpUrl, OriginRefusedError, RedirectRefusedError, pinnedFetch, ResponseTooLargeError } from "./origin.js";
+
+type SourceAccount = Pick<LinearAccount, "name" | "mode" | "allowedTools"> & {
+  auth: "source";
+  /** Rotate tokens only for the same installation. The session and inventory belong to that installation. */
+  tokenSource: () => string | Promise<string>;
+};
+
+const SOURCE_REFUSAL = "the Linear token source did not supply one usable token";
+
+/** Each operation owns its header value through dispatch and error redaction. Concurrent calls,
+ *  including late completions after a deadline, must never overwrite one another's value. */
+function sourceCredential(account: SourceAccount) {
+  const active = new AsyncLocalStorage<{ token?: string; ended: boolean }>();
+  return {
+    async run<T>(operation: () => Promise<T>): Promise<T> {
+      const slot = { token: "", ended: false };
+      try { return await active.run(slot, operation); }
+      finally { slot.ended = true; slot.token = ""; }
+    },
+    async prepare() {
+      const slot = active.getStore();
+      if (!slot) throw new Error(SOURCE_REFUSAL);
+      let value: unknown;
+      try { value = await account.tokenSource(); }
+      catch { throw new Error(SOURCE_REFUSAL); }
+      if (!slot.ended) slot.token = checkedToken(value, SOURCE_REFUSAL);
+    },
+    bearer() {
+      const token = active.getStore()?.token;
+      if (!token) throw new Error(SOURCE_REFUSAL);
+      return token;
+    },
+  };
+}
 
 export interface LinearLimits {
   /** Cap on one HTTP response body, checked before it is accumulated. */
@@ -299,13 +333,13 @@ export class LinearUpstream {
   private readonly closing = new AbortController();
   private readonly slots: Slots;
   private readonly url: URL;
-  private readonly credential: LinearCredential;
+  private readonly credential: LinearCredential & { run<T>(operation: () => Promise<T>): Promise<T> };
   private readonly allowedTools?: ReadonlySet<string>;
 
-  constructor(readonly account: LinearAccount, readonly limits: LinearLimits = DEFAULT_LIMITS) {
+  constructor(readonly account: LinearAccount | SourceAccount, readonly limits: LinearLimits = DEFAULT_LIMITS) {
     this.url = linearMcpUrl(account.mode);
     this.allowedTools = account.allowedTools === undefined ? undefined : new Set(account.allowedTools);
-    this.credential = credentialFor(account);
+    this.credential = account.auth === "source" ? sourceCredential(account) : { ...credentialFor(account), run: (operation) => operation() };
     this.slots = new Slots(limits.maxConcurrent, limits.maxQueued);
   }
 
@@ -374,7 +408,7 @@ export class LinearUpstream {
     }
     this.client = client;
     this.transport = transport;
-    this.initialized = init.raw;
+    this.initialized = this.safeResult(init.raw);
     // A new session may negotiate differently, so the inventory is re-read before the next call.
     this.stale = true;
     return client;
@@ -403,12 +437,21 @@ export class LinearUpstream {
       await d.inflight;
     }
     if (!d.raw) throw new Error("the MCP response was not captured");
-    return d.raw;
+    return this.safeResult(d.raw);
+  }
+
+  /** Keep an echoed installation token out of results and cached discovery data. */
+  private safeResult(result: Json): Json {
+    return this.account.auth === "source" ? this.scrubValue(result) as Json : result;
   }
 
   /** Complete discovery. Refuses on any cap rather than returning a partial inventory. `signal`
    *  bounds the whole read, including the slot wait and connect. */
   async inventory(opts: { refresh?: boolean; signal?: AbortSignal } = {}): Promise<LinearInventory> {
+    return this.credential.run(() => this.discover(opts));
+  }
+
+  private async discover(opts: { refresh?: boolean; signal?: AbortSignal }): Promise<LinearInventory> {
     const fresh = this.current && Date.now() - Date.parse(this.current.fetchedAt) < this.limits.maxInventoryAgeMs;
     if (this.current && fresh && !this.stale && !opts.refresh) return this.current;
     const signal = AbortSignal.any([this.closing.signal, opts.signal ?? AbortSignal.timeout(this.limits.maxTimeoutMs)]);
@@ -497,24 +540,24 @@ export class LinearUpstream {
   async callTool(req: { name: string; arguments?: Json; inventoryDigest?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<UpstreamReply> {
     if (this.allowedTools !== undefined && !this.allowedTools.has(req.name))
       return { kind: "refused", reason: "tool-not-allowed", detail: "This Linear account does not allow the requested tool. Ask the account operator to add its name to `allowedTools` in the account record, then retry. For endpoint calls, the operator must restart the Linear service first.", outcome: "not-executed" };
-    return this.forward(req, (inv) => {
+    return this.credential.run(() => this.forward(req, (inv) => {
       if (!inv.tools.some((t) => t.name === req.name)) return `the tool "${req.name}" is not in the current inventory`;
-    }, { method: "tools/call", params: { name: req.name, ...(req.arguments !== undefined ? { arguments: req.arguments } : {}) } }, CallToolResultSchema);
+    }, { method: "tools/call", params: { name: req.name, ...(req.arguments !== undefined ? { arguments: req.arguments } : {}) } }, CallToolResultSchema));
   }
 
   async readResource(req: { uri: string; inventoryDigest?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<UpstreamReply> {
-    return this.forward(req, (inv) => (inv.capabilities.resources ? undefined : "the server does not advertise resources"),
-      { method: "resources/read", params: { uri: req.uri } }, ReadResourceResultSchema, "not-advertised");
+    return this.credential.run(() => this.forward(req, (inv) => (inv.capabilities.resources ? undefined : "the server does not advertise resources"),
+      { method: "resources/read", params: { uri: req.uri } }, ReadResourceResultSchema, "not-advertised"));
   }
 
   async getPrompt(req: { name: string; arguments?: Record<string, string>; inventoryDigest?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<UpstreamReply> {
-    return this.forward(req, (inv) => (inv.prompts?.some((p) => p.name === req.name) ? undefined : `the prompt "${req.name}" is not in the current inventory`),
-      { method: "prompts/get", params: { name: req.name, ...(req.arguments ? { arguments: req.arguments } : {}) } }, GetPromptResultSchema, "not-advertised");
+    return this.credential.run(() => this.forward(req, (inv) => (inv.prompts?.some((p) => p.name === req.name) ? undefined : `the prompt "${req.name}" is not in the current inventory`),
+      { method: "prompts/get", params: { name: req.name, ...(req.arguments ? { arguments: req.arguments } : {}) } }, GetPromptResultSchema, "not-advertised"));
   }
 
   async complete(req: { params: Json; inventoryDigest?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<UpstreamReply> {
-    return this.forward(req, (inv) => (inv.capabilities.completions ? undefined : "the server does not advertise completions"),
-      { method: "completion/complete", params: req.params }, CompleteResultSchema, "not-advertised");
+    return this.credential.run(() => this.forward(req, (inv) => (inv.capabilities.completions ? undefined : "the server does not advertise completions"),
+      { method: "completion/complete", params: req.params }, CompleteResultSchema, "not-advertised"));
   }
 
   private async forward(
@@ -600,7 +643,7 @@ export class LinearUpstream {
     } catch {
       token = undefined;
     }
-    return token && token.length >= 8 ? text.split(token).join("[redacted]") : text;
+    return token && (this.account.auth === "source" || token.length >= 8) ? text.split(token).join("[redacted]") : text;
   }
 
   private scrubValue(v: unknown): unknown {
@@ -649,7 +692,10 @@ export class LinearUpstream {
     this.client = undefined;
     this.transport = undefined;
     const grace = AbortSignal.timeout(graceMs);
-    if (transport?.sessionId) await bounded(transport.inner.terminateSession(), grace).catch(() => {});
+    if (transport?.sessionId) await this.credential.run(async () => {
+      if (this.account.auth === "source") await bounded(this.credential.prepare(), grace);
+      await bounded(transport.inner.terminateSession(), grace);
+    }).catch(() => {});
     await bounded(client?.close() ?? Promise.resolve(), grace).catch(() => {});
     // A connect in flight was aborted above; one that still completes is closed, never published.
     if (connecting) {

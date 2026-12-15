@@ -52,6 +52,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     },
     provisioner: () => one("provisioner"),
     deprovisioner: () => one("deprovisioner", { deprovisionTarget: { principal: "local.worker", lifecycleUid: uid } }),
+    "boundary-pauser": () => one("boundary-pauser", { boundaryTarget: { principal: "local.worker", lifecycleUid: uid } }),
     "retirement-requester": () => one("retirement-requester", { retirementRequester: { owner: "local", actor: "census", uid, target: { owner: "local", actor: "worker", lifecycleUid: uid } } }),
     "presence-keeper": () => one("presence-keeper", { presenceKeeper: { owner: "local", actor: "worker", lifecycleUid: uid } }),
     "lifecycle-executor": () => one("lifecycle-executor", { lifecycleExecutor: { owner: "local", actor: "worker", lifecycleUid: uid, alias: "worker" } }),
@@ -280,6 +281,9 @@ export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   // The sleeping agent's presence heartbeat: one exact key, minted by the holding manager, so
   // never a peer's credential.
   "presence-keeper",
+  // Target-pinned ephemeral pause credential for one lifecycle's dm_ and dlv_ durables, minted by
+  // the holding host/authority, never a peer's credential.
+  "boundary-pauser",
   // The registry's reads: the evidence store stream-wide, so never a peer's.
   "registry-reader", "space-quiescence-reader",
   // The operator/embedding host holds this one-shot credential only for a stopped-space
