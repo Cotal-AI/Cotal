@@ -7,6 +7,36 @@ audience: operators and security reviewers
 
 The [security model](security.mdx) assumes a trusted broker and signer. This reference records where broker permissions stop protecting a peer, along with the reference implementation's operational limits.
 
+```mermaid
+flowchart TB
+  accTitle: Cotal security boundaries across broker, manager, and host OS
+  accDescr: Separation between broker-enforced NATS subject permissions, mediated stores, manager spawn ceilings, and machine-local host OS boundaries.
+
+  subgraph broker["Broker-enforced boundary (default-deny NATS JWTs)"]
+    direction LR
+    AgentProf["Agent profile<br/>(own sender suffix, allowSubscribe,<br/>bind-only dm_* and dlv_*)"]
+    Mediated["Mediated stores<br/>(INBOX, EPT, auth KV)<br/>no direct agent read or arm"]
+    Trusted["Trusted daemons<br/>(delivery reader, timer writer,<br/>auth callout)"]
+    AgentProf -- "publish ingress<br/>(CHAT / EPT_REQ)" --> Trusted
+    Trusted -- "re-authorized handoff<br/>(DLV / EPT.armed)" --> AgentProf
+    Trusted <--> Mediated
+  end
+
+  subgraph control["Control and delegation boundary"]
+    Mgr["Manager<br/>(spawn ceiling, subset only)"]
+    Sub["Spawned child agent<br/>(cannot widen parent ceiling)"]
+    Mgr -- "mint and launch" --> Sub
+  end
+
+  subgraph hostos["Host OS boundary (machine-local, outside broker)"]
+    FS["Workspace files and<br/>resume transcripts"]
+    Cust["Seat custodian and PTY reap<br/>(kernel-verified identity)"]
+  end
+
+  Sub -. "runs inside" .-> hostos
+  AgentProf -. "wire identity" .-> Sub
+```
+
 ## Credential lifetime [#credential-lifetime]
 
 Static authentication puts permissions into a signed credential. Reconnecting does not recheck an actor ledger. Per-user authentication checks current authority during exchange and connect, with lifecycle retirement responsible for live eviction.

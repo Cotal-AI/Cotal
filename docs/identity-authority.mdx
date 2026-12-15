@@ -90,6 +90,28 @@ broker binds every request to the ceiling the issuer accepted. The legacy `ep.` 
 `ep.v1.` rail are disjoint subject spaces; a credential holds rows on one of them, and every
 endpoint serves both.
 
+```mermaid
+flowchart LR
+  accTitle: Identity exchange, auth callout, and issued authority rail
+  accDescr: A client exchanges an IdP token or receives a minted credential, connects through the quarantine auth account and xkey-sealed callout, reads its accepted generation, and sends broker-pinned ep.v1 requests.
+
+  Client["Client / Agent<br/>(IdP JWT, bearer, or static cred)"]
+  AuthSvc["Auth Service / Issuer<br/>(/exchange, ledger, issuer cred)"]
+  Issued["cotal_issued_&lt;space&gt;<br/>(append-only ceiling + horizon TTL)"]
+  Accepted["cotal_accepted_&lt;space&gt;<br/>(per-key generation lookup)"]
+  Broker["NATS Broker + Callout<br/>($SYS.REQ.USER.AUTH, xkey-sealed)"]
+  EpRail["cotal.&lt;space&gt;.ep.v1.…<br/>(owner · actor · uid · generation)"]
+
+  Client -- "1. /exchange or mint" --> AuthSvc
+  AuthSvc -- "2. record ceiling" --> Issued
+  AuthSvc -- "3. record lookup row" --> Accepted
+  Client -- "4. connect via quarantine account" --> Broker
+  Broker -- "5. short-lived data-account JWT" --> Client
+  Client -- "6. read own generation" --> Accepted
+  Client -- "7. broker-pinned requests" --> EpRail
+  EpRail -. "host resolves ceiling<br/>before horizon" .-> Issued
+```
+
 A connected client learns its generation by reading one row in `cotal_accepted_<space>` under a
 token the launching party chose at mint time, through a per-key read grant its own ceiling carries. It never trusts
 what the file says. A renewal keeps the generation only while the ceiling is byte-identical to the

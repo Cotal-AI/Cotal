@@ -78,6 +78,33 @@ keys and the migration limits. No new primitive or computed required name is nee
 steps return instantly, and the first unrecorded step is performed live. It refuses a journal that
 belongs to another run, a pin that differs from the recorded ones, and a different language version.
 
+```mermaid
+sequenceDiagram
+  accTitle: Workflow run execution, pause, and takeover sequence
+  accDescr: A workflow driver records pending and settled steps in WFJ, parks on a checkpoint or timer, and hands off to a replacement driver through the activation barrier.
+
+  participant Op as Operator / CLI
+  participant Drv1 as Driver (attempt 1)
+  participant WFJ as WFJ_<space> Journal
+  participant Pause as Pause / Timer Host (EPT)
+  participant Drv2 as Takeover Driver (attempt 2)
+
+  Op->>Drv1: cotal run (start)
+  Drv1->>WFJ: append activation (CAS seq 0)
+  loop each journalled effect
+    Drv1->>WFJ: append step pending (ordinal n)
+    Note over Drv1: host mediator dispatches mesh effect
+    Drv1->>WFJ: append step settled (ordinal n+1)
+  end
+  Drv1->>Pause: checkpoint / sleep / waitUntil
+  Note over Drv1: driver exits or releases run
+  Op->>Pause: cotal run answer (create-only answer)
+  Op->>Drv2: cotal run resume (takeover)
+  Drv2->>WFJ: replay via wfj_<runId>_<takeoverId>
+  Drv2->>WFJ: append activation (Nats-Expected-Last-Subject-Sequence)
+  Note over Drv2: replays settled steps and resumes open pause or pending step
+```
+
 A failed journal entry replays its error, while a pending entry lets the handler recover the
 external work it bound before the interruption.
 
@@ -169,6 +196,40 @@ specification gap; the table above describes the implemented storage layout.
 The driver writes `journalHigh` at activation and again after each journal append, before the
 program acts on the entry. A successor whose replay ends below it refuses the run with
 `RunJournalTailTruncated`. That holds for records appended since the last activation too.
+
+```mermaid
+flowchart LR
+  accTitle: Workflow runtime wire stores and credentials
+  accDescr: Separation between run-admitter, run-driver, run-mediator, and run-operator credentials across admission records, run records, the WFJ journal, and timer streams.
+
+  subgraph host["Manager or --local Host"]
+    Adm["run-admitter cred<br/>(per-run, 1 min)"]
+    Drv["run-driver cred<br/>(per-takeover)"]
+    Med["run-mediator cred<br/>(host effects and leader reads)"]
+    Op["run-operator cred<br/>(one-shot read or token-pinned answer)"]
+  end
+
+  subgraph stores["Per-space JetStream stores"]
+    AdKV["cotal_admission_&lt;space&gt;<br/>(admission.v1 / revoked.v1)"]
+    RecKV["Run records<br/>(run / program / notice / migration / answer)"]
+    WFJ["WFJ_&lt;space&gt; stream<br/>(cotal.&lt;space&gt;.wfj.&lt;runId&gt;)"]
+    EptReq["EPT_REQ_&lt;space&gt;<br/>(.schedule requests)"]
+    Ept["EPT_&lt;space&gt;<br/>(.armed / .fire)"]
+  end
+
+  Timer["Delivery timer writer"]
+
+  Adm -- "write admission / revoke" --> AdKV
+  Drv -- "CAS activation and steps" --> WFJ
+  Drv -- "write run, program, notice, migration" --> RecKV
+  Med -- "verify admission, leader reads" --> AdKV
+  Med -- "leader reads, checkpoint settle" --> RecKV
+  Med -- "schedule request" --> EptReq
+  EptReq --> Timer
+  Timer -- "arm and fire" --> Ept
+  Ept -- "wake / timeout" --> Med
+  Op -- "served read / answer" --> RecKV
+```
 
 ## Host authority [#driver-and-mediator-authority]
 
