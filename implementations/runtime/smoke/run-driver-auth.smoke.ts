@@ -602,7 +602,7 @@ const A = await driver(RUN_A, TK_A);
   };
   const discharge = H.handler.discharge.bind(H.handler);
   let observed = false;
-  H.handler.discharge = async (entries) => {
+  H.handler.discharge = async (entries, by) => {
     const owed = await authority.cleanupEntries();
     const loser = owed.find((entry) => entry.kind === "sleep" && entry.state === "settled");
     c("a settled race parent authorizes cleanup of its settled losing sleep", loser !== undefined, owed.map((e) => `${e.kind}:${e.state}`));
@@ -614,7 +614,7 @@ const A = await driver(RUN_A, TK_A);
     const mint = await authority.pause(loser.requestId, "mint").then(() => "allowed", (e) => e instanceof RunScopeDenied ? "denied" : short(e));
     c("cancellation cleanup cannot authorize another mint", mint === "denied", mint);
     c("adoption's rearm set excludes cancelled loser tokens", !(await authority.rearmTokens()).includes(loser.requestId));
-    await discharge(entries);
+    await discharge(entries, by);
   };
   const source = `await race({
     fast: async () => { await sleep("1s", { name: "fast" }); },
