@@ -1683,6 +1683,7 @@
     "smoke:auto-update-doctor": "tsx bin/smoke/auto-update-doctor.smoke.ts",
     "smoke:auto-update-repair": "node bin/smoke/auto-update-repair.smoke.mjs",
     "smoke:auto-update-snapshot": "tsx bin/smoke/auto-update-snapshot.smoke.ts",
+    "smoke:update-stale-child": "pnpm --filter cotal-ai... build && tsx bin/smoke/update-stale-child.smoke.ts",
     "smoke:daemon-installed-systemd": "tsx bin/smoke/daemon-installed-systemd.smoke.ts",
     "smoke:daemon-repair-takeover": "tsx bin/smoke/daemon-repair-takeover.smoke.ts",
     "smoke:daemon-ownership-rearm": "tsx bin/smoke/daemon-ownership-rearm.smoke.ts",
