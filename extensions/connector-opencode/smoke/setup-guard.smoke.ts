@@ -2,11 +2,12 @@
  *  Drives the shipped plugin bundle, a controlled host context, and a private broker observed by an
  *  independent endpoint. No model or OpenCode process is used. Run: pnpm smoke:opencode-setup-guard.
  *
- *  With --overlap only the overlapped reload arm runs: pnpm smoke:opencode-setup-overlap. Live OpenCode 2.4.3 was measured
- *  serialized, with a gap of about 2 ms between the end of the old cleanup and the next setup, and no run has shown a real
- *  overlap. The arm states a requirement and does not reproduce a fault: a setup that arrives while the old teardown runs
- *  today returns nothing, and the seat exits after the unload grace. It is held out of the gate until a product change
- *  or a measured overlap decides what it should grade. */
+ *  With --overlap only the takeover arms run: pnpm smoke:opencode-setup-overlap. They state what a seat must do when OpenCode
+ *  reloads a location while a step still borrows the old one. Live OpenCode 2.4.3 was measured doing that: the old plugin saw
+ *  the location's shutdown event, the host set up a second plugin instance while the old teardown had not run, and the seat
+ *  left the mesh and its launcher exited with code 1. Each arm feeds the same event the host publishes, so the cells read the
+ *  plugin and not a host that does not exist. They are held out of the gate until the plugin hands the seat to the second
+ *  setup. */
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -18,6 +19,7 @@ import { CotalEndpoint, isReachable, mintLifecycleUid } from "@cotal-ai/core";
 import { killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { fakeOpenCode2Context, type FakeOpenCode2Context } from "./_boot-plugin.js";
 import { pickFreePort } from "./_free-port.js";
+import type { OpenCode2Event } from "../src/opencode2-types.js";
 
 // The OpenCode host supplies require to the bundled Node dependencies.
 (globalThis as { require?: NodeRequire }).require = createRequire(import.meta.url);
@@ -39,8 +41,11 @@ function notReached(names: readonly string[], why: string): void {
   for (const name of names) { unreached++; console.log(`  NOT REACHED: ${name} [${why}]`); }
 }
 const overlapOnly = process.argv.includes("--overlap");
-const EXPECTED = overlapOnly ? 3 : 23;
+const EXPECTED = overlapOnly ? 15 : 23;
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}oc-setup-guard-`));
+/** The directory the fake server names for the seat's session, in the takeover script only: the gated script's answers carry none. */
+const seatDir = join(root, "work");
+const sessionAnswer = JSON.stringify({ data: overlapOnly ? { id: "ses_guard", location: { directory: seatDir } } : { id: "ses_guard" } });
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
 const space = "setupguard";
@@ -49,14 +54,15 @@ const releaseBroker = teardownOnSignal(broker, root);
 const contexts: FakeOpenCode2Context[] = [];
 const native = createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/session") {
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: "ses_guard" } }));
+    res.writeHead(200, { "content-type": "application/json" }).end(sessionAnswer);
   } else if (req.method === "GET" && req.url === "/api/session/ses_guard") {
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: "ses_guard" } }));
+    res.writeHead(200, { "content-type": "application/json" }).end(sessionAnswer);
   } else res.writeHead(404).end();
 });
 const cleanups: Array<() => Promise<void>> = [];
 const present = new Map<string, string>();
 const history = new Map<string, string[]>();
+const statuses = new Map<string, string>();
 let observer: CotalEndpoint | undefined;
 const context = () => { const ctx = fakeOpenCode2Context(); contexts.push(ctx); return ctx; };
 function launch(name: string): void {
@@ -110,11 +116,30 @@ const RELOAD = {
   order: "serialized reload: the observer sees the seat leave and then rejoin",
   quiet: "serialized reload: the seat does not exit within six seconds",
 } as const;
+/** The overlapped reload as the real host runs it: the location's shutdown event reaches the old plugin, then the host sets up again
+ *  while the old teardown has not run. The seat must stay on the mesh, with the same agent, under the second setup's hooks. */
 const OVERLAP = {
-  hooks: "overlapped reload: the replacement setup registers its hooks",
+  hooks: "overlapped reload: the replacement setup returns a teardown and registers its hooks",
   quiet: "overlapped reload: the seat does not exit within six seconds of the old teardown ending",
-  rejoin: "overlapped reload: the observer sees the seat rejoin after it left",
+  stays: "overlapped reload: the seat never leaves the mesh between the shutdown event and the end of the old teardown",
 } as const;
+/** The other cases of the takeover, one cell each. */
+const TAKEOVER = {
+  onlyShutdown: "a shutdown with no second setup: the seat goes offline and exits after the grace",
+  freshAfter: "a shutdown with no second setup: a later fresh setup starts a seat",
+  hostile: "a setup for another location while the seat is closing adopts nothing and returns nothing",
+  workspaceClosing: "a setup with the seat's directory and a workspace is refused while the seat is closing, and a setup for the seat's own location still takes it over",
+  workspaceParked: "a setup with the seat's directory and a workspace is refused before the event and takes nothing from it, and a setup for the seat's own location still takes the seat over",
+  early: "second setup before the event: after the event the waiting context's hooks are registered and the seat stays on the mesh",
+  earlyEnd: "second setup before the event: a later shutdown with no further setup takes the seat offline and exits after the grace",
+  chain: "two reloads in a row: both setups return a teardown and the seat stays on the mesh without exiting",
+  chainEnd: "two reloads in a row: after the last owner's teardown the seat is offline and exits after the grace",
+  dropped: "a waiting context that a newer setup replaces is not adopted: only the newer one registers hooks",
+  droppedEnded: "a waiting context whose event stream has ended is not adopted: the seat goes offline and exits after the grace",
+  oneDispatch: "after adoption an execution event on the old context changes no presence and one on the new context does",
+} as const;
+const shutdownFor = (directory: string): OpenCode2Event => ({ type: "location.shutdown", location: { directory } });
+const startedAt = (seq: number): OpenCode2Event => ({ type: "session.execution.started", data: { sessionID: "ses_guard" }, durable: { aggregateID: "ses_guard", seq } });
 const COPIES = {
   refused: "two module copies: the second copy's setup is refused and registers nothing",
   stays: "two module copies: the first copy's seat stays on the mesh",
@@ -189,29 +214,252 @@ async function checkSerializedReload(): Promise<void> {
   });
 }
 
-/** R2, the overlap: the host asks for the old cleanup and sets up again without waiting for it. */
+const ctxAt = (directory: string = seatDir, workspaceID?: string) => {
+  const ctx = fakeOpenCode2Context({ directory, ...(workspaceID === undefined ? {} : { workspaceID }) });
+  contexts.push(ctx);
+  return ctx;
+};
+const wentOffline = (name: string, from: number): boolean => (history.get(name) ?? []).slice(from).includes("offline");
+type Own = (ctx: FakeOpenCode2Context) => FakeOpenCode2Context;
+/** A seat on the mesh under its first context, with its session adopted, so that a shutdown event can name the directory it knows. */
+async function firstSeat(name: string, own: Own): Promise<{ first: FakeOpenCode2Context; stop: Teardown }> {
+  const first = own(ctxAt());
+  const stop = await plugin.setup(first);
+  if (typeof stop !== "function") throw new Error("not reached");
+  stage = "the first setup returned a teardown";
+  if (!(await until(() => online(name)))) throw new Error("not reached");
+  await sleep(500);
+  stage = "the first seat was online";
+  return { first, stop };
+}
+/** A context's stream ends after its pending event has been read. */
+const settle = () => sleep(300);
+
+/** R2, the overlap as the real host runs it: the old plugin sees the location's shutdown event, the host sets up again while the old teardown has not run, and the old teardown runs last. */
 async function checkOverlappedReload(): Promise<void> {
   await arm("Overlap", Object.values(OVERLAP), async (exits, own, teardowns) => {
-    const first = own(context());
-    const stop = await plugin.setup(first);
-    if (typeof stop !== "function") throw new Error("not reached");
-    stage = "the first setup returned a teardown";
-    if (!(await until(() => online("Overlap")))) throw new Error("not reached");
-    stage = "the first seat was online";
+    const { first, stop } = await firstSeat("Overlap", own);
     const from = history.get("Overlap")?.length ?? 0;
-    first.end();
-    const closing = stop();
-    const second = own(context());
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    stage = "the shutdown event was fed";
+    const second = own(ctxAt());
     const next = await plugin.setup(second);
     if (typeof next === "function") teardowns.push(next);
     stage = typeof next === "function" ? "the second setup returned a teardown" : "the second setup returned nothing";
-    await closing;
+    first.end();
+    await stop();
     stage = "the old teardown returned";
     await sleep(6_000);
     grade(OVERLAP.hooks, typeof next === "function" && second.sessionHooks.size > 0);
     grade(OVERLAP.quiet, exits.length === 0);
-    grade(OVERLAP.rejoin, rejoined("Overlap", from));
+    grade(OVERLAP.stays, online("Overlap") && !wentOffline("Overlap", from));
   });
+}
+
+/** A real shutdown: no second setup follows, so the old teardown ends the seat, and nothing stays marked for a later seat. */
+async function checkShutdownAlone(): Promise<void> {
+  await arm("Alone", [TAKEOVER.onlyShutdown, TAKEOVER.freshAfter], async (exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("Alone", own);
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    first.end();
+    await stop();
+    stage = "the old teardown returned";
+    await sleep(6_500);
+    grade(TAKEOVER.onlyShutdown, present.get("Alone") === "offline" && exits.length === 1 && exits[0] === 1);
+    stage = "the seat ended after the shutdown";
+    reloadLaunch("Alone");
+    fresh();
+    const again = await plugin.setup(own(ctxAt()));
+    if (typeof again === "function") teardowns.push(again);
+    grade(TAKEOVER.freshAfter, typeof again === "function" && await until(() => online("Alone")));
+  });
+}
+
+/** A setup for another location, while the seat is closing, is not a replacement. */
+async function checkOtherLocation(): Promise<void> {
+  await arm("Elsewhere", [TAKEOVER.hostile], async (_exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("Elsewhere", own);
+    teardowns.push(stop);
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    const other = own(ctxAt(join(root, "elsewhere")));
+    const got = await plugin.setup(other);
+    if (typeof got === "function") teardowns.push(got);
+    grade(TAKEOVER.hostile, got === undefined && other.sessionHooks.size === 0);
+  });
+}
+
+/** The same directory under a workspace is another location: it takes nothing while the seat is closing, and the seat's own location still can. */
+async function checkWorkspaceWhileClosing(): Promise<void> {
+  await arm("WsClosing", [TAKEOVER.workspaceClosing], async (exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("WsClosing", own);
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    const foreign = own(ctxAt(seatDir, "wrk_other"));
+    const refused = await plugin.setup(foreign);
+    if (typeof refused === "function") teardowns.push(refused);
+    stage = "a setup for the same directory under a workspace arrived";
+    const ours = own(ctxAt());
+    const next = await plugin.setup(ours);
+    if (typeof next === "function") teardowns.push(next);
+    stage = "a setup for the seat's own location arrived";
+    first.end();
+    await stop();
+    await sleep(6_000);
+    grade(TAKEOVER.workspaceClosing, refused === undefined && foreign.sessionHooks.size === 0 && typeof next === "function" && ours.sessionHooks.size > 0 && online("WsClosing") && exits.length === 0);
+  });
+}
+
+/** The event hands a parked context the seat only when it is the seat's own location. A setup for the same directory under a workspace that is still waiting when the event comes is handed nothing. */
+async function checkWorkspaceBeforeEvent(): Promise<void> {
+  await arm("WsParked", [TAKEOVER.workspaceParked], async (exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("WsParked", own);
+    const foreign = own(ctxAt(seatDir, "wrk_other"));
+    const refused = await plugin.setup(foreign);
+    if (typeof refused === "function") teardowns.push(refused);
+    stage = "a setup for the same directory under a workspace arrived before the event";
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    const handedOver = foreign.sessionHooks.size > 0;
+    const ours = own(ctxAt());
+    const next = await plugin.setup(ours);
+    if (typeof next === "function") teardowns.push(next);
+    stage = "a setup for the seat's own location arrived";
+    first.end();
+    await stop();
+    await sleep(6_000);
+    grade(TAKEOVER.workspaceParked, refused === undefined && !handedOver && foreign.sessionHooks.size === 0 && typeof next === "function" && ours.sessionHooks.size > 0 && online("WsParked") && exits.length === 0);
+  });
+}
+
+/** The second setup arrives before the event: it returns nothing, and the event hands the seat to it. A later real shutdown still ends the seat. */
+async function checkSetupBeforeEvent(): Promise<void> {
+  await arm("Early", [TAKEOVER.early, TAKEOVER.earlyEnd], async (exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("Early", own);
+    const waiting = own(ctxAt());
+    const got = await plugin.setup(waiting);
+    if (typeof got === "function") teardowns.push(got);
+    stage = "a second setup arrived before the event";
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    first.end();
+    await stop();
+    stage = "the old teardown returned";
+    await sleep(6_000);
+    grade(TAKEOVER.early, waiting.sessionHooks.size > 0 && online("Early") && exits.length === 0);
+    const before = online("Early") && exits.length === 0;
+    waiting.feed(shutdownFor(seatDir));
+    await settle();
+    waiting.end();
+    stage = "a later shutdown reached the waiting context";
+    await sleep(6_500);
+    grade(TAKEOVER.earlyEnd, before && present.get("Early") === "offline" && exits.length === 1 && exits[0] === 1);
+  });
+}
+
+/** Two reloads in a row: only the last owner's teardown ends the seat. */
+async function checkTwoReloads(): Promise<void> {
+  await arm("Chain", [TAKEOVER.chain, TAKEOVER.chainEnd], async (exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("Chain", own);
+    const from = history.get("Chain")?.length ?? 0;
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    const second = own(ctxAt());
+    const nextB = await plugin.setup(second);
+    second.feed(shutdownFor(seatDir));
+    await settle();
+    const third = own(ctxAt());
+    const nextC = await plugin.setup(third);
+    for (const next of [nextB, nextC]) if (typeof next === "function") teardowns.push(next);
+    stage = "the second and third setups returned";
+    first.end();
+    await stop();
+    second.end();
+    if (typeof nextB === "function") await nextB();
+    stage = "the first two teardowns returned";
+    await sleep(6_000);
+    grade(TAKEOVER.chain, typeof nextB === "function" && typeof nextC === "function" && online("Chain") && exits.length === 0 && !wentOffline("Chain", from));
+    const before = online("Chain") && exits.length === 0;
+    third.end();
+    if (typeof nextC === "function") await nextC();
+    stage = "the last teardown returned";
+    await sleep(6_500);
+    grade(TAKEOVER.chainEnd, before && present.get("Chain") === "offline" && exits.length === 1 && exits[0] === 1);
+  });
+}
+
+/** A waiting context that a newer setup replaces is dropped. */
+async function checkReplacedWaiting(): Promise<void> {
+  await arm("Replaced", [TAKEOVER.dropped], async (exits, own) => {
+    const { first, stop } = await firstSeat("Replaced", own);
+    const older = own(ctxAt()), newer = own(ctxAt());
+    await plugin.setup(older);
+    await plugin.setup(newer);
+    stage = "two setups arrived before the event";
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    first.end();
+    await stop();
+    stage = "the old teardown returned";
+    await sleep(6_000);
+    grade(TAKEOVER.dropped, newer.sessionHooks.size > 0 && older.sessionHooks.size === 0 && online("Replaced") && exits.length === 0);
+  });
+}
+
+/** A waiting context whose own stream has ended is dropped, so the seat ends as it does for a real shutdown. */
+async function checkEndedWaiting(): Promise<void> {
+  await arm("Gone", [TAKEOVER.droppedEnded], async (exits, own) => {
+    const { first, stop } = await firstSeat("Gone", own);
+    const gone = own(ctxAt());
+    await plugin.setup(gone);
+    gone.end();
+    await settle();
+    stage = "the waiting context's stream ended";
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    first.end();
+    await stop();
+    stage = "the old teardown returned";
+    await sleep(6_500);
+    grade(TAKEOVER.droppedEnded, gone.sessionHooks.size === 0 && present.get("Gone") === "offline" && exits.length === 1 && exits[0] === 1);
+  });
+}
+
+/** After adoption only the new context's events reach the seat. */
+async function checkOneDispatch(): Promise<void> {
+  await arm("Dispatch", [TAKEOVER.oneDispatch], async (_exits, own, teardowns) => {
+    const { first, stop } = await firstSeat("Dispatch", own);
+    teardowns.push(stop);
+    const base = statuses.get("Dispatch");
+    first.feed(shutdownFor(seatDir));
+    await settle();
+    const second = own(ctxAt());
+    const next = await plugin.setup(second);
+    if (typeof next === "function") teardowns.push(next);
+    stage = "the second setup returned";
+    first.feed(startedAt(5));
+    await sleep(500);
+    const unchanged = statuses.get("Dispatch") === base;
+    second.feed(startedAt(6));
+    await sleep(500);
+    grade(TAKEOVER.oneDispatch, typeof next === "function" && unchanged && statuses.get("Dispatch") === "working");
+  });
+}
+
+/** The arms of the takeover script, in order. */
+async function checkTakeover(): Promise<void> {
+  await checkOverlappedReload();
+  await checkShutdownAlone();
+  await checkOtherLocation();
+  await checkWorkspaceWhileClosing();
+  await checkWorkspaceBeforeEvent();
+  await checkSetupBeforeEvent();
+  await checkTwoReloads();
+  await checkReplacedWaiting();
+  await checkEndedWaiting();
+  await checkOneDispatch();
 }
 
 /** R3, two module copies: the guard lives on globalThis, so a second copy of the bundle meets the first one's state. */
@@ -321,11 +569,12 @@ try {
   observer.on("error", () => {});
   observer.on("presence", (event: { type: string; presence: { card: { name: string } } }) => {
     present.set(event.presence.card.name, event.type);
+    statuses.set(event.presence.card.name, String((event.presence as unknown as { status?: unknown }).status));
     history.set(event.presence.card.name, [...(history.get(event.presence.card.name) ?? []), event.type]);
   });
   await observer.start();
 
-  if (overlapOnly) await checkOverlappedReload();
+  if (overlapOnly) await checkTakeover();
   else await checkGated();
 
   if (passed + failed + unreached !== EXPECTED) throw new Error(`ran ${passed + failed + unreached} cells, expected ${EXPECTED}`);

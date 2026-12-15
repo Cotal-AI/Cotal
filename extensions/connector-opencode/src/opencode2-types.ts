@@ -68,4 +68,6 @@ export interface OpenCode2Context {
   session: OpenCode2SessionHooks;
   tool: OpenCode2ToolHooks;
   event: { subscribe: OpenCode2EventSubscribe };
+  /** The location OpenCode made this context for. OpenCode's plugin context types it as required and its plugin host builds it for every context, so a real host always hands one over. The adapter declares both fields optional and reads only the directory and the workspace: OpenCode's `Location.Info` names them `directory` and `workspaceID`, and leaves `workspaceID` out for a location with no workspace. A context is taken over only when it names the seat's directory and no workspace, so a context with no directory, or the same directory under a workspace, is another location and that setup returns nothing. */
+  location?: { directory?: string; workspaceID?: string };
 }

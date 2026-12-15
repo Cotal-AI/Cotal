@@ -5,7 +5,12 @@
  * launcher's plugin, so OpenCode sets the launcher's plugin up again: four cells. Every other variant leaves the plugin list alone: three cells say that OpenCode saw
  * the write (its watch armed and a pass over its plugin list), that the plugin is not set up again, and that the seat is unchanged. A write OpenCode did not see reads
  * NOT REACHED. The second cell is a window, 26 seconds after the write, and not a proof for all time. It is credible because the plugins variant sets the plugin up
- * again inside the same window. */
+ * again inside the same window.
+ *
+ * With --location-reload=<idle|held> the suite asks the real seat to reload every loaded location (POST /api/location/reload) and measures the order of the plugin's
+ * setup and cleanup lines after it. The held variant first leaves one session step waiting at the model, so the old location is borrowed while the new one boots.
+ * The order is printed and not graded: overlapped=true or overlapped=false is the answer. Two cells grade that the reload reached the plugin and that the seat stays
+ * on the mesh with its launcher running, which is what a reload must leave whatever the order. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -34,7 +39,10 @@ const commandFirst = process.argv.includes("--command-first");
 const configWriteVariant = process.argv.find((arg) => arg.startsWith("--config-write-reload"))?.split("=")[1];
 const configWrite = process.argv.some((arg) => arg.startsWith("--config-write-reload"));
 if (configWrite && configWriteVariant !== undefined && !["same", "global", "project", "rename", "mcp", "plugins"].includes(configWriteVariant)) throw new Error("--config-write-reload takes no value, or =same, =global, =project, =rename, =mcp or =plugins");
-let result = configWrite ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
+const locationReloadVariant = process.argv.find((arg) => arg.startsWith("--location-reload"))?.split("=")[1];
+const locationReload = process.argv.some((arg) => arg.startsWith("--location-reload"));
+if (locationReload && (configWrite || !["idle", "held"].includes(locationReloadVariant ?? ""))) throw new Error("--location-reload takes =idle or =held, and not with --config-write-reload");
+let result = configWrite || locationReload ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
 const personaMarker = "The violet compass points to Wednesday.";
 const defaultSystem = "You are an AI agent running in OpenCode, a coding agent harness.";
 const compactSummary = [
@@ -43,6 +51,9 @@ const compactSummary = [
   "## Next Move\n1. (none)", "## Relevant Files\n- (none)", "## Important Context\n- (none)",
 ].join("\n\n");
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+/** The model's answer to the IDLE_PROBE_HELD turn waits here, so that one session step stays running while the cell asks for a location reload. */
+let openHeld: () => void = () => {};
+const heldGate = new Promise<void>((resolve) => { openHeld = resolve; });
 
 async function until(predicate: () => unknown, label: string, ms = 20_000): Promise<void> {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (predicate()) return;
@@ -71,6 +82,7 @@ function modelFixture(requests: ModelRequest[]) {
     requests.push(body);
     const user = body.messages.findLast((message) => message.role === "user");
     const marker = /IDLE_PROBE_[A-Z]+/.exec(JSON.stringify(user ?? {}))?.[0];
+    if (marker === "IDLE_PROBE_HELD") await heldGate;
     const compaction = isCompactionRequest(body);
     const reply = !compaction && marker && body.messages.at(-1)?.role === "user" &&
       body.tools?.some((tool) => tool.function.name === "execute");
@@ -102,6 +114,20 @@ const originalSetup = plugin_entry_default.setup;
 plugin_entry_default.setup = async (context) => {
   const started = Date.now();
   console.error("[idle-smoke] setup called at=" + started);
+  // Observer only: its own subscription, started once, counts a location.shutdown of this seat's own directory and workspace. It reads nothing the plugin receives and returns nothing to it.
+  const watching = Symbol.for("cotal.idle-smoke.shutdown-watch");
+  const own = context.location;
+  if (!globalThis[watching] && own && context.event && typeof context.event.subscribe === "function") {
+    globalThis[watching] = true;
+    void (async () => {
+      try {
+        for await (const ev of context.event.subscribe({ types: ["location.shutdown"] })) {
+          const at = ev.location;
+          if (at && at.directory === own.directory && (at.workspaceID ?? "") === (own.workspaceID ?? "")) console.error("[idle-smoke] location shutdown seen at=" + Date.now());
+        }
+      } catch { /* an observer that ends says nothing */ }
+    })();
+  }
   const cleanup = await originalSetup(context);
   if (!cleanup) { console.error("[idle-smoke] setup returned no cleanup"); return cleanup; }
   const finished = globalThis[Symbol.for("cotal.idle-smoke.cleanup-complete")];
@@ -225,9 +251,63 @@ async function main(): Promise<void> {
       await until(() => row()?.status === "idle", `${marker} turn completed`);
       console.log(`roster=idle_seat DM="ack ${marker}" session=${session}`);
     }
+    const cell = (name: string, ok: boolean) => { result = ok ? { ...result, passed: result.passed + 1 } : { ...result, failed: result.failed + 1 }; console.log(`  ${ok ? "✓" : "✗"} ${name}`); };
+    /** A location reload asked of the real seat, then the order of the plugin's setup and cleanup lines after it. With the held variant one session step is
+     *  still waiting at the model, so the old location is borrowed while the new one boots. The order is printed as a closed word and is not graded; the seat is. */
+    async function locationReloadCell(): Promise<void> {
+      const variant = locationReloadVariant!;
+      if (variant === "held") {
+        await observer.unicast(row()!.card.id, "IDLE_PROBE_HELD: What sentence does your persona ask you to remember?");
+        await until(() => requests.some(({ messages }) => JSON.stringify(messages.findLast((message) => message.role === "user") ?? {}).includes("IDLE_PROBE_HELD")), "the held turn reached the model");
+      }
+      const mark = output.length;
+      const tail = () => output.slice(mark);
+      const reloadedAt = Date.now();
+      const status = await api("/api/location/reload", "POST").then((response) => String(response.status), () => "no answer");
+      console.log(`  location reload: variant=${variant} http=${status}`);
+      const sawSetup = () => until(() => tail().includes("[idle-smoke] setup called"), "a setup line after the reload", 15_000).then(() => true, () => false);
+      const setupWhileHeld = await sawSetup();
+      const cleanupWhileHeld = tail().includes("[idle-smoke] cleanup called");
+      // A prompt sent to the new location while the held step still runs. OpenCode's prompt route waits for plugin activation, so a late answer says the new location was waiting.
+      let gap = "not_applicable";
+      if (variant === "held") {
+        const sentAt = Date.now();
+        const status = await api(`/api/session/${session}/prompt`, "POST", { text: "gap probe" }).then((response) => String(response.status), () => "no answer");
+        const took = Date.now() - sentAt;
+        gap = `http=${status} ms=${took} answered_within_10s=${status !== "no answer" && took < 10_000}`;
+      }
+      openHeld();
+      const setupSeen = setupWhileHeld || await sawSetup();
+      console.log(`  location reload: setup_before_the_held_step_ended=${variant === "held" ? setupWhileHeld : "not_applicable"} cleanup_started_before_the_held_step_ended=${variant === "held" ? cleanupWhileHeld : "not_applicable"}`);
+      console.log(`  location reload: prompt_to_new_location ${gap}`);
+      if (setupSeen) await until(() => tail().includes("[idle-smoke] cleanup complete"), "the old cleanup", 30_000).catch(() => {});
+      await sleep(6_000);
+      const events = tail();
+      const setupAt = events.indexOf("[idle-smoke] setup called"), calledAt = events.indexOf("[idle-smoke] cleanup called"), doneAt = events.indexOf("[idle-smoke] cleanup complete");
+      if (events.includes('message="location services evicted"')) {
+        console.log(`  NOT REACHED: a ${variant} location reload [an idle eviction unloaded the plugin, so the reload is not the trigger]`);
+        process.exitCode = 1;
+        return;
+      }
+      if (!setupSeen) {
+        console.log(`  NOT REACHED: a ${variant} location reload [the reload answered ${status} and no setup line followed within 30 s; cleanup called=${calledAt >= 0} complete=${doneAt >= 0}]`);
+        process.exitCode = 1;
+        return;
+      }
+      const order = setupAt < 0 ? "no_setup" : calledAt < 0 || setupAt < calledAt ? "setup_before_cleanup_started" : doneAt < 0 || setupAt < doneAt ? "setup_during_cleanup" : "cleanup_finished_first";
+      const startedAt = /\[idle-smoke\] setup called at=(\d+)/.exec(events);
+      const shutdownAt = /\[idle-smoke\] location shutdown seen at=(\d+)/.exec(events);
+      const shutdownFirst = shutdownAt !== null && startedAt !== null && Number(shutdownAt[1]) <= Number(startedAt[1]);
+      console.log(`  location shutdown event: shutdown_event_seen_before_second_setup=${shutdownFirst} ms_from_reload_to_shutdown_event=${shutdownAt ? Number(shutdownAt[1]) - reloadedAt : "none"} ms_from_reload_to_setup=${startedAt ? Number(startedAt[1]) - reloadedAt : "none"}`);
+      console.log(`  location reload order: ${order} overlapped=${order === "setup_before_cleanup_started" || order === "setup_during_cleanup"} ms_from_reload_to_setup=${startedAt ? Number(startedAt[1]) - reloadedAt : "none"}`);
+      const exitMessage = events.includes("OpenCode unloaded the Cotal plugin without a replacement") ? "unloaded_without_replacement"
+        : events.includes("OpenCode did not recover the Cotal plugin after replacement failed") ? "replacement_failed" : "none";
+      console.log(`  seat after: on_mesh=${!!row()} launcher_running=${child.exitCode === null} exit_code=${child.exitCode ?? "none"} connector_exit_message=${exitMessage} second_setup_returned_no_cleanup=${events.includes("[idle-smoke] setup returned no cleanup")} session_lines=${(output.match(/\[cotal-session\]/g) ?? []).length}`);
+      cell(`${variant} location reload: OpenCode set the plugin up again and finished the old cleanup`, setupAt >= 0 && doneAt >= 0);
+      cell(`${variant} location reload: the seat stays on the mesh and its launcher keeps running`, !!row() && child.exitCode === null);
+    }
     /** An idle seat, then one write to the global config file of this cell's own temp root. Closed labels only: the output is never printed. */
     async function configWriteReload(): Promise<void> {
-      const cell = (name: string, ok: boolean) => { result = ok ? { ...result, passed: result.passed + 1 } : { ...result, failed: result.failed + 1 }; console.log(`  ${ok ? "✓" : "✗"} ${name}`); };
       const mark = output.length;
       const tail = () => output.slice(mark);
       const seen = async (pattern: RegExp, ms: number) => { try { await until(() => pattern.test(tail()), "config write marker", ms); return true; } catch { return false; } };
@@ -343,6 +423,10 @@ async function main(): Promise<void> {
       await configWriteReload();
       return;
     }
+    if (locationReload) {
+      await locationReloadCell();
+      return;
+    }
     const switched = await api(`/api/session/${session}/model`, "POST", { model: { providerID: "smoke", id: "alternate" } });
     assert.equal(switched.status, 204);
     await dm("IDLE_PROBE_SWITCHED");
@@ -427,6 +511,7 @@ process.once("exit", () => {
     console.error(output.slice(-20000));
     throw error;
   } finally {
+    openHeld();
     if (seat) await killAndAwaitExit(seat);
     await observer.stop();
     model.closeAllConnections();
