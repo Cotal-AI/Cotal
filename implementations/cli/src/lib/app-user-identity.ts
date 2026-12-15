@@ -5,7 +5,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
   checkConversationSelection, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
-  principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
+  principalKey, provisionAgentDurables, provisionTargetFor, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
 } from "@cotal-ai/core";
 import { authDir, checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, spaceSegment, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
@@ -390,35 +390,54 @@ async function provisionOnSpace(
       if (!local.sentinelCreds)
         throw new Error("this mesh has no human approval for a new conversation identity, so this unfinished one was not issued; disconnect it to remove its saved request");
       const grant = conversationGrant(local, record.selection);
-      await withProvisioner({ space: target.space, servers: target.server, auth: infra! }, "app-provisioner", (provisioner) =>
-        provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }));
+      await withProvisioner(
+        { space: target.space, servers: target.server, auth: infra! },
+        "app-provisioner",
+        (provisioner) =>
+          provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }),
+        provisionTargetFor(local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }),
+      );
     }
     if (watch && record.remote) {
       save(dir, record);
       return { env: {}, retire: { dir }, grant: record.remote.material!.grant };
     }
-    record.state = "ready";
-    save(dir, record);
-    const material = record.remote?.material ?? record.local!;
-    const grant = record.remote?.material?.grant ?? conversationGrant(record.local!, record.selection);
-    writeSecretFileAtomic(join(dir, "actor.token"), record.proof ? CONVERSATION_RESUME_PREFIX + JSON.stringify(record.proof) : record.token);
-    writeSecretFileAtomic(join(dir, "sentinel.creds"), material.sentinelCreds!);
-    const bearer = [process.execPath, ...process.execArgv, process.argv[1]!, provider.agentBearerCommand,
-      ...(record.remote ? ["--exchange-url", record.remote.material!.exchangeUrl] : ["--dir", userAuthStateDir(target.root, target.space)]),
-      "--space", target.space, "--owner", material.owner, "--actor", material.actor, "--token-file", join(dir, "actor.token")];
-    return { env: {
-      COTAL_SPACE: target.space, COTAL_SERVERS: target.server, COTAL_NAME: name, COTAL_TLS: target.tlsRequired ? "1" : "0",
-      COTAL_OWNER: material.owner, COTAL_ACTOR: material.actor, COTAL_LIFECYCLE_UID: material.lifecycleUid,
-      COTAL_SENTINEL_CREDS: join(dir, "sentinel.creds"), COTAL_BEARER_CMD: JSON.stringify(bearer),
-      COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: grant.allowSubscribe.join(","), COTAL_ALLOW_PUBLISH: grant.allowPublish.join(","),
-      ...(grant.role ? { COTAL_ROLE: grant.role } : {}), ...(grant.scope.length ? { COTAL_CAPABILITIES: grant.scope.join(",") } : {}),
-      COTAL_WORKSPACE_ROOT: homeCotalDir(), ...(events ? { COTAL_EVENTS: "1" } : {}),
-      ...(record.remote ? { COTAL_RETIRE_APPROVAL_SESSION: "1" } : {}),
-      ...(record.remote && !record.proof ? { COTAL_RELEASE_PROOFLESS_APPROVAL: "1" } : {}),
-      ...(hasIssuedApproval(record) ? { COTAL_CONVERSATION_APPROVAL: resumed === record.requestId ? "resumed" : "resumable" } : {}),
-      ...(policy?.events === "required" ? { COTAL_EVENTS_REQUIRED: "1" } : {}),
-    }, retire: { dir }, grant };
+    return materializeConversationResult({ dir, record, target, provider, name, events, resumed, eventsRequired: policy?.events === "required" });
   } finally { lock.release(); }
+}
+
+function materializeConversationResult(opts: {
+  dir: string;
+  record: SavedIdentity;
+  target: MeshTarget;
+  provider: AuthProvider;
+  name: string;
+  events: boolean;
+  resumed: string | undefined;
+  eventsRequired: boolean;
+}): UserAppResult {
+  const { dir, record, target, provider, name, events, resumed, eventsRequired } = opts;
+  record.state = "ready";
+  save(dir, record);
+  const material = record.remote?.material ?? record.local!;
+  const grant = record.remote?.material?.grant ?? conversationGrant(record.local!, record.selection);
+  writeSecretFileAtomic(join(dir, "actor.token"), record.proof ? CONVERSATION_RESUME_PREFIX + JSON.stringify(record.proof) : record.token);
+  writeSecretFileAtomic(join(dir, "sentinel.creds"), material.sentinelCreds!);
+  const bearer = [process.execPath, ...process.execArgv, process.argv[1]!, provider.agentBearerCommand,
+    ...(record.remote ? ["--exchange-url", record.remote.material!.exchangeUrl] : ["--dir", userAuthStateDir(target.root, target.space)]),
+    "--space", target.space, "--owner", material.owner, "--actor", material.actor, "--token-file", join(dir, "actor.token")];
+  return { env: {
+    COTAL_SPACE: target.space, COTAL_SERVERS: target.server, COTAL_NAME: name, COTAL_TLS: target.tlsRequired ? "1" : "0",
+    COTAL_OWNER: material.owner, COTAL_ACTOR: material.actor, COTAL_LIFECYCLE_UID: material.lifecycleUid,
+    COTAL_SENTINEL_CREDS: join(dir, "sentinel.creds"), COTAL_BEARER_CMD: JSON.stringify(bearer),
+    COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: grant.allowSubscribe.join(","), COTAL_ALLOW_PUBLISH: grant.allowPublish.join(","),
+    ...(grant.role ? { COTAL_ROLE: grant.role } : {}), ...(grant.scope.length ? { COTAL_CAPABILITIES: grant.scope.join(",") } : {}),
+    COTAL_WORKSPACE_ROOT: homeCotalDir(), ...(events ? { COTAL_EVENTS: "1" } : {}),
+    ...(record.remote ? { COTAL_RETIRE_APPROVAL_SESSION: "1" } : {}),
+    ...(record.remote && !record.proof ? { COTAL_RELEASE_PROOFLESS_APPROVAL: "1" } : {}),
+    ...(hasIssuedApproval(record) ? { COTAL_CONVERSATION_APPROVAL: resumed === record.requestId ? "resumed" : "resumable" } : {}),
+    ...(eventsRequired ? { COTAL_EVENTS_REQUIRED: "1" } : {}),
+  }, retire: { dir }, grant };
 }
 
 function attachResumeProof(record: SavedIdentity, authority: ConversationAuthority, provider: AuthProvider): void {

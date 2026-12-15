@@ -225,6 +225,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   assertInboxConnId(pr.connId);
   if (opts.initializePluginChannelState && profile !== "provisioner")
     throw new Error("plugin channel state initialization requires the provisioner profile");
+  if (opts.provisionTarget && profile !== "provisioner")
+    throw new Error("provisionTarget requires the provisioner profile");
   // Extraneous serve-artifact refusal, hoisted ABOVE the profile dispatch: every early-return
   // profile (delivery/supervisor/observer/...) must refuse it too, not just the agent tail, or a
   // misconfigured sensitive mint is silently masked (MintOpts: every other profile refuses it).

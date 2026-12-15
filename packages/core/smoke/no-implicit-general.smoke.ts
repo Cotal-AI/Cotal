@@ -51,6 +51,7 @@ import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   chatSubject,
   createSpaceAuth,
@@ -160,11 +161,7 @@ await seedChannelRegistry({
   file: { defaults: { replay: false }, channels: { general: {}, ops: {} } },
 });
 
-const prov = new CotalEndpoint({
-  space, servers: server, creds: provCreds, card: { name: "prov", kind: "endpoint" },
-  channels: [], consume: false, watchPresence: false, registerPresence: false,
-});
-prov.on("error", (e: Error) => console.log("prov err:", e.message));
+const prov = scopedProvisioner({ space, servers: server, auth });
 await prov.start();
 
 const poster = new CotalEndpoint({

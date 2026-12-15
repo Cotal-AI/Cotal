@@ -61,6 +61,7 @@ import {
 import { awaitBrokerReady, createSuite, killAndAwaitExit, openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, clearCurrent, recordMesh, removeMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { execWords } from "../src/lib/exec-words.js";
 import { clean, nodePty } from "./_console-pty.js";
 import { credentialEnded } from "../src/lib/connect.js";
@@ -574,7 +575,7 @@ async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, times
 }
 
 const endpoints: CotalEndpoint[] = [];
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 let signalIntake: Awaited<ReturnType<typeof openTelemetryIntake>> | undefined;
 try {
   for (const s of [servers, openServers]) {
@@ -629,7 +630,7 @@ try {
       else process.env.COTAL_HOME = priorHome;
     }
   }
-  provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "history-provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
+  provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
 
   const agent = async (name: string) => {

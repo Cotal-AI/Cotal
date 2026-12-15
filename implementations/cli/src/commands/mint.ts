@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readlinkSync, realpathSync, unlinkSync, type Sta
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import {
   DEV_OWNER, accountRevocations, acquireLock, agentFilePath, assertValidRole, credsClaims, ensureDirNoSymlink, identityFromCreds,
-  loadAgentFile, mintCreds, mintLifecycleUid, newIdentity, oneLine, principalKey, provisionAgentDurables,
+  loadAgentFile, mintCreds, mintLifecycleUid, newIdentity, oneLine, principalKey, provisionAgentDurables, provisionTargetFor,
   resolveReadAcl, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type FlagValues, type Identity, type ParsedArgs, type Profile, type SpaceAuth,
 } from "@cotal-ai/core";
@@ -336,5 +336,5 @@ async function provisionForMint(auth: SpaceAuth, identity: Identity, options: { 
   await withProvisioner({ space: target.space, servers: target.server, tls: target.tlsRequired, auth }, "mint-provisioner", async (provisioner) => {
     await provisionAgentDurables(provisioner, { owner: DEV_OWNER, actor: identity.id, lifecycleUid: options.lifecycleUid }, { ...options, subscribe: options.allowSubscribe });
     onProvisioned();
-  });
+  }, provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid: options.lifecycleUid }, { ...options, subscribe: options.allowSubscribe }));
 }

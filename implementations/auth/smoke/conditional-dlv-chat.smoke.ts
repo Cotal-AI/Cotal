@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { dlvDurable, dlvStream, dmDurable, dmStream, isConsumerNotFound, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, standaloneConnectOpts, type AuthProvider } from "@cotal-ai/core";
@@ -16,7 +16,6 @@ const { check, finish, passed, failed } = createSuite();
 const fx = await startHostedAuthFixture("channel-less-chat", 1);
 const account = fx.accounts[0]!;
 let service: AuthServiceHandle | undefined;
-let nc: NatsConnection | undefined;
 let session: NativeChatSession | undefined;
 const { publicKey, privateKey } = await generateKeyPair("EdDSA");
 const kid = "conditional-dlv-idp";
@@ -33,8 +32,10 @@ try {
   grantActor(account.stateDir, { owner, actor: "cli", scope: [], allowSubscribe: ["general"], allowPublish: [] });
   const creds = await mintCreds(account.auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: fx.servers, space: account.space, creds });
-  nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds, tls: false }) });
-  const jsm = await jetstreamManager(nc);
+  const inspect = async <T>(provisionTarget: NonNullable<Parameters<typeof mintCreds>[3]>["provisionTarget"], work: (j: Awaited<ReturnType<typeof jetstreamManager>>) => Promise<T>): Promise<T> => {
+    const conn = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(account.auth, newIdentity(), "provisioner", { provisionTarget }), tls: false }) });
+    try { return await work(await jetstreamManager(conn)); } finally { await conn.close(); }
+  };
   service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
     space: account.space, servers: fx.servers, stateDir: account.stateDir, store: account.store, storeIdentity: account.store.identity });
   const token = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid }).setSubject("chat-person").setIssuer(issuer)
@@ -49,14 +50,25 @@ try {
   const channel = await open(["general"], "a".repeat(64));
   check("channel-readable chat admission is the live positive control", channel.status === 200 && typeof channel.body.actor === "string" && typeof channel.body.lifecycleUid === "string", { status: channel.status, code: channel.body.code });
   if (channel.status !== 200) throw new Error("positive admission control failed");
-  const channelDlv = await jsm.consumers.info(dlvStream(account.space), dlvDurable(owner, channel.body.actor!, channel.body.lifecycleUid!));
+  const channelDlv = await inspect(
+    { owner, actor: channel.body.actor!, lifecycleUid: channel.body.lifecycleUid!, includeDlv: true, consumerInfoOnly: true },
+    (j) => j.consumers.info(dlvStream(account.space), dlvDurable(owner, channel.body.actor!, channel.body.lifecycleUid!)),
+  );
   check("channel-readable chat has its native DLV consumer", channelDlv.name === dlvDurable(owner, channel.body.actor!, channel.body.lifecycleUid!));
   const empty = await open([], "b".repeat(64));
   check("channel-less chat admission succeeds without a DLV footprint", empty.status === 200 && typeof empty.body.actor === "string" && typeof empty.body.lifecycleUid === "string", { status: empty.status, code: empty.body.code });
   if (empty.status !== 200) throw new Error("channel-less admission failed");
-  const dm = await jsm.consumers.info(dmStream(account.space), dmDurable(owner, empty.body.actor!, empty.body.lifecycleUid!));
+  const dm = await inspect(
+    { owner, actor: empty.body.actor!, lifecycleUid: empty.body.lifecycleUid! },
+    (j) => j.consumers.info(dmStream(account.space), dmDurable(owner, empty.body.actor!, empty.body.lifecycleUid!)),
+  );
   let absent = false;
-  try { await jsm.consumers.info(dlvStream(account.space), dlvDurable(owner, empty.body.actor!, empty.body.lifecycleUid!)); }
+  try {
+    await inspect(
+      { owner, actor: empty.body.actor!, lifecycleUid: empty.body.lifecycleUid!, includeDlv: true, consumerInfoOnly: true },
+      (j) => j.consumers.info(dlvStream(account.space), dlvDurable(owner, empty.body.actor!, empty.body.lifecycleUid!)),
+    );
+  }
   catch (error) { if (!isConsumerNotFound(error)) throw error; absent = true; }
   check("channel-less chat retains DM and omits only DLV", dm.name === dmDurable(owner, empty.body.actor!, empty.body.lifecycleUid!) && absent);
 
@@ -96,7 +108,6 @@ try {
 } finally {
   await session?.close();
   await service?.close();
-  await nc?.close();
   idp.closeAllConnections();
   await new Promise<void>(resolve => idp.close(() => resolve()));
   await fx.close();

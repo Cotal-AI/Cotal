@@ -28,6 +28,7 @@ import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -128,7 +129,7 @@ async function sleepingPresenceEvents(
   }
 }
 
-let issuer: CotalEndpoint | undefined;
+let issuer: ReturnType<typeof scopedProvisioner> | undefined;
 let recipient: CotalEndpoint | undefined;
 let inspector: Awaited<ReturnType<typeof connect>> | undefined;
 
@@ -181,7 +182,7 @@ try {
 
   // The CLI resolves a real direct recipient and reaches the broker's message publish ACL on all
   // three routes. Stream counts and sequence frontiers detect both stored sends and consumed ones.
-  issuer = new CotalEndpoint({ servers, space, creds: provisionerCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "issuer", kind: "endpoint" } });
+  issuer = scopedProvisioner({ servers, space, auth });
   await issuer.start();
   const listener = newIdentity();
   const lifecycleUid = mintLifecycleUid();

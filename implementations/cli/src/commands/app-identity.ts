@@ -21,6 +21,7 @@ import {
   patternInAllow,
   processStartToken,
   provisionAgent,
+  provisionTargetFor,
   readPluginChannelSpaceState,
   resolveReadAcl,
   standaloneConnectOpts,
@@ -293,7 +294,7 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
           lifecycleUid, expiresAt: issue.expiresAt, issued: issue.issued, issuance: issue.issuance, pluginChannelsEnabled,
         });
       });
-    });
+    }, provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid }, { subscribe, allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}), capabilities: grant.scope, pluginChannelsEnabled }));
     writeFileSync(join(dir, "agent.creds"), creds, { mode: 0o600 });
   } catch (e) {
     await retireLocalAppIdentity(dir).catch(() => {});

@@ -22,7 +22,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { CotalEndpoint, createSpaceAuth, mintCreds, provisionAgentDurables, mintLifecycleUid, newIdentity, probeConnect, serverConfig, setupSpaceStreams } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
+import { createSpaceAuth, mintCreds, provisionAgentDurables, mintLifecycleUid, newIdentity, probeConnect, serverConfig, setupSpaceStreams } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import {
@@ -222,11 +223,7 @@ try {
       } as never);
       // Host-owned broker footprint for the enrolled lifecycle (the host holds the provisioner;
       // the participant manager holds no writer).
-      const provisioner = new CotalEndpoint({
-        space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [],
-        consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-        card: { name: "ef-fixture-host-provisioner", kind: "endpoint" },
-      });
+      const provisioner = scopedProvisioner({ space, servers, auth });
       await provisioner.start();
       try { await provisionAgentDurables(provisioner, { owner, actor: t.actor, lifecycleUid }, { subscribe: t.subscribe ?? [], allowSubscribe: t.allowSubscribe ?? [] }); }
       finally { await provisioner.stop(); }

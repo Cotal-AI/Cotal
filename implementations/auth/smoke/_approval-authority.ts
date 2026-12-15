@@ -12,6 +12,7 @@ import type { IncomingMessage } from "node:http";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import type { SmokeScopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   canonicalJson, deprovisionAgent, eventChannel, mintCreds, mintLifecycleUid, newIdentity, principalKey, provisionAgentDurables,
   type ConversationSelection, type CotalEndpoint,
@@ -27,7 +28,7 @@ export const EMPTY: Approved = { v: 1, channels: [], role: null, capabilities: [
 /** The ledger and broker a local mesh's approved identity is issued into. */
 export interface LocalIssuer {
   stateDir: string;
-  provisioner: CotalEndpoint;
+  provisioner: CotalEndpoint | SmokeScopedProvisioner;
   auth: Parameters<typeof mintCreds>[0];
   servers: string;
 }

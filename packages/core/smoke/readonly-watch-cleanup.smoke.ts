@@ -15,6 +15,7 @@ import {
   membershipBucket, presenceBucket, channelBucket, standaloneConnectOpts, type MembershipChange,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 
 let passed = 0;
 function check(name: string, condition: boolean): void {
@@ -136,7 +137,7 @@ try {
     endpoints.push(ep);
     return ep;
   };
-  const provisioner = endpoint(provisionerCreds);
+  const provisioner = scopedProvisioner({ servers, space, auth });
   await provisioner.start();
   const id = newIdentity(), lifecycleUid = mintLifecycleUid();
   const creds = await provisionAgent(provisioner, auth, id, {

@@ -51,6 +51,7 @@ import {
   type CotalMessage, type Delivery, type EndpointOptions, type Identity,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner, withTargetProvisionerJsm } from "./_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await pickFreePort(), SERVERS = `nats://127.0.0.1:${PORT}`, space = "dmonly";
@@ -110,10 +111,9 @@ try {
   releaseBroker = teardownOnSignal(broker, dir);
   await awaitBrokerReady(() => isReachable(SERVERS), { servers: SERVERS, attempts: 50, delayMs: 100 });
 
-  const provId = newIdentity();
-  const provCreds = await mintCreds(auth, provId, "provisioner");
+  const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provCreds });
-  const prov = own(new CotalEndpoint({ space, servers: SERVERS, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } }));
+  const prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
   const DM = dmStream(space);
 
@@ -150,9 +150,12 @@ try {
   };
   // Redelivery has to be observable without waiting out the durable's default minute. The
   // provisioner owns the durable and can shorten its ack wait before the endpoint binds it.
-  const adminJsm = await jetstreamManager(await ownConn(provCreds, provId.id), { checkAPI: false });
-  const shortAck = async (durable: string) => {
-    await adminJsm.consumers.update(DM, durable, { ack_wait: 2_000_000_000 });
+  const shortAck = async (r: { id: Identity; uid: string; durable: string }) => {
+    await withTargetProvisionerJsm(
+      { space, servers: SERVERS, auth },
+      { owner: DEV_OWNER, actor: r.id.id, lifecycleUid: r.uid },
+      async (adminJsm) => { await adminJsm.consumers.update(DM, r.durable, { ack_wait: 2_000_000_000 }); },
+    );
   };
 
   const R = await recipient();
@@ -297,9 +300,16 @@ try {
     const missing = await ep.start().then(() => "started", (e) => e);
     check("U3.missing: an absent dm_ refuses with dm-durable-missing", missing instanceof DmDurableMissingError && missing.code === "dm-durable-missing", { class: errClass(missing) });
     await ep.stop().catch(() => {});
-    const provJsm = await jetstreamManager(await ownConn(provCreds, provId.id), { checkAPI: false });
-    const absent = await provJsm.consumers.info(DM, mDurable).then(() => "present", (e) => (isConsumerNotFound(e) ? "absent" : errClass(e)));
-    const control = await provJsm.consumers.info(DM, R.durable).then(() => "present", (e) => errClass(e));
+    const absent = await withTargetProvisionerJsm(
+      { space, servers: SERVERS, auth },
+      { owner: DEV_OWNER, actor: M.id.id, lifecycleUid: M.uid },
+      (provJsm) => provJsm.consumers.info(DM, mDurable).then(() => "present", (e) => (isConsumerNotFound(e) ? "absent" : errClass(e))),
+    );
+    const control = await withTargetProvisionerJsm(
+      { space, servers: SERVERS, auth },
+      { owner: DEV_OWNER, actor: R.id.id, lifecycleUid: R.uid },
+      (provJsm) => provJsm.consumers.info(DM, R.durable).then(() => "present", (e) => errClass(e)),
+    );
     check("U3.not-created: the refused start created no durable (provisioner reads an existing one)", absent === "absent" && control === "present", { absent, control });
     const D = await recipient();
     const wrongCreds = await narrowCreds(D.id, `${D.durable}x`); // rows name another durable
@@ -416,7 +426,7 @@ try {
   // own request; the heartbeat itself is not waited out.
   {
     const Fx = await recipient();
-    await shortAck(Fx.durable);
+    await shortAck(Fx);
     const fJsm = await provAgentJsm(Fx.agentCreds, Fx.id);
     const seen: string[] = [];
     let entered!: () => void;
@@ -481,7 +491,7 @@ try {
     check("F.stop.second-unacked: the second copy, not the first, stays outstanding", after.ackPending === 1 && after.pending === 0 && leftText === "f2" && leftDeliveries >= 2 && !seen.includes("f2"), { ...after, left: leftText === "f2", deliveries: leftDeliveries });
 
     const Pc = await recipient();
-    await shortAck(Pc.durable);
+    await shortAck(Pc);
     const pJsm = await provAgentJsm(Pc.agentCreds, Pc.id);
     const both: string[] = [];
     const positive = own(new CotalEndpoint(dmOnlyOpts(Pc, Pc.narrow, {
@@ -503,7 +513,7 @@ try {
 
   {
     const Rx = await recipient();
-    await shortAck(Rx.durable);
+    await shortAck(Rx);
     const rOnly = await provAgentJsm(Rx.agentCreds, Rx.id);
     const seen: string[] = [];
     let entered!: () => void;
@@ -542,7 +552,7 @@ try {
     await ep.stop();
 
     const Qc = await recipient();
-    await shortAck(Qc.durable);
+    await shortAck(Qc);
     const qJsm = await provAgentJsm(Qc.agentCreds, Qc.id);
     let enteredQ!: () => void;
     const inQ = new Promise<void>((r) => { enteredQ = r; });

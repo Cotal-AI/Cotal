@@ -12,6 +12,7 @@ import {
   provisionAgentDurables, serverConfig, setupSpaceStreams, standaloneConnectOpts, credsClaims, credsFromJwt,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal, createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();
@@ -31,21 +32,18 @@ const openPort = await pickFreePort(), openServers = `nats://127.0.0.1:${openPor
 const openDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const openBroker = spawn("nats-server", ["-js", "-sd", openDir, "-p", String(openPort), "-a", "127.0.0.1"], { stdio: "ignore" });
 const releaseOpen = teardownOnSignal(openBroker, openDir);
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 const agents: CotalEndpoint[] = [];
 try {
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await wait(50);
-  const provisionerId = newIdentity();
-  const provisionerCreds = await mintCreds(auth, provisionerId, "provisioner");
+  const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
-  provisioner = new CotalEndpoint({
-    space, servers, creds: provisionerCreds, channels: [], consume: false, registerPresence: false,
-    watchPresence: false, card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" },
-  });
+  provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
-  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: provisionerCreds, tls: false }) });
-  const jsm = await jetstreamManager(nc);
   const uid = mintLifecycleUid(), principal = { owner: "local", actor: "worker", lifecycleUid: uid };
+  const inspectCreds = await mintCreds(auth, newIdentity(), "provisioner", { provisionTarget: { ...principal, includeDlv: true } });
+  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: inspectCreds, tls: false }) });
+  const jsm = await jetstreamManager(nc);
   await provisionAgentDurables(provisioner, principal, { subscribe: [], allowSubscribe: [] });
   const exists = async (stream: string, durable: string) =>
     jsm.consumers.info(stream, durable).then(() => true, () => false);

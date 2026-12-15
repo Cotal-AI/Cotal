@@ -188,6 +188,7 @@ import {
 import { makeDeliveryAdminPrincipalOracle } from "../../auth/src/plane-claim.js";
 import { persistRemoteUserEntry } from "../../cli/src/commands/meshes-add.js";
 import { pickFreePort } from "../../auth/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { approveDevice } from "../../auth/smoke/_device-approval.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { loadOrCreateRemoteManagerIdentity, remoteManagerMaintenanceRequest } from "../src/remote-authority.js";
@@ -518,11 +519,7 @@ try {
     store: hostStore, dir: hostDir, space, broker: { server }, owner, actor, scope: [], allowSubscribe: [], allowPublish: [],
     parent: `${owner}.cli`, lifecycleUid,
   });
-  const provisioner = new CotalEndpoint({
-    space, servers: server, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [],
-    consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-    card: { name: "stock-provisioner", kind: "endpoint" },
-  });
+  const provisioner = scopedProvisioner({ space, servers: server, auth });
   await provisioner.start();
   try { await provisionAgentDurables(provisioner, { owner, actor, lifecycleUid }, { subscribe: [], allowSubscribe: [] }); }
   finally { await provisioner.stop(); }

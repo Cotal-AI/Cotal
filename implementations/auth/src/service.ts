@@ -75,7 +75,7 @@ import { resolve } from "node:path";
 import { type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { CotalEndpoint, isDerivedOwner, deprovisionAgent, fenceLifecycleAcl, dlvDurable, dlvStream, dmDurable, dmStream, isChannelFamily, isConcreteChannel, provisionAgentDurables, contractRefToHex, contractStoreContext, fetchContractArtifact, verifyClusterManifest, verifyClusterRoot, admissionMediatorGrants, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, ensureAuthorityStores, epAuthBucket, lifecycleHeadKey, mintCreds, newIdentity, parseEndpointGate, parseLifecycleHead, parseServiceSpec, readRecordLeader, readRunAdmission, readSvcRecordLeader, recordSpecKey, RECORD_KINDS, remoteManagerServePrincipal, retirementFrontierStreams, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, holdIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, DEV_OWNER, principalKey, registerServiceInstance, type EpErrorCode, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
+import { CotalEndpoint, isDerivedOwner, deprovisionAgent, fenceLifecycleAcl, dlvDurable, dlvStream, dmDurable, dmStream, isChannelFamily, isConcreteChannel, provisionAgentDurables, provisionTargetFor, contractRefToHex, contractStoreContext, fetchContractArtifact, verifyClusterManifest, verifyClusterRoot, admissionMediatorGrants, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, ensureAuthorityStores, epAuthBucket, lifecycleHeadKey, mintCreds, newIdentity, parseEndpointGate, parseLifecycleHead, parseServiceSpec, readRecordLeader, readRunAdmission, readSvcRecordLeader, recordSpecKey, RECORD_KINDS, remoteManagerServePrincipal, retirementFrontierStreams, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, holdIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, DEV_OWNER, principalKey, registerServiceInstance, type EpErrorCode, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
 import { displayLabelSealOwed, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { type ManagerAuthorityHolder } from "./platform-control.js";
 import { OwnedConnections, type AuthNativeConnection, type AuthServiceClosed } from "./owned-connections.js";
@@ -960,7 +960,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       servers: server,
       onConnection: (nc) => { conn = nc; onConnection?.(nc, `cotal:chat-provisioner:${space}`); },
       channels: [],
-      creds: await mintCreds(issuerAuth(), identity, "provisioner"),
+      creds: await mintCreds(issuerAuth(), identity, "provisioner", { provisionTarget: provisionTargetFor({ owner, actor, lifecycleUid }, { subscribe: [], allowSubscribe: read }) }),
       card: { id: identity.id, name: "provisioner", role: "provisioner", kind: "endpoint" },
       registerPresence: false,
       watchPresence: false,

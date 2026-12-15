@@ -36,8 +36,9 @@ import { fileURLToPath } from "node:url";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, serverConfig, setupSpaceStreams,
+  createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, serverConfig, setupSpaceStreams,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, createSuite, killAndAwaitExit, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { MeshAgent } from "../src/agent.js";
@@ -236,8 +237,7 @@ async function firstConnect(label: string, agent: MeshAgent, known: () => unknow
 async function runVariant(v: Variant): Promise<void> {
   console.log(`\n${v.name}: window ${v.windowMs / 1000}s`);
   const w = who(v.actor);
-  const provisioner = new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "provisioner"), card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {});
+  const provisioner = scopedProvisioner({ space, servers: SERVERS, auth });
   await provisioner.start();
   await provisionAgentDurables(provisioner, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });
   await provisioner.stop();
@@ -318,8 +318,7 @@ try {
   if (!up) throw new Error(`nats-server did not come up on ${PORT}`);
   await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   const peer = who("peer");
-  const provisioner = new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "provisioner"), card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {});
+  const provisioner = scopedProvisioner({ space, servers: SERVERS, auth });
   await provisioner.start();
   await provisionAgentDurables(provisioner, { owner: peer.owner, actor: peer.actor, lifecycleUid: peer.uid }, { durableMembership: false });
   await provisioner.stop();

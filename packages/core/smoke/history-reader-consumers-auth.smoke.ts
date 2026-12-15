@@ -31,6 +31,7 @@ import { connect, credsAuthenticator, nanos } from "@nats-io/transport-node";
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager, type ConsumerConfig } from "@nats-io/jetstream";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid,
   serverConfig, newIdentity, setupSpaceStreams, seedChannelRegistry, principalKey, DEV_OWNER,
@@ -143,8 +144,8 @@ try {
     servers: SERVERS, space, creds: mgrCreds,
     file: { defaults: { replay: true }, channels: { "team.ops": { replay: true }, general: { replay: true }, ...Object.fromEntries(fanoutChannels.map((c) => [c, { replay: true }])) } },
   });
-  const mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  mgr.on("error", () => {}); await mgr.start(); endpoints.push(mgr);
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
+  await mgr.start();
 
   const start = async (creds: string, name: string, extra: Record<string, unknown> = {}) => {
     const ep = new CotalEndpoint({ space, servers: SERVERS, creds, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name, kind: "endpoint" }, ...extra });

@@ -6,8 +6,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { CotalEndpoint, createSpaceAuth, mintCreds, newIdentity, mintLifecycleUid, provisionAgentDurables, serverConfig, setupSpaceStreams, isReachable, acquireLock, localConsumerClaimPath, dmStream, dmDurable, CONTROL_PROTOCOL_VERSION } from "@cotal-ai/core";
-import { jetstreamManager } from "@nats-io/jetstream";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { scopedProvisioner, withTargetProvisionerJsm } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, teardownOnSignal, freePort, emitSentinel } from "@cotal-ai/smoke-kit";
 import { MeshAgent } from "../src/agent.js";
 import { startControlServer } from "../src/control.js";
@@ -20,7 +19,7 @@ writeFileSync(join(dir,"broker.conf"), serverConfig(auth,[auth],{host:"127.0.0.1
 const broker = spawn("nats-server",["-c",join(dir,"broker.conf")],{stdio:"ignore"});
 const releaseBroker = teardownOnSignal(broker,dir);
 const children: ChildProcess[] = []; const messages: Record<string, unknown>[] = []; let orphan: number | undefined;
-let provisioner: CotalEndpoint | undefined, observer: CotalEndpoint | undefined, writer: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined, observer: CotalEndpoint | undefined, writer: CotalEndpoint | undefined;
 let control: ReturnType<typeof startControlServer> | undefined, contender: ReturnType<typeof startControlServer> | undefined;
 let passed = 0, failed = 0;
 function check(name: string, ok: boolean) { assert.ok(ok,name); console.log(`✓ ${name}`); passed++; }
@@ -31,13 +30,11 @@ function worker(mode:string, file:string){const p=fork(new URL("./_local-custody
 try {
  await awaitBrokerReady(()=>isReachable(servers),{servers,attempts:50,delayMs:100});
  await setupSpaceStreams({space,servers,creds:await mintCreds(auth,newIdentity(),"provisioner")});
- let nc!: NatsConnection;
- provisioner=new CotalEndpoint({space,servers,onConnection:c=>{nc=c;},creds:await mintCreds(auth,newIdentity(),"provisioner"),consume:false,registerPresence:false,watchPresence:false,card:{name:"provisioner",kind:"endpoint"}});await provisioner.start();
+ provisioner=scopedProvisioner({space,servers,auth});await provisioner.start();
  const identity=newIdentity(),uid=mintLifecycleUid(), actor=identity.id;
  const creds=await mintCreds(auth,identity,"agent",{lifecycleUid:uid});
  await provisionAgentDurables(provisioner,{owner:"local",actor,lifecycleUid:uid},{subscribe:[],allowSubscribe:[],durableMembership:false});
- const jsm=await jetstreamManager(nc);
- await jsm.consumers.update(dmStream(space),dmDurable("local",actor,uid),{ack_wait:100_000_000});
+ await withTargetProvisionerJsm({space,servers,auth},{owner:"local",actor,lifecycleUid:uid},(jsm)=>jsm.consumers.update(dmStream(space),dmDurable("local",actor,uid),{ack_wait:100_000_000}));
  const config:AgentConfig={space,servers,id:actor,creds,lifecycleUid:uid,name:"custody",subscribe:[],allowSubscribe:[],allowPublish:[],tls:false,kind:"agent"};
  const file=join(dir,"worker.json"),ready=join(dir,"ready");writeFileSync(file,JSON.stringify({config,ready}));
  const parent=worker("parent",file);await until(()=>existsSync(ready)&&orphan!==undefined);

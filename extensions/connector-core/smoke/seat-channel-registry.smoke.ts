@@ -25,6 +25,7 @@ import {
   serverConfig,
   setupSpaceStreams,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
@@ -88,8 +89,7 @@ try {
     },
   });
 
-  const prov = new CotalEndpoint({ space, servers, creds: provisioner, card: { name: "prov", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
-  prov.on("error", () => {});
+  const prov = scopedProvisioner({ space, servers, auth });
   await prov.start();
   const id = newIdentity();
   const lifecycleUid = mintLifecycleUid();

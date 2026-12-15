@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   createSpaceAuth,
   CotalEndpoint,
@@ -90,7 +91,7 @@ const run = (args: string[]): Promise<{ code: number; stdout: string; stderr: st
     );
   });
 
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 let holder: CotalEndpoint | undefined;
 try {
   let ready = false;
@@ -102,7 +103,7 @@ try {
 
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
-  provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "pending-provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
+  provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
   const provision = async (role: string) => {
     const identity = newIdentity();

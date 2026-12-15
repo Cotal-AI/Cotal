@@ -68,6 +68,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(subcommand)) {
   const { authDir, assertUserAuthInfo, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, findManagedActor, grantActor, grantManagedActor, hashActorToken, loadAuthServiceInfo, loadCalloutAuth, revokeManagedActor, saveIdpSession } = await import("@cotal-ai/auth");
   const { startApprovalAuthority, EMPTY } = await import("../../auth/smoke/_approval-authority.js");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   const { NATIVE_GATEWAY_TOOLS, serveGatewayStdio } = await import("@cotal-ai/connector-core");
   const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
   const { Manager } = await import("../src/manager.js");
@@ -216,10 +217,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(subcommand)) {
 
     authority = await startApprovalAuthority({ home, human });
     childEnv.NODE_EXTRA_CA_CERTS = authority.caFile;
-    const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
-      registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "approval-provisioner", kind: "endpoint" } });
-    provisioner.on("error", () => {});
-    endpoints.push(provisioner);
+    const provisioner = scopedProvisioner({ space, servers, auth });
     await provisioner.start();
     authority.addMesh({ space, server: servers, root, owner, userAuth: assertUserAuthInfo(prepared.publicAuth),
       sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, exchange: `${loadAuthServiceInfo(stateDir)!.publicUrl}/exchange`,

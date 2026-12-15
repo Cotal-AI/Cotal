@@ -40,6 +40,7 @@ import {
   type Delivery,
 } from "./src/index.js";
 import { pickFreePort } from "./smoke/_free-port.js";
+import { scopedProvisioner } from "./smoke/_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // Fresh OS-assigned port per run + await-exit on the broker kill (finally): a FIXED port plus a SIGKILL that
@@ -90,18 +91,7 @@ try {
   // refuses it during start(), before a single check has run.
   const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  const mgr = new CotalEndpoint({
-    space,
-    servers: SERVERS,
-    creds: mgrCreds,
-    card: { name: "mgr", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-    heartbeatMs: 300,
-    ttlMs: 1500,
-  });
-  mgr.on("error", (e: Error) => console.error("  ! mgr", e.message));
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
 
   // The membership reader, on the one profile that may hold both halves of the answer. Started

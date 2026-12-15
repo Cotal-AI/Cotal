@@ -17,7 +17,8 @@ import { connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey
 import { startDeliveryService } from '../../delivery/src/index.js';
 import { jetstream, jetstreamManager, DeliverPolicy } from '@nats-io/jetstream';
 import { dmStream, dmDurable } from '@cotal-ai/core';
-import { dialerFor, standaloneConnectOpts, openDmAddressFence, CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams, provisionAgentDurables } from '@cotal-ai/core';
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
+import { dialerFor, standaloneConnectOpts, openDmAddressFence, mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams, provisionAgentDurables } from '@cotal-ai/core';
 import { deriveOwnerForIdpSubject, grantActor, grantManagedActor, newActorToken, findManagedActor, loadOwnerSecret, startAuthService, type AuthServiceHandle } from '@cotal-ai/auth';
 import { startHostedAuthFixture } from './_hosted-auth-fixture.js';
 import { MeshAgent } from '../../../extensions/connector-core/dist/agent.js';
@@ -43,7 +44,7 @@ const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))
 
 let delivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
 let service: AuthServiceHandle | undefined;
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 const agents: MeshAgent[]=[];
 const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 async function until(f:()=>boolean | Promise<boolean>){for(let i=0;i<100;i++){if(await f())return;await sleep(100)}throw new Error('fixture state timeout')}
@@ -61,7 +62,7 @@ try {
   delivery=await startDeliveryService({context:{accountPublicKey:a.accountPublicKey,lifecycleUid:mintLifecycleUid()},space:a.space,servers:fx.servers,stateDir:a.stateDir,store:a.store,storeIdentity:a.store.identity});
   await until(async()=>(await delivery!.readiness()).state==='ready');
   const auth=service;
-  provisioner=new CotalEndpoint({space:a.space,servers:fx.servers,creds:await mintCreds(a.auth,newIdentity(),'provisioner'),channels:[],registerPresence:false,watchPresence:false,consume:false,card:{name:'provisioner',kind:'endpoint'}});
+  provisioner=scopedProvisioner({space:a.space,servers:fx.servers,auth:a.auth});
   await provisioner.start();
   grantActor(a.stateDir,{owner,actor:'cli',scope:['spawn'],allowSubscribe:[],allowPublish:['events.>']});
   async function prepare(actor:string){const lifecycleUid=mintLifecycleUid();const {actorToken,tokenHash}=newActorToken();grantManagedActor(a.stateDir,{owner,actor,lifecycleUid,scope:[],allowSubscribe:[],allowPublish:[],tokenHash,parent:`${owner}.cli`,custody:{kind:'foreground'}});await provisionAgentDurables(provisioner!,{owner,actor,lifecycleUid});
@@ -89,7 +90,7 @@ try {
   async function issueTarget(name:string){const {actorToken,tokenHash}=newActorToken();const requestId=randomUUID();const body={v:1,label:name,requestId,tokenHash};
     assert.equal((await issueCall('POST',issueUrl,body)).status,202);assert(!directory.requests.get(requestId)?.actor);directory.decide(requestId,{approve:EMPTY});const {status,value}=await issueCall('POST',issueUrl,body);assert.equal(status,201);
     const {actor,lifecycleUid}=value;assert(typeof actor==='string' && /^pa_/.test(actor) && typeof lifecycleUid==='string' && value.owner===owner && value.space===a.space);
-    const nc = await dialerFor(fx.servers)({servers:fx.servers,...standaloneConnectOpts({creds:await mintCreds(a.auth,newIdentity(),'provisioner'),tls:false})});
+    const nc = await dialerFor(fx.servers)({servers:fx.servers,...standaloneConnectOpts({creds:await mintCreds(a.auth,newIdentity(),'provisioner',{provisionTarget:{owner,actor,lifecycleUid}}),tls:false})});
     try {
       const config = (await (await jetstreamManager(nc)).consumers.info(dmStream(a.space), dmDurable(owner, actor, lifecycleUid))).config;
       const firstSequence = config.deliver_policy === DeliverPolicy.All ? 1 : config.opt_start_seq;

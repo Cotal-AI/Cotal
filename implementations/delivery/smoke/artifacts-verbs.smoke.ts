@@ -31,6 +31,7 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND,
@@ -92,10 +93,7 @@ try {
   const provisionerId = newIdentity();
   const provisioner = await mintCreds(auth, provisionerId, "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisioner });
-  const provisionerEp = new CotalEndpoint({ space, servers, creds: provisioner, channels: [], consume: false, registerPresence: false, watchPresence: false,
-    card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
-  provisionerEp.on("error", () => {});
-  endpoints.push(provisionerEp);
+  const provisionerEp = scopedProvisioner({ space, servers, auth });
   await provisionerEp.start();
   const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
   const composition = { injected: true as const };

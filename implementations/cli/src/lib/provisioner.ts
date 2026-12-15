@@ -1,4 +1,4 @@
-import { CotalEndpoint, mintCreds, newIdentity, type SpaceAuth } from "@cotal-ai/core";
+import { CotalEndpoint, mintCreds, newIdentity, type ProvisionTarget, type SpaceAuth } from "@cotal-ai/core";
 
 /** Where a short-lived provisioner connects. `tls` is set only by a caller that already required
  *  TLS on this connection: an omitted requirement is never filled in here. */
@@ -14,12 +14,12 @@ export interface ProvisionerTarget {
  *  or a stop of an endpoint that never started, is discarded: it never replaces `work`'s result
  *  or its error. The endpoint's own error and warning events are swallowed, because the awaited
  *  operation owns the verdict. */
-export async function withProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint) => Promise<T>): Promise<T> {
+export async function withProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint) => Promise<T>, provisionTarget?: ProvisionTarget): Promise<T> {
   const ep = new CotalEndpoint({
     space: target.space,
     servers: target.servers,
     ...(target.tls ? { tls: true } : {}),
-    creds: await mintCreds(target.auth, newIdentity(), "provisioner"),
+    creds: await mintCreds(target.auth, newIdentity(), "provisioner", provisionTarget ? { provisionTarget } : undefined),
     channels: [],
     consume: false,
     registerPresence: false,

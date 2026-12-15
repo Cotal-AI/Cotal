@@ -10,6 +10,7 @@ import {
   CotalEndpoint, chatSubject, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams,
 } from "@cotal-ai/core";
+import { scopedProvisioner, type SmokeScopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { MeshAgent, cotalToolSpecs, fmtItem } from "@cotal-ai/connector-core";
 
@@ -40,7 +41,7 @@ function withSenderClock<T>(offset: number, send: () => T): T {
   try { return send(); } finally { Date.now = now; }
 }
 
-async function wideReader(manager: CotalEndpoint, name: string, subscribe: string[], allowSubscribe = [">"]) {
+async function wideReader(manager: SmokeScopedProvisioner, name: string, subscribe: string[], allowSubscribe = [">"]) {
   const id = newIdentity();
   const lifecycleUid = mintLifecycleUid();
   const creds = await provisionAgent(manager, auth, id, { subscribe, allowSubscribe, lifecycleUid });
@@ -66,7 +67,7 @@ async function seedWideReplay(publisher: CotalEndpoint) {
   }
 }
 
-async function checkWideReplay(manager: CotalEndpoint, publisher: CotalEndpoint, livePublisher: CotalEndpoint) {
+async function checkWideReplay(manager: SmokeScopedProvisioner, publisher: CotalEndpoint, livePublisher: CotalEndpoint) {
   const agent = await wideReader(manager, "wide-reader", [">", "replay.wide.>", channel]);
   const began = performance.now();
   const rssBefore = Math.max(process.memoryUsage.rss(), process.resourceUsage().maxRSS * 1024);
@@ -137,7 +138,7 @@ async function checkWideReplayReconnect(agent: MeshAgent, publisher: CotalEndpoi
   console.log("PASS wide replay reconnect: a fresh stored copy stays automatic");
 }
 
-async function checkOverlappingWindows(manager: CotalEndpoint, publisher: CotalEndpoint, creds: string) {
+async function checkOverlappingWindows(manager: SmokeScopedProvisioner, publisher: CotalEndpoint, creds: string) {
   const overlap = "replay.policy.a.b", sideA = "replay.policy.a.c", sideB = "replay.policy.c.b", outside = "replay.policy.c.c";
   const filters = ["replay.policy.*.b", "replay.policy.a.*", overlap];
   const agent = await wideReader(manager, "replay-windows", filters, filters);
@@ -157,7 +158,7 @@ async function checkOverlappingWindows(manager: CotalEndpoint, publisher: CotalE
   await agent.stop();
 }
 
-async function checkInterruptedReplay(manager: CotalEndpoint, publisher: CotalEndpoint) {
+async function checkInterruptedReplay(manager: SmokeScopedProvisioner, publisher: CotalEndpoint) {
   const count = 3_000;
   const family = "replay.retry.>";
   const expected: string[] = [];
@@ -253,7 +254,7 @@ async function checkInterruptedReplay(manager: CotalEndpoint, publisher: CotalEn
 }
 
 async function checkPendingJoin(
-  manager: CotalEndpoint, publisher: CotalEndpoint, action: "rebuild" | "stop" | "leave",
+  manager: SmokeScopedProvisioner, publisher: CotalEndpoint, action: "rebuild" | "stop" | "leave",
 ) {
   const channel = `replay.control.${action}`;
   const agent = await wideReader(manager, `join-${action}`, []);
@@ -339,7 +340,7 @@ function holdJoinRebuild(agent: MeshAgent, failedDial?: Error, afterConfirm?: ()
 }
 
 async function checkJoinDuringRebuild(
-  manager: CotalEndpoint, publisher: CotalEndpoint, variant: "inflight" | "failed-dial" | "retained",
+  manager: SmokeScopedProvisioner, publisher: CotalEndpoint, variant: "inflight" | "failed-dial" | "retained",
 ) {
   const channel = `replay.control.${variant}`;
   const retained: string[] = [];
@@ -387,7 +388,7 @@ async function checkJoinDuringRebuild(
   return undefined;
 }
 
-async function checkJoinRecoveryDeadline(manager: CotalEndpoint) {
+async function checkJoinRecoveryDeadline(manager: SmokeScopedProvisioner) {
   const channel = "replay.control.inflight";
   const agent = await wideReader(manager, "join-deadline", []);
   await agent.start();
@@ -418,11 +419,7 @@ try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   const creds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds });
-  const manager = new CotalEndpoint({
-    space, servers, creds, channels: [], consume: false, watchPresence: false, registerPresence: false,
-    card: { name: "provisioner", kind: "endpoint" },
-  });
-  endpoints.push(manager);
+  const manager = scopedProvisioner({ space, servers, auth });
   await manager.start();
   const delivery = new CotalEndpoint({
     space, servers, creds: await mintCreds(auth, newIdentity(), "delivery"),

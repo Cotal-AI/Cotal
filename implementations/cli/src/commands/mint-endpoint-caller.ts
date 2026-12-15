@@ -3,7 +3,7 @@ import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   CotalEndpoint, DEV_OWNER, acquireLock, credsClaims, identityFromCreds, mintCreds,
-  mintLifecycleUid, newIdentity, provisionAgent, resolveService, writeSecretFileCreateOnly,
+  mintLifecycleUid, newIdentity, provisionAgent, provisionTargetFor, resolveService, writeSecretFileCreateOnly,
   type EpCapability, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
@@ -98,7 +98,7 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     // start() and provisionAgent may affect broker state. The original intent is already durable;
     // any failure from here retains it and never issues another identity automatically.
     submitted = true;
-    provisioner = new CotalEndpoint({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "endpoint-caller-provisioner", role: "provisioner", kind: "endpoint" } });
+    provisioner = new CotalEndpoint({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, creds: await mintCreds(auth, newIdentity(), "provisioner", { provisionTarget: provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid }, { capabilities: [], allowSubscribe: channels, subscribe: channels }) }), channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "endpoint-caller-provisioner", role: "provisioner", kind: "endpoint" } });
     provisioner.on("error", () => {});
     await provisioner.start();
     const creds = await provisionAgent(provisioner, auth, identity, { lifecycleUid, capabilities: [], endpointCapabilities: scope.capabilities, allowSubscribe: channels, allowPublish: channels, subscribe: channels, ...(values["expires-in"] === undefined ? {} : { expiresInSeconds: Number(values["expires-in"]) }) });

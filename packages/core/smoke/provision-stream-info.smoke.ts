@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   isReachable,
   createSpaceAuth,
@@ -35,7 +36,6 @@ import {
   provisionAgent,
   mintLifecycleUid,
   jwtFromCreds,
-  CotalEndpoint,
   dmStream,
   dlvStream,
   taskStream,
@@ -118,11 +118,7 @@ try {
   conns.push(provNc);
   await ensureContractStore(await jetstreamManager(provNc), space);
 
-  const prov = new CotalEndpoint({
-    space, servers: SERVERS, creds: provCreds,
-    card: { id: provId.id, name: "prov", kind: "endpoint" },
-    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-  });
+  const prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
 
   const boardId = newIdentity();

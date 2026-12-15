@@ -36,13 +36,14 @@ async function main(): Promise<void> {
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
   const {
-    CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, remoteManagerActors, remoteManagerRegistrationProof, serverConfig, setupSpaceStreams,
+    createSpaceAuth, isReachable, mintCreds, newIdentity, remoteManagerActors, remoteManagerRegistrationProof, serverConfig, setupSpaceStreams,
     standaloneConnectOpts,
   } = await import("@cotal-ai/core");
   const { connect } = await import("@nats-io/transport-node");
   const { assertUserAuthInfo, authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, findManagedActor, grantActor, grantManagedActor, loadAuthServiceInfo, loadCalloutAuth, revokeManagedActor, saveIdpSession } = await import("@cotal-ai/auth");
   const { startApprovalAuthority, EMPTY } = await import("../../auth/smoke/_approval-authority.js");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   const { NATIVE_GATEWAY_TOOLS, serveGatewayStdio } = await import("@cotal-ai/connector-core");
   const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
   const { Manager } = await import("../src/manager.js");
@@ -80,7 +81,7 @@ async function main(): Promise<void> {
   let personalConnection: import("@cotal-ai/connector-core").GatewayConnection | undefined;
   let served: { close(): Promise<void> } | undefined;
   let authority: Awaited<ReturnType<typeof startApprovalAuthority>> | undefined;
-  let provisioner: InstanceType<typeof CotalEndpoint> | undefined;
+  let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
   let idpServer: ReturnType<typeof createServer> | undefined;
   try {
     // A real IdP issues the human session the stock authority verifies; nothing is guessed.
@@ -182,9 +183,7 @@ async function main(): Promise<void> {
     check("a real participant Manager with run hosting is registered through the stock auth service", authChild.exitCode === null);
 
     authority = await startApprovalAuthority({ home, human: signup.token });
-    provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
-      registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "approval-provisioner", kind: "endpoint" } });
-    provisioner.on("error", () => {});
+    provisioner = scopedProvisioner({ space, servers, auth });
     await provisioner.start();
     authority.addMesh({ space, server: servers, root: hostRoot, owner, userAuth: assertUserAuthInfo(prepared.publicAuth),
       sentinelCreds: (await loadCalloutAuth(hostStore, space))!.sentinelCreds, exchange: `${info.publicUrl}/exchange`,

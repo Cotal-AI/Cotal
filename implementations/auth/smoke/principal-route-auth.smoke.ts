@@ -43,6 +43,7 @@ import { connect, credsAuthenticator, headers, PermissionViolationError, tokenAu
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { createUser, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   AGENT_CLUSTER, AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_PROMPT_DIGEST_DETAIL, AGENT_PROMPT_STATE_DETAIL, CotalEndpoint, EpEnvelopeError, ContractInvalidError, EP_REQUEST_SIZE,
   agentClusterArtifacts, agentPromptDigest, buildClusterDocument, canonicalJson, compileContract, createSpaceAuth, epPrincipalGrantRows, requestSizeFrom,
@@ -322,7 +323,7 @@ try {
   }
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provisionerCreds });
-  const provisioner = own(new CotalEndpoint({ space, servers: SERVERS, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false }), "provisioner");
+  const provisioner = scopedProvisioner({ space, servers: SERVERS, auth });
   await provisioner.start();
   // The agents that register presence prove their lifecycle with their own DM durable.
   for (const w of [W.coder, W.legacy, W.cycler]) await provisionAgentDurables(provisioner, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });

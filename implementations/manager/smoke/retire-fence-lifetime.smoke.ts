@@ -34,6 +34,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   commitMember, CotalEndpoint, createSpaceAuth, deprovisionAgent, DEV_OWNER, liveKvEntries, memberKey, mintCreds, mintLifecycleUid, newIdentity, openAclRegistry,
   openMembersRegistry, parseMemberKey, principalKey, provisionAgent, readAcl, readMember, setupSpaceStreams, type ControlReply, type DeprovisionResourceAccounting, type Identity,
@@ -74,9 +75,7 @@ try {
   daemon = await boot();
   manager = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot });
   await manager.start();
-  const prov = new CotalEndpoint({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), card: { name: "prov", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false });
-  endpoints.push(prov);
-  prov.on("error", () => {});
+  const prov = scopedProvisioner({ space, servers: broker.servers, auth });
   await prov.start();
   const writerId = newIdentity();
   writer = await connect({ servers: broker.servers, inboxPrefix: `_INBOX_${writerId.id}`, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auth, writerId, "delivery"))) });

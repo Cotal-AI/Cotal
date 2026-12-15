@@ -21,6 +21,7 @@ import {
   serverConfig,
   setupSpaceStreams,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal, createSuite } from "@cotal-ai/smoke-kit";
 import { configFromEnv } from "../src/config.js";
 import { MeshAgent } from "../src/agent.js";
@@ -55,7 +56,7 @@ writeFileSync(configPath, serverConfig(auth, [auth], {
 }));
 const server = spawn("nats-server", ["-D", "-c", configPath], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(server, dir);
-let manager: CotalEndpoint | undefined;
+let manager: ReturnType<typeof scopedProvisioner> | undefined;
 let agent: MeshAgent | undefined;
 let staticAgent: MeshAgent | undefined;
 
@@ -70,17 +71,7 @@ try {
 
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
-  manager = new CotalEndpoint({
-    space,
-    servers,
-    creds: provisionerCreds,
-    card: { name: "provisioner", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-    watchChannels: false,
-  });
-  manager.on("error", () => {});
+  manager = scopedProvisioner({ space, servers, auth });
   await manager.start();
 
   const identity = newIdentity();

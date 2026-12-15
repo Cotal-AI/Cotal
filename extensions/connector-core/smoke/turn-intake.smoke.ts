@@ -27,7 +27,6 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  CotalEndpoint,
   createSpaceAuth,
   delegatedSeatCommand,
   mintCreds,
@@ -42,6 +41,7 @@ import {
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import { assertEphemeralBroker, scrubAmbientBrokerEnv } from "../../../packages/core/smoke/_ephemeral-only.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import * as connectorCoreRoot from "../src/index.js";
 import { MeshAgent } from "../src/agent.js";
 import { TURN_PULL_RETRY_MS } from "../src/turn-poll.js";
@@ -525,7 +525,7 @@ for (const status of ["blocked", "handoff"] as const) {
     realClearInterval(id);
   }) as typeof clearInterval;
 
-  let provEp: CotalEndpoint | undefined;
+  let provEp: ReturnType<typeof scopedProvisioner> | undefined;
   let unpinnedAgent: MeshAgent | undefined;
   let pinnedAgent: MeshAgent | undefined;
   let delegatedAgent: MeshAgent | undefined;
@@ -539,16 +539,7 @@ for (const status of ["blocked", "handoff"] as const) {
 
     const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ servers, space, creds: provCreds });
-    provEp = new CotalEndpoint({
-      space,
-      servers,
-      creds: provCreds,
-      card: { name: "prov", kind: "agent" },
-      registerPresence: false,
-      watchPresence: false,
-      watchChannels: false,
-      consume: false,
-    });
+    provEp = scopedProvisioner({ space, servers, auth });
     await provEp.start();
 
     const owner = `u_${"a".repeat(26)}`;

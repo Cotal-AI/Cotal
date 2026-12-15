@@ -39,6 +39,7 @@ const { CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid
   await import("@cotal-ai/core");
 type CotalMessage = import("@cotal-ai/core").CotalMessage;
 const { authDir, recordMesh, saveSpaceAuth } = await import("@cotal-ai/workspace");
+const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
 const { BadRequest, BrokerRefused, POSTER_STOPPED, POST_OFF_CREDS, POST_OFF_EXPIRED, sendAsOperator } = await import("../src/web.js");
 type OperatorPoster = import("../src/web.js").OperatorPoster;
 
@@ -251,10 +252,8 @@ try {
   await setupSpaceStreams({ servers: STATIC, space: SPACE, creds: provisionerCreds });
   await seedChannelRegistry({ servers: STATIC, space: SPACE, creds: provisionerCreds, file: { channels: { review: {} } } });
   recordMesh({ space: SPACE, server: STATIC, root, mode: "auth", ts: new Date().toISOString() });
-  const provisioner = new CotalEndpoint({ space: SPACE, servers: STATIC, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {});
+  const provisioner = scopedProvisioner({ space: SPACE, servers: STATIC, auth });
   await provisioner.start();
-  endpoints.push(provisioner);
   const botIdentity = newIdentity();
   const botUid = mintLifecycleUid();
   const botCreds = await provisionAgent(provisioner, auth, botIdentity, { lifecycleUid: botUid, subscribe: ["review"], allowSubscribe: ["review"] });

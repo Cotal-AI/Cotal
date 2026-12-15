@@ -28,6 +28,7 @@ import {
   newIdentity,
   setupSpaceStreams,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import type { InboxItem } from "../src/agent.js";
@@ -70,16 +71,7 @@ try {
     creds: mgrCreds,
     file: { defaults: { replay: false }, channels: { "open-ch": { replay: true }, "quiet-ch": { replay: false } } },
   });
-  const mgr = new CotalEndpoint({
-    space,
-    servers,
-    creds: mgrCreds,
-    card: { name: "mgr", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-  });
-  mgr.on("error", () => {});
+  const mgr = scopedProvisioner({ space, servers, auth });
   await mgr.start();
 
   const ottoId = newIdentity();

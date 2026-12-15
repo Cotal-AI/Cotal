@@ -55,6 +55,7 @@ import {
 import { killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -133,21 +134,7 @@ const mintProvisionerCreds = () => mintCreds(auth, newIdentity(), "provisioner")
 
 // Keep a one-shot credential only for the operation that needs it, not the duration of the suite.
 async function provisionPeer(identity: Identity, opts: ProvisionOpts): Promise<string> {
-  const endpoint = new CotalEndpoint({
-    space,
-    servers,
-    creds: await mintProvisionerCreds(),
-    card: { name: "send-provisioner", kind: "endpoint" },
-    consume: false,
-    watchPresence: false,
-    registerPresence: false,
-  });
-  try {
-    await endpoint.start();
-    return await provisionAgent(endpoint, auth, identity, opts);
-  } finally {
-    await endpoint.stop();
-  }
+  return await provisionAgent(scopedProvisioner({ space, servers, auth }), auth, identity, opts);
 }
 
 let bob: CotalEndpoint | undefined;

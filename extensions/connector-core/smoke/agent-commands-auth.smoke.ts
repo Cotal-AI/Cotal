@@ -51,6 +51,7 @@ import {
   newIdentity, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
   type CommandEntry, type CommandState, type CommandTarget, type EndpointReply, type EpPrincipal, type Presence, type SetModelOutput,
 } from "@cotal-ai/core";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver, type ValidatedUserToken } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { openAgentEndpoint, type AgentEndpoint } from "../src/agent-endpoint.js";
@@ -257,8 +258,7 @@ try {
   }
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provisionerCreds });
-  const provisioner = new CotalEndpoint({ space, servers: SERVERS, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  provisioner.on("error", () => {});
+  const provisioner = scopedProvisioner({ space, servers: SERVERS, auth });
   stops.push(() => provisioner.stop());
   await provisioner.start();
   for (const w of [W.withDispatcher, W.noDispatcher, W.byHand, W.sibling, W.meshWithDispatcher, W.meshNoDispatcher, W.meshServed, W.meshEarly, W.meshStopping, W.reopened])

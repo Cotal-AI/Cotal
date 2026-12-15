@@ -33,6 +33,7 @@ import {
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService, type AuthServiceHandle } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 
 const EXPECTED_CELLS = 11;
 const { check, finish, passed, failed } = createSuite();
@@ -72,10 +73,8 @@ const conns: NatsConnection[] = [];
 try {
   const provCreds = await mintCreds(a.auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: provCreds });
-  const prov = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  prov.on("error", () => {});
+  const prov = scopedProvisioner({ space: a.space, servers: fx.servers, auth: a.auth });
   await prov.start();
-  endpoints.push(prov);
   for (const [owner, row] of [[ownerA, rowA], [ownerB, rowB]] as const)
     await provisionAgentDurables(prov, { owner, actor: row.actor, lifecycleUid: row.lifecycleUid! }, { subscribe: ["general"], allowSubscribe: ["general"] });
   service = await startAuthService({

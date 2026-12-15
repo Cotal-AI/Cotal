@@ -48,6 +48,7 @@ import type { HandlerCtx } from "../dist/service.js";
 import { pickFreePort } from "./_free-port.js";
 import { runSpawnDnsFixture } from "./_stalled-spawn-dns.js";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { matchesMainPermissions } from "../../../packages/core/smoke/_off-channel-main.js";
 
 const { check, finish } = createSuite();
@@ -485,8 +486,8 @@ try {
   raws.push(routingNc);
   readPluginChannelState = pluginChannelStateResolver(await jetstreamManager(routingNc, { checkAPI: false }), space);
   await seedChannelRegistry({ servers: SERVERS, space, creds: mgrCreds, file: { defaults: { replay: true }, channels: { general: { replay: true, deliveryClass: "live" } } } });
-  const mgr = new CotalEndpoint({ space, servers: SERVERS, creds: mgrCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  mgr.on("error", () => {}); await mgr.start(); endpoints.push(mgr);
+  const mgr = scopedProvisioner({ space, servers: SERVERS, auth });
+  await mgr.start();
   const pId = newIdentity(), uidP = mintLifecycleUid();
   const pCreds = await provisionAgent(mgr, auth, pId, { allowSubscribe: ["general"], allowPublish: ["general"], subscribe: [], lifecycleUid: uidP });
   const poster = new CotalEndpoint({ space, servers: SERVERS, creds: pCreds, lifecycleUid: uidP, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { id: pId.id, name: "poster", kind: "agent" } });

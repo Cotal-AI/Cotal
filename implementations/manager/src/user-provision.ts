@@ -2,9 +2,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
   DEFAULT_SERVER, MANAGED_HANDOFF_KIND, assertLifecycleToken, canonicalJson, parsePrincipalKey, principalKey,
-  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures,
+  provisionAgentDurables, provisionTargetFor, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures,
   type CleanupFailure, type CotalEndpoint, type EpCaller, type EpErrorCode, type EpErrorDetail,
-  type ManagedLifecycleHandoff, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult,
+  type ManagedLifecycleHandoff, type ProvisionTarget, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult,
   type UserAuthLaunch,
 } from "@cotal-ai/core";
 import {
@@ -80,7 +80,7 @@ export interface UserAgentRefusal {
 export interface UserProvisionDeps {
   runHosting(): Pick<RunHosting, "runAdmission"> | undefined;
   deprovision(target: TeardownTarget): Promise<void>;
-  withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T>;
+  withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>, provisionTarget?: ProvisionTarget): Promise<T>;
   shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void>;
   bearerEntryArgv(): string[];
 }
@@ -91,7 +91,7 @@ export function userProvisionDeps(m: Manager): UserProvisionDeps {
   return {
     runHosting: () => m["runHosting"],
     deprovision: (target) => m["deprovision"](target),
-    withProvisioner: (fn) => m["withProvisioner"](fn),
+    withProvisioner: (fn, provisionTarget) => m["withProvisioner"](fn, provisionTarget),
     shredUserSecrets: (failures, family) => m["shredUserSecrets"](failures, family),
     bearerEntryArgv,
   };
@@ -189,6 +189,11 @@ export class UserProvision {
       // ledger row's recorded lifecycleUid — the same value provisioned here).
       await this.deps.withProvisioner((prov) =>
         provisionAgentDurables(prov, { owner, actor: name, lifecycleUid: opts.lifecycleUid }, {
+          subscribe: opts.subscribe,
+          allowSubscribe: opts.allowSubscribe,
+          role: opts.role,
+        }),
+        provisionTargetFor({ owner, actor: name, lifecycleUid: opts.lifecycleUid }, {
           subscribe: opts.subscribe,
           allowSubscribe: opts.allowSubscribe,
           role: opts.role,

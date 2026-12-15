@@ -21,6 +21,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -72,7 +73,7 @@ const releaseBroker = teardownOnSignal(srv, dir);
 // Built outside try so finally can tear them down even if a mid-scenario assertion throws.
 let alice: CotalEndpoint | undefined;
 let bob: CotalEndpoint | undefined;
-let mgr: CotalEndpoint | undefined;
+let mgr: ReturnType<typeof scopedProvisioner> | undefined;
 let server: ReturnType<typeof startControlServer> | undefined;
 
 try {
@@ -89,17 +90,7 @@ try {
   // Privileged setup (manager profile: allow-all) — provisions the peers, exactly as a launcher would.
   const mgrCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: mgrCreds });
-  mgr = new CotalEndpoint({
-    space,
-    servers: SERVERS,
-    creds: mgrCreds,
-    card: { name: "mgr", kind: "endpoint" },
-    consume: false,
-    registerPresence: false,
-    watchPresence: false,
-    heartbeatMs: 300,
-    ttlMs: 1500,
-  });
+  mgr = scopedProvisioner({ space, servers: SERVERS, auth });
   await mgr.start();
 
   const aliceId = newIdentity();

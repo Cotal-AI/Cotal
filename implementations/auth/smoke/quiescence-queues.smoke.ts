@@ -24,7 +24,9 @@ const open = async (profile: "provisioner" | "delivery" | "agent" | "space-quies
 };
 try {
   await setupSpaceStreams({ servers: fx.servers, space, creds: await mintCreds(account.auth, newIdentity(), "provisioner") });
-  const writer = await jetstreamManager(await open("provisioner"));
+  const writer = await jetstreamManager(await open("provisioner", {
+    provisionTarget: { owner: "local", actor: "taskqueue", lifecycleUid: mintLifecycleUid(), taskRoles: ["worker"] },
+  }));
   const delivery = await open("delivery");
   const infra = await jetstreamManager(delivery);
   const js = jetstream(await open("agent", { principal: { owner: "local", actor: "worker" }, role: "worker", lifecycleUid: mintLifecycleUid() }));

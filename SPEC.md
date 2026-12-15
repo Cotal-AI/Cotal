@@ -9465,6 +9465,30 @@ single-function profiles, each granting only the verbs its function needs and no
   native connection identity through the configured system account's import, with replies on
   its existing scoped inbox. It holds no arbitrary-user/account query or system credential;
   the response is not a permission ceiling, lifecycle or authorization to apply changes.
+
+  A `provisioner` credential is minted either for no target or for one target. A target is one
+  agent instance `(owner, actor, lifecycleUid)` and its optional `TASK` role(s). On the wire,
+  the target determines its literal durable names (`dm_<owner>-<actor>-<uid>`, optional
+  `dlv_<owner>-<actor>-<uid>`, optional `svc_<role>`) and filters
+  (`cotal.<space>.inst.<owner>.<actor>.>`, `cotal.<space>.dlv.<owner>.<actor>.<uid>`,
+  `cotal.<space>.svc.<role>.>`). Minted for no target, the credential carries no `DM`, `DLV`,
+  or `TASK` consumer row; its other rows do not depend on the target.
+  Minted for one target, it adds `$JS.API.CONSUMER.CREATE.<stream>.<durable>.<filter>` and
+  `$JS.API.CONSUMER.INFO.<stream>.<durable>` rows pinned to that target's literal durable names
+  and filters. No stream-wide or durable-name wildcard and no filterless
+  `CONSUMER.DURABLE.CREATE` row is emitted. The only wildcard in those rows is the trailing
+  `.>` token of the target's own filter on `DM` and `TASK`. An inspection-only `DLV` credential
+  keeps the rows a no-target credential carries and adds only that target's
+  `$JS.API.CONSUMER.INFO.<DLV>.<dlvDurable>` row, with no `DM`, `DLV`, or `TASK`
+  `CONSUMER.CREATE` row and no `DM` or `TASK` `CONSUMER.INFO` row. No other profile carries
+  target-pinned `DM`, `DLV`, or `TASK` consumer-provisioning rows.
+
+  Residual: until a brand-new pinned pull durable exists on the broker, a targeted create
+  request body can supply a push `deliver_subject` for that single pinned `(durable, filter)`
+  tuple. Because `svc_<role>` is role-shared, a targeted provisioner for a role can create that
+  role's durable for any agent of the role. Once created as a pull durable, a broker meeting
+  the `nats-server >= 2.12` floor (§13.12) refuses recreating it with a different config or
+  updating it to push-based.
 - `deprovisioner`: target-pinned teardown of ONE retired lifecycle's footprint, minted per
   teardown with the target's `(principal, lifecycleUid)` in every exact-name grant; it can
   delete only lifecycle-keyed names, so it structurally cannot reach a same-name successor

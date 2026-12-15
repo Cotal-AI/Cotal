@@ -57,6 +57,7 @@ import {
 } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -182,7 +183,7 @@ function slowProxy(target: number, fixed = false): Promise<SlowProxy> {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => { proxy.port = (server.address() as { port: number }).port; resolve(proxy); }));
 }
 
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 let proxy: SlowProxy | undefined;
 let far: SlowProxy | undefined;
 const endpoints: CotalEndpoint[] = [];
@@ -190,7 +191,7 @@ try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner", { expiresInSeconds: 3600 });
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
-  provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "history-slow-provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
+  provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
   const agentCreds = async () => {
     const identity = newIdentity();

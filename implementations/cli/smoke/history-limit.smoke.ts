@@ -45,6 +45,7 @@ import {
 import { createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { clean, nodePty } from "./_console-pty.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
@@ -172,7 +173,7 @@ function terminal(args: string[], cwd = roots.auth) {
 const PROMPT = "Change the history limits of";
 
 const endpoints: CotalEndpoint[] = [];
-let provisioner: CotalEndpoint | undefined;
+let provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 try {
   for (const s of [servers, openServers]) {
     let ready = false;
@@ -307,11 +308,7 @@ try {
 
   // Posts for the prompt: one sender over the coming count on #general, one under it.
   const agent = async (name: string) => {
-    provisioner ??= await (async () => {
-      const ep = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "limit-provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
-      await ep.start();
-      return ep;
-    })();
+    provisioner ??= scopedProvisioner({ space, servers, auth });
     const identity = newIdentity();
     const lifecycleUid = mintLifecycleUid();
     const creds = await provisionAgent(provisioner, auth, identity, { lifecycleUid, subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] });

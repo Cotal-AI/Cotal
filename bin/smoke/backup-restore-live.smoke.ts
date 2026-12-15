@@ -121,8 +121,13 @@ async function disconnectedMcpInbox(root: string, env: NodeJS.ProcessEnv, server
   }
 }
 
-async function withDmManager<T>(server: string, auth: SpaceAuth | undefined, read: (jsm: JetStreamManager) => Promise<T>): Promise<T> {
-  const creds = auth && await mintCreds(auth, newIdentity(), "provisioner");
+async function withDmManager<T>(
+  server: string,
+  auth: SpaceAuth | undefined,
+  provisionTarget: NonNullable<Parameters<typeof mintCreds>[3]>["provisionTarget"],
+  read: (jsm: JetStreamManager) => Promise<T>,
+): Promise<T> {
+  const creds = auth && await mintCreds(auth, newIdentity(), "provisioner", { provisionTarget });
   const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
   try {
     return await read(await jetstreamManager(nc));
@@ -132,7 +137,9 @@ async function withDmManager<T>(server: string, auth: SpaceAuth | undefined, rea
 }
 
 async function assertRestoredDm(server: string, checkpoint: PersistentConsumerCheckpoint, auth?: SpaceAuth): Promise<void> {
-  const { config } = await withDmManager(server, auth, (jsm) => jsm.consumers.info(checkpoint.stream, checkpoint.name));
+  const m = checkpoint.name.match(/^dm_([^-]+)-([^-]+)-([^-]+)$/);
+  const target = m ? { owner: m[1]!, actor: m[2]!, lifecycleUid: m[3]! } : undefined;
+  const { config } = await withDmManager(server, auth, target, (jsm) => jsm.consumers.info(checkpoint.stream, checkpoint.name));
   assert.equal(config.inactive_threshold, auth ? undefined : 600_000_000_000, "the restored DM inbox has the space's expiry policy");
   assert.equal(config.deliver_policy, DeliverPolicy.StartSequence);
   assert.equal(config.opt_start_seq, Math.max(checkpoint.ackFloorStreamSequence + 1, checkpoint.creationLowerBound, checkpoint.streamState.first_seq || 1));
@@ -141,7 +148,13 @@ async function assertRestoredDm(server: string, checkpoint: PersistentConsumerCh
 async function seedAuthenticatedDm(root: string, server: string, space: string): Promise<{ auth: SpaceAuth; name: string }> {
   const auth = loadSoleSpaceAuth(authDir(root));
   assert.ok(auth);
-  const inbox = await withDmManager(server, auth, (jsm) => jsm.consumers.add(dmStream(space), dmDurableConfig(space, "local", "reader", mintLifecycleUid())));
+  const uid = mintLifecycleUid();
+  const inbox = await withDmManager(
+    server,
+    auth,
+    { owner: "local", actor: "reader", lifecycleUid: uid },
+    (jsm) => jsm.consumers.add(dmStream(space), dmDurableConfig(space, "local", "reader", uid)),
+  );
   return { auth, name: inbox.name };
 }
 

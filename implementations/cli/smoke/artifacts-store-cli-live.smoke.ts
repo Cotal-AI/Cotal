@@ -20,6 +20,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, confirmAttach, fetchArtifact, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
 } from "@cotal-ai/core";
@@ -116,9 +117,7 @@ try {
   const channel = "work.cli";
   const agent = async (actor: string) => {
     const uid = mintLifecycleUid();
-    const provId = newIdentity();
-    const prov = new CotalEndpoint({ space, servers: server, creds: await mintCreds(auth, provId, "provisioner"), channels: [], consume: false, registerPresence: false, watchPresence: false, card: { id: provId.id, name: "prov", role: "provisioner", kind: "agent" } });
-    prov.on("error", () => {}); await prov.start(); endpoints.push(prov);
+    const prov = scopedProvisioner({ space, servers: server, auth });
     await provisionAgentDurables(prov, { owner: DEV_OWNER, actor, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
     const id = newIdentity();
     const creds = await mintCreds(auth, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });

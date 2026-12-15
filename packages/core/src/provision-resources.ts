@@ -1,6 +1,6 @@
 import { assertValidChannel, resolveReadAcl, principalKey, assertLifecycleToken } from "./subjects.js";
 import { type Identity } from "./identity.js";
-import type { MintOpts, SpaceAuth } from "./provision-jwt.js";
+import type { MintOpts, ProvisionTarget, SpaceAuth } from "./provision-jwt.js";
 import { mintCreds, principalOf } from "./provision-jwt.js";
 import { taskRoles } from "./provision-permissions.js";
 
@@ -73,6 +73,26 @@ export async function provisionAgent(
     opts,
   );
   return mintCreds(auth, identity, "agent", { ...opts, allowSubscribe });
+}
+
+/** Derive the single-target {@link ProvisionTarget} matching the durables {@link provisionAgentDurables}
+ *  will pre-create for `pr` under `opts`, so the minted grant set and created durables stay aligned. */
+export function provisionTargetFor(
+  pr: { owner: string; actor: string; lifecycleUid: string },
+  opts: ProvisionOpts = {},
+): ProvisionTarget {
+  const uid = assertLifecycleToken(pr.lifecycleUid);
+  const subscribe = opts.subscribe ?? [];
+  for (const ch of [...subscribe, ...(opts.allowSubscribe ?? [])]) assertValidChannel(ch);
+  const allowSubscribe = resolveReadAcl(subscribe, opts.allowSubscribe, opts.pluginChannelsEnabled);
+  const roles = taskRoles(opts.role, opts.capabilities);
+  return {
+    owner: pr.owner,
+    actor: pr.actor,
+    lifecycleUid: uid,
+    ...(allowSubscribe.length > 0 ? { includeDlv: true } : {}),
+    ...(roles.length > 0 ? { taskRoles: roles } : {}),
+  };
 }
 
 /** The DURABLE half of agent onboarding, principal-keyed and credential-agnostic: pre-create the

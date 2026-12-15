@@ -22,6 +22,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { scopedProvisioner } from "./_scoped-provisioner.js";
 import {
   CotalEndpoint,
   isReachable,
@@ -116,10 +117,10 @@ try {
       heartbeatMs: 300,
       ttlMs: 1500,
     });
-  const prov = mkEndpoint("prov", provCreds); // provisioner: onboards agents (DurableProvisioner)
+  const prov = scopedProvisioner({ space, servers: SERVERS, auth }); // provisioner: onboards agents (DurableProvisioner)
   const poster = mkEndpoint("poster", await mintCreds(auth, newIdentity(), "operator")); // posts chat as itself
   const sup = mkEndpoint("sup", await mintCreds(auth, newIdentity(), "supervisor")); // serves control (Phase 2)
-  for (const [ep, nm] of [[prov, "prov"], [poster, "poster"], [sup, "sup"]] as const)
+  for (const [ep, nm] of [[poster, "poster"], [sup, "sup"]] as const)
     ep.on("error", (e: Error) => console.error(`  ! ${nm}`, e.message));
   await prov.start();
   await poster.start();

@@ -21,8 +21,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
-  CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgent,
+  createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgent,
   serverConfig, setupSpaceStreams, type SpaceAuth,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -73,8 +74,7 @@ const stopBroker = async () => {
 const startJoin = async (auth: SpaceAuth, name: string) => {
   const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provCreds });
-  const prov = new CotalEndpoint({ space, servers: SERVERS, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  prov.on("error", () => {});
+  const prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
   const uid = mintLifecycleUid();
   const creds = await provisionAgent(prov, auth, newIdentity(), { subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"], durableMembership: false, lifecycleUid: uid });

@@ -15,7 +15,6 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
-  CotalEndpoint,
   DEV_OWNER,
   DmDurableMissingError,
   createSpaceAuth,
@@ -31,6 +30,7 @@ import {
   setupSpaceStreams,
   standaloneConnectOpts,
 } from "../../../packages/core/dist/index.js";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
@@ -75,8 +75,7 @@ try {
   const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provCreds });
   await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: false } } });
-  const mgr = new CotalEndpoint({ space, servers, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  mgr.on("error", () => {});
+  const mgr = scopedProvisioner({ space, servers, auth });
   await mgr.start();
   stops.push(() => mgr.stop());
   const ident = newIdentity();

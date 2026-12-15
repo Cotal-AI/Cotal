@@ -35,7 +35,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   mkdirSync(otherRoot);
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
-  const { CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
+  const { createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   const { authDir, assertUserAuthInfo, saveSpaceAuth, setCurrent, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
   const { saveIdpSession } = await import("../src/login.js");
@@ -81,7 +82,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   let explicitBroker: Child | undefined;
   let authService: Child | undefined;
   let explicitAuthService: Child | undefined;
-  const provisioners: InstanceType<typeof CotalEndpoint>[] = [];
+  const provisioners: ReturnType<typeof scopedProvisioner>[] = [];
   let releaseBroker: (() => void) | undefined;
   let releaseExplicitBroker: (() => void) | undefined;
   const gateways: Child[] = [];
@@ -185,9 +186,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     const userAuth = assertUserAuthInfo(prepared.publicAuth);
     const explicitUserAuth = assertUserAuthInfo(explicitPrepared.publicAuth);
     const provisionerFor = async (space: string, spaceAuth: typeof auth, spaceServers: string) => {
-      const provisioner = new CotalEndpoint({ space, servers: spaceServers, creds: await mintCreds(spaceAuth, newIdentity(), "provisioner"), channels: [], consume: false,
-        registerPresence: false, watchPresence: false, watchChannels: false, card: { name: `${space}-provisioner`, kind: "endpoint" } });
-      provisioner.on("error", () => {});
+      const provisioner = scopedProvisioner({ space, servers: spaceServers, auth: spaceAuth });
       provisioners.push(provisioner);
       await provisioner.start();
       return provisioner;

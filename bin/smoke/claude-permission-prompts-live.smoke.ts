@@ -46,6 +46,7 @@ import { join, resolve } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { SignJWT, exportJWK, generateKeyPair, type CryptoKey } from "jose";
+import { scopedProvisioner } from "../../packages/core/smoke/_scoped-provisioner.js";
 import {
   AGENT_ENDPOINT, CotalEndpoint, createSpaceAuth, epPrincipalRequestSubject, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, provisionAgentDurables, serverConfig, setupSpaceStreams,
@@ -185,12 +186,10 @@ for (let i = 0; i < 50 && !(await isReachable(SERVERS)); i++) await wait(200);
 await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
 /** Provision a seat's durables with a provisioner credential of its own: the credential is short-lived. */
 async function provision(w: Who): Promise<void> {
-  const ep = new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "provisioner"), card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
-  ep.on("error", () => {});
-  ep.on("warning", () => {});
+  const ep = scopedProvisioner({ space, servers: SERVERS, auth });
   await ep.start();
   try {
-    await provisionAgentDurables(ep as never, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });
+    await provisionAgentDurables(ep, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });
   } finally {
     await ep.stop();
   }

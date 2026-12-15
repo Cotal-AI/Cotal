@@ -34,6 +34,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   const { saveIdpSession } = await import("../src/login.js");
   const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
   const { pickFreePort } = await import("./_free-port.js");
@@ -106,10 +107,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     check("a mesh whose authority this machine holds opens no identity and saves no request", readdirSync(join(home, "app-identities")).length === 0);
 
     // The same mesh signed in through its HTTPS authority, where a person approves each connection.
-    const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
-      registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
-    endpoints.push(provisioner);
-    provisioner.on("error", () => {});
+    const provisioner = scopedProvisioner({ space, servers, auth });
     await provisioner.start();
     authority.addMesh({ space, server: servers, root, owner, selection: true, userAuth: assertUserAuthInfo(prepared.publicAuth),
       sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,

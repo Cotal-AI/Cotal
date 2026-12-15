@@ -82,6 +82,7 @@ if (process.argv[2] === "child-renewal") {
   if (!registry.all("conversation-sign-out").some((h) => h.name === conversationSignOut.name)) registry.register(conversationSignOut);
   const { pickFreePort } = await import("./_free-port.js");
   const { EMPTY, startApprovalAuthority } = await import("./_approval-authority.js");
+  const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
   type Child = import("node:child_process").ChildProcess;
   type Shutdown = NodeJS.Signals | "stdin";
   type Reply = { result?: { content: Array<{ text: string }>; isError?: boolean }; error?: unknown };
@@ -501,12 +502,7 @@ if (process.argv[2] === "child-renewal") {
     owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space });
     grantActor(stateDir, { owner, actor: "cli", scope: restartMatrix ? ["spawn", "run", "role:default"] : ["spawn"],
       allowSubscribe: restartMatrix ? ["team.>"] : [], allowPublish: [`events.${owner}.>`, ...(restartMatrix ? ["team.>"] : [])], label: "isolated fixture operator" });
-    // A restart group can outlast the normal five-minute provisioning window on a slow runner.
-    const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner", restartMatrix ? { expiresInSeconds: 900 } : undefined);
-    const provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, channels: [], consume: false,
-      registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
-    provisioner.on("error", () => {});
-    endpoints.push(provisioner);
+    const provisioner = scopedProvisioner({ space, servers, auth });
     await provisioner.start();
     const stockAuth = process.env.NATIVE_RESTART_STOCK_AUTH;
     authService = spawn(stockAuth ?? process.execPath, [...(stockAuth ? [] : [...process.execArgv, import.meta.filename]), "auth-service", "--space", space, "--server", servers,

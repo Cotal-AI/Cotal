@@ -20,7 +20,7 @@ for (const [key, value] of Object.entries({ HOME: join(dir, "home"), XDG_CONFIG_
   mkdirSync(value, { recursive: true, mode: 0o700 });
 }
 const {
-  CotalEndpoint, DEV_OWNER, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds,
+  DEV_OWNER, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds,
   mintLifecycleUid, newIdentity, standaloneConnectOpts, registry, isReachable, provisionAgent,
   resolveService, invokeCommand,
 } = await import("@cotal-ai/core");
@@ -30,6 +30,7 @@ const { askManager, control, locateSeat } = await import("@cotal-ai/workspace/co
 const { attachSeat } = await import("@cotal-ai/workspace/attach");
 const { Manager } = await import("../dist/index.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
+const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../../..");
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -69,7 +70,7 @@ let release: (() => void) | undefined;
 let m1: InstanceType<typeof Manager> | undefined;
 let m2: InstanceType<typeof Manager> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
-let prov: InstanceType<typeof CotalEndpoint> | undefined;
+let prov: ReturnType<typeof scopedProvisioner> | undefined;
 const callers: InstanceType<typeof MeshAgent>[] = [];
 const connections: NatsConnection[] = [];
 let checks = 0;
@@ -94,7 +95,7 @@ try {
   const iid1 = (m1 as unknown as Priv).managerInstanceId;
   const iid2 = (m2 as unknown as Priv).managerInstanceId;
   check("two distinct shipped managers serve one static-auth space", iid1 !== iid2);
-  prov = new CotalEndpoint({ space, servers, creds: provisioner, card: { name: "provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
+  prov = scopedProvisioner({ space, servers, auth });
   await prov.start();
   const caller = async (granted: boolean, name = granted ? "granted" : "ordinary", managerInstanceId?: string) => {
     const identity = newIdentity(), uid = mintLifecycleUid();

@@ -20,13 +20,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connect, credsAuthenticator } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
 import {
   CotalEndpoint, DEV_OWNER, createSpaceAuth, dlvDurable, dlvStream, isReachable, mintCreds,
   mintLifecycleUid, newIdentity, principalKey, provisionAgent, serverConfig, setupSpaceStreams,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { scopedProvisioner, withTargetProvisionerJsm } from "../../../packages/core/smoke/_scoped-provisioner.js";
 
 // The joining subprocess must not inherit a managed session's mesh identity from whatever runs
 // this suite; it gets only the private home set below.
@@ -56,7 +55,7 @@ writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: 
 const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(srv, dir);
 
-let prov: CotalEndpoint | undefined, daemon: CotalEndpoint | undefined, sender: CotalEndpoint | undefined, joinProc: ChildProcess | undefined;
+let prov: ReturnType<typeof scopedProvisioner> | undefined, daemon: CotalEndpoint | undefined, sender: CotalEndpoint | undefined, joinProc: ChildProcess | undefined;
 let out = "";
 // ANSI styling is stripped so a line is matched on what an operator reads.
 const lines = (text: string) => out.replace(/\x1b\[[0-9;]*m/g, "").split("\n").filter((l) => l.endsWith(`: ${text}`));
@@ -67,11 +66,9 @@ const waitFor = async (cond: () => boolean | Promise<boolean>, ms: number) => {
 
 try {
   if (!(await waitFor(() => isReachable(SERVERS), 10_000))) throw new Error(`auth nats-server did not come up on ${PORT}`);
-  const provId = newIdentity();
-  const provCreds = await mintCreds(auth, provId, "provisioner");
+  const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVERS, space, creds: provCreds });
-  prov = new CotalEndpoint({ space, servers: SERVERS, creds: provCreds, channels: [], consume: false, watchPresence: false, registerPresence: false, card: { name: "prov", role: "manager", kind: "endpoint" } });
-  prov.on("error", () => {});
+  prov = scopedProvisioner({ space, servers: SERVERS, auth });
   await prov.start();
   daemon = new CotalEndpoint({ space, servers: SERVERS, creds: await mintCreds(auth, newIdentity(), "delivery"), channels: [], consume: false, watchPresence: true, registerPresence: false, card: { name: "delivery", role: "delivery", kind: "endpoint" } });
   daemon.on("error", () => {});
@@ -116,18 +113,18 @@ try {
   await waitFor(() => lines("after-join").length > 0 && lines("direct").length > 0, 10_000);
 
   // Both copies have reached the join once the backstop's copy is acked; only then is a count final.
-  const nc = await connect({ servers: SERVERS, inboxPrefix: `_INBOX_${provId.id}`, authenticator: credsAuthenticator(new TextEncoder().encode(provCreds)) });
-  try {
-    const jsm = await jetstreamManager(nc);
-    const durable = dlvDurable(DEV_OWNER, stub.id, uid);
-    const acked = await waitFor(async () => {
-      const info = await jsm.consumers.info(dlvStream(space), durable);
-      return info.delivered.consumer_seq >= 1 && info.num_ack_pending === 0;
-    }, 10_000);
-    check("the backstop delivered its copy and the join acked it", acked);
-  } finally {
-    await nc.close();
-  }
+  await withTargetProvisionerJsm(
+    { servers: SERVERS, space, auth },
+    { owner: DEV_OWNER, actor: stub.id, lifecycleUid: uid, includeDlv: true, consumerInfoOnly: true },
+    async (jsm) => {
+      const durable = dlvDurable(DEV_OWNER, stub.id, uid);
+      const acked = await waitFor(async () => {
+        const info = await jsm.consumers.info(dlvStream(space), durable);
+        return info.delivered.consumer_seq >= 1 && info.num_ack_pending === 0;
+      }, 10_000);
+      check("the backstop delivered its copy and the join acked it", acked);
+    },
+  );
   await wait(500);
 
   check("a post made after the backstop is active prints once", lines("after-join").length === 1, out);

@@ -1,6 +1,6 @@
 import { drainAndClose } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
-import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows } from "@cotal-ai/core";
+import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialerFor, DeprovisionError, addDeprovisionAccounting, type DeprovisionResourceAccounting, mintCreds, type IssuedStore, mintLifecycleUid, managedRetirementOpId, newIdentity, principalKey, provisionAgent, provisionTargetFor, grantOverreach, withIssuerSession, issuedPermitsPattern, epPrincipalServeGrantRows, type ProvisionTarget } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
 import type { RuntimeReference } from "@cotal-ai/core";
 import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
@@ -67,7 +67,7 @@ export interface ManagedStaticLifecycleDeps {
   reapOrphanSeat: (a: { name: string; runtime?: RuntimeReference }) => Promise<void>;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
   readerRemedy: (owner: string, channel: string) => string;
-  withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>) => Promise<T>;
+  withProvisioner: <T>(fn: (prov: CotalEndpoint) => Promise<T>, provisionTarget?: ProvisionTarget) => Promise<T>;
   beginLifecycle: (resumeOperation?: boolean) => (() => void) | undefined;
   maintenanceError: () => string;
   withRetirementSlot: <T>(run: () => Promise<T>) => Promise<T>;
@@ -97,7 +97,7 @@ export function managedStaticLifecycleDeps(m: Manager): ManagedStaticLifecycleDe
     reapOrphanSeat: (a) => m["reapOrphanSeat"](a),
     withLifecycleExecutor: (pin, fn) => m["withLifecycleExecutor"](pin, fn),
     readerRemedy: (owner, channel) => m["readerRemedy"](owner, channel),
-    withProvisioner: (fn) => m["withProvisioner"](fn),
+    withProvisioner: (fn, provisionTarget) => m["withProvisioner"](fn, provisionTarget),
     beginLifecycle: (resumeOperation) => m["beginLifecycle"](resumeOperation),
     maintenanceError: () => m["maintenanceError"](),
     withRetirementSlot: (run) => m["withRetirementSlot"](run),
@@ -313,6 +313,7 @@ export class ManagedStaticLifecycle {
       );
       const creds = await this.deps.withProvisioner((prov) =>
         provisionAgent(prov, this.auth!, identity, { subscribe: lists.subscribe, allowSubscribe: lists.allowSubscribe, allowPublish: lists.allowPublish, lifecycleUid, expiresAt: exp }),
+        provisionTargetFor({ owner: DEV_OWNER, actor: identity.id, lifecycleUid }, { subscribe: lists.subscribe, allowSubscribe: lists.allowSubscribe }),
       );
       // The same credential id the issuance path derives, so a re-sent identical credential maps to
       // the same row.

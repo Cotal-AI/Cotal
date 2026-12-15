@@ -18,6 +18,7 @@ const workspace = await import("@cotal-ai/workspace");
 const { MeshAgent, cotalToolSpecs, parseToolArgs } = await import("@cotal-ai/connector-core");
 const { Manager } = await import("../dist/index.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
+const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
 const here = dirname(fileURLToPath(import.meta.url)), repo = resolve(here, "../../..");
 const connector: Connector = {
   kind: "connector", name: "static-helper-seat", requires: ["node"],
@@ -45,7 +46,7 @@ const root = (tag: string) => {
 writeFileSync(join(dir, "server.conf"), core.serverConfig(auth, [auth], { transport: { kind: "plaintext" }, host: "127.0.0.1", port, storeDir: join(dir, "js") }));
 let broker: ReturnType<typeof spawn> | undefined, release: (() => void) | undefined;
 let manager: InstanceType<typeof Manager> | undefined, sibling: InstanceType<typeof Manager> | undefined;
-let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined, provisioner: InstanceType<typeof core.CotalEndpoint> | undefined;
+let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined, provisioner: ReturnType<typeof scopedProvisioner> | undefined;
 const callers: InstanceType<typeof MeshAgent>[] = [];
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 type ToolResult = { isError?: boolean; text: string; structured?: { status?: string } };
@@ -82,7 +83,7 @@ try {
   await manager.start();
   const iid = (manager as unknown as { managerInstanceId: string }).managerInstanceId;
   const live = (m: InstanceType<typeof Manager>, name: string) => (m as unknown as { agents: Map<string, unknown> }).agents.has(name);
-  provisioner = new core.CotalEndpoint({ space, servers, creds: provCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false });
+  provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
   const caller = async (name: string, endpoints: EpCapability[], issued = false) => {
     const identity = core.newIdentity(), uid = core.mintLifecycleUid();

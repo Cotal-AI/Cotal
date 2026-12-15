@@ -38,6 +38,7 @@ const {
 } = await import("@cotal-ai/workspace");
 const { meshes } = await import("../src/commands/meshes.js");
 const { bootBroker } = await import("../../manager/smoke/_boot-broker.js");
+const { scopedProvisioner } = await import("../../../packages/core/smoke/_scoped-provisioner.js");
 
 let pass = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -123,10 +124,7 @@ try {
   // ── (ii) an agent on the joining machine is an ordinary first-class peer ─────────────────────
   const boxIdent = newIdentity();
   const joinIdent = newIdentity();
-  const supervisor = new CotalEndpoint({
-    space: SPACE, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner"),
-    card: { name: "prov", kind: "endpoint" }, consume: false, watchPresence: false, registerPresence: false,
-  });
+  const supervisor = scopedProvisioner({ space: SPACE, servers: broker.servers, auth });
   await supervisor.start();
   cleanup.push(() => supervisor.stop());
 

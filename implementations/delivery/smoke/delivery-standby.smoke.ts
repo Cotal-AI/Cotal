@@ -34,6 +34,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   CotalEndpoint, CONTROL_DELIVERY, DEV_OWNER, LEASE_TTL_MS, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, credsClaims, deliveryLeaseHolderFor, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
@@ -169,9 +170,7 @@ async function traffic() {
   const copies = new Map<string, number>();
   const errors: string[] = [];
   const note = (e: Error) => { errors.push(e.message.slice(0, 300)); };
-  const prov = new CotalEndpoint({ space: SPACE, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "sby-prov", role: "manager", kind: "endpoint" } });
-  prov.on("error", note);
-  endpoints.push(prov);
+  const prov = scopedProvisioner({ space: SPACE, servers, auth });
   await prov.start();
   const members: CotalEndpoint[] = [];
   try {

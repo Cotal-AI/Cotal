@@ -53,6 +53,7 @@ import tls from "node:tls";
 import { parseArgs } from "node:util";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
+import { scopedProvisioner } from "../../../packages/core/smoke/_scoped-provisioner.js";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, CONTROL_DELIVERY, artifactBucket, confirmAttach, fetchArtifact, objectStoreStream, provisionAgentDurables, putArtifact, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, deliveryLeaseHolderFor, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
@@ -225,9 +226,7 @@ async function inspector(i: number, profile: "delivery" | "supervisor" | "admin"
 async function joinForMembershipFeed(i: number): Promise<string> {
   const space = names[i]!, auth = auths[i]!, identity = newIdentity(), lifecycleUid = mintLifecycleUid();
   const channel = "general";
-  const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "feed-prov", kind: "endpoint" } });
-  provisioner.on("error", () => {});
-  endpoints.push(provisioner);
+  const provisioner = scopedProvisioner({ space, servers, auth });
   await provisioner.start();
   const creds = await provisionAgent(provisioner, auth, identity, { subscribe: [channel], allowSubscribe: [channel], lifecycleUid });
   await provisioner.stop();
@@ -617,8 +616,8 @@ async function suite(): Promise<void> {
     const artifactAgent = async (i: number, actor: string) => {
       const channel = "work.serve";
       const uid = mintLifecycleUid();
-      const prov = new CotalEndpoint({ space: names[i]!, servers, creds: await mintCreds(auths[i]!, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "serve-prov", kind: "endpoint" } });
-      prov.on("error", () => {}); await prov.start(); endpoints.push(prov);
+      const prov = scopedProvisioner({ space: names[i]!, servers, auth: auths[i]! });
+      await prov.start();
       await provisionAgentDurables(prov, { owner: DEV_OWNER, actor, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
       const id = newIdentity();
       const creds = await mintCreds(auths[i]!, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
@@ -775,10 +774,7 @@ async function traffic(i: number, count: number) {
   const note = (e: Error) => { errors++; if (firstErrors.length < 3) firstErrors.push(e.message.slice(0, 500)); };
   const received = VERIFY_DELIVERY ? Array.from({ length: count }, () => new Map<string, number>()) : undefined;
   const coverage = () => received?.map((ids, k) => deliveryCoverage(k === 0 ? [] : postedIds, ids));
-  const prov = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "msd-prov", role: "manager", kind: "endpoint" } });
-  prov.on("error", note);
-  prov.on("warning", note);
-  endpoints.push(prov);
+  const prov = scopedProvisioner({ space, servers, auth });
   await prov.start();
   const members: CotalEndpoint[] = [];
   try {
