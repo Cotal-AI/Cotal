@@ -7,118 +7,52 @@ audience: "operators"
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-Create a consistent offline backup while the mesh is stopped.
-Use the [backup and restore reference](cli-backups.mdx#backups) for the complete artifact and recovery contract.
+## Create an offline backup [#offline-backup]
 
-<Callout type="warn" title="Controller stacks cannot be preserved">
+<Callout type="warn" title="Controller stacks need a host-level backup">
 
-A root with `.cotal/stack-controller.json` cannot be preserved in this release.
-Preservation, backup, and restore refuse before any effect on that controller-owned stack.
-Plain `cotal down` and `cotal up` retain its store, channels, and history.
+If the project has `.cotal/stack-controller.json` or is prepared for its first controller start, the built-in preservation and backup flow is unavailable. Stop any running stack through its normal supervisor or the [scoped stop procedure](run-a-mesh.mdx#stop-the-stack). Use your deployment's backup procedure to copy the project, the recorded broker store, and the Cotal home together. Keep signing keys and credentials private and test recovery in isolation.
 
 </Callout>
 
-## Create an offline backup [#offline-backup]
+For a supported legacy stack, use its exact project folder. If you stopped it with plain `cotal down`, start it again with `cotal up` before preserving it.
 
-Run these commands from the supported mesh's project folder:
-
-1. Stop and preserve the whole stack:
-
-   ```bash
-   cotal down --preserve-state
-   ```
-
-   A refused cut leaves the mesh running and unfenced. Follow the refusal's remedy, then retry preservation.
-   The cut needs a running stack, so a stack a plain `cotal down` stopped is started with `cotal up` first.
-
-2. Once the stack is preserved and stopped, create the artifact:
+1. Run `cotal down --preserve-state`. Wait for the preserved cut to be ready and the listener to be down. If the stop refuses or is interrupted, follow its reported remedy and check `cotal status` before proceeding. Keep the maintenance records.
+2. Choose a new destination under an existing private directory, outside the project and broker store. Keep the stack stopped while you create and verify the backup:
 
    ```bash
-   cotal backup create ./space-backup
+   cotal backup create /path/to/private-backups/workbench
+   cotal backup verify /path/to/private-backups/workbench
    ```
 
-   This creates a full backup by default. Keep the stack down throughout the backup.
-
-3. Verify the artifact's files and manifest digests:
-
-   ```bash
-   cotal backup verify ./space-backup
-   ```
+Creation uses the store recorded in the cut, including a custom store. An explicit `--store-dir` must match that store. Verification checks the artifact's files, sizes, and hashes. Test a restore separately before relying on it.
 
 ![Terminal output of cotal down --preserve-state, cotal backup create, and cotal backup verify showing the preserved cut, artifact manifest SHA-256, and verified stream snapshots](../assets/backup-create-verify.webp)
 
-Backup does not stop or restart the mesh for you. It reads an isolated copy rather than opening the original store.
-The artifact contains no credentials or trust secrets.
-Keep the original trust material through your deployment's protected backup procedure.
-
-If you use a custom JetStream store, pass the same `--store-dir` to preservation and backup.
-A cap set with `cotal up --max-file-store <bytes>` is recorded in the preserved state and rendered again on resume.
-Changing that cap needs a broker restart because nats-server reads it at startup and refuses a reload that changes it.
+A full backup saves channel settings, message history, and durable consumer checkpoints. It also saves workflow runs on static-auth and open meshes. Keep the artifact private: it can contain tool inputs and results. Back up trust material separately. The artifact excludes credentials, signing keys, presence, and attachment bytes. Current backups use `cotal-space-backup/v4`, which older releases cannot read. See [Artifact contents](cli-backups.mdx#artifact-contents) for the full inventory.
 
 ### Resume the unchanged source
 
-To resume without restoring an artifact, run:
-
-```bash
-cotal up --detach
-```
-
-The preserved cut records each retained seat's chat frontier.
-A resumed seat catches up from that position instead of replaying all its channels.
-
-A full static-auth or open backup also retains workflow runs. Checkpoints and timers return after a full restore within the same trust boundary.
+Run `cotal up` from the same project to reopen the recorded store. Retained seats catch up from their saved positions. If you are preparing for an upgrade, leave the stack stopped until the release-specific steps say to start it.
 
 ## Restore the preserved state [#restore-the-preserved-state]
 
-Restore before the normal broker listener opens:
+From the original project, with a ready preserved cut and the listener stopped, run:
 
 ```bash
-cotal up --restore ./space-backup --detach
+cotal backup restore /path/to/private-backups/workbench
 ```
 
-On a legacy root, restore keeps the JetStream file storage cap recorded in the preserved state.
-To use a different cap, pass `--max-file-store <bytes>` to `cotal up --restore`.
+A full restore requires the same space and matching trust. On a user-auth mesh, sign in as the operator whose `cli` actor has the current `admin` grant. After a system account rotation, use an artifact taken under the new trust state. If the recorded source store is missing, read [Restore commitment](cli-backups.mdx#restore-commitment) before giving disaster restore consent. Restore starts the stack with the preserved settings. To change the store cap when restoring, see [`up --restore`](cli-backups.mdx#manager-finalization).
 
-A full restore requires the same space and the current local trust continuity.
-It validates the complete space trust bundle before staging or changing the preserved store.
-That commitment includes the validated operator, system, and data-account root chain, plus the static or user-auth authority state.
-
-A successful full restore recreates conservative consumer checkpoints bound to the snapshot's stream sequences.
-A fresh consumer may report a zero acknowledgement floor; its recorded replay start still applies.
-Retained agents resume under their original principals.
-A role request that a holder had taken and not yet acked when the backup was made is on its queue again, even if that holder finished it afterwards.
-The broker delivers it again at delivery count 1, as it redelivers any unacked request, so any holder of the role may take it and do the work again.
-On an authenticated mesh its sender reads it as waiting until that take ([SPEC §8.1](../SPEC.md#81-anycast-request-status)).
-In every auth mode, including open mode, maintenance uses isolated, operation-specific logins.
-Ordinary agent credentials cannot enter that listener.
+Check the [restore receipt](cli-backups.mdx#restore-receipts) for streams restored or recreated empty, then check component health and confirm that the expected agents rejoin. A request unacknowledged at backup time can run again, even if it finished after the backup. Keep the previous store until you have checked what was left out, including newer history, workflow progress, or another account's data.
 
 ### Restore only the registry
 
-`registry` is the only partial selection.
-Create it with `backup create ... --only registry` and restore it with `up --restore ... --restore-only registry`.
-
-A registry-only restore creates the canonical empty infrastructure but leaves retained agents stopped.
-Their DM, delivery, task, and ACL state is outside this selection.
+Add `--only registry` to `cotal backup create` for a registry-only artifact. Add the same flag to `cotal backup restore` to restore only the registry from a full artifact. Channel settings return. Message history, workflow runs, and agent delivery and access state do not, and retained agents stay stopped.
 
 ### Handle an interrupted attempt
 
-An interrupted ordinary resume retries its durable attempt after the previous listener has stopped.
-Restore re-entry adopts a surviving normal listener only when all recorded ownership evidence matches:
+Run `cotal status` and follow its next step for the recorded attempt. If a create or restore still has a live owner, wait for it to finish. If status points to `cotal backup recover <attempt-id>`, use the exact attempt ID. If it points to `cotal up`, run it from the same project to continue the existing resume or restore. See [Manager finalization](cli-backups.mdx#manager-finalization) for the ownership and commit checks on re-entry.
 
-- The attempt nonce and NATS server name.
-- The process owner and endpoint.
-- The target-store identity and its fsynced proof.
-
-A provably dead, uncommitted owner is retired under lock and replaced by a fresh attempt-bound listener.
-A foreign occupied listener or an ambiguous owner is never adopted.
-
-During the manager commit, retained cleanup stays suppressed.
-The CLI durably records its attempt-bound 64-hex token in `manager-committed` or `resume-committed` before `finalizeResume` can release that suppression.
-A newly launched manager receives the token through a protected one-read file, identified by its path and digest, never on the command line.
-
-A retry from a committed state goes directly to finalization with that exact token.
-If finalization fails, the committed gate and retained cleanup suppression remain in place.
-Missing commit evidence, interrupted finalization, a live recorded endpoint despite missing pidfiles, or ambiguous ownership proof refuses recovery.
-
-Do not erase the journal or start another listener to bypass that refusal.
-Follow the [backup recovery reference](cli-backups.mdx#backups) for artifact validation, fallback, disaster consent, and degraded recovery.
+Keep the original store, any fallback, and the maintenance journal until recovery is settled. Do not start a second listener or remove the journal to bypass an ownership refusal.
