@@ -528,7 +528,10 @@ for (const order of ["inspection-first", "list-first"] as const) {
         }
         a.node<HTMLButtonElement>("view-connection").click(); await a.advance(1_000);
         check(`${order} ${says}`, a, 0, () => {
-          if (says === "service") assert.notEqual(a.card().title, UNKNOWN_OWNER, "an accepted supported list leaves no unknown-owner prompt");
+          if (says === "service") {
+            assert.equal(a.card().title, "This computer is connected", "an accepted supported list leaves no unknown-owner prompt");
+            assert.equal(a.card().recover, null);
+          }
           else assert.equal(a.card().title, UNKNOWN_OWNER, "a list still saying another copy keeps the prompt");
           assert.deepEqual(a.ops().filter(op => op === "repair-plan" || MUTATIONS.includes(op)), []);
         });
