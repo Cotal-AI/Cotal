@@ -207,17 +207,18 @@ test("an unchanged plain list keeps the notice while the failure still stands", 
   } finally { a.dom.window.close(); }
 }));
 
-for (const [label, next, manage] of [
+const retirements: [string, AgentApp[], string][] = [
   ["a list that says Jcode is now installed", [opencode, { ...jcode, state: "installed", version: "1.0.0", missing: [] }, third], "local"],
   ["a list without Jcode", [opencode, third], "local"],
   ["a list with another package under Jcode's name", [opencode, { ...jcode, package: "jcode-next" }, third], "local"],
   ["a list the panel may only read", [opencode, jcode, third], "other-copy"],
-] as const) {
+];
+for (const [label, next, manage] of retirements) {
   test(`${label} retires the notice`, reported(async () => {
     const a = await noticeOnOpenCode();
     try {
       a.manage(manage);
-      await accepted(a, [...next]);
+      await accepted(a, next);
       assert.deepEqual(a.notices(), [], "the notice goes");
     } finally { a.dom.window.close(); }
   }));
