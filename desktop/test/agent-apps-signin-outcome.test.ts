@@ -112,9 +112,9 @@ for (const c of CASES) for (const where of c.red ? ["list", "detail"] as const :
       const shown = a.read(c.app.name, where);
       if (where === "list") assert.match(shown.status, c.status, "the row keeps its status");
       assert.equal(shown.action ?? "", c.action, "and its action");
-      assert.deepEqual(a.requests.filter(request => request !== "agent-apps"), [
-        ...(c.press.startsWith("Install") ? [`agent-app-install:${c.app.name}`] : []), `agent-app-sign-in:${c.app.name}`,
-      ], "no request beyond the action itself");
+      assert.deepEqual(a.requests, [
+        "agent-apps", ...(c.press.startsWith("Install") ? [`agent-app-install:${c.app.name}`] : []), `agent-app-sign-in:${c.app.name}`,
+      ], "one list read, then the action itself, and nothing more");
     } finally { a.dom.window.close(); }
   }));
 }
