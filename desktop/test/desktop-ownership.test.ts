@@ -144,3 +144,76 @@ test("control: a plain read that answers settles once, and an unreadable one doe
   await refresh();
   assert.equal(settles, 2);
 });
+
+// Fix in Connection's unknown-owner prompt goes when a later ownership read answers validly, so the reader says when a current read
+// answers with this copy, no record, or another copy, even when the warning does not flip; a failed, unreadable or superseded read
+// says nothing. A press while a read is out waits on that read: `latest` starts no read and settles as that read does.
+type Answering = { latest?: () => Promise<void> };
+const notRecorded = { ownership: { state: "not-recorded" } };
+/** The reader with its fourth argument, told when a current read answers validly; called this way so the file builds before it exists. */
+const answeringReader = desktopOwnershipReader as unknown as (read: () => Promise<Record<string, unknown>>, changed: () => void, settled: () => void,
+  answered: () => void) => ReturnType<typeof desktopOwnershipReader>;
+
+test("every current valid answer is reported, also when the warning does not flip, and an unreadable or failed one is not", async () => {
+  let answer: Record<string, unknown> | Error = malformed;
+  let answers = 0, changes = 0;
+  const read = async () => { if (answer instanceof Error) throw answer; return answer; };
+  const refresh = answeringReader(read, () => { changes++; }, () => {}, () => { answers++; });
+  await refresh();
+  assert.equal(answers, 0, "an unreadable answer is not an answer");
+  answer = new Error("rejected");
+  await refresh();
+  assert.equal(answers, 0, "a failed read is not an answer");
+  answer = same;
+  await refresh();
+  assert.equal(refresh.anotherInstallation(), false);
+  assert.deepEqual([answers, changes], [1, 1], "unknown, then this copy: reported");
+  answer = malformed;
+  await (refresh as typeof refresh & Inspecting).inspect!();
+  answer = notRecorded;
+  await (refresh as typeof refresh & Inspecting).inspect!();
+  assert.deepEqual([answers, changes], [2, 1], "unknown, then no record, with the warning already false: reported without a flip");
+  answer = another;
+  await refresh();
+  assert.deepEqual([answers, changes], [3, 2], "another copy: reported");
+});
+
+test("a superseded read reports nothing, and only the current one does", async () => {
+  let resolveOlder!: (answer: Record<string, unknown>) => void;
+  const answers: Promise<Record<string, unknown>>[] = [new Promise(resolve => { resolveOlder = resolve; }), Promise.resolve(same)];
+  let reported = 0;
+  const refresh = answeringReader(() => answers.shift()!, () => {}, () => {}, () => { reported++; });
+  const older = refresh();
+  await refresh();
+  assert.equal(reported, 1, "the current read reported");
+  resolveOlder(another);
+  await older;
+  assert.equal(reported, 1, "the superseded read reported nothing");
+  assert.equal(refresh.anotherInstallation(), false);
+});
+
+test("latest waits on the read that is out, starts none, and that read settles as it would without it", async () => {
+  let resolveStartup!: (answer: Record<string, unknown>) => void;
+  let reads = 0, settles = 0;
+  const refresh = desktopOwnershipReader(() => { reads++; return new Promise(resolve => { resolveStartup = resolve; }); }, () => {}, () => { settles++; });
+  const reader = refresh as typeof refresh & Inspecting & Answering;
+  assert.equal(typeof reader.latest, "function", "the reader can wait on the read that is out");
+  const startup = refresh();
+  let done = false;
+  const waited = reader.latest!().then(() => { done = true; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual([reads, done], [1, false], "no second read, and the wait is still on the read that is out");
+  resolveStartup(malformed);
+  await startup; await waited;
+  assert.deepEqual([reads, settles, done], [1, 1, true], "one read, settled once by its own follow-up");
+  assert.equal(reader.unknown!(), true, "the waited read's unreadable answer is what the press then reads");
+});
+
+test("latest with no read out returns at once and starts none", async () => {
+  let reads = 0;
+  const refresh = desktopOwnershipReader(async () => { reads++; return same; }, () => {});
+  const reader = refresh as typeof refresh & Answering;
+  assert.equal(typeof reader.latest, "function", "the reader can wait on the read that is out");
+  await reader.latest!();
+  assert.equal(reads, 0);
+});
