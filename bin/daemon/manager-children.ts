@@ -57,7 +57,8 @@ export class GenerationRefusalError extends Error {
   }
 }
 
-export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; runId?: string };
+/** `knowsGate` is parsed from the child's own inspect answer and never sent: a boolean `effectInFlight` there is how a child shows it knows the gate operations. */
+export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; knowsGate?: true; runId?: string };
 type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
   generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "arm-workflow-gate" | "hold-service" | "release-custody" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
@@ -92,7 +93,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
         const runId = typeof frame.runId === "string" && /^run-[a-f0-9]{32}$/.test(frame.runId) ? frame.runId : undefined;
         if (op === "inspect") {
           if (seats === undefined || typeof frame.ok !== "boolean") { finish(new Error("hosted Manager did not confirm its seat count")); return; }
-          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), runId };
+          work = { seats, workflowsActive: !frame.ok, ...(frame.effectInFlight === true ? { workflowEffectInFlight: true } : {}), ...(typeof frame.effectInFlight === "boolean" ? { knowsGate: true as const } : {}), runId };
           finish();
           return;
         }

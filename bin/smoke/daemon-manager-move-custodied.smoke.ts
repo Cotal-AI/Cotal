@@ -20,6 +20,11 @@
  *  - C6b2 asleep-only-manager-moves: Manager holding zero running seats and one durable state="asleep" v2 seat record moves cleanly instead of falling between idle and custodied movers.
  *  - W4 asleep-only-plus-active-workflow-handover: Manager holding zero running seats, one durable state="asleep" v2 sleeper, and one parked checkpoint workflow sends release-custody before stop so the run stays running/pending (not released/consumed by old gen) and completes once on generation 2.
  *  - W4b asleep-only-workflow-arrives-before-hold-handover: Manager holding zero running seats and one durable state="asleep" v2 sleeper starts with workflowsActive=false at first inspect, then a parked checkpoint workflow arrives before hold-service so final inspect sees workflowsActive=true; sends release-custody before stop so the run stays running/pending and completes once on generation 2.
+ *  - W5a no-agents-no-sleepers-plus-active-workflow-handover: Manager holding zero agents, no seat record at all, and one parked checkpoint workflow moves on the quiet minute like W4's, sending release-custody before stop so the run stays running/pending. Always graded: it prints the call counts, the Manager's version word and the tick count, so a Manager that never moves reads as a finding, never as not reached.
+ *  - W5b no-agents-no-sleepers-no-workflow-idle-path-moves: the same Manager with no run attached moves through prepare -> stop -> launch (the control: it reaches the idle path at all).
+ *  - O1 older-child-no-seats-workflow-no-gate-no-stopping: a Manager that answers inspect without the gate field (a release before main), holds no agent and no seat record and runs a workflow gets no arm-workflow-gate, is never marked stopping, logs at most one line and stays where it is.
+ *  - O2 current-child-no-seats-workflow-arms-and-moves: the control. The same Manager answering inspect with the field moves through arm, hold, release-custody, stop and launch, so O1's zero arms is the daemon's decision and not the rig's.
+ *  - G1 current-manager-sends-effect-in-flight-as-boolean: a current Manager's inspect reply carries effectInFlight as a boolean when it is false and when it is true.
  *  - C6c1 active-workflow-parked-checkpoint: run parked on a checkpoint hands over at epoch+1 and completes under new Manager; zero journaled steps re-run (rerunsUnjournaledWorkByDesign=0).
  *  - C6c2 active-workflow-journaled-step: run in a journaled step pauses at boundary, hands over at epoch+1, and completes under new Manager; zero journaled steps re-run (rerunsUnjournaledWorkByDesign=0).
  *  - C6c3 active-workflow-pure-compute-past-grace: pure computation only past the 2 s grace hands over at epoch+1 and completes under new Manager; zero journaled steps re-run and uncommitted pure compute re-runs by design (pureComputeOnly=1, rerunsUnjournaledWorkByDesign=1).
@@ -93,6 +98,11 @@ const LINES = [
   "C6b2 asleep-only-manager-moves",
   "W4 asleep-only-plus-active-workflow-handover",
   "W4b asleep-only-workflow-arrives-before-hold-handover",
+  "W5a no-agents-no-sleepers-plus-active-workflow-handover",
+  "W5b no-agents-no-sleepers-no-workflow-idle-path-moves",
+  "O1 older-child-no-seats-workflow-no-gate-no-stopping",
+  "O2 current-child-no-seats-workflow-arms-and-moves",
+  "G1 current-manager-sends-effect-in-flight-as-boolean",
   "C6c1 active-workflow-parked-checkpoint",
   "C6c2 active-workflow-journaled-step",
   "C6c3 active-workflow-pure-compute-past-grace",
@@ -256,6 +266,8 @@ function createMoverFixture(opts: {
   onReleaseCustody?: () => Promise<boolean>;
   onHoldService?: () => Promise<void>;
   onArmWorkflowGate?: () => Promise<void>;
+  /** Answer every generation call through the daemon's real generationCall, against a child that speaks the wire as a release before main ("older") or as main ("current") does. */
+  wire?: "older" | "current";
   onAbort?: () => Promise<void>;
   onStop?: () => void | Promise<void>;
   realGen?: RealWorkflowGen;
@@ -333,6 +345,27 @@ function createMoverFixture(opts: {
     },
   } as unknown as Live;
 
+  const wireSaw = { stoppingDuringArm: 0 };
+  const wireRun = "run-11111111111111111111111111111111";
+  const wireBus = new EventEmitter();
+  const wireChild = opts.wire === undefined ? undefined : Object.assign(wireBus, {
+    exitCode: null,
+    signalCode: null,
+    send(frame: { attemptId: string; op: string }, cb?: (err: Error | null) => void) {
+      cb?.(null);
+      const answer = (extra: Record<string, unknown>) => queueMicrotask(() => {
+        wireBus.emit("message", { kind: "machine-generation-result", attemptId: frame.attemptId, op: frame.op, ...extra });
+      });
+      if (frame.op === "arm-workflow-gate" && live.stopping) wireSaw.stoppingDuringArm++;
+      if (frame.op === "inspect") answer({ ok: false, seats: 0, runId: wireRun, ...(opts.wire === "current" ? { effectInFlight: false } : {}) });
+      else if (frame.op === "abort") answer({ ok: true });
+      else if (opts.wire === "older") return;
+      else if (frame.op === "release-custody") answer({ ok: true, counts: { held: 0, notHeld: 0, noReply: 0 }, words: [] });
+      else answer({ ok: true });
+    },
+  });
+  const wireCall = wireChild === undefined ? undefined : hostedManagerChildren({ home: tmpdir(), notify: () => {} }).generationCall;
+
   const extendedDeps = {
     now: () => time,
     version: "0.207.0",
@@ -368,6 +401,7 @@ function createMoverFixture(opts: {
     },
     generationCall: async (_child: unknown, attempt: string, op: string) => {
       calls.push(op);
+      if (wireCall !== undefined) return wireCall(wireChild as never, attempt, op as never);
       if (opts.realGen) {
         const res = await opts.realGen.generationCall(attempt, op);
         if (op === "hold-service") fenced = true;
@@ -386,6 +420,7 @@ function createMoverFixture(opts: {
           seats: oldSeats,
           workflowsActive,
           ...(workflowEffectInFlight ? { workflowEffectInFlight: true } : {}),
+          knowsGate: true as const,
           ...(workflowsActive ? { runId: "run-11111111111111111111111111111111" } : {}),
         };
       }
@@ -507,6 +542,7 @@ function createMoverFixture(opts: {
     oldRuntimeRecoveryLaunches: () => oldRuntimeRecoveryLaunches,
     scheduled: () => scheduled,
     launchAttempts: () => launchAttempts,
+    stoppingDuringArm: () => wireSaw.stoppingDuringArm,
     sawRefused: () => sawRefused,
     setWorkInFlight: (inFlight: number, reserved: number) => {
       lifecycleInFlight = inFlight;
@@ -1310,6 +1346,170 @@ try {
     } finally {
       gen1.hosting.disarmWorkflowGate();
       f.done();
+    }
+  }
+
+  // W5a: no agents, no seat record of any kind, one parked checkpoint workflow. The same Manager as W4 without the sleeper, so the idle mover (not the custodied one) decides. Always graded.
+  {
+    const w5aLine: Line = "W5a no-agents-no-sleepers-plus-active-workflow-handover";
+    const sys = createRealWorkflowSystem({ seatCount: () => 0 });
+    const gen1 = sys.makeGeneration("mgr-w5a-1", 1);
+    const f = createMoverFixture({
+      seats: [],
+      realGen: gen1,
+      onStop: () => { gen1.drive.release("the hosting manager is stopping"); },
+    });
+    const word = (): string => (f.live.child instanceof ManagerUnit ? (f.live.child.version === "0.207.0" ? "new" : "old") : "none");
+    try {
+      const cpStep = await sys.beginStep("checkpoint", "w5a-cp", 0, { q: "approve?" });
+      const cp1 = gen1.effectHost.checkpoint({ prompt: "approve?", timeout: "1h" }, cpStep.ctx).then(
+        (raw) => ({ kind: "resolved" as const, raw }),
+        (err) => ({ kind: "threw" as const, err }),
+      );
+      await waitUntil(async () =>
+        !gen1.mgr.hostedWorkflowEffectInFlight() &&
+        (await sys.broker.checkpointState(cpStep.ctx.requestId)) === "waiting",
+      );
+      await f.tick(0);
+      await f.ticks(65);
+      const ticks = 1 + 65 / 5;
+      const wordAfterMinute = word();
+      const stops = f.count("stop");
+      const launches = f.count("launch");
+      const prepareCalls = f.count("prepare");
+      const armCalls = f.count("arm-workflow-gate");
+      const holdCalls = f.count("hold-service");
+      const releases = f.count("release-custody");
+      // A further 600 s, longer than the 600 s gate bound and the 300 s retry, so no timer can be what holds it.
+      await f.ticks(600);
+      const ticksAfter = ticks + 600 / 5;
+      const stopsAfter = f.count("stop");
+      const wordAfter = word();
+      const seq = f.nonInspectCalls();
+      const releaseIdx = seq.indexOf("release-custody");
+      const stopIdx = seq.indexOf("stop");
+      const releaseBeforeStop = releaseIdx >= 0 && stopIdx >= 0 && releaseIdx < stopIdx;
+      const moved = stops === 1 && launches === 1 && releases === 1 && releaseBeforeStop && wordAfterMinute === "new";
+      let oldHandoverPending = false;
+      let cpStillPending = false;
+      let completedOnceOnNew = false;
+      if (moved) {
+        await sys.broker.answerCheckpoint(cpStep.ctx.requestId, "ans-w5a", "approved-w5a", gen1.holder);
+        const cp1Out = await withBound(cp1, 5_000, "w5a.cp1");
+        oldHandoverPending = cp1Out.kind === "threw" && cp1Out.err instanceof RunReleased && cp1Out.err.pending === true && cp1Out.err.handover === true;
+        if (oldHandoverPending) {
+          cpStillPending = sys.journal.entries().findLast((e) => e.kind === "checkpoint")?.state === "pending";
+          const gen2 = sys.makeGeneration("mgr-w5a-2", 2);
+          try {
+            const ans2 = await withBound(gen2.effectHost.checkpoint({ prompt: "approve?", timeout: "1h" }, sys.resumeStep(cpStep.key)), 5_000, "w5a.gen2.cp");
+            completedOnceOnNew = ans2.outcome === "resolved" && ans2.value === "approved-w5a" && ans2.answerId === "ans-w5a";
+          } finally {
+            gen2.hosting.disarmWorkflowGate();
+          }
+        }
+      }
+      grade(w5aLine, moved && oldHandoverPending && cpStillPending && completedOnceOnNew, {
+        prepareCalls, armCalls, holdCalls, releaseCalls: releases, stops, launches,
+        managerVersion: wordAfterMinute, ticks, managerVersionAfter: wordAfter, ticksAfter, stopsAfter,
+        ...(moved ? { oldHandoverPending, cpStillPending, completedOnceOnNew } : {}),
+      });
+    } catch (err) {
+      grade(w5aLine, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      gen1.hosting.disarmWorkflowGate();
+      f.done();
+    }
+  }
+
+  // W5b: the control. The same Manager with no run attached has nothing to carry and moves through the idle path.
+  {
+    const w5bLine: Line = "W5b no-agents-no-sleepers-no-workflow-idle-path-moves";
+    const sys = createRealWorkflowSystem({ seatCount: () => 0 });
+    const gen1 = sys.makeGeneration("mgr-w5b-1", 1, { startEmpty: true });
+    const f = createMoverFixture({ seats: [], realGen: gen1 });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const seq = f.nonInspectCalls();
+      const idleShape = seq.length === 3 && seq[0] === "prepare" && seq[1] === "stop" && seq[2] === "launch";
+      const word = f.live.child instanceof ManagerUnit && f.live.child.version === "0.207.0" ? "new" : "old";
+      grade(w5bLine, idleShape && word === "new", {
+        prepareCalls: f.count("prepare"), stops: f.count("stop"), launches: f.count("launch"), managerVersion: word, ticks: 1 + 65 / 5,
+      });
+    } catch (err) {
+      grade(w5bLine, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      gen1.hosting.disarmWorkflowGate();
+      f.done();
+    }
+  }
+
+  // O1: a Manager from a release before main answers inspect without the gate field and ignores arm-workflow-gate. It holds no agent and no seat record and runs a workflow. The daemon must not ask it to arm a gate it cannot answer. Always graded.
+  {
+    const o1Line: Line = "O1 older-child-no-seats-workflow-no-gate-no-stopping";
+    const f = createMoverFixture({ seats: [], oldVersion: "0.205.1", wire: "older" });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const armCalls = f.count("arm-workflow-gate");
+      const holdCalls = f.count("hold-service");
+      const releaseCalls = f.count("release-custody");
+      const stops = f.count("stop") + f.count("stop-cooperative");
+      const launches = f.count("launch");
+      const stoppingDuringArm = f.stoppingDuringArm();
+      const stoppingAfter = f.live.stopping;
+      const movingAfter = f.live.moving !== undefined;
+      const keptOld = f.live.child === f.oldChild;
+      const logged = f.logged.length;
+      const badWording = f.logged.filter((line) => /wait|stop your agents|re-?run/i.test(line)).length;
+      const namesItsVersion = f.logged[0] === "machine daemon: hosted Manager for demo runs 0.205.1 with an active workflow; no move was started";
+      grade(o1Line,
+        armCalls === 0 && holdCalls === 0 && releaseCalls === 0 && stops === 0 && launches === 0 && stoppingDuringArm === 0 && !stoppingAfter && !movingAfter && keptOld && logged === 1 && badWording === 0 && namesItsVersion,
+        { armCalls, holdCalls, releaseCalls, stops, launches, stoppingDuringArm, stoppingAfter, movingAfter, keptOld, logged, badWording, namesItsVersion });
+    } catch (err) {
+      grade(o1Line, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      f.done();
+    }
+  }
+
+  // O2: the control for O1. The same Manager answering inspect as main does (the field present) moves through the workflow carry, so O1's zero arms is the daemon's decision about the child and not the rig's.
+  {
+    const o2Line: Line = "O2 current-child-no-seats-workflow-arms-and-moves";
+    const f = createMoverFixture({ seats: [], oldVersion: "0.206.1", wire: "current" });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const seq = f.nonInspectCalls();
+      const armCalls = f.count("arm-workflow-gate");
+      const word = f.live.child instanceof ManagerUnit && f.live.child.version === "0.207.0" ? "new" : "old";
+      grade(o2Line,
+        seq.join(",") === "preflight-load-auth,arm-workflow-gate,hold-service,release-custody,stop,launch" && word === "new",
+        { armCalls, holdCalls: f.count("hold-service"), releaseCalls: f.count("release-custody"), stops: f.count("stop"), launches: f.count("launch"), managerVersion: word });
+    } catch (err) {
+      grade(o2Line, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      f.done();
+    }
+  }
+
+  // G1: how a child shows the daemon it knows the gate operations is a boolean effectInFlight in its inspect reply. A current Manager sends it when it is false as well as when it is true, so a later change that drops a false field fails here and not in a move. Always graded.
+  {
+    const g1Line: Line = "G1 current-manager-sends-effect-in-flight-as-boolean";
+    try {
+      const sent: Array<Record<string, unknown>> = [];
+      let inFlight = false;
+      const stub = { hostedRunId: () => "run-11111111111111111111111111111111", hostedSeatCount: () => 0, hostedWorkflowEffectInFlight: () => inFlight };
+      const handle = parentGenerationHandler(stub as never, (raw) => { sent.push(raw as Record<string, unknown>); });
+      await handle({ kind: "machine-generation", attemptId: "g1-a", op: "inspect" });
+      inFlight = true;
+      await handle({ kind: "machine-generation", attemptId: "g1-b", op: "inspect" });
+      const answers = sent.filter((frame) => frame.kind === "machine-generation-result" && frame.op === "inspect");
+      const falseIsBoolean = answers[0]?.effectInFlight === false;
+      const trueIsBoolean = answers[1]?.effectInFlight === true;
+      grade(g1Line, answers.length === 2 && falseIsBoolean && trueIsBoolean, { answers: answers.length, falseIsBoolean, trueIsBoolean });
+    } catch (err) {
+      grade(g1Line, false, { threw: err instanceof Error ? err.name : "unknown" });
     }
   }
 

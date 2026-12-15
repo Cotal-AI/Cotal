@@ -372,7 +372,7 @@ export function createRealWorkflowSystem(opts: {
           ok: typeof frame.ok === "boolean" ? frame.ok : undefined,
           seats: typeof frame.seats === "number" ? frame.seats : undefined,
           runId: typeof frame.runId === "string" ? frame.runId : undefined,
-          effectInFlight: frame.effectInFlight === true,
+          effectInFlight: typeof frame.effectInFlight === "boolean" ? frame.effectInFlight : undefined,
           reason: typeof frame.reason === "string" ? frame.reason : undefined,
         };
       }
@@ -393,6 +393,7 @@ export function createRealWorkflowSystem(opts: {
           seats: reply.seats ?? 0,
           workflowsActive: !reply.ok,
           ...(reply.effectInFlight ? { workflowEffectInFlight: true } : {}),
+          ...(reply.effectInFlight !== undefined ? { knowsGate: true as const } : {}),
           ...(reply.runId ? { runId: reply.runId } : {}),
         };
       }
