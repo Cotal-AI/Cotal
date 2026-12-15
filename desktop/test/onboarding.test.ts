@@ -7,6 +7,7 @@ import { build } from "vite";
 import type { AppUpdate, AppUpdateReceipt } from "../src/app-update";
 import type { UpdateStatus } from "../src/updates";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
+import { MAX_MANAGER_MAX_AGENTS as MAX_HELD_AGENTS } from "../../packages/workspace/src/manager-seat-limit.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 test("Desktop explains why it cannot adopt the terminal command yet", async () => {
@@ -3430,10 +3431,8 @@ test("Settings keeps the service state, version and agent list visible after Res
 // What the stopped service says about a seat a custodian holds. The service reply carries it as the display-only member `heldAgents`, a closed union that holds
 // a count and nothing else: absent (an older daemon), { state: "known", count } with a whole count from 0 to the bound, or { state: "unknown" } with no other key.
 // Anything else that is present reads as unknown, never as absent and never as zero, and shows no value. Unknown is possibly held: a review asks before it confirms.
-// The bound is the daemon's MAX_HELD_AGENTS, which is MAX_MANAGER_MAX_AGENTS (packages/workspace/src/manager-seat-limit.ts, 120). The desktop does not import that
-// package, so the number is written once here as a literal that nothing checks against the import: if the daemon's bound moves, this one moves with it by hand.
+// The bound is the daemon's MAX_HELD_AGENTS, which is MAX_MANAGER_MAX_AGENTS, imported from the same file the app takes it from.
 // The assertions read visible text only.
-const MAX_HELD_AGENTS = 120;
 const stoppedPortraitReply = { availability: "stopped", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const known = (count: number) => ({ state: "known", count });
 const STOPPED_SENTENCE = "The background service is stopped.";
