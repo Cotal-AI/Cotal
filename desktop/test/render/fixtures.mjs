@@ -2214,7 +2214,7 @@ export const scenarios = [
       assert.equal(state.releaseChecks, 1);
       assert.equal((state.appChecks ?? []).some(check => check.manual), false, "Linux has no built-in updater to ask");
       // The stopped service is said in plain words in Settings, with the one button that starts it.
-      assert.equal(await read("#settings-service-copy"), "The background service is stopped, so agents can't run on this computer.");
+      assert.equal(await read("#settings-service-copy"), "The background service is stopped.");
       assert.equal(await read("#settings-service-fix"), "Start service");
       assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
       await page.click("#settings-download");
@@ -4645,7 +4645,7 @@ export const scenarios = [
   } })),
   { name: "surface-service-stopped", state: { installed: true, signedIn: true, serviceStopped: true, stoppedByYou: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
-    assert.equal(await page.locator("#connection-description").textContent(), "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(await page.locator("#connection-description").textContent(), "Start it to manage agents on this computer.");
     assert.equal(await page.locator("#footer-note").isHidden(), true);
   } },
   // A daemon that answers is not an account. A Manager that is still starting stays Starting.

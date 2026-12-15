@@ -217,7 +217,7 @@ test("one state feeds the window, the pill, the dot and the tray", () => {
   assert.equal(surfaceState({ rows: [], anyConnected: false, accountKnown: true }).title, "This computer is connected to your account", "signed in with no spaces keeps its title");
   assert.equal(surfaceState({ rows: [{ space: "mine", desired: false, observed: "removed on this computer" }], anyConnected: false }).title, "No space is using this computer", "the last space removed keeps the idle title");
   assert.equal(surfaceState({ rows: [], anyConnected: false, diskFull: true }).description, "Free up space on this computer. Cotal continues by itself once there is room.");
-  assert.equal(surfaceState({ rows: [], anyConnected: false, service: "stopped" }).description, "You stopped the background service. Start it to run agents on this computer again.");
+  assert.equal(surfaceState({ rows: [], anyConnected: false, service: "stopped" }).description, "Start it to manage agents on this computer.");
   assert.equal(surfaceState({ rows: [], anyConnected: false, signInRequired: true, computerRemoved: true }).description, "This computer was removed from your account. Sign in to add it back.");
   assert.deepEqual(surfaceState({ rows: [], anyConnected: false, signedOut: true }), { word: "Needs you", dot: "problem", title: "You signed out", description: "Sign in to use this computer from your spaces again.", cause: "signed-out" }, "deliberate sign-out needs the person and says You signed out");
   assert.equal(surfaceState({ rows: [], anyConnected: false, signedOut: true, service: "stopped" }).title, "The background service is stopped", "a stopped service still names itself after sign-out");
