@@ -25,6 +25,8 @@ import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
+/** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
+export const DAEMON_ACK_WINDOW_MS = 5_000;
 type DaemonOp = (typeof DAEMON_OPS)[number];
 
 /** The prefix of a hosted Manager's `reason` when its connector setup failed. Repair matches it. */
@@ -158,6 +160,10 @@ export interface DaemonStatus {
   readonly logoutCleanupProgress?: true;
   readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
+  /** This daemon serves the acknowledgement of a final result. */
+  readonly acknowledgement?: 1;
+  /** Requests that asked for an acknowledgement: still awaiting one, and ended without one. Counts only. */
+  readonly handoff?: { readonly unsettled: number; readonly unacknowledged: number };
   readonly runtimeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager/vitals").ComputerVitals;
   readonly vitalsError?: string;

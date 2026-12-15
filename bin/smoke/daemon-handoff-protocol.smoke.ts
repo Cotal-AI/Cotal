@@ -88,12 +88,12 @@ if (process.platform === "linux") {
       check(`a ${frame.op} request reaches no worker call and changes nothing`,
         answer.ok === false && typeof answer.error?.code === "string" && !handed.includes(frame.op) && before === after);
     }
-    // Until the daemon serves acknowledgements, a request asking for one must not run unacknowledged.
-    const before = JSON.stringify((await ask({ id: "read-before", op: "status" })).result);
+    // A request asking for an acknowledgement is handed to the worker once and recorded for its acknowledgement.
     const stop = await ask({ id: "live-stop", op: "agent-stop", space: "work", lifecycleUid: "seat-1", ack: true });
-    const after = JSON.stringify((await ask({ id: "read-after", op: "status" })).result);
-    check("an agent-stop request with ack reaches no worker call, is refused as not served, and changes nothing",
-      stop.ok === false && stop.error?.code === "UNKNOWN_OP" && !handed.includes("agent-stop") && before === after);
+    const recorded = (await ask({ id: "read-after", op: "status" })).result as { handoff?: { unsettled?: number; unacknowledged?: number } } | undefined;
+    check("an agent-stop request with ack is handed to the worker once",
+      stop.ok === true && handed.filter(op => op === "agent-stop").length === 1
+        && (recorded?.handoff?.unsettled ?? 0) + (recorded?.handoff?.unacknowledged ?? 0) === 1, recorded?.handoff);
   } finally { await daemon.close(); }
 }
 
