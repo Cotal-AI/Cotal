@@ -897,11 +897,13 @@ On a plugin channel, a `durableJoin`, a plugin mention notice (§4), `readHistor
 `readPluginMentionHistory` each require that both the caller's live `allowSubscribe` and its issued read
 list cover the channel. The issued read list is the list the caller's credential was minted with, and a
 plain ACL write cannot raise it. In a policy-enabled space (§15) the daemon still requires the caller's
-ACL row, of the same lifecycle before and after the read, and a row whose `allowSubscribe` is empty,
-such as the retirement fence (Appendix B), refuses every read. Coverage there is decided by the issued
-read set of the request's credential generation (§15.4, §15.5) intersected with the current committed
-policy; either denial wins (§9 item 6). The row's `allowSubscribe` is not a separate cover test: it is
-the launch-grant input to committed policy (§15.3), so a §15 `read` grant reaches this reader.
+ACL row, of the same lifecycle before and after the read. There the retirement fence (Appendix B) is
+an explicit `retiring: true` marker on the row, and a row with the marker refuses every read. An empty
+`allowSubscribe` without the marker is only an empty launch grant, and committed policy decides.
+Coverage there is decided by the issued read set of the request's credential generation (§15.4,
+§15.5) intersected with the current committed policy; either denial wins (§9 item 6). The row's
+`allowSubscribe` is not a separate cover test: it is the launch-grant input to committed policy
+(§15.3), so a §15 `read` grant reaches this reader.
 
 **Live delivery and history.** A client joins a plugin channel by a native core subscription to
 `cotal.<space>.ext.*.*.<plugin>.<resource...>`. That delivery is at-most-once: the copy has no ack and
@@ -927,7 +929,9 @@ and an empty `id` is never coalesced (§4). The reference client keeps the most 
 and starts the set again when the route epoch changes. 8192 is this client's value, not a wire rule.
 
 **`readHistory`.** The `readHistory` op of the `delivery` control service reads `EXT_<space>` for a plugin
-channel, under the read access above. It has two refusals that carry no part of the request:
+channel, under the read access above. In a policy-enabled space (§15) it is reached only as the
+delivery endpoint's trusted-read command on the versioned rail, under the caller's credential
+generation (§15.5). It has two refusals that carry no part of the request:
 
 - `readHistory: plugin channel authority is unavailable`, for a channel named `ext` or beginning `ext.`
   when the daemon has not established the space's route, because it does not know it or because the space
@@ -1012,7 +1016,7 @@ Durable consumers. Per-instance durables are keyed on the principal's **dash-for
 
 | Durable | Stream | Filter | Policy |
 | --- | --- | --- | --- |
-| `chathist_<owner>-<actor>-<uid>` | CHAT, or EXT for a plugin channel (§7.1) | one `cotal.<space>.chat.*.*.<channel>` per read, or on EXT one `cotal.<space>.ext.*.*.<plugin>.<resource...>` | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9). In a policy-enabled space (§15) the name is `chathist_<owner>-<actor>-<uid>-<cg>`, where `<cg>` is the decimal credential generation of the credential that holds it (§15.5). `<cg>` is a name suffix only: no credential claim carries it, and the credential names it only through its own reader rows. A request's generation is that of the credential whose admitted connection owns the request's reply inbox `_INBOX_<connId>`, as the callout's connection record shows (§10, §15.5). The whole name MUST be at most 255 bytes; a reissue whose name would not fit is refused, never truncated |
+| `chathist_<owner>-<actor>-<uid>` | CHAT, or EXT for a plugin channel (§7.1) | one `cotal.<space>.chat.*.*.<channel>` per read, or on EXT one `cotal.<space>.ext.*.*.<plugin>.<resource...>` | transient single-filter consumer for history reads (join-backfill / focus-recall); created per read scoped to one channel in `allowSubscribe`, then deleted; `AckNone`. History is ACL-bounded by the pinned filter, not membership-gated (§7, §9). In a policy-enabled space (§15) the name is `chathist_<owner>-<actor>-<uid>-<cg>`, where `<cg>` is the decimal credential generation of the credential that holds it (§15.5). `<cg>` is a name suffix only: no credential claim carries it, and the credential names it only through its own reader rows. In a policy-enabled space a trusted-read request names its generation in its subject (§15.5). The whole name MUST be at most 255 bytes; a reissue whose name would not fit is refused, never truncated |
 | `dm_<owner>-<actor>-<uid>` | DM | `cotal.<space>.inst.<owner>.<actor>.>` | provisioner-created in auth mode at lifecycle activation; bind only; `DeliverPolicy.ByStartSequence` with `OptStartSeq = activationFrontier + 1`, where the **activation frontier** is the DM-stream's last sequence captured at activation (`0` on an empty stream, so the start is `1`): `ByStartSequence` is inclusive and the lifecycle interval is half-open, so the consumer starts strictly AFTER the frontier, never `All`, which would replay a recycled alias's history and the inactive-gap backlog; `AckExplicit`; `ack_wait=60000ms` |
 | `svc_<role>` | TASK | `cotal.<space>.svc.<role>.>` | provisioner-created in auth mode; bind only; `AckExplicit`; `ack_wait=60000ms`. **Intentionally role-shared, not lifecycle-scoped**: anycast work belongs to the role, and successive holders draining one pool is the contract |
 
@@ -1531,8 +1535,8 @@ DM and TASK confidentiality, and the CHAT read boundary, close the leak paths:
    committed policy. Either denial wins, even while the old broker credential is still
    being evicted. A new grant cannot widen access through a trusted reader until the broker accepts
    the replacement credential. Direct broker access changes through revocation and verified
-   eviction, not through a trusted-reader check. A request's generation is the one §15.5 assigns:
-   that of the credential whose admitted connection owns the request's reply inbox.
+   eviction, not through a trusted-reader check. A trusted-read request's generation is the one
+   its subject names, which the broker enforces (§15.5).
 
 This binding provides containment and authenticity under a single trusted broker: an agent
 can emit only as itself and only to its declared `allowPublish` channels, and read only its own
@@ -1653,13 +1657,16 @@ root under the lifecycle does not run for this transition, and this transition i
 exception to the rule that the head's current-root stamp moves only from absent to a value
 (Appendix D, 2026-07-16). A crash re-export exports the head's current id. Wake, and recovery after
 a missed eviction (§15.5), rotate the same way once the §15.5 boundary is confirmed, so a head that
-names a revoked row never blocks `/exchange`. Before it answers, the callout records every
-connection it admits in a policy-enabled space as one create-only **connection record**, the key
-`conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` in `cotal_auth_<space>`, with the body
-`{ v: 1, connId, cg }`: the connection's `connId` and the credential generation `<cg>` of the JWT it
-releases (§15.5). The key carries a per-key TTL no shorter than that JWT's remaining lifetime. A
-failed record write is a signed deny. §15.5 eviction targets the `{serverId, cid}` pairs recorded
-under a `credentialId`.
+names a revoked row never blocks `/exchange`.
+
+**Connection records.** Before it answers, the callout records every connection it admits in user
+mode, whether or not the space is policy-enabled, as one create-only **connection record**, the key
+`conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` in `cotal_auth_<space>`. In a policy-enabled
+space the body is `{ v: 1, cg }`, the credential generation `<cg>` of the JWT it releases (§15.5),
+which tells the authority the generation of a connection it observes on the broker; elsewhere the
+body is `{ v: 1 }`. The key carries a per-key TTL no shorter than that JWT's remaining lifetime. A
+failed record write is a signed deny. The records are the eviction target list: §15.5 eviction
+targets the `{serverId, cid}` pairs recorded under a `credentialId`.
 
 User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
 alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
@@ -3306,10 +3313,12 @@ A responder MAY distribute its scatter and instance rails within a queue group n
 
 **The versioned rail.** An **issued** caller (§13.15) rides `cotal.<space>.ep.v1.…`: the same
 forms, one more token, the caller's issued `<generation>` (32 lowercase hex characters), placed
-between `<uid>` and `<nonce>` on every request and reply form. The legacy `ep.` rail and the
-`ep.v1.` rail are disjoint subject spaces at the broker: an issued credential holds rows on the
-versioned rail only, a legacy credential holds rows on the legacy rail except for the listing
-generation grants in §13.15, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
+between `<uid>` and `<nonce>` on every request and reply form. In a policy-enabled space the
+delivery endpoint's trusted-read commands carry the decimal credential generation `<cg>` of §15.5
+in that position instead. The legacy `ep.` rail and the `ep.v1.` rail are disjoint subject
+spaces at the broker: an issued credential holds rows on the versioned rail only, a legacy
+credential holds rows on the legacy rail except for the listing generation grants in §13.15 and
+the §15.5 trusted-read rows, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
 whichever rail it arrived, generation included. `v1` versions the rail encoding, not the
 protocol.
 
@@ -5750,7 +5759,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Session `.out` subscribe | the session's caller (per-session credential) | `eps.<endpoint>.<sessionId>.<epoch>.out` exact | direct read |
 | Chat-session admission index, owner quota and sweep cursor (§10) | the trusted auth path (§9/§10), admission and its sweep only | `$KV.cotal_auth_<space>.chatholder.<owner>.<holderHash>` (create-only, then revision-pinned CAS, never deleted), `….chatowner.<owner>` (create-only when absent, then revision-pinned CAS), `….chatsweep.cursor` (revision-pinned CAS); exact arity on each, never a `chat…>` wildcard. The chat principal's own leaf holds none of them | mediated |
 | Session ledger (one-use redemption, credential ids, revocation state, authenticated close) | the trusted auth path (§9/§10) | `$KV.cotal_auth_<space>.session.<sessionId>`, create-only CAS per `sessionId`, monotonic state (§13.6) | mediated |
-| Credential ledger (issuance gate, descendant enumeration, lineage index, revocation) | the trusted auth path (§9/§10) | writes: `$KV.cotal_auth_<space>.cred.<lifecycleUid>.<credentialId>` + `….gate.<lifecycleUid>` (the issuance gate, revision-pinned CAS is the mint fence, §13.1) + `….epgate.<endpoint>.<instanceId>` + `….epcred.<endpoint>.<instanceId>.<credentialId>` + the exact `….eprepair.<endpoint>.<instanceId>` interrupted-repair cursor (the disjoint endpoint families, §13.1: same protocol, explicit prefixes, never arity; the repair executor is pinned to one exact cursor key) + `….stage.>` (implementation staging/tombstone fences; NEVER under `cred.`/`epcred.`, §13.1) + `….natkey.<userNkey>` (create-only native-key issuance evidence, §13.1) + `….conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` (the create-only connection record of a policy-enabled space, §10) + `….srcgate.<issuerKeyId>.<id>` (per-handle source gate, §13.1) + `….bysrc.<issuerKeyId>.<id>.<lifecycleUid>.<credentialId>` (the per-ancestor lineage index) + `….session.<sessionId>` (create-CAS `issuing`, finalize-CAS `active`, §13.6) + `….plane` (the ONE plane-ownership claim row, §13.13: create/revision-CAS by the barrier profile only, exact arity, never `plane.>`); reads: **leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>`** (with `allow_direct=false` a KV get is exactly this body-selected `last_by_subj` call against the stream LEADER; read-your-writes, not a follower-served `DIRECT.GET`; the body-selection trades broker confinement for trusted profile custody; the separate tool-result snapshot reader below holds the same leader-read verb without ledger write authority) for gate/session/row state, which is why the mint and session fences are revision-pinned CAS *writes* rather than reads (a read is never a fence, §13.1); and **fence-free prefix enumeration through the SEALED auth-ledger scanner, never a runtime consumer create**: no standing or runtime-reachable auth credential (the takeover/retirement/handle-revocation barrier, the session sweep, any replayable executor) holds `$JS.API.CONSUMER.CREATE` on `cotal_auth_<space>`, because a consumer-create request BODY is not subject-ACL confinable: an extended `CONSUMER.CREATE.<stream>.<name>.<filter>` grant still admits a body with `durable_name` (equal to the subject name token) and a push `deliver_subject`, a DURABLE exporter of every current and future row that SURVIVES the credential's connection close and revocation; a subject ACL cannot constrain that body, so the only safe runtime grant is none. The dynamic-enumeration `CONSUMER.CREATE` lives in exactly ONE profile, a SEALED scanner the trusted auth process opens for itself and NEVER hands out: its credential, connection, and identity seed reach no caller, child, log, or persistence (a process-memory compromise reaches it, the SAME residual class as the account signing seed the process already holds; never broker confinement, never a network-reachable JWT). The scanner is pinned to ONE literal consumer name under a FORCED config: pull (no `deliver_subject`), ephemeral (no `durable_name`), `AckPolicy.None`, `DeliverPolicy.LastPerSubject`, memory storage, bounded inactivity; re-read and bind-verified before use and unconditionally deleted after, with every scan over the stream serialized on that one name, and the injected scanner bonded to its exact space so a hand-assembled or foreign-space scanner never enumerates. The scan is FENCE-FREE by construction: under the history=1 store a same-subject `active→revoked` overwrite EVICTS the pre-scan revision, so a sequence/`STREAM.INFO` cutoff would DROP that subject and leave its holder un-revoked; a LastPerSubject read carries no upper cutoff and, draining to a freshly re-observed zero pending (never a stale local count), returns each subject's CURRENT last, so a concurrent overwrite is SEEN, never dropped. It enumerates exactly `cred.<lifecycleUid>.>`, `bysrc.<issuerKeyId>.<id>.>`, `stage.>` (operation-intent discovery), or `session.>`. The barrier's family enumeration and the expiry sweep are executable reads, not prose. The tool-result profiles below add only their listed auth-store verbs and families; no untrusted profile gains an auth-store grant | mediated |
+| Credential ledger (issuance gate, descendant enumeration, lineage index, revocation) | the trusted auth path (§9/§10) | writes: `$KV.cotal_auth_<space>.cred.<lifecycleUid>.<credentialId>` + `….gate.<lifecycleUid>` (the issuance gate, revision-pinned CAS is the mint fence, §13.1) + `….epgate.<endpoint>.<instanceId>` + `….epcred.<endpoint>.<instanceId>.<credentialId>` + the exact `….eprepair.<endpoint>.<instanceId>` interrupted-repair cursor (the disjoint endpoint families, §13.1: same protocol, explicit prefixes, never arity; the repair executor is pinned to one exact cursor key) + `….stage.>` (implementation staging/tombstone fences; NEVER under `cred.`/`epcred.`, §13.1) + `….natkey.<userNkey>` (create-only native-key issuance evidence, §13.1) + `….conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` (the create-only connection record of a user-mode admission, §10) + `….srcgate.<issuerKeyId>.<id>` (per-handle source gate, §13.1) + `….bysrc.<issuerKeyId>.<id>.<lifecycleUid>.<credentialId>` (the per-ancestor lineage index) + `….session.<sessionId>` (create-CAS `issuing`, finalize-CAS `active`, §13.6) + `….plane` (the ONE plane-ownership claim row, §13.13: create/revision-CAS by the barrier profile only, exact arity, never `plane.>`); reads: **leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>`** (with `allow_direct=false` a KV get is exactly this body-selected `last_by_subj` call against the stream LEADER; read-your-writes, not a follower-served `DIRECT.GET`; the body-selection trades broker confinement for trusted profile custody; the separate tool-result snapshot reader below holds the same leader-read verb without ledger write authority) for gate/session/row state, which is why the mint and session fences are revision-pinned CAS *writes* rather than reads (a read is never a fence, §13.1); and **fence-free prefix enumeration through the SEALED auth-ledger scanner, never a runtime consumer create**: no standing or runtime-reachable auth credential (the takeover/retirement/handle-revocation barrier, the session sweep, any replayable executor) holds `$JS.API.CONSUMER.CREATE` on `cotal_auth_<space>`, because a consumer-create request BODY is not subject-ACL confinable: an extended `CONSUMER.CREATE.<stream>.<name>.<filter>` grant still admits a body with `durable_name` (equal to the subject name token) and a push `deliver_subject`, a DURABLE exporter of every current and future row that SURVIVES the credential's connection close and revocation; a subject ACL cannot constrain that body, so the only safe runtime grant is none. The dynamic-enumeration `CONSUMER.CREATE` lives in exactly ONE profile, a SEALED scanner the trusted auth process opens for itself and NEVER hands out: its credential, connection, and identity seed reach no caller, child, log, or persistence (a process-memory compromise reaches it, the SAME residual class as the account signing seed the process already holds; never broker confinement, never a network-reachable JWT). The scanner is pinned to ONE literal consumer name under a FORCED config: pull (no `deliver_subject`), ephemeral (no `durable_name`), `AckPolicy.None`, `DeliverPolicy.LastPerSubject`, memory storage, bounded inactivity; re-read and bind-verified before use and unconditionally deleted after, with every scan over the stream serialized on that one name, and the injected scanner bonded to its exact space so a hand-assembled or foreign-space scanner never enumerates. The scan is FENCE-FREE by construction: under the history=1 store a same-subject `active→revoked` overwrite EVICTS the pre-scan revision, so a sequence/`STREAM.INFO` cutoff would DROP that subject and leave its holder un-revoked; a LastPerSubject read carries no upper cutoff and, draining to a freshly re-observed zero pending (never a stale local count), returns each subject's CURRENT last, so a concurrent overwrite is SEEN, never dropped. It enumerates exactly `cred.<lifecycleUid>.>`, `bysrc.<issuerKeyId>.<id>.>`, `stage.>` (operation-intent discovery), `session.>`, or `conn.<lifecycleUid>.<credentialId>.>` (the connection records of one credential, §10, §15.5). The barrier's family enumeration and the expiry sweep are executable reads, not prose. The tool-result profiles below add only their listed auth-store verbs and families; no untrusted profile gains an auth-store grant | mediated |
 | Tool-result consent record (§13.19) | the trusted auth mint writer, never its derived host writers | `$KV.cotal_auth_<space>.consent.*` publish; retained auth leader-read authority checks the recorded consent. The revocation writer has no consent write grant | mediated; consent schema, authenticated holder/target and expiry checks |
 | Tool-result fresh-store creation (§13.19) | a short-lived host-private create-only provisioner | `$JS.API.INFO` and `$JS.API.STREAM.CREATE.KV_cotal_auth_<space>` publish; own `_INBOX_<connId>.>` subscribe; no update/delete/purge, data write, consumer or stream read grant | mediated; only fresh controlled creation after durable private intent, closes after creation |
 | Tool-result revocation append (§13.19) | host-private revocation writer, never handed out | `$KV.cotal_auth_<space>.revocation.*.*` publish and own `_INBOX_<connId>.>` subscribe only. Canonical key is `revocation.<targetDigest>.<consentId>`; raw grants do not constrain operation headers, TTL, target or CAS | mediated; exact recorded-consent binding and expected-last-subject-sequence zero, no operation/TTL inputs, durable receipt, unknown persistence is not a safe retry |
@@ -6024,7 +6033,7 @@ Per-space resources, created at space setup (`STREAM.CREATE` remains denied to a
 | `WFJ_<space>` stream | `cotal.<space>.wfj.*` (the workflow STEP JOURNAL, §14.4: **one subject per RUN, `cotal.<space>.wfj.<runId>`, not one per entry**) | Limits, file storage, **no `max_age`** and no finite count/byte limit that evicts (an evicted prefix is not a shorter journal, it is a run that re-performs effects it already performed, and a run that sleeps for a month resumes by re-reading it; retirement is by subject purge, deliberately); **`allow_direct=false`** (a resume must read its own predecessor's last appends, and Direct Get is follower-servable, so a stale miss there reads as "this step never ran"). Deliberately outside the `ep*` plane letters: the journal is a runtime layer over the control surface, not part of the endpoint contract. Every append is fenced by `Nats-Expected-Last-Subject-Sequence` on the run's own subject (§14.4); a run's driver holds publish on exactly its own run's subject plus a per-takeover replay durable filtered to it, and there is no space-wide `wfj.>` publish grant |
 | (sessions: core-only, no stream) | `cotal.<space>.eps.>` | never captured; bounded in-memory window |
 | `cotal_records_<space>` KV | records: the §13.7 core-kind key grammars (`svc`, `signer`, `handle`, `contracts`, `goal`, `cp`, `lease`, `lifecycle`, `govern`, `uid`, `policy`, `oblig`, and the §14 kinds `run`, `answer`, `notice`, `migration`) | per-key CAS; `.spec`/`.status`-split keys EXCEPT the unsplit atomic keys `lifecycle.<owner>.<actor>`, `govern.<endpoint>`, `uid.<lifecycleUid>`, `policy.<endpoint>.<digest-hex>`, and `oblig.>` (§13.1/§13.7/§13.8/§13.9); `allow_direct=true`, but the heads and every fencing read are leader-served `STREAM.MSG.GET` (§13.9 read service). **No age retention on authority keys:** `lifecycle` heads, `govern`, `uid` reservations, `policy` versions, and `oblig` rows are NEVER-DELETED (no grant permits DEL/PURGE; an age-evicted reservation would reopen UID reuse, an evicted obligation would orphan accepted work); a deletion marker on any of them refuses loudly as corruption, never as absence. **Shape is proved at bind, not assumed:** the stream MUST be primary (never a mirror/sourced copy) and MUST carry no bucket-wide silent-eviction limit (no `max_age`, no finite `max_msgs`/`max_bytes`: under `DiscardOld` a finite global limit evicts a prior authority key's latest row the moment an unrelated key is written); every trusted consumer of this store (the minting authority, the mapping reader, the mediator) verifies exactly this via `STREAM.INFO` when it binds and refuses to serve otherwise |
-| `cotal_auth_<space>` KV | the credential ledger (`cred.<lifecycleUid>.<credentialId>` + issuance gates `gate.<lifecycleUid>` + the disjoint endpoint families `epgate.<endpoint>.<instanceId>` / `epcred.<endpoint>.<instanceId>.<credentialId>` + the staging family `stage.>` + source gates `srcgate.<issuerKeyId>.<id>` + lineage index `bysrc.…` + native-key issuance evidence `natkey.<userNkey>` + connection records `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` in a policy-enabled space, §10, §13.1) + session ledger (`session.<sessionId>`, §13.6) | trusted auth path ONLY; no agent, endpoint, observer, admin, or host profile holds any grant (§13.9 matrix); **`allow_direct=false`** (every fence is a leader-served revision-pinned CAS write; Direct Get's follower/mirror reads would defeat read-your-writes, §13.1); CAS + monotonic states. **No bucket-wide age retention:** `gate.`, `epgate.`, `srcgate.`, and `session.` authority keys persist until their lifecycle/handle/session is explicitly terminal (an age-evicted `open` gate would silently reopen minting, or drop a `frozen`/`retired` fence); only `cred.`/`epcred.`/`bysrc.`/`conn.` rows carry a per-key TTL bounded by the credential TTL (NATS per-key message TTL, ≥ 2.12), never a bucket MaxAge; `stage.` rows follow their operation's retention, never a ledger row's. **Shape is proved at bind** (the records-store rule above, plus `allow_direct=false`): primary, un-mirrored, no bucket `max_age`, no finite `max_msgs`/`max_bytes`; the trusted auth path verifies this via `STREAM.INFO` when it binds and refuses to serve otherwise |
+| `cotal_auth_<space>` KV | the credential ledger (`cred.<lifecycleUid>.<credentialId>` + issuance gates `gate.<lifecycleUid>` + the disjoint endpoint families `epgate.<endpoint>.<instanceId>` / `epcred.<endpoint>.<instanceId>.<credentialId>` + the staging family `stage.>` + source gates `srcgate.<issuerKeyId>.<id>` + lineage index `bysrc.…` + native-key issuance evidence `natkey.<userNkey>` + connection records `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` of user-mode admissions, §10, §13.1) + session ledger (`session.<sessionId>`, §13.6) | trusted auth path ONLY; no agent, endpoint, observer, admin, or host profile holds any grant (§13.9 matrix); **`allow_direct=false`** (every fence is a leader-served revision-pinned CAS write; Direct Get's follower/mirror reads would defeat read-your-writes, §13.1); CAS + monotonic states. **No bucket-wide age retention:** `gate.`, `epgate.`, `srcgate.`, and `session.` authority keys persist until their lifecycle/handle/session is explicitly terminal (an age-evicted `open` gate would silently reopen minting, or drop a `frozen`/`retired` fence); only `cred.`/`epcred.`/`bysrc.`/`conn.` rows carry a per-key TTL bounded by the credential TTL (NATS per-key message TTL, ≥ 2.12), never a bucket MaxAge; `stage.` rows follow their operation's retention, never a ledger row's. **Shape is proved at bind** (the records-store rule above, plus `allow_direct=false`): primary, un-mirrored, no bucket `max_age`, no finite `max_msgs`/`max_bytes`; the trusted auth path verifies this via `STREAM.INFO` when it binds and refuses to serve otherwise |
 | `cotal_issued_<space>` KV | issued-authority evidence (§13.15): `v1.<owner>.<actor>.<uid>.<generation>` (immutable evidence), `attempt.v1.…` (the one-field attempt row), `bysource.v1.<sha256>.…` (the reverse index from a source gate to the issuances depending on it) | Limits, file storage, no stream-wide age eviction, **`allow_direct=false`** (every read is a fence); create-only evidence, revision-CAS attempt. **Bounded by per-message TTL:** `allow_msg_ttl=true` and no subject delete markers; each row carries its own TTL to its generation's horizon plus the retention margin (§13.15), and nothing else removes it, so no row goes while its generation can authorize anything (a run admitted under it keeps its ceiling in its admission, §14.8). A store without `allow_msg_ttl` predates bounded retention: every provisioner, issuer and resolver checks both stores' shape with `STREAM.INFO` when it binds and refuses it, before it reads or writes either, and it is recreated, never adopted. Immutability is BROKER-ENFORCED the way the EPC store's is: `allow_rollup_hdrs=false, deny_delete=true, deny_purge=true`, set once at creation and verified by every provisioner that binds, so a holder of the issuer's own key row cannot replace evidence or empty the bucket with a `Nats-Rollup` header, a message delete, or a purge |
 | `cotal_accepted_<space>` KV | accepted rows (§13.15): `accepted.v1.<acceptedToken>`, one per issuance, written by the issuer at release | Limits, file storage, `allow_direct=true`: the client's per-key `DIRECT.GET` is the discovery read; create-only, with the same three broker-enforced flags and the same per-message TTL retention as the evidence store: a row lives until the horizon of the generation it names plus the retention margin |
 | `cotal_admission_<space>` KV | run admissions and revocations (§14.8): `admission.v1.<endpoint>.<runId>`, `revoked.v1.<endpoint>.<runId>` | Limits, file storage, no age eviction, `allow_direct=false`; both keys create-only and the marker permanent, BROKER-ENFORCED by `allow_rollup_hdrs=false, deny_delete=true, deny_purge=true` (a run-admitter's own key row admits no `Nats-Rollup` replacement of the admission, and no purge empties another run's row); retained while the run, its program, its journal or its lineage is resumable |
@@ -6041,7 +6050,7 @@ conforming alternative that erases it while `MaxAge` still passes: a finite
 rollup/compaction, or a retention-policy change; for these families finite count/byte
 limits MUST fail loud or `DiscardNew` rather than evict protected history, and message TTL
 and rollup MUST be disabled on protected subjects (a per-key TTL is permitted only on
-non-protected keys, e.g. the auth bucket's `cred.`/`bysrc.` index rows above and the
+non-protected keys, e.g. the auth bucket's `cred.`/`epcred.`/`bysrc.`/`conn.` rows above and the
 issued-authority rows, whose TTL ends after their generation's horizon (§13.15), never on a
 protected fact, head, or gate). NO principal, including operator, setup, and system tooling,
 not only §13.9 profiles, may `MSG.DELETE`/`PURGE`, `STREAM.DELETE`, or issue a
@@ -6459,10 +6468,13 @@ on its actor ledger, at the managed row's write and at every bearer exchange. Th
 within when the spawner's scope lists it, or when it is `spawn` and the scope lists `run`, and a
 role needs the spawner's scope to list `role:<r>`. In a policy-enabled space (§15) the bound also
 covers the `tags` and `access` management actions, including those a default persona holds: an
-agent holds either only when its spawner holds it, at the managed row's write and at every
-exchange. A forbid on a spawner also applies to every agent it launched, directly or through its
-launched agents (§15.3), so the bound holds for each target. On a user-auth space a `role:<r>` scope token
-mints no task-queue row: the agent binds only its row's own role. Endpoint commands are not part of
+agent holds either only when its spawner holds it, tested against the spawner's effective access
+with forbids included (§15.3), at the managed row's write and at every exchange. A forbid on an
+agent spawner also applies to every agent it launched, directly or through its launched agents
+(§15.3), so the bound holds for each target. Person launches are not covered (§15.3). The chain
+follows the spawner's permanent agent ID, which the manager records on the launched agent's managed
+row at launch (`launchIdentity.spawner` holds it), so a restart or a reused alias changes nothing.
+On a user-auth space a `role:<r>` scope token mints no task-queue row: the agent binds only its row's own role. Endpoint commands are not part of
 a user-auth grant: endpoint access there comes from the service owner's caller grants, which a spawn
 cannot write, so the manager refuses a persona that names `endpoints` (§13.7).
 
@@ -9440,18 +9452,19 @@ Each action names the kinds it may target:
 | --- | --- | --- |
 | `read` | `channel` | Reading the channel's live and retained content |
 | `post` | `channel` | Posting to the channel |
-| `{ call: commands, instanceId }` | `endpoint` | Calling each listed command on one endpoint instance |
+| `{ call: commands, endpoint: [name, owner], instanceId }` | `endpoint` | Calling each listed command on one instance of one endpoint |
 | `tags` | any kind this revision accepts | Adding and removing tag assignments on the target (§15.2) |
 | `access` | `person`, `agent` | Writing and removing rules whose `who` governs the target (§15.2) |
 | `launch` | `template` | Reserved. A writer of this revision refuses it. |
 
 For `call`, `commands` is an array of 1 to 16 distinct exact command names from the one contract
-registered for `instanceId` (§13.7), and `instanceId` names one exact registered endpoint instance
-(§13.2). Each command is evaluated as its own decision under the same rule `id` and `effect`.
-`which` MUST match the endpoint of that registration. A tag match does not authorize any other
-instance. A `call` forbid stands while it is stored: on every mint the issuer omits every class
-grant that can reach the named `instanceId`, whether or not that instance is registered. A `call`
-grant matches only while `instanceId` is registered and its current contract lists the command. A
+registered for `instanceId` (§13.7), `endpoint` names the endpoint by its name and owner token as
+the `endpoint` object kind does (§15.1), and `instanceId` names one exact endpoint instance (§13.2).
+Each command is evaluated as its own decision under the same rule `id` and `effect`. `which` MUST
+match that `endpoint`. A tag match does not authorize any other instance. A `call` forbid stands
+while it is stored: on every mint the issuer omits every class grant of that `endpoint` that can
+reach `instanceId`, whether or not that instance is registered. A `call` grant matches only while
+`instanceId` is registered for that `endpoint` and its current contract lists the command. A
 restart that registers the same `instanceId` under a new process epoch changes neither. A writer
 MUST refuse a `may` rule whose action is `tags` or `access` (§15.2). A specification for another
 action MUST define its target kind and access paths before a reader or writer accepts it. A rule
@@ -9481,7 +9494,8 @@ permission from an agent under their authority. An agent's management actions MU
 its own reach and never reach past the person it acts for. The launcher bound of §13.15 covers
 `tags` and `access` as it covers other scope tokens, at the managed row's admission and at every
 bearer exchange, and the default persona's grant of them is bounded the same way: an agent holds
-either action only when its spawner holds it. A forbid on an agent also applies to every agent it
+either action only when its spawner holds it, tested against the spawner's effective access with
+forbids included (§15.3). A forbid on an agent also applies to every agent it
 launched, directly or through its launched agents (§15.3). A forbid of `tags` or `access` never applies to a
 space owner acting as a person, and the authority MUST refuse at write a forbid whose `who` names a
 space owner as a person by exact ID; a tag-selected or all-of-kind forbid does not match one.
@@ -9568,7 +9582,7 @@ person may read every rule. An ordinary member never reads an owner-wide rule. R
 removal test the caller's current delegation authority and reach against the rule's recorded
 selectors and reach. They do not require the objects the rule references to be active or
 registered. For a `call` rule whose instance is not registered, service ownership is tested against
-the owner of the endpoint that `which` names.
+the owner of the endpoint that the action's `endpoint` names.
 
 Before adding or removing a tag assignment, the authority MUST check every stored rule that
 reads or would read that assignment, regardless of which side wrote it. A rule reads the
@@ -9646,8 +9660,10 @@ A principal's **effective access** is the set of (action, object) pairs this sec
 each with the rows §15.4 compiles for it.
 
 A forbid whose `who` matches an agent also applies, at every evaluation, to every agent that agent
-launched, directly or through agents those launched, along the managed launch chain of §13.15
-(each launched agent's recorded spawner). A launched agent is therefore forbidden whatever its
+launched, directly or through agents those launched, along the managed launch chain of §13.15.
+The chain follows each launched agent's recorded spawner: the spawner's permanent agent ID, recorded
+on the launched agent's managed row at launch (`launchIdentity.spawner` holds it), so a restart or a
+reused alias changes nothing. A launched agent is therefore forbidden whatever its
 spawner is forbidden, so the §13.15 bound on `tags` and `access` holds for each target. Agents a
 person launched are not covered by this sentence.
 
@@ -9706,7 +9722,9 @@ can store a forbid.
 
 Enablement runs in two steps. First, before enabling any policy write, the authority MUST fence
 readers and writers that do not understand the person key of §15.1, and MUST refuse this step
-while any such process is live. Only then may it enable tag
+while any such process is live. It MUST also refuse this step while any JWT it released before its
+callout wrote connection records (§10) is unexpired, because no record names that JWT's
+connections for eviction. Only then may it enable tag
 and grant writes. Second, as a later step, the authority sets the durable per-space forbid-write
 enable marker. Only the authority can set it, and without it no writer may store a forbid. The
 authority MUST set it only after a complete census confirms support in every issuer and authorizer
@@ -9799,14 +9817,9 @@ that principal's credential carries the row. Only tag conditions on the channel 
 lower to literal rows. The authority evaluates such a rule for each subject against current
 assignments. A `read` grant, a `post` grant and a forbid each emit one row for each matching name,
 with or without a channel (§15.2 defines existence), so that each stands before the channel
-appears. Existence only orders the `read` group (below). The authority MUST observe channel
-appearance on the same records that define existence: a registry entry created in
-`cotal_channels_<space>` and the first retained message under a name on `CHAT_<space>` or
-`EXT_<space>`. When a channel appears under a name for which an affected credential would carry a
-row, of any kind, that it does not carry, the authority MUST at once reissue that credential as a
-pure widening (§15.5). A row that does not fit the literal row budget is not added; the channel is
-recorded among the over-budget `read` channels of the new issuance record and is read through the
-trusted reader. An exact `which` ID always compiles, by the same rules as a match. For example, a `same: ["project"]` read grant gives an agent with `project:checkout` one
+appears. A channel's appearance therefore changes no compiled row and triggers no reissue.
+Existence only orders the `read` group at the next mint (below). An exact `which` ID always
+compiles, by the same rules as a match. For example, a `same: ["project"]` read grant gives an agent with `project:checkout` one
 subscribe `allow` row for each channel name that carries `project:checkout`. Neither form
 lowers to a wildcard row. A tag write that changes which names match is a policy change under
 §15.5.
@@ -9844,15 +9857,22 @@ matching name, with or without a channel (above).
   through the trusted reader under §9 item 6, for retained history and the durable backstop, and
   has no broker live tail of them. The trusted reader for CHAT and plugin channels is the
   `delivery` control service; this revision specifies its `readHistory` op for plugin channels
-  (§7.1), and the later interface defines the op a principal uses for a CHAT channel.
+  (§7.1), and the later interface defines the op a principal uses for a CHAT channel. A governed
+  Observer or Admin holds no application publish (Appendix B), so it has no request row to that
+  service and no trusted reader in this revision: the write's reply names its over-budget
+  channels, and it cannot read them until the later interface defines its path. A `read` grant on
+  a plugin channel for a governed Observer or Admin is likewise stored without rows and named in
+  the write's reply.
 
 Each credential generation's issuance record holds its **issued read set**: the channel names and
 channel patterns its compiled `read` rows carry, plus the over-budget `read` channels authorized at
-its mint. A pattern in the set covers a channel by the cover test of §7.1, so a stock `>` principal
-holds `>` there, never an empty set. A trusted reader intersects the issued read set of the
+its mint, and the `read` denies that generation carried. A pattern in the set covers a channel by
+the cover test of §7.1, so a stock `>` principal holds `>` there, never an empty set. A channel a
+recorded deny covers is outside the set. A trusted reader intersects the issued read set of the
 request's credential generation (§15.5) with the current committed policy, either denial winning
-(§9 item 6). A channel authorized after that mint is not in the set, so a widening reaches the
-trusted reader only with the replacement credential.
+(§9 item 6). A channel authorized after that mint is not in the set, and neither is one a recorded
+deny covers, so a widening, including the removal of a deny, reaches the trusted reader only with
+the replacement credential.
 
 The issuer MUST NOT truncate a list or drop any other row to make a literal row fit.
 
@@ -9912,17 +9932,32 @@ In a policy-enabled space each credential the authority releases for a lifecycle
 released for that lifecycle, and its `chathist_` reader name carries it (§8). A credential holds
 create, info, fetch and delete rows only for the reader of its own generation, so a replacement
 credential can never read a consumer that a superseded credential created during the overlap.
-From commit the trusted reader moves into `dlv_` only copies that both the committed policy and the
-issued read set of the lifecycle's newest admitted generation allow (§9 item 6, §15.4), so the
-overlap leaves no direct fetch path to a copy forbidden at commit.
 
-A request's credential generation is that of the credential whose admitted connection owns the
-request's reply inbox `_INBOX_<connId>`, read from the callout's connection record for that
-`connId` (§10). Work with no request, such as moving copies into `dlv_`, uses the newest generation
-for which the broker has admitted a connection in that lifecycle, as the connection records show.
-`<cg>` stays a name suffix that no claim carries (§8). A reissue
-that must be able to evict the superseded credential's connections alone rotates the lifecycle's
-root credential under §10, so the superseded and replacement credentials have distinct
+**Trusted-read requests.** In a policy-enabled space a credential's request rows for the delivery
+endpoint's trusted-read commands ride the `one` route of the versioned rail (§13.2) under its
+credential generation: it publishes `cotal.<space>.ep.v1.one.delivery.<command>.<owner>.<actor>.<uid>.<cg>.*`
+and reads replies on `cotal.<space>.ep.v1.reply.*.*.*.<owner>.<actor>.<uid>.<cg>.*`, the shape of a
+listing generation's rows (§13.15). Here the generation token is `<cg>` in decimal, at most 16
+digits, so it never has the 32-character length of an issued generation. The trusted-read commands are
+`readHistory` (§7.1), which a policy-enabled space reaches only as this command, and the CHAT read
+the later interface defines. The handler reads `<cg>` from the subject, so the broker enforces it.
+It refuses a request whose `<uid>` is not the caller's current lifecycle, and one naming a
+generation whose issuance record is neither the lifecycle's head issuance record nor its superseded
+overlap partner. The durable join, leave and list rows are unchanged, and a stock space reaches
+`readHistory` as before. `<cg>` names no claim (§8); the credential names it only through its own
+rows.
+
+**Moving copies.** From commit the trusted reader moves into `dlv_` only copies that both the
+committed policy and the issued read set of the lifecycle's newest accepted generation allow
+(§9 item 6, §15.4), so the overlap leaves no direct fetch path to a copy forbidden at commit. A
+generation is accepted once the authority has marked it so on its issuance record. The authority
+writes that mark once, when it first observes a connection of that generation connected on the
+broker, by connect advisory or connection list, reading the generation from the connection record
+(§10). The mark has no TTL. While no generation of the lifecycle is marked, nothing moves into
+`dlv_` until one is. Eviction still targets every connection record of the credential.
+
+A reissue that must be able to evict the superseded credential's connections alone rotates the
+lifecycle's root credential under §10, so the superseded and replacement credentials have distinct
 `credentialId` values and distinct recorded `{serverId, cid}` pairs.
 
 The authority MUST report success only after confirming the boundary. If it cannot confirm the
@@ -9939,15 +9974,20 @@ A pure widening releases the replacement credential at once, without evicting th
 connection. A pure narrowing of an online principal whose reconnect fits §10 Connect limits MUST
 overlap. The authority releases the replacement credential once the change is committed, the
 superseded `cred.` row reads revoked (§10), and both read steps above are verified. It then keeps
-verifying eviction of the superseded connections. Eviction of a credential targets every
-`{serverId, cid}` pair the callout recorded for its `credentialId` (§10; Appendix B,
-`evictSessionConnections`), read again after its revocation is acknowledged, and never the whole
+verifying eviction of the superseded connections. A revocation is **acknowledged** when the
+authority reads back the revoking write's `cred.` row as revoked. Eviction of a credential targets
+every `{serverId, cid}` pair the callout recorded for its `credentialId` (§10; Appendix B,
+`evictSessionConnections`), read again after its revocation is acknowledged by enumerating
+`conn.<lifecycleUid>.<credentialId>.>` through the sealed scanner (§13.9), and never the whole
 principal. Because a callout that read the `cred.` row as active just before the revocation can
 still admit and record a connection, eviction is verified only by a complete scan that starts
-after the revocation was acknowledged plus the callout's response deadline, the longest time the
-broker waits for a callout reply, reads the recorded pairs again at its start, and finds none of
-them live. The target is 3 seconds from commit to verified eviction, measured by a
-conformance cell; stock NATS does not guarantee it. A verified eviction later than that is a miss.
+after the revocation was acknowledged plus the callout's response deadline, reads the recorded
+pairs again at its start by the same enumeration, and finds none of them live. The response
+deadline is a deployment setting that MUST be at least every broker's auth callout timeout
+(`auth_timeout`: 2 seconds by default in nats-server, and the TLS timeout plus 1 second under TLS).
+The target is 3 seconds from commit to verified eviction, measured by a conformance cell; stock NATS
+does not guarantee it. The target assumes a response deadline short enough for the eviction round
+trips to fit after it. A verified eviction later than that is a miss, whatever the deadline.
 On a miss the change is stored and enforcement is not confirmed. The authority MUST revoke the
 replacement credential as well, evict the pairs recorded for the replacement's `credentialId` and
 verify that eviction by the same rule, then tell the writer as the previous paragraph says, and release nothing
@@ -10089,6 +10129,7 @@ narrows the Observer and Admin rows for a governed person.
   capability, none by default
 - `P.chat.*.*.<ch>` for every `allowSubscribe` channel, the **live read boundary**: native core-sub join/leave is a `sub.allow`-bounded subscribe to this subject (wildcard sender owner+actor), so an agent whose ACL permits a channel joins it alone with no manager. Wildcards preserved (e.g. `P.chat.*.*.team.>` for `allowSubscribe: team.>`); a `team.>` grant matches strictly deeper channels, not the bare `team`; a `>` grant is read-all chat in the space on credential compromise
 - from an `interactive` row (§13.21): `P.chat.<owner>.*.events.<owner>.*`, the live event channels of the agents under its owner
+- in a policy-enabled space (§15.5): `P.ep.v1.reply.*.*.*.<owner>.<actor>.<uid>.<cg>.*`, the replies to its own trusted-read requests under its credential generation
 
 `pub.allow`:
 
@@ -10096,6 +10137,7 @@ narrows the Observer and Admin rows for a governed person.
 - `P.inst.*.*.<owner>.<actor>` (DM any recipient, forge-locked to me as sender)
 - `P.svc.*.<owner>.<actor>` (anycast any role, as me)
 - `P.live.<manager|delivery>.<owner>.<actor>` (plane liveness probe, as me, §6.1; the agent holds no `live` serve filter)
+- in a policy-enabled space (§15.5): `P.ep.v1.one.delivery.<command>.<owner>.<actor>.<uid>.<cg>.*` for each trusted-read command of the delivery endpoint (`readHistory` in this revision), under its own credential generation
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
   `P.ep.prin.agent.<owner>.*.*.*.<command>.owner.<owner>.<actor>.<uid>.*` for each of `describe`,
@@ -10141,8 +10183,10 @@ narrows the Observer and Admin rows for a governed person.
   `$JS.API.CONSUMER.MSG.NEXT.<DLV>.<dlvD>` and `$JS.ACK.<DLV>.<dlvD>.>`, the **durable
   backstop**. It binds only its own pre-created per-member DELIVER consumer `dlvD`, which carries the
   trusted reader's re-authorized handoff (§8). With an empty `allowSubscribe` the consumer does not
-  exist and only the info row is granted, so the read answers that the consumer is absent. The agent
-  holds no grant on the mixed pre-auth `INBOX` fan-out stream.
+  exist and only the info row is granted, so the read answers that the consumer is absent. In a
+  policy-enabled space (§15) the test is the principal's effective read access instead: the consumer
+  exists and the `MSG.NEXT` and `$JS.ACK` rows are granted when that access is nonempty, whatever the
+  launch grant. The agent holds no grant on the mixed pre-auth `INBOX` fan-out stream.
 - `$JS.API.DIRECT.GET.<KV>` (the on-demand presence read, §6)
 - `$JS.API.CONSUMER.CREATE.<KV>.>`
 - `$JS.API.CONSUMER.INFO.<KV>.>`
@@ -10317,8 +10361,10 @@ single-function profiles, each granting only the verbs its function needs and no
   bucket, provided that read began after each of them arrived. Before it asks for that inventory,
   the manager MUST fence the lifecycle: it narrows the lifecycle's read-ACL row to an empty
   `allowSubscribe` with a compare-and-set update of the existing row, keeping its ceiling and never
-  creating a row, under a deprovisioner credential pinned to that lifecycle. The daemon MUST read the
-  lifecycle's exact ACL row immediately before a `durableJoin` writes the row that creates or reopens
+  creating a row, under a deprovisioner credential pinned to that lifecycle. In a policy-enabled
+  space (§15) the same update also sets the explicit marker `retiring: true` on the row, and the
+  marker, not the empty `allowSubscribe`, is the fence: a row without it is not fenced (§7.1).
+  The daemon MUST read the lifecycle's exact ACL row immediately before a `durableJoin` writes the row that creates or reopens
   its membership, and again after that write. It MUST refuse the join when the channel is not within
   that row, and after the write it MUST first remove the row by its exact key. Every other membership
   write, such as a leave's tombstone or an activation, MUST update only the revision it read and MUST
@@ -10525,7 +10571,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement with a required overlap for a pure narrowing and a client continuity rule. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space a `chathist_` reader name carries the credential generation (§8, Appendix B), a §15.5 reissue may rotate the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), each issuance record holds an issued read set that trusted readers intersect with committed policy (§7.1, §9), the callout records each connection it admits under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` with its `connId` and credential generation, for targeted eviction and to name a request's generation (§10, §15.5), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
+| 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.2, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement with a required overlap for a pure narrowing and a client continuity rule. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space a `chathist_` reader name carries the credential generation (§8, Appendix B), a §15.5 reissue may rotate the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), each issuance record holds an issued read set that trusted readers intersect with committed policy (§7.1, §9), the callout records each connection it admits in user mode under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>`, with its credential generation in a policy-enabled space, for targeted eviction (§10, §15.5), a policy-enabled space's trusted-read requests ride `ep.v1` under the credential's decimal generation (§13.2, §15.5, Appendix B), the retirement fence there is an explicit `retiring: true` marker on the ACL row (§7.1, Appendix B), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
 | 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
 | 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |
