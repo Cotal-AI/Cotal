@@ -1,23 +1,23 @@
-/** Real hosted startAuthService over an owned broker and delayed TCP link. Ordinary receipt
- * fixtures exercise startup, continuation, expiry and shutdown. The separate service callout
- * suites cover authentic service receipts and their retention. No daemon or OS service is used. */
+/** Real hosted startAuthService over an owned broker. A delayed TCP link exercises startup and
+ * shutdown, and leader-read tracing checks periodic cleanup with staged service receipt history.
+ * Separate callout suites cover authentic service issuance. */
 import { strict as nodeAssert } from "node:assert";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { Kvm } from "@nats-io/kv";
 import { createUser } from "@nats-io/nkeys";
-import { epAuthBucket, mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams } from "@cotal-ai/core";
-import { startAuthService, type AuthServiceHandle } from "@cotal-ai/auth";
+import { contractDigest, epAuthBucket, mintCreds, mintLifecycleUid, nativeIssuanceKey, newIdentity, serviceEndpointActor, setupSpaceStreams } from "@cotal-ai/core";
+import { openAuthAuthorityPlane, startAuthService, type AuthAuthorityPlaneHandle, type AuthServiceHandle } from "@cotal-ai/auth";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { CorruptNativeIssuanceEvidence, pruneNativeIssuance } from "../src/native-issuance.js";
-import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { startHostedAuthFixture, type HostedAuthAccount } from "./_hosted-auth-fixture.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
-const fixture = await startHostedAuthFixture("natstart", 1);
+const fixture = await startHostedAuthFixture("natstart", 2, { keepFiles: true });
 const account = fixture.accounts[0]!;
 const { space, store, stateDir, accountPublicKey, auth } = account;
 const quiet = () => {};
@@ -58,13 +58,84 @@ let service: AuthServiceHandle | undefined;
 const open = () => startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() },
   space, servers, store, storeIdentity: store.identity, stateDir });
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
-const record = (exp: number) => ({ v: 1, space, owner: `u_${"a".repeat(26)}`, actor: "fixture",
+const record = (exp: number, rowSpace = space) => ({ v: 1, space: rowSpace, owner: `u_${"a".repeat(26)}`, actor: "fixture",
   lifecycleUid: mintLifecycleUid(), credentialId: mintLifecycleUid(), view: "agent", connId: "fixture", iat: 1, exp });
 const until = async (test: () => Promise<boolean>, message: string) => {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) { if (await test()) return; await wait(20); }
   assert.fail(message);
 };
+
+async function checkPeriodicTraffic({ space, accountPublicKey, auth, store, stateDir }: HostedAuthAccount): Promise<void> {
+  await setupSpaceStreams({ servers: fixture.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  const bucket = epAuthBucket(space), readSubject = `$JS.API.STREAM.MSG.GET.KV_${bucket}`;
+  const observer = await openAuthorityClient({ server: fixture.servers, space, dataAccount: { pub: accountPublicKey, signingSeed: auth.account.signingSeed! },
+    label: `smoke:${space}`, grants: (id) => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`, readSubject] }), log: quiet });
+  let plane: AuthAuthorityPlaneHandle | undefined;
+  try {
+    const kv = await new Kvm(observer.nc).open(bucket);
+    const putOrdinary = async (exp: number) => {
+      const key = nativeIssuanceKey(createUser().getPublicKey());
+      await kv.create(key, encode(record(exp, space)));
+      return key;
+    };
+    const beforeHistory = await putOrdinary(Math.floor(Date.now() / 1000) + 3);
+    const serviceRows = await seedRetainedHistory(kv, space, accountPublicKey, observer.nc.info!.server_id);
+    const historySeqs = new Set(serviceRows.map(({ seq }) => seq));
+    const lastHistorySeq = serviceRows.at(-1)!.seq;
+    const reads: number[] = [];
+    let exactHistoryReads = 0;
+    observer.nc.subscribe(readSubject, { callback: (_err, msg) => {
+      const req = msg.json<{ next_by_subj?: string; seq?: number }>();
+      if (req.seq === undefined) return;
+      if (req.next_by_subj === `$KV.${bucket}.natkey.>`) reads.push(req.seq);
+      else if (req.next_by_subj === undefined && historySeqs.has(req.seq)) exactHistoryReads++;
+    } });
+    await observer.nc.flush();
+    plane = await openAuthAuthorityPlane({ server: fixture.servers, space, dir: stateDir, identityRoot: stateDir, identityStore: store,
+      dataAccount: { pub: accountPublicKey, signingSeed: auth.account.signingSeed! }, log: quiet, nativeIssuancePruneMs: 100 });
+    let fence: string | undefined;
+    void plane.fenced.then(reason => { fence = reason; });
+    await until(async () => reads.includes(lastHistorySeq + 1), "startup walk did not reach the end of retained history");
+    const start = reads.length;
+    const expired = await putOrdinary(2);
+    const liveAfterHistory = await putOrdinary(Math.floor(Date.now() / 1000) + 3600);
+    await until(async () => (await kv.get(expired))?.operation === "PURGE", "periodic walk did not purge new expired ordinary evidence");
+    const historyReads = reads.slice(start).filter((seq) => historySeqs.has(seq)).length + exactHistoryReads;
+    console.log(`periodic walk purged new ordinary evidence; ${historyReads} reads targeted checked service history`);
+    assert.equal(historyReads, 0, "periodic cleanup must not reread retained service history");
+    await until(async () => (await kv.get(beforeHistory))?.operation === "PURGE", "ordinary receipt before retained history was never revisited");
+    assert.equal(reads.slice(start).filter(seq => historySeqs.has(seq)).length + exactHistoryReads, 0, "expiration of old live evidence must not trigger history reads");
+    assert.equal((await kv.get(liveAfterHistory))?.operation, "PUT");
+    for (const { key, seq } of serviceRows) assert.equal((await kv.get(key))?.revision, seq, "service receipt must remain unchanged");
+    await kv.put(serviceRows[0]!.key, encode({ v: 1 }));
+    await until(async () => fence !== undefined, "corrupt new revision of checked evidence did not fence the plane");
+    assert.match(fence!, /^native-issuance cleanup failed:/);
+    assert.equal((await kv.get(serviceRows[0]!.key))?.operation, "PUT", "corrupt evidence must not be purged");
+    console.log("periodic cleanup retained service receipts, revisited old live evidence, and fenced on a corrupt replacement");
+  } finally {
+    await plane?.close();
+    await observer.close();
+  }
+}
+
+async function seedRetainedHistory(kv: Awaited<ReturnType<Kvm["open"]>>, space: string, accountPublicKey: string, serverId: string) {
+  const owner = `u_${"a".repeat(26)}`;
+  const coordinates = { space, accountPublicKey, endpoint: "org.example.history", instanceId: mintLifecycleUid() };
+  const principal = { owner, actor: serviceEndpointActor({ ...coordinates, owner }), lifecycleUid: mintLifecycleUid() };
+  const rootCredentialId = mintLifecycleUid(), digest = contractDigest({ fixture: "native-issuance" });
+  const witness = { ...coordinates, principal, rootCredentialId, approvalDigest: digest, registrationProof: digest,
+    processEpoch: 1, registrationRevision: 1, nameAuthorityRevision: 1, registrationRequestId: "a".repeat(32) };
+  const history: { key: string; seq: number }[] = [];
+  for (let i = 0; i < 96; i++) {
+    const userNkey = createUser().getPublicKey(), key = nativeIssuanceKey(userNkey);
+    const seq = await kv.create(key, encode({ ...record(2, space), ...principal, credentialId: rootCredentialId, view: "service-endpoint",
+      service: { witness, credentialId: mintLifecycleUid(), connection: { userNkey, serverId, clientId: i + 1 } } }));
+    history.push({ key, seq });
+  }
+  return history;
+}
+
 try {
   await setupSpaceStreams({ servers: fixture.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   const kv = await new Kvm(admin.nc).open(epAuthBucket(space));
@@ -149,6 +220,7 @@ try {
   await wait(150);
   assert.equal(reads, readsAtClose, "close must leave no cleanup timer or flight");
   console.log("close cancels cleanup without draining history or leaving a timer");
+  await checkPeriodicTraffic(fixture.accounts[1]!);
 } finally {
   await service?.close();
   await admin.close();
@@ -156,7 +228,7 @@ try {
   for (const timer of timers) clearTimeout(timer);
   await new Promise<void>((resolve) => proxy.close(() => resolve()));
   // Retain broker state as evidence, and stop the exact broker this fixture owns.
-  await fixture.stopBroker();
+  await fixture.close();
 }
 console.log("native issuance startup smoke passed");
 emitSentinel({ passed: cells(), failed: 0 });
