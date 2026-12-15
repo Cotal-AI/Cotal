@@ -22,6 +22,8 @@ To add it yourself, run this on the machine where the client runs its agents:
 cotal ext add @cotal-ai/acp
 ```
 
+![Terminal output of cotal ext list showing @cotal-ai/acp installed alongside the included connectors and providing the acp command and T3 Code and Zed client setup](../assets/cli-ext-list.webp)
+
 After `npm i -g cotal-ai` or an app update replaces Cotal, the extension can be older than it.
 The first `cotal acp` after that brings it to Cotal's version before it starts, with the reconcile that any other command runs first, and says nothing on standard output while it does.
 That start takes as long as the reconcile any other command runs after an update, and a second start at the same time waits for the first and finds nothing left to do.

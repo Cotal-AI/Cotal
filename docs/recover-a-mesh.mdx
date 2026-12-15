@@ -26,6 +26,8 @@ These logs live in the Cotal home's service-instance store, not the project's `.
 You can read a captured log after `cotal down` without the credentials the service used to start.
 Manager lines begin with their UTC write time.
 
+![Terminal output of cotal service logs stack-manager showing the service instance metadata and timestamped manager startup, lease, reconciliation, and registration lines](../assets/recover-service-logs.webp)
+
 Only the retained legacy launcher writes these files under the mesh's project folder:
 
 | Log | Component |
@@ -73,6 +75,8 @@ On an authenticated manager start, unfinished static lifecycle operations reconc
 Run `cotal status --components` to see the reconciliation state and failed aliases.
 The manager status response also includes `staticReconciliation` with its last sweep counts.
 Each failed alias reports its durable phase and disposition.
+
+![Terminal output of cotal status --components showing the selected space, running owned stack services, and Component Health rows with static reconciliation state](../assets/cli-status-components.webp)
 
 | Report | Next action |
 | --- | --- |
