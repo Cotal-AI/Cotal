@@ -5,9 +5,9 @@
 # for it and that nothing on the machine would update it unattended. Then it takes the two paths a person has to a newer
 # package: a software centre (PackageKit's install-local) and a terminal.
 #
-# The runner's account has no password a polkit agent could give. So after recording which action polkit asked for,
-# the script completes the software-centre install as root, standing in for the administrator who would authenticate,
-# and the line says so. The app's own Settings download needs a display, so the link it would offer is composed by the
+# The runner's account has no password a polkit agent could give. So after recording, from the system bus, which
+# PackageKit action polkit checked, the script completes the software-centre install as root, standing in for the
+# administrator who would authenticate, and the line says so. The app's own Settings download needs a display, so the link it would offer is composed by the
 # app's rule from the package-format marker it reads, and is not clicked. The bundled CLI runs once, as
 # `cotal update --self`, which the desktop runtime refuses before it changes anything; it is given both telemetry
 # opt-outs.
@@ -101,26 +101,48 @@ after() {
   echo "after link=$([ "$target" = /usr/lib/Cotal/bin/cotal ] && echo ok || echo other) marker=$marker_now"
 }
 
-# 5. The software-centre path: PackageKit's local install, answered by a polkit agent for this run's administrator.
+# 5. The software-centre path: PackageKit's local install, with the polkit action it checks read from the system bus.
 packagekit=present
 if ! command -v pkcon >/dev/null; then
   quiet sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y packagekit packagekit-tools policykit-1
   packagekit=installed-for-test
 fi
 quiet sudo systemctl start packagekit || true
-polkit=not-asked; action=none; answered=none
-journal_start=$(date '+%Y-%m-%d %H:%M:%S')
+authorization=none; action=none; answered=none
+# polkit's CheckAuthorization(subject, action_id, details, flags, cancellation_id), as the bus carries it while the
+# account's install runs. Only the PackageKit action id is kept, as a fixed word; anything else reads as unrecorded.
+monitor_out="$work/polkit-calls.json"
+sudo busctl --system monitor org.freedesktop.PolicyKit1 --json=short \
+  --match="type='method_call',interface='org.freedesktop.PolicyKit1.Authority',member='CheckAuthorization'" >"$monitor_out" 2>/dev/null &
+monitor=$!
+sleep 1
 status=0; centre_out=$(pkcon --noninteractive install-local "$newer" 2>&1) || status=$?
-asked=$(sudo journalctl --since "$journal_start" -u polkit --no-pager 2>/dev/null | grep -oE 'org\.freedesktop\.packagekit\.[a-z-]+' | head -1 || true)
-if [ -n "$asked" ]; then polkit=asked; action=${asked#org.freedesktop.packagekit.}
-elif [ "$status" != 0 ] && printf '%s' "$centre_out" | grep -qiE 'authenticat|authoriz'; then polkit=asked; action=unrecorded
+sleep 1
+sudo kill "$monitor" 2>/dev/null || true
+wait "$monitor" 2>/dev/null || true
+recorded=$(python3 - "$monitor_out" <<'READ' 2>/dev/null || true
+import json, re, sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try: message = json.loads(line)
+    except ValueError: continue
+    if message.get("member") != "CheckAuthorization": continue
+    data = (message.get("payload") or {}).get("data")
+    if not isinstance(data, list) or len(data) < 2 or not isinstance(data[1], str): continue
+    match = re.fullmatch(r"org\.freedesktop\.packagekit\.([a-z-]+)", data[1])
+    print(match.group(1) if match else "other")
+    break
+READ
+)
+action=${recorded:-unrecorded}
+if [ "$status" != 0 ] && { [ -n "$recorded" ] || printf '%s' "$centre_out" | grep -qiE 'authenticat|authoriz'; }; then authorization=required
+elif [ "$status" = 0 ] && [ -n "$recorded" ]; then authorization=granted
 fi
-if [ "$status" != 0 ] && [ "$polkit" = asked ]; then
+if [ "$status" != 0 ] && [ "$authorization" = required ]; then
   # The administrator's authentication, stood in for by root on this disposable runner.
   status=0; quiet sudo pkcon --noninteractive install-local "$newer" || status=$?
   answered=root-stand-in
 fi
-echo "centre polkit=$polkit action=$action answered=$answered packagekit=$packagekit exit=$status version=$(installed_version)$label"
+echo "centre authorization=$authorization action=$action answered=$answered packagekit=$packagekit exit=$status version=$(installed_version)$label"
 after
 
 # 6. The terminal path, from the stock package again.
