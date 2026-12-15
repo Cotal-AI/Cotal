@@ -19,7 +19,7 @@
  *
  * Printed: counts, milliseconds, byte sizes, hashes and closed words only.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
@@ -63,6 +63,8 @@ const scratchRoot = mkdtempSync("/var/tmp/held-reader-measure-");
 chmodSync(scratchRoot, 0o700);
 
 interface Space { readonly space: string; readonly instance: string; readonly count: number }
+/** A child a record names: its pid and its start token, read when it was spawned. A fixture without one names this process. */
+interface Child { readonly pid: number; readonly start: string }
 interface Fixture { readonly base: string; readonly homeDir: string; readonly cotalHome: string; readonly seatRoot: string; readonly files: number; readonly largest: number; readonly total: number }
 type Pad = "realistic" | "max";
 
@@ -73,7 +75,7 @@ const padded = (text: string, pad: Pad): string => pad === "max" ? `${text}${" "
 
 let fixtures = 0;
 /** One synthetic home: a custody root of held seats under `<home>/.cotal/seats` and one cleanup record per space under the daemon home. */
-function writeFixture(pad: Pad, spaces: readonly Space[]): Fixture {
+function writeFixture(pad: Pad, spaces: readonly Space[], options: { children?: readonly Child[]; lifecycle?: (n: number) => string } = {}): Fixture {
   const base = join(scratchRoot, `home-${++fixtures}`);
   const homeDir = join(base, "home"), cotalHome = join(base, "cotal"), seatRoot = join(homeDir, ".cotal", "seats"), spaceRoot = join(base, "space-root");
   for (const dir of [base, homeDir, join(homeDir, ".cotal"), seatRoot, cotalHome, join(cotalHome, "daemon"), spaceRoot]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
@@ -90,12 +92,39 @@ function writeFixture(pad: Pad, spaces: readonly Space[]): Fixture {
     for (let n = 0; n < count; n++) {
       const id = seatId(), seat = join(seatRoot, id);
       mkdirSync(seat, { mode: 0o700 });
-      const record = { version: 1, id, name: "synthetic-seat", socket: join(seat, "seat.sock"), token: "synthetic-token", custodianPid: process.pid, childPid: process.pid, custodianStart: own, childStart: own, bootId: boot, space: "synthetic-space", managerInstanceId: instance };
+      const child = options.children?.[serial] ?? { pid: process.pid, start: own };
+      const record = { version: 1, id, name: "synthetic-seat", socket: join(seat, "seat.sock"), token: "synthetic-token", custodianPid: process.pid, childPid: child.pid, custodianStart: own, childStart: child.start, bootId: boot, space: "synthetic-space", managerInstanceId: instance };
       put(join(seat, "record.json"), padded(JSON.stringify(record), pad));
-      put(join(seat, "hold.json"), padded(JSON.stringify({ v: 1, held: true, instanceId: instance, lifecycleUid: lifecycleOf(serial++), releasedAt: "2026-12-14T00:00:00.000Z", gen: 1 }), pad));
+      put(join(seat, "hold.json"), padded(JSON.stringify({ v: 1, held: true, instanceId: instance, lifecycleUid: (options.lifecycle ?? lifecycleOf)(serial++), releasedAt: "2026-12-14T00:00:00.000Z", gen: 1 }), pad));
     }
   }
   return { base, homeDir, cotalHome, seatRoot, files, largest, total };
+}
+
+/** `count` short-lived `sleep` children of this process, each with the pid and start token read at spawn. Nothing else is signalled afterwards: only these pids, and only while their start still equals the recorded one. */
+interface Spawned { readonly child: Child; readonly handle: ChildProcess }
+async function spawnChildren(count: number): Promise<Spawned[]> {
+  const out: Spawned[] = [];
+  for (let n = 0; n < count; n++) {
+    const handle = spawn("sleep", ["600"], { stdio: "ignore" });
+    await new Promise<void>((resolve, reject) => { handle.once("spawn", () => resolve()); handle.once("error", reject); });
+    const pid = handle.pid, start = pid === undefined ? undefined : processStartToken(pid);
+    if (pid === undefined || start === undefined) { handle.kill("SIGKILL"); throw new Error("a synthetic child has no pid or no start token"); }
+    out.push({ child: { pid, start }, handle });
+  }
+  return out;
+}
+/** Ends the spawned children by pid after checking each one's start against the recorded token, then waits for each to exit. Prints how many it ended and how many were already gone. */
+async function endChildren(label: string, spawned: readonly Spawned[]): Promise<void> {
+  let ended = 0, gone = 0;
+  for (const { child, handle } of spawned) {
+    if (identityVerdict(child.pid, child.start) !== "live") { gone++; continue; }
+    const exited = new Promise<void>((resolve) => { if (handle.exitCode !== null || handle.signalCode !== null) resolve(); else handle.once("exit", () => resolve()); });
+    try { process.kill(child.pid, "SIGTERM"); ended++; } catch { gone++; continue; }
+    await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 3_000))]);
+    if (identityVerdict(child.pid, child.start) === "live") { try { process.kill(child.pid, "SIGKILL"); } catch { /* already gone */ } await exited; }
+  }
+  info(`${label} children=${spawned.length} ended=${ended} already-gone=${gone}`);
 }
 
 /** A hash of every path, type, size, mode, modification time, inode and byte under `root`. A read changes none of them. */
@@ -196,6 +225,43 @@ try {
     cell(`${RECORDS + 1} held seats across two spaces read unknown, never a lower count`, !overRead.known && overRead.unchanged, { known: overRead.known, count: overRead.count });
     cell(`${RECORDS} held seats across two spaces read known ${RECORDS}`, atRead.known && atRead.count === RECORDS && atRead.unchanged, { known: atRead.known, count: atRead.count });
   } finally { rmSync(over.base, { recursive: true, force: true }); rmSync(at.base, { recursive: true, force: true }); }
+
+  // One lifecycle in two seat folders. Counted once only when both folders name the same child identity (pid and start token). Two different live children under one lifecycle break custody:
+  // counting once would show fewer live processes than exist, so the answer is unknown.
+  const pair = await spawnChildren(2);
+  try {
+    const same = writeFixture("realistic", [{ space: "space-a", instance: INSTANCE_A, count: 2 }], { children: [pair[0]!.child, pair[0]!.child], lifecycle: () => lifecycleOf(1) });
+    const split = writeFixture("realistic", [{ space: "space-a", instance: INSTANCE_A, count: 2 }], { children: [pair[0]!.child, pair[1]!.child], lifecycle: () => lifecycleOf(1) });
+    try {
+      const sameRead = await pass(same), splitRead = await pass(split);
+      cell("one lifecycle in two seat folders that name one child identity counts once", sameRead.known && sameRead.count === 1 && sameRead.unchanged, { known: sameRead.known, count: sameRead.count });
+      cell("one lifecycle in two seat folders that name two different live children reads unknown", !splitRead.known && splitRead.unchanged, { known: splitRead.known, count: splitRead.count });
+    } finally { rmSync(same.base, { recursive: true, force: true }); rmSync(split.base, { recursive: true, force: true }); }
+  } finally { await endChildren("lifecycle-pair", pair); }
+
+  // 120 distinct live children, one per record: the liveness part runs against 120 different /proc entries, not one. The children are `sleep` processes of this run, each recorded at spawn.
+  const crowd = await spawnChildren(RECORDS);
+  try {
+    const home = writeFixture("realistic", one, { children: crowd.map((entry) => entry.child) });
+    try {
+      await readHeldAgents(home.cotalHome, { HOME: home.homeDir });
+      const passes: Pass[] = [];
+      for (let n = 0; n < PASSES; n++) passes.push(await pass(home));
+      const ok = report("distinct-children-warm", { passes, fixture: home });
+      allUnchanged = allUnchanged && passes.every((p) => p.unchanged);
+      const live: number[] = [];
+      for (let round = 0; round < PASSES; round++) {
+        const begun = performance.now();
+        let count = 0;
+        for (const entry of crowd) if (identityVerdict(entry.child.pid, entry.child.start) === "live") count++;
+        live.push(performance.now() - begun);
+        if (count !== RECORDS) { cell("every distinct child is live to the liveness check", false, { live: count, of: RECORDS }); break; }
+      }
+      const l = stats(live);
+      info(`distinct-children-liveness-alone checks=${RECORDS} passes=${live.length} min-ms=${fixed(l.min)} median-ms=${fixed(l.median)} p95-ms=${fixed(l.p95)} max-ms=${fixed(l.max)} distinct-pids=${new Set(crowd.map((entry) => entry.child.pid)).size}`);
+      overBound = !ok || overBound;
+    } finally { rmSync(home.base, { recursive: true, force: true }); }
+  } finally { await endChildren("distinct-children", crowd); }
 
   // Where the time goes, on a fresh maximal home, outside every graded pass: the seat reader alone, and the synchronous liveness of 120 records, which no timer can cut short.
   const diag = writeFixture("max", one);
