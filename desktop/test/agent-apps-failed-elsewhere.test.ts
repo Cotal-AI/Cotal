@@ -25,12 +25,15 @@ function panelBundle(): Promise<string> {
 
 const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
 
-/** How the held action ends: refused by the service, or a finished sign-in that reports the app signed out or unreadable. */
-type End = "refused" | "signed-out" | "auth-unknown";
+/** How the held action ends: refused by the service, a finished sign-in that reports the app signed out or unreadable, or an
+ *  install that succeeds signed out while the service can't yet confirm it can use the app, so it goes on to sign in. */
+type End = "refused" | "signed-out" | "auth-unknown" | "installed-pending";
 
 async function openPanel(initial: AgentApp[]) {
   let listed = initial;
+  let management = "local";
   let end: End = "refused";
+  const ends: Record<string, End> = {};
   const requests: string[] = [];
   const held: (() => void)[] = [];
   const reply = (result: Record<string, unknown>) => ({ v: 1, event: "result", ok: true, result });
@@ -40,12 +43,14 @@ async function openPanel(initial: AgentApp[]) {
     openUrl: () => {},
     changed: () => {},
     async request(request: { op: string; name?: string }) {
-      if (request.op === "agent-apps") { requests.push("agent-apps"); return reply({ apps: listed, management: "local" }); }
+      if (request.op === "agent-apps") { requests.push("agent-apps"); return reply({ apps: listed, management }); }
       requests.push(`${request.op}:${request.name}`);
       await new Promise<void>(resolve => held.push(resolve));
       const found = listed.find(item => item.name === request.name)!;
-      if (end === "refused") return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } };
-      return reply({ app: { ...found, state: end } });
+      const how = ends[request.op] ?? end;
+      if (how === "refused") return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } };
+      if (how === "installed-pending") return reply({ app: { ...found, state: "signed-out", missing: [] }, serviceRefresh: { state: "pending", reason: "unconfirmed" } });
+      return reply({ app: { ...found, state: how } });
     },
   };
   const dom = new JSDOM(PANEL, { runScripts: "outside-only", url: "http://localhost" });
@@ -66,7 +71,10 @@ async function openPanel(initial: AgentApp[]) {
   return {
     dom, doc, panel, render, detail, message, notices,
     endAs: (next: End) => { end = next; },
+    endOpAs: (op: string, next: End) => { ends[op] = next; },
+    manage: (next: string) => { management = next; },
     list: (next: AgentApp[]) => { listed = next; },
+    requests: () => [...requests],
     press: async (label: string) => { render(); doc.querySelector<HTMLButtonElement>(`#app-list button[aria-label="${label}"]`)!.click(); await settle(); render(); },
     release: async () => { held.splice(0).forEach(resolve => resolve()); await settle(); render(); },
     actions: () => requests.filter(request => request !== "agent-apps"),
@@ -133,18 +141,19 @@ for (const c of CASES) {
       assert.equal(shown[0]!.querySelector("[role=status], [aria-live]"), null, "no second live region");
       assert.equal(a.doc.activeElement, focused, "the notice takes no focus");
       assert.equal(a.message.textContent, status, "the panel's status line is left alone");
-      const sent = a.actions().length;
+      const sent = a.requests().length;
       buttons[0]!.click(); await settle(); a.render();
       assert.equal(a.detail.title.textContent, c.app.title, "the failed app's setup opens");
       assert.equal(a.doc.activeElement, a.detail.title, "at its heading");
       assert.equal(a.detail.body.querySelector(".app-action button")?.getAttribute("aria-label"), `Try again: ${c.app.title}`, "with its Try again");
       assert.deepEqual(a.notices(), [], "the notice goes once the failed app's setup is open");
-      assert.equal(a.actions().length, sent, "opening it sends nothing");
+      assert.deepEqual(a.requests().slice(sent), [], "opening it sends nothing: no retry and no read");
     } finally { a.dom.window.close(); }
   }));
   test(`guard: ${c.label} while OpenCode's setup is open, then Back and OpenCode again: no notice comes back`, reported(async () => {
     const { a } = await failElsewhere(c);
     try {
+      assert.equal(a.notices().length, 1, "the notice shows first");
       a.panel.close(); a.render();
       a.panel.open("opencode"); a.render();
       assert.deepEqual(a.notices(), [], "no stale notice on return");
@@ -159,6 +168,7 @@ for (const name of ["codex", "claude"] as const) {
     try {
       const words = a.notices().map(node => node.textContent ?? "").join(" ");
       assert.doesNotMatch(words, /did not finish|still signed out|couldn’t install/, "no failed notice");
+      assert.equal(a.notices().some(node => [...node.querySelectorAll("button")].some(button => /Try again/.test(button.textContent ?? ""))), false, "no Try again in a notice");
       a.panel.open(name); a.render();
       assert.equal(a.detail.body.querySelector(".app-action button")?.getAttribute("aria-label"), `Check again: ${app.title}`, "its own setup offers Check again");
     } finally { a.dom.window.close(); }
@@ -173,5 +183,110 @@ test("control: a failure seen on the failed app's own setup shows no second noti
     await a.release();
     assert.deepEqual(a.notices(), [], "the detail's own status says it");
     assert.match(a.detail.body.textContent ?? "", /Couldn’t install/);
+  } finally { a.dom.window.close(); }
+}));
+
+// The notice's life, each case starting from a notice that is really shown: what keeps it, what retires it, and where focus goes.
+const third: AgentApp = { name: "pi", title: "pi", maker: "Mario Zechner", state: "missing", missing: ["pi"], install: { source: "pi.example" } };
+async function noticeOnOpenCode() {
+  const a = await openPanel([opencode, jcode, third]);
+  await a.press("Install: Jcode");
+  a.panel.open("opencode"); a.render();
+  await a.release();
+  assert.equal(a.notices().length, 1, "the notice shows first");
+  return a;
+}
+const accepted = async (a: Awaited<ReturnType<typeof openPanel>>, next: AgentApp[]) => { a.list(next); await a.panel.load(); a.render(); };
+
+test("an unchanged plain list keeps the notice while the failure still stands", reported(async () => {
+  const a = await noticeOnOpenCode();
+  try {
+    await accepted(a, [opencode, jcode, third]);
+    assert.equal(a.notices().length, 1, "the notice stays");
+    assert.match(a.notices()[0]!.textContent ?? "", /Cotal couldn’t install Jcode\./);
+  } finally { a.dom.window.close(); }
+}));
+
+for (const [label, next, manage] of [
+  ["a list that says Jcode is now installed", [opencode, { ...jcode, state: "installed", version: "1.0.0", missing: [] }, third], "local"],
+  ["a list without Jcode", [opencode, third], "local"],
+  ["a list with another package under Jcode's name", [opencode, { ...jcode, package: "jcode-next" }, third], "local"],
+  ["a list the panel may only read", [opencode, jcode, third], "other-copy"],
+] as const) {
+  test(`${label} retires the notice`, reported(async () => {
+    const a = await noticeOnOpenCode();
+    try {
+      a.manage(manage);
+      await accepted(a, [...next]);
+      assert.deepEqual(a.notices(), [], "the notice goes");
+    } finally { a.dom.window.close(); }
+  }));
+}
+
+test("leaving Agent apps retires the notice, and it does not come back", reported(async () => {
+  const a = await noticeOnOpenCode();
+  try {
+    a.panel.leave(); a.render();
+    a.panel.open("opencode"); a.render();
+    assert.deepEqual(a.notices(), [], "no notice on return");
+  } finally { a.dom.window.close(); }
+}));
+
+test("opening another app's setup retires the notice", reported(async () => {
+  const a = await noticeOnOpenCode();
+  try {
+    a.panel.open("pi"); a.render();
+    assert.deepEqual(a.notices(), [], "no notice on the next setup");
+  } finally { a.dom.window.close(); }
+}));
+
+test("starting another action retires the notice", reported(async () => {
+  const a = await openPanel([opencode, jcode, third]);
+  try {
+    await a.press("Install: Jcode");
+    a.panel.open("pi"); a.render();
+    await a.release();
+    assert.equal(a.notices().length, 1, "the notice shows first");
+    a.detail.body.querySelector<HTMLButtonElement>(".app-action button")!.click(); await settle(); a.render();
+    assert.deepEqual(a.notices(), [], "the notice goes when pi's install starts");
+    await a.release();
+  } finally { a.dom.window.close(); }
+}));
+
+test("a notice that goes while it has focus returns focus to the visible heading", reported(async () => {
+  const a = await noticeOnOpenCode();
+  try {
+    a.notices()[0]!.querySelector<HTMLButtonElement>("button")!.focus();
+    await accepted(a, [opencode, { ...jcode, state: "installed", version: "1.0.0", missing: [] }, third]);
+    assert.deepEqual(a.notices(), [], "the notice goes");
+    assert.equal(a.doc.activeElement, a.detail.title, "focus is on OpenCode's heading");
+  } finally { a.dom.window.close(); }
+}));
+
+test("control: a notice that goes while focus is elsewhere leaves focus where it is", reported(async () => {
+  const a = await noticeOnOpenCode();
+  try {
+    const back = a.doc.getElementById("app-detail-back") as HTMLButtonElement;
+    back.focus();
+    await accepted(a, [opencode, { ...jcode, state: "installed", version: "1.0.0", missing: [] }, third]);
+    assert.deepEqual(a.notices(), [], "the notice goes");
+    assert.equal(a.doc.activeElement, back, "focus stays on Back");
+  } finally { a.dom.window.close(); }
+}));
+
+test("Claude Code installed with service advice, then its sign-in refused on OpenCode's setup: the notice, and the advice stays", reported(async () => {
+  const claude = { ...signIn("claude"), state: "missing" as const, missing: ["claude"] };
+  const a = await openPanel([opencode, claude]);
+  try {
+    a.endOpAs("agent-app-install", "installed-pending");
+    a.endOpAs("agent-app-sign-in", "refused");
+    await a.press("Install: Claude Code");
+    await a.release();
+    a.panel.open("opencode"); a.render();
+    await a.release();
+    assert.equal(a.notices().length, 1, "the notice shows first");
+    assert.match(a.notices()[0]!.textContent ?? "", /Claude Code sign-in did not finish\./);
+    assert.equal(a.message.textContent, "Claude Code is installed. Cotal couldn't confirm that the background service can use it. Choose Check again.", "the service advice stays");
+    assert.deepEqual(a.actions(), ["agent-app-install:claude", "agent-app-sign-in:claude"], "nothing more is sent");
   } finally { a.dom.window.close(); }
 }));
