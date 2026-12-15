@@ -21,6 +21,7 @@ import { dirname, join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { loadSeatWriterGeneration, seatCheckpointDir } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { resumeEntry } from "./_resume-entry.js";
 import { parseResumeControlArgs } from "../../manager/src/resume.js";
 import { captureSeatCheckpoint } from "../src/lib/seat-capture.js";
 import { admitAndRestoreSeatCheckpoints } from "../src/lib/seat-resume.js";
@@ -50,24 +51,8 @@ function makeRepository(folder: string): void {
   git("commit", "-q", "-m", "base");
 }
 
-/** An inventory entry as the Manager's own schema reads it, so the Manager's parse refuses it only for what the cell changes. */
-function managerEntry(name: string, cwd: string, lifecycleUid: string | undefined): Record<string, unknown> {
-  return {
-    space: SPACE,
-    name,
-    identity: { mode: "open", id: "seat_one", ...(lifecycleUid === undefined ? {} : { lifecycleUid }) },
-    launch: {
-      connector: "no-such-connector",
-      runtime: "pty",
-      cwd,
-      source: { kind: "inline", ref: "seat-ref", configPath: join(scratch, "no-such-config.json"), configSha256: "a".repeat(64) },
-      allowSubscribe: [],
-    },
-    dependencies: [],
-    spawner: "smoke",
-    startedAt: new Date().toISOString(),
-  };
-}
+/** The complete entry of `_resume-entry.ts`, which is the entry the Manager's own schema reads, so the Manager's parse refuses it only for what the cell changes. */
+const managerEntry = (name: string, cwd: string, lifecycleUid: string | undefined) => resumeEntry({ space: SPACE, name, cwd, lifecycleUid, scratch });
 const inventoryOf = (agents: readonly Record<string, unknown>[]) => ({ version: "cotal-manager-resume/v2", space: SPACE, createdAt: new Date().toISOString(), agents });
 
 /** The entry the v0.205.2 Manager's prepare wrote for an open seat (preserved-resume.ts:243-305 at that tag): every field

@@ -46,7 +46,6 @@ import {
   type LocalProcessContext,
   maintenanceResumeVersion,
   writeMaintenanceResumeDocument,
-  loadSeatWriterGeneration,
   materializeFromManifest,
   type MaintenanceResumeDescriptor,
   seatCheckpointDir,
@@ -68,6 +67,8 @@ import { assertNoLiveServices } from "./down-services.js";
 import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
 import { waitForEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { captureSeatCheckpoint } from "../lib/seat-capture.js";
+import { SeatCaptureRefusal } from "../lib/seat-capture-refusal.js";
+import { captureStaged, preflightSeatDestination, publishedDestinationExists, readPublishedCapture, retainedSeats, type SeatCaptureJob } from "../lib/seat-capture-publish.js";
 import { stopLocalProcess } from "../lib/local-process-stop.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { restoreNextStep } from "../lib/restore.js";
@@ -257,6 +258,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           managerCommitJournaled = true;
         }
         if (!managerCommitJournaled) {
+        preflightRetriedDestination(root, mesh.space, resume, attemptId);
         const retryTarget = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
         // Plane-3 fence precedes the re-prepared inventory, exactly as on the fresh path.
         const retryDelivery = all.find((component) => component.name === "delivery");
@@ -348,6 +350,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         // would provide, and refusing after the stack is down would cost the operator a running mesh
         // to tell them the cut was never going to complete.
         assertSeatsCheckpointable(plan.inventory);
+        preflightSeatDestination(seatCheckpointDir(root, attemptId), mesh.space, retainedSeats(root, mesh.space, plan.inventory));
       } catch (cause) {
         // A refused prepare (or a live-unmanaged / uncheckpointable refusal) must not leave the
         // manager fenced in "preserving" mode with no running preservation to finish: abort the
@@ -489,6 +492,18 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
   }
 }
 
+/** A cut-intent retry reads the destination before it stops anything. With a commit intent for this attempt the stop may have run, so the capture's own outcome covers it. The refusal names the fence this run left in place. */
+function preflightRetriedDestination(root: string, space: string, resume: MaintenanceResumeDescriptor, attemptId: string): void {
+  const committing = readPreservationCommitIntent(root);
+  if (committing && committing.attemptId === attemptId) return;
+  try {
+    preflightSeatDestination(seatCheckpointDir(root, attemptId), space, retainedSeats(root, space, parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, resume).inventory)));
+  } catch (error) {
+    if (!isCommandFailure(error) || error.code !== "LIFECYCLE_BLOCKED") throw error;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.message} The stack stays fenced for preservation attempt ${attemptId}.`, { target: error.target, remedy: error.remedy });
+  }
+}
+
 /**
  * Refuse any seat the cut could not checkpoint, from the prepared inventory alone.
  *
@@ -520,25 +535,26 @@ export async function captureSeatCheckpoints(
   sessionStores: readonly string[],
 ): Promise<SeatCheckpoint[]> {
   const agents = parseResumeInventory(attemptId, readMaintenanceResumeDocument(root, resume).inventory).agents;
-  const sealed: SeatCheckpoint[] = [];
-  for (const entry of agents) {
+  const jobs: SeatCaptureJob[] = [];
+  const retained = retainedSeats(root, space, { agents });
+  for (const [index, entry] of agents.entries()) {
     // Re-asserted over the document that was actually written, not the plan read at prepare time.
     assertSeatsCheckpointable({ agents: [entry] });
     const cwd = entry.launch.cwd;
     // The generation this cut is taken at, from what this host holds. A destination claims the
     // successor by exclusive create before it launches anything.
-    const held = loadSeatWriterGeneration(root, space, entry.name);
+    const generation = retained[index].generation;
     const connector = await connectorCapabilities(entry.launch.connector);
     // The store is applied to every CONTINUATION-CAPABLE seat and to no other. A connector that
     // does not reopen a session has nothing to reopen it from, and carrying a transcript for it
     // would put harness bytes in an artifact that can never use them.
     const carriesSession = Boolean(connector?.supportsSessionContinuation);
-    sealed.push(captureSeatCheckpoint(join(destination, entry.name), entry, {
+    jobs.push({ name: entry.name, capture: (folder) => captureSeatCheckpoint(folder, entry, {
       cwd,
       space,
       name: entry.name,
       lifecycleUid: entry.identity.lifecycleUid,
-      generation: held?.generation ?? 0,
+      generation,
       workspaceRoot: root,
       profile: {
         configSha256: entry.launch.source.configSha256,
@@ -548,9 +564,18 @@ export async function captureSeatCheckpoints(
       ...(entry.launch.sessionId ? { sessionId: entry.launch.sessionId } : {}),
       ...(carriesSession && entry.launch.sessionStatePath ? { sessionStatePath: entry.launch.sessionStatePath } : {}),
       ...(carriesSession && sessionStores.length ? { sessionStorePaths: sessionStores } : {}),
-    }));
+    }) });
   }
-  return sealed;
+  try {
+    if (publishedDestinationExists(destination)) return readPublishedCapture(destination, space, retained);
+    return captureStaged(destination, jobs);
+  } catch (error) {
+    if (!(error instanceof SeatCaptureRefusal)) throw error;
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", `the stack is stopped and the cut is committed, but no seat checkpoint was written. ${error.message}`, {
+      target: { root, space },
+      remedy: "after fixing that, repeat `cotal down --preserve-state` from this folder with the same options",
+    });
+  }
 }
 
 /** Resolve a connector's DECLARED capabilities. An unresolvable connector is `undefined`, which

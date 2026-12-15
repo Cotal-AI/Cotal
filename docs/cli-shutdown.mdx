@@ -718,7 +718,7 @@ on the first cut's leftovers, and clearing it would destroy an artifact a rollba
 capture happens only at that point because anything earlier races a harness that is still writing
 its transcript and its working tree.
 
-Each checkpoint directory is created 0700, refuses a destination that already exists, and holds:
+Each checkpoint directory is created 0700 and holds:
 
 - `repo.bundle`, the seat `cwd`'s reachable history, anchored on the base commit the record names
   by full object id;
@@ -732,6 +732,8 @@ Each checkpoint directory is created 0700, refuses a destination that already ex
   because the destination's root and home are its own and the source host's absolute spelling would
   either miss them or write outside them;
 - `checkpoint.json`, written last, after every digest is computed over the bytes that landed.
+
+A destination folder for the attempt that already exists is read before anything stops. It is this cut's own complete capture only when its entries are the retained seats and each record names the seat, its lifecycle and its generation. Anything else refuses `down --preserve-state` with `LIFECYCLE_BLOCKED`, exit 2, and the sentence says to move that folder aside. On a first attempt the refusal asks the manager to release its fence and starts the delivery daemon again where one ran, and says so in the refusal if it cannot, as every refusal before the cut does. On a repeat of an attempt the manager is fenced for, the sentence says the stack stays fenced for that preservation attempt until the operator moves the folder, so `cotal ps` reports a partial census. After the cut is committed, the same finding ends the command as a partial result, exit 4: the stack is stopped, the cut is committed and no seat checkpoint was written. Fix the cause the sentence names, then repeat `cotal down --preserve-state` from the same folder with the same options.
 
 The record carries the manager's resume entry unchanged as its first field, then the space, the seat
 name, the recovered `lifecycleUid`, the writer generation the cut was taken at, `capturedAt`, the
