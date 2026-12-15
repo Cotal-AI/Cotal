@@ -3,9 +3,28 @@
 # to another installation (npm with a /usr prefix), so it is left as it is.
 link=/usr/bin/cotal
 target=/usr/lib/Cotal/bin/cotal
-if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then exit 0; fi
-if [ -e "$link" ] || [ -L "$link" ]; then
+if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+  :
+elif [ -e "$link" ] || [ -L "$link" ]; then
   echo "Cotal: $link belongs to another installation and was left as it is. This app's command is $target." >&2
-  exit 0
+else
+  ln -s "$target" "$link" || exit $?
 fi
-ln -s "$target" "$link"
+
+link_source() {
+  if [ -f "$1" ] && [ -d "${2%/*}" ] && [ ! -e "$2" ] && [ ! -L "$2" ]; then ln -s "$1" "$2"; fi
+}
+if [ -r /usr/share/keyrings/cotal-archive.asc ] && [ ! -e /run/ostree-booted ]; then
+  link_source /usr/lib/Cotal/cotal-system.sources /etc/apt/sources.list.d/cotal-desktop.sources
+  link_source /usr/lib/Cotal/cotal.repo /etc/yum.repos.d/cotal-desktop.repo
+  timer=/usr/lib/systemd/system/cotal-package-update.timer
+  wants=/etc/systemd/system/timers.target.wants/cotal-package-update.timer
+  if [ -f "$timer" ] && [ ! -L "$wants" ] && [ ! -e "$wants" ]; then
+    install -d "${wants%/*}" || exit $?
+    link_source "$timer" "$wants" || exit $?
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || exit $?
+      systemctl start --no-block cotal-package-update.timer || exit $?
+    fi
+  fi
+fi
