@@ -12,7 +12,16 @@
 import { Algorithms, decode, encode } from "@nats-io/jwt";
 import { SignJWT, generateKeyPair } from "jose";
 import { createAccount, createCurve, createServer, createUser } from "@nats-io/nkeys";
-import { CALLOUT_TIMEOUT_REASON, createCalloutAuth, startAuthCallout, USER_TOKEN_VER, type StartAuthCalloutOpts } from "../src/index.js";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  actorLedgerDir, CALLOUT_TIMEOUT_REASON, calloutPermissions, createCalloutAuth, grantActor, grantManagedActor, ledgerAclResolver,
+  ledgerAuthorizeConnect, ledgerRowFilename, managedActorLedgerDir, newActorToken, NO_AGENT_LINKS, startAuthCallout, USER_TOKEN_VER,
+  type StartAuthCalloutOpts,
+} from "../src/index.js";
+import { chatAwareAclResolver, chatHolderHash } from "../src/chat-session-authority.js";
+import { createPendingChatSessionRow } from "../src/chat-session-row.js";
 import { createSpaceAuth } from "@cotal-ai/core";
 
 let pass = 0, fail = 0;
@@ -349,6 +358,193 @@ const leaked = ["fixture", "store", "unreadable"].filter((word) => (thrown.reply
 check("linked bearer, callout with a failing link reader: the sealed reply says only that the agent link could not be read",
   thrown.replyError === LINK_UNREADABLE && leaked.length === 0);
 if (thrown.replyError !== LINK_UNREADABLE) console.log("    ", JSON.stringify({ fixedSentence: thrown.replyError === LINK_UNREADABLE, leakedWords: leaked.length }));
+
+// ---- a refusal's sealed reply leaves the auth service, so it names no file of the ledger ----
+// The connect authorization reads the actor's grant file; a damaged file must refuse without its path
+// riding the reply. The callout's own line may name it.
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-reply-"));
+  try {
+    grantActor(scratch, { owner, actor: "damaged", scope: [], allowSubscribe: [], allowPublish: [] });
+    const row = join(actorLedgerDir(scratch), ledgerRowFilename(owner, "damaged"));
+    writeFileSync(row, "{ not json");
+    const t = Math.floor(Date.now() / 1000);
+    const bearer = await new SignJWT({ scope: [], ver: USER_TOKEN_VER, act: { owner, actor: "damaged" } })
+      .setProtectedHeader({ alg: "EdDSA" }).setSubject(owner).setAudience("shape").setIssuer("https://auth.test")
+      .setIssuedAt(t).setNotBefore(t).setExpirationTime(t + 300).sign(privateKey);
+    const m: Tracked = {
+      data: await sealedRequest({ token: bearer }),
+      headers: { get: (k) => (k === "Nats-Server-Xkey" ? serverXkey : undefined) },
+      answers: 0,
+      respond(d) { m.answers++; m.reply ??= d; },
+    };
+    const lines: string[] = [];
+    await startAuthCallout({ async *subscribe() { yield m; } }, {
+      ...options, authorizeActor: ledgerAuthorizeConnect(scratch, NO_AGENT_LINKS), log: (line) => { lines.push(line); },
+    }).done;
+    const reply = replyOf(m);
+    check("a damaged grant file is refused", reply?.jwt === undefined && typeof reply?.error === "string");
+    // Fails if the reply carries the scratch folder or the row's file name in any form.
+    const named = [scratch, ledgerRowFilename(owner, "damaged"), "cotal-callout-reply-"].filter((part) => (reply?.error ?? "").includes(part));
+    check("a damaged grant file's sealed reply names no part of the ledger's path", named.length === 0);
+    check("a damaged grant file's sealed reply says only that the actor grant could not be read", reply?.error === "actor grant could not be read");
+    check("a damaged grant file's refusal keeps its row's path in the callout's own line",
+      lines.some((line) => line.includes("outcome=denied") && line.includes(row)));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+// A refusal that is not a read failure keeps its own sentence.
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-ungranted-"));
+  try {
+    const t = Math.floor(Date.now() / 1000);
+    const bearer = await new SignJWT({ scope: [], ver: USER_TOKEN_VER, act: { owner, actor: "ungranted" } })
+      .setProtectedHeader({ alg: "EdDSA" }).setSubject(owner).setAudience("shape").setIssuer("https://auth.test")
+      .setIssuedAt(t).setNotBefore(t).setExpirationTime(t + 300).sign(privateKey);
+    const m: Tracked = {
+      data: await sealedRequest({ token: bearer }),
+      headers: { get: (k) => (k === "Nats-Server-Xkey" ? serverXkey : undefined) },
+      answers: 0,
+      respond(d) { m.answers++; m.reply ??= d; },
+    };
+    await startAuthCallout({ async *subscribe() { yield m; } }, {
+      ...options, authorizeActor: ledgerAuthorizeConnect(scratch, NO_AGENT_LINKS), log: () => {},
+    }).done;
+    check("a connect with no grant is refused with its own sentence",
+      replyOf(m)?.error === 'actor "ungranted" is not (or no longer) granted for this owner');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+// The chat arm reads its own row at the mint; a damaged chat-session file refuses the same way.
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-chat-"));
+  try {
+    const actor = `chat_${"c".repeat(26)}`;
+    const file = `${owner}.${actor}.json`;
+    mkdirSync(join(scratch, "chat-sessions"), { mode: 0o700 });
+    writeFileSync(join(scratch, "chat-sessions", file), "{ not json", { mode: 0o600 });
+    const t = Math.floor(Date.now() / 1000);
+    const bearer = await new SignJWT({ scope: [], ver: USER_TOKEN_VER, act: { owner, actor, scope: [], lifecycleUid: "l".repeat(26) } })
+      .setProtectedHeader({ alg: "EdDSA" }).setSubject(owner).setAudience("shape").setIssuer("https://auth.test")
+      .setIssuedAt(t).setNotBefore(t).setExpirationTime(t + 300).sign(privateKey);
+    const m: Tracked = {
+      data: await sealedRequest({ token: bearer }),
+      headers: { get: (k) => (k === "Nats-Server-Xkey" ? serverXkey : undefined) },
+      answers: 0,
+      respond(d) { m.answers++; m.reply ??= d; },
+    };
+    await startAuthCallout({ async *subscribe() { yield m; } }, {
+      ...options, log: () => {},
+      permissionsFor: calloutPermissions(chatAwareAclResolver(scratch, ledgerAclResolver(scratch, NO_AGENT_LINKS))),
+    }).done;
+    const reply = replyOf(m);
+    check("a damaged chat-session file is refused", reply?.jwt === undefined && typeof reply?.error === "string");
+    const named = [scratch, file, "cotal-callout-chat-"].filter((part) => (reply?.error ?? "").includes(part));
+    check("a damaged chat-session file's sealed reply names no part of the ledger's path", named.length === 0);
+    check("a damaged chat-session file's sealed reply says only that the actor grant could not be read", reply?.error === "actor grant could not be read");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// A file whose content names another principal than its path contradicts its own store: the reply
+// carries the read failure's sentence, and the callout's own line keeps the cause.
+const refusedOnce = async (act: Record<string, unknown>, opts: Partial<StartAuthCalloutOpts>) => {
+  const t = Math.floor(Date.now() / 1000);
+  const bearer = await new SignJWT({ scope: [], ver: USER_TOKEN_VER, act: { owner, ...act } })
+    .setProtectedHeader({ alg: "EdDSA" }).setSubject(owner).setAudience("shape").setIssuer("https://auth.test")
+    .setIssuedAt(t).setNotBefore(t).setExpirationTime(t + 300).sign(privateKey);
+  const m: Tracked = {
+    data: await sealedRequest({ token: bearer }),
+    headers: { get: (k) => (k === "Nats-Server-Xkey" ? serverXkey : undefined) },
+    answers: 0,
+    respond(d) { m.answers++; m.reply ??= d; },
+  };
+  const lines: string[] = [];
+  await startAuthCallout({ async *subscribe() { yield m; } }, { ...options, ...opts, log: (line) => { lines.push(line); } }).done;
+  return { error: replyOf(m)?.error, lines };
+};
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-renamed-"));
+  try {
+    grantActor(scratch, { owner, actor: "named", scope: [], allowSubscribe: [], allowPublish: [] });
+    const named = join(actorLedgerDir(scratch), ledgerRowFilename(owner, "named"));
+    const renamed = join(actorLedgerDir(scratch), ledgerRowFilename(owner, "renamed"));
+    writeFileSync(renamed, readFileSync(named));
+    const { error, lines } = await refusedOnce({ actor: "renamed" }, { authorizeActor: ledgerAuthorizeConnect(scratch, NO_AGENT_LINKS) });
+    check("a grant file naming another principal answers only that the actor grant could not be read", error === "actor grant could not be read");
+    check("a grant file naming another principal keeps its path in the callout's own line",
+      lines.some((line) => line.includes("outcome=denied") && line.includes(renamed)));
+    check("a grant file naming another principal: the reply names no part of its path",
+      ![scratch, "cotal-callout-renamed-", ledgerRowFilename(owner, "renamed")].some((part) => (error ?? "").includes(part)));
+    check("a grant file naming another principal: the reply names no principal from the file's content",
+      !(error ?? "").includes(`${owner}.named`) && !/\bnamed\b/.test(error ?? ""));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-renamed-chat-"));
+  try {
+    const lifecycleUid = "l".repeat(26), actor = `chat_${"d".repeat(26)}`, writtenAs = `chat_${"e".repeat(26)}`;
+    createPendingChatSessionRow(scratch, {
+      owner, actor: writtenAs, lifecycleUid, holderHash: chatHolderHash("holder-proof"), allowSubscribe: ["general"], allowPublish: ["general"],
+      scope: [], admittedAt: 1_700_000_000_000, expiresAt: 1_700_000_060_000, state: "pending",
+      parentPin: { actor: "cli", lifecycleUid: "d".repeat(26), headRevision: 3, rowDigest: "e".repeat(64) },
+    });
+    const renamed = join(scratch, "chat-sessions", `${owner}.${actor}.json`);
+    writeFileSync(renamed, readFileSync(join(scratch, "chat-sessions", `${owner}.${writtenAs}.json`)), { mode: 0o600 });
+    const { error, lines } = await refusedOnce({ actor, scope: [], lifecycleUid }, {
+      permissionsFor: calloutPermissions(chatAwareAclResolver(scratch, ledgerAclResolver(scratch, NO_AGENT_LINKS))),
+    });
+    check("a chat-session file naming another principal answers only that the actor grant could not be read", error === "actor grant could not be read");
+    check("a chat-session file naming another principal keeps its path in the callout's own line",
+      lines.some((line) => line.includes("outcome=denied") && line.includes(renamed)));
+    check("a chat-session file naming another principal: the reply names no part of its path",
+      ![scratch, "cotal-callout-renamed-chat-", "chat-sessions", `${owner}.${actor}.json`].some((part) => (error ?? "").includes(part)));
+    check("a chat-session file naming another principal: the reply names no principal from the file's content",
+      !(error ?? "").includes(writtenAs));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+// A principal granted in two row spaces at once is a store that contradicts itself as well.
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-twice-")), spare = mkdtempSync(join(tmpdir(), "cotal-callout-twice-"));
+  try {
+    const file = ledgerRowFilename(owner, "twice");
+    grantActor(scratch, { owner, actor: "twice", scope: [], allowSubscribe: [], allowPublish: [] });
+    grantManagedActor(spare, { custody: { kind: "foreground" }, owner, actor: "twice", scope: [], allowSubscribe: [], allowPublish: [],
+      tokenHash: newActorToken().tokenHash, lifecycleUid: "m".repeat(26) });
+    mkdirSync(managedActorLedgerDir(scratch), { recursive: true, mode: 0o700 });
+    writeFileSync(join(managedActorLedgerDir(scratch), file), readFileSync(join(managedActorLedgerDir(spare), file)), { mode: 0o600 });
+    const { error } = await refusedOnce({ actor: "twice" }, { authorizeActor: ledgerAuthorizeConnect(scratch, NO_AGENT_LINKS) });
+    check("a grant in both row spaces answers only that the actor grant could not be read", error === "actor grant could not be read");
+    check("a grant in both row spaces: the reply names no part of either path",
+      ![scratch, "cotal-callout-twice-", file].some((part) => (error ?? "").includes(part)));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(spare, { recursive: true, force: true });
+  }
+}
+{
+  const scratch = mkdtempSync(join(tmpdir(), "cotal-callout-alias-"));
+  try {
+    const actor = `chat_${"f".repeat(26)}`;
+    grantActor(scratch, { owner, actor, scope: [], allowSubscribe: [], allowPublish: [] });
+    createPendingChatSessionRow(scratch, {
+      owner, actor, lifecycleUid: "l".repeat(26), holderHash: chatHolderHash("holder-proof"), allowSubscribe: ["general"], allowPublish: ["general"],
+      scope: [], admittedAt: 1_700_000_000_000, expiresAt: 1_700_000_060_000, state: "pending",
+      parentPin: { actor: "cli", lifecycleUid: "d".repeat(26), headRevision: 3, rowDigest: "e".repeat(64) },
+    });
+    const { error } = await refusedOnce({ actor }, { authorizeActor: ledgerAuthorizeConnect(scratch, NO_AGENT_LINKS) });
+    check("a chat alias that also has a grant answers only that the actor grant could not be read", error === "actor grant could not be read");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
 
 console.log(`\ncallout-shape smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail > 0 ? 1 : 0);

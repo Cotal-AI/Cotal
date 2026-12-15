@@ -42,6 +42,8 @@ import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
 import { assertLinkHolds, LINK_UNREADABLE, LinkUnreadable, type LinkReader } from "./agent-link-reader.js";
+import { ChatSessionRowError, ChatSessionRowSpaceError } from "./chat-session-row.js";
+import { GRANT_UNREADABLE, GrantUnreadable } from "./grant-unreadable.js";
 
 /** The one subject the callout serves (ADR-26). */
 export const AUTH_CALLOUT_SUBJECT = "$SYS.REQ.USER.AUTH";
@@ -704,8 +706,9 @@ async function admitLinkedBearer(links: LinkReader | undefined, t: ValidatedUser
 }
 
 /** A refusal's two texts: `reason` for the callout's own line and `replied` for the sealed reply. A
- *  link reader's failure can name a ledger path and the sealed reply leaves this service, so the reply
- *  holds the fixed sentence and only the callout's line keeps the cause. */
+ *  link reader's or a grant file's read failure can name a ledger path or another principal, and the
+ *  sealed reply leaves this service, so the reply holds a fixed sentence and only the callout's line
+ *  keeps the cause. */
 function denialOf(e: unknown): { reason: string; replied: string } {
   if (e instanceof ConnectRateLimited) {
     const reason = `${e.code} retry-after ${e.retryAfterSeconds}s: ${e.message}`;
@@ -713,6 +716,8 @@ function denialOf(e: unknown): { reason: string; replied: string } {
   }
   if (e instanceof LinkUnreadable)
     return { reason: `${e.message}: ${e.cause instanceof Error ? e.cause.message : String(e.cause)}`, replied: LINK_UNREADABLE };
+  if (e instanceof GrantUnreadable || e instanceof ChatSessionRowError || e instanceof ChatSessionRowSpaceError)
+    return { reason: `${GRANT_UNREADABLE}: ${e.message}`, replied: GRANT_UNREADABLE };
   const reason = e instanceof Error ? e.message : String(e);
   return { reason, replied: reason };
 }
