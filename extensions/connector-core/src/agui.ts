@@ -60,6 +60,8 @@ import type {
 // `packages/core/src/agui-kind.ts`.
 export { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
 import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart, toolViewDefect, type ToolView } from "@cotal-ai/core";
+import { RUN_STARTED_EVENT, runStartedEventDefect, runStartedValueDefect } from "./run-started.js";
+export { RUN_STARTED_EVENT, RUN_ID_PATTERN, runStartedEventDefect, runStartedReference, runStartedValue } from "./run-started.js";
 
 /**
  * The AG-UI events this plane emits — the MAPPED SUBSET, not the whole protocol.
@@ -183,17 +185,22 @@ export const TOOL_RESULT_EVENT = "cotal.toolResult";
  * member is a decision that touches this declaration, reviewed here, rather than a name invented at
  * a call site where nobody reviews the vocabulary.
  *
- * Its one member is the tool result marker, {@link TOOL_RESULT_EVENT}. The egress fence suppresses
+ * Its first member is the tool result marker, {@link TOOL_RESULT_EVENT}. The egress fence suppresses
  * `TOOL_CALL_RESULT` because its `content` is the tool output, and that leaves a viewer unable to
  * tell when a call finished. The marker carries a call id and at most a boolean and nothing else,
  * and the closed schema refuses one that carries more, so the reason the fence suppresses the result
  * still holds.
  *
+ * Its second member is the run reference, {@link RUN_STARTED_EVENT} (SPEC 13.19). Cotal's own tools
+ * publish no payload, so without it a viewer cannot tell which run a `cotal_run` call started. The
+ * emitter alone writes it, for a call it classified as `cotal_run` by tool identity, and it carries
+ * the call id and the run id and nothing else: no endpoint, no Manager instance, no result text.
+ *
  * Earlier revisions held `cotal.ask.opened` and `cotal.ask.settled`. Both were removed when ask
  * state left this plane, because nothing consumed them: the board answers what is owed, the plane
  * carries what is happening. They do not come back without a consumer.
  */
-export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT];
+export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT, RUN_STARTED_EVENT];
 
 /** The envelope version. One frame declares the AG-UI vocabulary version it was built against. */
 export const AGUI_PROTOCOL = "ag-ui/0.0.57";
@@ -416,6 +423,15 @@ export class AguiBrackets {
           const id = (e.value as { toolCallId: string }).toolCallId;
           if (this.tools.has(id))
             throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} for "${id}" while its call is still open`);
+        }
+        // The run reference stands beside the marker, so it holds the marker's rules: closed shape,
+        // and never for a call still open.
+        if (e.name === RUN_STARTED_EVENT) {
+          const defect = runStartedEventDefect(e as { value?: unknown; rawEvent?: unknown });
+          if (defect !== undefined) throw new AguiVocabularyError(`${RUN_STARTED_EVENT} ${defect}`);
+          const id = (e.value as { toolCallId: string }).toolCallId;
+          if (this.tools.has(id))
+            throw new AguiVocabularyError(`${RUN_STARTED_EVENT} for "${id}" while its call is still open`);
         }
         return;
 
@@ -1234,7 +1250,8 @@ export function toolResultValue(value: unknown): { toolCallId: string; isError?:
  *    `events[i]` with no key.
  * 3. The `value` of a `CUSTOM` named {@link TOOL_RESULT_EVENT}, which must be
  *    `{ toolCallId, isError? }` and nothing more, so the marker cannot carry
- *    tool output past the fence that drops the result.
+ *    tool output past the fence that drops the result, and of one named
+ *    {@link RUN_STARTED_EVENT}, which must be `{ toolCallId, runId }`.
  *
  * Returns the dotted path of the first unknown property found, e.g.
  * `"recovery"` for a frame-level extra, `"events[0].leaked"` for an
@@ -1267,6 +1284,11 @@ export function extraPropertyPath(part: Record<string, unknown>): string | undef
       // extra property here. A frozen pre-fix frame carrying one halts rather than republishing.
       if ("rawEvent" in e) return `events[${i}].rawEvent`;
       const defect = toolResultValueDefect(e.value);
+      if (defect !== undefined) return `events[${i}].${defect}`;
+    }
+    if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === RUN_STARTED_EVENT) {
+      if ("rawEvent" in e) return `events[${i}].rawEvent`;
+      const defect = runStartedValueDefect(e.value);
       if (defect !== undefined) return `events[${i}].${defect}`;
     }
   }

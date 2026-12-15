@@ -6763,8 +6763,8 @@ invalid, and a fresh terminal session still requires a supported terminal transp
 ### 13.19 Private tool results
 
 This optional, additive contract permits a verified human to consent to one holder reading a
-managed agent's future tool results through the endpoint control surface. It adds no public event
-payload. The ordinary `events.<owner>.<actor>` channel MUST continue to withhold `TOOL_CALL_ARGS`
+managed agent's future tool results through the endpoint control surface. The consent path adds
+no public event payload. The ordinary `events.<owner>.<actor>` channel MUST continue to withhold `TOOL_CALL_ARGS`
 and `TOOL_CALL_RESULT`; the separately authorized payload rail below does not change that rule.
 This consent path remains useful for a holder not admitted to that rail. Admission to either path
 MUST NOT imply admission to the other. Tool arguments, transcript scraping, a private HTTP result
@@ -6785,6 +6785,17 @@ not by scanning their text. Exclusion uses the bare tool name regardless of the 
 tools that share a registered Cotal tool's name are excluded as well. Native connector mapping and
 qualification determine which other tools are supported; this revision does not claim complete
 connector coverage.
+
+**Run reference.** Excluding `cotal_run`'s result would leave a reader unable to tell which run a
+call started. The reference emitter therefore adds `CUSTOM cotal.runStarted` with
+`{ toolCallId, runId }` to the ordinary event channel, beside the call's `cotal.toolResult` marker,
+when a `cotal_run` call's result names the run it started. It recognises the call by the same tool
+identity the exclusion uses, recorded when the call starts and kept across restarts. It reads only
+the run id from the start answer the tool itself writes; one reader is kept with that writer. The
+value is closed: `toolCallId` is non-empty, `runId` is `run-` and 32 lowercase hexadecimal digits,
+and nothing else rides along. No endpoint, Manager instance or other result text is published. A
+run id is a name, not authority. Every reader of the ordinary channel learns that this actor
+started that run, and reading the run still goes through `run-status` under the reader's own reach.
 
 The reference emitter bounds the encoded frame by the live broker maximum and the positive
 `max_msg_size` and `max_bytes` limits of the payload stream, which requires one replica. If a frame

@@ -8,6 +8,7 @@ import type { AgentConfig } from "./config.js";
 import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { submitFeedback, type FeedbackInput } from "./feedback.js";
 import { ok, err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+import { runStartedText } from "./run-started.js";
 
 /** Error for a failed privileged control request (spawn / despawn-other / definePersona). A
  *  *permission denial* — this session's creds can't publish to the manager control subject
@@ -431,7 +432,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             const reply = await agent.run("start", { source: a.source, file: a.file, timeout: a.timeout }, a.instance);
             if (!reply.ok) return err(renderRunRefusal("start", reply));
             const { runId } = reply.data as { runId: string };
-            return ok(`Started run ${runId} on the manager. It runs there until it completes or is held; cotal_run(verb="status", runId="${runId}"${a.instance ? `, instance="${a.instance}"` : ""}) follows its steps, and an open checkpoint is answered with verb="answer"${a.instance ? ` on instance="${a.instance}"` : ""}.`);
+            return ok(runStartedText(runId, a.instance));
           }
           if (a.verb === "resume") {
             const missing = need("runId", "resume");
