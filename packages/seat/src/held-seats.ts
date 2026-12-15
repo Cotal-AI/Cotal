@@ -6,8 +6,8 @@ import { unsupportedTransport } from "./protocol.js";
 import { bootToken, isSeatId, parseSeatRecord, recordPath, type SeatRecord } from "./record.js";
 import { fromEarlierBoot, identityVerdict, unprovedIdentity } from "./reap.js";
 
-/** One held seat as a display reader sees it: the Manager instance it waits for and its lifecycle. */
-export interface HeldSeat { readonly instanceId: string; readonly lifecycleUid: string }
+/** One held seat as a display reader sees it: the Manager instance it waits for, its lifecycle, and the identity of the child it holds (its pid and the start token read for it). */
+export interface HeldSeat { readonly instanceId: string; readonly lifecycleUid: string; readonly childPid: number; readonly childStart: string }
 
 /** What the census says. `read` is a complete answer: every record was read, none was refused, and the held seats are listed
  *  once per record. `unknown` is never a lower count: the answer is whatever could not be read, in one closed word. */
@@ -74,14 +74,15 @@ async function census(root: string, limits: HeldSeatsLimits, expired: () => bool
     try { record = parseSeatRecord(file.text); } catch { return { state: "unknown", why: "unreadable" }; }
     if (unprovedIdentity(id, record, boot) !== undefined) return { state: "unknown", why: "unproved" };
     if (fromEarlierBoot(record, boot!)) continue;
-    if (record.childStart === undefined || identityVerdict(record.childPid, record.childStart) !== "live") continue;
+    const childStart = record.childStart;
+    if (childStart === undefined || identityVerdict(record.childPid, childStart) !== "live") continue;
     const hold = await readFileBounded(join(root, id, "hold.json"), limits.maxFileBytes);
     if (hold.kind === "absent") continue;
     if (hold.kind === "over-size") return { state: "unknown", why: "over-size" };
     if (hold.kind !== "text") return { state: "unknown", why: "unreadable" };
     const shown = parseHoldDisplay(hold.text);
     if (shown === undefined) return { state: "unknown", why: "unreadable" };
-    if (!shown.ended) held.push({ instanceId: shown.instanceId, lifecycleUid: shown.lifecycleUid });
+    if (!shown.ended) held.push({ instanceId: shown.instanceId, lifecycleUid: shown.lifecycleUid, childPid: record.childPid, childStart });
   }
   return { state: "read", held };
 }

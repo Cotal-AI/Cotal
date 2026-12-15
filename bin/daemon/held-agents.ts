@@ -53,12 +53,16 @@ function attributedCount(home: string, held: readonly HeldSeat[]): number | unde
   if (held.length === 0) return 0;
   const known = registrations(home);
   if (known === undefined || !everyRegistrationCurrent(home, known.instances)) return undefined;
-  const counted = new Set<string>();
+  // One lifecycle counts once only when every folder that names it names the same child (pid and start token). Two different live children under one lifecycle break custody, and counting
+  // once would show fewer live processes than exist.
+  const counted = new Map<string, string>();
   for (const seat of held) {
     const owners = known.instances.get(seat.instanceId)?.length ?? 0;
     if (owners > 1) return undefined;
     if (owners === 0) { if (!known.complete) return undefined; continue; }
-    counted.add(seat.lifecycleUid);
+    const child = `${seat.childPid} ${seat.childStart}`;
+    if (counted.get(seat.lifecycleUid) !== undefined && counted.get(seat.lifecycleUid) !== child) return undefined;
+    counted.set(seat.lifecycleUid, child);
   }
   return counted.size;
 }
