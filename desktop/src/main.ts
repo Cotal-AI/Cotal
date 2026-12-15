@@ -1488,7 +1488,9 @@ async function request(body: Request | { op: "about"; ownership: true }, origin:
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
 }
-const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); }, ownershipSettled);
+const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); }, ownershipSettled,
+  // A valid ownership answer settles the question Fix in Connection's unknown-owner prompt asked; it starts nothing more.
+  () => { if (appsOwnerUnconfirmed) { appsOwnerUnconfirmed = false; showStage(stage); } });
 function showOwnership(): void {
   const anotherInstallation = refreshOwnership.anotherInstallation();
   if (ready && anotherInstallation === true && (!problem || statusProblem)) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; }
@@ -2651,8 +2653,9 @@ el("apps-fix-connection").addEventListener("click", () => {
   if (!el("repair-panel").hidden && repairOrigin === "initial" && !repairDone) { homeVisit++; repairWaitStarted = undefined; repairPlan = undefined; el("repair-panel").hidden = true; el("connection-description").hidden = false; }
   selectView("view-connection"); showStage(stage); el("connection-title").focus();
   const check = ++ownerCheck;
-  if (management === "other-copy" && ready && stage === "finished" && !refreshOwnership.pending()) void showActionProgress(progressCopy.checkConnection, async () => {
-    await refreshOwnership.inspect();
+  // A read already out is the check: the press waits on it rather than sending another or changing what that read starts.
+  if (management === "other-copy" && ready && stage === "finished") void showActionProgress(progressCopy.checkConnection, async () => {
+    await (refreshOwnership.pending() ? refreshOwnership.latest() : refreshOwnership.inspect());
     // Only this press's check, on a ready Home whose accepted list still says another copy, and only when the answer is unreadable.
     if (check !== ownerCheck || !ready || !refreshOwnership.unknown() || agentApps.management !== "other-copy") return;
     appsOwnerUnconfirmed = true; appsOwnerUnconfirmedList = agentApps.listsAccepted;
