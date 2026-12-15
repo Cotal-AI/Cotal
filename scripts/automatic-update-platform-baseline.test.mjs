@@ -342,7 +342,7 @@ test('daemon hosted consent admission is separate from standalone and refuses un
   for (const environment of [{ hosted: false, platform: 'linux' }, { hosted: true, platform: 'darwin' }, { hosted: true, platform: 'win32' }]) {
     assert.throws(() => baseline.daemonHostedManagerOptions(options, environment));
   }
-  await assert.rejects(baseline.matrixCell(options), /requires hosted Linux/);
+  await assert.rejects(baseline.matrixCell({ ...options, 'stop-agents': 'false' }), /requires hosted Linux/);
 });
 
 test('documented hosted Manager command and container cleanup are extracted without execution', () => {
