@@ -97,8 +97,10 @@ const agentApps = new AgentApps({
     const retired = appsServiceCard !== undefined && agentApps.listsAccepted !== appsServiceCardList
       && agentApps.management !== (appsServiceCard === "AGENT_APPS_OLDER_SERVICE" ? "older-service" : "version-conflict");
     if (retired) appsServiceCard = undefined;
+    const ownerRetired = appsOwnerUnconfirmed && agentApps.listsAccepted !== appsOwnerUnconfirmedList && agentApps.management !== "other-copy";
+    if (ownerRetired) appsOwnerUnconfirmed = false;
     // Retired while Connection shows it: repaint Connection, which renders Settings too.
-    if (retired && !appsOpen && !settingsOpen) showStage(stage); else renderSettings();
+    if ((retired || ownerRetired) && !appsOpen && !settingsOpen) showStage(stage); else renderSettings();
   },
 });
 let updateStatus: UpdateStatus | undefined;
@@ -947,6 +949,12 @@ let problem: string | undefined;
 /** Shown on Connection after Fix in Connection from an Agent apps panel that can't manage apps with this background service. Only that
  *  press sets it; leaving Connection, Repair, or a newer list that no longer gives this reason clears it. It never replaces `problem`. */
 let appsServiceCard: "AGENT_APPS_OLDER_SERVICE" | "AGENT_APPS_VERSION_CONFLICT" | undefined;
+/** Which Fix in Connection press an ownership check belongs to, so a later press supersedes an earlier check. */
+let ownerCheck = 0;
+/** Fix in Connection's ownership check came back unreadable while another copy was the reason. It stays while that is still the
+ *  accepted reason, also when the person leaves Connection, and only a later accepted list with another reason retires it. */
+let appsOwnerUnconfirmed = false;
+let appsOwnerUnconfirmedList = 0;
 /** The Agent apps list count when the card was set, so only a list accepted after the press can retire it. */
 let appsServiceCardList = 0;
 let statusProblem = false;
@@ -1081,7 +1089,7 @@ function showStage(next: Stage, focus = false): void {
   else updateWaitStarted = undefined;
   // The Agent apps card only fills an empty card on a settled, ready Home; it never feeds the surface word (cardNeedsYou).
   const issue = cardIssue(surface.cause, finished)
-    ?? (surface.word !== "Reconnecting" && !setupActive && !loginActive && finished && ready && !problem ? appsServiceCard : undefined);
+    ?? (surface.word !== "Reconnecting" && !setupActive && !loginActive && finished && ready && !problem ? appsServiceCard ?? (appsOwnerUnconfirmed ? "APP_OWNER_UNCONFIRMED" : undefined) : undefined);
   const networkLoss = surface.cause === "offline" || surface.cause === "unreachable";
   const silenceCard = silenceMemory !== undefined && (surface.cause === "service-silent" || surface.cause === "service-unreachable");
   // An update's own verdict is the answer for its state, so "That didn't finish" never replaces it.
@@ -2100,7 +2108,7 @@ el("recover").addEventListener("click", () => {
   if (busy) { if (problem === "EXPIRED" && !retrySignIn) { retrySignIn = true; showStage(stage); } return; }
   const recovery = el("recover").dataset.action;
   if (recovery === "apps") { openApps(); return; }
-  appsServiceCard = undefined;
+  appsServiceCard = undefined; appsOwnerUnconfirmed = false;
   const keepNotAnswering = problem === "NOT_ANSWERING" && recovery === "refresh";
   // Setup stays interrupted until the reinstall replaces this app, so its card stays and shows the progress.
   const keepInterrupted = problem === "SETUP_INTERRUPTED" && recovery === "reinstall";
@@ -2613,6 +2621,14 @@ el("apps-fix-connection").addEventListener("click", () => {
   // An initial review the person only read, or is still reading, is left by this press as by Home: its late reply is ignored.
   if (!el("repair-panel").hidden && repairOrigin === "initial" && !repairDone) { homeVisit++; repairWaitStarted = undefined; repairPlan = undefined; el("repair-panel").hidden = true; el("connection-description").hidden = false; }
   selectView("view-connection"); showStage(stage); el("connection-title").focus();
+  const check = ++ownerCheck;
+  if (management === "other-copy" && ready && stage === "finished" && !refreshOwnership.pending()) void showActionProgress(progressCopy.checkConnection, async () => {
+    await refreshOwnership.inspect();
+    // Only this press's check, on a ready Home whose accepted list still says another copy, and only when the answer is unreadable.
+    if (check !== ownerCheck || !ready || !refreshOwnership.unknown() || agentApps.management !== "other-copy") return;
+    appsOwnerUnconfirmed = true; appsOwnerUnconfirmedList = agentApps.listsAccepted;
+    showStage(stage);
+  });
 });
 el("apps-refresh").addEventListener("click", () => void showActionProgress(progressCopy.readApps, () => agentApps.load(true)));
 el("app-detail-back").addEventListener("click", () => agentApps.close());
