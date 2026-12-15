@@ -60,7 +60,7 @@ async function openPanel(initial: AgentApp[]) {
     dom, panel, render, read, doc,
     list: (next: AgentApp[]) => { listed = next; },
     succeed: () => { failing = false; },
-    press: async (label: string) => { render(); doc.querySelector<HTMLButtonElement>(`#app-list button[aria-label="${label}"]`)!.click(); await settle(); },
+    press: async (label: string) => { render(); doc.querySelector<HTMLButtonElement>(`#app-list button[aria-label="${label}"]`)!.click(); await settle(); render(); },
     sent: () => [...requests],
   };
 }
