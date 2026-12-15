@@ -35,6 +35,7 @@ async function openPanel(initial: AgentApp[], installRefresh: Refresh) {
   let listed = initial;
   let listRefresh: Refresh | undefined;
   let signInAs: AgentApp["state"] | "refused" = "auth-unknown";
+  let signInReadiness: AgentApp["serviceReadiness"];
   let managementNow = "service";
   const requests: string[] = [];
   const announced: string[] = [];
@@ -62,7 +63,7 @@ async function openPanel(initial: AgentApp[], installRefresh: Refresh) {
       }
       if (request.op === "agent-app-install") return reply({ app: { ...found, state: "signed-out", missing: [] }, serviceRefresh: installRefresh });
       if (signInAs === "refused") return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } };
-      return reply({ app: { ...found, state: signInAs } });
+      return reply({ app: { ...found, state: signInAs, ...(signInAs === "signed-in" && signInReadiness ? { serviceReadiness: signInReadiness } : {}) } });
     },
   };
   const dom = new JSDOM(PANEL, { runScripts: "outside-only", url: "http://localhost" });
@@ -78,7 +79,8 @@ async function openPanel(initial: AgentApp[], installRefresh: Refresh) {
     dom, doc, panel, render, message, announced, requests,
     list: (next: AgentApp[], refreshed?: Refresh) => { listed = next; listRefresh = refreshed; },
     manage: (next: string) => { managementNow = next; },
-    signInEndsAs: (state: AgentApp["state"] | "refused") => { signInAs = state; },
+    /** How the next sign-in ends, and the per-installation readiness fact the service reports on a signed-in row (absent unless given). */
+    signInEndsAs: (state: AgentApp["state"] | "refused", readiness?: AgentApp["serviceReadiness"]) => { signInAs = state; signInReadiness = readiness; },
     /** Press a visible row button by its accessible name, as a person does. */
     press: async (label: string) => { render(); doc.querySelector<HTMLButtonElement>(`#app-list button[aria-label="${label}"]`)!.click(); await settle(); render(); },
     /** A plain list read, as window focus sends; and the person's Check again. */
@@ -134,7 +136,8 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
       try {
         a.list([opencode, next], refreshed);
         await a.checkAgain();
-        a.signInEndsAs("signed-in");
+        // The replacement the service reports ready on its signed-in row; the pending shapes carry no readiness fact.
+        a.signInEndsAs("signed-in", red ? undefined : "ready");
         const before = a.announced.length;
         await a.press(`Sign in: ${next.title}`);
         assert.equal(a.message.textContent, red && label.startsWith("another") ? general(reason) : said, "the status line after the sign-in");
@@ -215,7 +218,7 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
 test("control: an install the service picked up at once, then its sign-in succeeds: Claude Code is ready", reported(async () => {
   const a = await openPanel([opencode, claude()], { state: "refreshed" });
   try {
-    a.signInEndsAs("signed-in");
+    a.signInEndsAs("signed-in", "ready");
     await a.press("Install: Claude Code");
     assert.equal(a.message.textContent, "Claude Code is ready.");
   } finally { a.dom.window.close(); }
@@ -300,7 +303,7 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
 test("control: an install the service picked up, then Jcode's install starts and fails: the earlier success is not kept", reported(async () => {
   const a = await openPanel([opencode, claude(), jcode], { state: "refreshed" });
   try {
-    a.signInEndsAs("signed-in");
+    a.signInEndsAs("signed-in", "ready");
     await a.press("Install: Claude Code");
     assert.equal(a.message.textContent, "Claude Code is ready.", "the success shows first");
     await a.press("Install: Jcode");
@@ -348,7 +351,7 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
   test(`Claude Code installed and picked up, signed in ("ready"), then Check again reports the service pending (${reason}): the general wait replaces the success`, reported(async () => {
     const a = await openPanel([opencode, claude()], { state: "refreshed" });
     try {
-      a.signInEndsAs("signed-in");
+      a.signInEndsAs("signed-in", "ready");
       await a.press("Install: Claude Code");
       assert.equal(a.message.textContent, "Claude Code is ready.", "the success shows first");
       a.list([opencode, claude({ state: "signed-in", missing: [] })], pending(reason));
@@ -362,7 +365,7 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
 test("control: Claude Code installed and picked up, signed in (\"ready\"), then Check again reports the service picked up: the status line is cleared, no wait", reported(async () => {
   const a = await openPanel([opencode, claude()], { state: "refreshed" });
   try {
-    a.signInEndsAs("signed-in");
+    a.signInEndsAs("signed-in", "ready");
     await a.press("Install: Claude Code");
     assert.equal(a.message.textContent, "Claude Code is ready.", "the success shows first");
     a.list([opencode, claude({ state: "signed-in", missing: [] })], { state: "refreshed" });
