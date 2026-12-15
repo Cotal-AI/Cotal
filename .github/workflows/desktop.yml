@@ -1290,7 +1290,14 @@ jobs:
           pnpm install --frozen-lockfile --child-concurrency=2
           pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
       - name: Move N to N+1 through the system worker and read the uptake
-        run: node --import tsx scripts/linux-package-update-proof.mjs
+        run: |
+          set -uo pipefail
+          umask 077
+          # The fixture's broker, auth and claim lines carry ids; they stay in a private file, and only the receipt prints.
+          status=0
+          node --import tsx scripts/linux-package-update-proof.mjs > "$RUNNER_TEMP/private-proof.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/package-update-evidence/receipt.md"
+          exit "$status"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

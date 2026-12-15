@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
+import { authorityWord, generationWord, gradeReceipt, laterTurnWord, seatEvents, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -28,6 +28,8 @@ const port = 18395;
 const timer = 'cotal-package-update.timer';
 const scheduled = 'cotal-package-update@scheduled.service';
 const queuedText = 'update-proof:queued';
+const laterText = 'upgrade-proof:after';
+const replyWindowSeconds = 10;
 const updaterFiles = ['/usr/lib/Cotal/package-update', '/usr/lib/Cotal/cotal.sources', '/usr/share/keyrings/cotal-archive.asc',
   '/usr/lib/systemd/system/cotal-package-update@.service', `/usr/lib/systemd/system/${timer}`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules'];
@@ -44,7 +46,10 @@ const journalLines = [
   ['hosted Managers retained', /restarting native service with hosted Managers retained/],
   ['stopping owned children', /stopping owned children for native service restart/],
   ['activated worker', /daemon: activated worker \S+ with machine connections retained/],
+  ['adopted the seat', /: adopted the seat its previous manager left /],
 ];
+// The journal is read per unit, so each counted line names where it came from.
+const journalUnits = ['cotal-daemon.service', 'cotal-daemon-worker-*', 'cotal-manager-*'];
 
 function ask(socket, body) {
   return new Promise(resolve => {
@@ -80,9 +85,11 @@ function readReceipt(name) {
   try { return parseJson(readFileSync(join('/var/lib/cotal-package-update', name), 'utf8')); } catch { return undefined; }
 }
 
+/** One systemd read. It is complete only when the call succeeded and named every property asked for. */
 async function systemUnit(call, name, properties) {
   const result = await call('systemctl', ['show', name, ...properties.map(property => `--property=${property}`)]);
-  return Object.fromEntries(result.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
+  const values = Object.fromEntries(result.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
+  return { ...values, complete: result.exit === 0 && !result.timeout && properties.every(property => property in values) };
 }
 
 // The stand-in seat is main's hosted consent seat (automatic-update-platform-baseline.mjs), which answers a request
@@ -95,7 +102,10 @@ function installSeatConnector(root, env, sourceVersion) {
   writeFileSync(join(fixture, 'package.json'), JSON.stringify({ name: 'cotal-package-update-fixture', version: sourceVersion, type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } }));
   const core = pathToFileURL(join(import.meta.dirname, '../packages/core/dist/index.js')).href;
   const seat = join(fixture, 'seat.mjs');
-  writeFileSync(seat, `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {existsSync,readFileSync,writeFileSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;writeFileSync(${JSON.stringify(join(root, `${firstSeat}.pid`))},String(process.pid),{mode:0o600});while(!existsSync(${JSON.stringify(release)}))await delay(500);const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true});ep.on('error',console.error);ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')&&!text.startsWith('update-proof:')){delivery.ack();return;}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>delivery.ack());});await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`, { mode: 0o600 });
+  const events = join(root, 'seat-events.json');
+  // Main's hosted consent seat, which also records, as counts only, each request it took and each reply it finished
+  // sending. The record is replaced whole, so a reader never sees half of it.
+  writeFileSync(seat, `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {existsSync,readFileSync,renameSync,writeFileSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;const record={received:{queued:0,later:0},replied:{queued:0,later:0},publishing:{queued:0,later:0},publishFailed:0};const save=()=>{writeFileSync(${JSON.stringify(`${events}.new`)},JSON.stringify(record),{mode:0o600});renameSync(${JSON.stringify(`${events}.new`)},${JSON.stringify(events)});};save();writeFileSync(${JSON.stringify(join(root, `${firstSeat}.pid`))},String(process.pid),{mode:0o600});while(!existsSync(${JSON.stringify(release)}))await delay(500);const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true});ep.on('error',console.error);ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')&&!text.startsWith('update-proof:')){delivery.ack();return;}const kind=text.startsWith(${JSON.stringify(queuedText)})?'queued':text.startsWith(${JSON.stringify(laterText)})?'later':undefined;if(kind){record.received[kind]++;record.publishing[kind]++;save();}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>{if(kind){record.publishing[kind]--;record.replied[kind]++;save();}delivery.ack();},()=>{if(kind){record.publishing[kind]--;record.publishFailed++;save();}});});await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`, { mode: 0o600 });
   const recorder = writeHostedSeatRecorder(fixture, seat);
   writeFileSync(join(fixture, 'index.js'), `import {registry} from '@cotal-ai/core';
 registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, requires: ['node'],
@@ -108,10 +118,10 @@ registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, require
   } }),
 });
 `);
-  return { fixture, release };
+  return { fixture, release, events };
 }
 
-async function reading(call, socket, space) {
+async function reading(call, socket, space, lifecycle) {
   const [native, live, workers] = await Promise.all([
     call('systemctl', ['--user', 'show', unit, '--property=MainPID', '--property=ExecMainStartTimestampMonotonic']),
     readStatus(socket, 'status'),
@@ -119,13 +129,11 @@ async function reading(call, socket, space) {
   ]);
   const properties = Object.fromEntries(native.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
   const manager = live.status?.managers?.find(row => row.space === space);
-  const inventory = live.status?.agents?.find(row => row.space === space);
-  const seat = inventory?.state === 'read' ? inventory.agents.find(row => row.name === firstSeat) : undefined;
   return {
     service: { pid: pid(properties.MainPID), start: /^\d+$/.test(properties.ExecMainStartTimestampMonotonic ?? '') ? properties.ExecMainStartTimestampMonotonic : null },
     serviceVersion: version(live.status?.version), managerPresent: Boolean(manager), managerVersion: version(manager?.managerVersion),
     managerInstance: uid(manager?.instanceId), manager: processIdentity(pid(manager?.pid)) ?? null,
-    inventoryRead: inventory?.state === 'read', seatListed: Boolean(seat), seatLifecycle: uid(seat?.lifecycleUid),
+    seat: lifecycle ? seatWord(live.status, { space, name: firstSeat, lifecycle }) : 'none', generation: generationWord(live.status),
     workerUnits: workers.stdout.split('\n').filter(line => /^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service\s+loaded\s+active\s/.test(line)).length,
   };
 }
@@ -139,14 +147,17 @@ function words(versions, before, now, withSeat) {
     serviceRestarted: now.service.pid === null ? 'unknown' : now.service.pid !== before.service.pid || now.service.start !== before.service.start ? 'yes' : 'no',
     manager: !now.managerPresent ? 'absent' : now.managerVersion ? word(now.managerVersion) : 'unreported',
     managerRestarted: managerAlive === false || (now.managerInstance && now.managerInstance !== before.managerInstance) ? 'yes' : managerAlive ? 'no' : 'unknown',
-    seatLifecycle: !withSeat ? 'none' : !now.inventoryRead ? 'unread' : !now.seatListed ? 'absent' : now.seatLifecycle === before.seatLifecycle ? 'same' : 'changed',
+    managerProcess: managerAlive === false ? 'new' : managerAlive ? 'same' : 'unread',
+    managerInstance: !now.managerInstance ? 'unread' : now.managerInstance === before.managerInstance ? 'same' : 'new',
+    seatLifecycle: withSeat ? now.seat : 'none', generation: now.generation,
     seatAlive: !withSeat ? 'none' : seatAlive === true ? 'yes' : seatAlive === false ? 'no' : 'unknown',
     daemonPath: now.workerUnits > 0 ? 'worker' : 'plain',
   };
 }
 
-const line = (label, w) => `${label}: service ${w.service}, restarted ${w.serviceRestarted}; manager ${w.manager}, restarted ${w.managerRestarted}; `
-  + `connector loaded ${w.connectorLoaded}, set on disk ${w.connectorSet}; seat lifecycle ${w.seatLifecycle}, alive ${w.seatAlive}; daemon path ${w.daemonPath}`;
+const line = (label, w) => `${label}: service ${w.service}, restarted ${w.serviceRestarted}; manager ${w.manager}, process ${w.managerProcess}, `
+  + `instance ${w.managerInstance}; connector loaded ${w.connectorLoaded}, set on disk ${w.connectorSet}; seat lifecycle ${w.seatLifecycle}, `
+  + `process ${w.seatAlive === 'yes' ? 'alive' : w.seatAlive === 'no' ? 'gone' : w.seatAlive}; generation waiting ${w.generation}; daemon path ${w.daemonPath}`;
 
 async function shortenTimer(call) {
   // Only when the timer fires changes: systemd's own timer starts the unchanged unit, and the job never starts it.
@@ -157,20 +168,26 @@ async function shortenTimer(call) {
   await requireCall('restart the timer', call('sudo', ['-n', 'systemctl', 'restart', timer]));
 }
 
-async function move(route, call, say) {
+async function move(route, call, say, context = {}) {
   if (route === 'timer') {
     const app = await call('pgrep', ['-x', 'cotal-desktop']);
     say(`app: ${app.exit === 1 ? 'closed' : 'open'}`);
     assertRehearsal(app.exit === 1, 'the timer route needs the app closed');
-    const read = async () => ({ ...await systemUnit(call, scheduled, ['InvocationID', 'ActiveState', 'Result']),
-      trigger: (await systemUnit(call, timer, ['LastTriggerUSecMonotonic'])).LastTriggerUSecMonotonic });
+    const read = async () => {
+      const [job, schedule] = [await systemUnit(call, scheduled, ['InvocationID', 'ActiveState', 'Result']), await systemUnit(call, timer, ['LastTriggerUSecMonotonic'])];
+      return { ...job, LastTriggerUSecMonotonic: schedule.LastTriggerUSecMonotonic, complete: job.complete && schedule.complete };
+    };
     const before = await read();
     await shortenTimer(call);
-    const after = await waitFor(read, now => Boolean(now.InvocationID) && now.InvocationID !== before.InvocationID && ['inactive', 'failed'].includes(now.ActiveState), 1_900_000);
-    const timerFired = after.trigger !== before.trigger && Boolean(after.InvocationID) && after.InvocationID !== before.InvocationID;
-    say(`timer fired: ${timerFired ? 'yes' : 'no'}; scheduled unit result: ${enumValue(after.Result, ['success', 'exit-code', 'timeout', 'signal', 'core-dump']) ?? 'unread'}`);
-    return authorityWord({ route, timerFired, jobStartedUnit: false });
+    const deadline = Date.now() + 1_900_000;
+    // A read that never shows the ended job by the deadline is not observed; the last value read is never used instead.
+    let after;
+    do { after = await read(); if (timerFired(before, after)) break; await delay(1000); } while (Date.now() < deadline);
+    const fired = timerFired(before, after);
+    say(`timer fired: ${fired ? 'yes' : 'not observed'}; scheduled unit result: ${fired ? enumValue(after.Result, ['success', 'exit-code', 'timeout', 'signal', 'core-dump']) ?? 'unread' : 'unread'}`);
+    return authorityWord({ route, timerFired: fired, jobStartedUnit: false });
   }
+  context.noAgent = await noAgentStarts(call, say);
   const asUser = await call('systemctl', ['--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
   const userCall = asUser.exit === 0 ? 'started' : 'refused';
   say(`user call: ${userCall}`);
@@ -180,11 +197,35 @@ async function move(route, call, say) {
   return authorityWord({ route, userCall, rootCall: asRoot.exit === 0 ? 'started' : 'refused' });
 }
 
-async function countJournal(call, since) {
-  const result = await call('sudo', ['-n', 'journalctl', `_UID=${process.getuid()}`, '--since', `@${Math.floor(since / 1000)}`, '-o', 'cat', '--no-pager'], 60_000);
-  if (result.exit !== 0 || result.truncated) return null;
-  const text = result.stdout.split('\n');
-  return Object.fromEntries(journalLines.map(([name, pattern]) => [name, text.filter(row => pattern.test(row)).length]));
+/** Count the fixed lines per unit. A unit whose read failed is left out and named, never counted as zero. */
+async function countJournal(call, since, say) {
+  const counts = Object.fromEntries(journalLines.map(([name]) => [name, 0]));
+  for (const pattern of journalUnits) {
+    const result = await call('journalctl', ['--user', '--user-unit', pattern, '--since', `@${Math.floor(since / 1000)}`, '-o', 'cat', '--no-pager'], 60_000);
+    if (result.exit !== 0 || result.truncated || result.timeout) { say(`journal ${pattern}: unread`); continue; }
+    const text = result.stdout.split('\n');
+    for (const [name, line] of journalLines) {
+      const found = text.filter(row => line.test(row)).length;
+      if (found) say(`journal ${pattern} ${name}: ${found}`);
+      counts[name] += found;
+    }
+  }
+  return counts;
+}
+
+/** The administrator install and the switch started as the runner's user with no polkit agent. Neither may change anything. */
+async function noAgentStarts(call, say) {
+  const marker = () => existsSync('/var/lib/cotal-package-update/automatic-off');
+  const before = { installed: await installedVersion(call), off: marker() };
+  // No --no-ask-password: the app drops it for these units, and a runner has no agent to ask.
+  const install = await call('systemctl', ['--system', 'start', 'cotal-package-update@admin-install.service'], 120_000);
+  const afterInstall = await installedVersion(call);
+  const disable = await call('systemctl', ['--system', 'start', 'cotal-package-update@disable.service'], 120_000);
+  const word = result => result.timeout ? 'unread' : result.exit === 0 ? 'started' : 'refused';
+  const noAgent = { adminInstall: word(install), packageAfter: afterInstall === before.installed ? 'N' : afterInstall ? 'N+1' : 'unread',
+    disable: word(disable), automaticOff: marker() === before.off ? 'unchanged' : 'changed' };
+  say(`no polkit agent: administrator install ${noAgent.adminInstall}, package ${noAgent.packageAfter}; switch off ${noAgent.disable}, setting ${noAgent.automaticOff}`);
+  return noAgent;
 }
 
 /** Collect every reply the seat sends to the participant from now on. */
@@ -207,17 +248,30 @@ async function queueMessage(peer, seat, say) {
   return { listener, id, beforeInstall };
 }
 
-async function receiveQueued({ peer, seat, sent, release, say }) {
-  writeFileSync(release, 'release', { mode: 0o600 });
+function readEvents(file) {
+  try { return seatEvents(readFileSync(file, 'utf8')); } catch (error) { return error.code === 'ENOENT' ? seatEvents(undefined) : { state: 'partial' }; }
+}
+
+async function receiveQueued({ peer, seat, sent, connector, releasedAfterTarget, seatProcess, say }) {
+  writeFileSync(connector.release, 'release', { mode: 0o600 });
   const mine = () => sent.listener.replies.filter(reply => reply.replyTo === sent.id).map(reply => reply.text);
   // Counted from the first receipt plus a fixed wait.
-  if ((await waitFor(mine, texts => texts.length > 0, 60_000)).length > 0) await delay(10_000);
+  if ((await waitFor(mine, texts => texts.length > 0, 60_000)).length > 0) await delay(replyWindowSeconds * 1000);
   const texts = mine();
+  const seatProcessAtReply = seatProcess();
+  // One participant listener at a time: the queued count is taken before the later turn listens.
+  sent.listener.stop();
   const answer = turnAnswer(texts, queuedText, seat.lifecycleUid);
-  const later = turnAnswer(await askSeat(peer, seat.id, 'upgrade-proof:after'), 'upgrade-proof:after', seat.lifecycleUid);
-  const queued = { beforeInstall: sent.beforeInstall, replies: texts.length,
-    lifecycle: answer.word === 'answered' ? 'same' : answer.word === 'other-lifecycle' ? 'other' : texts.length === 0 ? 'none' : 'unread', later: later.word };
-  say(`queued message: replies ${queued.replies}, lifecycle ${queued.lifecycle}; a later turn: ${queued.later}`);
+  const later = await askSeat(peer, seat.id, laterText);
+  const events = readEvents(connector.events);
+  const laterWord = later.length === 1 ? (turnAnswer(later, laterText, seat.lifecycleUid).word === 'answered' ? 'answered' : 'other-lifecycle') : laterTurnWord(events, later.length);
+  const queued = { beforeInstall: sent.beforeInstall, replies: texts.length, releasedAfterTarget, seatProcessAtReply, windowSeconds: replyWindowSeconds,
+    lifecycle: answer.word === 'answered' ? 'same' : answer.word === 'other-lifecycle' ? 'other' : texts.length === 0 ? 'none' : 'unread', later: laterWord };
+  say(`queued message: replies ${queued.replies}, lifecycle ${queued.lifecycle}, seat process ${seatProcessAtReply}; a later turn: ${queued.later}, replies seen ${later.length}`);
+  say(events.state === 'read'
+    ? `seat record: received queued ${events.received.queued}, later ${events.received.later}; replied queued ${events.replied.queued}, later ${events.replied.later}; `
+      + `publishing queued ${events.publishing.queued}, later ${events.publishing.later}; publish failed ${events.publishFailed}`
+    : `seat record: ${events.state}`);
   return queued;
 }
 
@@ -304,12 +358,14 @@ async function prove(context) {
     say(`hosted workflows: ${workflows}`);
     assertRehearsal(workflows !== 'active', 'a hosted workflow would hold the move by design');
     setStage('read before');
-    const before = await reading(call, socket, space);
+    const lifecycle = seat?.lifecycleUid;
+    const before = await reading(call, socket, space, lifecycle);
     before.seat = withSeat ? processIdentity(readPid(join(context.root, `${firstSeat}.pid`))) ?? null : null;
     assertRehearsal(before.serviceVersion === versions.source && before.service.pid && before.managerPresent, 'the service or Manager baseline is unavailable');
     setStage(`move N to N+1 by the ${route} route`);
     const since = Date.now();
-    const authority = await move(route, call, say);
+    const moved = {};
+    const authority = await move(route, call, say, moved);
     say(`first-hop authority: ${authority}`);
     const movedAt = Date.now();
     const install = await readInstall(call, versions, say);
@@ -325,21 +381,21 @@ async function prove(context) {
     for (const seconds of readingTimes) {
       await delay(Math.max(0, movedAt + seconds * 1000 - Date.now()));
       // The stand-in loads its core from the job's checkout, which no package install changes, so it reads N.
-      const w = { ...words(versions, before, await reading(call, socket, space), withSeat), connectorLoaded: withSeat ? 'old' : 'none', connectorSet: await connectorSet() };
+      const w = { ...words(versions, before, await reading(call, socket, space, lifecycle), withSeat), connectorLoaded: withSeat ? 'old' : 'none', connectorSet: await connectorSet() };
       rows.push({ at: seconds, ...w });
       say(line(`at ${seconds} s`, w));
     }
     let queued = null;
     if (withSeat) {
       setStage('release the seat and count the queued message');
-      queued = await receiveQueued({ peer: participant.peer, seat, sent, release: connector.release, say });
+      const last = rows.at(-1);
+      const seatProcess = () => { const alive = processStillPresent(before.seat); return alive === true ? 'alive' : alive === false ? 'gone' : 'unread'; };
+      queued = await receiveQueued({ peer: participant.peer, seat, sent, connector, releasedAfterTarget: last?.service === 'new' && last?.manager === 'new', seatProcess, say });
     }
     setStage('count the daemon journal');
-    const counts = await countJournal(call, since);
-    if (!counts) say('journal: unread');
-    else for (const [name, count] of Object.entries(counts)) say(`journal ${name}: ${count}`);
+    const journal = await countJournal(call, since, say);
     say('branch 2 (activation blocked): not observable from the log');
-    const graded = gradeReceipt({ route, authority, install, rows, queued });
+    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
     for (const text of graded) say(text);
     if (graded.some(text => /: FAIL/.test(text))) process.exitCode = 1;
   } finally {

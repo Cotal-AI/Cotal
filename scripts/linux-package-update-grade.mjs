@@ -3,6 +3,8 @@
 // seat and its conversation carried across.
 
 const liveMoveReason = 'the seat is a stand-in the live mover does not move';
+const invocation = /^[0-9a-f]{32}$/;
+const count = value => Number.isSafeInteger(value) && value >= 0;
 
 /** Who started the worker for this route, as one closed word. Only the system timer is unattended. */
 export function authorityWord({ route, timerFired = false, jobStartedUnit = false, userCall, rootCall }) {
@@ -12,6 +14,65 @@ export function authorityWord({ route, timerFired = false, jobStartedUnit = fals
     return userCall === 'refused' && rootCall === 'started' ? 'root-stand-in-for-button' : 'not-reached';
   }
   return 'not-reached';
+}
+
+/** Whether the timer itself started the scheduled unit: two complete reads, a new job, a later trigger and the job ended. */
+export function timerFired(before, after) {
+  if (before?.complete !== true || after?.complete !== true) return false;
+  if (!(before.InvocationID === '' || invocation.test(before.InvocationID ?? '')) || !invocation.test(after.InvocationID ?? '')) return false;
+  if (after.InvocationID === before.InvocationID) return false;
+  if (!/^\d+$/.test(before.LastTriggerUSecMonotonic ?? '') || !/^\d+$/.test(after.LastTriggerUSecMonotonic ?? '')) return false;
+  if (BigInt(after.LastTriggerUSecMonotonic) <= BigInt(before.LastTriggerUSecMonotonic)) return false;
+  return ['inactive', 'failed'].includes(after.ActiveState);
+}
+
+/** What one status reading says about the seat, naming which part of the status was missing. */
+export function seatWord(status, { space, name, lifecycle }) {
+  if (!status || typeof status !== 'object') return 'unread';
+  if (!Array.isArray(status.agents)) return 'no-agents-field';
+  const row = status.agents.find(item => item?.space === space);
+  if (!row) return 'no-space-row';
+  if (row.state !== 'read' || !Array.isArray(row.agents)) return 'unreadable';
+  const seat = row.agents.find(item => item?.name === name);
+  if (!seat) return 'absent';
+  return seat.lifecycleUid === lifecycle ? 'same' : 'changed';
+}
+
+const waitingWords = [
+  [text => text === 'preparing activation', 'preparing'],
+  [text => text === 'Daemon worker verified retained Managers', 'verifying'],
+  [text => text === 'worker exited; waiting for systemd to restart it', 'worker-exited'],
+  [text => text.startsWith('activation failed:'), 'failed'],
+];
+
+/** The generation the service reports it is waiting on, as a closed word matched against the owner's fixed texts. */
+export function generationWord(status) {
+  const text = status?.generation?.waiting;
+  if (typeof text !== 'string') return 'none';
+  return waitingWords.find(([matches]) => matches(text))?.[1] ?? 'other';
+}
+
+const pair = value => value && typeof value === 'object' && count(value.queued) && count(value.later);
+
+/** The seat's own record of what it received and sent. A missing file is missing and a short or broken one is partial. */
+export function seatEvents(raw) {
+  if (raw === undefined) return { state: 'missing' };
+  let record;
+  try { record = JSON.parse(raw); } catch { return { state: 'partial' }; }
+  if (!pair(record?.received) || !pair(record.replied) || !pair(record.publishing) || !count(record.publishFailed)) return { state: 'partial' };
+  const take = ({ queued, later }) => ({ queued, later });
+  return { state: 'read', received: take(record.received), replied: take(record.replied), publishing: take(record.publishing), publishFailed: record.publishFailed };
+}
+
+/** Where the later turn stopped: by the replies the participant saw, then by the seat's own record. */
+export function laterTurnWord(record, seen) {
+  if (seen === 1) return 'answered';
+  if (seen > 1) return 'answered-twice-or-more';
+  if (record?.state === 'missing') return 'record-missing';
+  if (record?.state !== 'read') return 'record-partial';
+  if (record.received.later === 0) return 'not-received';
+  if (record.publishing.later > 0) return 'inconclusive';
+  return record.replied.later === 0 ? 'not-sent' : 'sent-not-seen';
 }
 
 function installFailure(install) {
@@ -46,33 +107,71 @@ function versionsLine(install, rows) {
   return first === rows.length - 1 ? `${head}: NOT PROVEN (one target reading only, at ${final.at} s)` : `${head}: PASS`;
 }
 
+function queuedFailure(queued) {
+  if (!queued) return 'queued message unread';
+  if (queued.beforeInstall !== 0) return `queued reply before install: ${queued.beforeInstall}`;
+  if (queued.releasedAfterTarget !== true) return 'released before both reached the target';
+  if (queued.replies !== 1) return `queued replies: ${queued.replies}`;
+  if (queued.lifecycle !== 'same') return `queued lifecycle: ${queued.lifecycle}`;
+  if (queued.seatProcessAtReply !== 'alive') return `seat process ${queued.seatProcessAtReply ?? 'unread'} at the reply`;
+  return queued.later === 'answered' ? undefined : `later turn: ${queued.later}`;
+}
+
 function continuityFailure(rows, queued) {
   for (const row of rows) {
     if (row.seatLifecycle !== 'same') return `seat lifecycle ${row.seatLifecycle} at ${row.at} s`;
     if (row.seatAlive !== 'yes') return `seat not alive at ${row.at} s`;
   }
-  if (!queued) return 'queued message unread';
-  if (queued.beforeInstall !== 0) return `queued reply before install: ${queued.beforeInstall}`;
-  if (queued.replies !== 1) return `queued replies: ${queued.replies}`;
-  if (queued.lifecycle !== 'same') return `queued lifecycle: ${queued.lifecycle}`;
-  return queued.later === 'answered' ? undefined : `later turn: ${queued.later}`;
+  return queuedFailure(queued);
 }
 
-const managerWord = word => word === 'new' ? 'target' : word ?? 'unread';
+function managerLine(row) {
+  const word = row?.manager === 'new' ? 'target' : row?.manager ?? 'unread';
+  const parts = [row?.managerProcess && `process ${row.managerProcess}`, row?.managerInstance && `instance ${row.managerInstance}`].filter(Boolean);
+  return `manager at final: ${[word, ...parts].join(', ')}`;
+}
 
-/** The receipt's graded lines, in order: (a), (b) with its Manager and connector lines, then (c). */
-export function gradeReceipt({ route, authority, install, rows, queued, held }) {
+function seatReadings(rows) {
+  const counts = new Map();
+  for (const row of rows) counts.set(row.seatLifecycle, (counts.get(row.seatLifecycle) ?? 0) + 1);
+  return `seat readings: ${[...counts].map(([word, total]) => `${word} ${total}`).join(', ')}`;
+}
+
+function noAgentLines({ adminInstall, packageAfter, disable, automaticOff }) {
+  const install = adminInstall !== 'refused' ? adminInstall : packageAfter !== 'N' ? `package after: ${packageAfter}` : undefined;
+  const setting = disable !== 'refused' ? disable : automaticOff !== 'unchanged' ? 'setting changed' : undefined;
+  return [
+    `(a2) administrator install with no polkit agent: refused, installs 0: ${install ? `FAIL (${install})` : 'PASS'}`,
+    `(a3) turning automatic updates off with no polkit agent: refused, setting unchanged: ${setting ? `FAIL (${setting})` : 'PASS'}`,
+  ];
+}
+
+function journalLine(journal) {
+  return `log evidence (not graded): ${Object.entries(journal).map(([name, total]) => `${name} ${total}${total === 0 ? ' (absent)' : ''}`).join(', ')}`;
+}
+
+/** The receipt's lines, in order: (a) and its scope, (b) with its Manager and connector lines, then (c). */
+export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal }) {
   const lines = [];
-  if (route === 'timer') lines.push('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised');
+  if (route === 'timer') {
+    lines.push('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised');
+    lines.push('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised');
+  }
   lines.push(authority === 'system-timer' ? '(a) unattended first hop: PASS (system-timer)' : `(a) unattended first hop: NOT CLAIMED (${authority})`);
+  if (noAgent) lines.push(...noAgentLines(noAgent));
   lines.push(versionsLine(install, rows));
-  lines.push(`manager at final: ${managerWord(rows.at(-1)?.manager)}`);
+  lines.push(managerLine(rows.at(-1)));
   lines.push(`connector: NOT CLAIMED (${liveMoveReason})`);
+  if (journal) lines.push(journalLine(journal));
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;
   }
+  lines.push(seatReadings(rows));
   lines.push('reply source: stand-in reply, native conversation not exercised');
+  if (queued) {
+    lines.push(`queued message: released ${queued.releasedAfterTarget === true ? 'after' : 'before'} both reached the target; duplicates counted for ${queued.windowSeconds} s`);
+  }
   if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
   const failed = continuityFailure(rows, queued);
   lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${failed ? `FAIL (${failed})` : 'PASS'}`);
