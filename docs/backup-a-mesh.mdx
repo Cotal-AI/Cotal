@@ -39,6 +39,12 @@ Run these commands from the supported mesh's project folder:
 
    This creates a full backup by default. Keep the stack down throughout the backup.
 
+3. Verify the artifact's files and manifest digests:
+
+   ```bash
+   cotal backup verify ./space-backup
+   ```
+
 ![Terminal output of cotal down --preserve-state, cotal backup create, and cotal backup verify showing the preserved cut, artifact manifest SHA-256, and verified stream snapshots](../assets/backup-create-verify.webp)
 
 Backup does not stop or restart the mesh for you. It reads an isolated copy rather than opening the original store.
@@ -69,8 +75,6 @@ Restore before the normal broker listener opens:
 ```bash
 cotal up --restore ./space-backup --detach
 ```
-
-![Terminal output of cotal backup restore and cotal backup cleanup-fallback --dry-run showing the restored stack summary and the preview plan for retiring the old store](../assets/backup-restore-dry-run.webp)
 
 On a legacy root, restore keeps the JetStream file storage cap recorded in the preserved state.
 To use a different cap, pass `--max-file-store <bytes>` to `cotal up --restore`.
