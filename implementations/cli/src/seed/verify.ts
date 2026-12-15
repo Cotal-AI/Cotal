@@ -31,7 +31,7 @@ export function recoverableSeedCopy(): (name: string, generation: string, entry?
     const npmSpec = deps?.[pkg];
     try {
       return typeof npmSpec === "string" && npmSpec.startsWith("file:") && resolve(prefix, npmSpec.slice(5)) === spec &&
-        seededInstallDiffers(name, generation, entry ?? { pkg, version: generation, spec, source: "seeded", commands: [] }, true) === undefined &&
+        seededInstallDiffers(name, generation, entry ?? { pkg, version: generation, spec, source: "seeded", commands: [] }) === undefined &&
         seededPeerLinksCurrent(pkg);
     } catch {
       return false;
@@ -98,7 +98,7 @@ function npmPackFileList(sourceDir: string): string[] | string {
  * and the entry is the seeded one at this generation. Any doubt is a reason, and a reason runs the
  * ordinary reinstall; nothing here repairs, and nothing is skipped on a guess.
  */
-export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension, comparePacked = false): string | undefined {
+export function seededInstallDiffers(name: string, generation: string, entry: InstalledExtension): string | undefined {
   const pkg = SEEDED_EXTENSIONS[name].pkg;
   const store = seedStorePath(generation, name);
   if (entry.source !== "seeded") return "the installed entry is operator-managed";
@@ -117,7 +117,7 @@ export function seededInstallDiffers(name: string, generation: string, entry: In
   if (!realpathSync(installed).startsWith(realpathSync(extensionsDir()) + sep)) return "the installed copy resolves outside the extensions prefix";
   const sourceDir = shippedSourceDir(name);
   const packedDir = join(cliPackageRoot(), "seeded-connectors", name);
-  const checkoutPacked = comparePacked && resolve(sourceDir) !== resolve(packedDir);
+  const checkoutPacked = resolve(sourceDir) !== resolve(packedDir);
   const own = checkoutPacked ? npmPackFileList(sourceDir) : payloadFiles(sourceDir);
   if (typeof own === "string") return `the shipped payload ${own}`;
   // A published payload's docs data ships once in the shared directory; each copy is compared with that.
