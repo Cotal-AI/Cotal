@@ -1,7 +1,7 @@
 // The Linux package update proof's receipt: three parts graded apart, from fixed words only.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
+import { authorityWord, gradeReceipt, timerFired } from './linux-package-update-grade.mjs';
 
 const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', ...extra });
 const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old' }), row(15), row(30), row(60), row(120), row(300)];
@@ -95,4 +95,38 @@ test('a route without a seat grades no continuity and says so', () => {
   const lines = gradeReceipt({ route: 'app', authority: 'root-stand-in-for-button', install: installed, rows, queued: null });
   assert.equal(line(lines, 'c'), '(c) continuity: NOT GRADED (no seat on this route)');
   assert.match(line(lines, 'b'), /: PASS$/);
+});
+
+// The timer's own start is read from two complete systemd reads. A lost or partial read, an id that did not change or a
+// trigger that did not move forward is never an unattended first hop.
+const unitRead = (id, trigger, extra = {}) => ({ complete: true, InvocationID: id, ActiveState: 'inactive', Result: 'success', LastTriggerUSecMonotonic: trigger, ...extra });
+const idA = 'a'.repeat(32), idB = 'b'.repeat(32);
+
+test('the timer fired only when both reads are complete, the job is new and the trigger moved forward', () => {
+  assert.equal(timerFired(unitRead('', '0'), unitRead(idB, '100')), true, 'control: a first run after no earlier one');
+  assert.equal(timerFired(unitRead(idA, '100'), unitRead(idB, '200')), true, 'control: a later run');
+});
+
+test('a lost or partial read is not a timer start', () => {
+  for (const [label, before, after] of [
+    ['the after read lost', unitRead(idA, '100'), { complete: false }],
+    ['the before read lost', { complete: false }, unitRead(idB, '200')],
+    ['the after trigger missing', unitRead(idA, '100'), unitRead(idB, undefined)],
+    ['the after id missing', unitRead(idA, '100'), unitRead(undefined, '200')],
+    ['the after id not a systemd id', unitRead(idA, '100'), unitRead('not-an-id', '200')],
+    ['the trigger not a number', unitRead(idA, '100'), unitRead(idB, 'n/a')],
+  ]) assert.equal(timerFired(before, after), false, label);
+});
+
+test('a job that did not change, a trigger that went back or stayed, or a unit still running is not a timer start', () => {
+  for (const [label, before, after] of [
+    ['the same job', unitRead(idA, '100'), unitRead(idA, '200')],
+    ['the trigger went back', unitRead(idA, '100'), unitRead(idB, '0')],
+    ['the trigger stayed', unitRead(idA, '100'), unitRead(idB, '100')],
+    ['the unit still running', unitRead(idA, '100'), unitRead(idB, '200', { ActiveState: 'activating' })],
+  ]) assert.equal(timerFired(before, after), false, label);
+});
+
+test('the first hop line names its scope: the proof package, not the released bootstrap', () => {
+  assert.ok(gradeReceipt(timer()).includes('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised'));
 });
