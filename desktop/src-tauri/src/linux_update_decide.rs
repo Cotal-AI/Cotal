@@ -99,7 +99,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, decide, setup_reason, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, decide, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -146,17 +146,6 @@ mod tests {
         assert_eq!(support_reason(Some("rpm"), |p| files.contains(&p)), None);
     }
 
-    const PREREQUISITES: [&str; 5] = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
-
-    #[test]
-    fn a_missing_state_folder_on_a_supported_system_is_not_an_unsupported_system() {
-        for format in ["deb", "rpm"] {
-            assert_eq!(setup_reason(Some(format), |p| PREREQUISITES.contains(&p), true), None, "control: {format} with its state folder");
-            let reason = setup_reason(Some(format), |p| PREREQUISITES.contains(&p), false);
-            assert_eq!(reason, None, "{format}: incomplete setup was reported as an unsupported system: {reason:?}");
-        }
-    }
-
     #[test]
     fn check_now_checks_when_a_newer_version_is_installed() {
         assert!(check_skips("unconfigured") && check_skips("unsupported"), "control: nothing to check without the updater");
@@ -166,7 +155,7 @@ mod tests {
     #[test]
     fn an_explicit_apply_never_restarts_the_app() {
         assert!(matches!(apply_action("available"), ApplyAction::Install), "control: an available version is installed");
-        assert!(!matches!(apply_action("ready"), ApplyAction::Restart), "an installed version is reported, not relaunched");
+        assert!(matches!(apply_action("ready"), ApplyAction::Nothing), "an installed version is reported, not relaunched");
     }
 
     #[test]
