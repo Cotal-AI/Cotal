@@ -5,9 +5,9 @@ const UNKNOWN: HeldAgents = { state: "unknown" };
 
 /**
  * The held-agents member of a stopped service's portrait. Only this daemon decides unknown: any failure of the read is unknown and never a count.
- * Seat custody exists on Linux only, so another platform holds none and says known 0.
  */
 export async function heldAgentsOfStoppedService(home: string | undefined): Promise<HeldAgents> {
+  // `readHeldSeats` throws `unsupportedTransport` off Linux (packages/seat/src/held-seats.ts), so no custodian holds a seat there and no read is made.
   if (process.platform !== "linux") return { state: "known", count: 0 };
   try { return await readHeldAgents(home ?? homeCotalDir()); } catch { return UNKNOWN; }
 }
