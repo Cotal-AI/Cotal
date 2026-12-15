@@ -1,26 +1,35 @@
 // Moves an installed Linux .deb from N to N+1 through the package's own system worker on a disposable hosted runner,
-// with the desktop's user service and a hosted Manager running, and reads whether they take up N+1 by themselves.
-// The timer route also runs one fake seat. Everything printed is a fixed word, a count or a stage label.
+// with the desktop's user service and a hosted Manager running and the app closed, and writes one receipt in three
+// parts: who started the install, which versions then run, and whether the seat and its conversation carried across.
+// The timer route also runs one stand-in seat and one queued message. Everything printed is a fixed word, a count or a
+// stage label.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { prepareUpdateParticipant } from '../implementations/auth/smoke/update-participant.fixture.ts';
-import { hostedManagerCommand, runDiagnosticCommand } from './automatic-update-platform-baseline.mjs';
+import { hostedManagerCommand, observedExtensions, runDiagnosticCommand } from './automatic-update-platform-baseline.mjs';
 import {
   unit, cli, harness, firstSeat, parseJson, assertRehearsal, enumValue, uid, version, pid, errorNames, errorCodes,
-  readStatus, installConnector, waitFor, desktopRequest, RehearsalCommandError, commandFailure, requireCall, readPid,
+  readStatus, waitFor, desktopRequest, RehearsalCommandError, commandFailure, requireCall, readPid,
   processIdentity, processStillPresent,
 } from './deb-package-helpers.mjs';
+import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
+import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
+import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
 const port = 18395;
+const timer = 'cotal-package-update.timer';
+const scheduled = 'cotal-package-update@scheduled.service';
+const queuedText = 'update-proof:queued';
 const updaterFiles = ['/usr/lib/Cotal/package-update', '/usr/lib/Cotal/cotal.sources', '/usr/share/keyrings/cotal-archive.asc',
-  '/usr/lib/systemd/system/cotal-package-update@.service', '/usr/lib/systemd/system/cotal-package-update.timer',
+  '/usr/lib/systemd/system/cotal-package-update@.service', `/usr/lib/systemd/system/${timer}`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules'];
 const receiptReasons = ['', 'available', 'signature', 'locked', 'network', 'metadata', 'install', 'unsupported'];
 // Each counted line is the daemon's own, matched by a fixed part of its text.
@@ -71,9 +80,40 @@ function readReceipt(name) {
   try { return parseJson(readFileSync(join('/var/lib/cotal-package-update', name), 'utf8')); } catch { return undefined; }
 }
 
+async function systemUnit(call, name, properties) {
+  const result = await call('systemctl', ['show', name, ...properties.map(property => `--property=${property}`)]);
+  return Object.fromEntries(result.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
+}
+
+// The stand-in seat is main's hosted consent seat (automatic-update-platform-baseline.mjs), which answers a request
+// once with its lifecycle and loaded core. Before it starts its endpoint it waits for a release file, so a message sent
+// before the install sits undelivered in its inbox across the install.
+function installSeatConnector(root, env, sourceVersion) {
+  const fixture = join(root, 'connector');
+  mkdirSync(fixture, { mode: 0o700 });
+  const release = join(root, 'seat-release');
+  writeFileSync(join(fixture, 'package.json'), JSON.stringify({ name: 'cotal-package-update-fixture', version: sourceVersion, type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } }));
+  const core = pathToFileURL(join(import.meta.dirname, '../packages/core/dist/index.js')).href;
+  const seat = join(fixture, 'seat.mjs');
+  writeFileSync(seat, `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {existsSync,readFileSync,writeFileSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;writeFileSync(${JSON.stringify(join(root, `${firstSeat}.pid`))},String(process.pid),{mode:0o600});while(!existsSync(${JSON.stringify(release)}))await delay(500);const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true});ep.on('error',console.error);ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')&&!text.startsWith('update-proof:')){delivery.ack();return;}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>delivery.ack());});await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`, { mode: 0o600 });
+  const recorder = writeHostedSeatRecorder(fixture, seat);
+  writeFileSync(join(fixture, 'index.js'), `import {registry} from '@cotal-ai/core';
+registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, requires: ['node'],
+  listModels: () => ({ source: 'package update fixture', models: [{ id: 'package-update-model' }] }),
+  buildLaunch: o => ({ command: ${JSON.stringify(process.execPath)}, args: [${JSON.stringify(recorder.launcher)}], env: {
+    PATH: ${JSON.stringify(env.PATH)}, HOME: ${JSON.stringify(env.HOME)}, DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off',
+    COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers), COTAL_OWNER: o.userAuth.owner, COTAL_ACTOR: o.userAuth.actor,
+    COTAL_SENTINEL_CREDS: o.userAuth.sentinelCredsPath, COTAL_BEARER_CMD: JSON.stringify(o.userAuth.bearerCmd),
+    COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid),
+  } }),
+});
+`);
+  return { fixture, release };
+}
+
 async function reading(call, socket, space) {
   const [native, live, workers] = await Promise.all([
-    call('systemctl', ['--user', 'show', unit, '--property=MainPID,ExecMainStartTimestampMonotonic']),
+    call('systemctl', ['--user', 'show', unit, '--property=MainPID', '--property=ExecMainStartTimestampMonotonic']),
     readStatus(socket, 'status'),
     call('systemctl', ['--user', 'list-units', '--plain', '--no-legend', '--all', 'cotal-daemon-worker-*.service']),
   ]);
@@ -85,45 +125,59 @@ async function reading(call, socket, space) {
     service: { pid: pid(properties.MainPID), start: /^\d+$/.test(properties.ExecMainStartTimestampMonotonic ?? '') ? properties.ExecMainStartTimestampMonotonic : null },
     serviceVersion: version(live.status?.version), managerPresent: Boolean(manager), managerVersion: version(manager?.managerVersion),
     managerInstance: uid(manager?.instanceId), manager: processIdentity(pid(manager?.pid)) ?? null,
-    inventoryRead: inventory?.state === 'read', seatLifecycle: uid(seat?.lifecycleUid),
-    pinRefused: typeof live.status?.runtimeNotice === 'string' && live.status.runtimeNotice.includes('Private runtime copy refused'),
+    inventoryRead: inventory?.state === 'read', seatListed: Boolean(seat), seatLifecycle: uid(seat?.lifecycleUid),
     workerUnits: workers.stdout.split('\n').filter(line => /^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service\s+loaded\s+active\s/.test(line)).length,
   };
 }
 
 function words(versions, before, now, withSeat) {
-  const versionWord = value => value === versions.source ? 'old' : value === versions.target ? 'new' : value ? 'other' : 'absent';
+  const word = value => ({ source: 'old', target: 'new', other: 'other', unread: 'absent' })[versionWord(value, versions)];
   const managerAlive = processStillPresent(before.manager);
   const seatAlive = withSeat ? processStillPresent(before.seat) : null;
   return {
-    service: versionWord(now.serviceVersion),
+    service: word(now.serviceVersion),
     serviceRestarted: now.service.pid === null ? 'unknown' : now.service.pid !== before.service.pid || now.service.start !== before.service.start ? 'yes' : 'no',
-    manager: !now.managerPresent ? 'absent' : now.managerVersion ? versionWord(now.managerVersion) : 'unreported',
+    manager: !now.managerPresent ? 'absent' : now.managerVersion ? word(now.managerVersion) : 'unreported',
     managerRestarted: managerAlive === false || (now.managerInstance && now.managerInstance !== before.managerInstance) ? 'yes' : managerAlive ? 'no' : 'unknown',
-    seatLifecycle: !withSeat || !now.seatLifecycle ? 'none' : !now.inventoryRead ? 'unread' : now.seatLifecycle === before.seatLifecycle ? 'same' : 'changed',
+    seatLifecycle: !withSeat ? 'none' : !now.inventoryRead ? 'unread' : !now.seatListed ? 'absent' : now.seatLifecycle === before.seatLifecycle ? 'same' : 'changed',
     seatAlive: !withSeat ? 'none' : seatAlive === true ? 'yes' : seatAlive === false ? 'no' : 'unknown',
     daemonPath: now.workerUnits > 0 ? 'worker' : 'plain',
   };
 }
 
 const line = (label, w) => `${label}: service ${w.service}, restarted ${w.serviceRestarted}; manager ${w.manager}, restarted ${w.managerRestarted}; `
-  + `seat lifecycle ${w.seatLifecycle}, alive ${w.seatAlive}; daemon path ${w.daemonPath}`;
+  + `connector loaded ${w.connectorLoaded}, set on disk ${w.connectorSet}; seat lifecycle ${w.seatLifecycle}, alive ${w.seatAlive}; daemon path ${w.daemonPath}`;
+
+async function shortenTimer(call) {
+  // Only when the timer fires changes: systemd's own timer starts the unchanged unit, and the job never starts it.
+  const dropIn = '/run/systemd/system/cotal-package-update.timer.d/proof.conf';
+  const text = '[Timer]\nOnCalendar=\nOnActiveSec=30s\nRandomizedDelaySec=0\nAccuracySec=1s\n';
+  await requireCall('write the timer drop-in', call('sudo', ['-n', 'sh', '-c', 'install -d -m 755 "${1%/*}" && printf %s "$2" > "$1" && chmod 644 "$1"', 'drop-in', dropIn, text]));
+  await requireCall('reload systemd', call('sudo', ['-n', 'systemctl', 'daemon-reload']));
+  await requireCall('restart the timer', call('sudo', ['-n', 'systemctl', 'restart', timer]));
+}
 
 async function move(route, call, say) {
   if (route === 'timer') {
     const app = await call('pgrep', ['-x', 'cotal-desktop']);
     say(`app: ${app.exit === 1 ? 'closed' : 'open'}`);
     assertRehearsal(app.exit === 1, 'the timer route needs the app closed');
-    const started = await call('sudo', ['-n', 'systemctl', 'start', 'cotal-package-update@scheduled.service'], 1_900_000);
-    say(`route timer: scheduled unit exit ${started.exit}`);
-    return;
+    const read = async () => ({ ...await systemUnit(call, scheduled, ['InvocationID', 'ActiveState', 'Result']),
+      trigger: (await systemUnit(call, timer, ['LastTriggerUSecMonotonic'])).LastTriggerUSecMonotonic });
+    const before = await read();
+    await shortenTimer(call);
+    const after = await waitFor(read, now => Boolean(now.InvocationID) && now.InvocationID !== before.InvocationID && ['inactive', 'failed'].includes(now.ActiveState), 1_900_000);
+    const timerFired = after.trigger !== before.trigger && Boolean(after.InvocationID) && after.InvocationID !== before.InvocationID;
+    say(`timer fired: ${timerFired ? 'yes' : 'no'}; scheduled unit result: ${enumValue(after.Result, ['success', 'exit-code', 'timeout', 'signal', 'core-dump']) ?? 'unread'}`);
+    return authorityWord({ route, timerFired, jobStartedUnit: false });
   }
   const asUser = await call('systemctl', ['--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
-  say(`button call as user: exit ${asUser.exit}`);
-  if (asUser.exit === 0) return;
+  const userCall = asUser.exit === 0 ? 'started' : 'refused';
+  say(`user call: ${userCall}`);
+  if (userCall === 'started') return authorityWord({ route, userCall });
   const asRoot = await call('sudo', ['-n', 'systemctl', '--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
-  say(`button unit started as root: exit ${asRoot.exit}`);
   say('polkit rule: not exercised (no local active session on a hosted runner)');
+  return authorityWord({ route, userCall, rootCall: asRoot.exit === 0 ? 'started' : 'refused' });
 }
 
 async function countJournal(call, since) {
@@ -133,70 +187,117 @@ async function countJournal(call, since) {
   return Object.fromEntries(journalLines.map(([name, pattern]) => [name, text.filter(row => pattern.test(row)).length]));
 }
 
-function grade(route, counts, rows) {
-  const withSeat = route === 'timer';
-  const moved = counts && (counts['activated worker'] + counts['hosted Managers retained'] + (withSeat ? 0 : counts['stopping owned children'])) > 0;
-  const held = rows.some(({ w }) => w.service === 'new' && (!withSeat || (w.seatLifecycle === 'same' && w.seatAlive === 'yes')));
-  if (moved && held) return 'PASS';
-  const last = rows.at(-1)?.w;
-  const reason = !counts ? 'journal unread'
-    : counts['no verified native launch marker'] > 0 ? (last?.daemonPath === 'worker' ? 'verifyOwner' : 'not owned')
-    : counts['private runtime copy refused'] > 0 || rows.some(row => row.pinRefused) ? 'pin refused'
-    : counts['activation pending: waiting for seats'] > 0 ? 'branch 3'
-    : counts['generation changed'] === 0 && last?.service === 'old' ? 'blocked'
-    : 'unexplained';
-  return `FAIL (${reason})`;
+/** Collect every reply the seat sends to the participant from now on. */
+function collectReplies(peer, seatId) {
+  const replies = [];
+  const hear = (message, delivery) => {
+    if (message.from?.id === seatId && message.replyTo) replies.push({ replyTo: message.replyTo, text: (message.parts ?? []).filter(part => part.kind === 'text').map(part => part.text).join(' ') });
+    delivery.ack();
+  };
+  peer.on('message', hear);
+  return { replies, stop: () => peer.off('message', hear) };
 }
 
-async function prove({ route, versions, root, project, env, call, invoke, say, setStage }) {
-  const cotalHome = env.COTAL_HOME;
-  const socket = join(env.XDG_RUNTIME_DIR, 'cotal/daemon.sock');
-  const fixtureReport = {};
+async function queueMessage(peer, seat, say) {
+  const listener = collectReplies(peer, seat.id);
+  const id = (await peer.unicast(seat.id, queuedText)).id;
+  await delay(5000);
+  const beforeInstall = listener.replies.filter(reply => reply.replyTo === id).length;
+  say(`queued message: sent before the install; replies before the install: ${beforeInstall}`);
+  return { listener, id, beforeInstall };
+}
+
+async function receiveQueued({ peer, seat, sent, release, say }) {
+  writeFileSync(release, 'release', { mode: 0o600 });
+  const mine = () => sent.listener.replies.filter(reply => reply.replyTo === sent.id).map(reply => reply.text);
+  // Counted from the first receipt plus a fixed wait.
+  if ((await waitFor(mine, texts => texts.length > 0, 60_000)).length > 0) await delay(10_000);
+  const texts = mine();
+  const answer = turnAnswer(texts, queuedText, seat.lifecycleUid);
+  const later = turnAnswer(await askSeat(peer, seat.id, 'upgrade-proof:after'), 'upgrade-proof:after', seat.lifecycleUid);
+  const queued = { beforeInstall: sent.beforeInstall, replies: texts.length,
+    lifecycle: answer.word === 'answered' ? 'same' : answer.word === 'other-lifecycle' ? 'other' : texts.length === 0 ? 'none' : 'unread', later: later.word };
+  say(`queued message: replies ${queued.replies}, lifecycle ${queued.lifecycle}; a later turn: ${queued.later}`);
+  return queued;
+}
+
+async function setUp({ route, versions, root, project, env, call, invoke, say, setStage, socket, participant }) {
+  setStage('check unused user unit');
+  const initial = await requireCall('read unit load state', call('systemctl', ['--user', 'show', unit, '--property=LoadState']));
+  assertRehearsal(/^LoadState=not-found$/m.test(initial.stdout), 'the proof requires an unused user unit');
+  setStage('install N');
   const packages = join(process.env.RUNNER_TEMP, 'proof/packages');
-  let closeParticipant, server;
+  await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install', join(packages, `Cotal_${versions.source}_amd64.deb`)], 300_000));
+  const installedBefore = await installedVersion(call);
+  say(`package before: ${installedBefore === versions.source ? 'N' : 'other'}`);
+  const missing = updaterFiles.filter(file => !existsSync(file));
+  say(`updater files: ${missing.length === 0 ? 'present' : `${missing.length} missing`}`);
+  assertRehearsal(installedBefore === versions.source && missing.length === 0, 'N or its updater files are not installed');
+  // The route moves the package; a timer run during the setup would move it too early.
+  await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', timer]));
+  setStage('serve the loopback repository');
+  participant.server = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', join(process.env.RUNNER_TEMP, 'proof/repository')], { stdio: 'ignore' });
+  const served = await waitFor(() => fetch(`http://127.0.0.1:${port}/apt/dists/stable/InRelease`).then(response => response.ok, () => false), Boolean, 20_000);
+  assertRehearsal(served, 'the loopback repository did not answer');
+  setStage('prepare loopback participant');
+  const fixtureReport = {};
+  participant.close = await prepareUpdateParticipant({ env, project, cotalHome: env.COTAL_HOME, report: fixtureReport, label: 'package-update-proof',
+    ...(route === 'timer' ? { observeHostedManager: (_reader, messaging) => { participant.peer = messaging; } } : {}) });
+  const { space } = fixtureReport.participant;
+  assert.match(space, /^[A-Za-z0-9_-]{1,64}$/);
+  setStage('register fixture connector');
+  const connector = installSeatConnector(root, env, versions.source);
+  await requireCall('register fixture connector', invoke(['ext', 'add', connector.fixture]));
+  await requireCall('disable telemetry in the service profile', invoke(['telemetry', 'off', '--json']));
+  setStage('plan desktop native unit');
+  const plan = parseJson((await requireCall('plan desktop native unit', invoke(['daemon', 'install', '--dry-run', '--json']))).stdout)?.result;
+  assertRehearsal(plan?.unit === unit && plan.state === 'would-install', 'unexpected desktop unit plan');
+  mkdirSync(`${plan.unitPath}.d`, { mode: 0o700, recursive: true });
+  writeFileSync(join(`${plan.unitPath}.d`, 'proof.conf'), '[Service]\nEnvironment=DO_NOT_TRACK=1 COTAL_TELEMETRY=off\n', { flag: 'wx' });
+  setStage('install desktop native unit');
+  const installed = await desktopRequest(call, { op: 'install' });
+  if (installed.command.exit !== 0 || installed.command.timeout || installed.reply?.ok !== true) throw commandFailure('desktop bridge install request', installed.command);
+  setStage('start hosted Manager');
+  const setup = parseJson((await requireCall('start hosted Manager', invoke(hostedManagerCommand(space)))).stdout)?.result;
+  const instanceId = uid(setup?.manager?.instanceId);
+  assertRehearsal(setup?.manager?.state === 'answering' && instanceId, 'the hosted Manager did not answer');
+  if (route !== 'timer') return { space, connector };
+  assertRehearsal(participant.peer, 'the participant gave no messaging peer');
+  setStage('start the stand-in seat, not yet pulling');
+  await requireCall('start the stand-in seat', invoke(['spawn', '--harness', harness, '--on', instanceId, '--name', firstSeat, '--detach', '--no-events', '--space', space, '--json']));
+  const listed = observed => observed.status?.agents?.find(row => row.space === space)?.agents?.find(row => row.name === firstSeat && row.state === 'running');
+  const found = listed(await waitFor(() => readStatus(socket, 'status'), listed, 60_000));
+  assertRehearsal(found?.id && uid(found.lifecycleUid), 'the stand-in seat is not listed as running');
+  assertRehearsal(await waitFor(() => readPid(join(root, `${firstSeat}.pid`)), Boolean, 60_000), 'the stand-in seat did not start');
+  return { space, connector, seat: { id: found.id, lifecycleUid: found.lifecycleUid } };
+}
+
+async function readInstall(call, versions, say) {
+  const mark = value => value === versions.source ? 'N' : value === versions.target ? 'N+1' : value ? 'other' : 'unread';
+  const receipt = readReceipt('receipt.json');
+  const applied = readReceipt('applied.json');
+  const install = {
+    packageAfter: mark(await installedVersion(call)), receiptPhase: enumValue(receipt?.phase, ['installing', 'installed', 'failed']) ?? 'unread',
+    receiptFrom: mark(receipt?.from), receiptTo: mark(receipt?.target),
+    applied: !applied ? 'absent' : JSON.stringify(applied) === JSON.stringify(receipt) ? 'equal to the receipt' : 'different',
+  };
+  say(`package after: ${install.packageAfter}`);
+  say(`receipt: phase ${install.receiptPhase}, reason ${enumValue(receipt?.reason, receiptReasons) || 'none'}, from ${install.receiptFrom}, to ${install.receiptTo}`);
+  say(`applied record: ${install.applied}`);
+  return install;
+}
+
+async function prove(context) {
+  const { route, versions, env, call, invoke, say, setStage } = context;
+  const socket = join(env.XDG_RUNTIME_DIR, 'cotal/daemon.sock');
+  const participant = {};
+  let sent;
   try {
-    setStage('check unused user unit');
-    const initial = await requireCall('read unit load state', call('systemctl', ['--user', 'show', unit, '--property=LoadState']));
-    assertRehearsal(/^LoadState=not-found$/m.test(initial.stdout), 'the proof requires an unused user unit');
-    setStage('install N');
-    await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install', join(packages, `Cotal_${versions.source}_amd64.deb`)], 300_000));
-    const installedBefore = await installedVersion(call);
-    say(`package before: ${installedBefore === versions.source ? 'N' : 'other'}`);
-    const missing = updaterFiles.filter(file => !existsSync(file));
-    say(`updater files: ${missing.length === 0 ? 'present' : `${missing.length} missing`}`);
-    assertRehearsal(installedBefore === versions.source && missing.length === 0, 'N or its updater files are not installed');
-    // The route starts the timer's unit itself; a timer run during the setup would move the package too early.
-    await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', 'cotal-package-update.timer']));
-    setStage('serve the loopback repository');
-    server = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', join(process.env.RUNNER_TEMP, 'proof/repository')], { stdio: 'ignore' });
-    const served = await waitFor(() => fetch(`http://127.0.0.1:${port}/apt/dists/stable/InRelease`).then(response => response.ok, () => false), Boolean, 20_000);
-    assertRehearsal(served, 'the loopback repository did not answer');
-    setStage('prepare loopback participant');
-    closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report: fixtureReport, label: 'package-update-proof' });
-    const { space } = fixtureReport.participant;
-    assert.match(space, /^[A-Za-z0-9_-]{1,64}$/);
-    setStage('register fixture connector');
-    await requireCall('register fixture connector', invoke(['ext', 'add', installConnector(root, env, versions.source)]));
-    await requireCall('disable telemetry in the service profile', invoke(['telemetry', 'off', '--json']));
-    setStage('plan desktop native unit');
-    const plan = parseJson((await requireCall('plan desktop native unit', invoke(['daemon', 'install', '--dry-run', '--json']))).stdout)?.result;
-    assertRehearsal(plan?.unit === unit && plan.state === 'would-install', 'unexpected desktop unit plan');
-    mkdirSync(`${plan.unitPath}.d`, { mode: 0o700, recursive: true });
-    writeFileSync(join(`${plan.unitPath}.d`, 'proof.conf'), '[Service]\nEnvironment=DO_NOT_TRACK=1 COTAL_TELEMETRY=off\n', { flag: 'wx' });
-    setStage('install desktop native unit');
-    const installed = await desktopRequest(call, { op: 'install' });
-    if (installed.command.exit !== 0 || installed.command.timeout || installed.reply?.ok !== true) throw commandFailure('desktop bridge install request', installed.command);
-    setStage('start hosted Manager');
-    const setup = parseJson((await requireCall('start hosted Manager', invoke(hostedManagerCommand(space)))).stdout)?.result;
-    const instanceId = uid(setup?.manager?.instanceId);
-    assertRehearsal(setup?.manager?.state === 'answering' && instanceId, 'the hosted Manager did not answer');
+    const { space, connector, seat } = await setUp({ ...context, socket, participant });
     const withSeat = route === 'timer';
     if (withSeat) {
-      setStage('start the fake seat');
-      await requireCall('start the fake seat', invoke(['spawn', '--harness', harness, '--on', instanceId, '--name', firstSeat, '--detach', '--no-events', '--space', space, '--json']));
-      const running = observed => observed.status?.agents?.find(row => row.space === space)?.agents?.some(row => row.name === firstSeat && row.state === 'running') === true;
-      assertRehearsal(running(await waitFor(() => readStatus(socket, 'status'), running, 60_000)), 'the fake seat is not listed as running');
-      assertRehearsal(await waitFor(() => readPid(join(root, `${firstSeat}.pid`)), Boolean, 60_000), 'the fake seat did not start');
+      setStage('queue one message to the seat before the install');
+      sent = await queueMessage(participant.peer, seat, say);
     }
     setStage('read hosted workflows');
     const workflows = await hostedWorkflows(socket);
@@ -204,41 +305,47 @@ async function prove({ route, versions, root, project, env, call, invoke, say, s
     assertRehearsal(workflows !== 'active', 'a hosted workflow would hold the move by design');
     setStage('read before');
     const before = await reading(call, socket, space);
-    before.seat = withSeat ? processIdentity(readPid(join(root, `${firstSeat}.pid`))) ?? null : null;
-    assertRehearsal(before.serviceVersion === versions.source && before.service.pid && before.managerInstance === instanceId, 'the service or Manager baseline is unavailable');
-    say(line('before', words(versions, before, before, withSeat)));
+    before.seat = withSeat ? processIdentity(readPid(join(context.root, `${firstSeat}.pid`))) ?? null : null;
+    assertRehearsal(before.serviceVersion === versions.source && before.service.pid && before.managerPresent, 'the service or Manager baseline is unavailable');
     setStage(`move N to N+1 by the ${route} route`);
     const since = Date.now();
-    await move(route, call, say);
+    const authority = await move(route, call, say);
+    say(`first-hop authority: ${authority}`);
     const movedAt = Date.now();
-    const installedAfter = await installedVersion(call);
-    say(`package after: ${installedAfter === versions.target ? 'N+1' : installedAfter === versions.source ? 'N' : 'other'}`);
-    const receipt = readReceipt('receipt.json');
-    const versionMark = value => value === versions.source ? 'N' : value === versions.target ? 'N+1' : 'other';
-    say(`receipt: phase ${enumValue(receipt?.phase, ['installing', 'installed', 'failed']) ?? 'unread'}, reason ${enumValue(receipt?.reason, receiptReasons) || 'none'}, `
-      + `from ${versionMark(receipt?.from)}, to ${versionMark(receipt?.target)}`);
-    const applied = readReceipt('applied.json');
-    say(`applied record: ${!applied ? 'absent' : JSON.stringify(applied) === JSON.stringify(receipt) ? 'equal to the receipt' : 'different'}`);
+    const install = await readInstall(call, versions, say);
     setStage('read after the move');
+    const config = join(env.XDG_CONFIG_HOME, 'cotal');
+    const connectorSet = async () => {
+      try {
+        const seeded = (await observedExtensions({ config, run: invoke })).extensions.filter(entry => entry.source === 'seeded').map(entry => versionWord(entry.version, versions));
+        return seeded.length === 0 ? 'unread' : new Set(seeded).size > 1 ? 'mixed' : ({ source: 'old', target: 'new' })[seeded[0]] ?? 'other';
+      } catch { return 'unread'; }
+    };
     const rows = [];
     for (const seconds of readingTimes) {
       await delay(Math.max(0, movedAt + seconds * 1000 - Date.now()));
-      const now = await reading(call, socket, space);
-      const w = words(versions, before, now, withSeat);
-      rows.push({ w, pinRefused: now.pinRefused });
+      // The stand-in loads its core from the job's checkout, which no package install changes, so it reads N.
+      const w = { ...words(versions, before, await reading(call, socket, space), withSeat), connectorLoaded: withSeat ? 'old' : 'none', connectorSet: await connectorSet() };
+      rows.push({ at: seconds, ...w });
       say(line(`at ${seconds} s`, w));
+    }
+    let queued = null;
+    if (withSeat) {
+      setStage('release the seat and count the queued message');
+      queued = await receiveQueued({ peer: participant.peer, seat, sent, release: connector.release, say });
     }
     setStage('count the daemon journal');
     const counts = await countJournal(call, since);
     if (!counts) say('journal: unread');
     else for (const [name, count] of Object.entries(counts)) say(`journal ${name}: ${count}`);
     say('branch 2 (activation blocked): not observable from the log');
-    const result = grade(route, counts, rows);
-    say(`claim: ${withSeat ? 'service new and seat same' : 'service new'}: ${result}`);
-    if (result !== 'PASS') process.exitCode = 1;
+    const graded = gradeReceipt({ route, authority, install, rows, queued });
+    for (const text of graded) say(text);
+    if (graded.some(text => /: FAIL/.test(text))) process.exitCode = 1;
   } finally {
-    server?.kill();
-    await closeParticipant?.();
+    sent?.listener.stop();
+    participant.server?.kill();
+    await participant.close?.();
   }
 }
 
@@ -258,6 +365,7 @@ async function main() {
   say(`route ${route}`);
   try {
     if (route === 'cli') {
+      say('first-hop authority: not-reached');
       say('route cli: NOT REACHED (the package route of cotal update is not on this head)');
       return;
     }
@@ -277,7 +385,7 @@ async function main() {
       + (error instanceof RehearsalCommandError ? `, reason ${error.message}` : ''));
     process.exitCode = 1;
   } finally {
-    writeFileSync(join(output, 'observations.md'), `${lines.map(text => `- ${text}`).join('\n')}\n`, { mode: 0o600 });
+    writeFileSync(join(output, 'receipt.md'), `${lines.map(text => `- ${text}`).join('\n')}\n`, { mode: 0o600 });
   }
 }
 
