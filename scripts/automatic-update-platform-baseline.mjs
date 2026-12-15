@@ -18,6 +18,7 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
+import { readAdmission, readJournal, startTransitionWorkflow, transitionCase, transitionReceipt, workflowState } from './transition-0206-cell.mjs';
 import { askSeat, endedSeatAssertion, hostedConsentSeatRetained, hostedTargetReadMs, hostedTurnPassed, hostedTurnReceipt, readUntilTarget, retainedSeatAssertion, retainsHostedConsentSeat, turnAnswer } from './hosted-consent-seat.mjs';
 import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed, manualNpmStaleTmuxPassed, manualNpmCurrentPayloads, manualNpmWorkerReconciled } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
@@ -474,6 +475,7 @@ export async function matrixCell(options) {
   }
   const nextHopMode = candidateNextOptions(options);
   const daemonHostedManager = daemonHostedManagerOptions(options);
+  const transition = transitionCase(options, daemonHostedManager);
   if (options['other-home-auth'] !== undefined) {
     assert.equal(options['other-home-auth'], 'true');
     assert(hosted && process.platform === 'linux' && nextHopMode === 'candidate' && state === 'daemon' && layout === 'npm' && method === 'self', 'other-home-auth requires hosted Linux npm candidate-next manual native service');
@@ -576,7 +578,8 @@ export async function matrixCell(options) {
   let bootstrapEnvironment;
   let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup, compositionCleanupReturned = false;
   let removeClaudeFixture, rollbackSampler;
-  let hostedPeer, hostedSeat, hostedTurnBefore;
+  let hostedPeer, hostedSeat, hostedTurnBefore, transitionRun, transitionStart, workflowBefore;
+  const cellStartedAt = new Date().toISOString();
   const transcript = [];
   async function captureServiceEvidence(stage) {
     if (!installedService) return;
@@ -943,6 +946,11 @@ export async function matrixCell(options) {
           hostedTurnBefore = { answer, observed: await hostedVersions('read hosted versions before update') };
           assert.equal(answer.word, 'answered', 'the daemon-hosted stand-in must answer one turn before the update');
         }
+        if (transition === 'workflow') {
+          const started = await startTransitionWorkflow({ root, space, cotal: argv => cotal('start the 0.206.0 workflow', argv) });
+          ({ workflowStart: transitionStart, runId: transitionRun } = started);
+          workflowBefore = await workflowState({ runId: transitionRun, space, cotal: argv => cotal('read the 0.206.0 workflow', argv) });
+        } else if (transition === 'control') transitionStart = 'not-asked';
       } else if (state === 'agent') {
         report.managerHost = { mode: 'standalone', space: 'upgrade-proof' };
         ok(await cotal('register native stand-in connector', ['ext', 'add', fixture]), 'stand-in registration');
@@ -1537,6 +1545,16 @@ export async function matrixCell(options) {
         // A read that ends without the target is NOT REACHED, never a failed turn.
         if (read.outcome === 'reached') check('daemon-hosted stand-in answers once after the Manager reached the target', hostedTurnPassed(report.managerHost.turn), report.managerHost.turn);
         else check('daemon-hosted Manager reached the target within the read budget (NOT REACHED)', false, report.managerHost.turn);
+        if (transition) {
+          const space = report.managerHost.space;
+          report.transition = transitionReceipt({ kase: transition, start: transitionStart, versions: { source: report.source, target: report.target },
+            admission: readAdmission({ cotalHome, target: report.target, updateStdout: update.stdout, space, seatName: 'upgrade_proof_worker' }),
+            journal: await readJournal({ since: cellStartedAt, space, env, cwd: project }),
+            before: hostedTurnBefore.observed, after: observedAfter, seatBefore: report.agentBefore, seatAfter: seats.stdout, seatName: 'upgrade_proof_worker',
+            workflow: { before: transition === 'workflow' ? workflowBefore : 'none',
+              after: transition === 'workflow' ? await workflowState({ runId: transitionRun, space, cotal: argv => cotal('read the 0.206.0 workflow', argv) }) : 'none' },
+            turnAfter: report.managerHost.turn.afterManagerTarget });
+        }
       }
     }
     if (installedService) {
