@@ -50,7 +50,10 @@ export type ListingIssuer = (args: {
 export type AclResolver = (
   t: ValidatedUserToken,
   pluginChannelsEnabled?: boolean,
-) => Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
+) => ResolvedAcl | Promise<ResolvedAcl>;
+
+/** What an {@link AclResolver} answers for one bearer. */
+export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
   /** The actor's CURRENT capability grant (the row's scope), so the mint can re-contain the
    *  bearer's capabilities against the row AS OF THE MINT, not only as of the connect gate. */
   scope: string[];
@@ -77,7 +80,8 @@ export type AclResolver = (
  *    have them agree, else it is rejected (the confused-authority guard the Q4 review required closed the
  *    moment `permissionsFor(validated)` became production).
  */
-export function calloutPermissions(resolveAcl: AclResolver): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown>;
+export function calloutPermissions(resolveAcl: (t: ValidatedUserToken, pluginChannelsEnabled?: boolean) => ResolvedAcl): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown>;
+export function calloutPermissions(resolveAcl: AclResolver): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export function calloutPermissions(
   resolveAcl: AclResolver,
   authorizeManagerCaller: (owner: string, instanceId: string) => Promise<void>,
@@ -118,7 +122,7 @@ export function calloutPermissions(
   issueListing?: ListingIssuer,
   resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
-  const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false) => {
+  const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
     const permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
       corePermissionsFor(profile, space, principal, pluginChannelsEnabled ? { ...opts, pluginChannelsEnabled } : opts);
     if (t.act.view === "service-endpoint")
@@ -147,7 +151,10 @@ export function calloutPermissions(
     // narrowed or moved row refuses at the mint. Two sequential reads narrow the window rather
     // than linearize it (strict revocation linearization is a gate/CAS write, the 13.1 fence
     // pattern); the mint trusts the SECOND read.
-    const acl = pluginChannelsEnabled ? resolveAcl(t, true) : resolveAcl(t);
+    const answer = resolved ?? (pluginChannelsEnabled ? resolveAcl(t, true) : resolveAcl(t));
+    // A resolver that reads a link answers later; the mint resumes from its answer, checks included.
+    if (answer instanceof Promise) return answer.then((acl) => project(t, connId, readerId, pluginChannelsEnabled, acl));
+    const acl = answer;
     if (acl.lifecycleUid !== t.act.lifecycleUid)
       throw new Error("callout permissions: the current row's lifecycle is not the bearer's - the alias was re-granted during connect; re-exchange for a fresh bearer");
     const current = new Set(acl.scope);

@@ -19,7 +19,7 @@
  *
  * Run: pnpm smoke:deny-new:auth   (needs nats-server on PATH; local-only)
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,7 +28,9 @@ import { connect, credsAuthenticator, NoRespondersError, PermissionViolationErro
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { SignJWT } from "jose";
-import { createEndpointStreams, createSpaceAuth, isReachable, serverConfig, standaloneConnectOpts, mintLifecycleUid } from "@cotal-ai/core";
+import {
+  agentIdentityKey, contractDigest, createEndpointStreams, createSpaceAuth, isReachable, mintAgentUid, mintLifecycleUid, serverConfig, standaloneConnectOpts,
+} from "@cotal-ai/core";
 import {
   calloutPermissions, createCalloutAuth, createUserTokenIssuer, deriveOwnerToken, generateSigningKey,
   grantManagedActor, ledgerAclResolver, newActorToken, openAuthAuthorityPlane, startAuthCallout, USER_TOKEN_ALG,
@@ -38,6 +40,9 @@ import { credRowKey, finalizeAgentMint, markLedgerRowRevoked, stageAgentMint } f
 import { authorityWriterGrants, openAuthorityClient } from "../src/authority-client.js";
 import { ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { managedActorLedgerDir } from "../src/ledger.js";
+import { bindAgentLinkIncarnation, commitAgentLinkAtRootMint, reserveAgentLinkJournal } from "../src/agent-link-authority.js";
+import type { SigningKey } from "../src/issuer.js";
+import { checkLinkedReaderSites, type LinkedReaderFixture } from "./linked-reader-sites.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -51,8 +56,10 @@ const awaitExit = (proc: ReturnType<typeof spawn>, timeoutMs = 3000): Promise<vo
     proc.once("exit", () => resolve());
     setTimeout(resolve, timeoutMs);
   });
-let pass = 0, fail = 0;
+let pass = 0, fail = 0, unreached = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, extra ?? ""); } };
+const notReached = (name: string, why: string) => { unreached++; console.log(`  - NOT REACHED: ${name} (${why})`); };
+const calloutLines: string[] = [];
 async function rejects(name: string, fn: () => Promise<unknown>, needle?: string) {
   try { await fn(); check(`${name} (expected rejection)`, false); }
   catch (e) {
@@ -86,6 +93,34 @@ async function tryConnect(bearer: string): Promise<"connected" | "denied"> {
     if (/authorization|authentication/i.test(msg)) return "denied";
     throw e;
   }
+}
+
+/** A managed actor whose lifecycle the plane activated and stamped, then reserved and bound to a new
+ *  agent ID with the service's own custody, as an admission producer would leave it, and its link
+ *  committed. */
+async function linkedReaderFixture(issuer: ReturnType<typeof createUserTokenIssuer>, key: SigningKey): Promise<LinkedReaderFixture> {
+  const actor = "linkedsite", lifecycleUid = mintLifecycleUid(), { actorToken, tokenHash } = newActorToken();
+  grantManagedActor(dir, { custody: { kind: "foreground" }, owner: OWNER, actor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], tokenHash, lifecycleUid });
+  const credentialId = await plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid });
+  const reg = await openLifecycleRegistry(streamsSetup!.nc, space);
+  const link = { agentUid: mintAgentUid(), operationId: randomBytes(16).toString("hex") };
+  const target = { space, agentUid: link.agentUid, operationId: link.operationId, owner: OWNER, actor, lifecycleUid };
+  const authorization = { kind: "owner" as const, principalRef: "fixture-installation", requestDigest: contractDigest(target),
+    proofDigest: contractDigest(["fixture-proof", link.operationId]) };
+  const custody = { incarnation: mintLifecycleUid(), custodianId: "fixture-custodian", managerInstance: `auth-service:${space}`,
+    originalDelegation: { kind: "independent" as const } };
+  await reserveAgentLinkJournal(reg, { ...target, authorization, custody, expectedIdentityRevision: 0, linkSeq: 1 });
+  await bindAgentLinkIncarnation(reg, target, authorization.proofDigest, custody);
+  const linkHolds = await commitAgentLinkAtRootMint(reg, { owner: OWNER, actor, lifecycleUid }, Date.now()).then(() => true, () => false);
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    dir, links: plane!.links, space, owner: OWNER, actor, lifecycleUid, credentialId, actorToken, link, linkHolds, tryConnect,
+    linkedBearer: (agentUid) => new SignJWT({ ver: 2, scope: [], act: { owner: OWNER, actor, scope: [], lifecycleUid, credentialId, agentUid } })
+      .setProtectedHeader({ alg: USER_TOKEN_ALG, kid: key.kid }).setSubject(OWNER).setIssuer(issuer.issuer).setAudience(space)
+      .setIssuedAt(now).setNotBefore(now).setExpirationTime(now + 300).sign(key.privateKey),
+    calloutLog: () => calloutLines.splice(0),
+    faultIdentity: async (agentUid) => { await registryStores(reg).authKv.delete(agentIdentityKey(agentUid)); },
+  };
 }
 
 let plane: Awaited<ReturnType<typeof openAuthAuthorityPlane>> | undefined;
@@ -137,8 +172,9 @@ try {
       return plane!.recordIssuance(issuance);
     },
     authorizeActor: plane.authorizeConnect,
-    permissionsFor: calloutPermissions(ledgerAclResolver(dir)),
-    log: quiet,
+    links: plane.links,
+    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links)),
+    log: (line) => { calloutLines.push(line); },
   });
   await calloutNc.flush();
 
@@ -241,6 +277,9 @@ try {
   await rejects("UID TRANSITION: re-granting a live alias refuses the exchange naming the takeover barrier",
     () => plane!.mintConnectCredential({ owner: OWNER, actor: "worker", lifecycleUid: uid2 }), "takeover");
 
+  // ---- the three linked-reader sites, on a managed actor and lifecycle of their own ----
+  await checkLinkedReaderSites(await linkedReaderFixture(issuer, key), check, notReached);
+
   // ---- reader down => deny (fail-closed; no file-only fallback) ----
   const uidB = mintLifecycleUid();
   grantManagedActor(dir, { custody: { kind: "foreground" }, owner: OWNER, actor: "backup", scope: [], allowSubscribe: ["general"], allowPublish: ["general"], tokenHash: newActorToken().tokenHash, lifecycleUid: uidB });
@@ -251,8 +290,8 @@ try {
   check("READER DOWN: the same valid bearer is DENIED once the plane is closed (fail-closed)", (await tryConnect(bearerB)) === "denied");
   plane = undefined;
 
-  console.log(`\nDENY-NEW SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
-  if (fail) process.exitCode = 1;
+  console.log(`\nDENY-NEW SMOKE ${fail === 0 && unreached === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed, ${unreached} not reached)`);
+  if (fail || unreached) process.exitCode = 1;
 } catch (e) {
   fail++;
   console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);

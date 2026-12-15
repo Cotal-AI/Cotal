@@ -67,6 +67,7 @@ import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
 import { isAgentUid } from "./agent-uid-check.js";
+import { assertLinkHolds, type LinkReader } from "./agent-link-reader.js";
 
 const ACTORS_DIR = "actors";
 const MANAGED_DIR = "managed-actors";
@@ -815,9 +816,10 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
 /** The callout's `authorizeActor` hook (CONNECT boundary): the row must still exist — in EITHER
  *  space (bearers from both exchange paths connect here) — and the bearer's `act.scope` must sit
  *  within the row's CURRENT scope — a bearer minted before a scope narrowing is refused at
- *  connect, not honored until expiry. */
-export function ledgerAuthorizeConnect(dir: string): (t: ValidatedUserToken) => void {
-  return (t) => {
+ *  connect, not honored until expiry. A linked grant connects only a bearer naming the same agent ID,
+ *  and only while `links` reads that link as current. */
+export function ledgerAuthorizeConnect(dir: string, links: LinkReader): (t: ValidatedUserToken) => Promise<void> {
+  return async (t) => {
     const row = findActorUnified(dir, t.owner, t.act.actor);
     if (!row) throw new Error(`actor "${t.act.actor}" is not (or no longer) granted for this owner`);
     const granted = new Set(row.scope);
@@ -837,17 +839,25 @@ export function ledgerAuthorizeConnect(dir: string): (t: ValidatedUserToken) => 
       throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
     if (t.act.lifecycleUid !== row.lifecycleUid)
       throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - the alias was respawned; re-exchange for a fresh bearer`);
-    if (row.agentUid !== undefined)
-      throw new Error("callout: permanent agent link verification is unavailable");
+    await assertLinkedGrant(links, row, t);
   };
+}
+
+/** A grant and a bearer are linked together or not at all, and a linked pair holds only while its
+ *  link is the current one. */
+async function assertLinkedGrant(links: LinkReader, row: ActorRow, t: ValidatedUserToken): Promise<void> {
+  if (row.agentUid === undefined && t.act.agentUid === undefined) return;
+  if (row.agentUid !== t.act.agentUid)
+    throw new Error("callout: the bearer's permanent agent link is not its grant's");
+  await assertLinkHolds(links, { owner: t.owner, actor: t.act.actor, lifecycleUid: row.lifecycleUid! }, row.agentUid!);
 }
 
 /** The channel-ACL resolver over this ledger — the ONE resolver both the callout permission
  *  supplier uses today and the IdP bridge shares when it needs channel authority (gate 4's "shared
  *  by both"). Serves bearers from both spaces (unified read). A missing row throws (the callout
  *  turns it into a signed deny). */
-export function ledgerAclResolver(dir: string): AclResolver {
-  return (t, pluginChannelsEnabled = false) => {
+export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
+  return async (t, pluginChannelsEnabled = false) => {
     const occurrence = t.act.lifecycleUid && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: t.act.lifecycleUid });
     const row = findActorUnified(dir, t.owner, t.act.actor);
     if (!row) throw new Error(`actor "${t.act.actor}" has no ledger row - no channel ACL to mint`);
@@ -864,8 +874,8 @@ export function ledgerAclResolver(dir: string): AclResolver {
       throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
     if (t.act.lifecycleUid !== row.lifecycleUid)
       throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
-    if (row.agentUid !== undefined)
-      throw new Error("callout: permanent agent link verification is unavailable");
+    // The link is read again here, at the mint, so a link that ended after the connect check mints nothing.
+    await assertLinkedGrant(links, row, t);
     if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.

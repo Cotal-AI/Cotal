@@ -4,7 +4,7 @@ import {
   parseAgentIdentityRecord, parseLedgerRow, principalKey, readRecordLeader, uidReservationKey, type AgentIdentityRecord, type AgentLinkRequest,
 } from "@cotal-ai/core";
 import {
-  linkCustody, linkPlan, linkTarget, parseLinkJournal, refuseLink, releasePins,
+  assertServiceInstanceSpace, linkCustody, linkPlan, linkTarget, parseLinkJournal, refuseLink, releasePins,
   type LinkCustody, type LinkJournal, type LinkPlan, type LinkTarget, type ReleasePins,
 } from "./agent-link-rows.js";
 import {
@@ -167,6 +167,7 @@ async function assertReleasePins(reg: LifecycleRegistry, row: LinkJournal, pins:
     return refuseLink("release pins are stale or unavailable");
   }
   const target = linkTarget(row, space);
+  assertServiceInstanceSpace(row.custody.managerInstance, space);
   const expectedBinding = { v: 1, ...target, custody: row.custody, reservationRevision: reservation.revision };
   const id = parseAgentIdentityRecord(identityKey, readJson(identity.value));
   const cred = parseLedgerRow(root.value, rootKey);
@@ -262,6 +263,16 @@ async function committedWinner(kv: KV, row: LinkJournal): Promise<number | undef
     return refuseLink("winner does not describe the exact active link");
   }
   return winner.revision;
+}
+
+/** The agent ID and link sequence this lifecycle's binding names, when its exact journal is
+ *  committed: the winner is that journal's operation and the identity record names this run. Undefined
+ *  when the lifecycle is unbound or its link is not committed; a damaged row throws. */
+export async function committedLinkOf(reg: LifecycleRegistry, run: Run): Promise<{ agentUid: string; linkSeq: number } | undefined> {
+  const { authKv } = registryStores(reg);
+  if (!await entry(authKv, bindingKey(run.lifecycleUid))) return undefined;
+  const { journal } = await boundJournal(reg, run);
+  return await committedWinner(authKv, journal.row) === undefined ? undefined : { agentUid: journal.row.agentUid, linkSeq: journal.row.linkSeq };
 }
 
 type Settlement = AgentLinkRequest["predecessor"];

@@ -39,7 +39,7 @@ import { evictDeniedPrincipal, observePlaneLiveness, type PlaneConnTuple } from 
 import {
   createCalloutAuth, startAuthCallout, calloutPermissions,
   createUserTokenIssuer, generateSigningKey,
-  deriveOwnerToken, grantActor, revokeActor, ledgerAclResolver, ledgerAuthorizeConnect,
+  deriveOwnerToken, grantActor, revokeActor, ledgerAclResolver, ledgerAuthorizeConnect, NO_AGENT_LINKS,
 } from "@cotal-ai/auth";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -121,8 +121,8 @@ try {
     space,
     token: { key: issuer.localKeySet(), issuer: ISS },
     recordIssuance: async () => {},
-    authorizeActor: ledgerAuthorizeConnect(ledgerDir),
-    permissionsFor: calloutPermissions(ledgerAclResolver(ledgerDir)),
+    authorizeActor: ledgerAuthorizeConnect(ledgerDir, NO_AGENT_LINKS),
+    permissionsFor: calloutPermissions(ledgerAclResolver(ledgerDir, NO_AGENT_LINKS)),
     log: () => {},
   });
 
