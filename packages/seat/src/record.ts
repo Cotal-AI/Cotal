@@ -240,7 +240,12 @@ export function appendPrivate(path: string, data: string): void {
 }
 
 export function readRecord(path: string): SeatRecord {
-  const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<SeatRecord>;
+  return parseSeatRecord(readFileSync(path, "utf8"));
+}
+
+/** The record a custody file's text holds, or a throw naming the first field that is wrong. */
+export function parseSeatRecord(text: string): SeatRecord {
+  const raw = JSON.parse(text) as Partial<SeatRecord>;
   if (raw.version !== RECORD_VERSION) throw new Error(`unsupported seat record version ${String(raw.version)}`);
   if (typeof raw.id !== "string" || raw.id.length === 0) throw new Error("seat record missing id");
   if (typeof raw.name !== "string" || raw.name.length === 0) throw new Error("seat record missing name");
