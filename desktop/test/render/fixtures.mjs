@@ -2188,6 +2188,39 @@ export const scenarios = [
       assert.equal(await page.locator("#update-banner").isVisible(), !["current", "failed"].includes(mode));
     },
   })),
+  ...["on", "off", "unreadable", "checked"].map(mode => ({
+    name: `app-current-time-${mode}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: mode !== "off", policyError: mode === "unreadable",
+      appUpdate: { phase: "current", ...(mode === "checked" ? { checkedAt: Date.now() } : {}) },
+      appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      const last = page.locator("#settings-last-check");
+      const check = page.locator("#check-updates");
+      const manual = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(c => c.manual).length);
+      await page.locator('#settings-update-summary[data-update-state="current"]').waitFor();
+      if (mode === "checked") {
+        assert.equal(await summary.innerText(), "You are up to date.");
+        assert.match(await last.innerText(), /^Last checked /);
+        return;
+      }
+      await page.click("#view-connection");
+      await page.click("#view-settings");
+      assert.equal(await manual(), 0);
+      assert.equal(await last.innerText(), "Not checked yet");
+      assert.equal(await check.innerText(), mode === "unreadable" ? "Check again" : "Check now");
+      if (mode === "off") assert.match(await summary.innerText(), /Automatic updates are off\./);
+      if (mode === "unreadable") assert.match(await summary.innerText(), /Could not read the automatic update preference\./);
+      assert.doesNotMatch(await page.locator('section[aria-labelledby="updates-heading"]').innerText(), /You are up to date/i);
+      assert.match(await summary.innerText(), /Latest version unknown\./);
+      if (mode === "unreadable") return;
+      await check.click();
+      await page.waitForFunction(() => document.querySelector("#settings-last-check").textContent.startsWith("Last checked "));
+      assert.equal(await manual(), 1);
+      assert.match(await summary.innerText(), /You are up to date\./);
+    },
+  })),
   ...["current", "failed"].map(phase => ({
     name: `app-manual-check-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: false, appUpdate: { phase, checkedAt: Date.now(), reason: "Network unavailable" }, update },
