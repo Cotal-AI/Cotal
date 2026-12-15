@@ -5,11 +5,13 @@ import { strict as nodeAssert } from "node:assert";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
+import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { createUser } from "@nats-io/nkeys";
 import { contractDigest, epAuthBucket, mintCreds, mintLifecycleUid, nativeIssuanceKey, newIdentity, serviceEndpointActor, setupSpaceStreams } from "@cotal-ai/core";
 import { openAuthAuthorityPlane, startAuthService, type AuthAuthorityPlaneHandle, type AuthServiceHandle } from "@cotal-ai/auth";
 import { openAuthorityClient } from "../src/authority-client.js";
+import { planeClaimRefusal } from "../src/plane-claim.js";
 import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { CorruptNativeIssuanceEvidence, pruneNativeIssuance } from "../src/native-issuance.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "./_hosted-auth-fixture.js";
@@ -17,7 +19,7 @@ import { startHostedAuthFixture, type HostedAuthAccount } from "./_hosted-auth-f
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
-const fixture = await startHostedAuthFixture("natstart", 2, { keepFiles: true });
+const fixture = await startHostedAuthFixture("natstart", 3, { keepFiles: true });
 const account = fixture.accounts[0]!;
 const { space, store, stateDir, accountPublicKey, auth } = account;
 const quiet = () => {};
@@ -116,6 +118,52 @@ async function checkPeriodicTraffic({ space, accountPublicKey, auth, store, stat
   } finally {
     await plane?.close();
     await observer.close();
+  }
+}
+
+async function checkStreamReset({ space, accountPublicKey, auth, store, stateDir }: HostedAuthAccount): Promise<void> {
+  await setupSpaceStreams({ servers: fixture.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  const bucket = epAuthBucket(space), stream = `KV_${bucket}`, readSubject = `$JS.API.STREAM.MSG.GET.${stream}`;
+  const dataAccount = { pub: accountPublicKey, signingSeed: auth.account.signingSeed! };
+  const observer = await openAuthorityClient({ server: fixture.servers, space, dataAccount, label: `smoke:${space}`,
+    grants: id => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`, readSubject] }), log: quiet });
+  let plane: AuthAuthorityPlaneHandle | undefined;
+  try {
+    const { streams } = await jetstreamManager(observer.nc);
+    const kv = await new Kvm(observer.nc).open(bucket);
+    const history = await seedRetainedHistory(kv, space, accountPublicKey, observer.nc.info!.server_id);
+    const tail = history.at(-1)!.seq + 1;
+    const reads: number[] = [];
+    observer.nc.subscribe(readSubject, { callback: (_, msg) => {
+      const req = msg.json<{ next_by_subj?: string; seq?: number }>();
+      if (req.next_by_subj === `$KV.${bucket}.natkey.>` && req.seq !== undefined) reads.push(req.seq);
+    } });
+    await observer.nc.flush();
+    plane = await openAuthAuthorityPlane({ server: fixture.servers, space, dir: stateDir, identityRoot: stateDir,
+      identityStore: store, dataAccount, log: quiet, nativeIssuancePruneMs: 250 });
+    let fence: string | undefined;
+    void plane.fenced.then(reason => { fence = reason; });
+    // No live receipts: two probes at the tail show that a repeat walk has already skipped the prefix.
+    await until(async () => reads.filter(seq => seq === tail).length >= 2, "repeat walk never reached the old tail");
+    assert.equal(fence, undefined);
+    const old = await streams.info(stream);
+    assert.equal(await streams.delete(stream), true);
+    const fresh = await streams.add(old.config);
+    assert.notEqual(fresh.created, old.created);
+    const start = reads.length;
+    const key = nativeIssuanceKey(createUser().getPublicKey());
+    const seq = await kv.create(key, encode({ v: 1 }));
+    assert.ok(seq < tail);
+    await until(async () => fence !== undefined, "cleanup missed corrupt evidence below the old tail");
+    assert.match(fence!, /^native-issuance cleanup failed:/);
+    assert.ok(reads.slice(start).includes(1), "the new stream must be read from its beginning");
+    assert.equal((await kv.get(key))?.revision, seq, "the corrupt row must be left intact");
+    // The test stream also held the old plane's claim. Close must not release a missing claim.
+    const closing = plane.close();
+    plane = undefined;
+    await assert.rejects(closing, (error: unknown) => planeClaimRefusal(error) === "lost");
+  } finally {
+    try { await plane?.close(); } finally { await observer.close(); }
   }
 }
 
@@ -221,6 +269,7 @@ try {
   assert.equal(reads, readsAtClose, "close must leave no cleanup timer or flight");
   console.log("close cancels cleanup without draining history or leaving a timer");
   await checkPeriodicTraffic(fixture.accounts[1]!);
+  await checkStreamReset(fixture.accounts[2]!);
 } finally {
   await service?.close();
   await admin.close();
