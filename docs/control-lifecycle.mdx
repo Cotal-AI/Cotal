@@ -101,6 +101,42 @@ If the file is missing, reaping uses that retained record and the existing kerne
 checks. An unknown reference without either record refuses cleanup. Reused process ids
 are never signalled on the strength of the old record.
 
+```mermaid
+flowchart TB
+  accTitle: Manager seat supervision and Linux PTY custody lifecycle
+  accDescr: A Linux daemon Manager delegates eligible PTY seats to per-seat detached custodians in systemd user scopes, adopts them across Manager restarts, reports held seats while stopped, and requires process-exit evidence before retirement.
+
+  Mgr["Manager<br/>(HostedPtyRuntime)"]
+
+  subgraph eligible["Linux daemon-hosted PTY seat"]
+    direction TB
+    Scope["systemd user scope<br/>cotal-seat-&lt;lifecycle&gt;-&lt;id&gt;.scope"]
+    Cust["Detached Seat Custodian<br/>(node-pty, screen mirror, Unix socket)"]
+    Reg["~/.cotal/seats<br/>(custody records)"]
+    Scope --- Cust
+    Cust -. "recorded in" .-> Reg
+  end
+
+  subgraph fallback["In-process or external runtimes"]
+    InProc["LegacyPtyRuntime (in-process)<br/>off Linux, headless, once,<br/>no systemd user bus, or long socket path"]
+    Ext["External Runtimes<br/>(tmux / cmux / orca / herdr)"]
+  end
+
+  subgraph lifecycle["Stop, crash, and retirement"]
+    StopClean["Clean stop:<br/>custodian holds seats;<br/>next Manager adopts over socket"]
+    StoppedUI["Stopped service:<br/>readHeldAgents reports count<br/>or unknown from ~/.cotal/seats"]
+    Retire["Retirement:<br/>requires process-exit evidence<br/>and kernel-verified reap"]
+  end
+
+  Mgr -- "reserve and launch" --> Cust
+  Mgr -- "fallback" --> InProc
+  Mgr -- "plug-in Runtime" --> Ext
+  Cust --> StopClean
+  Reg --> StoppedUI
+  Cust --> Retire
+  StopClean -. "adopt on restart" .-> Mgr
+```
+
 ## Listing the durable slots [#listing-the-durable-slots]
 
 Manager `slots` (`manager.read`, untargeted) lists the durable static slot rows this manager
