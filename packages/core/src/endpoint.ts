@@ -1750,11 +1750,10 @@ export class CotalEndpoint extends EventEmitter {
    * `AGENT_CONTRACTS`; `describe` is built in.
    *
    * Serves under a user-auth or static credential, whose rows name who may call, and on an open mesh,
-   * where the broker confines no caller (SPEC 13.21). Throws without a lifecycle UID, before the
-   * endpoint has started, while it already serves `agent`, for an
-   * `endpoint` or `cluster` field, which this entry point does not take, and for a set of handlers
-   * that is not the cluster's commands with its contracts. It subscribes this process's own subject
-   * with no queue group.
+   * where the broker confines no caller (SPEC 13.21). Throws without a lifecycle UID, before start,
+   * after stop begins, while already serving `agent`, for an `endpoint` or `cluster` field, or for
+   * handlers that do not match the cluster's commands and contracts. It subscribes this process's
+   * own subject with no queue group.
    *
    * `ready` is a positive check: it resolves only after the broker accepted the subscription
    * (subscribe, flush, and no permission violation for that subject), and rejects with the
@@ -1764,6 +1763,7 @@ export class CotalEndpoint extends EventEmitter {
    * handlers' `signal`, and waits for each handler in flight until its request's deadline at most.
    */
   servePrincipal(spec: { handlers: EpPrincipalCommandDef[] }): PrincipalServe {
+    if (this.lifecycle.stopped) throw new Error(this.notLiveMsg());
     return this.principalServe.servePrincipal(spec);
   }
 

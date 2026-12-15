@@ -3,7 +3,8 @@
  * process serves an endpoint once for its lifecycle, and the served table is exactly the cluster's
  * commands, so this module is the one owner of that serve.
  */
-import type { CotalEndpoint, FirstCommand, SetModelOutput } from "@cotal-ai/core";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
+import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type SetModelOutput } from "@cotal-ai/core";
 import { createCommandLane, FIRST_COMMAND_READY_MS, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
@@ -62,6 +63,16 @@ function cardHold(dispatcher: CommandDispatcher | undefined, show: () => void): 
   };
 }
 
+// Each getter compiles and caches one command's validators. Share the cold pass so concurrent
+// opens leave room for I/O between commands and none can register a partial table.
+let contractsReady: Promise<void> | undefined;
+async function prepareContracts(): Promise<void> {
+  for (const command of Object.keys(AGENT_CONTRACTS)) {
+    await yieldToLoop();
+    void AGENT_CONTRACTS[command];
+  }
+}
+
 /**
  * Serve this process's `agent` endpoint on `ep` and show the `prompts` and `agentEndpoint` presence
  * fields. Resolves once the broker accepted the subscription. `dispatcher` runs the agent's harness
@@ -89,6 +100,7 @@ export async function openAgentEndpoint(
   opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
+  await (contractsReady ??= prepareContracts());
   const max = ep.maxPayload;
   if (max < PROMPT_DESK_MIN_MAX_PAYLOAD)
     throw new Error(`the agent endpoint needs a connection whose max_payload is at least ${PROMPT_DESK_MIN_MAX_PAYLOAD} bytes, and this one is ${max}`);
