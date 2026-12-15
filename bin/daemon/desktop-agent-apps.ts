@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
 import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { statusReading } from "./agent-app-status.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
@@ -148,14 +149,14 @@ async function versionOf(command: string, path: string, timeoutMs = 10_000): Pro
   } catch { return undefined; }
 }
 
-/** Whether the harness says it is signed in: true or false from its exit status, undefined when the
- *  check could not run or did not finish. */
+/** Whether the harness says it is signed in: true, or false only on the signed-out reading its status command is known to give,
+ *  and undefined for anything else, including a command that could not run or did not finish. */
 async function signedIn(app: Declared, path: string): Promise<boolean | undefined> {
   const status = app.install?.signIn?.status;
   if (!status) return undefined;
   try {
-    const ran = await runFound(desktopAppBinary(app, status[0]!), status.slice(1), path, 15_000);
-    return ran.timedOut ? undefined : ran.code === 0 ? true : ran.code === 1 ? false : undefined;
+    const { reading } = await statusReading(status, desktopAppBinary(app, status[0]!), path);
+    return reading === "in" ? true : reading === "out" ? false : undefined;
   } catch { return undefined; }
 }
 

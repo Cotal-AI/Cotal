@@ -74,6 +74,13 @@ Cotal keeps the selection when OpenAI switches the verified standalone installat
 
 If the installer asks an unexpected question, Cotal stops it and offers **Check again**. After a fresh check or reopening Agent apps, an interrupted replacement offers **Try again** when Cotal can verify the copy in the recorded installation. Failed updates show available installer output under **Details**.
 
+The background service checks sign-in with the application's status command. Exit code 0 means signed in. Claude Code must also report `loggedIn: true`. A failed check or timeout leaves the state unknown unless the command reports a recognized signed-out result:
+
+- Codex exits 1 with empty standard output and `Not logged in` on standard error.
+- Claude Code exits 1 with a single JSON object reporting `loggedIn: false` and `authMethod: "none"`, and empty standard error.
+
+These output formats were observed in the applications. The Claude Code check excludes the provider variables listed by its connector. If that list is missing, invalid or from a different version than the installed connector, the service skips the check and reports an unknown state. This check does not describe the environment of a Manager started separately.
+
 ## Design
 
 The cotal.ai site design system is the visual source: cream paper, navy ink, hard offset shadows and the three-ring mark. The app uses one paper theme in either OS appearance. Bricolage Grotesque, Geist and Geist Mono are bundled as latin WOFF2 files with their SIL Open Font License texts in `dist/licenses/`. No font host is contacted. The existing same-origin CSP covers fonts through `default-src 'self'`.
