@@ -255,6 +255,21 @@ Manager version and the workflow and seat state before and after. The control pa
 Manager moved and the seat answered once. The workflow run is a measurement of what main does and is
 never graded as an update pass. It is not part of the release matrix.
 
+A second dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
+0.175.3, against a loopback stand-in model, and updates it to the published release by one route
+per job: the update left waiting for the seat, a stop and start of the user service, and an update
+that stops the seat and starts it again. Each job writes one receipt of fixed words and counts: the
+daemon, Manager and connector versions before and after, how many times a message sent during the
+route reached the model, how long the seat could not be reached and what happened to a turn in
+flight. The chat is read two ways. The primary reading is the Manager asking the seat for its
+session, the only source a run on a real machine may use. A 0.175.3 OpenCode seat does not answer
+that question, so the primary reading is `unread` and the run stops there. A cross-check opens the
+stand-in seat's own disposable session store through a second OpenCode server, and the receipt
+states that this reading licenses nothing. Chat and seat ids stay on the runner. The secret
+count runs over every captured output before the job reads it and again before the receipt is
+uploaded. The receipt names the source and connector it read, and licenses nothing for another
+version or connector. It is a measurement and is never graded as an update pass.
+
 Every cell that installs a native daemon collects evidence before updating and again before any
 cleanup, including when the update fails or times out. It retains the service's own log, and on
 Linux the cell-scoped user journal and selected `systemctl --user show` properties. The final
