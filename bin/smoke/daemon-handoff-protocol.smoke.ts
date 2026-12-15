@@ -44,6 +44,10 @@ for (const value of [false, "true", 1, null, {}])
 // `name` without a name only reads the status back (worker.ts:289), so it is a read.
 check("a name request that only reads never carries an acknowledgement", refusal({ id: "m6", op: "name", ack: true }) === "BAD_FIELD");
 
+const cancelFrame = { id: "k1", op: "agent-app-sign-in-cancel", appVersion: "1.0.0", name: "codex", attempt: "A".repeat(22) };
+check("a Codex sign-in cancel sent with ack is refused as a bad field", refusal({ ...cancelFrame, ack: true }) === "BAD_FIELD", refusal({ ...cancelFrame, ack: true }));
+check("a Codex sign-in cancel without ack parses and carries none", accepted(cancelFrame)?.op === cancelFrame.op && accepted(cancelFrame)?.ack === undefined, parse(cancelFrame));
+
 for (const [label, frame] of [
   ["status", { id: "r1", op: "status" }],
   ["status-watch", { id: "r2", op: "status-watch" }],
@@ -88,6 +92,15 @@ if (process.platform === "linux") {
       check(`a ${frame.op} request reaches no worker call and changes nothing`,
         answer.ok === false && typeof answer.error?.code === "string" && !handed.includes(frame.op) && before === after);
     }
+    // A cancel that asks for an acknowledgement is refused before acceptance: no worker call, nothing recorded as unsettled or unacknowledged.
+    const beforeCancel = await ask({ id: "read-cancel-before", op: "status" });
+    const cancelled = await ask({ ...cancelFrame, id: "live-cancel", ack: true });
+    const afterCancel = await ask({ id: "read-cancel-after", op: "status" });
+    const counted = (afterCancel.result as { handoff?: { unsettled?: number; unacknowledged?: number } } | undefined)?.handoff;
+    check("a cancel sent with ack is refused before acceptance and changes nothing in the count",
+      cancelled.ok === false && cancelled.error?.code === "BAD_FIELD" && !handed.includes(cancelFrame.op)
+        && JSON.stringify(beforeCancel.result) === JSON.stringify(afterCancel.result) && (counted?.unsettled ?? 0) + (counted?.unacknowledged ?? 0) === 0,
+      { code: cancelled.error?.code, handed, counted });
     // A request asking for an acknowledgement is handed to the worker once and recorded for its acknowledgement.
     const stop = await ask({ id: "live-stop", op: "agent-stop", space: "work", lifecycleUid: "seat-1", ack: true });
     const recorded = (await ask({ id: "read-after", op: "status" })).result as { handoff?: { unsettled?: number; unacknowledged?: number } } | undefined;
