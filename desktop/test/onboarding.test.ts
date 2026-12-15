@@ -59,7 +59,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -235,7 +235,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       // (app.rs run_held), until the update is finished.
       if (options.setup && options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } satisfies Frame;
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
-      const serviceControl = options.serviceControl?.(r);
+      const held = options.serviceControl?.(r);
+      const serviceControl = held instanceof Promise ? await held : held;
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyHold) await new Promise<void>(resolve => { releasePolicy = resolve; }); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
@@ -4532,3 +4533,357 @@ test("the agent list says a starting space shows its agents once it has started 
     assert.equal(a.node("agents-unavailable").textContent, "Agents in slow show here once it has started.");
   } finally { a.dom.window.close(); }
 });
+
+// The Restart or Remove question asked again after its list changed, and what Cancel and a later question then show and send.
+// The service answers a confirmed request with needs-confirm and a changed list, the person cancels, asks again and confirms. Every request is recorded, and the ids sent
+// must be the ids of the list the person was shown. Each ordinary case changes the list one way; the controls leave it as it was.
+const agentRow = (id: string, label = id, kind: "agent" | "host" = "agent") => ({ id, label, kind });
+const FIRST = agentRow("agent:team:one", "one in My team");
+const SECOND = agentRow("agent:team:two", "two in My team");
+const HOST_ROW = agentRow("host:team", "My team's agent host", "host");
+
+type Change = { name: string; before: ReturnType<typeof agentRow>[]; after: ReturnType<typeof agentRow>[] };
+const CHANGES: Change[] = [
+  { name: "none becomes one agent", before: [], after: [FIRST] },
+  { name: "one agent becomes none", before: [FIRST], after: [] },
+  { name: "an agent becomes another with another label and id", before: [FIRST], after: [SECOND] },
+  { name: "an agent is replaced under the same label with a new id", before: [FIRST], after: [agentRow("agent:team:one-replacement", FIRST.label)] },
+  { name: "a host becomes an agent", before: [HOST_ROW], after: [FIRST] },
+];
+const idsOf = (rows: readonly { id: string }[]): string[] => rows.map(row => row.id);
+
+/** A running service whose first confirmed request for `op` answers needs-confirm with `after`; later confirmed requests are refused, so that only a deliberate confirmation of what was shown is recorded. */
+function changingService(op: "restart" | "remove-service", before: readonly ReturnType<typeof agentRow>[], after: readonly ReturnType<typeof agentRow>[]) {
+  let answeredChanged = false;
+  let listed = before;
+  return (r: Request): Record<string, unknown> | undefined => {
+    if (r.op === "service") return { ...runningService, agents: listed.map(row => row.label), lines: listed };
+    if (r.op !== op) return undefined;
+    if (r.confirm !== true) return { state: "needs-confirm", agents: listed.map(row => row.label), lines: listed };
+    if (!answeredChanged) { answeredChanged = true; listed = after; return { state: "needs-confirm", agents: after.map(row => row.label), lines: after }; }
+    return { state: op === "restart" ? "restarted" : "kept" };
+  };
+}
+/** A running service whose list never changes. A confirmed request is answered with a final state, so the only thing the cell reads is which ids that request carried. */
+function steadyService(op: "restart" | "remove-service", rows: readonly ReturnType<typeof agentRow>[]) {
+  return (r: Request): Record<string, unknown> | undefined => {
+    if (r.op === "service") return { ...runningService, agents: rows.map(row => row.label), lines: rows };
+    if (r.op !== op) return undefined;
+    if (r.confirm !== true) return { state: "needs-confirm", agents: rows.map(row => row.label), lines: rows };
+    return { state: op === "restart" ? "restarted" : "kept" };
+  };
+}
+const confirmed = (a: { calls: Request[] }, op: string): string[][] => JSON.parse(JSON.stringify(a.calls.filter(r => r.op === op && r.confirm === true).map(r => r.agents)));
+const reviewLabels = (a: { node: (id: string) => HTMLElement }): string[] => [...a.node("service-manage-agents").querySelectorAll("li")].map(li => li.textContent ?? "");
+
+for (const op of ["restart", "remove-service"] as const) {
+  const open = op === "restart" ? "restart-service" : "remove-service";
+  for (const change of CHANGES) {
+    test(`${op}: ${change.name}, the changed question is cancelled and asked again, and the ids sent are the ids shown`, async () => {
+      const a = await app({ installed: true, connected: true, serviceControl: changingService(op, change.before, change.after) });
+      try {
+        await a.click("view-settings");
+        await a.click(open);
+        await a.click("service-manage-confirm");
+        assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the changed question shows the changed list");
+        const calls = a.calls.length;
+        await a.click("service-manage-cancel");
+        assert.equal(a.calls.slice(calls).filter(r => r.op === op).length, 0, "Cancel sends no operation");
+        assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+        assert.equal(a.node("service-agent-names").textContent, change.after.map(row => row.label).join(""), "Settings behind the question lists the changed agents, not the earlier ones");
+        await a.click(open);
+        assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the question asked again shows the changed list");
+        await a.click("service-manage-confirm");
+        assert.deepEqual(confirmed(a, op), [idsOf(change.before), idsOf(change.after)], "the first confirmation sent the ids it showed, and the one after the changed question sent the ids of the changed list");
+      } finally { a.dom.window.close(); }
+    });
+  }
+
+  test(`${op}: an unchanged list, cancelled before any confirmation and asked again, sends the same id once`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: steadyService(op, [FIRST]) });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      const calls = a.calls.length;
+      await a.click("service-manage-cancel");
+      assert.equal(a.calls.slice(calls).filter(r => r.op === op).length, 0, "Cancel of the first question sends no operation");
+      assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+      assert.equal(a.node("service-agent-names").textContent, FIRST.label, "Settings behind the question lists the same agent");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [FIRST.label]);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op), [idsOf([FIRST])], "one confirmation, with the unchanged id");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("restart: a list that grows from none to one asks again with the history warning, not the none-running sentence", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: changingService("restart", [], [FIRST]) });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    await a.click("service-manage-cancel");
+    await a.click("restart-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.ok(!panel.includes(NONE), "an agent is running, so the question does not say none are");
+    assert.ok(panel.includes("Some agents may lose their conversation history."), "the history warning is shown");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "the warning is the heading's description");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: a list that shrinks to none, cancelled and asked again, says none are running and sends no id", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: changingService("restart", [FIRST], []) });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    await a.click("service-manage-cancel");
+    assert.equal(visibleText(a.node("service-manage-row")).includes(NONE), true, "Settings behind the question says none are running");
+    await a.click("restart-service");
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), NONE), 1);
+    await a.click("service-manage-confirm");
+    assert.deepEqual(confirmed(a, "restart"), [idsOf([FIRST]), []], "the first confirmation sent the agent it showed, and the one after the question that shows none sends no id");
+  } finally { a.dom.window.close(); }
+});
+
+// The order a service read and a confirmed request answer in, around Cancel. The fixture holds replies by hand and tags each service read with its own version, so the cell can say which read
+// the Settings text came from. `service-manage.ts` serialises reads: `load` returns at once while one is outstanding (:283), and a status change that arrives meanwhile queues one more read
+// through `reloadInventory` (:370, run at :295). So a newer read C never overtakes an older A; C starts when A returns. B below is the changed question a confirmed request answers.
+interface Hold<T> { readonly promise: Promise<T>; release(value: T): void }
+const hold = <T,>(): Hold<T> => { let release!: (value: T) => void; const promise = new Promise<T>(resolve => { release = resolve; }); return { promise, release }; };
+const versioned = (rows: readonly ReturnType<typeof agentRow>[], version: string): Record<string, unknown> => ({ ...runningService, version, agents: rows.map(row => row.label), lines: rows });
+/** The status a push carries: its managers row differs per `tag`, which is what the portrait's inventory snapshot reads, so a push with a new tag asks for a fresh service read. */
+const inventoryStatus = (tag: string): Record<string, unknown> => ({
+  state: "ready", version: "test",
+  managers: [{ space: tag, state: "starting", reason: "a read for the order cells", observedAt: new Date(0).toISOString() }],
+  account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] },
+});
+const portraitText = (a: { node: (id: string) => HTMLElement }): string => `${a.node("service-portrait").textContent} ${a.node("service-agent-names").textContent}`;
+
+for (const op of ["restart", "remove-service"] as const) {
+  const open = op === "restart" ? "restart-service" : "remove-service";
+  // The service answers the first read with the earlier list, the held read A with a list tagged v2, and the confirmed request with a needs-confirm that carries the changed list B.
+  // `holdA` holds read A; `holdB` holds the confirmed request's reply.
+  // `counts` is the test's own counter of service reads started, so a cell can say that a read really started before a press; it is not read from the product.
+  // `holdC` holds the third read; `reask` is the list the service asks about when the changed question B is confirmed (the daemon re-asking C).
+  const scenario = (options: { holdA?: Hold<Record<string, unknown>>; holdB?: Hold<Record<string, unknown>>; holdC?: Hold<Record<string, unknown>>; newer?: Record<string, unknown>; reask?: readonly ReturnType<typeof agentRow>[]; counts?: { reads: number } }) => {
+    const before = [FIRST], changed = [SECOND];
+    let readNumber = 0, confirmations = 0;
+    return (r: Request): Record<string, unknown> | Promise<Record<string, unknown> | undefined> | undefined => {
+      if (r.op === "service") {
+        readNumber++;
+        if (options.counts) options.counts.reads = readNumber;
+        if (readNumber === 1) return versioned(before, "0.192.1");
+        if (readNumber === 2 && options.holdA) return options.holdA.promise;
+        if (readNumber === 3 && options.holdC) return options.holdC.promise;
+        return options.newer ?? versioned(before, `0.192.${readNumber}`);
+      }
+      if (r.op !== op) return undefined;
+      if (r.confirm !== true) return { state: "needs-confirm", agents: before.map(row => row.label), lines: before };
+      confirmations++;
+      if (confirmations >= 2 && options.reask) return needs(options.reask);
+      return options.holdB ? options.holdB.promise : { state: "needs-confirm", agents: changed.map(row => row.label), lines: changed };
+    };
+  };
+  const needs = (rows: readonly ReturnType<typeof agentRow>[]): Record<string, unknown> => ({ state: "needs-confirm", agents: rows.map(row => row.label), lines: rows });
+
+  // RED at main: read A is started before the changed question and answers after Cancel with the earlier list. The question showed the changed list; Cancel must not bring A's older list back.
+  test(`${op}: a service read started before the changed question and answered after Cancel does not restore the older list`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question shows the changed list");
+      await a.click("service-manage-cancel");
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "straight after Cancel, before A answers, Settings lists the changed agents");
+      holdA.release(versioned([FIRST], "0.192.9"));
+      await settle();
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "after the older read A answers, Settings keeps the changed agents");
+    } finally { a.dom.window.close(); }
+  });
+
+  // RED at main for the same reason, answered BEFORE Cancel while the changed question is open: the open question must keep B, and Cancel must then show B's list, not A's.
+  test(`${op}: a service read started before the changed question and answered while it is open leaves the question on its list, and Cancel shows the changed list`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      holdA.release(versioned([FIRST], "0.192.9"));
+      await settle();
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the open question keeps the changed list when an older read answers");
+      await a.click("service-manage-cancel");
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "Cancel shows the changed list and not the older read's");
+    } finally { a.dom.window.close(); }
+  });
+
+  // GUARD: a read C that starts after A returned reads a newer list, and it wins; the question open meanwhile is not changed under the person.
+  test(`${op}: a newer read answered while the changed question is open does not change the question, and shows after Cancel`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ newer: versioned([agentRow("agent:team:three", "three in My team")], "0.192.7") }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the newer read does not change the open question's names");
+      await a.click("service-manage-cancel");
+      assert.ok(portraitText(a).includes("three in My team"), "after Cancel, Settings shows the newer read's list");
+    } finally { a.dom.window.close(); }
+  });
+
+  // GUARD: the same newer read, answered after Cancel. Cancel showed the changed list; the newer read then replaces it, which is the newest list and so correct.
+  test(`${op}: a newer read answered after Cancel shows its own list`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ newer: versioned([agentRow("agent:team:three", "three in My team")], "0.192.7") }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      await a.click("service-manage-cancel");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.ok(portraitText(a).includes("three in My team"), "the newer read's list is shown once it answers");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), ["three in My team"], "the question asked again is about the newer list");
+    } finally { a.dom.window.close(); }
+  });
+
+  // CONTROL (predicted GREEN at main): the changed question B is open and a host-only read C is accepted meanwhile; confirming B WITHOUT Cancel sends B's ids and no others, never C's, and the service
+  // then asks about C, which carries no history warning. What would make it fail: a product that lets an accepted read replace the open question's names, its copy and description, or its ids;
+  // each of those assertions reads the open question before the press, and the sequence assertion reads what was sent.
+  test(`${op}: confirming the changed question while a host-only read was accepted sends only the changed ids, and the service asks about the host`, async () => {
+    const counts = { reads: 0 };
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ counts, newer: versioned([HOST_ROW], "0.192.7"), reask: [HOST_ROW] }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      const copyOfB = a.node("service-manage-copy").textContent;
+      const describedOfB = a.node("service-manage-title").getAttribute("aria-describedby");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question is open");
+      const readsBefore = counts.reads;
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.equal(counts.reads, readsBefore + 1, "the host-only read started while the question was open");
+      assert.match(a.node("service-portrait").textContent ?? "", /version 0\.192\.7/, "the host-only read was accepted");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the open question keeps the changed names");
+      assert.equal(a.node("service-manage-copy").textContent, copyOfB, "the open question keeps its copy");
+      assert.equal(a.node("service-manage-title").getAttribute("aria-describedby"), describedOfB, "the open question keeps its description");
+      const callsBefore = a.calls.length;
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op), [idsOf([FIRST]), idsOf([SECOND])], "the requests are the earlier ids and then the changed ids alone, never the host's");
+      assert.equal(a.calls.slice(callsBefore).filter(r => r.op === op && r.confirm === true).length, 1, "one request for the press");
+      assert.deepEqual(reviewLabels(a), [HOST_ROW.label], "the service then asks about the host");
+      assert.ok(!(a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "a host-only question carries no history warning");
+    } finally { a.dom.window.close(); }
+  });
+
+  // RED at main: the host-only read C starts while the changed question B is open and is HELD across Cancel. Cancel sends no operation and returns focus, and straight after it, while C is held,
+  // Settings must list B's changed agents; at main Cancel repaints the portrait from the older read A. Then C answers: its summary shows, and reopening asks about C.
+  test(`${op}: a read held across Cancel leaves Settings on the changed list until it answers, then shows it and is asked about`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const holdC = hold<Record<string, unknown>>();
+    const counts = { reads: 0 };
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ counts, holdA, holdC }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.equal(counts.reads, 2, "read A started before the question was confirmed");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question is open");
+      holdA.release(versioned([FIRST], "0.192.5"));
+      await settle();
+      a.options.homeStatus = inventoryStatus("three");
+      await a.push();
+      assert.equal(counts.reads, 3, "read C started while the changed question was open");
+      const callsBefore = a.calls.length;
+      await a.click("service-manage-cancel");
+      assert.equal(a.calls.slice(callsBefore).filter(r => r.op === op).length, 0, "Cancel sends no operation");
+      assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "while C is held, Settings lists the changed agents");
+      holdC.release(versioned([HOST_ROW], "0.192.7"));
+      await settle();
+      assert.match(a.node("service-portrait").textContent ?? "", /version 0\.192\.7/, "C's summary is shown once it answers");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [HOST_ROW.label], "reopening asks about C");
+    } finally { a.dom.window.close(); }
+  });
+
+  // The full read A, answered around the changed question B, carries what only a full read carries: the recovery state (busy, identity unknown, absent, unreadable service, unreadable agents, an
+  // installation this app does not own or cannot name) and the held note of a stopped service. B carries managed lines and nothing else, so what A says about those must survive B. The
+  // two stopped cells (withB) are RED at main: B's managed agent must be listed beside the held note, and at main the portrait is the older empty list A gave. The rest are GREEN at main, where the portrait is whatever the last accepted read gave. What would make one fail: a product that drops or ignores a full reply when B has refreshed
+  // the portrait (the recovery button, the sentence or the held note goes missing), or that takes B's agents into a portrait that is not owned, known and readable (B's name then shows).
+  const recoveryCases: { name: string; reply: Record<string, unknown>; says: readonly string[]; action: string; notB: boolean; withB?: boolean }[] = [
+    { name: "a stopped service holding one agent", reply: { ...stoppedPortraitReply, version: "0.192.9", heldAgents: known(1) }, says: [heldSentence(1)], action: "", notB: false, withB: true },
+    { name: "a stopped service holding an unchecked number", reply: { ...stoppedPortraitReply, version: "0.192.9", heldAgents: { state: "unknown" } }, says: [UNCHECKED_OTHER], action: "", notB: false, withB: true },
+    { name: "unreadable agents", reply: { ...runningService, version: "0.192.9", agents: null, lines: null }, says: [UNREADABLE], action: "Check again", notB: true },
+    { name: "an installation this app does not own", reply: { ...runningService, version: "0.192.9", own: false, agents: [FIRST.label], lines: [FIRST] }, says: ["This app can't restart or remove it."], action: "Repair", notB: true },
+    { name: "an installation of unknown kind", reply: { ...runningService, version: "0.192.9", kind: null, agents: [FIRST.label], lines: [FIRST] }, says: ["This app can't restart or remove it."], action: "Repair", notB: true },
+    { name: "a service that is absent", reply: { availability: "absent" }, says: ["No background service is set up."], action: "Set up again", notB: true },
+    { name: "a service that could not be read", reply: { ...runningService, version: "0.192.9", availability: "unknown", agents: null, lines: null }, says: ["The background service could not be read."], action: "Repair", notB: true },
+    { name: "an installation whose identity is unknown", reply: { availability: "running", identityKnown: false }, says: ["We couldn't tell what set it up."], action: "Repair", notB: true },
+    { name: "a service that is busy", reply: { availability: "running", identityKnown: false, busy: true }, says: ["The background service is busy."], action: "Check again", notB: true },
+  ];
+  for (const state of recoveryCases) {
+    test(`${op}: ${state.name}, said by a read answered after the changed question, is kept after Cancel`, async () => {
+      const holdA = hold<Record<string, unknown>>();
+      const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA }), homeStatus: inventoryStatus("one") });
+      try {
+        await a.click("view-settings");
+        a.options.homeStatus = inventoryStatus("two");
+        await a.push();
+        await a.click(open);
+        await a.click("service-manage-confirm");
+        assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question is open");
+        holdA.release(state.reply);
+        await settle();
+        assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question remains open after the full read answers");
+        assert.equal(a.node("service-manage-confirmation").hidden, false, "the changed question is shown, not only filled in");
+        assert.equal(a.node("service-manage-cancel").closest("[hidden]"), null, "Cancel is offered before it is pressed");
+        await a.click("service-manage-cancel");
+        const row = visibleText(a.node("service-manage-row"));
+        for (const sentence of state.says) assert.equal(occurrences(row, sentence), 1, `Settings says ${JSON.stringify(sentence)} once`);
+        assert.equal(a.node<HTMLButtonElement>("service-manage-action").hidden, state.action === "", state.action ? "the recovery button is offered" : "no recovery button is offered");
+        if (state.action) assert.equal(a.node("service-manage-action").textContent, state.action, "the recovery button is the one the full read asked for");
+        if (state.withB) assert.ok(row.includes(SECOND.label), "the changed agents are listed in a stopped service that holds agents");
+        if (state.notB) assert.ok(!row.includes(SECOND.label), "the changed agents are not taken into a portrait that is not owned, known and readable");
+      } finally { a.dom.window.close(); }
+    });
+  }
+
+  // The middle order: read A started, confirm pressed, A answered between the press and B, then B released, Cancel, reopen. The reopened question must ask about B's list and send B's ids.
+  test(`${op}: a read answered between the confirm press and the changed question does not bring the older ids back`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const holdB = hold<Record<string, unknown>>();
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA, holdB }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      await a.click(open);
+      a.node<HTMLButtonElement>("service-manage-confirm").click();
+      await settle();
+      holdA.release(versioned([FIRST], "0.192.8"));
+      await settle();
+      assert.match(a.node("service-portrait").textContent ?? "", /version 0\.192\.8/, "A's reply is accepted, shown by its own version, while B is held");
+      holdB.release(needs([SECOND]));
+      await settle();
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question shows the changed list");
+      await a.click("service-manage-cancel");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the reopened question asks about the changed list, not A's");
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op).at(-1), idsOf([SECOND]), "the ids sent are the ids of the list shown");
+    } finally { a.dom.window.close(); }
+  });
+}
