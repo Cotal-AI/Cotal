@@ -19,7 +19,7 @@
  *
  * Printed: counts, milliseconds, byte sizes, hashes and closed words only.
  */
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
@@ -49,10 +49,7 @@ const cell = (name: string, ok: boolean, facts: Record<string, string | number |
 };
 const info = (line: string): void => console.log(`INFO ${line}`);
 
-// Taken first, before any timed call: which commit and which bytes of the reader this run measures.
-const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim();
-const changed = spawnSync("git", ["status", "--porcelain", "--", ...READER_FILES], { cwd: repo, encoding: "utf8" }).stdout.trim().length > 0;
-info(`reader-commit=${head} reader-files-modified=${changed ? "yes" : "no"}`);
+// Taken first, before any timed call: which bytes of the reader this run measures. A run tree may be an export with no git folder, so the commit is the run's own start line and is not read here.
 for (const file of READER_FILES) info(`reader-file=${file} sha256=${createHash("sha256").update(readFileSync(join(repo, file))).digest("hex")}`);
 info(`bound-constant-is-the-import=${MAX_HELD_AGENTS === MAX_MANAGER_MAX_AGENTS ? "yes" : "no"} records=${RECORDS} file-limit-bytes=${FILE_LIMIT} timer-ms=${BOUND_MS}`);
 
