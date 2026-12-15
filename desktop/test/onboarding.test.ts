@@ -4538,15 +4538,14 @@ const agentRow = (id: string, label = id, kind: "agent" | "host" = "agent") => (
 const FIRST = agentRow("agent:team:one", "one in My team");
 const SECOND = agentRow("agent:team:two", "two in My team");
 const HOST_ROW = agentRow("host:team", "My team's agent host", "host");
-const HOST_OTHER = agentRow("host:other", "Another team's agent host", "host");
 
 type Change = { name: string; before: ReturnType<typeof agentRow>[]; after: ReturnType<typeof agentRow>[] };
 const CHANGES: Change[] = [
-  { name: "an agent appears", before: [FIRST], after: [FIRST, SECOND] },
-  { name: "an agent leaves", before: [FIRST, SECOND], after: [FIRST] },
-  { name: "an agent changes", before: [FIRST], after: [agentRow("agent:team:one", "one in My team, renamed")] },
-  { name: "an agent is replaced under the same label", before: [FIRST], after: [agentRow("agent:team:one-replacement", FIRST.label)] },
-  { name: "a host is replaced", before: [HOST_ROW], after: [HOST_OTHER] },
+  { name: "none becomes one agent", before: [], after: [FIRST] },
+  { name: "one agent becomes none", before: [FIRST], after: [] },
+  { name: "an agent becomes another with another label and id", before: [FIRST], after: [SECOND] },
+  { name: "an agent is replaced under the same label with a new id", before: [FIRST], after: [agentRow("agent:team:one-replacement", FIRST.label)] },
+  { name: "a host becomes an agent", before: [HOST_ROW], after: [FIRST] },
 ];
 const idsOf = (rows: readonly { id: string }[]): string[] => rows.map(row => row.id);
 
@@ -4559,6 +4558,15 @@ function changingService(op: "restart" | "remove-service", before: readonly Retu
     if (r.op !== op) return undefined;
     if (r.confirm !== true) return { state: "needs-confirm", agents: listed.map(row => row.label), lines: listed };
     if (!answeredChanged) { answeredChanged = true; listed = after; return { state: "needs-confirm", agents: after.map(row => row.label), lines: after }; }
+    return { state: op === "restart" ? "restarted" : "kept" };
+  };
+}
+/** A running service whose list never changes. A confirmed request is answered with a final state, so the only thing the cell reads is which ids that request carried. */
+function steadyService(op: "restart" | "remove-service", rows: readonly ReturnType<typeof agentRow>[]) {
+  return (r: Request): Record<string, unknown> | undefined => {
+    if (r.op === "service") return { ...runningService, agents: rows.map(row => row.label), lines: rows };
+    if (r.op !== op) return undefined;
+    if (r.confirm !== true) return { state: "needs-confirm", agents: rows.map(row => row.label), lines: rows };
     return { state: op === "restart" ? "restarted" : "kept" };
   };
 }
@@ -4583,22 +4591,25 @@ for (const op of ["restart", "remove-service"] as const) {
         await a.click(open);
         assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the question asked again shows the changed list");
         await a.click("service-manage-confirm");
-        assert.deepEqual(confirmed(a, op).at(-1), idsOf(change.after), "the ids sent are the ids of the list shown");
+        assert.deepEqual(confirmed(a, op), [idsOf(change.before), idsOf(change.after)], "the first confirmation sent the ids it showed, and the one after the changed question sent the ids of the changed list");
       } finally { a.dom.window.close(); }
     });
   }
 
-  test(`${op}: an unchanged list is cancelled and asked again, and the same ids are sent`, async () => {
-    const a = await app({ installed: true, connected: true, serviceControl: changingService(op, [FIRST], [FIRST]) });
+  test(`${op}: an unchanged list, cancelled before any confirmation and asked again, sends the same id once`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: steadyService(op, [FIRST]) });
     try {
       await a.click("view-settings");
       await a.click(open);
-      await a.click("service-manage-confirm");
+      const calls = a.calls.length;
       await a.click("service-manage-cancel");
+      assert.equal(a.calls.slice(calls).filter(r => r.op === op).length, 0, "Cancel of the first question sends no operation");
+      assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+      assert.equal(a.node("service-agent-names").textContent, FIRST.label, "Settings behind the question lists the same agent");
       await a.click(open);
       assert.deepEqual(reviewLabels(a), [FIRST.label]);
       await a.click("service-manage-confirm");
-      assert.deepEqual(confirmed(a, op).at(-1), idsOf([FIRST]));
+      assert.deepEqual(confirmed(a, op), [idsOf([FIRST])], "one confirmation, with the unchanged id");
     } finally { a.dom.window.close(); }
   });
 }
@@ -4629,6 +4640,6 @@ test("restart: a list that shrinks to none, cancelled and asked again, says none
     await a.click("restart-service");
     assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), NONE), 1);
     await a.click("service-manage-confirm");
-    assert.deepEqual(confirmed(a, "restart").at(-1), []);
+    assert.deepEqual(confirmed(a, "restart"), [idsOf([FIRST]), []], "the first confirmation sent the agent it showed, and the one after the question that shows none sends no id");
   } finally { a.dom.window.close(); }
 });
