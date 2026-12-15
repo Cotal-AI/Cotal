@@ -609,7 +609,8 @@ async function hostedOverviewTools(noViewer: Client): Promise<void> {
     viewerError.text === "Live presence could not be read. Try again later.", viewerError);
 }
 
-const observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: ["lobby", "incidents"], lifecycleUid: mintLifecycleUid() });
+const observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer",
+  description: "Owns build checks.\nRoute build failures to this peer." }, channels: ["lobby", "incidents"], lifecycleUid: mintLifecycleUid() });
 observer.on("error", () => {});
 const heard: string[] = [];
 const heardOn = new Map<string, string>();
@@ -880,6 +881,12 @@ try {
     if (roster.text.includes("claude_2")) break;
     await sleep(200);
   }
+  const peerRows = (await call(a, "cotal_roster", { connection_id: id1 })).text.split("\n");
+  const observerRow = peerRows.find(line => line.includes("observer —"));
+  check("the live roster contains the observer", !!observerRow);
+  check("the roster shows an explicit peer description on its own row", !!observerRow?.includes("Owns build checks.") &&
+    observerRow.includes("Route build failures to this peer."));
+  check("a card without a description adds no description label", peerRows.some(line => line.includes("claude_2") && !line.includes("description:")));
   const dm = await call(a, "cotal_dm", { connection_id: id1, to: "claude_2", text: "dm-for-the-second" });
   check("one connection can message another by name", !dm.isError, dm);
   let inbox2: CallResult = { text: "", isError: true };
