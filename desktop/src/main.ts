@@ -2680,9 +2680,10 @@ function readShownResult(): string | undefined {
 /** Three consecutive answers that could not say end the wait: the window stops saying the update is installing. */
 function missUpdateResult(): void {
   resultMisses++;
-  resultHeld = false;
   if (resultMisses >= 3 && resultCard !== "unreadable") {
     resultCard = "bound";
+    // The bound ends a held update in progress; the misses before it do not.
+    resultHeld = false;
     if (problem === "SETUP_RUNNING") problem = undefined;
   }
 }
