@@ -162,6 +162,9 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   if (focused) (body.querySelector<HTMLElement>(".app-action button:not(:disabled)") ?? heading).focus();
 }
 
+/** A finished sign-in that left the app signed out, as its failure says, so the notice on another detail can tell it from a refusal. */
+const STILL_SIGNED_OUT = "the sign-in finished, but the app still reports it is signed out";
+
 /** The window's parts for one app's detail, inside the Agent apps panel. */
 export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HTMLElement; body: HTMLElement }
 
@@ -215,6 +218,9 @@ export class AgentApps {
   private selected: string | undefined;
   /** Where focus goes on the next render: the shown detail's heading, or the row it was opened from. */
   private focusNext: "detail" | string | undefined;
+  /** A failure that ended while another app's detail was open: which app, the detail it shows on, and its package then, so the
+   *  notice goes once the person moves on or the failure no longer stands. */
+  private elsewhere: { name: string; on: string; package?: string } | undefined;
   constructor(private readonly host: AgentAppsHost) {}
 
   /** Whether an app's detail is shown in place of the list. */
@@ -223,15 +229,17 @@ export class AgentApps {
   /** Show one app's detail. Nothing is requested: it reads the list and the activity this window already has. */
   open(name: string): void {
     if (!this.apps?.some(app => app.name === name)) return;
+    this.elsewhere = undefined;
     this.selected = name; this.focusNext = "detail"; this.host.changed();
   }
 
   /** Leaving the Agent apps view returns it to its list, with nothing to focus. */
-  leave(): void { this.selected = undefined; this.focusNext = undefined; }
+  leave(): void { this.selected = undefined; this.focusNext = undefined; this.elsewhere = undefined; }
 
   /** Back to the list, with focus on the row the detail was opened from. */
   close(): void {
     if (this.selected === undefined) return;
+    this.elsewhere = undefined;
     this.focusNext = this.selected; this.selected = undefined; this.host.changed();
   }
 
@@ -379,7 +387,7 @@ export class AgentApps {
     const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
     const title = app?.title ?? name;
     const kind = replace ? "updating" : "installing";
-    this.activity.set(name, { kind }); this.message = ""; this.actionsStarted++; this.host.changed();
+    this.activity.set(name, { kind }); this.message = ""; this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(replace ? "Checking Codex." : app && usesUv(app) ? "Installing uv for Hermes." : `Installing ${title}.`);
     try {
@@ -424,6 +432,7 @@ export class AgentApps {
         this.host.announce("Choose Update Codex to replace your older standalone Codex installation.");
       } else {
         this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), detail });
+        this.failedElsewhere(name);
         this.host.announce(`${title} could not be installed.`);
       }
     } finally { this.host.changed(); }
@@ -433,13 +442,16 @@ export class AgentApps {
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "signing-in" }); this.actionsStarted++; this.host.changed();
+    this.activity.set(name, { kind: "signing-in" }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
       const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
-      if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
+      if (result.app?.state === "signed-out") {
+        this.activity.set(name, { kind: "failed", action: "sign-in", message: STILL_SIGNED_OUT });
+        this.failedElsewhere(name);
+      }
       else if (result.app?.state === "signed-in") {
         this.message = installedMessage(title, installed, true);
         if (installed.serviceRefresh?.state !== "pending") this.claim = { name, kind: "sign-in" };
@@ -448,6 +460,7 @@ export class AgentApps {
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
+      this.failedElsewhere(name);
       this.host.announce(`${title} sign-in did not finish.`);
     } finally { this.host.changed(); }
   }
@@ -517,6 +530,7 @@ export class AgentApps {
       const view = this.detailView(shown);
       renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), this.busy || this.checkingAgain);
     }
+    this.renderElsewhere(detail, shown);
     const target = this.focusNext;
     this.focusNext = undefined;
     if (target === "detail" && shown) detail.title.focus({ preventScroll: true });
@@ -525,6 +539,49 @@ export class AgentApps {
       main?.querySelector<HTMLElement>(".app-open")?.focus({ preventScroll: true });
       if (main) revealInScroller(main);
     }
+  }
+
+  /** Note a failure that ended while another app's detail was open, so that detail can say so. */
+  private failedElsewhere(name: string): void {
+    if (this.selected === undefined || this.selected === name) return;
+    this.elsewhere = { name, on: this.selected, package: this.apps?.find(app => app.name === name)?.package };
+  }
+
+  /** What the notice says, or nothing once the failure no longer stands as it was: a resolved, removed or replaced app, a read-only
+   *  panel, or a signed-out notice whose app no longer reads signed out. */
+  private elsewhereText(): { text: string; app: AgentApp } | undefined {
+    const note = this.elsewhere;
+    if (!note || this.readOnly || this.selected !== note.on) return undefined;
+    const app = this.apps?.find(item => item.name === note.name);
+    const activity = this.activity.get(note.name);
+    if (!app || app.package !== note.package || activity?.kind !== "failed") return undefined;
+    if (activity.action === "install") return { text: `Cotal couldn’t install ${usesUv(app) ? "uv for Hermes" : app.title}.`, app };
+    if (activity.message === STILL_SIGNED_OUT) {
+      return app.state === "signed-out" ? { text: `You’re still signed out of ${app.title}.`, app } : undefined;
+    }
+    return { text: `${app.title} sign-in did not finish.`, app };
+  }
+
+  /** One notice inside the open detail, after its heading and before its body, with one button that only opens the failed app. */
+  private renderElsewhere(detail: AppDetailView, shown: AgentApp | undefined): void {
+    const found = shown ? this.elsewhereText() : undefined;
+    if (!found) this.elsewhere = undefined;
+    const existing = detail.root.querySelector<HTMLElement>(":scope > .app-detail-notice");
+    const key = found ? JSON.stringify([found.app.name, found.app.title, found.text]) : "";
+    if ((existing?.dataset.key ?? "") === key) return;
+    const focused = !!existing && existing.contains(document.activeElement);
+    existing?.remove();
+    if (found) {
+      const notice = document.createElement("p");
+      notice.className = "app-detail-notice"; notice.dataset.key = key;
+      const open = document.createElement("button");
+      open.type = "button"; open.className = "text-button"; open.textContent = `Open ${found.app.title} setup`;
+      const name = found.app.name;
+      open.addEventListener("click", () => this.open(name));
+      notice.append(document.createTextNode(`${found.text} `), open);
+      detail.body.before(notice);
+      if (focused) open.focus({ preventScroll: true });
+    } else if (focused) detail.title.focus({ preventScroll: true });
   }
 
   /** A detail keeps the list's Check again only while what it shows says to choose it and the action it renders is not one. */
