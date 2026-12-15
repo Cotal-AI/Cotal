@@ -13,7 +13,7 @@
  * Setup gates S3 and S4 are not cells: printed only when they do not hold. Cells: U1a-f what `up` starts; U2a-f what it leaves alone; U3a-b the persisted
  * relaunch record, and a cleared cap not reset by a restarted foreground up; U4 options in the request refuse; U5 a dead dependency refuses; U6 a stop the
  * operator asked for (the controller's process stop and its process-exit receipt) is not recovered;
- * U7 a live foreground holder refuses, with launches attributed by each record's launcher pid; U8 a changed endpoint
+ * U7 a live foreground holder, stopped so it cannot relaunch the member itself, refuses, with launches attributed by each record's launcher pid; U8 a changed endpoint
  * refuses (always NOT REACHED here: the controller route has no public face); U9 down then up control.
  * Output is labels, codes, booleans and counts. Processes are ended only by owned handles, the lever,
  * or a pid whose record's start token still names it; the scratch folder is kept if any cleanup step fails.
@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { chatStream, dlvStream, dmStream, inboxStream, mintCreds, newIdentity, taskStream } from "@cotal-ai/core";
-import { AUTH_PIDFILE, deliveryCredsKey, findMesh, getSpaceAuth, localProcessPath, readPidfile, spaceKey, userAuthStateDir, verifyIdentityPin, workspaceSecretStore } from "@cotal-ai/workspace";
+import { AUTH_PIDFILE, deliveryCredsKey, findMesh, getSpaceAuth, localProcessPath, processStopped, readPidfile, spaceKey, userAuthStateDir, verifyIdentityPin, workspaceSecretStore } from "@cotal-ai/workspace";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { spawn } from "node:child_process";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
@@ -287,12 +287,17 @@ async function restartedForegroundCell(stack: Stack, instanceId: string, recover
 }
 
 /** A refusing cell: S1-S4 (S3 optional), a change, one `up`, then no launch of the named members. */
-async function refusalCell(label: string, name: string, opts: { code: string; holdLives?: boolean; before?: (stack: Stack, s2: Snapshot) => Promise<string | undefined>; args?: string[]; startArgs?: string[]; lever?: boolean }): Promise<void> {
+async function refusalCell(label: string, name: string, opts: { code: string; holdLives?: boolean; stopHolder?: boolean; before?: (stack: Stack, s2: Snapshot) => Promise<string | undefined>; args?: string[]; startArgs?: string[]; lever?: boolean }): Promise<void> {
   const owned: { close?: () => Promise<void> } = {};
   try {
     const stack = await stacks.open(name, owned, "full", opts.startArgs);
     const s2 = await snapshot(stack);
     if (!opts.holdLives && !(await releaseHold(stack))) { setupFailed(label, "S3 did not release the hold"); return; }
+    // A stopped holder cannot run its relaunch tick, and its recorded start token still names it, so the
+    // up under test meets a live holder that does not start the dead member itself. The stop comes before the
+    // lever: no attempt is in flight while the member is alive.
+    const gate = opts.stopHolder === true;
+    if (gate && (stack.holderPid === undefined || !stack.signal("SIGSTOP") || !(await until(() => processStopped(stack.holderPid!), 5_000)))) { setupFailed(label, "the foreground holder was not stopped"); return; }
     if (opts.lever !== false) {
       const death = await killAuthByLever(stack);
       if (death.lever !== "dead") { setupFailed(label, `S4 did not leave the auth member positively dead (${death.lever})`); return; }
@@ -315,8 +320,11 @@ async function refusalCell(label: string, name: string, opts: { code: string; ho
     const deliveryLaunches = stack.members("stack-delivery").filter((m) => !deliveryBefore.has(m.launchRequestId) && m.launcher.pid !== holder).length;
     const after = await snapshot(stack);
     const credsUnchanged = same(after.deliveryCreds, s2.deliveryCreds), definitionUnchanged = same(after.authDefinition, s2.authDefinition);
-    check(label, up.exit === 2 && up.outcome === "refused" && up.code === opts.code && authLaunches === 0 && deliveryLaunches === 0 && credsUnchanged && definitionUnchanged,
-      { exit: up.exit, outcome: up.outcome, code: up.code, expectedCode: opts.code, authLaunches, deliveryLaunches, ...(opts.holdLives ? { holderLaunches } : {}), credsUnchanged, definitionUnchanged });
+    // Read after the up, and printed on every graded run, so a pass shows the holder was still stopped.
+    const heldStopped = !gate || (holder !== undefined && processStopped(holder));
+    if (gate) console.log(`  ${label.slice(0, 2)} gate: holder stopped before the lever and still stopped after the up: ${heldStopped}`);
+    check(label, up.exit === 2 && up.outcome === "refused" && up.code === opts.code && authLaunches === 0 && deliveryLaunches === 0 && credsUnchanged && definitionUnchanged && heldStopped,
+      { exit: up.exit, outcome: up.outcome, code: up.code, expectedCode: opts.code, authLaunches, deliveryLaunches, ...(opts.holdLives ? { holderLaunches } : {}), credsUnchanged, definitionUnchanged, ...(gate ? { heldStopped } : {}) });
   } catch (error) { harness(`${name} stack`, error); }
   finally { await owned.close?.(); }
 }
@@ -367,7 +375,7 @@ try {
       return undefined;
     },
   });
-  await refusalCell(LABELS.u7, "holder", { code: "LIFECYCLE_BLOCKED", holdLives: true });
+  await refusalCell(LABELS.u7, "holder", { code: "LIFECYCLE_BLOCKED", holdLives: true, stopHolder: true });
   // The record is a count, and bytes that do not parse leave it unknown. The refusal is the one a stopped auth
   // member gets, with nothing started. It fails if a later up starts the member over a record it cannot read
   // (auth-recovery.ts:71 and :118), or ends in another code than LIFECYCLE_BLOCKED.
