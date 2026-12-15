@@ -199,6 +199,12 @@ let reloadInventory = false;
 /** The managed lines the last changed question put into the portrait, and how many times that has happened. A full read that started before the latest refresh keeps its own service fields and takes these lines. */
 let refreshedLines: ServiceLine[] | undefined;
 let refreshes = 0;
+/** Restarts that succeeded. A read that started under an earlier count cannot say what the service is after the latest one. */
+let restarts = 0;
+/** True from a successful Restart until a read that started after it answers. Settings holds no summary meanwhile, and offers no new Restart, Remove or Stop. */
+let checking = false;
+let settingsShown = false;
+const CHECKING_LINE = "Checking the background service\u2026";
 
 /** A portrait whose managed lines can be replaced: the service is owned, known and readable, and running or stopped. */
 function replaceable(current: ServicePortrait): boolean {
@@ -220,18 +226,20 @@ const node = <T extends HTMLElement>(id: string): T => {
 function offeredFix(): ServiceFix | null {
   if (stopSentence !== undefined) return null;
   if (outcome) return outcome.fix;
-  if (review || !portrait) return null;
+  if (review || !portrait || checking) return null;
   return portraitFix(servicePortraitCopy(portrait), agentRechecked);
 }
 
 function paint(): void {
-  const copy = portrait ? servicePortraitCopy(portrait) : { line: loading ? "Checking the background service\u2026" : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
-  const fix = offeredFix();
   const showingOutcome = stopSentence !== undefined || outcome !== undefined;
+  const waiting = checking && !showingOutcome;
+  const copy = waiting ? { line: CHECKING_LINE, agents: null, names: [] as readonly string[], fix: null as ServiceFix | null }
+    : portrait ? servicePortraitCopy(portrait) : { line: loading ? CHECKING_LINE : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
+  const fix = offeredFix();
   const label = stopSentence !== undefined ? "" : outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
   node("service-portrait").textContent = stopSentence ?? (outcome?.sentence || copy.line);
   const location = node("service-location");
-  location.textContent = portrait?.location ? `Runs from ${portrait.location}` : "";
+  location.textContent = portrait?.location && !waiting ? `Runs from ${portrait.location}` : "";
   location.hidden = !location.textContent;
   node("service-agents").textContent = showingOutcome || review ? "" : copy.agents ?? "";
   node("service-agents").hidden = !node("service-agents").textContent;
@@ -240,7 +248,7 @@ function paint(): void {
   const asking = review !== undefined && !showingOutcome;
   node("service-manage-confirmation").hidden = !asking;
   const held = portrait?.availability === "stopped" ? portrait.heldAgents : undefined;
-  const summaryNote = showingOutcome || review || !portrait ? "" : heldNote(held, portrait.agents === null ? null : shownLines(portrait));
+  const summaryNote = showingOutcome || review || waiting || !portrait ? "" : heldNote(held, portrait.agents === null ? null : shownLines(portrait));
   node("service-held-note").textContent = summaryNote;
   node("service-held-note").hidden = !summaryNote;
   const reviewNote = review && !showingOutcome ? heldNote(held, review.lines) : "";
@@ -258,8 +266,8 @@ function paint(): void {
     listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
   }
   const busy = deps?.busy() === true;
-  node<HTMLButtonElement>("restart-service").hidden = asking || showingOutcome || fix !== null;
-  node<HTMLButtonElement>("remove-service").hidden = asking || showingOutcome || fix !== null;
+  node<HTMLButtonElement>("restart-service").hidden = asking || showingOutcome || waiting || fix !== null;
+  node<HTMLButtonElement>("remove-service").hidden = asking || showingOutcome || waiting || fix !== null;
   node<HTMLButtonElement>("restart-service").disabled = busy;
   node<HTMLButtonElement>("remove-service").disabled = busy;
   const action = node<HTMLButtonElement>("service-manage-action");
@@ -274,7 +282,7 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (stopSentence !== undefined) return { stop: false, start: false };
+  if (stopSentence !== undefined || checking) return { stop: false, start: false };
   if (!portrait || review || outcome || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
@@ -297,17 +305,27 @@ async function load(background = false): Promise<void> {
   loading = true;
   paint();
   const started = refreshes;
+  const generation = restarts;
+  let older = false;
   try {
     const read = readPortrait(await deps.request({ op: "service" }, background));
-    portrait = refreshes !== started && refreshedLines && replaceable(read) ? withLines(read, refreshedLines) : read;
-    if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
-    shown = true;
+    if (generation !== restarts) older = true;
+    else {
+      portrait = refreshes !== started && refreshedLines && replaceable(read) ? withLines(read, refreshedLines) : read;
+      if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
+      shown = true;
+      checking = false;
+    }
   } catch (error) {
-    portrait = undefined;
-    outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
+    if (generation !== restarts) older = true;
+    else {
+      portrait = undefined;
+      outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
+      checking = false;
+    }
   } finally {
     loading = false;
-    if (reloadInventory) { reloadInventory = false; void load(true); }
+    if (reloadInventory || (older && settingsShown)) { reloadInventory = false; void load(true); }
     else paint();
   }
 }
@@ -362,6 +380,7 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
       deps!.disconnected();
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
     else outcome = undefined;
+    if (op === "restart" && result?.state === "restarted") { restarts++; checking = true; paint(); }
     shown = false;
     reload = true;
   });
@@ -376,6 +395,7 @@ export function clearServiceReview(): void {
 export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>, skipLoad = false, stopRefusal?: string): void {
   if (!document.getElementById("service-portrait")) return;
   stopSentence = settingsOpen ? stopRefusal : undefined;
+  settingsShown = settingsOpen;
   if (!settingsOpen) {
     if (outcome?.fix === null) outcome = undefined;
     shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; refreshedLines = undefined;
