@@ -35,10 +35,10 @@ pub fn app_update_service_record() -> Result<Option<serde_json::Value>, String> 
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_check(app: tauri::AppHandle, manual: bool) -> Result<UpdateView, String> {
-    use crate::linux_update::{check_result, receipt_revision, request, snapshot};
+    use crate::linux_update::{check_result, check_skips, receipt_revision, request, snapshot};
     let version = app.package_info().version.to_string();
     let before = snapshot(&version)?;
-    if !manual || matches!(before.phase, "unconfigured" | "unsupported" | "ready") { return Ok(before); }
+    if !manual || check_skips(before.phase) { return Ok(before); }
     let revision = receipt_revision();
     let result = request("check").await;
     let after = snapshot(&version)?;
@@ -48,11 +48,15 @@ pub async fn app_update_check(app: tauri::AppHandle, manual: bool) -> Result<Upd
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<UpdateView, String> {
-    use crate::linux_update::{request, snapshot};
+    use crate::linux_update::{apply_action, request, snapshot, ApplyAction};
     let version = app.package_info().version.to_string();
     let before = snapshot(&version)?;
-    if !explicit || !matches!(before.phase, "available" | "ready") { return Ok(before); }
-    if before.phase == "ready" { app.restart(); }
+    if !explicit { return Ok(before); }
+    match apply_action(before.phase) {
+        ApplyAction::Nothing => return Ok(before),
+        ApplyAction::Restart => { app.restart(); }
+        ApplyAction::Install => {}
+    }
     let result = request("install").await;
     let after = snapshot(&version)?;
     if after.phase != "failed" { result?; }

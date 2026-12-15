@@ -11,8 +11,12 @@ pub fn packaged() -> bool {
 
 fn unsupported_reason() -> Option<&'static str> {
     let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
-    support_reason(format.as_deref().map(str::trim), |path| Path::new(path).exists()).or_else(|| {
-        (!Path::new(STATE).is_dir()).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete. Use the installer to set it up again.")
+    setup_reason(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir())
+}
+
+fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<&'static str> {
+    support_reason(format, exists).or_else(|| {
+        (!state_dir).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete. Use the installer to set it up again.")
     })
 }
 
@@ -49,13 +53,23 @@ pub fn snapshot(current: &str) -> Result<UpdateView, String> {
             return Ok(view);
         }
     };
-    view.checked_at = fs::metadata(format!("{STATE}/receipt.json")).and_then(|m| m.modified()).ok()
+    let checked_at = fs::metadata(format!("{STATE}/receipt.json")).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let mut view = decide(current, receipt, job_running);
+    view.checked_at = checked_at;
+    Ok(view)
+}
+
+/// What the worker's receipt means for a window running `current`. `job_running` is asked only for a receipt left at installing.
+fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce() -> bool) -> UpdateView {
+    let mut view = UpdateView::disabled();
+    view.reason = None;
+    view.phase = "idle";
     let reason = receipt.reason.as_deref().unwrap_or("");
     if available_on_disk(current, &receipt.from) {
         view.phase = "ready";
         view.version = Some(receipt.from);
-        return Ok(view);
+        return view;
     }
     match (receipt.phase.as_str(), reason) {
         ("installed", _) if available_on_disk(current, &receipt.target) => {
@@ -84,7 +98,21 @@ pub fn snapshot(current: &str) -> Result<UpdateView, String> {
             }.into());
         }
     }
-    Ok(view)
+    view
+}
+
+/// Whether a check the person asked for is skipped, by the phase before it.
+pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported" | "ready") }
+
+pub enum ApplyAction { Nothing, Restart, Install }
+
+/// What an explicit apply does, by the phase before it.
+pub fn apply_action(phase: &str) -> ApplyAction {
+    match phase {
+        "ready" => ApplyAction::Restart,
+        "available" => ApplyAction::Install,
+        _ => ApplyAction::Nothing,
+    }
 }
 
 fn job_running() -> bool {
@@ -198,13 +226,18 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
 pub async fn preference(auto: Option<bool>) -> Result<bool, String> {
     if let Some(value) = auto { request(if value { "enable" } else { "disable" }).await?; }
     if !Path::new(STATE).is_dir() || Path::new(STATE).join("automatic-off").exists() { return Ok(false); }
-    Ok(tauri::async_runtime::spawn_blocking(|| {
+    let observed = tauri::async_runtime::spawn_blocking(|| {
         Command::new("/usr/bin/timeout").args(["2", "/usr/bin/systemctl", "--system", "--no-pager", "show",
             "--property=SubState", "--property=Triggers", "cotal-package-update.timer"])
-            .stdin(Stdio::null()).stderr(Stdio::null()).output().is_ok_and(|out| {
-                out.status.success() && timer_schedules_updates(&String::from_utf8_lossy(&out.stdout))
-            })
-    }).await.unwrap_or(false))
+            .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
+            .map(|out| (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
+    }).await.ok().flatten();
+    Ok(timer_state(observed.as_ref().map(|(success, properties)| (*success, properties.as_str()))))
+}
+
+/// Whether the timer read says automatic updates run. `observed` is the read's success and output, or None when it never answered.
+fn timer_state(observed: Option<(bool, &str)>) -> bool {
+    observed.is_some_and(|(success, properties)| success && timer_schedules_updates(properties))
 }
 
 fn timer_schedules_updates(properties: &str) -> bool {
