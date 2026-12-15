@@ -6,8 +6,10 @@ import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
 // Exports a pending product adds are loaded inside each test, so a missing one fails that test alone.
 const grade = () => import('./linux-package-update-grade.mjs');
 
-const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', ...extra });
-const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old' }), row(15), row(30), row(60), row(120), row(300)];
+const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', generation: 'none', ...extra });
+// Two readings fall inside the service's switch to the new worker, as the hosted run's did.
+const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old', generation: 'preparing' }), row(15, { generation: 'verifying' }),
+  row(30), row(60), row(120), row(300)];
 const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt' };
 const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered', releasedAfterTarget: true, seatProcessAtReply: 'alive', windowSeconds: 10 };
 const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
@@ -248,4 +250,23 @@ test('the receipt counts the seat readings by word, and a reading with no agents
   assert.ok(lines.includes('seat readings: same 5, no-agents-field 2'));
   assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
   assert.ok(gradeReceipt(timer()).includes('seat readings: same 7'));
+});
+
+// Continuity is proven only by readings taken while the service switched to the new worker; a switch no reading caught
+// proves nothing.
+test('continuity is not proven when no reading fell inside the switch', () => {
+  assert.ok(gradeReceipt(timer()).includes('readings during the switch: 2'));
+  const rows = steady.map(item => ({ ...item, generation: 'none' }));
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('readings during the switch: 0'));
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no reading during the switch\)$/);
+});
+
+// A status answer that carried no agents field is counted on its own line, apart from continuity, so its return shows.
+test('the readings whose status had no agents field are counted on their own line', () => {
+  assert.ok(gradeReceipt(timer()).includes('readings whose status had no agents field: 0'));
+  const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('readings whose status had no agents field: 2'));
+  assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
 });
