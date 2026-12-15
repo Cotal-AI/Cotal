@@ -205,3 +205,37 @@ test('the daemon log lines are printed as evidence and never decide a grade', ()
   assert.ok(lines.includes('log evidence (not graded): generation changed 1, activated worker 0 (absent)'));
   assert.match(line(lines, 'b'), /: PASS$/);
 });
+
+// The seat's own counts of what it received and what it sent. A missing or partial record is not zero, and a reply still
+// being published at the cutoff is inconclusive.
+test('the seat event record reads as closed counts, and a missing or partial record is not zero', async () => {
+  const { seatEvents } = await grade();
+  const full = { received: { queued: 1, later: 1 }, replied: { queued: 1, later: 1 }, publishing: { queued: 0, later: 0 }, publishFailed: 0 };
+  assert.deepEqual(seatEvents(JSON.stringify(full)), { state: 'read', ...full });
+  assert.deepEqual(seatEvents(undefined), { state: 'missing' });
+  assert.deepEqual(seatEvents('{"received":'), { state: 'partial' });
+  assert.deepEqual(seatEvents(JSON.stringify({ received: { queued: 1 } })), { state: 'partial' });
+  assert.deepEqual(seatEvents(JSON.stringify({ ...full, received: { queued: -1, later: 0 } })), { state: 'partial' });
+});
+
+test('the later turn says where it stopped, from the seat record', async () => {
+  const { laterTurnWord } = await grade();
+  const events = (later, replied, publishing = 0) => ({ state: 'read', received: { queued: 1, later }, replied: { queued: 1, later: replied },
+    publishing: { queued: 0, later: publishing }, publishFailed: 0 });
+  for (const [label, record, seen, word] of [
+    ['answered', events(1, 1), 1, 'answered'],
+    ['not received by the seat', events(0, 0), 0, 'not-received'],
+    ['received, not yet sent', events(1, 0), 0, 'not-sent'],
+    ['sent, not seen in time', events(1, 1), 0, 'sent-not-seen'],
+    ['still publishing at the cutoff', events(1, 0, 1), 0, 'inconclusive'],
+    ['the record missing', { state: 'missing' }, 0, 'record-missing'],
+    ['the record partial', { state: 'partial' }, 0, 'record-partial'],
+  ]) assert.equal(laterTurnWord(record, seen), word, label);
+});
+
+test('the Manager adopting the seat is counted from its own unit, and its process and instance print apart', () => {
+  const rows = steady.map(item => ({ ...item, managerProcess: item.at >= 120 ? 'new' : 'same', managerInstance: item.at >= 120 ? 'new' : 'same' }));
+  const lines = gradeReceipt(timer({ rows, journal: { 'adopted the seat': 1 } }));
+  assert.ok(lines.includes('log evidence (not graded): adopted the seat 1'));
+  assert.ok(lines.includes('manager at final: target, process new, instance new'));
+});
