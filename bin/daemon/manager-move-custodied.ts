@@ -318,8 +318,8 @@ async function armBeforeHold(d: MoverDeps, child: ManagerChild, attempt: string)
   }
 }
 
-async function stopForCustodiedMove(d: MoverDeps, l: Live, child: ManagerChild, attempt: string, expectedCount: number): Promise<"stopped" | "still-answering" | "stopping"> {
-  if (expectedCount === 0) {
+async function stopForCustodiedMove(d: MoverDeps, l: Live, child: ManagerChild, attempt: string, expectedCount: number, workflowsActive: boolean): Promise<"stopped" | "still-answering" | "stopping"> {
+  if (expectedCount === 0 && !workflowsActive) {
     await d.stop(l);
     return "stopped";
   }
@@ -393,7 +393,7 @@ async function executeCustodiedMove(
       l.moveRetryAt = clock() + MOVE_RETRY_MS;
       return;
     }
-    const stopState = await stopForCustodiedMove(d, l, child, attempt, expectedUids.length);
+    const stopState = await stopForCustodiedMove(d, l, child, attempt, expectedUids.length, work?.workflowsActive === true);
     if (stopState === "still-answering") {
       await abort();
       l.moveRetryAt = clock() + MOVE_RETRY_MS;

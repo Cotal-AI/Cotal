@@ -18,6 +18,8 @@
  *  - C6a transient-work-in-flight-retries-and-moves: bounded work in flight defers with moveNote undefined, then retries on the next tick once cleared and moves.
  *  - C6b asleep-sleeper-moves-without-skip: Manager holding a durable state="asleep" v2 seat record alongside a custodied seat moves cleanly with moveNote undefined.
  *  - C6b2 asleep-only-manager-moves: Manager holding zero running seats and one durable state="asleep" v2 seat record moves cleanly instead of falling between idle and custodied movers.
+ *  - W4 asleep-only-plus-active-workflow-handover: Manager holding zero running seats, one durable state="asleep" v2 sleeper, and one parked checkpoint workflow sends release-custody before stop so the run stays running/pending (not released/consumed by old gen) and completes once on generation 2.
+ *  - W4b asleep-only-workflow-arrives-before-hold-handover: Manager holding zero running seats and one durable state="asleep" v2 sleeper starts with workflowsActive=false at first inspect, then a parked checkpoint workflow arrives before hold-service so final inspect sees workflowsActive=true; sends release-custody before stop so the run stays running/pending and completes once on generation 2.
  *  - C6c1 active-workflow-parked-checkpoint: run parked on a checkpoint hands over at epoch+1 and completes under new Manager; zero journaled steps re-run (rerunsUnjournaledWorkByDesign=0).
  *  - C6c2 active-workflow-journaled-step: run in a journaled step pauses at boundary, hands over at epoch+1, and completes under new Manager; zero journaled steps re-run (rerunsUnjournaledWorkByDesign=0).
  *  - C6c3 active-workflow-pure-compute-past-grace: pure computation only past the 2 s grace hands over at epoch+1 and completes under new Manager; zero journaled steps re-run and uncommitted pure compute re-runs by design (pureComputeOnly=1, rerunsUnjournaledWorkByDesign=1).
@@ -70,7 +72,7 @@ import { RunScopeAuthority, RunScopeDenied } from "../../implementations/runtime
 import type { ManagerConfig } from "../../implementations/manager/src/manager-config.js";
 import type { ManagerStartState } from "../../implementations/manager/src/manager-start-state.js";
 import { Manager, type ManagedAgent } from "../../implementations/manager/src/manager.js";
-import { boundTimeoutLabel, createRealWorkflowSystem, makeCancelSignal, withBound, type RealWorkflowGen } from "./_custodied-workflow-harness.js";
+import { RunReleased, boundTimeoutLabel, createRealWorkflowSystem, makeCancelSignal, withBound, type RealWorkflowGen } from "./_custodied-workflow-harness.js";
 
 if (process.platform !== "linux") skipSuite("daemon-manager-move-custodied: Linux custody only");
 
@@ -87,6 +89,8 @@ const LINES = [
   "C6a transient-work-in-flight-retries-and-moves",
   "C6b asleep-sleeper-moves-without-skip",
   "C6b2 asleep-only-manager-moves",
+  "W4 asleep-only-plus-active-workflow-handover",
+  "W4b asleep-only-workflow-arrives-before-hold-handover",
   "C6c1 active-workflow-parked-checkpoint",
   "C6c2 active-workflow-journaled-step",
   "C6c3 active-workflow-pure-compute-past-grace",
@@ -129,6 +133,14 @@ function grade(line: Line, ok: boolean, counts: Record<string, number | boolean 
     .join(" ");
   console.log(`${ok ? "PASS" : "FAIL"} ${line}${summary ? ` ${summary}` : ""}`);
 }
+
+const waitUntil = async (pred: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> => {
+  const end = Date.now() + timeoutMs;
+  while (!(await pred())) {
+    if (Date.now() > end) throw new Error("timed out waiting for workflow state");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
 
 const UID_A = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const UID_B = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -241,6 +253,7 @@ function createMoverFixture(opts: {
   onHoldService?: () => Promise<void>;
   onArmWorkflowGate?: () => Promise<void>;
   onAbort?: () => Promise<void>;
+  onStop?: () => void | Promise<void>;
   realGen?: RealWorkflowGen;
 }) {
   const root = mkdtempSync(join(tmpdir(), "cotal-cmover-"));
@@ -419,6 +432,7 @@ function createMoverFixture(opts: {
     resume: () => {},
     stop: async (l: Live) => {
       calls.push("stop");
+      await opts.onStop?.();
       releaseConfirmedBeforeStop = released;
       stopSawZeroSeats = oldSeats === 0;
       l.child = undefined;
@@ -1107,6 +1121,191 @@ try {
     }
   }
 
+  // W4: Manager holding zero running seats, one durable state="asleep" sleeper, and one parked checkpoint workflow must send release-custody before stop so the run stays running/pending (never ordinary-released or consumed by old gen) and completes once on generation 2.
+  {
+    const w4Line: Line = "W4 asleep-only-plus-active-workflow-handover";
+    const sys = createRealWorkflowSystem({ seatCount: () => 0 });
+    const gen1 = sys.makeGeneration("mgr-w4-1", 1);
+    const f = createMoverFixture({
+      seats: [],
+      sleeperState: "asleep",
+      realGen: gen1,
+      onStop: () => { gen1.drive.release("the hosting manager is stopping"); },
+    });
+    try {
+      const cpStep = await sys.beginStep("checkpoint", "w4-cp", 0, { q: "approve?" });
+      const cp1 = gen1.effectHost.checkpoint({ prompt: "approve?", timeout: "1h" }, cpStep.ctx).then(
+        (raw) => ({ kind: "resolved" as const, raw }),
+        (err) => ({ kind: "threw" as const, err }),
+      );
+      await waitUntil(async () =>
+        !gen1.mgr.hostedWorkflowEffectInFlight() &&
+        (await sys.broker.checkpointState(cpStep.ctx.requestId)) === "waiting",
+      );
+      await f.tick(0);
+      await f.ticks(65);
+      const stops = f.count("stop");
+      const launches = f.count("launch");
+      if (stops !== 1 || launches !== 1) {
+        notReachedReason.set(w4Line, "move-not-reached");
+      } else {
+        const releases = f.count("release-custody");
+        const seq = f.nonInspectCalls();
+        const releaseIdx = seq.indexOf("release-custody");
+        const stopIdx = seq.indexOf("stop");
+        const releaseBeforeStop = releaseIdx >= 0 && stopIdx >= 0 && releaseIdx < stopIdx;
+
+        await sys.broker.answerCheckpoint(cpStep.ctx.requestId, "ans-w4", "approved-w4", gen1.holder);
+        const cp1Out = await withBound(cp1, 5_000, "w4.cp1");
+        const oldHandoverPending =
+          cp1Out.kind === "threw" &&
+          cp1Out.err instanceof RunReleased &&
+          cp1Out.err.pending === true &&
+          cp1Out.err.handover === true;
+        // Per run-driver.ts:797, noteFinal("released") is skipped iff RunReleased carries handover=true.
+        const runState = oldHandoverPending ? "running" : "released";
+        let cpStillPending = false;
+        let completedOnceOnNew = false;
+        if (oldHandoverPending) {
+          cpStillPending = sys.journal.entries().findLast((e) => e.kind === "checkpoint")?.state === "pending";
+          const gen2 = sys.makeGeneration("mgr-w4-2", 2);
+          try {
+            const ans2 = await withBound(
+              gen2.effectHost.checkpoint({ prompt: "approve?", timeout: "1h" }, sys.resumeStep(cpStep.key)),
+              5_000,
+              "w4.gen2.cp",
+            );
+            completedOnceOnNew = ans2.outcome === "resolved" && ans2.value === "approved-w4" && ans2.answerId === "ans-w4";
+          } finally {
+            gen2.hosting.disarmWorkflowGate();
+          }
+        }
+        const ok =
+          releases === 1 &&
+          releaseBeforeStop &&
+          runState === "running" &&
+          oldHandoverPending &&
+          cpStillPending &&
+          completedOnceOnNew;
+        grade(w4Line, ok, {
+          releases,
+          releaseBeforeStop,
+          stops,
+          launches,
+          runState,
+          oldHandoverPending,
+          cpStillPending,
+          completedOnceOnNew,
+        });
+      }
+    } catch (err) {
+      grade(w4Line, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      gen1.hosting.disarmWorkflowGate();
+      f.done();
+    }
+  }
+
+  // W4b: zero running seats, one durable state="asleep" sleeper, workflowsActive=false at first inspect, then a parked checkpoint workflow arrives before hold-service so final inspect (:386) sees workflowsActive=true; must send release-custody before stop so the run stays running/pending and completes once on generation 2.
+  {
+    const w4bLine: Line = "W4b asleep-only-workflow-arrives-before-hold-handover";
+    let holdHookRuns = 0;
+    let gen1!: RealWorkflowGen;
+    let cpStep: Awaited<ReturnType<ReturnType<typeof createRealWorkflowSystem>["beginStep"]>> | undefined;
+    let cp1: Promise<
+      | { kind: "resolved"; raw: Awaited<ReturnType<RealWorkflowGen["effectHost"]["checkpoint"]>> }
+      | { kind: "threw"; err: unknown }
+    > | undefined;
+    const sys = createRealWorkflowSystem({
+      seatCount: () => 0,
+      onBeforeHoldService: async () => {
+        if (holdHookRuns++ > 0) return;
+        gen1.attachRun();
+        cpStep = await sys.beginStep("checkpoint", "w4b-cp", 0, { q: "approve-late?" });
+        cp1 = gen1.effectHost.checkpoint({ prompt: "approve-late?", timeout: "1h" }, cpStep.ctx).then(
+          (raw) => ({ kind: "resolved" as const, raw }),
+          (err) => ({ kind: "threw" as const, err }),
+        );
+        await waitUntil(async () =>
+          !gen1.mgr.hostedWorkflowEffectInFlight() &&
+          (await sys.broker.checkpointState(cpStep!.ctx.requestId)) === "waiting",
+        );
+      },
+    });
+    gen1 = sys.makeGeneration("mgr-w4b-1", 1, { startEmpty: true });
+    const f = createMoverFixture({
+      seats: [],
+      sleeperState: "asleep",
+      realGen: gen1,
+      onStop: () => { gen1.drive.release("the hosting manager is stopping"); },
+    });
+    try {
+      await f.tick(0);
+      await f.ticks(65);
+      const stops = f.count("stop");
+      const launches = f.count("launch");
+      if (stops !== 1 || launches !== 1 || cpStep === undefined || cp1 === undefined) {
+        notReachedReason.set(w4bLine, "move-not-reached");
+      } else {
+        const arms = f.count("arm-workflow-gate");
+        const releases = f.count("release-custody");
+        const seq = f.nonInspectCalls();
+        const releaseIdx = seq.indexOf("release-custody");
+        const stopIdx = seq.indexOf("stop");
+        const releaseBeforeStop = releaseIdx >= 0 && stopIdx >= 0 && releaseIdx < stopIdx;
+
+        await sys.broker.answerCheckpoint(cpStep.ctx.requestId, "ans-w4b", "approved-w4b", gen1.holder);
+        const cp1Out = await withBound(cp1, 5_000, "w4b.cp1");
+        const oldHandoverPending =
+          cp1Out.kind === "threw" &&
+          cp1Out.err instanceof RunReleased &&
+          cp1Out.err.pending === true &&
+          cp1Out.err.handover === true;
+        const runState = oldHandoverPending ? "running" : "released";
+        let cpStillPending = false;
+        let completedOnceOnNew = false;
+        if (oldHandoverPending) {
+          cpStillPending = sys.journal.entries().findLast((e) => e.kind === "checkpoint")?.state === "pending";
+          const gen2 = sys.makeGeneration("mgr-w4b-2", 2);
+          try {
+            const ans2 = await withBound(
+              gen2.effectHost.checkpoint({ prompt: "approve-late?", timeout: "1h" }, sys.resumeStep(cpStep.key)),
+              5_000,
+              "w4b.gen2.cp",
+            );
+            completedOnceOnNew = ans2.outcome === "resolved" && ans2.value === "approved-w4b" && ans2.answerId === "ans-w4b";
+          } finally {
+            gen2.hosting.disarmWorkflowGate();
+          }
+        }
+        const ok =
+          arms === 0 &&
+          releases === 1 &&
+          releaseBeforeStop &&
+          runState === "running" &&
+          oldHandoverPending &&
+          cpStillPending &&
+          completedOnceOnNew;
+        grade(w4bLine, ok, {
+          arms,
+          releases,
+          releaseBeforeStop,
+          stops,
+          launches,
+          runState,
+          oldHandoverPending,
+          cpStillPending,
+          completedOnceOnNew,
+        });
+      }
+    } catch (err) {
+      grade(w4bLine, false, { threw: err instanceof Error ? err.name : "unknown" });
+    } finally {
+      gen1.hosting.disarmWorkflowGate();
+      f.done();
+    }
+  }
+
   // C6c1-C6c3: active workflow handover cells (next slice after Slice 1 green).
   // C6c1 (parked checkpoint) and C6c2 (journaled step) re-run zero work (rerunsUnjournaledWorkByDesign=0);
   // C6c3 (pure computation past the 2 s boundary grace) re-runs only uncommitted pure compute by design (rerunsUnjournaledWorkByDesign=1), never a journaled step.
@@ -1162,13 +1361,6 @@ try {
     agents: [{ agent: "owner1.seatA", persona: "dev" }],
     fact: { decision: "ship", outcome: "ok" },
   } as const;
-  const waitUntil = async (pred: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> => {
-    const end = Date.now() + timeoutMs;
-    while (!(await pred())) {
-      if (Date.now() > end) throw new Error("timed out waiting for workflow state");
-      await new Promise((r) => setTimeout(r, 10));
-    }
-  };
 
   // C6c4: an unjournaled effect in flight at the grace bound defers with moveNote undefined (zero cut mid-effect), runs the effect once, then moves and completes under new Manager at epoch+1.
   {
