@@ -151,6 +151,8 @@ const CASES = [
   { id: 'A1', name: 'proof-a1', route: 'list-refresh', folder: 'declared', shape: 'standalone', thenRemove: 'P1' },
   { id: 'P2', name: 'proof-p2', route: 'in-app-install', folder: 'account', shape: 'standalone' },
   { id: 'W1', name: 'proof-w1', route: 'list-refresh', folder: 'account', shape: 'wrapper' },
+  // The W1 control: the same account-only wrapper, with only its helper in its declared folder, which the service's PATH holds.
+  { id: 'W1C', name: 'proof-w1c', route: 'list-refresh', folder: 'account', shape: 'wrapper', helperFolder: 'declared' },
   { id: 'C2', name: 'proof-c2', route: 'list-refresh', folder: 'declared', shape: 'standalone' },
   { id: 'C3', name: 'proof-c3', route: 'list-refresh', folder: 'declared', shape: 'standalone', pinnedAtBoot: true },
   { id: 'C1', name: 'proof-c1', route: 'list-refresh', folder: 'account', shape: 'standalone', idle: true },
@@ -176,15 +178,18 @@ function programText(c, label) {
   if (c.shape === 'standalone') return `#!/bin/sh\n${ran}\n${seat}\n`;
   return `#!/bin/sh\n${ran}\n${c.name}-helper\ncode=$?\nprintf '%s' "$code" > ${JSON.stringify(join(results, `${c.id}.exit`))}\nexit "$code"\n`;
 }
+const helperDir = (c, dir) => c.helperFolder === 'declared' ? declaredDir(c.name) : dir;
 function placeProgram(c, dir, label) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, c.name), programText(c, label), { mode: 0o700 });
   if (c.shape === 'wrapper') {
-    writeFileSync(join(dir, `${c.name}-helper`), `#!/bin/sh\nprintf ran > ${JSON.stringify(join(results, `${c.id}.helper`))}\nexec ${JSON.stringify(node)} ${JSON.stringify(join(root, 'seat.mjs'))}\n`, { mode: 0o700 });
+    mkdirSync(helperDir(c, dir), { recursive: true, mode: 0o700 });
+    writeFileSync(join(helperDir(c, dir), `${c.name}-helper`), `#!/bin/sh\nprintf ran > ${JSON.stringify(join(results, `${c.id}.helper`))}\nexec ${JSON.stringify(node)} ${JSON.stringify(join(root, 'seat.mjs'))}\n`, { mode: 0o700 });
   }
 }
 function removeProgram(c, dir) {
-  for (const file of [c.name, `${c.name}-helper`]) rmSync(join(dir, file), { force: true });
+  rmSync(join(dir, c.name), { force: true });
+  rmSync(join(helperDir(c, dir), `${c.name}-helper`), { force: true });
 }
 
 /** The stand-in curl prints the fixture installer named after the address's last segment; the installer writes the program. */
@@ -282,15 +287,22 @@ function seatWord(before) {
   return alive && !events.includes('disconnect') ? 'same' : 'changed';
 }
 
+/** One disposable launch. Each marker is its own word, read from this case's own files, which are removed before the launch. */
 async function launchWord(c, space, instance) {
   const name = `proof_${c.id.toLowerCase()}`;
-  await cli(`launch ${c.id}`, 'spawn', '--agent', c.name, '--on', instance, '--name', name, '--detach', '--no-events', '--space', space);
-  const settled = await until(() => existsSync(join(results, `${name}.ready`)) || existsSync(join(results, `${c.id}.exit`)), Boolean, 30_000);
+  const markers = { ran: join(results, `${c.id}.ran`), exit: join(results, `${c.id}.exit`), helper: join(results, `${c.id}.helper`), ready: join(results, `${name}.ready`) };
+  for (const file of Object.values(markers)) rmSync(file, { force: true });
+  const spawned = await cli(`launch ${c.id}`, 'spawn', '--agent', c.name, '--on', instance, '--name', name, '--detach', '--no-events', '--space', space);
+  await until(() => existsSync(markers.ready) || existsSync(markers.exit), Boolean, 30_000);
   await cli(`stop ${c.id}`, 'stop', name, '--space', space, '--on', instance, '--json');
-  const ran = existsSync(join(results, `${c.id}.ran`)) ? readFileSync(join(results, `${c.id}.ran`), 'utf8') : undefined;
-  const exit = existsSync(join(results, `${c.id}.exit`)) ? readFileSync(join(results, `${c.id}.exit`), 'utf8') : undefined;
-  const launch = settled && existsSync(join(results, `${name}.ready`)) ? 'started' : ran && exit === '127' && !existsSync(join(results, `${c.id}.helper`)) ? 'helper-missing' : 'not-started';
-  return { launch, ran };
+  const ran = existsSync(markers.ran) ? readFileSync(markers.ran, 'utf8') : undefined;
+  const exit = existsSync(markers.exit) ? readFileSync(markers.exit, 'utf8') : undefined;
+  const helper = existsSync(markers.helper), ready = existsSync(markers.ready);
+  const launch = ready ? 'started' : ran && exit === '127' && !helper ? 'helper-missing' : 'not-started';
+  return {
+    launch, ranCopy: ran,
+    words: { ran: yes(ran !== undefined), exit: exit === undefined ? 'absent' : exit === '127' ? '127' : 'other', helper: yes(helper), ready: yes(ready), spawnExit: spawned.code },
+  };
 }
 
 async function runCase(c, ctx) {
@@ -328,15 +340,15 @@ async function runCase(c, ctx) {
   const others = [...CASES.filter(o => o.name !== c.name).map(o => o.name), ...SEEDED];
   const unrelatedNeedsPickup = others.some(name => resolvesOn(name, accountPathNow) && !resolvesOn(name, servicePathBefore));
   const rowAfter = await until(() => connectorRow(ctx.space, c.name), row => row !== rowBefore, 20_000);
-  const { launch, ran } = await launchWord(c, ctx.space, ctx.instance);
-  const pin = !ran ? 'absent' : c.pinnedAtBoot ? (ran === 'declared' ? 'same' : 'changed') : 'changed';
+  const { launch, ranCopy, words } = await launchWord(c, ctx.space, ctx.instance);
+  const pin = !ranCopy ? 'absent' : c.pinnedAtBoot ? (ranCopy === 'declared' ? 'same' : 'changed') : 'changed';
   if (!c.leaveProgram) removeProgram(c, account);
   return {
     id: c.id, route: c.route, evidence: 'component', ...(c.route === 'in-app-install' ? { installer: 'stand-in' } : {}),
     folderOnServicePath: yes(folderOnServicePath), folderOnAccountPath: yes(folderOnAccountPath),
     selectedNeedsPickup: yes(selectedNeedsPickup), unrelatedNeedsPickup: yes(unrelatedNeedsPickup), serviceRefresh,
     restarted: yes(daemonAfter !== daemonBefore), unitPathChanged: yes(servicePathAfter !== servicePathBefore),
-    rowBefore, rowAfter, pin, launch, seat: c.idle ? 'none' : seatWord(ctx.seat),
+    rowBefore, rowAfter, pin, launch, ...words, seat: c.idle ? 'none' : seatWord(ctx.seat),
   };
 }
 
