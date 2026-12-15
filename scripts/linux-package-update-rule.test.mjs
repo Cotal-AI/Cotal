@@ -6,7 +6,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../desktop/src-tauri/installers/linux-update/49-cotal-package-update.rules', import.meta.url), 'utf8');
-const Result = { YES: 'yes', AUTH_ADMIN_KEEP: 'auth_admin_keep' };
+const Result = { YES: 'yes', AUTH_ADMIN: 'auth_admin', AUTH_ADMIN_KEEP: 'auth_admin_keep' };
 const rules = [];
 vm.runInNewContext(source, { polkit: { Result, addRule: rule => rules.push(rule) } });
 
@@ -24,9 +24,13 @@ const unit = mode => `cotal-package-update@${mode}.service`;
 const cases = JSON.parse(readFileSync(new URL('../desktop/src-tauri/installers/linux-update/test/result-cases.json', import.meta.url), 'utf8'));
 const administrator = cases.administratorUnits;
 const expected = Object.fromEntries(['check', 'install', 'enable', 'disable', 'admin-install']
-  .map(mode => [mode, administrator.includes(mode) ? Result.AUTH_ADMIN_KEEP : Result.YES]));
+  .map(mode => [mode, administrator.includes(mode) ? Result.AUTH_ADMIN : Result.YES]));
 
 test('the rule file adds one rule', () => assert.equal(rules.length, 1));
+
+test('the rule file answers no administrator or self authentication that is kept', () => {
+  assert.doesNotMatch(source, /_KEEP\b/);
+});
 
 test('the administrator units are the install while automatic installs are off and both directions of the switch', () => {
   assert.deepEqual([...administrator].sort(), ['admin-install', 'disable', 'enable']);
