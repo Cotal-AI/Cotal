@@ -14,6 +14,8 @@ const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom:
 const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered', releasedAfterTarget: true, seatProcessAtReply: 'alive', windowSeconds: 10 };
 const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
 const line = (lines, part) => lines.find(text => text.startsWith(`(${part}) `));
+// A reason is matched as written: words such as N+1 carry regular-expression characters.
+const failing = reason => new RegExp(`: FAIL \\(${reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)$`);
 
 test('the timer route with every part holding passes each part on its own line', () => {
   const lines = gradeReceipt(timer());
@@ -59,7 +61,7 @@ test('a target first read at the final sample is one observation and proves no s
 test('the versions part needs the target package and a matching install record', () => {
   for (const [field, value, reason] of [['packageAfter', 'N', 'package after: N'], ['receiptTo', 'other', 'receipt to: other'],
     ['receiptPhase', 'failed', 'receipt phase: failed'], ['applied', 'different', 'applied record: different']]) {
-    assert.match(line(gradeReceipt(timer({ install: { ...installed, [field]: value } })), 'b'), new RegExp(`: FAIL \\(${reason}\\)$`), field);
+    assert.match(line(gradeReceipt(timer({ install: { ...installed, [field]: value } })), 'b'), failing(reason), field);
   }
 });
 
@@ -73,7 +75,7 @@ test('an unread or missing seat inventory fails continuity by its own word', () 
 test('the queued message counts exactly one reply after the install, none before, from the same lifecycle, and the seat answers a later turn', () => {
   for (const [change, reason] of [[{ replies: 0 }, 'queued replies: 0'], [{ replies: 2 }, 'queued replies: 2'],
     [{ beforeInstall: 1 }, 'queued reply before install: 1'], [{ lifecycle: 'other' }, 'queued lifecycle: other'], [{ later: 'no-answer' }, 'later turn: no-answer']]) {
-    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
   }
 });
 
@@ -181,7 +183,7 @@ test('the administrator unit started with no polkit agent is refused and install
   assert.equal(noAgentLine(gradeReceipt(app())), '(a2) administrator install with no polkit agent: refused, installs 0: PASS');
   for (const [change, reason] of [[{ adminInstall: 'started' }, 'started'], [{ packageAfter: 'N+1' }, 'package after: N+1'], [{ adminInstall: 'unread' }, 'unread']]) {
     const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
-    assert.match(noAgentLine(lines), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+    assert.match(noAgentLine(lines), failing(reason), reason);
   }
 });
 
@@ -189,7 +191,7 @@ test('turning automatic updates off with no polkit agent is refused and leaves t
   assert.equal(switchLine(gradeReceipt(app())), '(a3) turning automatic updates off with no polkit agent: refused, setting unchanged: PASS');
   for (const [change, reason] of [[{ disable: 'started' }, 'started'], [{ automaticOff: 'changed' }, 'setting changed']]) {
     const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
-    assert.match(switchLine(lines), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+    assert.match(switchLine(lines), failing(reason), reason);
   }
 });
 
@@ -197,7 +199,7 @@ test('the queued message counts only when it is released after both reached the 
   assert.ok(gradeReceipt(timer()).includes('queued message: released after both reached the target; duplicates counted for 10 s'));
   for (const [change, reason] of [[{ releasedAfterTarget: false }, 'released before both reached the target'],
     [{ seatProcessAtReply: 'gone' }, 'seat process gone at the reply']]) {
-    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), new RegExp(`: FAIL \\(${reason}\\)$`), reason);
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
   }
 });
 
