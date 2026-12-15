@@ -46,6 +46,10 @@ on:
         description: 'Run the Mac case where the preference read fails once at the check that finds the update, window closed (about 45 minutes, dispatch only)'
         type: boolean
         default: false
+      linux_package_update:
+        description: 'Update an installed Linux .deb from N to N+1 through its system worker, with a running service, Manager and seat (dispatch only)'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -105,7 +109,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     # The render suite grows with every case. At 1,018 cases it took 35 to 41 minutes on a hosted runner,
     # and the two steps after it take about 5 more. At 45 the job was cancelled in the Rule 0 step with
@@ -138,6 +142,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   control-feedback:
+    if: '!inputs.linux_package_update'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -152,7 +157,7 @@ jobs:
       - run: pnpm --dir desktop build
       - run: pnpm --dir desktop test:control-feedback
   native-build:
-    if: '!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -613,7 +618,7 @@ jobs:
   # and needs no package; the proofs that read the built app stay in the native build. Nothing here is signed, holds a
   # secret or writes, and the mac-stage job waits for every one of them before it stages an installer.
   mac-proofs:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -707,7 +712,7 @@ jobs:
   # runs the proofs that read the staged runtime. Every other linux job is a proof or the stage job, and the stage job
   # uploads the release installers only when all of them have passed, as the last step of the one job did.
   linux-package:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -777,7 +782,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   linux-daemon:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -801,7 +806,7 @@ jobs:
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
   linux-systemd-installed:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -836,7 +841,7 @@ jobs:
           export PATH="$system_node:$PATH"
           TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
   linux-systemd-hosted:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -889,7 +894,7 @@ jobs:
       - name: Agent apps through the desktop bridge
         run: pnpm smoke:daemon-desktop-agent-apps
   linux-desktop-unit:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -910,7 +915,7 @@ jobs:
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
   linux-rpm-files:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -943,7 +948,7 @@ jobs:
           FEDORA
   linux-deb:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1009,7 +1014,7 @@ jobs:
           retention-days: 7
   linux-rpm-command:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1202,6 +1207,137 @@ jobs:
             ${{ runner.temp }}/win-updater-build/build-result.json
             ${{ runner.temp }}/win-updater-result/
           if-no-files-found: error
+          retention-days: 7
+  # The Linux package update proof, by dispatch only. N and N+1 are the same source built twice, the second stamped one
+  # patch version higher, both pointing at a loopback repository signed by a key made here and dropped before upload.
+  package-update-build:
+    if: github.event_name == 'workflow_dispatch' && inputs.linux_package_update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      source: ${{ steps.versions.outputs.source }}
+      target: ${{ steps.versions.outputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Linux webview, tray and repository build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev apt-utils gnupg
+      - run: pnpm install --frozen-lockfile
+      - name: Choose N and N+1
+        id: versions
+        run: |
+          set -euo pipefail
+          source=$(node -p "require('./bin/package.json').version")
+          [[ $source =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "target=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))" >> "$GITHUB_OUTPUT"
+      - name: Make the repository key for this run
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/proof-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --passphrase '' --quick-generate-key 'Cotal Proof Repository <proof@example.invalid>' rsa3072 sign 2d
+          fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" && !seen++ { print $10 }')
+          gpg --batch --armor --export "$fingerprint" > "$RUNNER_TEMP/proof-key.asc"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
+      - name: Build N and N+1 packages for the loopback repository
+        env:
+          SOURCE: ${{ steps.versions.outputs.source }}
+          TARGET: ${{ steps.versions.outputs.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proof/packages"
+          config=$(node desktop/scripts/prepare-linux-repository.mjs http://127.0.0.1:18395 "$RUNNER_TEMP/proof-key.asc")
+          for version in "$SOURCE" "$TARGET"; do
+            if [[ $version == "$TARGET" ]]; then
+              pnpm exec node scripts/linux-package-update-version.mjs "$TARGET"
+              rm -rf desktop/src-tauri/runtime desktop/src-tauri/binaries/cotal-node-*
+            fi
+            pnpm --workspace-concurrency=1 --filter cotal-ai... build
+            pnpm --filter @cotal-ai/seat build:native
+            pnpm --filter cotal-ai seeded-connectors
+            pnpm --dir desktop prepare:runtime
+            pnpm --dir desktop exec tauri build --bundles deb --config "$config"
+            cp "desktop/src-tauri/target/release/bundle/deb/Cotal_${version}_amd64.deb" "$RUNNER_TEMP/proof/packages/"
+          done
+      - name: Sign the loopback repository holding N+1, then drop the key
+        env:
+          TARGET: ${{ steps.versions.outputs.target }}
+        run: |
+          set -euo pipefail
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/proof/repository" "$RUNNER_TEMP/proof/packages/Cotal_${TARGET}_amd64.deb"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-update-inputs
+          path: ${{ runner.temp }}/proof/
+          if-no-files-found: error
+          retention-days: 3
+  package-update-proof:
+    needs: [package-update-build]
+    if: github.event_name == 'workflow_dispatch' && inputs.linux_package_update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [timer, cli, app]
+    env:
+      COTAL_TELEMETRY: 'off'
+      PROOF_ROUTE: ${{ matrix.route }}
+      PROOF_SOURCE: ${{ needs.package-update-build.outputs.source }}
+      PROOF_TARGET: ${{ needs.package-update-build.outputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-update-inputs
+          path: ${{ runner.temp }}/proof
+      - name: Prepare the disposable user manager, package dependencies and loopback participant
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          dependencies=$(dpkg-deb -f "$RUNNER_TEMP/proof/packages/Cotal_${PROOF_SOURCE}_amd64.deb" Depends)
+          if [[ -n "$dependencies" ]]; then sudo env DO_NOT_TRACK=1 COTAL_TELEMETRY=off apt-get -qy satisfy "$dependencies"; fi
+          mkdir -p "$RUNNER_TEMP/nats" && cd "$RUNNER_TEMP/nats"
+          archive=nats-server-v2.14.0-linux-amd64
+          curl -fsSLO --retry 3 "https://github.com/nats-io/nats-server/releases/download/v2.14.0/$archive.tar.gz"
+          curl -fsSLO --retry 3 https://github.com/nats-io/nats-server/releases/download/v2.14.0/SHA256SUMS
+          awk -v file="$archive.tar.gz" '$2 == file' SHA256SUMS > nats.sha256
+          test -s nats.sha256
+          sha256sum -c nats.sha256
+          tar -xzf "$archive.tar.gz"
+          echo "$PWD/$archive" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          pnpm install --frozen-lockfile --child-concurrency=2
+          pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
+      - name: Move N to N+1 through the system worker and read the uptake
+        run: node --import tsx scripts/linux-package-update-proof.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: package-update-proof-${{ matrix.route }}
+          path: ${{ runner.temp }}/package-update-evidence/
+          if-no-files-found: warn
           retention-days: 7
   # Each platform's installers attach as soon as its build stages them, so a slow macOS notarization
   # never holds back Windows and Linux. When every build has ended, any platform without installers fails
