@@ -1,14 +1,18 @@
 /** Keep the latest completed ownership observation for this window. A failed or superseded read
  * cannot replace the warning it shows, and daemon status replies never supply it. Only the current
  * read publishes, after it is no longer pending: `changed` when the warning flips, then `settled`.
- * An inspection is the same read without `settled`, so a person's check starts nothing by itself. */
-export function desktopOwnershipReader(read: () => Promise<Record<string, unknown>>, changed: () => void, settled: () => void = () => {}) {
+ * An inspection is the same read without `settled`, so a person's check starts nothing by itself. `valid` runs for every current
+ * read that answers this copy, no record or another copy, also when the warning does not flip. */
+export function desktopOwnershipReader(read: () => Promise<Record<string, unknown>>, changed: () => void, settled: () => void = () => {},
+  valid: () => void = () => {}) {
   let generation = 0;
   let anotherInstallation: boolean | undefined;
   /** How the latest current read ended: this copy runs the service (an explicit same-installation or
    *  not-recorded answer), another copy does, or the read failed or answered something unreadable. */
   let outcome: "confirmed" | "other" | "unknown" | undefined;
   let pending = false;
+  /** The read that is out, so a person's check can wait on it rather than send another. */
+  let inFlight: Promise<void> | undefined;
   let retried = false;
   async function refresh(observeOnly = false): Promise<void> {
     const current = ++generation;
@@ -28,6 +32,7 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
       if (current === generation) {
         pending = false;
         if (flipped) changed();
+        if (answered && outcome !== "unknown") valid();
         if (answered && !observeOnly) settled();
       }
     }
@@ -36,13 +41,23 @@ export function desktopOwnershipReader(read: () => Promise<Record<string, unknow
    *  reads once more, and not again until a read answers. */
   function confirmed(retry: boolean): boolean {
     if (pending) return false;
-    if (outcome === "unknown" && retry && !retried) { retried = true; void refresh(); }
+    if (outcome === "unknown" && retry && !retried) { retried = true; void start(); }
     return outcome === "confirmed";
   }
-  return Object.assign(() => refresh(), {
+  function start(observeOnly = false): Promise<void> {
+    const run = refresh(observeOnly);
+    inFlight = run;
+    return run;
+  }
+  /** Wait until no read is out, without starting one: the read out now, and any newer one started meanwhile. */
+  async function latest(): Promise<void> {
+    while (pending && inFlight) await inFlight;
+  }
+  return Object.assign(() => start(), {
     anotherInstallation: () => anotherInstallation, confirmed, pending: () => pending,
     /** Read ownership to show what is true now, without the follow-up a settled answer starts. */
-    inspect: () => refresh(true),
+    inspect: () => start(true),
+    latest,
     /** Whether the latest finished read was failed or unreadable. */
     unknown: () => !pending && outcome === "unknown",
   });
