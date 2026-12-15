@@ -1,4 +1,3 @@
-import type { ExecutionConnector } from "./execution-connector.js";
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
 import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type OnceStopper, type TurnAcceptance } from "./turn-relay.js";
 import { createHash } from "node:crypto";
@@ -1722,9 +1721,7 @@ export class Manager {
     return this.sessionRecovery.readManagedSessionState(a);
   }
 
-  protected retainedSessionId(entry: ManagerResumeAgent, connector: ExecutionConnector): string | undefined {
-    return this.sessionRecovery.retainedSessionId(entry, connector);
-  }
+  protected retainedSessionId(...args: Parameters<SessionRecovery["retainedSessionId"]>): ReturnType<SessionRecovery["retainedSessionId"]> { return this.sessionRecovery.retainedSessionId(...args); }
 
   protected forkProvenance(a: ManagedAgent): ForkProvenance | undefined {
     return this.sessionRecovery.forkProvenance(a);

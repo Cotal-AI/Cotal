@@ -167,6 +167,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
 
 /** Resuming a preserved manager: the bound inventory, validating each retained seat's authority, relaunching or adopting it, and the commit and finalize doors. */
 export class PreservedResume {
+  private preservationExitProved = false;
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PreservedResumeDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "harnessResolution" | "namesCapacity" | "preservation">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
@@ -644,6 +645,9 @@ export class PreservedResume {
         const refusal = await this.reapOrphanedResumeSeat(principal, reference);
         if (refusal) return { ok: false, agents: [], error: refusal };
       }
+      // Exit proof for pre-continuation store copies derives only from the preservation cut
+      // (`commitPreservation`'s `awaitHandleExit`, gated by `--resume-attempt` + post-orphan-reap).
+      this.preservationExitProved = Boolean(this.config.resumeAttemptId);
       const agents: ManagerResumeResult["agents"] = [...heldReplies];
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
@@ -659,6 +663,7 @@ export class PreservedResume {
       const byName = new Map(agents.map((row) => [row.name, row]));
       return { ok: true, agents: original.map(({ name }) => byName.get(name)!) };
     } finally {
+      this.preservationExitProved = false;
       for (const name of batchReservations) {
         this.namesCapacity.release(name);
       }
@@ -994,12 +999,9 @@ export class PreservedResume {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if ("refusal" in harness) return { ok: false, error: harness.refusal };
-      let retainedSession: string | undefined;
-      try {
-        retainedSession = this.retainedSessionId(entry, connector);
-      } catch (error) {
-        return { ok: false, error: rejectionText(error) };
-      }
+      const session = await this.resolveRetainedSession(entry, connector, preflightOnly, harness.binaries?.[connector.name]);
+      if ("error" in session) return { ok: false, error: session.error };
+      const retainedSession = session.sessionId;
       if (entry.launch.forkSource && !retainedSession && !connector.supportsResume)
         return { ok: false, error: `${connector.name} connector does not support session fork (resume)` };
       if (retainedSession && !connector.supportsSessionContinuation)
@@ -1102,6 +1104,32 @@ export class PreservedResume {
       }
     } finally {
       release();
+    }
+  }
+
+  private async resolveRetainedSession(
+    entry: ManagerResumeAgent,
+    connector: ExecutionConnector,
+    preflightOnly: boolean,
+    resolvedBinary?: string,
+  ): Promise<{ sessionId?: string } | { error: string }> {
+    if (preflightOnly && connector.name === "opencode" && !entry.launch.sessionId && !entry.launch.sessionStatePath) {
+      return {};
+    }
+    try {
+      const resolved = await this.retainedSessionId(entry, connector, {
+        exitProved: this.preservationExitProved,
+        ...(resolvedBinary !== undefined ? { resolvedBinary } : {}),
+      });
+      if (resolved.kind === "bound") return { sessionId: resolved.sessionId };
+      if (resolved.kind === "no-binding") {
+        return {
+          error: `the earlier conversation of retained ${connector.name} agent ${entry.name} could not be identified (${resolved.cause}); the agent was not resumed`,
+        };
+      }
+      return {};
+    } catch (error) {
+      return { error: rejectionText(error) };
     }
   }
 
