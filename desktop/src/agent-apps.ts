@@ -349,10 +349,10 @@ export class AgentApps {
           const owed = this.pendingInstall;
           if (owed) owed.reason = reason;
           // The latest reason replaces an earlier wait or an ordinary success; an owner, an error or an unknown outcome stays.
-          if (this.notice !== "other") {
-            this.say(owed ? installedMessage(owed.title, { serviceRefresh: { state: "pending", reason } }, !!owed.signedIn) : generalWait(reason), "wait");
-          }
+          if (this.notice !== "other") this.say(this.pendingNotice(reason), "wait");
         }
+        // The read that settles an unknown outcome asks for no pickup, so the wait the service owes comes back as this list leaves it.
+        if (observeOnly && this.servicePending) this.say(this.pendingNotice(this.waitingForAgents ? "agents-running" : "unconfirmed"), "wait");
       } catch (error) {
         if (!backgroundRead?.superseded && (refresh || this.actionsStarted === sentAfter)) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
       }
@@ -364,6 +364,12 @@ export class AgentApps {
     });
     if (refresh) this.host.changed();
     return this.loading;
+  }
+
+  /** The service's wait in the notice's words: the install still associated with it, signed in or not, or the general wait. */
+  private pendingNotice(reason: "agents-running" | "unconfirmed"): string {
+    const owed = this.pendingInstall;
+    return owed ? installedMessage(owed.title, { serviceRefresh: { state: "pending", reason } }, !!owed.signedIn) : generalWait(reason);
   }
 
   /** A sign-in notice needs the app still signed in; an install notice needs it still installed. */
