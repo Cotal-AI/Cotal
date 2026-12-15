@@ -94,7 +94,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, decide, install_mode, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, decide, install_mode, prompts, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -254,6 +254,19 @@ mod tests {
             let automatic = row["automatic"].as_bool().expect("automatic");
             assert_eq!(Some(install_mode(automatic)), row["mode"].as_str(), "automatic {automatic}");
         }
+    }
+
+    /// Only a start that needs an administrator may show the session's prompt; with no agent it is refused and installs
+    /// nothing. Every other start keeps refusing to ask.
+    #[test]
+    fn only_the_administrator_units_may_prompt() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        let administrator: Vec<&str> = doc["administratorUnits"].as_array().expect("administratorUnits").iter()
+            .map(|mode| mode.as_str().expect("a mode")).collect();
+        for mode in ["check", "install", "enable", "disable", "admin-install"] {
+            assert_eq!(prompts(mode), administrator.contains(&mode), "{mode}");
+        }
+        assert!(!prompts("scheduled"), "the timer's unit never prompts");
     }
 }
 

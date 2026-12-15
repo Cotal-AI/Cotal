@@ -20,16 +20,17 @@ function answer(unit, { local = true, active = true, verb = 'start', id = 'org.f
 }
 
 const unit = mode => `cotal-package-update@${mode}.service`;
-// What a local active user gets per unit. Making @enable need an administrator is this one row.
-const expected = {
-  check: Result.YES,
-  install: Result.YES,
-  enable: Result.YES,
-  disable: Result.YES,
-  'admin-install': Result.AUTH_ADMIN_KEEP,
-};
+// The units that need an administrator, shared with the window, which lets only these prompt.
+const cases = JSON.parse(readFileSync(new URL('../desktop/src-tauri/installers/linux-update/test/result-cases.json', import.meta.url), 'utf8'));
+const administrator = cases.administratorUnits;
+const expected = Object.fromEntries(['check', 'install', 'enable', 'disable', 'admin-install']
+  .map(mode => [mode, administrator.includes(mode) ? Result.AUTH_ADMIN_KEEP : Result.YES]));
 
 test('the rule file adds one rule', () => assert.equal(rules.length, 1));
+
+test('the administrator units are the install while automatic installs are off and both directions of the switch', () => {
+  assert.deepEqual([...administrator].sort(), ['admin-install', 'disable', 'enable']);
+});
 
 test('an install while automatic installs are off needs an administrator', () => {
   assert.equal(answer(unit('admin-install')), expected['admin-install']);
