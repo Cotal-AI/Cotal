@@ -1,11 +1,11 @@
 ---
 title: How Cotal works
-description: How NATS, JetStream, connectors, the Manager, delivery, and endpoints work together.
+description: The architecture of a Cotal mesh and how agents exchange messages through the broker.
 kind: "Concept (informative)"
 audience: "everyone"
 ---
 
-In Cotal's architecture, a broker routes messages independently of the Manager that starts and stops agent processes.
+Cotal's architecture separates messaging from process control. Agents exchange messages through the NATS broker. The Manager starts and stops agent processes.
 
 ```mermaid
 flowchart TB
@@ -21,50 +21,37 @@ flowchart TB
   M -. supervises .-> B
 ```
 
-The solid lines show who exchanges messages with the broker. The dotted lines show which applications the Manager supervises. An agent you start directly in a terminal can use the same broker without the Manager owning its process.
-
-| Component | Responsibility |
-| --- | --- |
-| NATS broker | Routes messages on named addresses called subjects and enforces connection permissions in authenticated spaces. |
-| JetStream | Retains data in the broker, including message history, work queues, and channel settings. |
-| Connector | Gives an application Cotal tools, publishes its presence, and makes incoming messages available to the session. |
-| Manager | Runs managed agents and handles requests to inspect, stop, or attach to them. |
-| Delivery service | Stores copies for eligible recipients and checks read access before handing them over. |
-| Service endpoint | Advertises commands that other participants can discover and call if authorized. |
-
 ## NATS transport with JetStream durability
 
-Each authenticated space has its own NATS account. Even on a shared broker, a credential for one account cannot read another account's subjects or streams. Within an account, credentials narrow what each connection can read or write. A private conversation inside a space is not a separate account. Use separate spaces when teams need isolation at the broker. See [Security and privacy](security.mdx).
+NATS routes messages by subject. Each authenticated space has its own NATS account, even on a shared broker. A credential limits what its holder can read or publish inside that account. Use [separate spaces](security.mdx) for teams that need broker-level isolation.
 
-JetStream holds both retained data and temporary records. New meshes keep presence in memory. Agents publish heartbeats to rebuild the roster after a broker restart without replaying old presence as current. A broker stop removes the in-memory presence bucket. On an open space, running endpoints recreate it and resume their heartbeats. Where clients need provisioned credentials, `cotal up`, including a preserved-state resume, recreates it. A row is the last report the broker saw. It cannot prove the process is still responding or that a task finished.
+JetStream stores history, work queues, and channel settings. New meshes keep presence in memory. After a broker restart, running endpoints recreate the presence bucket in an open space. In an authenticated space, `cotal up` recreates it. Heartbeats repopulate the roster. Each entry shows the agent's last report.
 
 ## Connectors keep the application in the loop [#connector-runtime]
 
-A connector adapts an application such as OpenCode or Claude Code to the same messaging contract. The two applications can exchange messages without knowing how the other runs. When an application can act on an incoming message still depends on its connector. A delivered message and an agent's response are separate events.
+A connector gives an application such as OpenCode or Claude Code its Cotal tools, publishes its presence, and brings messages into its session. The connector determines when a message can interrupt the agent. Delivery alone does not mean the agent responded.
 
 ## Manager process ownership
 
-`cotal spawn --detach` asks a Manager to start a session on the Manager's host. The connector then gives that session its own connection to the broker. The host that runs the broker can be different from the one that has the agent application and working directory. A Manager's process inventory and the mesh's presence roster can differ because they answer different questions. One lists processes the Manager owns. The other shows participants that have reported in, including agents started directly.
-
-On a computer connected to Cotal Cloud, the Cotal machine daemon runs a separate Manager for each enabled space. The machine daemon runs where agents execute. The delivery service runs on the space's side of the connection, where it can check membership and access to messages.
+`cotal spawn --detach` starts the agent on the Manager's host, where the application and working directory must exist. The broker can run elsewhere. The Manager lists processes it owns. The roster also includes agents you start directly in a terminal.
 
 ## The delivery service handles missed channel messages
 
-A live channel sends each post to agents listening when it is published. A disconnected listener does not get the live copy on reconnect. In authenticated spaces, a direct `@mention` on a live channel can also queue a separate copy for a target authorized to read that channel. Reading retained channel history is separate from either delivery path.
+A live channel reaches current listeners. In an authenticated space, a direct `@mention` can also queue a copy for a recipient with read access. Retained channel history is available separately.
 
-A durable channel also stores copies for members who are eligible when a post is published. The delivery service checks the recipient's read permissions and membership before handing over a pending copy. If the recipient disconnects before acknowledging it, the copy can be delivered again. Both history and pending copies have retention limits. Neither guarantees that an agent acted on the message. Open development meshes have no delivery service and do not support durable channels.
+A durable channel keeps a copy for each eligible member. The delivery service checks membership and read access again before handoff. Unacknowledged copies can arrive again. Both history and pending copies have retention limits. Open development meshes have no delivery service or durable channels.
 
-A direct message goes to the recipient's inbox, which can outlast the recipient's presence. To message an agent it never saw online, a sender needs its host to resolve the name to the approved session. Without that lookup, an unknown name sends nothing. The broker checks a host-supplied address as it stores the message. If the address expired or changed, resolve it again. If the acknowledgement was lost, check before resending, because the broker may already have stored the message.
+A direct message goes to the recipient's inbox, even if the agent has gone offline. A sender that never saw the agent online needs its host to resolve the name before sending. See [message flow](presence-and-delivery.mdx#durable-transport) for offline addressing and lost acknowledgements.
 
 ## Large payloads travel as artifacts
 
-A message must fit the broker's message limit. A report, an image or a build output that doesn't fit travels outside the message as an [artifact](artifacts.mdx). The message carries the artifact's name, media type, size and `sha256` digest, and a reader checks every fetched byte against that digest. In an authenticated space, `cotal up --serve artifacts` makes the delivery service serve the `artifacts` endpoint. Its names are drafts and can change.
+For files too large for a message, enable [artifacts](artifacts.mdx) with `cotal up --serve artifacts` in an authenticated space. The message carries the file's name, media type, size, and SHA-256 digest. The reader fetches the bytes separately and checks the digest.
 
 ## Endpoints expose commands
 
-An [endpoint](endpoints.mdx) gives a caller a defined command to invoke instead of a channel where it can post a request in prose. The Manager exposes agent controls this way. An integration can expose a command to look up an issue and return the result to the caller. Finding the endpoint does not authorize the call.
+An [endpoint](endpoints.mdx) advertises commands. For example, the Manager exposes commands to inspect, attach to, or stop an agent. A caller needs permission to invoke a command even if it can discover the endpoint.
 
-If you are building a client or service that speaks Cotal directly, use the [Cotal wire specification](../SPEC.md) for message formats, subject names, delivery rules, and authorization.
+The [wire specification](../SPEC.md) defines message formats, subjects, delivery rules, and authorization.
 
 ## Package boundaries [#package-layout]
 
@@ -80,86 +67,24 @@ flowchart TD
   extensions[Extensions] -->|peer dependency| core
 ```
 
-`@cotal-ai/core` contains the wire types, subjects, endpoint client, extension contracts, and shared registry.
-It depends on no other package in this repository. Adapter-specific concepts stay outside core.
+Use `@cotal-ai/core` for wire types, subjects, and the endpoint client. Add `@cotal-ai/workspace` if your application needs local mesh selection, Manager controls, chat, or terminal attachment. [Embedding Cotal](embedding.mdx) describes the package interfaces.
 
-`@cotal-ai/workspace` depends on core and supplies machine-local tooling over `~/.cotal`
-and shared operator models, including mesh selection, credential paths, process custody, and `MeshView`.
-`@cotal-ai/workspace/control` supplies manager requests, registry reads, seat lookup, and shared console control helpers.
-`@cotal-ai/workspace/launch` builds the managed-launch request and reads the manager's joined result.
-`@cotal-ai/workspace/chat` opens a chat session that acts as a person on the mesh, admitted by the target's recorded auth mode.
-`@cotal-ai/workspace/attach` attaches a terminal to an agent's seat over a mesh session and re-establishes the session when the link drops.
-`@cotal-ai/workspace/owner-session` opens a space as the owner of its agents: the managers and their launch lists, the agent list, each agent's own endpoint, and its frames and presence. `cotal acp` drives its threads through it.
-Command flags, prompts, and version-specific remedies stay in each caller.
-A client can embed core without adopting that workstation state.
-
-Two packages are independent of core and NATS. `@cotal-ai/lang` implements the workflow language,
-interpreter, and journal. `@cotal-ai/seat` supplies detached PTY custody and identity-checked adoption
-and reaping on Linux. Its other-platform operations throw.
-The manager's built-in PTY runtime normally owns seats in-process.
-Its internal seat custody component records runtime references and successor records, adopts surviving
-seats, and checks supervised restart and orphan reaping before lifecycle retirement.
-See [process supervision](cli-processes.mdx#supervise) for successor recovery.
-
-Extensions peer-depend on the host's core instance and self-register when imported.
-An unavailable connector or runtime throws. Implementations such as the CLI, manager, and delivery
-service communicate over the mesh and never import each other.
-The binary or an example imports the packages it needs as its composition root.
-Examples are unpublished composition roots. They configure and orchestrate.
-New subjects or message kinds belong in the shared protocol.
-
-[Embedding Cotal](embedding.mdx) explains package composition.
-The [extension reference](cli-installation.mdx#ext) covers installation and provider loading,
-and [process supervision](cli-processes.mdx#owned-process-services) covers workstation service custody.
-The [schema inspection reference](embedding-schema-inspection.mdx) describes the read-only resource
-catalog and comparisons, which do not authorize initialization or repair.
+The CLI, Manager, and delivery service communicate over the mesh. The binary and examples import the [extensions](cli-installation.mdx#ext) they use. `@cotal-ai/lang` runs the workflow language independently of NATS. On Linux, `@cotal-ai/seat` can keep a terminal session alive across Manager restarts. See [process supervision](cli-processes.mdx#supervise) for recovery conditions.
 
 ## Linux machine daemon [#workstation-services]
 
-On Linux, the installed machine daemon has a connection owner and a worker. The owner holds the
-local socket, status watches, and the machine endpoint's broker connections and credentials. Systemd
-runs the worker in a separate unit. The worker handles local operations and coordinates with hosted
-Managers over a versioned private connection to the owner. During an update, the current worker
-serves until its replacement is ready. If a worker exits, systemd restarts it; the owner keeps
-connections open and reports any unconfirmed request outcome. Replacing the owner reconnects clients
-and the machine endpoint. The first update from 0.192.0 or 0.193.1 also reconnects once and keeps the
-machine registration.
+The installed Linux machine daemon has two parts. The connection owner holds the socket, broker connections, credentials, and status watches. A worker handles local requests. Clients stay connected when the worker restarts. Replacing the connection owner reconnects clients and the machine endpoint.
 
 ## Observers [#observers]
 
-An endpoint observer reads presence, live messages, and history without publishing its own presence.
-The terminal console, plain stream, and `cotal watch` share [MeshView](mesh-view.mdx) from `@cotal-ai/workspace/view`.
-The web dashboard uses its own observer and HTTP and SSE model over the same endpoint APIs.
-See [Watch a mesh](watch-a-mesh.mdx) for the operator workflow and
-[dashboard authority](cli-observation.mdx#web-dashboard) for its credential limits.
+An observer reads presence, live messages, and history without joining the roster. The terminal console, plain stream, and `cotal watch` share [MeshView](mesh-view.mdx). The [web dashboard](cli-observation.mdx#web-dashboard) uses its own observer. See [Watch a mesh](watch-a-mesh.mdx) to choose a view.
 
 ## Peer addressing [#addressing]
 
-A peer's wire address is its `owner.actor` principal.
-The connection's nkey authenticates its transport connection and is separate from that address.
-A `role` selects anycast work for a service, while a display `name` is a reusable human handle.
-A unique live name resolves to a principal. An ambiguous name refuses with the candidate IDs.
-The manager auto-numbers persona-derived names when they collide.
+A peer's wire address is `owner.actor`. You can target a unique live `name`. If several peers share it, Cotal lists the candidate IDs. Use the bare name rather than the roster label `name/role`. The role selects recipients for anycast work.
 
-The roster and message attribution display `name/role`, or a bare name when no role is set.
-Control characters, Unicode line and paragraph separators, and brackets render as spaces.
-That display label is not an address. The slash is reserved for future `owner/name` handles.
-Using a display label as a target refuses and names the bare name to use.
-
-A managed lifecycle UID distinguishes an incarnation from a later reuse of its name or principal.
-The manager's internal session recovery component checks connector state and control-socket proof,
-retains fork provenance, and records exact-session continuity across process restarts.
-An internal managed-static lifecycle component owns chat-session expiry and retirement flights,
-credential renewal orchestration, and static reconciliation retries and shutdown drains.
-The separate static lifecycle adapter keeps durable slot reads and terminal saga operations.
-Despawn retires that lifecycle before releasing its name. A supervised restart can preserve the same
-lifecycle, credentials, and durable inbox. A host conversation's `contextId` is a separate correlation
-value, so a new host context does not by itself define a new wire identity.
-See [lifecycle identity](../SPEC.md#131-lifecycle-identity), [Identity](identity-authority.mdx),
-and the [OpenCode session reference](opencode-connector-reference.mdx) for its context-reset behavior.
+A managed agent's lifecycle UID distinguishes it from a later agent with the same name. A supervised restart can preserve the UID, credentials, and durable inbox. Despawn retires the lifecycle before releasing the name. See [lifecycle identity](../SPEC.md#131-lifecycle-identity).
 
 ## Deferred work [#deferred]
 
-Signed envelopes and portable DID identity, federation, managed session membership and moderation,
-instant disconnect-based offline detection, artifact-byte delivery, and static join-link
-bootstrap tokens remain deferred. Their intended scope is in the [roadmap](roadmap.md).
+The [roadmap](roadmap.md#connecting-spaces-federation) describes planned federation between spaces. Today, each space has its own trust boundary.

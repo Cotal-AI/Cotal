@@ -7,22 +7,16 @@ audience: "operators"
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-Inspect agents, messages, and channels from a terminal.
-First [start a mesh](run-a-mesh.mdx). Use [Watch a mesh](watch-a-mesh.mdx) to compare the terminal and browser displays.
+Use the console to inspect a [running mesh](run-a-mesh.mdx) or control its managed agents.
 
 ## Open the console [#terminal-console]
 
 ```bash
-cotal console --space main       # the TUI for one space
-cotal console --plain            # the passive line stream with plain formatting
-cotal console                    # no --space on an open mesh → the admin overview first
+cotal console --space main
 ```
 
-The interactive console requires a terminal on both stdin and stdout.
-Piping or redirecting either stream, or passing `--plain` or `--no-input`, selects the timestamped line stream.
-The line stream does not accept console commands.
-The stream contains presence changes and chat messages, without the console's signal tiles.
-Press Ctrl-C to stop the stream. The broker keeps running and the console reports no outage.
+Replace `main` with your space name. The interactive console needs a terminal for both input and output.
+For a timestamped stream of presence changes and messages, add `--plain`. Redirecting or piping either stream, or passing `--no-input`, also opens the line stream. It accepts no console commands. Press Ctrl-C to leave without stopping the mesh.
 
 ![Cotal console in workbench with six agents, channel tabs, and a live feed showing the reviewer waiting for approval](../assets/console-tui.webp)
 
@@ -35,154 +29,68 @@ Press Ctrl-C to stop the stream. The broker keeps running and the console report
 
 ### Select a space
 
-In the interactive console on an open mesh, omit `--space` to open the admin overview.
-It lists spaces found through the server's `CHAT_*` streams and presence buckets, with agent, channel, and message counts.
-The agent count excludes endpoints such as the manager.
-The channel count includes configured channels and channels with retained posts. It excludes agent event channels.
-Select a space to open its console. Press `b` or choose `spaces` in the command palette to return to the overview.
-Press `q` from the overview to return to the shell, even if you left a space while it was still connecting.
-Use `--space X` to skip the picker. An authenticated connection opens its selected space directly.
-The palette offers `spaces` only when you opened the space from the overview.
-This scopes the view; one broker can host several accounts and spaces.
-
-<Callout type="warn" title="The console includes operator controls">
-
-Observation does not change the mesh, but authorized console actions can stop agents or delete data.
-In the overview, `D` deletes the selected space after you type its name.
-In an agent roster, `D` opens the agent stop confirmation instead.
-
-</Callout>
-
-For a static-auth space registered on this host, space deletion uses a teardown credential minted from that space's trust material.
-It includes the space's current resume-transfer buckets.
-Other space deletions use the console's connection, either open or supplied with `--creds`.
+On an open mesh, omit `--space` in an interactive terminal to see the space overview. Select a space and press Enter. Press `b` to return from its main view or `q` to quit. Authenticated connections open the resolved space directly.
 
 ### Inspect activity
 
-The console has a roster, live feed, channel tabs, signal tiles, and optional views.
-The `all` tab shows the aggregate feed. A tab labeled `#<channel>` shows posts on that channel only, including `#all` if the space has a channel named `all`.
+Use the left and right arrows to change panes. Use `j` and `k` to select an agent or scroll the feed. In the feed, use `J` and `K` to select a message. Press Enter for details or `?` for shortcuts.
 
 | Key | Action |
 | --- | --- |
-| `1`–`9`, `[` and `]` | Select a channel tab. |
-| `n` | Show agents that are blocked or waiting in the NEEDS-YOU view. |
-| `d` | Open direct-message summaries and threads. Chat-only credentials show `DMs hidden`. |
-| `t`, then `v` or `1`–`3` | Open topology as a swimlane, heat matrix, or ring map. |
+| `1` to `9`, `[` and `]` | Select a channel tab. `all` is the aggregate feed, and `#all` is a channel if one exists. |
+| `n` | Open Needs You for waiting agents. |
+| `d` | Open direct-message threads if your observer can see them. |
+| `t`, then `v` or `1` to `3` | Open topology and switch between sequence, matrix, and map. |
 | `/` | Search or filter the feed. |
-| `Ctrl-P` | Open the modal command palette. |
-| Arrows, `h`, or `l` | Move focus and select a detail card. |
-| `?`, `b`, or `q` | Open help, return to the overview, or quit. |
+| Ctrl-P | Open the command palette. |
+| `q` | Quit, even if the broker is disconnected. |
 
-When help does not fit, use the up and down arrows to scroll one row at a time, or Page Up and Page Down to move a page at a time. Press `?` or Esc to close help.
-Press `q` to quit even if the broker is disconnected.
-
-In the main view, Needs You fills terminals narrower than 100 columns. `Ctrl-P` opens the command palette over it, and `Esc` dismisses the palette without closing Needs You.
-
-The roster and DM list sit beside content on wide terminals and above it below 80 columns.
-An agent suggestion whose name is only whitespace shows that agent's id.
-Enter opens a selected agent or message detail card. A short terminal clips the bottom; enlarge the terminal or press a key to close it.
-Selections stay within the current rows when lists shrink or empty. The topology swimlane follows traffic at the final row; moving up pauses it.
-
-Topology includes broker-reported channel membership when the delivery daemon serves it.
-Its header marks that feed as `live`, `stale`, `traffic-only`, or `unreadable`.
+Check the [membership indicator](mesh-view.mdx#membership-feed) before relying on the topology graph. For tool calls and payloads, see the [console reference](cli-observation.mdx#console).
 
 ![Topology heat matrix showing live traffic between agents and channels alongside a message preview](../assets/console-topology.webp)
 
 ### Use operator actions
 
-Console control uses the same per-action authority as `cotal stop`, `cotal ps`, and
-`cotal spawn --detach`.
-The observer connection itself carries no control authority.
-Each action resolves the mesh and obtains a one-use caller through a minted credential,
-an open connection, or a user-auth bearer.
-It retains no caller between actions.
+<Callout type="warn" title="Check the target before confirming">
 
-The `canControl` permission is separate from `canWrite`, which permits chat.
-An explicit raw `--creds` file cannot provide the control caller.
-A broker, manager, or login refusal appears on the status line.
+In the space overview, `D` deletes the selected space's data after you type its name and press Enter. In the roster, `D` opens the agent stop confirmation. Check the selected agent, then press `y` for a graceful stop or `f` to force-kill it. Press Esc to cancel.
 
-Available controls include:
+</Callout>
 
-| Action | Result |
+The console uses [CLI control authority](cli-agent-control.mdx#control-credentials) separately for each action. If the status line says `no control path`, use a registered mesh without a raw `--creds` file and make sure you have the required grant. The permission to post messages is separate.
+
+Press Ctrl-P and enter a command:
+
+| Command | Result |
 | --- | --- |
-| `D` on an agent | Confirm with `y` for graceful stop or `f` for force-kill. The confirmation and the stopping and stopped notices show the agent's id when its name is missing or only whitespace. |
-| `spawn <persona> [name]` | Launch an agent and wait for it to join, as `cotal spawn --detach` does. |
-| `status <agent>` | Inspect that agent's manager status. |
-| `ps` | Inspect managed agents. |
-| `purge` | Purge the space's chat history after you type its name to confirm. The console that ran the purge clears those chat rows from its feed. |
-| `delchan <channel>` | Delete one channel after you type its name to confirm. Wildcards are refused. |
+| `ps` or `status <agent>` | Check the Manager's inventory or one agent's status. |
+| `spawn <persona> [name]` | Launch an agent and wait for it to join. |
+| `purge` | Remove the space's retained channel history. Type the space name and press Enter. |
+| `delchan <channel>` | Remove one channel's history and registry entry. Type its name and press Enter. Wildcards are refused. |
 
-Channel deletion uses core's `clearChannel`, which purges matching history and removes the registry
-entry. The console removes that channel's posts from its feed and keeps posts from other channels.
-The action acquires a one-use `channel-purger` credential on a static mesh,
-a `channel-purger` view on a user-auth mesh, or an open connection.
-It does not call a manager.
-
-With several managers, agent stop, `status`, and attach target the manager that hosts the seat.
-On static-auth and open meshes, `ps` combines their rows.
-A silent manager keeps its last-known rows and is named as silent.
-A manager that returns an error is named, and its old rows are withheld.
-`:spawn` and `purge` use the class queue, as their CLI commands do without `--on`.
-`ps` and the spawn notice show an agent's id when that agent's name is missing or only whitespace.
+If the space has several managers and you need to choose one for a launch, use the [CLI manager selector](cli-agent-control.mdx#manager-routing).
 
 ### Launch from the palette
 
-Open Ctrl-P and choose **Spawn agent**. Search for `spawn` or `new agent` to find it.
-Choose an application, persona, model, name, and optional first request, then choose **Launch agent**.
-Empty application, model, and name fields keep native CLI defaults.
-Events are off by default in the form; a space requiring events refuses that explicit opt-out.
-The form uses `spawn --detach` and reports its joined receipt or failure. A receipt name that is missing or only whitespace is shown as the agent's id. Inspect an unconfirmed outcome before launching again.
-Use the roster's attach action where supported. Esc returns to the palette.
-
-The modal palette replaces the `:` shortcut. Complete typed commands remain supported.
-Command words are case-insensitive. The console keeps the case of names and message text as typed.
-`dm` and `call` list agents and endpoints; `attach` and `status` list manager seats, including those missing from presence.
-`msg` and `delchan` list channels, while `ask` lists advertised roles.
-Use arrows and Enter to choose, then enter message text. Tab completes `@agent` and `#channel` tokens.
-A typed `msg #channel` without message text shows usage and sends nothing.
-Empty results and manager read failures remain visible. A `read-only` or `no control path` action reports its refusal when selected.
+1. Press Ctrl-P and choose **Spawn agent**. Search for `spawn` or `new agent`.
+2. Choose a persona. Leave **Application**, **Model**, or **Name** blank to use the [CLI defaults](cli-agents-reference.mdx#spawn). Add an **Initial request** if needed.
+3. Turn on **Events** if the space requires events or you want the agent to publish them. The form defaults to off, and a space requiring events refuses that setting.
+4. Choose **Launch agent** and wait for the joined receipt. If the outcome is unconfirmed, check the roster and `ps` before launching again.
 
 ### Attach to an agent
 
-Press `a` on a roster agent, or run `attach <agent>`.
-The console pauses its display and runs `cotal attach` in the same terminal.
-The observer continues in the background.
+Select a managed agent in the roster and press `a`, or enter `attach <agent>` in the palette. Attach needs control permission and a `pty` seat. On a static-auth mesh it also requires the local signing seed at the resolved root.
 
-Press `Ctrl-]`, or the configured `COTAL_DETACH_KEY`, to return to the console.
-The status line reports whether you detached, the seat ended, or attach was refused.
-An invalid detach key is refused before the console hands over the terminal.
-
-Attach uses the same one-use, holder-bound mesh session, reconnect behavior, and end reasons as the CLI.
-It requires `canControl` and a `pty` seat.
-Static authentication requires the space's local signing seed to redeem the session grant.
-An open mesh attaches without minting a credential.
-User authentication redeems the session through the identity plane's session-bearer exchange.
+Press Ctrl-] to detach and return to the console. If you set [`COTAL_DETACH_KEY` or `detach-key`](config-reference.mdx#preferences), use that key instead. An invalid key is refused before attach takes over the terminal. The status line reports whether you detached, the seat ended, or attach was refused. See [terminal attachment](cli-agent-control.mdx#terminal-attachment) for runtime limits and remedies.
 
 ### Receive replies to operator messages
 
-On an open mesh, your first send registers the operator in presence.
-This applies to `dm`, `call`, `ask`, `msg`, or a composed message, and requires `canWrite`.
-A composed message to a participant whose name is only whitespace names that participant by id.
-A watch-only session stays invisible.
+On an open mesh, press `c` in the roster or feed to compose. You can also use `dm <@agent> <text>` in the palette. Your first send puts you on the roster. Press `d` to read replies. A session that only watches stays off the roster.
 
-The console starts a presence-only endpoint with the observer's id, name, and `operator` role.
-The status bar shows `on roster`, and replies appear in the existing DM view.
-The heartbeat survives broker reconnects. Quitting leaves an offline presence record.
-
-If registration is refused, the send is blocked and the status line explains why.
-Concurrent sends wait for the same registration result. A later send retries after refusal.
-
-Authenticated sessions do not gain this participant behavior.
-The default observer cannot send. An agent-grade `--creds` file may permit sends, but the observer does not consume that agent's durable DM inbox.
-Those sends are one-way, and the status line says so once.
-A supported authenticated participant profile with presence, chat, and inbox access is not available yet.
+The default authenticated console is read-only for chat. If you see `read-only` when sending, a `--creds` file with publish grants can enable a send. These sends are one-way because the console does not read that identity's inbox.
 
 ## Check visibility limits
 
-The console requests admin observer access by default on an authenticated mesh.
-Both the TUI and line stream select only the chat subtree whenever credentials or a user bearer are present, including with admin grants.
-An explicit `--creds` file can restrict reads further to its grants.
+On a user-auth mesh, observation requires an `admin` grant. With credentials or a user bearer, both displays tap channel traffic only, even with admin grants. The DM view shows `DMs hidden`.
 
-On an open mesh without credentials or a user bearer, both displays use a whole-space tap that can include DMs and anycast.
-A restricted read does not prove that hidden peers or DMs are absent.
-See [Identity](identity-authority.mdx) for observer and admin scopes and [MeshView](mesh-view.mdx) for the console and stream model.
+An open mesh without credentials can show DMs and anycast. Check [observer and admin scopes](identity-authority.mdx) if you cannot see expected traffic.

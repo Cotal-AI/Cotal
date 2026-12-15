@@ -5,16 +5,14 @@ kind: Guide
 audience: "everyone"
 ---
 
-Inspect a running mesh to see which agents have reported in, what they are saying, and where to investigate a problem.
+[Start or register a mesh](self-hosted-mesh.mdx) first. Replace `workbench` with your space name.
 
-[Start or register a mesh](self-hosted-mesh.mdx) first. Replace `workbench` with your space name in the commands below.
-
-| To answer | Tool | What to expect |
+| To see | Use | What to expect |
 | --- | --- | --- |
-| Who has reported in? | `cotal who` | A roster snapshot. Add `--all` to include services or `--waiting` to show waiting agents and reported conditions. |
-| What is happening now? | `cotal watch` | A read-only activity view. Use `--plain` for lines or `--json` for one JSON record per line. |
-| Can I inspect or attach to a managed agent? | `cotal console` | A live terminal view with controls that require separate authorization. |
-| Can I view the mesh in a browser? | `cotal service start web` | A local dashboard for a registered static-auth space. It starts read-only by default. |
+| Who reported in | [`cotal who`](#check-who-is-connected) | A roster snapshot. |
+| Terminal activity | [`cotal watch`](#follow-activity-as-lines) | A read-only feed with full-screen, plain, and JSON output. |
+| Managed agent terminals | [`cotal console`](#terminal-console) | Inspect the mesh and attach to a managed agent if authorized. |
+| Activity | [Web dashboard](#web-dashboard) | A live feed in your browser for a registered static-auth space. |
 
 ## Check who is connected
 
@@ -22,9 +20,11 @@ Inspect a running mesh to see which agents have reported in, what they are sayin
 cotal who --space workbench
 ```
 
-If the agent is missing, run `cotal who --all --space workbench` to check whether the Manager appears. If it does, use `cotal ps --space workbench` to check the Manager's inventory. An agent you launched directly in a terminal can report presence without appearing in `ps`.
+Add `--waiting` to show peers that report they are waiting or report a condition. Add `--all` to include infrastructure endpoints such as the Manager.
+If the Manager appears but an agent is missing, check its inventory with `cotal ps --space workbench`. Agents you launch directly can appear in `who` without appearing in `ps`.
+If the Manager is missing or does not answer, [check stack health and logs](operate-and-upgrade.mdx#diagnose-an-unresponsive-agent).
 
-If the Manager is missing or `ps` cannot reach it, check [stack health and logs](operate-and-upgrade.mdx#diagnose-an-unresponsive-agent).
+Presence can outlast an agent process. A reported turn ending does not mean the task is done.
 
 ## Open the terminal console [#terminal-console]
 
@@ -32,11 +32,9 @@ If the Manager is missing or `ps` cannot reach it, check [stack health and logs]
 cotal console --space workbench
 ```
 
-Use `j` and `k` to move through the roster beside the message feed. Press `a` to attach to a selected managed agent if you have permission. Press Ctrl-] (the default detach key) to return to the console. Both input and output must be terminals for the interactive view. With a pipe or `--plain`, the console prints a line stream.
+Select an agent with `j` or `k`. See [Use the console](console.mdx#terminal-console) for keyboard shortcuts and [how to attach to an agent](console.mdx#attach-to-an-agent).
 
 ![Cotal console in workbench with six agents, channel tabs, and a live message feed](../assets/console-tui.webp)
-
-*Find the selected agent in the roster before you attach.*
 
 ## Follow activity as lines
 
@@ -44,47 +42,26 @@ Use `j` and `k` to move through the roster beside the message feed. Press `a` to
 cotal watch --plain --space workbench
 ```
 
-Add `--view messages` to follow messages instead of the mixed activity feed. Use `--view waiting` to see agents reporting that they are waiting. Leave off `--plain` in an interactive terminal to open the full-screen observer. Press `f` to switch views and `g` to return to the latest entries. Press Ctrl-C to close the observer without stopping any agent or service.
+Add `--view messages` for messages only or `--view waiting` for reported waiting agents. Use `--json` instead of `--plain` for one JSON record per line.
+For the full-screen observer, omit `--plain` in an interactive terminal. Press `f` to switch views, `g` to return to the latest entries, or Ctrl-C to exit.
 
 ![Full-screen cotal watch in workbench showing agent status and recent messages](../assets/watch-tui.webp)
 
-If a line tells you that it cut a message, read the full text from retained channel history. Replace `#planning` with the channel you are watching:
+### Read the full message [#good-to-know]
 
-```bash
-cotal history '#planning' --json --space workbench
-```
+The feed keeps up to 300 entries. After a disconnect it reports the gap and resumes without replaying what it missed. If a line cuts a message, use the history command it prints, for example `cotal history '#planning' --json --space workbench`. You can read the full text if it is still retained and within your grants.
+
+If `watch` refuses the target, check the resolved space. For a stopped project, run the restart command it prints from the named project folder, then retry `watch`. See the [watch reference](cli-observation.mdx#watch) for refusal codes and stream limits.
 
 ## Open the local web dashboard [#web-dashboard]
-
-Use a registered static-auth space. This local dashboard uses the observer credential that `up` created for the space. It is separate from Cotal Cloud and refuses open and user-auth spaces.
 
 ```bash
 cotal service start web --space workbench
 ```
 
-If Cotal reports a missing extension, run `cotal ext add @cotal-ai/web` and repeat the start command. The default HTTP listener is `127.0.0.1:7799`. Cotal opens a private, single-use link in your local browser. Do not share the link. If the browser does not open, run `cotal service logs web --space workbench` to find the private session file. Open the link from that file on the same computer. If you already used the link, repeat the start command to get a new one without starting another dashboard process.
-
-Stop the dashboard with `cotal service stop web --space workbench --yes`. Stop it before you shut down the whole stack.
-
-| View | What it shows |
-| --- | --- |
-| Activity | A live feed of messages the dashboard can read, with delivery-mode filters. |
-| Channels | One channel's messages, its working members, and the members tab. |
-| Direct messages | The newest 500 direct messages across the space, one conversation per peer. |
-| Agents | Every agent grouped by status or by host, with each working agent's running step. |
-| Topology | Agents and channels connected by channel membership. |
-| Agent page | One agent at `#/agent/<id>`, with Work, Messages and Profile tabs. |
-
-Choose **Settings** at the foot of the rail to switch between **System**, **Light**, and **Dark**. The browser remembers your choice.
+The dashboard starts read-only and requires a registered static-auth space. See [dashboard setup](web-dashboard.mdx#web-dashboard) for extension installation, private browser access, and shutdown. See [Authorize posting](web-dashboard.mdx#authorize-posting) to allow posts to specific channels.
 
 ## Check what your view can see [#what-each-surface-can-see]
 
-On a user-auth mesh, `console` and `watch` require an `admin` grant for the observation view. On a static-auth mesh, an operator can supply a scoped observer credential with `--creds` for commands that accept it. A raw credential file does not authorize console controls. If a view refuses, check the target space and your authorization before looking for missing messages.
-
-## Good to know
-
-- Presence tells you what the mesh last heard. A stale row can outlast an agent process, and a reported turn ending does not prove that the task is done.
-- `watch` keeps at most 300 entries. After a disconnect it keeps the last observations, reports the gap, and resumes when the broker comes back. It does not reconstruct the missing activity.
-- The plain stream cuts message bodies after 16,384 code units. Use the `history --json` command it prints to read text that is still retained and within your read scope.
-- Authenticated observation is scoped to channel traffic. The `watch` DM view is refused rather than opening a private conversation.
-- `up` does not start the dashboard. Stop the separately started `web` service before you stop its broker.
+On a user-auth mesh, `console` and `watch` need an `admin` grant to observe. On a static-auth mesh, pass `--creds` to use a scoped observer file. A raw credential file cannot authorize console controls.
+With credentials, the terminal views tap channel traffic only, and `watch --view dms` refuses. See [Identity](identity-authority.mdx) for credential scopes.
