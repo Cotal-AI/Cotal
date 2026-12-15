@@ -3,6 +3,7 @@
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 import { progressCopy } from "./action-progress";
 import { revealInScroller } from "./reveal";
+import { MAX_MANAGER_MAX_AGENTS as MAX_HELD_AGENTS } from "../../packages/workspace/src/manager-seat-limit.js";
 
 export interface ServiceLine {
   readonly id: string;
@@ -27,9 +28,6 @@ export interface ServicePortrait {
 }
 
 type Held = NonNullable<ServicePortrait["heldAgents"]>;
-
-/** The daemon's bound on the held count (MAX_HELD_AGENTS, which is MAX_MANAGER_MAX_AGENTS). The desktop does not import that package, so the number is written here and moves with it by hand. */
-const MAX_HELD_AGENTS = 120;
 
 /** A held member that is present and is not a known count in range or an unknown with no other key reads as unknown, never as zero. */
 function readHeld(value: unknown): Held {
