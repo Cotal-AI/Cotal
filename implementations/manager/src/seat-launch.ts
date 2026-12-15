@@ -727,8 +727,8 @@ export class SeatLaunch {
    *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
    *  back to `opts.resume` as the session id it stands for. The host fields carry its validated
    *  source to the connector. A plain `resume` passes through unchanged. */
-  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
-    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
+  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
+    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries, harness.resolvedPath);
     if (modeRefused) return modeRefused;
     if (!isSessionHandle(opts.resume)) return undefined;
     if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";

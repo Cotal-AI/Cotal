@@ -98,7 +98,7 @@ async function piModels(ask: PiAsk): Promise<(ListedModel & { provider: string; 
 export async function listPiModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   // `--offline` skips startup network work, such as an OAuth refresh that stopping pi mid-request would lose.
   // The spawn.env names a launch gets, such as PI_CODING_AGENT_DIR, so pi lists what a seat reaches.
-  const env = launchEnv({ providerKeys: PI_PROVIDER_KEYS, envAllow: opts.envAllow });
+  const env = launchEnv({ providerKeys: PI_PROVIDER_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath });
   const bin = opts.resolvedBinaries?.pi ?? "pi";
   // The installation is read before pi is asked and again once the levels are read: a launcher can select another release in between, and
   // models from one release are never paired with the levels of another.
@@ -106,7 +106,7 @@ export async function listPiModels(opts: ModelCatalogOpts = {}): Promise<ModelCa
   const answer = await askPi({ bin, args: ["--no-session", "--offline"], env, boundMs: 6_000 }, piModels);
   if ("failed" in answer) throw new Error(answer.failed);
   // A model's variants are the thinking levels pi lists for it, so the catalog offers what pi itself would run.
-  const read = await readLevels(bin, answer.reply, selected);
+  const read = await readLevels(bin, answer.reply, selected, opts.resolvedPath);
   const after = selectPiInstall(bin);
   const held = "why" in selected || ("stamp" in after && after.stamp === selected.stamp);
   const levels = held ? read.levels : answer.reply.map(() => ({ why: UNCONFIRMED }));
@@ -158,7 +158,7 @@ export const piConnector: Connector = {
   supportsReasoningEvents: true,
   prompts: true,
   // pi's extension commands and prompt templates are commands, and its skills are skills (commands.ts).
-  commands: { targets: ["command", "skill"], list: (o) => piCommandCatalog(o, launchEnv({ providerKeys: PI_PROVIDER_KEYS, envAllow: o.envAllow })) },
+  commands: { targets: ["command", "skill"], list: (o) => piCommandCatalog(o, launchEnv({ providerKeys: PI_PROVIDER_KEYS, envAllow: o.envAllow, path: o.resolvedPath })) },
   eventChannel,
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {

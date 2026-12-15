@@ -30,9 +30,9 @@ const CATALOG_MODELS_TIMEOUT_MS = 10_000;
 
 /** The environment OpenCode runs with: a launch, the command catalog and the model listing all take this
  *  one, so a model is listed only when a seat would hold the key it needs. It carries none of the names a
- *  launch sets for the seat itself. */
-function seatProviderEnv(envAllow: readonly string[] | undefined): Record<string, string> {
-  return withoutSeatOwnEnv(launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow }));
+ *  launch sets for the seat itself. A read runs with the PATH OpenCode was found on when the Manager names it. */
+function seatProviderEnv(envAllow: readonly string[] | undefined, path?: string): Record<string, string> {
+  return withoutSeatOwnEnv(launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow, path }));
 }
 
 function execErrorMessage(e: unknown): string {
@@ -87,7 +87,7 @@ function parseModels(stdout: string): ModelInfo[] {
 }
 
 async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
-  const env = seatProviderEnv(opts.envAllow);
+  const env = seatProviderEnv(opts.envAllow, opts.resolvedPath);
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
   // PATH change cannot pick a different file.
   const bin = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode";
@@ -151,7 +151,7 @@ export const opencodeConnector: Connector = {
   supportsTurnRelay: true,
   listModels: listOpenCodeModels,
   // Seats of both lines run both, and both lines list them before launch (command-catalog.ts).
-  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow)) },
+  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow, o.resolvedPath)) },
   // DECLARING THIS IS WHAT MAKES `--events` REACHABLE. Both the CLI and the manager refuse an armed
   // launch whose connector does not implement it, before anything is provisioned, rather than mint a
   // grant nothing will ever publish to. A connector that emits and does not say so here is refused

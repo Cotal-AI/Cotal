@@ -103,9 +103,9 @@ export function isSessionHandle(resume: string | undefined): resume is string {
 
 /** The connector's seat modes as the reply carries them: one to eight unique rows, or absent when the
  *  connector offers no selector. A malformed list is the connector's fault and refuses the read. */
-async function connectorSeatModes(connector: ExecutionConnector, resolvedBinaries?: Readonly<Record<string, string>>): Promise<SeatModeInfo[] | undefined> {
+async function connectorSeatModes(connector: ExecutionConnector, resolvedBinaries?: Readonly<Record<string, string>>, resolvedPath?: string): Promise<SeatModeInfo[] | undefined> {
   if (!connector.seatModes) return undefined;
-  const modes = await connector.seatModes({ ...(resolvedBinaries ? { resolvedBinaries } : {}) });
+  const modes = await connector.seatModes({ ...(resolvedBinaries ? { resolvedBinaries } : {}), ...(resolvedPath !== undefined ? { resolvedPath } : {}) });
   const ids = new Set<string>();
   const ok = Array.isArray(modes) && modes.length >= 1 && modes.length <= SEAT_MODES_MAX && modes.every((m) => {
     const fresh = typeof m?.id === "string" && SEAT_MODE_ID.test(m.id) && !ids.has(m.id);
@@ -119,12 +119,12 @@ async function connectorSeatModes(connector: ExecutionConnector, resolvedBinarie
 /** Why a launch cannot run its `launchOptions["seat-mode"]`, or undefined when it can. A launch that
  *  does not name one keeps the connector's default. A value the connector does not list is refused,
  *  and so is any value but the default on a runtime that does not run the seat as a local child. */
-export async function seatModeRefusal(connector: ExecutionConnector, runtime: Pick<ExecutionRuntime, "kind" | "spawnDelegated">, launchOptions: Record<string, unknown> | undefined, resolvedBinaries?: Readonly<Record<string, string>>): Promise<string | undefined> {
+export async function seatModeRefusal(connector: ExecutionConnector, runtime: Pick<ExecutionRuntime, "kind" | "spawnDelegated">, launchOptions: Record<string, unknown> | undefined, resolvedBinaries?: Readonly<Record<string, string>>, resolvedPath?: string): Promise<string | undefined> {
   if (launchOptions === undefined || !Object.hasOwn(launchOptions, SEAT_MODE_OPTION)) return undefined;
   const asked = launchOptions[SEAT_MODE_OPTION];
   let modes: SeatModeInfo[] | undefined;
   try {
-    modes = await connectorSeatModes(connector, resolvedBinaries);
+    modes = await connectorSeatModes(connector, resolvedBinaries, resolvedPath);
   } catch (e) {
     return rejectionText(e);
   }
@@ -211,7 +211,7 @@ export class HarnessSessions {
     await this.parts.connectorInventory.refreshConnectors(agent, true);
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) throw new EpEnvelopeError("failed-precondition", harness.refusal, undefined, "not-executed");
-    const modes = await this.launchModes(connector, harness.binaries);
+    const modes = await this.launchModes(connector, harness.binaries, harness.path);
     const limit = typeof args.limit === "number" ? args.limit : SESSION_LIST_DEFAULT;
     if (args.source !== undefined) {
       if (!connector.supportsSnapshotFork)
@@ -235,7 +235,7 @@ export class HarnessSessions {
     }
     let listed;
     try {
-      listed = await connector.sessions.list({ cwd, resolvedBinaries: harness.binaries, ...(envAllow ? { envAllow } : {}) });
+      listed = await connector.sessions.list({ cwd, resolvedBinaries: harness.binaries, ...(harness.path !== undefined ? { resolvedPath: harness.path } : {}), ...(envAllow ? { envAllow } : {}) });
     } catch (e) {
       logLocal(agent, "listing failed", e);
       throw new EpEnvelopeError("unavailable", `${agent} did not list its saved sessions; the reason is in this Manager's log (harness-sessions)`, undefined, "not-executed");
@@ -259,8 +259,8 @@ export class HarnessSessions {
 
   /** The seat modes this launch catalog offers, or nothing for a connector without a selector. A
    *  runtime that does not run seats as local children offers only the default. */
-  private async launchModes(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined): Promise<Pick<HarnessSessionsOutput, "modes">> {
-    const modes = await connectorSeatModes(connector, binaries);
+  private async launchModes(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, path: string | undefined): Promise<Pick<HarnessSessionsOutput, "modes">> {
+    const modes = await connectorSeatModes(connector, binaries, path);
     if (!modes) return {};
     const runtime = this.host.runtime();
     return { modes: runtime.kind === "pty" && !runtime.spawnDelegated ? modes : modes.slice(0, 1) };
@@ -337,7 +337,7 @@ export class HarnessSessions {
    *  that failed releases a claim this request made, so a later request may try again; a record that
    *  changed, left or moved store revokes the handle. A refusal never falls back to reading the value
    *  as a session id. */
-  async resolve(handle: string, opts: { caller: EpCaller | undefined; connector: ExecutionConnector; cwd: string; requestId: string | undefined; resolvedBinaries?: Readonly<Record<string, string>>; envAllow?: readonly string[] }): Promise<{ sessionId: string; source: SavedSessionSource } | { refusal: string }> {
+  async resolve(handle: string, opts: { caller: EpCaller | undefined; connector: ExecutionConnector; cwd: string; requestId: string | undefined; resolvedBinaries?: Readonly<Record<string, string>>; resolvedPath?: string; envAllow?: readonly string[] }): Promise<{ sessionId: string; source: SavedSessionSource } | { refusal: string }> {
     this.sweep();
     const bound = this.handles.get(handle);
     const stale = "resume: the saved-session handle has expired or was not issued by this Manager; list the saved sessions again (harness-sessions)";
@@ -369,7 +369,7 @@ export class HarnessSessions {
     // or a listing from another store, is refused rather than forked as it is today.
     let current;
     try {
-      current = await opts.connector.sessions!.list({ cwd: opts.cwd, ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
+      current = await opts.connector.sessions!.list({ cwd: opts.cwd, ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.resolvedPath !== undefined ? { resolvedPath: opts.resolvedPath } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
     } catch (e) {
       logLocal(opts.connector.name, "listing to check a handle failed", e);
       if (claimedNow && this.handles.get(handle) === bound && bound.boundTo === requestId) bound.boundTo = undefined;
@@ -396,7 +396,8 @@ export class HarnessSessions {
     let snapshot: unknown;
     try {
       snapshot = await capture({ cwd: opts.cwd, id: bound.sessionId, store: bound.store, revision: bound.revision,
-        ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
+        ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.resolvedPath !== undefined ? { resolvedPath: opts.resolvedPath } : {}),
+        ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
     } catch (e) {
       logLocal(opts.connector.name, "capture to redeem a handle failed", e);
     }
