@@ -196,6 +196,19 @@ let shown = false;
 let agentRechecked = false;
 let inventorySnapshot: string | undefined;
 let reloadInventory = false;
+/** The managed lines the last changed question put into the portrait, and how many times that has happened. A full read that started before the latest refresh keeps its own service fields and takes these lines. */
+let refreshedLines: ServiceLine[] | undefined;
+let refreshes = 0;
+
+/** A portrait whose managed lines can be replaced: the service is owned, known and readable, and running or stopped. */
+function replaceable(current: ServicePortrait): boolean {
+  return current.own && current.kind !== null && current.identityKnown !== false && current.busy !== true && current.agents !== null
+    && (current.availability === "running" || current.availability === "stopped");
+}
+
+function withLines(current: ServicePortrait, lines: readonly ServiceLine[]): ServicePortrait {
+  return { ...current, agents: lines.map((line) => line.label), lines: [...lines] };
+}
 
 const node = <T extends HTMLElement>(id: string): T => {
   const found = document.getElementById(id);
@@ -283,8 +296,10 @@ async function load(background = false): Promise<void> {
   if (!deps || loading) return;
   loading = true;
   paint();
+  const started = refreshes;
   try {
-    portrait = readPortrait(await deps.request({ op: "service" }, background));
+    const read = readPortrait(await deps.request({ op: "service" }, background));
+    portrait = refreshes !== started && refreshedLines && replaceable(read) ? withLines(read, refreshedLines) : read;
     if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
     shown = true;
   } catch (error) {
@@ -332,6 +347,7 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     const next = acceptedLines(result);
     if (next) {
       review = { op, lines: next };
+      if (portrait && replaceable(portrait)) { portrait = withLines(portrait, next); refreshedLines = next; refreshes++; }
       outcome = undefined;
       paint();
       node("service-manage-title").focus();
@@ -340,6 +356,7 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
       return;
     }
     review = undefined;
+    refreshedLines = undefined;
     if (op === "remove-service" && (result?.state === "removed" || result?.state === "absent")) {
       outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed.", label: "Set up again", fix: "setup" };
       deps!.disconnected();
@@ -361,7 +378,7 @@ export function renderServiceManagement(settingsOpen: boolean, status?: Record<s
   stopSentence = settingsOpen ? stopRefusal : undefined;
   if (!settingsOpen) {
     if (outcome?.fix === null) outcome = undefined;
-    shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false;
+    shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; refreshedLines = undefined;
     return;
   }
   const snapshot = serviceInventorySnapshot(status);
