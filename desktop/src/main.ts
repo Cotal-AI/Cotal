@@ -1154,7 +1154,7 @@ function showStage(next: Stage, focus = false): void {
   // A service older than the app has its card here and nowhere else. Its button restarts the service, which keeps the agents running.
   const olderService = !serviceDown && versionMismatch(finished) ? refusalView("VERSION_MISMATCH", applications) : undefined;
   el("settings-service-row").hidden = !serviceDown && !olderService;
-  text("settings-service-copy", serviceDown ? `${recovery!.title}, so agents can't run on this computer.` : olderService ? `${olderService.title}. ${olderService.description}` : "");
+  text("settings-service-copy", serviceDown ? issue === "SERVICE_STOPPED" ? `${recovery!.title}.` : `${recovery!.title}, so agents can't run on this computer.` : olderService ? `${olderService.title}. ${olderService.description}` : "");
   text("settings-service-fix", serviceDown ? recovery!.label : olderService ? olderService.label : "");
   el("settings-service-fix").dataset.action = olderService ? "connect" : "";
   el<HTMLButtonElement>("settings-service-fix").disabled = olderService ? busy : el<HTMLButtonElement>("recover").disabled || el("recovery-panel").hidden;

@@ -42,7 +42,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   "disk-full": { word: "Needs you", title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", mark: "disk is full" },
   "sign-in": { word: "Needs you", title: "Sign in to keep this computer connected", description: "Approve this computer in your browser to keep managing its spaces.", mark: "Sign in" },
   "computer-removed": { word: "Needs you", title: "Sign in to keep this computer connected", description: "This computer was removed from your account. Sign in to add it back.", mark: "Sign in" },
-  stopped: { word: "Needs you", title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", mark: "stopped" },
+  stopped: { word: "Needs you", title: "The background service is stopped", description: "Start it to manage agents on this computer.", mark: "stopped" },
   "not-set-up": { word: "Needs you", title: "This computer is not set up", description: "Set it up to use it from your spaces.", mark: "not set up" },
   "signed-out": { word: "Needs you", title: "You signed out", description: "Sign in to use this computer from your spaces again." },
   "spaces-need-you": { word: "Needs you", title: "Can't connect to your spaces", description: "Each space below shows what happened." },
