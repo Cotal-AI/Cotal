@@ -95,8 +95,10 @@ const MAX_HELD_AGENTS = MAX_MANAGER_MAX_AGENTS;
 const LIFECYCLE = "stoppedportraitlifecycleuid1";
 /** A distinct lifecycle token (26 to 32 lowercase letters and digits) per number. */
 const lifecycleOf = (n: number): string => `stoppedportraitlifecycle${String(n).padStart(4, "0")}`;
-const INSTANCE = "stopped-portrait-instance-a";
-const OTHER_INSTANCE = "stopped-portrait-instance-b";
+// A Manager instance id is a lifecycle token (26 to 32 lowercase letters and digits). The cleanup record that carries it is refused as invalid otherwise, and
+// every cell would then read unknown for that reason and not for the one it names.
+const INSTANCE = "stoppedportraitinstancea000";
+const OTHER_INSTANCE = "stoppedportraitinstanceb000";
 const SEAT = "synthetic-seat";
 const TITLE = "Acme";
 const LABEL = `${SEAT} in ${TITLE}`;
