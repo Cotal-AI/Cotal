@@ -1170,6 +1170,7 @@
     "smoke:service-preset-guidance": "tsx implementations/cli/smoke/service-preset-guidance.smoke.ts",
     "smoke:linear-tool-policy": "tsx implementations/linear/smoke/tool-policy.smoke.ts",
     "smoke:linear-accounts": "tsx implementations/linear/smoke/account-refusals.smoke.ts",
+    "smoke:linear-token-source": "tsx implementations/linear/smoke/token-source.smoke.ts",
     "smoke:linear-hosted": "tsx implementations/linear/smoke/user-auth-serve.smoke.ts",
     "smoke:linear-hosted-renewal:live": "tsx implementations/linear/smoke/user-auth-serve.smoke.ts --renewal",
     "smoke:cli-entry": "pnpm --filter cotal-ai... build && tsx bin/smoke/cli-entry.smoke.ts",
