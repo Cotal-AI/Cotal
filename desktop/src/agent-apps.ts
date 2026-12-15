@@ -212,8 +212,8 @@ export class AgentApps {
   /** What the notice says: an ordinary success, the service's wait, or anything else (an owner, an error, an unknown outcome).
    *  A later answer about the service replaces only a success or a wait. Any write through `message` is "other" unless it says so. */
   private notice: "success" | "wait" | "other" | undefined;
-  /** What the notice says about one app, so a later list can retire it. Any other write to the notice drops it. */
-  private claim: { name: string; kind: "sign-in" | "install" } | undefined;
+  /** What the notice says about one app, by name and package, so a later list can retire it. Any other write to the notice drops it. */
+  private claim: { name: string; package?: string; kind: "sign-in" | "install" } | undefined;
   private get message(): string { return this.text; }
   private set message(value: string) { this.text = value; this.claim = undefined; this.notice = value ? "other" : undefined; }
   /** Write the notice and say what kind it is. */
@@ -371,7 +371,8 @@ export class AgentApps {
     const claim = this.claim;
     if (!claim) return;
     const app = this.apps?.find(item => item.name === claim.name);
-    if (claim.kind === "sign-in" ? app?.state !== "signed-in" : !app || app.state === "missing") this.message = "";
+    // A list that holds another package under the name, official included, is about another app.
+    if (app?.package !== claim.package || (claim.kind === "sign-in" ? app?.state !== "signed-in" : !app || app.state === "missing")) this.message = "";
   }
 
   private replace(app: AgentApp): void {
@@ -445,7 +446,7 @@ export class AgentApps {
         ? { name, ...(installedApp?.package ? { package: installedApp.package } : {}), title, reason: this.waitingForAgents ? "agents-running" : "unconfirmed" }
         : undefined;
       this.say(installedMessage(title, result, false, !!app && usesUv(app)), result.serviceRefresh?.state === "pending" ? "wait" : "success");
-      if (result.serviceRefresh?.state !== "pending") this.claim = { name, kind: "install" };
+      if (result.serviceRefresh?.state !== "pending") this.claim = { name, ...(installedApp?.package ? { package: installedApp.package } : {}), kind: "install" };
       this.host.announce(this.message);
       if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
     } catch (error) {
@@ -508,7 +509,7 @@ export class AgentApps {
           this.host.announce(`${title} is signed in.`);
         } else {
           this.say(installedMessage(title, installed, true), installed.serviceRefresh?.state === "pending" ? "wait" : "success");
-          if (installed.serviceRefresh?.state !== "pending") this.claim = { name, kind: "sign-in" };
+          if (installed.serviceRefresh?.state !== "pending") this.claim = { name, ...(result.app.package ? { package: result.app.package } : {}), kind: "sign-in" };
           this.host.announce(this.message);
         }
       }
