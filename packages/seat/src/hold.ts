@@ -14,10 +14,23 @@ export function holdPath(recordFile: string): string {
 /** What hold.json shows for a reader, or undefined when there is no readable hold. A seat a person
  *  ended reads `ended`: its record stays for the next start of its Manager to retire. Display only:
  *  no decision is made from it, since the custodian acts on its own state. */
-export function readHoldDisplay(recordFile: string): { ended: boolean; instanceId: string; lifecycleUid: string; releasedAt: string } | undefined {
+export function readHoldDisplay(recordFile: string): HoldDisplay | undefined {
+  let text: string;
+  try {
+    text = readFileSync(holdPath(recordFile), "utf8");
+  } catch {
+    return undefined;
+  }
+  return parseHoldDisplay(text);
+}
+
+export interface HoldDisplay { ended: boolean; instanceId: string; lifecycleUid: string; releasedAt: string }
+
+/** What a hold file's text shows, or undefined when it is not JSON or is not a hold the custodian writes. */
+export function parseHoldDisplay(text: string): HoldDisplay | undefined {
   let body: unknown;
   try {
-    body = JSON.parse(readFileSync(holdPath(recordFile), "utf8"));
+    body = JSON.parse(text);
   } catch {
     return undefined;
   }
