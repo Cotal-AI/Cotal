@@ -268,8 +268,9 @@ and hash when it creates the fork.
 
 A `MeshAgent` serves its own `agent` endpoint once it joined the mesh, on every mesh mode: the prompt desk and the agent's commands.
 `openAgentEndpoint(ep, { warn, dispatcher, onQueued })` is that one serve in the process, and a connector built on `MeshAgent` does not call it.
-It resolves once the broker accepted the subscription.
-It rejects without a lifecycle UID, when the broker refuses the subscription, and when the connection's `max_payload` is under 524288 bytes.
+The first open prepares the command validators between turns of the event loop so other requests can run. Concurrent opens share that work.
+It registers the commands together and resolves once the broker accepts the subscription.
+It rejects after shutdown begins, without a lifecycle UID, when the broker refuses the subscription, or when the connection's `max_payload` is under 524288 bytes.
 The broker refuses it for a credential minted before the serve rows existed. On a static space a renewal keeps that credential's rows, so the refusal says to respawn the agent.
 Then nothing is served: the harness's own dialogs answer every prompt, presence shows neither the `prompts` nor the `agentEndpoint` field, and a caller gets `unavailable`.
 The same checks run on every replaced connection, and a failure there closes the endpoint and warns.

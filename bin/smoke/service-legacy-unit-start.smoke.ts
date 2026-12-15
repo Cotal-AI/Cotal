@@ -815,7 +815,9 @@ try {
     mkdirSync(packHome, { mode: 0o700 });
     console.log(`Packing ${versions.length} private releases from this checkout`);
     let packs: Awaited<ReturnType<typeof packInstalledServiceBuilds>>;
-    try { packs = await packInstalledServiceBuilds(repo, root, { ...process.env, HOME: packHome }, [...versions]); }
+    const packEnv: NodeJS.ProcessEnv = { ...process.env, HOME: packHome };
+    for (const key of Object.keys(packEnv)) if (key.startsWith("COTAL_")) delete packEnv[key];
+    try { packs = await packInstalledServiceBuilds(repo, root, packEnv, [...versions]); }
     catch { for (const label of ALL_CELLS) notReached(label, "packing the private releases failed"); throw new PackingFailed(); }
     // `update --self` follows the registry's latest tag, so each registry carries the releases up to the one it offers.
     const registries = await Promise.all(versions.map((_, index) => installedServiceRegistry(packs.filter(pack => versions.indexOf(pack.manifest.version) <= index))));

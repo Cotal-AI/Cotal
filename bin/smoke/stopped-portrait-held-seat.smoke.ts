@@ -34,10 +34,17 @@
  *    T4j and T4k a bare stop and a bare restart beside a held state that could not be read ask and act on nothing: PASS (controls).
  *  Expected at main: 12 passed (M15 to M17, T4a to T4e, T4h to T4k), 19 failed (M1 to M14, M18, T4f, T4g, M19, M20), 0 not reached.
  * A cell whose setup did not produce what it says reads NOT REACHED, which is neither passed nor failed.
+ *
+ * Six of the bridge's answers are also recorded, for replay into a released window: `MEASURED desktop-answer <label> <json>`, and the same line in
+ * the file `DESKTOP_ANSWERS_FILE` names when it is set. Each is a closed copy of the result frame. Kept as they are: v, event, ok, error.code, and the
+ * result's availability, kind, own, identityKnown, busy, state, version, heldAgents and each line's kind. Replaced by a fixed placeholder: location
+ * ("<location>"), unit ("<unit>"), each agent and line label ("<label-N>") and each line id ("<id-N>"). error.message is dropped, since the window
+ * chooses its sentence from the code. Any other key is dropped and counted, and R1 fails on a count above 0 or on any string this suite wrote that
+ * names a seat, space, lifecycle, instance or path.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promises as fsp, chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { promises as fsp, appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,6 +90,7 @@ const LINES = [
   "M20 more than MAX_HELD_AGENTS held across two spaces reads unknown, never a lower count",
   "T4j a bare stop beside a held state that could not be read asks and stops nothing",
   "T4k a bare restart beside a held state that could not be read asks and restarts nothing",
+  "R1 every recorded answer carries only the closed keys and no seat name, label, title, space, lifecycle, instance or path",
 ] as const;
 type Line = typeof LINES[number];
 const graded = new Map<Line, boolean>();
@@ -234,13 +242,57 @@ function snapshot(root: string): string {
   return createHash("sha256").update(rows.join("\n")).digest("hex");
 }
 
+type Recorded = { label: string; dropped: number; text: string };
+const recorded: Recorded[] = [];
+const RESULT_KEPT = new Set(["availability", "kind", "own", "identityKnown", "busy", "state", "version", "heldAgents"]);
+/** The closed copy of one result frame, and how many keys it dropped. */
+function closedCopy(frame: Frame | undefined): { copy: Record<string, unknown>; dropped: number } {
+  let dropped = 0;
+  const raw = (frame ?? {}) as Record<string, unknown>;
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === "v" || key === "event" || key === "ok") copy[key] = value;
+    else if (key === "error" && value && typeof value === "object") {
+      const error = value as Record<string, unknown>;
+      copy.error = { code: error.code };
+      dropped += Object.keys(error).filter((k) => k !== "code" && k !== "message").length;
+    } else if (key !== "result") dropped++;
+  }
+  const result = raw.result;
+  if (result && typeof result === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(result as Record<string, unknown>)) {
+      if (RESULT_KEPT.has(key)) out[key] = value;
+      else if (key === "location") out.location = "<location>";
+      else if (key === "unit") out.unit = "<unit>";
+      else if (key === "agents") out.agents = Array.isArray(value) ? value.map((_, n) => `<label-${n}>`) : value;
+      else if (key === "lines") out.lines = Array.isArray(value) ? value.map((line, n) => ({ id: `<id-${n}>`, label: `<label-${n}>`, kind: (line as { kind?: unknown })?.kind })) : value;
+      else dropped++;
+    }
+    copy.result = out;
+  }
+  return { copy, dropped };
+}
+/** Print one recorded answer, and write it to the answers file when one is named. */
+function record(label: string, frame: Frame | undefined): void {
+  const { copy, dropped } = closedCopy(frame);
+  const text = JSON.stringify(copy);
+  recorded.push({ label, dropped, text });
+  const line = `MEASURED desktop-answer ${label} ${text}`;
+  console.log(line);
+  const file = process.env.DESKTOP_ANSWERS_FILE;
+  if (file) appendFileSync(file, `${line}\n`, { mode: 0o600 });
+}
+
 async function cases(): Promise<void> {
   const control = portrait("control", { registrations: [A], seats: [] });
   const controlFacts = control ? { agents: JSON.stringify(control.frame.result?.agents), lines: JSON.stringify(control.frame.result?.lines) } : undefined;
+  if (control) record("service-stopped-known-0", control.frame);
 
   const m1 = portrait("m1", { registrations: [A], seats: [held()] });
   if (!m1) for (const line of [LINES[0], LINES[15], LINES[16]]) notReached(line, "setup-did-not-hold");
   else {
+    record("service-stopped-known-1", m1.frame);
     const member = memberOf(m1.frame);
     const text = JSON.stringify(m1.frame.result);
     grade(LINES[0], isKnown(member, 1) && !text.includes(SEAT) && !text.includes(LABEL) && !text.includes("held:") && !text.includes(LIFECYCLE), { ...facts(m1.frame), named: text.includes(SEAT), heldId: text.includes("held:") });
@@ -275,6 +327,7 @@ async function cases(): Promise<void> {
 
   // M10: an unknown member is its state and nothing else, and nothing in the whole reply carries the seat's name or a held id.
   const unreadReply = outcomes.get(LINES[5]);
+  if (unreadReply) record("service-stopped-unknown", unreadReply);
   if (!unreadReply) notReached(LINES[9], "no-unknown-reply-to-read");
   else {
     const member = memberOf(unreadReply);
@@ -316,6 +369,7 @@ async function cases(): Promise<void> {
   else {
     const before = operations(bare).length;
     const reply = ask(bare, { op: "restart" });
+    record("restart-bare-held", reply);
     const steps = operations(bare).slice(before);
     grade(LINES[18], reply?.ok === true && reply.result?.state === "needs-confirm" && !steps.includes("restart"), { state: String(reply?.result?.state ?? "absent"), restarted: steps.includes("restart") });
   }
@@ -362,6 +416,7 @@ async function cases(): Promise<void> {
     if (!oneStep) { notReached(line, "the-control-without-a-held-seat-did-not-remove-in-one-step"); continue; }
     const got = bareRemove(name, testCase);
     if (got === undefined) { notReached(line, "setup-did-not-hold"); continue; }
+    if (line === LINES[23]) record("remove-service-bare-held", got.frame);
     grade(line, got.frame?.ok === true && got.frame.result?.state === "needs-confirm" && !got.removed, { state: String(got.frame?.result?.state ?? "absent"), removed: got.removed });
   }
   const bareStop = place("bare-stop", { registrations: [A], seats: [held()] });
@@ -386,6 +441,7 @@ async function cases(): Promise<void> {
     const started = Date.now();
     const reply = ask(full, { op: "service" });
     const ms = Date.now() - started;
+    record("service-stopped-known-max", reply);
     // The load is the machine's 1-minute load average and its core count, read before and after the request, so a receipt says how loaded the run was; the figures are numbers only.
     console.log(`INFO measure records=${MAX_HELD_AGENTS} ms=${ms} bytes=${bytesOf(full.seatRoot)} files=${filesOf(full.seatRoot)} load1-before=${loadBefore.toFixed(2)} load1-after=${loadavg()[0]!.toFixed(2)} cores=${cpus().length}`);
     grade(LINES[27], reply?.result?.availability === "stopped" && isKnown(memberOf(reply), MAX_HELD_AGENTS), facts(reply));
@@ -426,7 +482,17 @@ async function cases(): Promise<void> {
   }
 }
 
-try { await cases(); }
+/** R1: every recorded answer is the closed copy, and no string this suite wrote that names a seat, space, lifecycle, instance or path is in it. */
+function recordings(): void {
+  const line = LINES[LINES.length - 1];
+  if (recorded.length !== 6) { notReached(line, `recorded-${recorded.length}-of-6`); return; }
+  const forbidden = [SEAT, LABEL, TITLE, "space-a", "space-b", LIFECYCLE, "stoppedportraitlifecycle", INSTANCE, OTHER_INSTANCE, scratch, runtime, "/home/", "/tmp/"];
+  const named = recorded.filter((r) => forbidden.some((value) => r.text.includes(value))).map((r) => r.label);
+  const dropped = recorded.reduce((total, r) => total + r.dropped, 0);
+  grade(line, named.length === 0 && dropped === 0, { recorded: recorded.length, dropped, named: named.join("+") || "none" });
+}
+
+try { await cases(); recordings(); }
 catch (error) { console.log(`FATAL ${error instanceof Error ? error.name : "error"}`); process.exitCode = 1; }
 finally {
   rmSync(scratch, { recursive: true, force: true });

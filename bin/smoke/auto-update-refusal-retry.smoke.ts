@@ -22,9 +22,7 @@ const savedXdg = process.env.XDG_CONFIG_HOME;
 const savedHome = process.env.HOME;
 const savedCotalHome = process.env.COTAL_HOME;
 
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("COTAL_")) delete process.env[key];
-}
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 Object.assign(process.env, smokeTelemetryOff);
 process.env.NO_COLOR = "1";
 process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
@@ -71,13 +69,14 @@ const notReached = (label: string, obs?: ObservedFields, why?: string): void => 
 };
 /** Where the updater stopped, named by a closed label. The log can hold npm's own output and paths under the home, so no line of it is printed. */
 const STOPS: readonly [RegExp, string][] = [
-  [/could not resolve npm's global root before install/, "stopped at npm's global root"],
+  // A regex here writes the apostrophe as \x27: the ambient-env census reads a bare one outside a string as opening a quote.
+  [/could not resolve npm\x27s global root before install/, "stopped at npm's global root"],
   [/excludes this release/, "stopped at the date filter"],
   [/update preflight failed/, "stopped at the release preflight"],
   [/npm dependency check was terminated/, "stopped at the dependency check"],
   [/running manager continuity check|installed daemon preflight|update admission refused/, "stopped at a continuity or admission check"],
   [/config folder protection/, "stopped at the config folder check"],
-  [/could not establish the invoked install prefix|could not verify npm's selected global root/, "stopped at the install prefix"],
+  [/could not establish the invoked install prefix|could not verify npm\x27s selected global root/, "stopped at the install prefix"],
 ];
 const updaterSaid = (cotal: string): string => {
   try {
@@ -324,7 +323,7 @@ try {
   const logShows = (pattern: RegExp) => (cotal: string): boolean => pattern.test(readFileSync(join(cotal, "update-attempt.log"), "utf8"));
   const release = () => `printf '{"name":"cotal-ai","version":"99.0.0","dist":{"tarball":"https://registry.invalid/cotal-ai.tgz","integrity":"sha512-AAAA"}}\\n'; exit 0`;
   const excluded = () => `printf '{"error":{"code":"ETARGET","summary":"No matching version found for cotal-ai@99.0.0 with a date before 2020-01-01"}}\\n'; exit 1`;
-  await afterMarker(LABELS.globalRoot, "global-root", release, logShows(/could not resolve npm's global root before install/), "minute");
+  await afterMarker(LABELS.globalRoot, "global-root", release, logShows(/could not resolve npm\x27s global root before install/), "minute");
   await afterMarker(LABELS.dateExcluded, "date-excluded", excluded, logShows(/excludes this release/), "hour");
   // The first call after the preflight marker ends the updater itself; the stub leaves a file first, since a killed updater logs nothing.
   const killsUpdater = (dir: string) => `: > "${join(dir, "killed")}"; kill -KILL $PPID; exit 1`;

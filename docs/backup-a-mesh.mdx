@@ -39,6 +39,14 @@ Run these commands from the supported mesh's project folder:
 
    This creates a full backup by default. Keep the stack down throughout the backup.
 
+3. Verify the artifact's files and manifest digests:
+
+   ```bash
+   cotal backup verify ./space-backup
+   ```
+
+![Terminal output of cotal down --preserve-state, cotal backup create, and cotal backup verify showing the preserved cut, artifact manifest SHA-256, and verified stream snapshots](../assets/backup-create-verify.webp)
+
 Backup does not stop or restart the mesh for you. It reads an isolated copy rather than opening the original store.
 The artifact contains no credentials or trust secrets.
 Keep the original trust material through your deployment's protected backup procedure.
