@@ -108,6 +108,30 @@ if ! command -v pkcon >/dev/null; then
   packagekit=installed-for-test
 fi
 quiet sudo systemctl start packagekit || true
+# The image's own polkit defaults for the two install actions, as fixed words in any,inactive,active order; Ubuntu's
+# packaging may differ from upstream's policy file.
+policy_file=/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy
+if [ -r "$policy_file" ]; then
+  policy=$(python3 - "$policy_file" <<'READ' 2>/dev/null || echo "install=none untrusted=none"
+import sys, xml.etree.ElementTree as ET
+words = {"no", "yes", "auth_self", "auth_admin", "auth_self_keep", "auth_admin_keep"}
+actions = {a.get("id"): a for a in ET.parse(sys.argv[1]).getroot().iter("action")}
+def defaults(name):
+    action = actions.get("org.freedesktop.packagekit." + name)
+    found = action.find("defaults") if action is not None else None
+    values = []
+    for key in ("allow_any", "allow_inactive", "allow_active"):
+        element = found.find(key) if found is not None else None
+        text = (element.text or "").strip() if element is not None else ""
+        values.append(text if text in words else ("none" if not text else "other"))
+    return ",".join(values)
+print(f"install={defaults('package-install')} untrusted={defaults('package-install-untrusted')}")
+READ
+)
+  echo "policy $policy"
+else
+  echo "policy file=none"
+fi
 authorization=none; action=none; answered=none
 # polkit's CheckAuthorization(subject, action_id, details, flags, cancellation_id), as the bus carries it while the
 # account's install runs. Only the PackageKit action id is kept, as a fixed word; anything else reads as unrecorded.
