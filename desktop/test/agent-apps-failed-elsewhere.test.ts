@@ -139,6 +139,7 @@ for (const c of CASES) {
       assert.equal(shown[0]!.textContent?.replace(buttons.map(b => b.textContent).join(""), "").trim(), c.notice, "the notice's words");
       assert.deepEqual(buttons.map(b => b.textContent), [`Open ${c.app.title} setup`], "one button that opens the failed app's setup");
       assert.equal(shown[0]!.querySelector("[role=status], [aria-live]"), null, "no second live region");
+      assert.equal(shown[0]!.matches("[role=status], [aria-live]"), false, "the notice itself is no live region");
       assert.equal(a.doc.activeElement, focused, "the notice takes no focus");
       assert.equal(a.message.textContent, status, "the panel's status line is left alone");
       const sent = a.requests().length;
@@ -291,3 +292,21 @@ test("Claude Code installed with service advice, then its sign-in refused on Ope
     assert.deepEqual(a.actions(), ["agent-app-install:claude", "agent-app-sign-in:claude"], "nothing more is sent");
   } finally { a.dom.window.close(); }
 }));
+
+// A signed-out notice says what the app reads now: when a later list says the same app's sign-in can't be read, the failed sign-in and
+// its Try again stay on the app's own row, but the notice no longer claims it is signed out.
+for (const name of ["codex", "claude"] as const) {
+  const app = signIn(name);
+  test(`${app.title}'s sign-in finished still signed out on OpenCode's setup, then the same app reads unreadable: the signed-out notice goes`, reported(async () => {
+    const { a } = await failElsewhere({ app, press: `Sign in: ${app.title}`, end: "signed-out" });
+    try {
+      assert.equal(a.notices().length, 1, "the notice shows first");
+      const sent = a.requests().length;
+      await accepted(a, [opencode, { ...app, state: "auth-unknown" }]);
+      assert.deepEqual(a.notices(), [], "no signed-out notice once the app no longer reads signed out");
+      assert.deepEqual(a.requests().slice(sent), ["agent-apps"], "only the list was read");
+      a.panel.open(name); a.render();
+      assert.equal(a.detail.body.querySelector(".app-action button")?.getAttribute("aria-label"), `Try again: ${app.title}`, "the app's own failed sign-in stays");
+    } finally { a.dom.window.close(); }
+  }));
+}
