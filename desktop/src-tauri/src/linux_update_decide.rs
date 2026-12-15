@@ -99,7 +99,8 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, setup_reason, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, decide, setup_reason, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
+    use crate::update_receipt::Receipt;
 
     #[test]
     fn failed_check_reports_request_error_unless_the_worker_wrote_a_new_failure() {
@@ -174,6 +175,42 @@ mod tests {
         for version in ["0.190.9", "0.190.8", "0.0.0", "0.190.10.1", "unknown"] {
             assert!(!available_on_disk("0.190.9", version));
         }
+    }
+
+    fn receipt(from: &str, target: &str, phase: &str, reason: Option<&str>) -> Receipt {
+        Receipt { schema: 1, from: from.into(), target: target.into(), phase: phase.into(), reopen: false, relaunch_pending: false,
+            reason: reason.map(Into::into), code: None, outcome: None, blocking: None, continuity: None, handover_until: None }
+    }
+
+    /// The window runs A, B or C; the receipt says what the worker last did. An older window must not mask a newer result,
+    /// an install in progress or a failure as the version that was on disk before it. A job is running in every case.
+    #[test]
+    fn a_window_older_than_the_installed_package_reads_the_latest_result() {
+        let (a, b, c, z) = ("0.205.1", "0.206.0", "0.207.0", "0.0.0");
+        let mut cases: Vec<(&str, &str, &str, &str, Option<&str>, &str, Option<&str>)> = vec![
+            (a, a, b, "installed", None, "ready", Some(b)),
+            (a, b, c, "installed", None, "ready", Some(c)),
+            (b, b, c, "installed", None, "ready", Some(c)),
+            (c, b, c, "installed", None, "current", None),
+            (a, b, b, "installed", None, "ready", Some(b)),
+            (b, b, b, "installed", None, "current", None),
+        ];
+        for window in [a, b] {
+            cases.push((window, b, c, "installing", Some("available"), "available", Some(c)));
+            cases.push((window, b, c, "installing", None, "installing", Some(c)));
+            for reason in ["signature", "network"] {
+                cases.push((window, b, c, "failed", Some(reason), "failed", None));
+                cases.push((window, b, z, "failed", Some(reason), "failed", None));
+            }
+        }
+        for reason in ["signature", "network"] { cases.push((a, z, z, "failed", Some(reason), "failed", None)); }
+        assert_eq!(cases.len(), 20);
+        let wrong: Vec<String> = cases.iter().filter_map(|&(window, from, target, phase, reason, want, version)| {
+            let view = decide(window, receipt(from, target, phase, reason), || true);
+            (view.phase != want || view.version.as_deref() != version).then(|| format!(
+                "window {window}, {from}->{target} {phase} {reason:?}: {} {:?}, expected {want} {version:?}", view.phase, view.version))
+        }).collect();
+        assert!(wrong.is_empty(), "{} of 20 read wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 }
 
