@@ -42,6 +42,8 @@ const versionPlan = { digest: "d".repeat(64), steps: [
 type List = "older-service" | "version-conflict" | "other-copy-app" | "other-copy-cli" | "service";
 /** "initial": the list is blocked from the first read. "focus": it is first supported, and a read on window focus learns the block. */
 type Learned = "initial" | "focus";
+/** What an ownership read answers: another copy or this one, a lost read, or an answer the window can't read. */
+type OwnerAnswer = "another-installation" | "same-installation" | "unreadable" | "malformed";
 
 const MUTATIONS = ["setup", "install", "restart", "start", "stop", "repair-apply", "service-disconnect"];
 /** Repair's answers after running a plan: everything fixed, or the version step left for a later run. */
@@ -55,7 +57,8 @@ const widerPlan = { digest: "e".repeat(64), steps: [...versionPlan.steps, { step
 /** `home`: what Home is doing when the press comes. "ready" is a settled, ready Home; "starting" has its agent host starting (Home
  *  says Reconnecting); "first-run" has no account on this computer yet, so Home asks the person to sign in. */
 type Home = "ready" | "starting" | "first-run";
-async function app(list: List, learned: Learned = "initial", sameVersion = false, home: Home = "ready") {
+/** `holdStartupOwner`: the window's own ownership read at startup is held until the cell releases it. */
+async function app(list: List, learned: Learned = "initial", sameVersion = false, home: Home = "ready", holdStartupOwner = false) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -97,8 +100,8 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
   let failList = false, holdList = false;
   const listWaiters: (() => void)[] = [];
   /** The ownership read's answer, when a cell changes it, and whether it is held. */
-  let ownerAnswer: "another-installation" | "same-installation" | "unreadable" | undefined;
-  let holdOwner = false;
+  let ownerAnswer: OwnerAnswer | undefined;
+  let holdOwner = holdStartupOwner;
   const ownerWaiters: (() => void)[] = [];
   const listAnswer = () => {
     const says = listSays ?? list;
@@ -129,7 +132,9 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
         if (holdOwner) await new Promise<void>(resolve => ownerWaiters.push(resolve));
         const answer = ownerAnswer ?? (other ? "another-installation" : "same-installation");
         if (answer === "unreadable") return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "The installation record could not be read." } } satisfies Frame;
-        return ok({ ownership: answer === "another-installation" ? { state: answer, owner: { kind: list === "other-copy-app" ? "app" : "cli" } } : { state: answer } });
+        if (answer === "malformed") return ok({ ownership: { state: "unexpected" } });
+        const says = listSays ?? list;
+        return ok({ ownership: answer === "another-installation" ? { state: answer, owner: { kind: says === "other-copy-cli" ? "cli" : "app" } } : { state: answer } });
       }
       if (r.op === "about") return ok({ version: APP, machine: "My computer", platform: "linux", arch: "x64", memoryBytes: 16 * 1024 ** 3 });
       if (r.op === "command-line") return ok({ launchers: [] });
@@ -200,7 +205,7 @@ async function app(list: List, learned: Learned = "initial", sameVersion = false
     failList: (on: boolean) => { failList = on; },
     holdList: () => { holdList = true; },
     releaseList: async () => { holdList = false; for (const resolve of listWaiters.splice(0)) resolve(); await advance(1_000); },
-    ownerAnswer: (answer: "another-installation" | "same-installation" | "unreadable") => { ownerAnswer = answer; },
+    ownerAnswer: (answer: OwnerAnswer) => { ownerAnswer = answer; },
     holdOwner: () => { holdOwner = true; },
     releaseOwner: async () => { holdOwner = false; for (const resolve of ownerWaiters.splice(0)) resolve(); await advance(1_000); },
   };
@@ -584,24 +589,53 @@ test("an accepted list still saying another copy during the held check keeps the
   } finally { await a.end(); }
 });
 
-test("a press while an ordinary ownership read is still out starts no second check, and Home still answers at once", async () => {
-  const a = await app("other-copy-app");
-  try {
-    await a.openApps(false);
-    // The window's own ownership read (as at startup or Refresh status) is out and held when Fix is pressed.
-    a.service.holdOwner();
-    a.node<HTMLButtonElement>("view-connection").click(); await a.advance(500);
-    a.node<HTMLButtonElement>("refresh").hidden = false;
-    a.node<HTMLButtonElement>("refresh").click(); await a.advance(500);
-    const before = ownerReads(a);
-    a.node<HTMLButtonElement>("view-apps").click(); await a.advance(500);
-    a.node<HTMLButtonElement>("apps-fix-connection").click(); await a.advance(500);
-    check("pending ordinary read", a, 0, () => {
-      assert.equal(a.card().tab, "view-connection", "the press lands on Connection at once");
-      assert.equal(a.card().focused, "connection-title");
-      assert.equal(ownerReads(a), before, "no second ownership read");
+// Fix pressed while the window's own startup ownership read is still out. Home starts connected with Refresh status hidden and
+// that read unanswered; the next accepted list says another copy. The person opens Codex and presses Fix by keyboard while the
+// read is held, and only then does it answer. The press reads nothing more and changes nothing.
+for (const answer of ["unreadable", "malformed", "another-installation", "same-installation"] as const) {
+  for (const width of [560, 880]) {
+    test(`at ${width} px, Fix pressed while the startup ownership read is out, which then answers ${answer}`, async () => {
+      const a = await app("service", "initial", false, "ready", true);
+      try {
+        a.dom.window.resizeTo?.(width, 660);
+        await a.advance(1_000);
+        check("startup", a, 0, () => {
+          assert.equal(a.node("refresh").hidden, true, "Refresh status is hidden on a connected Home");
+          assert.equal(ownerReads(a), 1, "the startup read is out");
+        });
+        a.service.ownerAnswer(answer);
+        a.service.listSays("other-copy-app");
+        a.node<HTMLButtonElement>("view-apps").click(); await a.advance(1_000);
+        a.node<HTMLButtonElement>("apps-refresh").click(); await a.advance(2_000);
+        a.node("app-list").querySelector<HTMLButtonElement>('[data-app="codex"] .app-open')?.click(); await a.advance(500);
+        const since = a.calls.length;
+        // Enter on a focused button activates it as a click; the hosted render case presses the key itself.
+        const fix = a.node<HTMLButtonElement>("apps-fix-connection");
+        fix.focus(); fix.click(); await a.advance(500);
+        // Both moments are checked and each failure printed, so one run shows the feedback and the destination.
+        let early: unknown;
+        try { check(`${answer} ${width}, before the read answers`, a, since, () => {
+          assert.equal(a.card().tab, "view-connection");
+          assert.equal(a.card().focused, "connection-title");
+          assert.equal(a.node("connection-view").querySelector<HTMLElement>("[data-action-progress]:not([hidden])")?.textContent, "Checking your connection…");
+        }); } catch (error) { early = error; }
+        await a.service.releaseOwner(); await a.advance(1_000);
+        check(`${answer} ${width}, after it answers`, a, since, () => {
+          if (answer === "another-installation") {
+            assert.equal(a.card().title, OTHER_OWNER);
+            assert.equal(a.card().recover?.label, "Repair");
+          } else if (answer === "same-installation") {
+            assert.equal(a.card().title, "This computer is connected");
+            assert.equal(a.card().recover, null);
+          } else {
+            assert.equal(a.card().title, UNKNOWN_OWNER);
+            assert.deepEqual(a.card().recover, { label: "Repair", action: "repair", disabled: false });
+          }
+          assert.equal(ownerReads(a), 1, "one ownership read in all");
+          assert.deepEqual(a.ops(since).filter(op => op === "repair-plan" || MUTATIONS.includes(op)), []);
+        });
+        if (early) throw early;
+      } finally { await a.end(); }
     });
-    await a.service.releaseOwner();
-    check("pending ordinary read, answered", a, 0, () => assert.equal(a.card().title, OTHER_OWNER, "the ordinary read's answer decides"));
-  } finally { await a.end(); }
-});
+  }
+}
