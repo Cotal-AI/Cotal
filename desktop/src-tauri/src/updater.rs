@@ -48,7 +48,7 @@ pub async fn app_update_check(app: tauri::AppHandle, manual: bool) -> Result<Upd
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<UpdateView, String> {
-    use crate::linux_update::{apply_action, request, snapshot, ApplyAction};
+    use crate::linux_update::{apply_action, automatic_installs, install_mode, request, snapshot, ApplyAction};
     let version = app.package_info().version.to_string();
     let before = snapshot(&version)?;
     if !explicit { return Ok(before); }
@@ -56,7 +56,7 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
         ApplyAction::Nothing => return Ok(before),
         ApplyAction::Install => {}
     }
-    let result = request("install").await;
+    let result = request(install_mode(automatic_installs())).await;
     let after = snapshot(&version)?;
     if after.phase != "failed" { result?; }
     Ok(after)

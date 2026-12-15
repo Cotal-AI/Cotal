@@ -55,6 +55,21 @@
   "interrupted": null,
   "unreadable-result": "Cotal couldn’t check the updater."
  },
+ "installMode": [
+  {
+   "automatic": true,
+   "mode": "install"
+  },
+  {
+   "automatic": false,
+   "mode": "admin-install"
+  }
+ ],
+ "administratorUnits": [
+  "admin-install",
+  "enable",
+  "disable"
+ ],
  "cases": [
   {
    "name": "parse: up to date",

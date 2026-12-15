@@ -66,6 +66,14 @@ pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsu
 
 pub enum ApplyAction { Nothing, Install }
 
+/// The worker mode an explicit install starts: the administrator's while automatic installs are off, so a local user never
+/// installs past a machine's choice. The CLI picks by the same rows in `result-cases.json`.
+pub fn install_mode(automatic: bool) -> &'static str { if automatic { "install" } else { "admin-install" } }
+
+/// Whether starting this mode may show the session's authorization prompt. Only the modes the polkit rule answers with an
+/// administrator may; every other start keeps refusing to ask.
+pub fn prompts(mode: &str) -> bool { matches!(mode, "admin-install" | "enable" | "disable") }
+
 /// What an explicit apply does, by the phase before it. A version already installed is reported as it is: an update never
 /// relaunches the app.
 pub fn apply_action(phase: &str) -> ApplyAction {
@@ -94,7 +102,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, decide, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, decide, install_mode, prompts, support_reason, timer_schedules_updates, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -236,6 +244,37 @@ mod tests {
         for sentence in sentences.values().chain(failures.values()).filter_map(|value| value.as_str()) {
             assert!(!sentence.contains('\''), "a sentence uses the typographic apostrophe: {sentence}");
         }
+    }
+
+    /// An explicit update needs an administrator while automatic installs are off, and the window and the CLI pick alike.
+    #[test]
+    fn an_explicit_update_while_automatic_installs_are_off_asks_an_administrator() {
+        assert_eq!(install_mode(true), "install", "control: with automatic installs on, the plain install");
+        assert_eq!(install_mode(false), "admin-install");
+    }
+
+    #[test]
+    fn the_install_mode_matches_the_shared_rows_the_cli_reads() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        let rows = doc["installMode"].as_array().expect("installMode");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let automatic = row["automatic"].as_bool().expect("automatic");
+            assert_eq!(Some(install_mode(automatic)), row["mode"].as_str(), "automatic {automatic}");
+        }
+    }
+
+    /// Only a start that needs an administrator may show the session's prompt; with no agent it is refused and installs
+    /// nothing. Every other start keeps refusing to ask.
+    #[test]
+    fn only_the_administrator_units_may_prompt() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        let administrator: Vec<&str> = doc["administratorUnits"].as_array().expect("administratorUnits").iter()
+            .map(|mode| mode.as_str().expect("a mode")).collect();
+        for mode in ["check", "install", "enable", "disable", "admin-install"] {
+            assert_eq!(prompts(mode), administrator.contains(&mode), "{mode}");
+        }
+        assert!(!prompts("scheduled"), "the timer's unit never prompts");
     }
 }
 
