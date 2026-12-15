@@ -34,7 +34,8 @@ cotal console --space workbench
 
 Use `j` and `k` to move through the roster beside the message feed. Press `a` to attach to a selected managed agent if you have permission. Press Ctrl-] (the default detach key) to return to the console. Both input and output must be terminals for the interactive view. With a pipe or `--plain`, the console prints a line stream.
 
-<ScreenshotPlaceholder title="Cotal terminal console" description="The console shows the agent roster, channels, and recent messages." screen="cotal console" />
+![Cotal console in workbench with six agents, channel tabs, and a live message feed](../assets/console-tui.webp)
+
 *Find the selected agent in the roster before you attach.*
 
 ## Follow activity as lines
@@ -44,6 +45,8 @@ cotal watch --plain --space workbench
 ```
 
 Add `--view messages` to follow messages instead of the mixed activity feed. Use `--view waiting` to see agents reporting that they are waiting. Leave off `--plain` in an interactive terminal to open the full-screen observer. Press `f` to switch views and `g` to return to the latest entries. Press Ctrl-C to close the observer without stopping any agent or service.
+
+![Full-screen cotal watch in workbench showing agent status and recent messages](../assets/watch-tui.webp)
 
 If a line tells you that it cut a message, read the full text from retained channel history. Replace `#planning` with the channel you are watching:
 

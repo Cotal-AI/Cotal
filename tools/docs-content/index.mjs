@@ -21,6 +21,7 @@ const components = {
   AgentSetupCard: { module: '@/components/agent-setup', attributes: [] },
   AgentPrompt: { module: '@/components/agent-setup', attributes: [] },
   ScreenshotPlaceholder: { module: '@/components/screenshot-placeholder', attributes: ['title', 'description', 'screen'], global: true },
+  Video: { module: '@/components/video', attributes: ['src', 'poster', 'title', 'caption'], global: true },
   Card: { module: 'fumadocs-ui/components/card', attributes: ['title', 'href'] },
   Cards: { module: 'fumadocs-ui/components/card', attributes: [] },
   Step: { module: 'fumadocs-ui/components/steps', attributes: [] },
@@ -121,6 +122,13 @@ function semanticComponents(path) {
             requiredText(attrs, 'description', node, path);
             // Exported Markdown leaves the slot out until its screenshot exists, as the site does.
             replaceSource(file, node, () => '');
+          } else if (node.name === 'Video') {
+            if (node.children.length) fail(path, node, `${node.name} does not accept children`);
+            const src = requiredText(attrs, 'src', node, path);
+            const title = requiredText(attrs, 'title', node, path);
+            if (attrs.poster !== undefined) requiredText(attrs, 'poster', node, path);
+            const caption = attrs.caption === undefined ? '' : `\n\n*${escapeLabel(requiredText(attrs, 'caption', node, path))}*`;
+            replaceSource(file, node, () => `${cardLink(`Video: ${title}`, src)}${caption}\n\n`);
           } else if (node.name === 'AgentSetupCard' || node.name === 'AgentPrompt') {
             if (node.children.length) fail(path, node, `${node.name} does not accept children`);
             const heading = node.name === 'AgentSetupCard' ? '## Set up with your agent\n\n' : '';

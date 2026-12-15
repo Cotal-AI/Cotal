@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import { source } from '@/lib/source';
 import { DocsPage, DocsBody, DocsTitle, MarkdownCopyButton, ViewOptionsPopover } from 'fumadocs-ui/layouts/docs/page';
+import { Lightbox } from 'fumadocs-ui/components/image-zoom';
 import { useMDXComponents } from '../../../../mdx-components';
 import { OpenAPIPage } from '@/components/api-page';
 import { getHttpOperationProps } from '@/lib/openapi';
@@ -34,6 +35,7 @@ export default async function Page({params}:Props) {
     <ViewOptionsPopover markdownUrl={markdownUrl} pageUrl={`https://docs.cotal.ai${page.url}`} />
    </div>
    <DocsBody>
+    <Lightbox>
     {nativeProps && operation ? <>
      <div data-native-openapi={operation.document}><OpenAPIPage {...nativeProps} /></div>
      <p>See the <a href={operation.overviewUrl}>HTTP interface overview</a> for authentication and access requirements.</p>
@@ -47,6 +49,7 @@ export default async function Page({params}:Props) {
       <Content components={useMDXComponents({})}/>
      </details>
     </> : <Content components={useMDXComponents({})}/>}
+    </Lightbox>
    </DocsBody>
   </DocsPage>
  );
