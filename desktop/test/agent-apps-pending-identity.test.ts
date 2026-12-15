@@ -167,6 +167,7 @@ for (const reason of ["unconfirmed", "agents-running"] as const) {
 const waitFor = (reason: Reason) => reason === "unconfirmed"
   ? /Cotal couldn't confirm that the background service can use (it|the new apps)\. Choose Check again\.$/
   : /(once|when) the running agents finish\.$/;
+const oldAdvice = (reason: Reason) => reason === "unconfirmed" ? /couldn't confirm/ : /running agents finish/;
 for (const reason of ["unconfirmed", "agents-running"] as const) {
   const results: [string, AgentApp, Refresh, boolean][] = [
     ["signed out", claude({ state: "signed-out", missing: [] }), pending(reason), true],
@@ -232,6 +233,8 @@ for (const [first, then] of changes) {
     try {
       a.list([opencode, claude({ state: "signed-out", missing: [] })], pending(then));
       await a.passive();
+      assert.doesNotMatch(a.message.textContent ?? "", oldAdvice(first), "right after the list, the earlier reason's advice is gone");
+      assert.match(a.message.textContent ?? "", waitFor(then), "right after the list, the latest reason's wait");
       a.signInEndsAs("signed-in");
       await a.press("Sign in: Claude Code");
       assert.equal(a.message.textContent, signedInWith("Claude Code", then), "the latest reason's sentence");
@@ -240,7 +243,6 @@ for (const [first, then] of changes) {
 }
 
 // The latest pending reason decides right after Check again too, before any sign-in: the earlier reason's advice does not linger.
-const oldAdvice = (reason: Reason) => reason === "unconfirmed" ? /couldn't confirm/ : /running agents finish/;
 for (const [first, then] of changes) {
   for (const replaced of [false, true]) {
     test(`install pending (${first}), sign-in unreadable, then Check again pending (${then}) finding ${replaced ? "a replacement" : "the same package"} signed out: the ${then} advice, and no ${first} advice`, reported(async () => {
