@@ -162,7 +162,7 @@ export const OPERATOR_ENV_KEEP = [
  *  throws. A connector sets those names per seat and only when the launch has a value, so a
  *  forwarded one would stand in for a role, model or read set this launch never had. */
 export function launchEnv(
-  opts: { providerKeys?: readonly string[]; mcpKeys?: readonly string[]; envAllow?: readonly string[] } = {},
+  opts: { providerKeys?: readonly string[]; mcpKeys?: readonly string[]; envAllow?: readonly string[]; path?: string } = {},
   source: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   for (const [source, keys] of [["spawn.env", opts.envAllow], ["MCP environment references", opts.mcpKeys]] as const) {
@@ -184,6 +184,9 @@ export function launchEnv(
   for (const k of OS_ENV_ALLOW) copy(k);
   for (const k of OPERATOR_ENV_KEEP) copy(k);
   for (const k of [...(opts.providerKeys ?? []), ...(opts.mcpKeys ?? []), ...(opts.envAllow ?? [])]) copy(k);
+  // The PATH a resolved program was found on replaces only the PATH this copied, under the same name.
+  const pathKey = sourceKey.get("path");
+  if (opts.path !== undefined && pathKey !== undefined && pathKey in env) env[pathKey] = opts.path;
   return env;
 }
 

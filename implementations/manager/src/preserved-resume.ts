@@ -920,7 +920,7 @@ export class PreservedResume {
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
     try {
-      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries) ?? connector;
+      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path) ?? connector;
     } catch (e) {
       return rejectionText(e);
     }
@@ -1040,7 +1040,7 @@ export class PreservedResume {
       // Asked once `exact` is known: an exact seat reopens its retained session or fails, like its
       // manifest launch, so the connector must honor reopenSession before the batch starts any child.
       const unsupported = this.capabilityRefusal(connector, { ...entry.launch, exact })
-        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries);
+        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries, harness.path);
       if (unsupported) return { ok: false, error: unsupported };
       const eventsRefused = this.eventsRefusal(connector, entry.launch.events);
       if (eventsRefused) return { ok: false, error: eventsRefused };
@@ -1055,7 +1055,6 @@ export class PreservedResume {
       try {
         const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
         const launchOpts: LaunchOpts = {
-          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
           name: entry.name,
           displayName: entry.displayName,
           role: entry.role,
@@ -1088,6 +1087,8 @@ export class PreservedResume {
           ...optInLaunchFields(entry.launch),
           ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
+          // The host fields come last, so nothing a request, persona or record carries can stand in for them.
+          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
         };
         const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
         if (preflightOnly) {

@@ -402,7 +402,8 @@ export class SessionRecovery {
         // The seat starts again under the name it last showed, which `set-name` may have changed since
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
-        const named = { ...restart.opts, ...(harness.binaries ? { resolvedBinaries: harness.binaries } : {}), displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+        // The host fields are this read's, never the ones the record kept: a read that has none removes them.
+        const named = { ...restart.opts, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = continueSession !== undefined ? { ...named, continueSession } : named;
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
         const spec = await connector.buildLaunch(opts);

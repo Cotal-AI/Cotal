@@ -21,7 +21,7 @@ export interface ConnectorInventorySettings {
   installedExtensions: boolean;
   machineSetupCommand?: string;
   expectedConnectorGeneration: string;
-  /** Read only this OS account's application PATH, never a seat's environment. */
+  /** Read only this OS account's application PATH. Once read, it is also the PATH a program found on it runs with; its other variables never are. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
 }
 
@@ -111,7 +111,7 @@ export class ConnectorInventory {
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
       const connector = await this.parts.harnessResolution.resolveConnector("claude");
-      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries);
+      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries, this.launchPath);
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
       return `${CLAUDE_WAKE_FAILED} ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
@@ -123,6 +123,10 @@ export class ConnectorInventory {
   }
 
   get applicationPathReadFailure(): string | undefined { return this.applicationPathFailure; }
+
+  /** The PATH the last application read resolved programs on, so a program runs where it was found. Undefined with no reader or
+   *  after a read that failed, since the value an earlier read left is not current. */
+  get launchPath(): string | undefined { return this.applicationPathFailure === undefined ? this.applicationPath : undefined; }
 
   /** Whether `name`'s row is unavailable only because its programs are not on a PATH that was read. */
   isNotInstalled(name: string): boolean {

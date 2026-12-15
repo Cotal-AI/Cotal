@@ -40,7 +40,7 @@ export async function listHermesSavedSessions(opts: SavedSessionListOpts): Promi
   const home = hermesSourceHome();
   if (process.platform !== "linux" || process.env.COTAL_HERMES_ADOPT_HOME?.trim() || !uv || !isAbsolute(uv) ||
       !isAbsolute(opts.cwd) || !isAbsolute(home) || !existsSync(join(home, "state.db"))) return unsupported();
-  const env = launchEnv({ envAllow: opts.envAllow });
+  const env = launchEnv({ envAllow: opts.envAllow, path: opts.resolvedPath });
   if (!existsSync(join(resolve(PROJECT, env.UV_PROJECT_ENVIRONMENT || ".venv"), "bin", "python"))) return unsupported();
   try {
     const { stdout } = await exec(uv, ["run", "--no-sync", "--project", PROJECT, "--quiet", "python", "-P", READER, "list-bound", home, opts.cwd], {

@@ -24,6 +24,9 @@ export interface ConnectorSetupInput {
   readonly machineHost?: boolean;
   /** Absolute harness paths that the machine Manager already resolved and pinned. */
   readonly resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  readonly resolvedPath?: string;
   /** Current authored skills for refreshing an already installed skills integration. */
   readonly skills?: ConnectorSkillsSetupInput;
   /** The space setup is for, when its members sign in. */

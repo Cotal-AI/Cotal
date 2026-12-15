@@ -47,18 +47,19 @@ const NO_REASONING = "a model description did not say whether it reasons";
 /** A model's levels, or the fixed reason they are not listed. */
 type Levels = string[] | { why: string };
 
-/** The environment of the child: what pi's own start gets of the operating system, and nothing of Cotal's and no provider key. */
-function childEnv(): Record<string, string> {
-  const env = launchEnv({});
+/** The environment of the child: what pi's own start gets of the operating system, and nothing of Cotal's and no provider key. Its
+ *  PATH is the one pi was found on when the Manager names it, so the `node` beside pi is the one that runs. */
+function childEnv(path?: string): Record<string, string> {
+  const env = launchEnv({ ...(path !== undefined ? { path } : {}) });
   for (const name of Object.keys(env)) if (/^COTAL_/i.test(name) || name.toUpperCase() === "NODE_OPTIONS") delete env[name];
   return env;
 }
 
 /** Runs the child over `input` and resolves with what it wrote to its answer pipe. Rejects on any failure, and the child never outlives the call. */
-function runChild(entry: string, input: string): Promise<string> {
+function runChild(entry: string, input: string, path?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     // `node` is looked up in the child's own PATH, which is where the shebang of pi's program finds the Node that runs pi.
-    const child = spawn("node", ["--input-type=module", "-e", CHILD, entry], { cwd: dirname(entry), env: childEnv(), stdio: ["pipe", "ignore", "ignore", "pipe"], windowsHide: true });
+    const child = spawn("node", ["--input-type=module", "-e", CHILD, entry], { cwd: dirname(entry), env: childEnv(path), stdio: ["pipe", "ignore", "ignore", "pipe"], windowsHide: true });
     let answer = "";
     let settled = false;
     const finish = (error?: Error): void => {
@@ -97,7 +98,7 @@ function checkedLevels(value: unknown, count: number): { levels: (string[] | nul
 /** The levels pi lists for each descriptor, in order, from the pi install that holds `bin`, or one fixed reason for all of them. `install` is
  *  the selection the caller read before it asked pi for its models, and is read here when the caller has none. `node` is the major version of
  *  the Node the child ran under, a closed number the child reports, and `ms` is how long the read took. */
-export async function readLevels(bin: string, models: readonly { reasoning?: unknown; thinkingLevelMap?: unknown }[], install: PiInstall = selectPiInstall(bin)): Promise<{ levels: Levels[]; node?: number; ms: number }> {
+export async function readLevels(bin: string, models: readonly { reasoning?: unknown; thinkingLevelMap?: unknown }[], install: PiInstall = selectPiInstall(bin), path?: string): Promise<{ levels: Levels[]; node?: number; ms: number }> {
   const started = Date.now();
   const done = (levels: Levels[], node?: number) => ({ levels, ...(node !== undefined ? { node } : {}), ms: Date.now() - started });
   const all = (why: string) => done(models.map(() => ({ why })));
@@ -109,7 +110,7 @@ export async function readLevels(bin: string, models: readonly { reasoning?: unk
     ...(typeof m.thinkingLevelMap === "object" && m.thinkingLevelMap !== null ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
   }));
   let answered: ReturnType<typeof checkedLevels>;
-  try { answered = checkedLevels(JSON.parse(await runChild(entry, JSON.stringify(input))), models.length); }
+  try { answered = checkedLevels(JSON.parse(await runChild(entry, JSON.stringify(input), path)), models.length); }
   catch { return all(NOT_RUN); }
   if (!answered) return all(UNUSABLE);
   return done(models.map((m, at) => {

@@ -39,7 +39,7 @@ function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record
 
 export function claudeSeatModes(opts: SeatModeOpts = {}): readonly SeatModeInfo[] {
   const rows: SeatModeInfo[] = [{ id: "interactive", label: "Interactive" }];
-  if (qualifiedBinary(opts, launchEnv())) rows.push({ id: "structured", label: "Structured" });
+  if (qualifiedBinary(opts, launchEnv({ path: opts.resolvedPath }))) rows.push({ id: "structured", label: "Structured" });
   return rows;
 }
 
