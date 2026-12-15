@@ -5338,8 +5338,8 @@ maximum-capability fixture**, not an adjective: the reference fixture is an agen
 every baseline grant plus capabilities on 3 endpoints x 12 commands each, each targeted
 command in both `self` and `owner` modes, plus journaled submissions and per-goal read
 scopes for all of them. Minting MUST fail loud before emitting a credential that exceeds the
-policy gate (reference: 16 KiB); the transport bound is the CONNECT control line
-(`max_control_line`, §13.12) and the policy gate MUST be the tighter of the two. The mint
+policy gate of 65,024 bytes on every mint path, auth callout included; the transport bound is
+the CONNECT control line (`max_control_line`, §13.12) and the policy gate MUST be the tighter of the two. The mint
 MUST also refuse, before any issuance record is written, a user JWT that it releases for the
 CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
 (`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
@@ -5954,7 +5954,7 @@ maximum-capability CONNECT line. The two floors are checked at the tier that can
   grant set at the policy ceiling, the maximum-capability agent credential and the
   maximum-command serve credential, the encoded credentials, the resulting CONNECT
   lengths), so the floor is a measured quantity; the reference deployment's configured value
-  is 65536; a derived number, not an assertion. The 16 KiB policy gate remains a distinct
+  is 65536; a derived number, not an assertion. The 65,024-byte policy gate remains a distinct
   mint-time cap on credential authority, refused loudly at minting. The same assertion pass
   checks `max_payload ≥` the largest serialized **bounded decision fact** fixture (the
   maximum `RejectionFact`/`QuarantineFact` under the token and detail bounds, §13.4) AND
@@ -8479,9 +8479,9 @@ Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label com
 | `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
 | `label-purge` | `{channel}` | `{channel, result}` |
 
-The shapes are closed. A tag is `name` or `name:value`. Each component matches
-`[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
-with the same name. A bare label of that name remains independent. `label-list` returns distinct
+The shapes are closed. A display label, the `tag` field, is `name` or `name:value`. It is not an
+access tag (§15). Each component matches `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the
+valued form and replaces all valued labels with the same name. A bare label of that name remains independent. `label-list` returns distinct
 labels in lexical order and refuses an absent channel. A label record alone does not make a
 channel exist.
 
@@ -8508,7 +8508,7 @@ restore that an earlier release began and owes the label seal, every label comma
 `failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-seal-owed`, and a sentence that
 says labels are off for the space until the mesh is stopped and started once.
 
-`labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
+`labelVersion` starts at zero. It changes when a channel's labels change and when a purge writes its fence, including for an empty set. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
 unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
 label limit. Display label records do not expire. A channel removed without purge and created
@@ -9228,17 +9228,21 @@ mode that cannot enforce its stored policy.
 
 A tag groups objects for discovery. It affects access only if an access rule matches it. Tags on an
 agent card (§6) are self-reported and MUST NOT enter the authority store or affect access.
+In this section, a tag is an access tag: a record in the authority store that rules can read. A
+channel display label (§13.24) is a separate record with the same spelling. It is not an access
+tag, no rule reads it, and it is never policy input. §13.24 also checks a scope named `tags`.
+That check does not make a display label policy input.
 
 ### 15.1 Record schema
 
 Records are scoped to one authenticated space. The following JSON shapes are closed. All fields are
-required except for the legacy assignment case below. The authority sets `v`, the rule
+required except `same` on a rule and the legacy assignment case below. The authority sets `v`, the rule
 `id`, writer identity, and timestamps. Timestamps are positive safe integers in Unix milliseconds.
 
 | Record | Fields | Key within the space |
 | --- | --- | --- |
 | Tag assignment | `{ v: 1, object, tag, writerOwner, addedBy, addedAt }` | `(object.kind, object.id, tag, writerOwner)` |
-| Access rule | `{ v: 1, id, who, action, which, effect, author, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority and never reused within the space |
+| Access rule | `{ v: 1, id, who, action, which, same?, effect, author, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority and never reused within the space |
 
 A tag is `name` or `name:value`. Each component MUST match `[a-z0-9][a-z0-9_-]{0,63}`.
 The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Tags compare
@@ -9252,6 +9256,13 @@ writer is retired and the new writer is live. In that case the authority MUST ch
 specified in §15.2 and replace `addedBy` without changing the owner key. It MUST preserve
 `addedAt`, the time the assignment was created, and audit the replacement (§15.6). A tag remains on the object while
 any of its assignments remains, subject to the visibility rule in §15.2.
+
+A **set** write names one object and one valued tag `n:v`. In one commit it removes every
+assignment `n:w` with `w` other than `v` that the writer's owner holds on that object, and adds
+`n:v` under that owner if it is absent. It does not touch a bare `n` or other owners' assignments.
+Each removal and the add MUST pass the checks of §15.2 against the same policy revision. If any
+of them is refused, nothing is stored. A set that changes nothing stores nothing. Each assignment
+it removes or adds gets its own audit record, committed with the set (§15.6).
 
 A legacy assignment with no stored `writerOwner` keeps its recorded writer and timestamp. A
 reader of this revision MUST derive its key from that writer's verified owner at the original
@@ -9309,10 +9320,31 @@ assignment owner, but a retired recorded writer cannot supply the writer cap for
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
 kind. Each selector is either an exact `{ kind, id }` or `{ kind, tags }`. The latter requires all
-of 1 to 16 distinct tags. Their order does not affect the match. In addition, `which` can be
+of 1 to 16 distinct tag conditions. Their order does not affect the match. In addition, `which` can be
 `{ kind: "channel", pattern }` with a channel pattern under §3. Each rule has exactly one
 `action` and an `effect` of `may` (grant) or
 `may-not` (forbid).
+
+A tag condition takes one of these forms. `name` is one tag component and `prefix` is 1 to 63
+bytes matching `[a-z0-9][a-z0-9_-]{0,62}`. `*` is valid only as the last character of a
+condition and never appears in a stored tag.
+
+| Condition | Matches an object that carries |
+| --- | --- |
+| `name` or `name:value` | That tag, compared byte for byte |
+| `name:*` | Any tag `name:v`, for any value `v`. A bare `name` does not match. |
+| `name:prefix*` | Any tag `name:v` whose value `v` starts with `prefix`, including `v` equal to `prefix`. The test is a plain byte prefix test. |
+
+A rule MAY also carry `same`, an array of 1 to 4 distinct tag names, each one tag component. For each name `n` in `same`,
+the rule matches a subject and an object only if some value `v` exists such that the rule can read
+an assignment `n:v` on the subject and an assignment `n:v` on the object. A subject or object with
+no readable valued `n` tag does not match, so a grant gives nothing and a forbid does not apply.
+With several values on either side, one shared value is enough. A bare `n` tag is not a value. For
+example, `{ who: { kind: "agent", tags: ["project:*"] }, action: "read", which: { kind: "channel",
+pattern: ">" }, same: ["project"], effect: "may" }` lets agents read channels that share their
+`project` value. Groups nested in groups are not part of this contract. A deployment MAY restrict
+the values a category takes or limit a category to one value per object. It MUST apply that
+setting before the write reaches the authority, and the setting MUST NOT change evaluation.
 
 The actions for channels are `read`, including retained content, and `post`. For an endpoint the
 action has the shape `{ call: command, instanceId }`, where `command` is one exact name from the
@@ -9390,9 +9422,10 @@ naming a permanent agent ID can be resolved only through its committed active li
 It does not let the old caller lifecycle use the command or grant any class-wide request form.
 
 Before adding or removing a tag assignment, the authority MUST check every stored rule that
-reads or would read that assignment, regardless of which side wrote the rule. The rule must
-reference that tag on the edited object kind, and the assignment owner must satisfy the tag trust
-rule in §15.3. An assignment a rule cannot read is not subject to that rule's edit check. The
+reads or would read that assignment, regardless of which side wrote the rule. The tag must
+satisfy one of the rule's tag conditions or `same` names on the edited object kind, and the
+assignment owner must satisfy the tag trust rule in §15.3. A set write is checked as its removals
+and its add. An assignment a rule cannot read is not subject to that rule's edit check. The
 authority MUST check the same delegation authority to write each such rule as if the editor were
 its author, including `access`, reach, and any additional action-specific restriction. The check MUST cover
 the full scope of the existing rule within its recorded reach, including eligible subjects that
@@ -9432,9 +9465,9 @@ selectors, action, effect, or author.
 This refusal does not grant access to any rule record.
 
 The authority authenticates and authorizes the caller at the write. A stored rule is the recorded
-decision. Evaluation, renewal, and reissue MUST NOT require the writer to be present, to give fresh
-approval, or to renew a permission solely to keep that decision effective. The authority MUST NOT
-copy rule results into standing grants.
+decision. Evaluation, renewal, and reissue MUST NOT require the writer or the space owner to be
+online, to give fresh approval, or to renew a permission solely to keep that decision effective.
+The authority MUST NOT copy rule results into standing grants.
 
 ### 15.3 Evaluation and mixed versions
 
@@ -9451,10 +9484,10 @@ does not supply the proof of service-instance ownership required for a `call` ru
 A service owner's `call` rule therefore reads assignments of the rule author's owner, not a
 space owner's assignments solely by virtue of space ownership. The authority MUST retain the verified owner identity at the
 time of the rule write as part of the rule's recorded delegation. This test applies to `who`,
-`which`, and any tag-based exceptions a later revision defines. Other assignments remain labels
-for discovery but neither satisfy the rule nor trigger its tag edit check. The test is independent
-of which subjects match the rule and does not expand the rule's reach. A tag matches if the rule
-can read at least one assignment for that tag on the object.
+`which`, `same`, and any tag-based exceptions a later revision defines. Other assignments still
+group objects for discovery but neither satisfy the rule nor trigger its tag edit check. The test is independent
+of which subjects match the rule and does not expand the rule's reach. A tag condition matches if
+the rule can read at least one assignment on the object whose tag satisfies the condition.
 
 First determine the applicable forbids. A forbid matches using the stored selectors and reach,
 without testing whether its author holds the forbidden action. Then start with the space's
@@ -9462,8 +9495,9 @@ independent grants, excluding forbidden access. An independent grant comes from 
 space's authority or membership and does not depend on any rule. Launch and other delegated
 grants retain their existing authority limits. At each evaluation, a grant's author and the
 recorded writer of each assignment that supplies a match MUST hold the authority that kind of
-grant requires of its author. Each required tag needs its own eligible record: one assignment
-for that tag which the rule can read and whose `addedBy` meets the cap. A writer who lacks that
+grant requires of its author. Each tag condition needs its own eligible record: one assignment
+that satisfies it, which the rule can read and whose `addedBy` meets the cap. Each `same` name
+needs one such record on the subject and one on the object, with the same value. A writer who lacks that
 authority does not invalidate another eligible assignment. These caps do not apply to forbids.
 
 A subject-side delegation requires its author and each contributing recorded tag writer to hold
@@ -9542,7 +9576,15 @@ history reader instead. Section 9's separate stream metadata surface does not gr
 message bodies or stored tag records.
 A `read` forbid does not hide channel names, sender IDs, or counts exposed by that surface.
 
-The §13.9 JWT policy gate (16 KiB in the reference deployment) applies to rule-derived JWTs.
+A tag condition or `same` lowers to literal rows. The authority evaluates the rule for each
+subject against current assignments and emits one row for each concrete channel name it matches,
+including an absent name that keeps matching assignments (§15.1). For example, a `same: ["project"]`
+read grant gives an agent with `project:checkout` one subscribe `allow` row for each channel name
+that carries `project:checkout`. A forbid lowers the same way to `deny` rows. Neither form lowers to
+a wildcard row. A `which` pattern without tag conditions or `same` lowers to the pattern subject.
+A tag write that changes which names match is a policy change under §15.5.
+
+The §13.9 JWT policy gate of 65,024 bytes applies to every rule-derived JWT on every mint path.
 Before recording an issuance under this section, the issuer MUST check that gate and the
 applicable §13.9 transport bounds. For a callout, the full sealed response MUST fit the smaller
 of the cluster-asserted and connection `max_payload` bounds. The signed denial requirements of
@@ -9557,7 +9599,9 @@ broker received or accepted the response.
 The authority MUST evaluate the proposed result before committing a tag or rule write, including a
 removal. It MUST refuse without changing stored policy if it cannot verify the credential modes
 that would be affected or if the resulting credential for any affected principal cannot fit the
-§13.9 budgets. A precommit refusal MUST tell the writer that nothing was stored and why.
+§13.9 budgets. A protective write, such as a forbid that adds `deny` rows, gets the same refusal.
+The authority MUST NOT drop other access to make room for it. A precommit refusal MUST tell the
+writer that nothing was stored and why, so the writer can narrow the write.
 
 A tag, rule, direct grant, or membership change MUST be evaluated on the server, including when
 an agent writer's permanent ID is retired or the writer otherwise loses authority. A parent
@@ -9570,8 +9614,9 @@ policy for affected principals, including any issuance already in progress. The 
 order concurrent policy mutations and credential releases against the same committed policy so
 that a credential checked before a change cannot escape its fence. The committed change remains
 stored even if later enforcement cannot be confirmed. Trusted readers and operation handlers
-MUST enforce its denials from commit, without widening the effective broker credential. Before
-releasing any credential for an affected principal under the new policy, the authority MUST
+MUST enforce its denials from commit, without widening the effective broker credential. Except
+for the overlap below, before releasing any credential for an affected principal under the new
+policy, the authority MUST
 revoke superseded credentials, verify eviction of their live connections (§13.1, §13.9),
 and complete both of these steps for affected reads:
 
@@ -9591,6 +9636,16 @@ that the change is stored but enforcement is not confirmed, with the reason. It 
 success while old access may still be usable. Recovery MUST finish enforcement against committed
 policy, not restore the old grants. A later issuance MUST read the committed policy and MUST NOT
 bypass an incomplete enforcement boundary.
+
+A narrowing MAY overlap. For a change that only narrows a principal's access, the authority MAY
+release the replacement credential after the two read steps above and before it verifies eviction
+of the superseded connections, so the new connection can start while the old one ends. The old
+broker access MUST end within 3 seconds of commit, measured from commit to verified eviction. If
+eviction is not verified within that bound, enforcement is not confirmed: the authority MUST
+release no further credential for that principal and tell the writer as the previous paragraph
+says. Revoking an agent or a credential has no overlap: the authority MUST revoke and
+verify eviction before it releases any credential for that principal, and a revoked principal
+gets none.
 
 The authority MUST automatically reissue and reconnect affected online agents without another
 owner sign-in or approval and without replacing their lifecycle. For a large set it MUST reconnect
@@ -10117,7 +10172,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-01 | **Tags and access rule contract (§9, §15, Appendix B), additive.** Define tag assignments, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement. This revision defines no management endpoint and enables no writes. |
+| 2026-12-15 | **Tags and access rule contract (§9, §13.9, §13.24, §15, Appendix B), additive.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement with a bounded overlap for a narrowing. §13.9's policy gate is 65,024 bytes on every mint path. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
 | 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
 | 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |
