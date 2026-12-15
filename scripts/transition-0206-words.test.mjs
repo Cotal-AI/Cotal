@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { admissionWord, gradeTransition, journalWords } from './transition-0206-words.mjs';
+import * as words from './transition-0206-words.mjs';
+import { hostedConsentSeatRetained, hostedTurnPassed, hostedTurnReceipt, retainedSeatAssertion, turnAnswer } from './hosted-consent-seat.mjs';
+import { transitionReceipt } from './transition-0206-cell.mjs';
 
 const space = 'upgrade_space';
 const line = text => `machine daemon: ${text}`;
@@ -86,4 +89,69 @@ test('the control passes only when the Manager moved, the turn answered once and
     const reading = control(); change(reading);
     assert.equal(gradeTransition(reading), 'fail', JSON.stringify(reading));
   }
+});
+
+const versions = { source: '0.206.0', target: '0.207.0' };
+const seatName = 'upgrade_proof_worker';
+const turnRequest = 'upgrade-proof:after-manager-target';
+const json = result => JSON.stringify({ result });
+
+/** A control cell report built the way the cell builds it, from one change to an otherwise passing run. */
+function controlReport(change = {}) {
+  const run = { seatAfter: { id: 'seat-1', lifecycleUid: 'life-1', name: seatName, status: 'running' }, coreAfter: versions.source,
+    observedBefore: { answering: true, service: versions.source, manager: versions.source }, ...change };
+  const seatBefore = { id: 'seat-1', lifecycleUid: 'life-1', name: seatName, status: 'running' };
+  const observedAfter = { answering: true, service: versions.target, manager: versions.target };
+  const report = {
+    agentBefore: json({ kind: 'seats', items: [seatBefore], managers: [{ instanceId: 'manager-0', state: 'answered' }] }),
+    managerHost: { space,
+      after: { exit: 0, stdout: json({ kind: 'seats', items: [run.seatAfter], managers: [{ instanceId: 'manager-1', state: 'answered' }] }) },
+      statusAfter: { exit: 0, stdout: json({ managers: [{ space, state: 'answering', instanceId: 'manager-1' }] }) } },
+    assertions: [], cleanupSafety: { passed: true },
+  };
+  report.managerHost.turn = hostedTurnReceipt({ versions, read: { outcome: 'reached', reads: 3 },
+    before: turnAnswer([`upgrade-proof:before:life-1:${versions.source}`], 'upgrade-proof:before', 'life-1'),
+    after: turnAnswer([`${turnRequest}:life-1:${run.coreAfter}`], turnRequest, 'life-1'),
+    observedBefore: run.observedBefore, observedAfter,
+    extensionsBefore: [{ source: 'seeded', version: versions.source }], extensionsAfter: [{ source: 'seeded', version: versions.target }] });
+  report.assertions.push({ name: retainedSeatAssertion, passed: hostedConsentSeatRetained(report) });
+  report.assertions.push({ name: 'daemon-hosted stand-in answers once after the Manager reached the target', passed: hostedTurnPassed(report.managerHost.turn) });
+  report.result = report.assertions.every(row => row.passed) ? 'passed' : 'failed';
+  report.transition = transitionReceipt({ kase: 'control', start: 'not-asked', admission: 'retain-hosted', versions,
+    journal: { words: [], refused: [], notAdopted: 0, moveLines: 0, unmatchedLines: 0 },
+    before: run.observedBefore, after: observedAfter, seatBefore: report.agentBefore, seatAfter: report.managerHost.after.stdout, seatName,
+    workflow: { before: 'none', after: 'none' }, turnAfter: report.managerHost.turn.afterManagerTarget });
+  return report;
+}
+
+const failedSeatOrTurn = {
+  'the seat came back under another id': { seatAfter: { id: 'seat-2', lifecycleUid: 'life-1', name: seatName, status: 'running' } },
+  'the seat is not running': { seatAfter: { id: 'seat-1', lifecycleUid: 'life-1', name: seatName, status: 'stopped' } },
+  'the stand-in answered from another core': { coreAfter: versions.target },
+  'the Manager version before the update was unread': { observedBefore: { answering: true, service: versions.source } },
+  'the Manager was at the target before the update': { observedBefore: { answering: true, service: versions.source, manager: versions.target } },
+};
+
+test('the control reading fails when the cell failed its seat or turn check, whatever its transition label says', () => {
+  const reports = Object.entries(failedSeatOrTurn).map(([name, change]) => [name, controlReport(change)]);
+  for (const [name, report] of reports) {
+    assert.equal(report.result, 'failed', name);
+    assert.equal(report.transition.grade, 'pass', `${name}: the transition label alone reads pass`);
+  }
+  assert.equal(typeof words.transitionReading, 'function', 'the reading is taken from the whole cell report');
+  assert.equal(words.transitionReading(controlReport(), 'control').grade, 'pass');
+  for (const [name, report] of reports) assert.equal(words.transitionReading(report, 'control').grade, 'fail', name);
+});
+
+test('the control reading fails when the cell cleanup failed', () => {
+  const report = controlReport();
+  report.cleanupSafety = { passed: false };
+  report.result = 'failed';
+  assert.equal(words.transitionReading(report, 'control').grade, 'fail');
+});
+
+test('case W keeps its measurement grade from a failed cell, and a cell with no reading is not reached', () => {
+  const reading = { ...wa(), grade: 'measurement-wa' };
+  assert.deepEqual(words.transitionReading({ result: 'failed', cleanupSafety: { passed: true }, transition: reading }, 'workflow'), reading);
+  assert.deepEqual(words.transitionReading({ result: 'failed' }, 'control'), { case: 'control', grade: 'not-reached' });
 });
