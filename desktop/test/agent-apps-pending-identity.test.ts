@@ -87,7 +87,7 @@ const signedInWith = (title: string, reason: Reason) => reason === "unconfirmed"
   : `${title} is signed in. Your spaces can use it once the running agents finish.`;
 const general = (reason: Reason) => reason === "unconfirmed"
   ? "Cotal couldn't confirm that the background service can use the new apps. Choose Check again."
-  : "The background service can pick up new apps when the running agents finish.";
+  : "Your spaces can use the new apps once the running agents finish.";
 
 function reported(run: () => Promise<void>) {
   return async () => {
@@ -214,7 +214,7 @@ test("a list with no refresh answer is not a pickup: the wait stays after a late
 }));
 
 // With no app-specific claim, the general agents-running sentence is the same wherever the banner shows it, the list path included.
-test("a plain list that reports the service waiting for running agents, with no install of this window's to name, shows the general sentence", reported(async () => {
+test("control: a plain list that reports the service waiting for running agents, with no install of this window's to name, shows the general sentence", reported(async () => {
   const a = await openPanel([opencode, claude({ state: "signed-in", missing: [] })], { state: "refreshed" });
   try {
     a.list([opencode, claude({ state: "signed-in", missing: [] })], pending("agents-running"));
@@ -237,4 +237,23 @@ for (const [first, then] of changes) {
       assert.equal(a.message.textContent, signedInWith("Claude Code", then), "the latest reason's sentence");
     } finally { a.dom.window.close(); }
   }));
+}
+
+// The latest pending reason decides right after Check again too, before any sign-in: the earlier reason's advice does not linger.
+const oldAdvice = (reason: Reason) => reason === "unconfirmed" ? /couldn't confirm/ : /running agents finish/;
+for (const [first, then] of changes) {
+  for (const replaced of [false, true]) {
+    test(`install pending (${first}), sign-in unreadable, then Check again pending (${then}) finding ${replaced ? "a replacement" : "the same package"} signed out: the ${then} advice, and no ${first} advice`, reported(async () => {
+      const a = await installedPending(first);
+      try {
+        a.list([opencode, claude({ state: "signed-out", missing: [], ...(replaced ? { package: "claude-next" } : {}) })], pending(then));
+        await a.checkAgain();
+        const line = a.message.textContent ?? "";
+        assert.doesNotMatch(line, oldAdvice(first), "the earlier reason's advice is gone");
+        if (replaced) assert.equal(line, general(then), "a replacement keeps only the general wait for the latest reason");
+        else assert.match(line, waitFor(then), "the latest reason's wait");
+        assert.deepEqual(a.actions(), ["agent-app-install:claude", "agent-app-sign-in:claude"], "no action beyond the install and its sign-in");
+      } finally { a.dom.window.close(); }
+    }));
+  }
 }
