@@ -211,3 +211,14 @@ test("a list with no refresh answer is not a pickup: the wait stays after a late
     assert.equal(a.message.textContent, signedInWith("Claude Code", "unconfirmed"), "still signed in with the wait");
   } finally { a.dom.window.close(); }
 }));
+
+// With no app-specific claim, the general agents-running sentence is the same wherever the banner shows it, the list path included.
+test("a plain list that reports the service waiting for running agents, with no install of this window's to name, shows the general sentence", reported(async () => {
+  const a = await openPanel([opencode, claude({ state: "signed-in", missing: [] })], { state: "refreshed" });
+  try {
+    a.list([opencode, claude({ state: "signed-in", missing: [] })], pending("agents-running"));
+    await a.passive();
+    assert.equal(a.message.textContent, general("agents-running"), "the general agents-running sentence");
+    assert.deepEqual(a.actions(), [], "nothing but list reads");
+  } finally { a.dom.window.close(); }
+}));
