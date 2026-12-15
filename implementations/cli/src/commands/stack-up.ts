@@ -75,6 +75,7 @@ import { definitionRootMatch, serviceDefinitionStore, validateServiceDefinition,
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, serviceRecordsWriteProblem, type ServiceInstance, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareKernelServiceStop, prepareProcessService, readOwnedLogTail, readServiceLog, removeServiceLogs, removeStoppedInstanceRecords, settleExitedInstances, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { owningSystemdUnit } from "../lib/systemd-supervision.js";
+import { captureAuthRecovery, passAuthGate } from "../lib/auth-recovery.js";
 import { listLedgerFiles } from "../lib/manifest/ledger.js";
 import { listAdditiveTeamAttempts, retainedAdditiveTeamAttempts, type AdditiveTeamAttempt } from "../lib/team-additive-attempt.js";
 import { freshTeamAttemptSettled, listFreshTeamAttempts, listFreshTeamSummaries } from "../lib/team-fresh.js";
@@ -1089,6 +1090,9 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
   const brokerRunning = brokerRows.length === 1 && observeServiceProcess(brokerRows[0]!.record.value) === "running";
   const readSeed = () => request.manifest?.seed ?? loadChannelsFile(root, request.channels, mode === "open");
   const seed = brokerRunning ? undefined : readSeed();
+  // A user stack's dead auth member is judged from evidence read before the cleanup and journal write below.
+  const recovery = mode === "user" && brokerRunning && current ? captureAuthRecovery(root, space, current, request) : undefined;
+  let authRecovered = false;
   // A record under the root whose process is gone, or whose pid now runs another start than its pin
   // records, fronts nothing, as after a reboot. It is removed before any member starts, as a complete
   // `down` removes it, because a process this up starts can take its pid and make it read as live.
@@ -1139,8 +1143,9 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       ...(role === "manager" && request.managerSeatCap !== undefined ? { managerSeatCap: request.managerSeatCap } : {}),
       ...(role === "manager" && request.managerMaxAgents !== undefined ? { managerMaxAgents: request.managerMaxAgents } : {}),
     });
-    mark(role, { instanceId: started.instance.name, state: started.noOp ? "reused" : "started", replacement: undefined, process: started.instance.record.value.process });
-    if (!started.noOp) changed.push(instanceProjection(started.instance));
+    const fresh = !started.noOp || role === "auth" && authRecovered;
+    mark(role, { instanceId: started.instance.name, state: fresh ? "started" : "reused", replacement: undefined, process: started.instance.record.value.process });
+    if (fresh) changed.push(instanceProjection(started.instance));
     return started.instance;
   };
   // Set only when a user stack's manager is withheld for want of an existing login and grant. That
@@ -1271,11 +1276,10 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       streamsRecreated = await native.recreateDeletedStreams({ root, space, server, mode, readSeed });
       failedRole = undefined;
     }
-    // A stopped user-auth service under an already-running broker is refused before delivery
-    // mints a credential or starts; its native preparation runs only with a broker start.
+    // A stopped user-auth service under an already-running broker is refused before delivery mints a
+    // credential or starts, unless it is the exact dead member the capture above allows to start again.
     if (mode === "user" && !prepared?.user) {
-      const authRows = serviceInstances(space, STACK_DEFINITION.auth);
-      if (authRows.length !== 1 || observeServiceProcess(authRows[0]!.record.value) !== "running") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the user stack's auth service is stopped while its broker still runs; its native preparation runs only with a broker start, so it was not started from other material", { target: { root, space }, remedy: "stop the stack with bare `cotal down`, then run bare `cotal up`" });
+      authRecovered = await passAuthGate(root, space, recovery);
     }
     // Delivery, before a user stack's auth service so its liveness oracle answers a plane-claim
     // reclaim. Its native credential is minted into the root's own store key; the adapter gets only
