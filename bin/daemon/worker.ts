@@ -3,7 +3,7 @@ import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
-import type { ConnectCheckResult, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
+import type { ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
@@ -27,6 +27,22 @@ import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import type { ManagerControl } from "./manager-unit.js";
+
+const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
+const PREPARING_WAIT_REASONS = new Set([
+  "preparing activation", "verifying the installed entry", "preparing the worker runtime",
+  "worker runtime retained", "systemd started the worker process", "worker authenticated",
+  "worker initialized", "Daemon worker verified retained Managers",
+]);
+
+function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): DaemonGenerationMeta {
+  const agentsWaiting = meta?.agentsWaiting || AGENTS_WAIT_PREFIX.test(waiting) ? true : undefined;
+  if (meta?.state) return { state: meta.state, ...(agentsWaiting ? { agentsWaiting } : {}) };
+  if (agentsWaiting) return { agentsWaiting };
+  if (waiting.startsWith("activation failed:")) return { state: "attempt-failed" };
+  if (PREPARING_WAIT_REASONS.has(waiting)) return { state: "preparing" };
+  return {};
+}
 
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
@@ -415,8 +431,16 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     generationSeats: managers.generationSeats,
     prepareHostedHandoff: async () => { await resumed; return managers.prepareHandoff(); },
     abortHostedHandoff: managers.abortHandoff,
-    generationPending(installed: string | undefined, waiting = "preparing activation") {
-      generation = installed ? { installed, running: opts.version, waiting } : undefined;
+    generationPending(installed: string | undefined, waiting = "preparing activation", meta?: DaemonGenerationMeta) {
+      if (!installed) { generation = undefined; notifyStatusWatchers(); return; }
+      const resolved = inferGenerationMeta(waiting, meta);
+      generation = {
+        installed,
+        running: opts.version,
+        waiting,
+        ...(resolved.state ? { state: resolved.state } : {}),
+        ...(resolved.agentsWaiting ? { agentsWaiting: true } : {}),
+      };
       notifyStatusWatchers();
     },
     async prepareGenerationRestart(owner: string) {

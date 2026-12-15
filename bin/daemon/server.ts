@@ -20,7 +20,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
 import { generationOf, holdLifetime, holdSocketEndpoint, processBirth, reclaimSocket, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
-import { encode, parseRequest, type DaemonResponse, type DaemonStatus, type ParsedDaemonRequest } from "./protocol.js";
+import { encode, parseRequest, type DaemonGenerationMeta, type DaemonResponse, type DaemonStatus, type ParsedDaemonRequest } from "./protocol.js";
 import type { LoginCoordinator } from "./login.js";
 import { createServiceConnections, type ServiceConnections } from "./service.js";
 import { homeCotalDir } from "@cotal-ai/workspace";
@@ -63,7 +63,7 @@ export interface RunningDaemon {
   status(): DaemonStatus;
   readonly observeDiskFull: ObserveWrite;
   generationSeats(): Promise<{ space: string; seats: number }[]>;
-  generationPending(installed: string | undefined, waiting?: string): void;
+  generationPending(installed: string | undefined, waiting?: string, meta?: DaemonGenerationMeta): void;
   prepareGenerationRestart(): Promise<void>;
   prepareHostedHandoff(): Promise<boolean>;
   abortHostedHandoff(): void;

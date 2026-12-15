@@ -20,6 +20,7 @@ export interface RecoveryHost<P> {
   /** Give the writer to this worker, or take it from every worker. */
   grant(from: P): void;
   revoke(): void;
+  onFailedClosed?(): void;
   log(line: string): void;
 }
 
@@ -72,6 +73,7 @@ export function recover<P extends Recoverable>(host: RecoveryHost<P>, from: P, o
       () => {
         if (stale()) return;
         host.revoke();
+        host.onFailedClosed?.();
         host.log("daemon: recovery=failed-closed");
       },
     );
