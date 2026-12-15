@@ -156,6 +156,14 @@ export interface DaemonUpdateStatus {
   readonly fallback?: { readonly version: string; readonly to?: string; readonly reason: string; readonly at: string };
 }
 
+/** Closed host-side activation state words emitted by the daemon. Bridge-only `"not-confirmed"` never appears on daemon frames. */
+export type DaemonGenerationState = "preparing" | "switching" | "retry-pending" | "attempt-failed" | "worker-restarting";
+
+export interface DaemonGenerationMeta {
+  readonly state?: DaemonGenerationState;
+  readonly agentsWaiting?: true;
+}
+
 export interface DaemonStatus {
   readonly logoutCleanupProgress?: true;
   readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
@@ -176,7 +184,13 @@ export interface DaemonStatus {
   readonly update?: DaemonUpdateStatus;
   readonly account?: AccountComputerStatus;
   readonly reconnectNotSaved?: readonly string[];
-  readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string };
+  readonly generation?: {
+    readonly installed: string;
+    readonly running: string;
+    readonly waiting: string;
+    readonly state?: DaemonGenerationState;
+    readonly agentsWaiting?: true;
+  };
   readonly managers?: readonly HostedManager[];
   readonly agents?: readonly HostedAgents[];
   /** The local control listener is bound and verified. It does NOT mean connected to a mesh or Cloud. */
