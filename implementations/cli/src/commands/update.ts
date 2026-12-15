@@ -55,7 +55,7 @@ import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-rec
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
 import { readUpdatePending } from "../lib/update-pending.js";
-import { snapshotUpdateClosure, type UpdateSnapshot } from "../lib/update-snapshot.js";
+import { checkSnapshotFolder, claimSnapshotLocks, lockSnapshotFolder, snapshotUpdateClosure, type SnapshotLocks, type UpdateSnapshot } from "../lib/update-snapshot.js";
 import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
 import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
@@ -543,11 +543,19 @@ async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: s
     if (decision.action !== "restore") throw new CommandFailure("refused", decision.action === "active" ? "LIFECYCLE_BLOCKED" : decision.action === "wait" ? "CONFLICT" : "DEPENDENCY_UNAVAILABLE", decision.instruction, { native: { code: decision.action === "active" ? "UPDATE_RECOVERY_OWNER_ACTIVE" : decision.action === "wait" ? "UPDATE_RECOVERY_OBSERVATION_WAIT" : "UPDATE_RECOVERY_INSPECTION_FAILED" }, ...(decision.action === "active" ? {} : { remedy: "follow the recovery instruction above, then run `cotal update --self`" }) });
     if (!record.owner) return;
     return await withPosixGateScratch(undefined, async () => {
+      let locks: SnapshotLocks | undefined;
+      let claiming = false;
       try {
         if (!record.snapshot) throw new Error("interrupted update has no closure snapshot");
+        const folder = checkSnapshotFolder(record.snapshot);
+        // A process of the failed update may still hold the seed lock and the extension writer. They are taken before the record is
+        // rewritten, and a claim that gives up leaves the record as it was.
+        claiming = true;
+        locks = lockSnapshotFolder(folder);
+        claiming = false;
         pinPosixGateIfNeeded(rt.env);
         writeUpdateRecovery({ ...record, owner: updateClosureOwner(), phase: "restoring" });
-      const snapshot = snapshotUpdateClosure(record.snapshot);
+      const snapshot = snapshotUpdateClosure(locks);
       const completedRollback = !record.execution && !startup && record.phase === "paused" && record.installed === record.previous
         && record.renames !== undefined && record.renames.length > 0 && record.renames.every(entry => entry.done);
       const prefix = rt.installPrefix();
@@ -615,11 +623,12 @@ async function recoverUnderClosure(rt: UpdateRuntime, startup: boolean, flags: s
         return { entry, version: record.previous, ...(isWaitingRestore(record) ? { resumed: true } as const : {}) };
       } finally { await releaseAdmission?.(); }
       } catch (error) {
+        if (claiming) throw error;
         if (keepRestorePending(error, record.previous)) throw new CommandFailure("failed", "OPERATION_FAILED", waitingRestore);
         const recovery = readUpdateRecovery();
         if (recovery) writeUpdateRecovery({ ...recovery, phase: "paused", reason: `interrupted update restore failed: ${message(error)}` });
         throw error;
-      }
+      } finally { locks?.release(); }
     });
   } finally { release(); }
 }
@@ -1189,7 +1198,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     releaseClosure = claimUpdateClosureAccess();
     rt.out("Saving update recovery snapshot");
-    snapshot = snapshotUpdateClosure();
+    snapshot = snapshotUpdateClosure(claimSnapshotLocks());
     rt.out(`✓ recovery snapshot saved (${((Date.now() - snapshotStarted) / 1000).toFixed(1)} s)`);
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }

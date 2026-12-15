@@ -57,7 +57,7 @@ try {
     Object.defineProperty(process, "platform", { value: "win32" });
   }
   const workspace = await import("@cotal-ai/workspace");
-  const { snapshotUpdateClosure } = await import("../../../implementations/cli/src/lib/update-snapshot.js");
+  const { claimSnapshotLocks, snapshotUpdateClosure } = await import("../../../implementations/cli/src/lib/update-snapshot.js");
   const { stageExtensions } = await import("../../../implementations/cli/src/lib/extension-stage.js");
   const { runSeed } = await import("../../../implementations/cli/src/seed/reconcile.js");
   const { win32ProcessBinding } = await import("../src/win32-process.js");
@@ -281,7 +281,7 @@ try {
         const copy = await mutate();
         assert.equal(realpathSync.native(join(copy, "extensions", "peer")), realpathSync.native(target));
         await cell("W8 snapshot preserves the peer junction", () => {
-          const snapshot = snapshotUpdateClosure();
+          const snapshot = snapshotUpdateClosure(claimSnapshotLocks());
           try { assert.equal(realpathSync.native(join(snapshot.path, "extensions", "peer")), realpathSync.native(target)); }
           finally { snapshot.discard(); }
         });
@@ -320,7 +320,7 @@ try {
       else writable = proof;
       try {
         assert.throws(() => workspace.beginConnectorWrite(), /entry\.js.*lets another account write/);
-        assert.throws(() => snapshotUpdateClosure().discard(), /entry\.js.*lets another account write/);
+        assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks()).discard(), /entry\.js.*lets another account write/);
         await cell("W11 extension staging also refuses a writable descendant", () => {
           assert.throws(() => stageExtensions().discard(), /entry\.js.*lets another account write/);
         });

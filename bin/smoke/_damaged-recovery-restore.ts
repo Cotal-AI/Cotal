@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { assertUpdateRecoveryFits, claimUpdateClosureAccess, readUpdateRecovery, writeUpdateRecovery, type UpdateRecovery } from "@cotal-ai/workspace";
-import { snapshotUpdateClosure } from "../../implementations/cli/src/lib/update-snapshot.js";
+import { claimSnapshotLocks, snapshotUpdateClosure } from "../../implementations/cli/src/lib/update-snapshot.js";
 
 const [countText, sentence, modeText] = process.argv.slice(2);
 const mode = modeText ?? "restore";
@@ -66,7 +66,7 @@ const recordFile = join(process.env.COTAL_HOME!, "update-recovery.json");
 const release = claimUpdateClosureAccess();
 let made = false, refused = false, typed = false, moved = -1, readable = false, created = false, layout = "na", found = "na";
 try {
-  const snapshot = snapshotUpdateClosure();
+  const snapshot = snapshotUpdateClosure(claimSnapshotLocks());
   writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "restoring", snapshot: snapshot.path, reason: "restore of many entries" });
   const base = readUpdateRecovery();
   if (base === undefined) throw new Error("the record was not written");
