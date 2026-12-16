@@ -9,7 +9,7 @@
 #journey [data-state=current] { color: var(--ink); font-weight: 600; }
 #journey [data-state=current] .step-marker { color: var(--card); background: var(--ink); border-color: var(--ink); }
 #journey [data-state=done] .step-marker { color: var(--green); }
-.later-open #journey, #step-caption { display: none; }
+.later-open #journey { display: none; }
 .status-highlight { background: linear-gradient(transparent 64%, var(--gold) 64%); }
 #connected-actions, #apps-actions { margin-top: 0; }
 #connected-actions:not(:has(button:not([hidden]))) { display: none; }
@@ -33,8 +33,8 @@
 #space-panel .actions { margin-top: 0; }
 #add-space-panel:not(:empty) { padding: 6px 12px 12px; }
 #add-space-panel:empty { display: none; }
+#add-space-panel #connect { max-width: 100%; overflow-wrap: anywhere; }
 #spaces-heading + .row-group:not(:has(> :not([hidden]):not(:empty))) { display: none; }
-#connected-space { display: none; }
 #dashboard-spaces-note { margin: 0; padding: 8px 12px; }
 #other-spaces { margin: 0; }
 #other-spaces summary { min-height: 44px; padding: 8px 12px; color: var(--dim); cursor: pointer; }
@@ -47,52 +47,38 @@
 #connected-actions + section:has(#spaces-heading:not([hidden])) .row-group { margin-top: 0; }
 #move-offer { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--rule); }
 
-#connected-spaces, #agent-list { list-style: none; margin: 0; padding: 0; }
-#connected-spaces li, .agent-row, .settings-row, .row-group .preferences { min-height: 44px; padding: 6px 12px; }
-#connected-spaces li + li, .agent-row + .agent-row, .row-group > :not([hidden], :empty) ~ :not([hidden], :empty) { border-top: 1px solid var(--rule); }
+:is(#connected-spaces, #review-spaces), #agent-list { list-style: none; margin: 0; padding: 0; }
+:is(#connected-spaces, #review-spaces) li, .agent-row, .settings-row, .row-group .preferences { min-height: 44px; padding: 6px 12px; }
+:is(#connected-spaces, #review-spaces) li + li, .agent-row + .agent-row, .row-group > :not([hidden], :empty) ~ :not([hidden], :empty) { border-top: 1px solid var(--rule); }
 .settings-row, .preferences { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-/* Name and kind, state, then action: the same three columns in every space row.
-   The state keeps 14em when the row has room, and otherwise 40% of the row.
-   Below 340px three columns leave a normal word no room, so the name and kind
-   move above the state and the button. The state stays in one column. A normal
-   word stays whole. Only a single token longer than the row may break. */
-.connected-spaces-scroll { container-type: inline-size; }
-#connected-spaces { display: grid; grid-template-columns: minmax(0, max-content) minmax(min(14em, 40%), 1fr) auto; column-gap: 12px; }
-#connected-spaces li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
-#connected-spaces li > span { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
-#connected-spaces strong, .space-state { overflow-wrap: break-word; }
+/* Size each row from its own wrapped text. A shared subgrid can retain the old height after a resize. */
+.connected-spaces-scroll, .review-spaces-scroll { container-type: inline-size; }
+:is(#connected-spaces, #review-spaces) li { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(45%); gap: 2px 12px; align-items: center; }
+:is(#connected-spaces, #review-spaces) .space-state { grid-column: 1; }
+:is(#connected-spaces, #review-spaces) li > .space-actions { grid-column: 2; grid-row: 1 / 3; justify-self: end; }
+@container (max-width: 380px) {
+  :is(#connected-spaces, #review-spaces) li { grid-template-columns: minmax(0, 1fr); }
+  :is(#connected-spaces, #review-spaces) li > .space-actions { grid-area: auto; }
+}
+:is(#connected-spaces, #review-spaces) li > span { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+:is(#connected-spaces, #review-spaces) strong, .space-state { overflow-wrap: break-word; }
 .application-chip { color: var(--dim); font-size: 11px; }
 .space-kind { font-size: 12px; color: var(--dim); white-space: nowrap; }
 .space-word { font-size: 12px; font-weight: 600; white-space: nowrap; }
 .space-word[data-tone=ok] { color: var(--green); }
 .space-word[data-tone=waiting] { color: var(--amber); }
 .space-word[data-tone=problem] { color: var(--red); }
-@container (max-width: 340px) {
-  #connected-spaces { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
-  #connected-spaces li > span { grid-column: 1 / -1; grid-row: 1; }
-  #connected-spaces .space-state { grid-column: 1; grid-row: 2; }
-  #connected-spaces li > .space-actions { grid-column: 2; grid-row: 2; }
-}
 .space-state { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 12px; color: var(--dim); }
 .space-state:has(.connected) { color: var(--green); }
 .space-state:has(.error) { color: var(--red); }
 .space-state:has(.waiting) { color: var(--amber); }
 .space-state[data-testid=approval-pending] { color: var(--amber); }
 .space-state[data-testid=approval-pending] .dot { background: currentColor; }
-#connected-spaces li > .space-actions { justify-self: end; }
-@media (width < 640px) {
-  #connected-spaces li:has(> .space-actions > button + button) {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-  }
-}
 #another-space { border-color: var(--ink); background: var(--card); }
 .agent-count { color: var(--dim); font-size: 12px; font-weight: 400; }
 .agent-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0 8px; }
 .agent-name, .agent-meta, .agent-path-head, .agent-path-tail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agent-folder { display: flex; gap: .3em; min-width: 0; overflow: hidden; white-space: nowrap; }
+.agent-folder { grid-column: 1 / 4; grid-row: 2; display: flex; gap: .3em; min-width: 0; overflow: hidden; white-space: nowrap; }
 .agent-path { display: flex; min-width: 0; overflow: hidden; }
 .agent-path-head { min-width: 1.2em; }
 .agent-path-head:empty { display: none; }
@@ -102,8 +88,7 @@
 .agent-name { font-size: 12px; font-weight: 600; }
 .agent-folder, .agent-meta, .agent-time { color: var(--dim); font-size: 11px; }
 .agent-meta { grid-column: 2; grid-row: 1; }
-.agent-folder { grid-column: 1 / 3; }
-.agent-time { grid-column: 3; grid-row: 1 / 3; }
+.agent-time { grid-column: 3; grid-row: 1; }
 .agent-list-with-controls .agent-row { grid-template-columns: auto minmax(0, 1fr) auto auto; }
 .agent-actions { grid-column: 4; grid-row: 1 / 3; display: flex; gap: 4px; }
 #agents-empty, #agents-unavailable { margin: 0; padding: 12px; }
@@ -148,7 +133,7 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .account-confirmation, #account-outcome-retry, #account-outcome-back { margin-top: 8px; }
 .account-confirmation ul { margin: 6px 0; padding-left: 20px; overflow-wrap: anywhere; }
 /* A row's Remove question takes the row's full width under its name, state and buttons. */
-#connected-spaces li > .remove-confirmation { grid-column: 1 / -1; }
+:is(#connected-spaces, #review-spaces) li > .remove-confirmation { grid-column: 1 / -1; }
 #other-spaces-list li:has(> .remove-confirmation) { flex-wrap: wrap; }
 #other-spaces-list li > .remove-confirmation { flex-basis: 100%; }
 .remove-confirmation h3, .remove-confirmation p { margin: 0 0 4px; overflow-wrap: anywhere; }

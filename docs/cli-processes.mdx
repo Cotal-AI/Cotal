@@ -716,6 +716,8 @@ On `cotal daemon desktop`, a plain `{"op":"install"}` reports a conflict if the 
 
 A successful reply includes `installed` and the last `status` read. If the versions already matched, `serviceRefresh` is absent. Otherwise its `state` is `refreshed` once the service answers with the app's version, or `pending` with a `reason` of `agents-running`, `generation-pending`, `unconfirmed` or `another-installation`. `unconfirmed` means a restart was requested but the new version was not confirmed. For `another-installation`, the bridge leaves the service alone and reports `serviceOwner.kind` as `app` or `cli`.
 
+Settings checks the service version, process ID and start time. If any of these changes while a restart or removal is open, the app reads the service again and disables the old confirmation.
+
 **Stop** and **Restart** ask for confirmation even when no agents are running. A bare `stop` or `restart` request reports `needs-confirm` and includes `lines` with stable ids and display names. A confirmation sends `confirm: true` and `agents` with the same ids in the same order, or an empty array. If the list changes, the app asks again. The daemon holds admission for new hosted agents through the native operation. **Start** and a confirmed **Restart** of a stopped service turn automatic start back on. **Stop** leaves the service installed.
 
 **Remove** shows which agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no agents are running. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.

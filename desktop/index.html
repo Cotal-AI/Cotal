@@ -19,6 +19,10 @@
           <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="4" height="4" rx=".75"/><rect x="10" y="2" width="4" height="4" rx=".75"/><rect x="2" y="10" width="4" height="4" rx=".75"/><rect x="10" y="10" width="4" height="4" rx=".75"/></svg>
           <span class="view-label">Agent apps</span>
         </button>
+        <button id="view-running" type="button" role="tab" aria-selected="false" aria-controls="running-panel" tabindex="-1" aria-label="Running" title="Running">
+          <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 8h3l2-5 4 10 2-5h3"/></svg>
+          <span class="view-label">Running</span>
+        </button>
         <button id="view-settings" type="button" role="tab" aria-selected="false" aria-controls="settings-panel" tabindex="-1" aria-label="Settings" title="Settings">
           <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 4h3m3 0h6M2 8h7m3 0h2M2 12h2m3 0h7"/><circle cx="6.5" cy="4" r="1.5"/><circle cx="10.5" cy="8" r="1.5"/><circle cx="5.5" cy="12" r="1.5"/></svg>
           <span class="view-label">Settings</span>
@@ -63,7 +67,7 @@
             <div class="settings-row"><div><h3>Repair this computer</h3><p id="settings-repair-copy" class="muted">Check the background service, your sign-in and your spaces, and fix what Repair can.</p></div><button id="settings-repair" class="button secondary" type="button">Repair</button></div>
             <div class="settings-row" id="service-manage-row"><div><h3>Background service</h3><p id="service-portrait" role="status"></p><p id="service-location" hidden></p><p id="service-agents"></p><ul id="service-agent-names"></ul><p id="service-held-note" hidden></p><div id="service-manage-confirmation" class="account-confirmation" role="region" aria-labelledby="service-manage-title" hidden><h3 id="service-manage-title" tabindex="-1">Restart the background service?</h3><p id="service-manage-copy">Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:</p><ul id="service-manage-agents"></ul><p id="service-manage-held" hidden></p><div class="account-actions"><button id="service-manage-confirm" class="text-button" type="button">Restart</button><button id="service-manage-cancel" class="text-button" type="button">Cancel</button></div></div></div><div class="account-actions"><button id="stop-service" class="button secondary" type="button">Stop</button><button id="start-service" class="button secondary" type="button" hidden>Start</button><button id="restart-service" class="button secondary" type="button">Restart</button><button id="remove-service" class="button secondary" type="button">Remove</button><button id="service-manage-action" class="button secondary" type="button" hidden>Check again</button></div></div>
             <div id="settings-service-tools">
-              <details id="service-log"><summary>Background service log</summary><p class="muted">Recent output from this computer. Review it before sharing.</p><button id="refresh-log" class="text-button" type="button">Refresh log</button><p id="service-log-status" class="muted" role="status"></p><pre id="service-log-text" role="region" tabindex="0" aria-label="Recent background service log"></pre></details>
+              <details id="service-log"><summary id="service-log-toggle">Background service log</summary><p class="muted">Recent output from this computer. Review it before sharing.</p><button id="refresh-log" class="text-button" type="button">Refresh log</button><p id="service-log-status" class="muted" role="status"></p><pre id="service-log-text" role="region" tabindex="0" aria-label="Recent background service log"></pre></details>
               <div id="service-controls" hidden>
                 <div id="service-stop-refusal" hidden><p id="service-stop-refusal-copy" role="status"></p><button id="stop-service-retry" class="text-button" type="button"></button></div>
                 <div id="service-confirmation" class="account-confirmation" role="region" aria-labelledby="service-confirm-title" hidden>
@@ -95,6 +99,17 @@
         <ul id="app-list" class="app-list row-group" data-testid="app-list" aria-labelledby="apps-group-heading"></ul>
         <p id="apps-footer" class="apps-footer footnote">Each app installs for your user only, from its maker’s own installer.</p>
       </section>
+      <section id="running-panel" class="settings-card" role="tabpanel" aria-labelledby="view-running" hidden>
+        <div id="running-agents">
+          <h1 id="agents-heading" class="pane-title" tabindex="-1">Running in visible spaces</h1>
+          <p id="running-message" class="apps-message" role="status"></p>
+          <div class="row-group">
+            <p id="agents-empty" class="muted" hidden>Agents are started from the dashboard.</p>
+            <p id="agents-unavailable" class="muted">Checking this computer…</p>
+            <ul id="agent-list" data-testid="agent-list" aria-labelledby="agents-heading"></ul>
+          </div>
+        </div>
+      </section>
       <section id="connection-view" class="connection-card" role="tabpanel" aria-labelledby="view-connection">
         <h1 id="loading-title" class="pane-title" data-testid="loading-title"><span id="loading-icon" aria-hidden="true"></span>Checking this computer…</h1>
         <h1 id="connection-title" class="pane-title" tabindex="-1">Welcome to Cotal</h1>
@@ -107,7 +122,6 @@
           <li data-stage="finished"><span class="step-marker">4</span><span>Ready</span></li>
         </ol>
         <section id="update-banner" class="update-banner" aria-label="Desktop update" hidden><span id="update-banner-copy"></span><button id="update-restart" class="text-button" type="button" hidden>Restart to update</button><button id="update-move" class="text-button" type="button" hidden>Move to Applications</button><button id="update-download" class="text-button" type="button">Open release page</button><button id="update-later" class="text-button" type="button">Later</button></section>
-        <p id="step-caption" class="eyebrow">Let's get started</p>
         <p id="applied-update" class="muted" role="status" hidden></p><button id="applied-update-retry" class="text-button" type="button" hidden>Try again</button>
         <p id="link-context" class="context" hidden></p>
         <div id="notice-wrap" class="notice-wrap"><div><div id="notice" hidden></div></div></div>
@@ -128,14 +142,12 @@
           </div>
           <p id="service-explanation" class="footnote">Continuing prepares a background service that runs as your user, not an administrator, even after this window closes. Your login stays in that service, never in this app.</p>
         </div>
-        <div id="space-panel" hidden><p id="no-other-spaces" class="muted" role="status"></p><label for="space">Space to connect</label><select id="space"><option value="">Choose a space</option></select><div class="actions"><button id="choose-space" class="text-button" type="button">Use this space</button><button id="sync" class="text-button" type="button">Refresh spaces</button></div></div>
+        <div id="space-panel" hidden><p id="no-other-spaces" class="muted" role="status"></p><label for="space">Space to connect</label><select id="space"><option value="">Choose a space</option></select><div class="actions"><button id="sync" class="text-button" type="button">Refresh spaces</button></div></div>
         <div id="connect-panel" hidden><p class="context" id="selected-space"></p><div id="connect-actions" class="actions"><button id="connect" class="button primary" type="button">Connect this computer</button><button id="change-space" class="text-button" type="button">Cancel</button><button id="retry-login" class="text-button" type="button">Sign in again</button></div></div>
         <ol id="setup-progress" class="progress" aria-label="Connection progress" hidden></ol>
-        <p id="connected-space" class="connected-space" hidden></p>
         <div id="connected-panel" hidden>
           <div id="connected-actions" class="actions">
             <button id="dashboard" class="button primary" type="button">Open dashboard</button>
-            <button id="disconnect" class="text-button" type="button" hidden>Remove</button>
             <button id="open-row" class="button primary" type="button" hidden></button>
             <button id="another-space" class="button secondary" type="button">Add to another space</button>
             <button id="sign-in-again" class="button primary" type="button">Sign in</button>
@@ -149,16 +161,12 @@
               <div id="add-space-panel" data-testid="add-space-panel"></div>
             </div>
           </section>
-          <section id="running-agents" aria-labelledby="agents-heading">
-            <h2 id="agents-heading" class="group-heading">Running on this computer</h2>
-            <div class="row-group">
-              <p id="agents-empty" class="muted">Agents are started from the dashboard.</p>
-              <p id="agents-unavailable" class="muted" hidden></p>
-              <ul id="agent-list" data-testid="agent-list" aria-labelledby="agents-heading"></ul>
-            </div>
+          <section id="review-section" aria-labelledby="review-heading" hidden>
+            <h2 id="review-heading" class="group-heading">Spaces to review</h2>
+            <div class="row-group review-spaces-scroll"><ul id="review-spaces" aria-labelledby="review-heading"></ul></div>
           </section>
         </div>
-        <div id="recovery-panel" data-testid="recovery-panel" class="actions" hidden><button id="recover" data-testid="recover" class="button primary" type="button">Try again</button><a id="setup-installer" class="text-button" href="https://github.com/Cotal-AI/Cotal/releases/latest" hidden>Download installer</a></div>
+        <div id="recovery-panel" data-testid="recovery-panel" class="actions" hidden><button id="recover" data-testid="recover" class="button primary" type="button">Try again</button></div>
         <div id="service-start-result" hidden><p role="status">Cotal couldn't confirm that the background service started.</p></div>
         <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><p id="repair-progress" class="waiting-line" role="status" hidden></p><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
         <details id="details" hidden><summary>Details</summary><div class="details-content"><div><pre id="refusal-detail"></pre><ol id="setup-lines"></ol></div></div></details>

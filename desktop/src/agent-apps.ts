@@ -51,6 +51,11 @@ function statusNodes(view: RowView): Node[] {
   return [...(mark ? [icon(mark)] : []), document.createTextNode(view.status)];
 }
 
+function focusAppPart(target: HTMLElement): void {
+  target.focus({ preventScroll: true });
+  revealInScroller(target);
+}
+
 function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act: (kind: ActionKind) => void): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button"; button.className = action.kind === "open-page" ? "text-button" : "button secondary";
@@ -564,21 +569,39 @@ export class AgentApps {
     else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
+  /** Only the control losing focus chooses a replacement. A pending read never owns focus after the person moves it. */
+  private keepCheckFocus(list: HTMLElement, refresh: HTMLButtonElement, detail: AppDetailView, keys: ReadonlySet<string>, lostDetail: boolean): void {
+    const focused = list.ownerDocument.activeElement;
+    if (!focused) return;
+    const title = list.ownerDocument.getElementById("apps-title")!;
+    const row = list.contains(focused) ? focused.closest<HTMLElement>("[data-app]") : null;
+    if ((lostDetail && detail.root.contains(focused)) || (row && !keys.has(row.dataset.app!))) focusAppPart(title);
+    else if (focused === refresh && (this.checkingAgain || !this.showCheckAgain || lostDetail)) focusAppPart(this.selected ? detail.title : title);
+    else if (this.checkingAgain && focused.matches(".app-action button:not(.text-button)")) {
+      if (row) focusAppPart(row.querySelector<HTMLElement>(".app-open")!);
+      else if (detail.body.contains(focused)) focusAppPart(detail.title);
+    }
+  }
+
   renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement, detail: AppDetailView, listParts: readonly HTMLElement[]): void {
     const text = this.error ?? this.message;
     if (message.textContent !== text) message.textContent = text;
     message.classList.toggle("error", !!this.error);
     message.classList.toggle("warning", !this.error && this.servicePending && !this.waitingForAgents && !!text);
-    refresh.disabled = this.busy || this.checkingAgain;
+    const disabled = this.busy || this.checkingAgain;
+    const keys = new Set(this.apps?.map(app => app.name));
+    const lostDetail = this.selected !== undefined && !keys.has(this.selected);
+    if (lostDetail) { this.selected = undefined; this.focusNext = undefined; }
+    // Reveal the list before focusing its heading. Keep the old control enabled and visible until focus moves.
+    if (this.selected === undefined) for (const part of listParts) part.hidden = false;
+    this.keepCheckFocus(list, refresh, detail, keys, lostDetail);
+    if (this.selected !== undefined) for (const part of listParts) part.hidden = part !== refresh.parentElement || !this.detailNeedsCheckAgain();
+    detail.root.hidden = this.selected === undefined;
+    refresh.disabled = disabled;
     refresh.textContent = "Check again";
     list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
-    if (this.selected !== undefined && !this.apps?.some(app => app.name === this.selected)) { this.selected = undefined; this.focusNext = undefined; }
-    // The list stays in place while a detail shows, so rows keep their nodes, progress and positions.
-    for (const part of listParts) part.hidden = this.selected !== undefined && (part !== refresh.parentElement || !this.detailNeedsCheckAgain());
-    detail.root.hidden = this.selected === undefined;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }
-    const keys = new Set(this.apps.map(app => app.name));
     for (const node of Array.from(list.children)) if (!keys.has((node as HTMLElement).dataset.app ?? "")) node.remove();
     this.apps.forEach((app, index) => {
       let row = Array.from(list.children).find(node => (node as HTMLElement).dataset.app === app.name) as HTMLElement | undefined;
@@ -586,7 +609,7 @@ export class AgentApps {
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       const view = this.view(app);
       renderRow(row, app, view, kind => this.act(app, kind), () => this.open(app.name));
-      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy || this.checkingAgain; });
+      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = disabled; });
     });
     const shown = this.apps.find(app => app.name === this.selected);
     if (shown) {
@@ -596,7 +619,7 @@ export class AgentApps {
       }
       detail.title.textContent = shown.title;
       const view = this.detailView(shown);
-      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), this.busy || this.checkingAgain);
+      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), disabled);
     }
     this.renderElsewhere(detail, shown);
     const target = this.focusNext;

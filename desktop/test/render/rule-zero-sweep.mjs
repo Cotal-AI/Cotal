@@ -11,7 +11,7 @@ import { ADDRESS_TEXT, COMMAND_TEXT, REFUSAL_CODES, STATUS_FIELD_CASES } from ".
 
 const visibleText = page => page.evaluate(() => {
   const read = id => document.getElementById(id)?.textContent ?? "";
-  const rows = [...document.querySelectorAll('[data-testid="connected-space-row"]')].map(row => row.textContent ?? "").join("\n");
+  const rows = [...document.querySelectorAll('#connected-spaces > li, #review-spaces > li, #other-spaces-list > li')].map(row => row.textContent ?? "").join("\n");
   return { title: read("connection-title"), description: read("connection-description"), details: read("refusal-detail"), rows, pill: read("sidebar-status-word") };
 });
 const enabledActions = page => page.evaluate(() => {
@@ -79,5 +79,19 @@ const statusCases = STATUS_FIELD_CASES.map(item => ({
   },
 }));
 
-scenarios.splice(0, scenarios.length, ...refusalCases, ...statusCases);
+// Exercise all three Home groups before the existing transition check removes the review row.
+const mixed = scenarios.find(item => item.name === "spaces-review-summary");
+assert.ok(mixed);
+const state = structuredClone(mixed.state);
+state.account.spaces[1].removal.reason = "inspect `cotal daemon status` at /home/synthetic";
+const reviewCase = { name: "rule0-spaces-review", state, expect: async page => {
+  await page.locator("#other-spaces summary").click();
+  for (const id of ["connected-spaces", "review-spaces", "other-spaces-list"]) {
+    assert.equal(await page.locator(`#${id} > li:visible`).count(), 1, `${id}: one visible row`);
+  }
+  noTerminalOrAddress("spaces-review", await visibleText(page));
+  await page.locator("#other-spaces summary").click();
+  await mixed.expect(page);
+} };
+scenarios.splice(0, scenarios.length, ...refusalCases, ...statusCases, reviewCase);
 await import("./run.mjs");

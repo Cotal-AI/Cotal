@@ -61,8 +61,6 @@ export interface ComputerSpace { space: string; desired: boolean; observed: stri
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const OWN_SPACE_STATE = ["connected", "approval-pending", "removed on this computer"];
 export { CONNECTION_COPY };
-/** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
-const PASSING_SPACE_STATE = ["not-requested", "connecting", "starting", "registering", "restarting"];
 /** States only Remove helps with. */
 const REMOVE_ONLY_STATE = ["ended", "disconnected", "stopped", "unsupported"];
 export function networkState(observed: string): "offline" | "unreachable" | undefined {
@@ -75,7 +73,6 @@ export function spaceStateKnown(observed: string): boolean {
 export interface SpaceRowRefusal { text: string; action: "ask-again" | "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service" | "repair" | "repair-removal" | "retry-manager"; label: string }
 const APPROVAL_EXPIRED = "The request to approve this computer's background service expired.";
 const APPROVAL_DECLINED = "The space owner declined the request to approve this computer's background service.";
-const AGENTS_KEEP_RUNNING = "Your agents in this space keep running.";
 const ASK_AGAIN = "Ask again";
 const REPAIR_LABEL = "Repair";
 const APPROVAL_REQUEST_FAILED = "The approval request could not be sent.";
@@ -89,10 +86,10 @@ const APPROVAL_FAILURES: Record<string, SpaceRowRefusal> = {
   "permission-denied": { text: "This account cannot request approval in this space.", action: "ask-again", label: ASK_AGAIN },
   "rate-limited": { text: "Try again in a few minutes.", action: "ask-again", label: ASK_AGAIN },
 };
-export function approvalFailure(row: ComputerSpace, code: string): SpaceRowRefusal {
+export function approvalFailure(code: string): SpaceRowRefusal {
   const key = code === "credential-expired" || code === "not-user-auth" ? "not-signed-in" : code === "account-mismatch" ? "conflict" : code;
   const failure = Object.hasOwn(APPROVAL_FAILURES, key) ? APPROVAL_FAILURES[key]! : { text: "", action: "ask-again" as const, label: ASK_AGAIN };
-  return { ...failure, text: [row.observed === "connected" ? AGENTS_KEEP_RUNNING : "", APPROVAL_REQUEST_FAILED, failure.text].filter(Boolean).join(" ") };
+  return { ...failure, text: [APPROVAL_REQUEST_FAILED, failure.text].filter(Boolean).join(" ") };
 }
 export function closedApproval(row: ComputerSpace): boolean {
   return row.lastRefusal === "proposal-expired" || row.lastRefusal === "proposal-refused";
@@ -110,9 +107,9 @@ const REMOVAL_COPY = {
 } as const;
 /** What a space row says about the refusal the background service saved, and the one action for it.
  *  The service's own sentence is never shown: it can name a sign-in address or a command. */
-export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
+export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retrying?: true }) | undefined {
   const saved = row.lastRefusal ?? "";
-  const check = (text: string): SpaceRowRefusal => ({ text, action: "check", label: "Check again" });
+  const retrying = (text: string) => ({ text, action: "check", label: "Check again", retrying: true } as const);
   if (row.removalNeedsRepair || row.removal?.state === "failed") return REMOVAL_COPY.failed;
   if (row.withdrawalNeeded) return { text: WITHDRAWAL_NEEDED, action: "remove", label: "Remove" };
   if (row.observed === "local-state-error" && !row.desired) return { ...REMOVAL_COPY.failed, action: "repair-removal" };
@@ -125,28 +122,16 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   if (row.observed === "reconnect-not-saved") return { text: ROW_STATE["reconnect-not-saved"]!.text, action: "repair", label: "Repair" };
   if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
+  if (!saved) return;
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
-  if (saved === "Manager is not answering") return keepsStopping(row) ? { text: ROW_COPY.keepsStopping, action: "remove", label: "Remove" } : check(ROW_COPY.starting);
-  if (["unreachable", "account space is currently unavailable"].includes(saved)) return check(ROW_COPY.unreachable);
-  if (saved.startsWith("disconnect refused")) return check(ROW_COPY.removeRefused);
-  if (saved.startsWith("local removal could not stop")) return check(ROW_COPY.removeStopFailed);
-  if (closedApproval(row)) return { text: `${row.observed === "connected" ? `${AGENTS_KEEP_RUNNING} ` : ""}${saved === "proposal-expired" ? APPROVAL_EXPIRED : APPROVAL_DECLINED}`, action: "ask-again", label: ASK_AGAIN };
+  if (saved === "Manager is not answering") return keepsStopping(row) ? { text: ROW_COPY.keepsStopping, action: "remove", label: "Remove", retrying: true } : retrying(ROW_COPY.starting);
+  if (["unreachable", "account space is currently unavailable"].includes(saved)) return retrying(ROW_COPY.unreachable);
+  if (saved.startsWith("disconnect refused")) return retrying(ROW_COPY.removeRefused);
+  if (saved.startsWith("local removal could not stop")) return { text: ROW_COPY.removeStopFailed, action: "check", label: "Check again" };
+  if (closedApproval(row)) return { text: saved === "proposal-expired" ? APPROVAL_EXPIRED : APPROVAL_DECLINED, action: "ask-again", label: ASK_AGAIN };
   return { text: "Can't connect this space.", action: "repair", label: REPAIR_LABEL };
-}
-/** Whether a row shows a fix of its own: the saved refusal or the flag the service reports for it. */
-function hasFix(row: ComputerSpace): boolean {
-  return Boolean(row.lastRefusal || row.observed === "reconnect-not-saved" || row.removalNeedsRepair || row.withdrawalNeeded || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || row.custodyRecovery || (row.observed === "local-state-error" && !row.desired));
-}
-function fixWord(view: SpaceRowRefusal): SurfaceWord {
-  if (view.text === ROW_COPY.keepsStopping) return "Reconnecting";
-  if (view.action === "check") return view.text === ROW_COPY.removeStopFailed ? "Needs you" : "Reconnecting";
-  return "Needs you";
-}
-/** A space the space owner has to allow turns the computer to Needs you only when no row is Working or Reconnecting, like a row only Remove can fix. */
-function onlyByTheGeneralRule(row: ComputerSpace): boolean {
-  return hasFix(row) ? spaceRowRefusal(row).action === "retry-manager" : REMOVE_ONLY_STATE.includes(row.observed);
 }
 /** A start that has lasted this long is a failure, not a start. The daemon stops the child after the same bound. */
 const START_BOUND_MS = 90_000;
@@ -158,42 +143,22 @@ export function startOutcome(manager: { state: string; observedAt?: unknown; con
   const startedAt = typeof manager.observedAt === "string" ? Date.parse(manager.observedAt) : Number.NaN;
   return Number.isFinite(startedAt) && now - startedAt >= START_BOUND_MS ? { word: "Needs you", fix: "Repair" } : { word: "Reconnecting" };
 }
-/** The one button a row offers. A Reconnecting row offers none: Remove stays as the row's constant action. */
-export function rowFix(row: ComputerSpace, ready = false, updating = false): SpaceRowRefusal | undefined {
-  if (!hasFix(row)) return undefined;
-  const view = spaceRowRefusal(row);
-  return view.action === "restart-service" || spaceWord(row, ready, updating) === "Reconnecting" ? undefined : view;
-}
-/** The word a space row shows. `ready` says its Manager is launch-ready; `updating` says the service is moving to a new version.
- *  A state this app has no decision for is never Working. A space taken off this computer has no word. */
-export function spaceWord(row: ComputerSpace, ready = false, updating = false): SurfaceWord | undefined {
-  if (row.removal?.state === "running") return "Reconnecting";
-  if (hasFix(row)) {
-    const view = spaceRowRefusal(row);
-    // A release that waits for a restart is Working only while the Manager serving the space is confirmed now. The marker alone proves nothing.
-    return view.action === "restart-service" ? (ready ? "Working" : "Reconnecting") : fixWord(view);
+/** Decide the word, sentence and optional remedy together. Only a launch-ready Manager can be Working. */
+export function spacePresentation(row: ComputerSpace, ready = false): { word?: SurfaceWord; text: string; fix?: SpaceRowRefusal } {
+  if (row.removal?.state === "running") return { word: "Reconnecting", text: REMOVAL_COPY.running };
+  const fix = spaceRowRefusal(row);
+  if (fix) {
+    // Restart belongs in Settings. A deferred update alone says nothing about readiness.
+    if (fix.action === "restart-service") return ready ? { word: "Working", text: ROW_COPY.updatingConnected }
+      : { word: "Reconnecting", text: ROW_COPY.updatingSpace };
+    return fix.retrying ? { word: "Reconnecting", text: fix.text } : { word: "Needs you", text: fix.text, fix };
   }
-  if (row.observed === "removed on this computer") return undefined;
-  if (keepsStopping(row)) return "Reconnecting";
-  if (row.observed === "connected") return ready || updating ? "Working" : "Reconnecting";
-  if (row.observed === "approval-pending" || row.machineService === "approval-pending") return "Reconnecting";
-  if (updating && PASSING_SPACE_STATE.includes(row.observed)) return "Working";
-  return ROW_STATE[row.observed]?.word ?? "Reconnecting";
-}
-/** The sentence a space row shows under its word. */
-export function computerSpaceState(row: ComputerSpace, ready = false, updating = false): string {
-  if (row.removal?.state === "running") return REMOVAL_COPY.running;
-  if (hasFix(row)) {
-    const view = spaceRowRefusal(row);
-    return view.action === "restart-service" ? (ready ? ROW_COPY.updatingConnected : ROW_COPY.updatingSpace) : view.text;
-  }
-  if (keepsStopping(row)) return ROW_COPY.keepsStopping;
-  if (row.observed === "connected" && row.machineService === "approval-pending") return `${AGENTS_KEEP_RUNNING} ${ROW_COPY.ownerWaiting}`;
-  if (row.observed === "approval-pending" || row.machineService === "approval-pending") return ROW_COPY.ownerWaiting;
-  if (row.observed === "connected") return ready ? ROW_COPY.connected : updating ? ROW_COPY.updatingSpace : ROW_COPY.starting;
-  if (row.observed === "removed on this computer") return ROW_COPY.removed;
-  if (updating && PASSING_SPACE_STATE.includes(row.observed)) return ROW_COPY.updatingSpace;
-  return ROW_STATE[row.observed]?.text ?? ROW_COPY.starting;
+  if (keepsStopping(row)) return { word: "Reconnecting", text: ROW_COPY.keepsStopping };
+  const pending = row.machineService === "approval-pending";
+  if (row.observed === "removed on this computer") return { text: pending ? ROW_COPY.ownerWaiting : ROW_COPY.removed };
+  if (row.observed === "connected" && ready) return { word: "Working", text: pending ? "Connected. Sharing computer status needs owner approval." : ROW_COPY.connected };
+  if (pending) return { word: "Reconnecting", text: ROW_COPY.ownerWaiting };
+  return Object.hasOwn(ROW_STATE, row.observed) ? ROW_STATE[row.observed]! : { word: "Reconnecting", text: ROW_COPY.starting };
 }
 /** Whether a failed status read is the local background service being silent: it did not answer, was lost, or is not running
  *  although it is installed and the person did not stop it. */
@@ -222,10 +187,9 @@ export type SurfaceWord = "Working" | "Reconnecting" | "Needs you";
 export const SERVICE_START: { op: "start" } = { op: "start" };
 /** `cause` says which case the word is in. `openRow` is the space the one button opens, when the computer needs the person because of a space. */
 export interface SurfaceState { word: SurfaceWord; dot: "ok" | "waiting" | "problem"; title: string; description: string; cause: SurfaceCause; openRow?: string }
-/** The fields the window reads off one status frame. `diskFull` is the frame's own flag. `generation`
- *  present means an update is in progress. `recovery` is the repair #10913 reports; nothing else is. */
+/** The fields the window reads off one status frame. `diskFull` is the frame's own flag. Activation is reported separately. `recovery` is the repair #10913 reports; nothing else is. */
 export interface SurfaceFrame { diskFull?: unknown; generation?: unknown; recovery?: unknown; account?: { mode?: unknown; reason?: unknown; idpUrl?: unknown; spaces?: readonly ComputerSpace[] } }
-export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly ComputerSpace[], anyConnected: boolean, accountKnown = false, managerStarting = false, verified = false): { rows: ComputerSpace[]; anyConnected: boolean; verified: boolean; accountKnown: boolean; managerStarting: boolean; signedOut: boolean; signInRequired: boolean; computerRemoved: boolean; service?: "stopped" | "not-set-up"; updating: boolean; diskFull: boolean; repairNeeded: boolean } {
+export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly ComputerSpace[], anyConnected: boolean, accountKnown = false, managerStarting = false, verified = false): { rows: ComputerSpace[]; anyConnected: boolean; verified: boolean; accountKnown: boolean; managerStarting: boolean; signedOut: boolean; signInRequired: boolean; computerRemoved: boolean; service?: "stopped" | "not-set-up"; diskFull: boolean; repairNeeded: boolean } {
   const account = frame?.account;
   return {
     rows: rows.map(row => ({ ...row })),
@@ -240,7 +204,6 @@ export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly Co
     signedOut: account?.mode === "signed-out" && typeof account?.idpUrl === "string" && account.idpUrl.length > 0,
     signInRequired: account?.mode === "sign-in-required",
     computerRemoved: account?.mode === "sign-in-required" && account?.reason === "computer-removed",
-    updating: frame?.generation !== undefined && frame?.generation !== null,
     diskFull: frame?.diskFull === true,
     repairNeeded: frame?.recovery !== undefined && frame?.recovery !== null,
   };
@@ -250,35 +213,32 @@ function repairRowsNote(rows: readonly ComputerSpace[]): string | undefined {
   const count = rows.filter(row => row.serviceIdentityNeedsRepair && !spaceConnectionRefused(row)).length;
   return count === 0 ? undefined : count === 1 ? "One space below needs a repair." : `${count} spaces below need a repair.`;
 }
-type SurfaceInput = { rows: readonly ComputerSpace[]; anyConnected: boolean; readySpaces?: ReadonlySet<string>; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signedOut?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; updating?: boolean; diskFull?: boolean; repairNeeded?: boolean };
+type SurfaceInput = { rows: readonly ComputerSpace[]; anyConnected: boolean; readySpaces?: ReadonlySet<string>; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signedOut?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; diskFull?: boolean; repairNeeded?: boolean };
 /** A row whose Manager is confirmed: connected, not refused, launch-ready. Anything else is not a working Manager. */
 function confirmed(input: SurfaceInput, row: ComputerSpace): boolean {
   return row.observed === "connected" && !spaceConnectionRefused(row) && input.anyConnected && input.readySpaces?.has(row.space) !== false;
 }
-/** A space that needs the person and has no working Manager turns the computer to Needs you. A space that only Remove helps stays on its
- *  row while another space works, and turns the computer to Needs you when no row is Working or Reconnecting. The button opens the first such row. */
-function spacesNeedYou(input: SurfaceInput): SurfaceState | undefined {
-  const rows = input.rows.filter(row => row.desired && (row.observed !== "removed on this computer" || row.lastRefusal || row.custodyRecovery));
-  const words = rows.map(row => ({ row, word: spaceWord(row, confirmed(input, row)), working: confirmed(input, row) }));
-  const unattended = words.filter(item => item.word === "Needs you" && !item.working);
-  const fixable = unattended.some(item => !onlyByTheGeneralRule(item.row));
-  if (!fixable && unattended.length !== words.length) return undefined;
-  if (!unattended.length) return undefined;
-  return { ...surfaceOf("spaces-need-you"), title: spacesNeedYouTitle(unattended.length, words.some(item => item.word === "Working")), openRow: unattended[0]!.row.space };
-}
 export function surfaceState(input: SurfaceInput): SurfaceState {
-  const desired = input.rows.filter(row => row.desired && row.observed !== "removed on this computer");
+  const rows = input.rows.filter(row => row.desired && (row.observed !== "removed on this computer" || row.lastRefusal || row.custodyRecovery));
+  const desired = rows.filter(row => row.observed !== "removed on this computer");
   if (desired.some(row => row.observed === "offline")) return surfaceOf("offline");
   if (desired.some(row => row.observed === "unreachable")) return surfaceOf("unreachable");
   if (input.diskFull) return surfaceOf("disk-full");
   if (input.signInRequired) return surfaceOf(input.computerRemoved ? "computer-removed" : "sign-in");
   if (input.service === "stopped") return surfaceOf("stopped");
   if (input.service === "not-set-up") return surfaceOf("not-set-up");
-  if (input.updating) return surfaceOf("updating");
   if (input.repairNeeded) return surfaceOf("repair");
-  const needed = spacesNeedYou(input);
-  if (needed) return needed;
-  const words = desired.map(row => spaceWord(row, confirmed(input, row)));
+  const states = rows.map(row => {
+    const working = confirmed(input, row);
+    return { row, working, ...spacePresentation(row, working) };
+  });
+  // Owner permission and Remove-only states stay on their rows while another space works or reconnects.
+  const unattended = states.filter(item => item.word === "Needs you" && !item.working);
+  const fixable = unattended.some(({ row, fix }) => fix ? fix.action !== "retry-manager" : !REMOVE_ONLY_STATE.includes(row.observed));
+  if (unattended.length && (fixable || unattended.length === states.length)) {
+    return { ...surfaceOf("spaces-need-you"), title: spacesNeedYouTitle(unattended.length, states.some(item => item.word === "Working")), openRow: unattended[0]!.row.space };
+  }
+  const words = states.filter(item => item.row.observed !== "removed on this computer").map(item => item.word);
   if (words.includes("Reconnecting")) return surfaceOf("starting");
   if (words.includes("Working") || input.anyConnected) return { ...surfaceOf("connected"), description: repairRowsNote(desired) ?? SURFACE_COPY.connected.description };
   if (input.signedOut && !input.verified) return surfaceOf("signed-out");
@@ -327,7 +287,7 @@ export function disconnectSpacesForProvider(
   return [...names];
 }
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; label?: string; mode: string; hostSupport: string; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; spaces: ComputerSpace[] }
 
 /** The name the settings account line shows beside the host. A missing or whitespace-only label is not
  *  one, so the line uses the subject. Both blank leaves the host by itself. */
@@ -560,7 +520,7 @@ export function keptCredentialsNotice(result: Record<string, unknown>): string {
   return kept ? "Cotal left a few files from your previous account in place, because it couldn't confirm they were its own." : "";
 }
 
-export interface AccountSpace { space: string; label: string; catalogId?: string; kind?: string; role?: string }
+export interface AccountSpace { space: string; label: string; provider?: string; catalogId?: string; kind?: string; role?: string }
 
 /** The name a space row shows. A missing or whitespace-only label is not one, so the row uses the space id. */
 export function shownSpaceLabel(label: string | undefined, space: string): string {

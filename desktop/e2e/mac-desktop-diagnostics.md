@@ -1,20 +1,13 @@
 # Native acceptance fixture contract
 
-`mac-desktop-diagnostics.mjs` is not a standalone e2e runner. It is an assertion sequence for an isolated native app. Do not report it as executed acceptance.
+`mac-desktop-diagnostics.mjs` is an assertion sequence, not a runner. There is no fixture controller in this checkout. A browser pass is not native acceptance. Do not run against a personal app, account or installed service.
 
-Required caller inputs:
-- `app`: an app bundle under the disposable GitHub runner's RUNNER_TEMP.
-- `driver`: a compiled `desktop/test/mac-updater-driver.swift` AX driver.
-- `output`: artifact folder.
-- `screenshot(path)`: native window capture.
-- `fixture(action)`: controller for the isolated daemon state, with these actions:
-  - `ready`: one connected and one unconnected catalog space, service ready.
-  - `assert-connected-option-disabled`: inspect the actual open native picker AX tree. Assert the connected space is absent or AXEnabled=false, never infer from DOM hidden.
-  - `hold-status-and-select-unconnected`: hold status reply, select the remaining space through native UI.
-  - `assert-add-disabled`: inspect Add AXEnabled=false while status reply is held.
-  - `release-status`: release and await status completion.
-  - `unknown-refusal-after-ready`: return NEW_SERVICE_REFUSAL with exact fixture message and remedy, await refusal card.
+An authorized disposable Mac runner supplies the app under `RUNNER_TEMP`, `desktop/test/mac-updater-driver.swift` compiled with `swiftc -D DESKTOP_DIAGNOSTICS`, a fresh private output folder, `screenshot(path)` for that window and `fixture(action)` for the following observations. Use a disposable OS account as well as a private bundle: on a writable volume, `RUNNER_TEMP` alone does not prevent shell setup or launcher adoption. Keep the same app process throughout. The normal updater proof does not enable these diagnostics.
 
-The isolated daemon log must contain `fixture service log reason`. The caller must also test a >5 MiB log and a service appending during read. No account sign-in, owner Mac, or installed personal service is authorized by this helper.
+- `ready`: Show Home with Acme team connected and Research available. The service is ready and reports a readable, empty agent inventory. Running must show zero and its empty message, not an unavailable count.
+- `hold-status`: After catalog refresh, end the fixture’s healthy push stream normally. Wait for the app’s background `status` request and hold its reply. Return `{ bridgeOps: ['status'], pending: 1 }`. Record **all** `daemon_request` operation names from the start of the hold, before admission, including refused attempts. Never record arguments. Socket traffic alone is insufficient: setup may stop before the socket and other operations can cause extra status probes. If bridge observation is unavailable, report not reached.
+- The driver opens the native menu and presses Research once. An enabled Acme team, missing Research or ambiguous menu fails. Save only the fixture labels and enabled states.
+- `release-status`: Deliver that still-pending reply once, wait for the window to settle and return `{ bridgeOps: ['status'], pending: 0, delivered: 1 }` over the same interval. Expiry or cancellation is not delivery. The changed selection invalidates the old read, so don't require a new push subscription. Add must still name Research and be enabled. Press Cancel, never Add. First-time Connect is different: see `selection-superseded-by-poll`.
+- `unknown-refusal-after-ready`: Refuse the next status read with `NEW_SERVICE_REFUSAL`, the fixture message and remedy. Await the refusal card. Keep the error available while the sequence checks Details and the sidebar status.
 
-Current limitation: no implementation of the fixture controller exists in this change. Browser coverage uses the built renderer with the existing native stub, not native Tauri acceptance. Desktop apps CI must compile/test the Rust Log variant independently.
+The isolated daemon log must contain `fixture service log reason`. The caller must also test a log over 5 MiB and a service appending during the read. Verify the Rust Log variant separately. This sequence does not verify upgrades or a running agent’s survival.
