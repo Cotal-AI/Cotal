@@ -112,6 +112,12 @@ export const jcodeConnector: Connector = {
     const reference = live ? `jfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
       throw new Error("jcode connector: tool-sharing (connectors.jcode.mcpServers) is not implemented — the connector owns the private MCP configuration that carries cotal_*");
+    if (opts.askPermissions)
+      throw new Error("jcode connector: askPermissions is not supported — Jcode interactive sessions have no tool approval gate");
+    if (opts.modes && opts.modes.length > 0)
+      throw new Error("jcode connector: modes are not supported — Jcode interactive sessions have no permission or agent mode");
+    if (opts.fixedOptions && Object.keys(opts.fixedOptions).length > 0)
+      throw new Error("jcode connector: fixedOptions are not supported — Jcode interactive sessions expose no session options");
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.

@@ -1,4 +1,5 @@
 import { HarnessError, JcodeClient, unixSocketTransport, type ServerFrame } from "@1jehuang/jcode-sdk";
+import { recordMcpReadyEvents } from "./native-mcp.js";
 
 interface SteerReplies {
   capture?: (id: number) => void;
@@ -33,6 +34,7 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
     throw error;
   }
   replies.set(client, state);
+  recordMcpReadyEvents(client);
   client.on("event", (frame: ServerFrame) => {
     if (typeof frame.reply_to !== "number") return;
     const settle = state.late.get(frame.reply_to);

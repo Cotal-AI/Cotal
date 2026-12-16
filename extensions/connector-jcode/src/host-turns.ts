@@ -82,6 +82,16 @@ export interface HostTurnState {
   /** Set by the native controls: told of each client the host starts watching, so they follow its
    *  events from the first one. */
   nativeWatch?: () => void;
+  /** The seat's private Jcode home directory, whose `mcp.json` holds its configured MCP servers. */
+  jcodeHome?: string;
+  /** Tool count of the seat's proven `cotal` MCP server, for Jcode bridges that predate `mcp_ready`. */
+  cotalMcpTools?: number;
+  /** Whether the seat publishes AG-UI activity, so a run is displayed for `steer` to target. */
+  eventsArmed?: boolean;
+  /** The run currently open on the seat's event plane. */
+  openRun?: () => { readonly threadId: string; readonly runId: string } | undefined;
+  /** Told when the event plane closes an open run, so uninjected steers for it are retracted. */
+  onRunClosed?: (runId: string) => void;
 }
 
 /** One prompt a host-owned turn hands to Jcode. */

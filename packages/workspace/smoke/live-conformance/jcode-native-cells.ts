@@ -48,7 +48,7 @@ function jcodeNativeCells(): Record<number, Cell> {
       try {
         const again = await k.read({ ...p, mesh: other }, "catalog");
         const served = p.mesh.served(p.seat);
-        const expected = `extensions,sessions+,history,${catalog.data.items.some((r) => r.kind === "checkpoints") ? "checkpoints," : ""}tasks,settings`;
+        const expected = `mcp,extensions,sessions+,history,${catalog.data.items.some((r) => r.kind === "checkpoints") ? "checkpoints," : ""}tasks,settings`;
         const ok = kinds === expected && served?.nativeControls === true && served.nativeActions === true &&
           again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
         const detail = `catalog ${kinds} (+ writable); presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection ${again.ok ? "same catalog" : again.code}`;
@@ -65,7 +65,22 @@ function jcodeNativeCells(): Record<number, Cell> {
       const leaks = s.ok ? /session_[a-z]+_\d+|\/\.cotal\/jcode\//.test(JSON.stringify(s.data)) : true;
       return k.cell(17, "native owner admission", denied && !leaks ? "pass" : "fail", `static observer denied ${denied}; sessions rows carry no native id or seat path ${!leaks}`);
     },
-    18: (p) => k.kindRefusal(p, 18, "mcp"),
+    18: async (p, ctx) => {
+      const mcp = await k.read(p, "mcp");
+      if (!mcp.ok) return k.unavailable(18, "native MCP", mcp);
+      const rows = mcp.data.items;
+      const cotal = rows.find((r) => r.title === "cotal");
+      const connected = cotal?.origin === "configured" && cotal.connection === "connected" && cotal.transport === "stdio" &&
+        cotal.scope === "managed" && cotal.enabled === true && (cotal.tools ?? 0) > 0;
+      const text = JSON.stringify(mcp.data);
+      const quiet = rows.every((r) => r.actions.length === 0) && !/relay\.sock|COTAL_JCODE_MCP|\/\.cotal\/jcode\//i.test(text) && !text.includes(ctx.cwd);
+      const write = cotal
+        ? await k.call(p, "native-action", { runtimeId: mcp.data.runtime.id, revision: mcp.data.revision, key: k.key(), action: "mcp-disable", resourceId: cotal.id, args: {} })
+        : undefined;
+      const writeRefused = write !== undefined && !write.ok && write.code === "unimplemented";
+      return k.cell(18, "native MCP", connected && quiet && writeRefused ? "pass" : "fail",
+        `${rows.length} servers; the seat's own Cotal server connected over stdio with ${cotal && "tools" in cotal ? cotal.tools : "no"} tools ${connected}; no action, path or token ${quiet}; MCP write ${write?.ok ? "answered" : write?.code}`);
+    },
     19: async (p) => {
       const found = await k.read(p, "extensions");
       if (!found.ok) return k.unavailable(19, "native extensions", found);
@@ -137,7 +152,7 @@ function jcodeNativeCells(): Record<number, Cell> {
  *  model may echo the output in its own words. */
 const NAMES: Record<number, string> = {
   16: "Jcode native discovery and second owner connection", 17: "Jcode native controls answer only the owner caller",
-  18: "Jcode serves no MCP view", 19: "Jcode lists its loaded skills", 20: "Jcode pages the running session's history",
+  18: "Jcode reads the seat's MCP status", 19: "Jcode lists its loaded skills", 20: "Jcode pages the running session's history",
   21: "Jcode lists confirmed read-only conversation points", 22: "Jcode reads selected settings without a turn",
   23: "Jcode reads the current session’s Overnight status", 24: "Jcode renames its running session and fences stale requests",
 };

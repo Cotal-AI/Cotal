@@ -23,6 +23,9 @@
  *
  * Run: pnpm smoke:jcode-native-controls
  */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HarnessError } from "@1jehuang/jcode-sdk";
 import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, type NativeControlsOutput, type NativeActionOutput } from "@cotal-ai/core";
 import { NativeLane, type AgentCommand } from "@cotal-ai/connector-core";
@@ -83,7 +86,7 @@ const client = {
   compact: async (id: string) => { calls.push(["compact", id]); return "compaction scheduled"; },
   rewind: async (id: string, n: number) => { calls.push(["rewind", id, n]); },
 };
-type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "historyPoints">;
+type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "historyPoints" | "jcodeHome" | "cotalMcpTools">;
 const host = { client, sessionId: "session_mine", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
 let idles = 0;
 const dispatcher = jcodeCommands(host as never, async () => { throw new Error("no turn in this smoke"); }, () => { idles++; }, CWD);
@@ -399,6 +402,84 @@ const run = async (): Promise<void> => {
   check("a new session bound after recovery moves the counter, and the read that saw it answers a changed view", lane3.seq > seq4 && !after4.ok && after4.code === "failed-precondition", { seq4, seq: lane3.seq, after4 });
   const fresh4 = (await lane3.read({ runtimeId: RID, kind: "sessions" } as never, budget(), caller())) as { ok: boolean; data?: Read };
   check("the next read shows the new current session", fresh4.ok && fresh4.data!.items[0]!.title === "After recovery" && fresh4.data!.items[0]!.current === true, fresh4);
+
+  // ── MCP view (pre-mcp_ready and mcp_ready) ──
+  const mcpDir = mkdtempSync(join(tmpdir(), "jcode-native-mcp-"));
+  try {
+    writeFileSync(join(mcpDir, "mcp.json"), JSON.stringify({
+      servers: {
+        cotal: {
+          command: "/usr/bin/node",
+          args: ["/private/dist/mcp.js"],
+          env: { COTAL_JCODE_MCP_SOCKET: "/tmp/cotal-jcode-secret/relay.sock", COTAL_JCODE_MCP_TOKEN: "SECRET_RELAY_TOKEN" },
+        },
+        "extra-http": { type: "http", url: "https://mcp.example.test/v1?key=SECRET_URL_KEY", headers: { Authorization: "Bearer SECRET_BEARER" } },
+        "disabled-srv": { command: "/bin/true", enabled: false },
+        "non-runnable": { type: "unknown-transport" },
+      },
+    }));
+    const mcpHandlers = new Map<string, ((e: unknown) => void)[]>();
+    let mcpCaps = ["sessions", "streaming", "runtime_commands"];
+    const mcpClient = {
+      ...client,
+      supports: (cap: string) => mcpCaps.includes(cap),
+      on: (kind: string, fn: (e: unknown) => void) => { mcpHandlers.set(kind, [...(mcpHandlers.get(kind) ?? []), fn]); return mcpClient; },
+    };
+    const mcpHost: Host = { client: mcpClient as never, sessionId: "session_mine", turnActive: false, driving: false, reconnecting: false, jcodeHome: mcpDir, cotalMcpTools: 18 };
+    const mcpLane = new NativeLane();
+    mcpLane.bindRuntime({ id: RID, startedAt: 1 });
+    mcpLane.attach(jcodeCommands(mcpHost as never, async () => {}, () => {}, CWD).native!, true);
+    const readMcp = async (kind = "mcp") => mcpLane.read({ runtimeId: RID, kind } as never, budget(), caller()) as Promise<{ ok: true; data: Read } | { ok: false; code: string }>;
+
+    const mcpCat = await readMcp("catalog");
+    check("with a private Jcode home, catalog advertises read-only mcp first",
+      mcpCat.ok && mcpCat.data.items[0]?.kind === "mcp" && mcpCat.data.items[0]?.writable === false, mcpCat);
+
+    const legacyMcp = await readMcp();
+    const legacyRows = legacyMcp.ok ? (legacyMcp.data.items as (Row & { origin: string; transport: string; connection: string; enabled?: boolean; tools?: number })[]) : [];
+    check("without mcp_ready, proven cotal reads connected with its tools, unstarted servers unknown, disabled servers disabled, and non-runnable skipped",
+      legacyMcp.ok && AGENT_CONTRACTS["native-controls"].output.validate(legacyMcp.data) &&
+        json(legacyRows.map((r) => [r.title, r.transport, r.connection, r.enabled, r.tools ?? null])) ===
+          json([["cotal", "stdio", "connected", true, 18], ["disabled-srv", "stdio", "disabled", false, null], ["extra-http", "http", "unknown", true, null]]),
+      legacyRows);
+    check("no MCP command, path, socket, token, URL or bearer reaches a row",
+      !/SECRET_|relay\.sock|mcp\.js|example\.test|\/usr\/bin/.test(json(legacyMcp)), json(legacyMcp));
+
+    const writeRefused = legacyMcp.ok ? await mcpLane.act({
+      runtimeId: RID, revision: legacyMcp.data.revision, key: "mcp-write-refused-key", action: "mcp-disable", resourceId: legacyRows[0]!.id, args: {} as never,
+    }, budget(), caller()) : undefined;
+    check("MCP write actions are refused unimplemented", writeRefused?.ok === false && writeRefused.code === "unimplemented", writeRefused);
+
+    mcpCaps = ["sessions", "streaming", "runtime_commands", "mcp_ready"];
+    const connectingMcp = await readMcp();
+    const connectingRows = connectingMcp.ok ? (connectingMcp.data.items as (Row & { connection: string })[]) : [];
+    check("with mcp_ready advertised, startup enabled servers read connecting before mcp_ready arrives",
+      connectingMcp.ok && json(connectingRows.map((r) => [r.title, r.connection])) ===
+        json([["cotal", "connecting"], ["disabled-srv", "disabled"], ["extra-http", "connecting"]]), connectingRows);
+
+    const seqBeforeReady = mcpLane.seq;
+    for (const fn of mcpHandlers.get("mcp_ready") ?? []) {
+      fn({ ev: "mcp_ready", session_id: "session_mine", tool_count: 19, failed_servers: ["extra-http"] });
+    }
+    check("mcp_ready for the attached session moves the native counter", mcpLane.seq === seqBeforeReady + 1);
+    writeFileSync(join(mcpDir, "mcp.json"), JSON.stringify({
+      mcpServers: {
+        cotal: { command: "/usr/bin/node", args: ["/private/dist/mcp.js"] },
+        "extra-http": { url: "https://mcp.example.test/v1" },
+        "disabled-srv": { command: "/bin/true", disabled: true },
+        "added-later": { type: "sse", url: "https://mcp.example.test/sse" },
+      },
+    }));
+    const settledMcp = await readMcp();
+    const settledRows = settledMcp.ok ? (settledMcp.data.items as (Row & { transport: string; connection: string; enabled?: boolean; tools?: number })[]) : [];
+    check("after mcp_ready, connected server carries tool_count, failed server reads failed, and a post-startup addition reads unknown",
+      settledMcp.ok && AGENT_CONTRACTS["native-controls"].output.validate(settledMcp.data) &&
+        json(settledRows.map((r) => [r.title, r.transport, r.connection, r.enabled, r.tools ?? null])) ===
+          json([["added-later", "sse", "unknown", true, null], ["cotal", "stdio", "connected", true, 19], ["disabled-srv", "stdio", "disabled", false, null], ["extra-http", "http", "failed", true, null]]),
+      settledRows);
+  } finally {
+    rmSync(mcpDir, { recursive: true, force: true });
+  }
 };
 
 await run();

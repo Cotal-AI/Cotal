@@ -15,13 +15,15 @@
  * Run: pnpm smoke:jcode-commands
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError, JcodeClient } from "@1jehuang/jcode-sdk";
-import { CommandRefused, type AgentCommand } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
+import type { CommandState } from "@cotal-ai/core";
+import { SteerLane, STEER_STATE_DETAIL } from "../../connector-core/src/steer-lane.js";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { jcodeCommands } from "../src/commands.js";
+import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
 let passed = 0;
@@ -38,18 +40,32 @@ let compactAnswer: () => Promise<string> = async () => "compaction scheduled";
 let modelAnswer: () => Promise<void> = async () => {};
 let effortAnswer: () => Promise<void> = async () => {};
 let runtime: Record<string, unknown> = {};
+let runtimeCommandsEnabled = false;
+let fastReply: (args?: string[]) => Promise<Record<string, unknown>> = async (args) => ({
+  v: 1,
+  ev: "runtime_command_result",
+  session_id: "session_1",
+  command: "fast",
+  data: { service_tier: args?.[0] === "off" ? null : args?.[0] === "ultra" ? "ultrafast" : "priority", provider: "fake" },
+});
+const ownerTurns: AgentTurn[] = [];
 const session = {
+  supports: (cap: string) => cap === "runtime_commands" && runtimeCommandsEnabled,
   cancel: async (id: string) => { calls.push(["cancel", id]); },
   compact: async (id: string) => { calls.push(["compact", id]); return compactAnswer(); },
   rewind: async (id: string, index: number) => { calls.push(["rewind", id, index]); },
   renameSession: async (...a: [string, string?]) => { calls.push(["renameSession", ...a]); },
   setModel: async (id: string, model: string) => { calls.push(["setModel", id, model]); return modelAnswer(); },
   setReasoningEffort: async (id: string, effort: string) => { calls.push(["setReasoningEffort", id, effort]); return effortAnswer(); },
-  request: async (req: { req: string; session_id?: string }) => { calls.push([req.req, req.session_id]); return { v: 1, ...runtime }; },
+  request: async (req: { req: string; session_id?: string; command?: string; args?: string[] }) => {
+    calls.push([req.req, req.session_id, ...(req.command ? [req.command, req.args ?? []] : [])]);
+    if (req.req === "runtime_command" && req.command === "fast") return fastReply(req.args);
+    return { v: 1, ...runtime };
+  },
 };
 type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">;
 const host = { client: session, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
-const commands = jcodeCommands(host, async () => { throw new Error("no turn in this smoke"); });
+const commands = jcodeCommands(host, async (turn) => { ownerTurns.push(turn); });
 const run = (name: string, args = "") => commands.dispatch({ target: "command", name, args } satisfies AgentCommand);
 const failure = (e: unknown): string => (e instanceof CommandRefused ? `${e.code}: ${e.message}` : `unknown: ${(e as Error).message}`);
 async function outcome(work: Promise<unknown>): Promise<string> {
@@ -69,10 +85,17 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 console.log("Jcode commands");
 {
   const listed = await commands.list();
-  check("lists compact, rewind and rename, each described", JSON.stringify(listed.map((c) => c.name)) === JSON.stringify(["compact", "rewind", "rename"]) &&
+  check("lists compact, rewind, rename and plan without runtime_commands", JSON.stringify(listed.map((c) => c.name)) === JSON.stringify(["compact", "rewind", "rename", "plan"]) &&
     listed.every((c) => c.target === "command" && (c.description ?? "").length > 0), listed);
-  check("rewind and rename name the argument they take", listed.find((c) => c.name === "rewind")?.inputHint === "message number" &&
-    listed.find((c) => c.name === "rename")?.inputHint === "session name or --clear" && listed.find((c) => c.name === "compact")?.inputHint === undefined, listed);
+  check("rewind, rename and plan name the argument they take", listed.find((c) => c.name === "rewind")?.inputHint === "message number" &&
+    listed.find((c) => c.name === "rename")?.inputHint === "session name or --clear" &&
+    listed.find((c) => c.name === "plan")?.inputHint === "optional goal" &&
+    listed.find((c) => c.name === "compact")?.inputHint === undefined, listed);
+  runtimeCommandsEnabled = true;
+  const listedWithFast = await commands.list();
+  check("lists fast when the bridge advertises runtime_commands",
+    JSON.stringify(listedWithFast.map((c) => c.name)) === JSON.stringify(["compact", "rewind", "rename", "plan", "fast"]), listedWithFast);
+  runtimeCommandsEnabled = false;
   check("runs commands only, no skills", [...commands.targets].join() === "command");
 
   fresh();
@@ -90,6 +113,50 @@ console.log("Jcode commands");
   check("a failure that is not a refusal leaves the outcome unknown", (await outcome(run("compact"))).startsWith("unknown:"));
   fresh();
   check("compact with arguments is refused before Jcode sees it", (await outcome(run("compact", "now"))) === "failed-precondition: Jcode's compact takes no arguments" && calls.length === 0, calls);
+  check("compact mode is refused truthfully as internal to Jcode's TUI",
+    (await outcome(run("compact", "mode"))) .includes("/compact mode") &&
+    (await outcome(run("compact", "mode proactive"))).includes("SetCompactionMode") && calls.length === 0, calls);
+
+  ownerTurns.length = 0;
+  check("plan without goal starts a plan-only turn for the task in focus",
+    (await outcome(run("plan"))) === "started" && ownerTurns.length === 1 &&
+      ownerTurns[0]!.text.includes("currently in focus in this session") &&
+      ownerTurns[0]!.text.includes("```plan") && ownerTurns[0]!.images.length === 0, ownerTurns);
+  ownerTurns.length = 0;
+  check("plan with goal carries the named goal into the planning turn",
+    (await outcome(run("plan", "  add MCP read  "))) === "started" && ownerTurns.length === 1 &&
+      ownerTurns[0]!.text.includes("Goal: add MCP read") && ownerTurns[0]!.text.includes("Do NOT implement anything yet"), ownerTurns);
+
+  fresh();
+  check("fast without runtime_commands is refused before Jcode sees it",
+    (await outcome(run("fast", "on"))) === "failed-precondition: this Jcode bridge runs no runtime commands" && calls.length === 0, calls);
+  runtimeCommandsEnabled = true;
+  fresh();
+  const fastOn = await run("fast", "on");
+  check("fast on sends runtime_command fast and reports the active service tier",
+    JSON.stringify(fastOn) === JSON.stringify({ output: "Fast mode: priority" }) &&
+      same(calls, [["runtime_command", "session_1", "fast", ["on"]]]), { fastOn, calls });
+  fresh();
+  const fastUltra = await run("fast", "ultra");
+  const fastOff = await run("fast", "off");
+  const fastToggle = await run("fast");
+  check("fast supports ultra, off and bare toggle",
+    JSON.stringify(fastUltra) === JSON.stringify({ output: "Fast mode: ultrafast" }) &&
+      JSON.stringify(fastOff) === JSON.stringify({ output: "Fast mode: off" }) &&
+      JSON.stringify(fastToggle) === JSON.stringify({ output: "Fast mode: priority" }) &&
+      same(calls, [["runtime_command", "session_1", "fast", ["ultra"]], ["runtime_command", "session_1", "fast", ["off"]], ["runtime_command", "session_1", "fast", []]]),
+    calls);
+  fresh();
+  check("fast refuses invalid or global-default arguments before Jcode sees them",
+    (await outcome(run("fast", "default on"))) === "failed-precondition: fast takes on, ultra, off, priority, flex, auto, or status" && calls.length === 0, calls);
+  host.turnActive = true;
+  check("fast during a turn is refused before Jcode sees it",
+    (await outcome(run("fast", "status"))) === "failed-precondition: Jcode changes fast mode between turns; ask again when this turn ends" && calls.length === 0, calls);
+  host.turnActive = false;
+  fastReply = async () => ({ v: 1, ev: "error", code: "internal", message: "service tier 'ultrafast' is not supported" });
+  check("a provider refusal on fast is reported as failed-precondition",
+    (await outcome(run("fast", "ultra"))) === "failed-precondition: service tier 'ultrafast' is not supported");
+  runtimeCommandsEnabled = false;
 
   fresh();
   check("rewind N keeps the first N messages", (await outcome(run("rewind", " 3 "))) === "started" && JSON.stringify(calls) === JSON.stringify([["rewind", "session_1", 3]]), calls);
@@ -228,14 +295,40 @@ console.log("Jcode set-model");
   host.reconnecting = false;
 }
 
-console.log("Jcode set-model over the Harness API");
+console.log("Jcode options and agent mode N/A");
+{
+  check("presence flags advertise neither options nor setOption", same(optionFlags(commands.options), { options: false, setOption: false }));
+  const optLane = new OptionLane({ runtime: { id: "rt-jcode-opts", startedAt: 1 } });
+  optLane.attach(commands.options);
+  const readOpt = await optLane.options({ deadlineMs: 20_000, receivedAt: performance.now() });
+  const writeOpt = await optLane.setOption("mode", "plan", { deadlineMs: 20_000, receivedAt: performance.now() });
+  check("options and set-option answer unimplemented truthfully with Jcode's reason",
+    !readOpt.ok && readOpt.code === "unimplemented" && readOpt.outcome === "not-executed" && readOpt.message.includes(JCODE_OPTIONS_UNSUPPORTED) &&
+    !writeOpt.ok && writeOpt.code === "unimplemented" && writeOpt.outcome === "not-executed" && writeOpt.message.includes(JCODE_OPTIONS_UNSUPPORTED),
+    { readOpt, writeOpt });
+}
+
+console.log("Jcode set-model, steer and fast over the Harness API");
 {
   const dir = mkdtempSync(join("/tmp", "jcsm-"));
   const socketPath = join(dir, "api.sock");
   const logPath = join(dir, "fake.jsonl");
+  const holdRelease = join(dir, "release-turn");
+  const injectFile = join(dir, "inject-steer");
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COTAL|JCODE|FAKE_JCODE)_/.test(key)));
   const bridge = spawn(process.execPath, [fileURLToPath(new URL("./fake-jcode.mjs", import.meta.url)), "api-bridge", "--api-socket", socketPath], {
-    env: { ...ambient, FAKE_JCODE_LOG: logPath, FAKE_JCODE_DEFAULT_MODEL: "model-a", FAKE_JCODE_REFUSE_MODEL: "model-refused", FAKE_JCODE_REFUSE_EFFORT: "max" },
+    env: {
+      ...ambient,
+      FAKE_JCODE_LOG: logPath,
+      FAKE_JCODE_DEFAULT_MODEL: "model-a",
+      FAKE_JCODE_REFUSE_MODEL: "model-refused",
+      FAKE_JCODE_REFUSE_EFFORT: "max",
+      FAKE_JCODE_CAPABILITIES: "runtime_commands,mcp_ready,soft_interrupt_ids",
+      FAKE_JCODE_HOLD_TURN_ON_CONTENT: "HOLD_FOR_STEER",
+      FAKE_JCODE_HOLD_TURN_RELEASE_FILE: holdRelease,
+      FAKE_JCODE_INJECT_STEER_FILE: injectFile,
+      FAKE_JCODE_REFUSE_FAST: "ultra",
+    },
     stdio: "ignore",
   });
   const release = teardownOnSignal(bridge, dir);
@@ -245,7 +338,7 @@ console.log("Jcode set-model over the Harness API");
     client = await JcodeClient.connect({ socketPath, clientName: "jcode-commands-smoke" });
     const sessionId = (await client.createSession(dir)).session_id;
     const live = jcodeCommands({ client, sessionId, turnActive: false, driving: false, reconnecting: false }, async () => { throw new Error("no turn in this smoke"); });
-    type Logged = { ev: string; frame?: { req: string; model?: string; effort?: string }; content?: string; model?: string; effort?: string | null };
+    type Logged = { ev: string; frame?: { req: string; model?: string; effort?: string; client_id?: string; client_ids?: string[] }; content?: string; model?: string; effort?: string | null };
     const logged = (): Logged[] => readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Logged);
     const sentAfter = (from: number) => logged().slice(from).flatMap((e) =>
       e.ev === "request" && e.frame ? [[e.frame.req, e.frame.model ?? e.frame.effort].filter((x) => x !== undefined)] : []);
@@ -278,6 +371,105 @@ console.log("Jcode set-model over the Harness API");
       halfway.startsWith(`unknown: Jcode switched to model "model-d", then did not take variant "max": invalid_request: `), halfway);
     check("and the next turn runs on the switched model with the effort Jcode kept",
       same(await ranOn("turn after a refused effort"), { model: "model-d", effort: "low" }));
+
+    let openRun: { threadId: string; runId: string } | undefined;
+    const steerHost: Parameters<typeof jcodeCommands>[0] = {
+      client,
+      sessionId,
+      turnActive: false,
+      hostRun: false,
+      driving: false,
+      reconnecting: false,
+      eventsArmed: false,
+      openRun: () => openRun,
+    };
+    const steerLive = jcodeCommands(steerHost, async () => {});
+    const storeStates = new Map<string, CommandState>();
+    const steerLane = new SteerLane({
+      observer: {
+        admit: (item) => { storeStates.set(item.id, { kind: "taken" }); return true; },
+        state: (id, s) => { storeStates.set(id, s); },
+      },
+    });
+    const attachment = steerLane.attach(steerLive.steer);
+    let envSeq = 0;
+    const budget = () => ({ deadlineMs: 25_000, receivedAt: performance.now() });
+    const askSteer = (text: string, run: { threadId: string; runId: string }, key: string) =>
+      attachment.steer({ text, run, key, envelopeId: `steer-env-${++envSeq}` }, budget());
+
+    check("without eventsArmed, steer is not advertised and answers unimplemented",
+      !attachment.served() && (await askSteer("hi", { threadId: sessionId, runId: "r1" }, "steer-key-unarmed-01")).code === "unimplemented");
+
+    steerHost.eventsArmed = true;
+    check("with eventsArmed and soft_interrupt_ids, steer is served with tool-boundary reach as user",
+      attachment.served() && attachment.reach() === "tool-boundary" && attachment.as() === "user");
+
+    const idleAns = await askSteer("idle words", { threadId: sessionId, runId: "r-idle" }, "steer-key-idle-0001");
+    check("an idle steer is refused failed-precondition before reaching Jcode", !idleAns.ok && idleAns.code === "failed-precondition" && idleAns.outcome === "not-executed", idleAns);
+
+    const fastOut = await steerLive.dispatch({ target: "command", name: "fast", args: "on" });
+    const fastRefused = await outcome(steerLive.dispatch({ target: "command", name: "fast", args: "ultra" }));
+    check("fast runs over the Harness API and surfaces provider refusals cleanly",
+      same(fastOut, { output: "Fast mode: priority" }) && fastRefused.startsWith("failed-precondition: service tier 'ultra'"), { fastOut, fastRefused });
+
+    steerHost.turnActive = true;
+    openRun = { threadId: sessionId, runId: "run-live-1" };
+    const runningTurn = client.run(sessionId, "HOLD_FOR_STEER");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const wrongRun = await askSteer("wrong run", { threadId: sessionId, runId: "run-other" }, "steer-key-wrong-run1");
+    check("a steer targeting another run is refused failed-precondition", !wrongRun.ok && wrongRun.code === "failed-precondition", wrongRun);
+
+    const first = await askSteer("Also check edge cases", openRun, "steer-key-active-001");
+    const firstDetail = !first.ok && first.detail?.kind === STEER_STATE_DETAIL ? first.detail : undefined;
+    check("an active-turn steer queues a tagged soft interrupt and answers pending",
+      !first.ok && first.code === "unavailable" && firstDetail?.state === "pending" && typeof firstDetail.id === "string", first);
+
+    const replayPending = await askSteer("Also check edge cases", openRun, "steer-key-active-001");
+    const replayDetail = !replayPending.ok && replayPending.detail?.kind === STEER_STATE_DETAIL ? replayPending.detail : undefined;
+    check("replaying the same key while pending returns the same steer id without a second delivery",
+      !replayPending.ok && replayDetail?.id === firstDetail?.id && replayDetail?.state === "pending", replayPending);
+
+    writeFileSync(injectFile, "inject");
+    for (let i = 0; i < 60 && storeStates.get(firstDetail!.id)?.kind === "taken"; i++) await new Promise((r) => setTimeout(r, 25));
+    const replayDelivered = await askSteer("Also check edge cases", openRun, "steer-key-active-001");
+    check("soft_interrupt_injected settles the pending steer to delivered and updates sent-item state",
+      storeStates.get(firstDetail!.id)?.kind === "started" &&
+        replayDelivered.ok && replayDelivered.id === firstDetail!.id && replayDelivered.delivered === "running-turn",
+      { store: storeStates.get(firstDetail!.id), replayDelivered });
+
+    rmSync(injectFile, { force: true });
+    await client.softInterrupt(sessionId, "peer DM soft interrupt without client_id", false);
+    const takeBack = await askSteer("Retract me by id", openRun, "steer-key-cancel-001");
+    const takeBackId = !takeBack.ok && takeBack.detail?.kind === STEER_STATE_DETAIL ? takeBack.detail.id : "";
+    const cancelledById = await steerLive.steerController.cancelById(takeBackId);
+    const afterCancelById = await askSteer("Retract me by id", openRun, "steer-key-cancel-001");
+    check("cancelById retracts a queued owner steer via cancel_soft_interrupts and settles it refused",
+      cancelledById === true && storeStates.get(takeBackId)?.kind === "refused" &&
+        !afterCancelById.ok && afterCancelById.code === "failed-precondition",
+      { cancelledById, state: storeStates.get(takeBackId), afterCancelById });
+
+    const beforeInterrupt = await askSteer("Queued before interrupt", openRun, "steer-key-cancel-002");
+    const beforeInterruptId = !beforeInterrupt.ok && beforeInterrupt.detail?.kind === STEER_STATE_DETAIL ? beforeInterrupt.detail.id : "";
+    const interrupted = await steerLive.interrupt!();
+    const afterInterrupt = await askSteer("Queued before interrupt", openRun, "steer-key-cancel-002");
+    check("interrupt stops the turn and atomically retracts uninjected owner steers so they never leak",
+      interrupted === "interrupted" && storeStates.get(beforeInterruptId)?.kind === "refused" &&
+        !afterInterrupt.ok && afterInterrupt.code === "failed-precondition",
+      { interrupted, state: storeStates.get(beforeInterruptId), afterInterrupt });
+
+    writeFileSync(holdRelease, "release");
+    await runningTurn;
+    steerHost.turnActive = false;
+    openRun = undefined;
+
+    const entries = logged();
+    const taggedReqs = entries.filter((e) => e.ev === "request" && e.frame?.req === "soft_interrupt" && typeof e.frame.client_id === "string");
+    const cancelReqs = entries.filter((e) => e.ev === "request" && e.frame?.req === "cancel_soft_interrupts");
+    check("exact 3 tagged owner soft interrupts were sent (replay sent none) and 2 filtered cancel_soft_interrupts retracted the uninjected ones",
+      taggedReqs.length === 3 && cancelReqs.length === 2 &&
+        cancelReqs.every((e) => Array.isArray(e.frame?.client_ids) && e.frame!.client_ids!.length === 1),
+      { tagged: taggedReqs.length, cancelReqs: cancelReqs.map((c) => c.frame?.client_ids) });
   } catch (e) {
     check("the fake Harness answered the switch", false, (e as Error).message);
   } finally {

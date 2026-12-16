@@ -211,6 +211,16 @@ try {
   throws("refuses resume of a session with no readable transcript", () => launch({ space: "s", name: "n", resume: "old" }), /cannot resume session old: no readable transcript/);
   throws("refuses exact-session continuation", () => launch({ space: "s", name: "n", continueSession: "old" }), /continuation/);
   throws("refuses tool sharing", () => launch({ space: "s", name: "n", mcpServers: { extra: { command: "x" } } }), /tool-sharing/);
+  throws("refuses askPermissions", () => launch({ space: "s", name: "n", askPermissions: true }), /askPermissions is not supported/);
+  throws("refuses modes", () => launch({ space: "s", name: "n", modes: ["plan"] }), /modes are not supported/);
+  throws("refuses fixedOptions", () => launch({ space: "s", name: "n", fixedOptions: { mode: ["default"] } }), /fixedOptions are not supported/);
+  check(
+    "declares no prompts, askPermissions, modes or fixedOptions support",
+    jcodeConnector.prompts === undefined &&
+      jcodeConnector.supportsAskPermissions === undefined &&
+      jcodeConnector.supportsModes === undefined &&
+      jcodeConnector.fixedOptions === undefined,
+  );
   throws("refuses unsupported launch options", () => launch({ space: "s", name: "n", launchOptions: { profile: "full" } }), /launch options are not supported/);
   throws("still validates malformed launch option keys", () => launch({ space: "s", name: "n", launchOptions: { "a=b": "x" } }), /not a valid flag name/);
 

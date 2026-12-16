@@ -154,6 +154,25 @@ const initialSessionModel = process.env.FAKE_JCODE_DEFAULT_MODEL ?? "deepseek-v4
 let sessionModel = initialSessionModel;
 // The reasoning effort `set_reasoning_effort` last took, which a model switch leaves in place here.
 let sessionEffort;
+let serviceTier = null;
+let turnCancelled = false;
+const queuedSoftInterrupts = [];
+const extraCapabilities = (process.env.FAKE_JCODE_CAPABILITIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const bridgeCapabilities = [...new Set(["sessions", "streaming", ...extraCapabilities])];
+const emitMcpReady = (event, sessionId) => {
+  if (!bridgeCapabilities.includes("mcp_ready") || process.env.FAKE_JCODE_WITHHOLD_MCP_READY === "1") return;
+  const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const tools = Number(process.env.FAKE_JCODE_MCP_TOOLS ?? "18");
+  event({ ev: "mcp_ready", session_id: sessionId, tool_count: tools, failed_servers: failed });
+};
+const drainSoftInterrupts = (event, sessionId) => {
+  if (!bridgeCapabilities.includes("soft_interrupt_ids") || turnCancelled || !queuedSoftInterrupts.length) return;
+  if (process.env.FAKE_JCODE_SKIP_INJECT_ON_DONE === "1") return;
+  const drained = queuedSoftInterrupts.splice(0);
+  const clientIds = drained.map((x) => x.clientId).filter((x) => typeof x === "string");
+  log({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: clientIds, contents: drained.map((x) => x.content) });
+  event({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: clientIds, point: "D" });
+};
 const sessionStatePath = process.env.FAKE_JCODE_SESSION_STATE;
 const journalPath = process.env.FAKE_JCODE_JOURNAL;
 const sessionJournalPaths = (sessionId) => [...new Set([
@@ -282,6 +301,7 @@ function runTurn(frame, socket) {
     return;
   }
   turnBusy = true;
+  turnCancelled = false;
   busyOwner = socket;
   // A turn that STAYS OPEN, scoped by content. A real seat can take a message and then think for
   // minutes, and any host bookkeeping keyed to the turn's completion is held for exactly that long.
@@ -299,11 +319,16 @@ function runTurn(frame, socket) {
   const holdRelease = heldAsNoAccept ? noAcceptHold : process.env.FAKE_JCODE_HOLD_TURN_RELEASE_FILE;
   if (heldAsNoAccept || (holdMatch && String(frame.content).includes(holdMatch))) {
     log({ ev: "turn_held_open", content: frame.content });
+    const injectFile = process.env.FAKE_JCODE_INJECT_STEER_FILE;
     const waitForRelease = () => {
+      if (injectFile && existsSync(injectFile) && queuedSoftInterrupts.length) {
+        drainSoftInterrupts(event, frame.session_id);
+      }
       if (holdRelease && !existsSync(holdRelease)) {
         setTimeout(waitForRelease, 50).unref();
         return;
       }
+      drainSoftInterrupts(event, frame.session_id);
       log({ ev: "turn_hold_released", content: frame.content });
       event({ ev: "text_delta", session_id: frame.session_id, text: "fake reply" });
       log({ ev: "turn_done_emitted", content: frame.content });
@@ -376,6 +401,7 @@ function runTurn(frame, socket) {
         String(frame.content ?? "").includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT) ||
         JSON.stringify(frame).includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT));
     const completeTurn = () => {
+      drainSoftInterrupts(event, frame.session_id);
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
@@ -442,7 +468,7 @@ const server = createServer((socket) => {
               reply({ ev: "error", code: "unsupported_version", message: "synthetic permanent reconnect refusal" });
             break;
           }
-          reply({ ev: "hello_ok", version: 1, server: "fake-jcode/1", capabilities: ["sessions", "streaming"] });
+          reply({ ev: "hello_ok", version: 1, server: "fake-jcode/1", capabilities: bridgeCapabilities });
           break;
         // A prior session is offered only when the harness is told to have one, so the same fake
         // covers both a first launch (nothing to resume) and a restart (exactly one candidate).
@@ -498,6 +524,7 @@ const server = createServer((socket) => {
           saveSession({ session_id: frame.session_id, working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal(frame.session_id);
           reply({ ev: "attached", session: { session_id: frame.session_id, working_dir: sessionWorkingDir, status: process.env.FAKE_JCODE_REATTACH_BUSY === "1" && turnBusy ? "working" : "idle" } });
+          emitMcpReady(event, frame.session_id);
           break;
         case "create_session":
           createdFresh = true;
@@ -511,6 +538,7 @@ const server = createServer((socket) => {
           saveSession({ session_id: "fake-session", working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal("fake-session");
           reply({ ev: "attached", session: { session_id: "fake-session", working_dir: sessionWorkingDir, status: "idle" } });
+          emitMcpReady(event, "fake-session");
           break;
         case "set_model":
           if (process.env.FAKE_JCODE_REFUSE_MODEL === frame.model) {
@@ -600,8 +628,72 @@ const server = createServer((socket) => {
             }, 10);
             release.unref();
           } else {
+            if (bridgeCapabilities.includes("soft_interrupt_ids")) {
+              queuedSoftInterrupts.push({ clientId: frame.client_id ?? null, content: String(frame.content ?? "") });
+            }
             reply({ ev: "ok" });
           }
+          break;
+        }
+        case "cancel":
+          turnCancelled = true;
+          reply({ ev: "ok" });
+          break;
+        case "cancel_soft_interrupts": {
+          if (Array.isArray(frame.client_ids)) {
+            if (!bridgeCapabilities.includes("soft_interrupt_ids")) {
+              reply({ ev: "error", code: "unknown_request", message: "daemon does not advertise the soft_interrupt_ids capability" });
+              break;
+            }
+            const cancelled = [];
+            const notQueued = [];
+            for (const id of frame.client_ids) {
+              const idx = queuedSoftInterrupts.findIndex((item) => item.clientId === id);
+              if (idx >= 0) {
+                queuedSoftInterrupts.splice(idx, 1);
+                cancelled.push(id);
+              } else {
+                notQueued.push(id);
+              }
+            }
+            log({ ev: "soft_interrupts_cancelled", cancelled, not_queued: notQueued });
+            reply({ ev: "soft_interrupts_cancelled", cancelled, not_queued: notQueued });
+          } else {
+            queuedSoftInterrupts.length = 0;
+            reply({ ev: "ok" });
+          }
+          break;
+        }
+        case "runtime_command": {
+          if (!bridgeCapabilities.includes("runtime_commands")) {
+            reply({ ev: "error", code: "unknown_request", message: "daemon does not support runtime commands" });
+            break;
+          }
+          if (frame.command === "fast") {
+            const arg = Array.isArray(frame.args) && frame.args.length ? frame.args[0] : undefined;
+            if (arg && process.env.FAKE_JCODE_REFUSE_FAST === arg) {
+              reply({ ev: "error", code: "internal", message: `service tier '${arg}' is not supported by fake-provider` });
+              break;
+            }
+            if (arg === undefined) serviceTier = serviceTier === "priority" ? null : "priority";
+            else if (arg === "on" || arg === "fast" || arg === "priority") serviceTier = "priority";
+            else if (arg === "ultra" || arg === "ultrafast" || arg === "ultra-fast") serviceTier = "ultrafast";
+            else if (arg === "off") serviceTier = null;
+            else if (arg === "flex" || arg === "auto") serviceTier = arg;
+            else if (arg !== "status" && arg !== "show") {
+              reply({ ev: "error", code: "internal", message: "Usage: /fast [on|ultra|off|priority|flex|auto|status]" });
+              break;
+            }
+            reply({
+              ev: "runtime_command_result",
+              session_id: frame.session_id,
+              command: "fast",
+              data: { service_tier: serviceTier, provider: "fake-provider" },
+              message: JSON.stringify({ service_tier: serviceTier }),
+            });
+            break;
+          }
+          reply({ ev: "error", code: "unknown_request", message: `unsupported fake runtime command ${String(frame.command)}` });
           break;
         }
         case "get_runtime_info": {
