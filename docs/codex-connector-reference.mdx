@@ -163,10 +163,21 @@ Codex's own context meter counts, and `size` is the model's context window. It h
 Codex reports both. After an app-server restart, the meter is empty until Codex reports usage
 again for the resumed thread. Codex reports no cost.
 
-The connector does not offer a generic `command` target for Codex slash commands or custom prompts.
-It also does not offer Compact. In Codex 0.172.0, `thread/compact/start` interrupts an active turn
-and has no option to require an idle thread. A TUI attached to the same thread can start a turn
-after the connector checks for idleness, so that check cannot prevent the interruption.
+Of Codex's built-in slash commands, the host runs `compact` as a `command`, listed first. It sends
+`thread/compact/start`, the request Codex's own `/compact` sends, and only while no turn runs, as
+Codex's TUI offers `/compact` only while no task runs. Codex answers that request with no turn id
+and runs the compaction as a turn of its own. The host claims that turn only when Codex marks it as
+the compaction with a `contextCompaction` item, or the older `thread/compacted`, that names it. The
+command reads `started` then. A turn that just starts next is never taken for it. Until the claim, no
+mesh message starts a turn or is steered, and none is steered into the compaction's turn. Compact
+with arguments is refused as `failed-precondition`, and so is Compact while a turn runs, while
+another compaction is on its way, or while a Codex TUI is attached to the thread. The attached TUI
+counts because it can start a turn after the host's idle check, and Codex's compaction replaces a
+running turn. Use `/compact` in the TUI then. When Codex starts no compaction turn within 10 s, or
+the turn it starts ends without the marker, the command reads `unknown`.
+
+The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
+any other `command` name is refused as `not-found`.
 
 ## Model reporting
 

@@ -117,6 +117,26 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
   "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/loaded/list", "thread/items/list", "thread/turns/list",
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list", "model/list",
 ]);
+/** Codex's own compaction of a thread, the request its `/compact` sends. */
+const COMPACT = "thread/compact/start";
+/** How long a compaction request waits for Codex to start the compaction's turn. */
+export const COMPACT_START_MS = 10_000;
+
+/** A compaction this host asked for, until Codex marks the turn it runs in. */
+interface CompactClaim {
+  /** The turns that started on the thread after the request was sent. */
+  readonly since: Set<string>;
+  settle?: { resolve: (turnId: string) => void; reject: (e: Error) => void };
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/** Codex was not asked to compact: a turn runs, or a compaction is already on its way. */
+export class CompactRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CompactRefused";
+  }
+}
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
  *  when the lane gives up on it. */
 export const NATIVE_READ_TIMEOUT_MS = 10_000;
@@ -311,6 +331,14 @@ export class AppServerDriver extends EventEmitter {
    *  about to name, whose notifications overtook its response. JSON-RPC does not order a
    *  notification after the response to a request in flight, so this cannot be assumed away. */
   private readonly pendingStarts = new Set<number>();
+  /** The compaction this host asked for, until its turn is known. Codex runs a compaction as a turn
+   *  of its own, but `thread/compact/start` answers `{}` without that turn's id (codex-cli 0.173.0),
+   *  so the turn is claimed by what Codex reports in it: its `contextCompaction` item, which names
+   *  the turn. `since` holds the turns that started after the request was sent; only one of them
+   *  can be the compaction's. */
+  private compactClaim?: CompactClaim;
+  /** Compaction turns this host claimed that have not ended. Nothing is steered into one. */
+  private readonly compactionTurns = new Set<string>();
   /** Terminals held back by that ambiguity, in arrival order, each carrying whether its turn was
    *  ever seen live. Drained the moment no `turn/start` is outstanding, so each one is finally
    *  classified against a settled ownership set by the same rule the live path uses. */
@@ -414,6 +442,85 @@ export class AppServerDriver extends EventEmitter {
   /** Native reads sent and not yet answered or given up. */
   private nativeInFlight = 0;
 
+  /** Compact the seat's idle thread, as Codex's own `/compact` does, and resolve with the turn Codex
+   *  ran the compaction in, which this host owns like a turn it started.
+   *
+   *  `thread/compact/start` answers `{}` with no turn id, and Codex runs the compaction as a turn of
+   *  its own (codex-cli 0.173.0: `Op::Compact` spawns a `CompactTask`, which sends `turn/started`).
+   *  So the turn is claimed only when Codex marks it as the compaction: an `item/started` whose item
+   *  is a `contextCompaction`, or the older `thread/compacted`, each naming the turn, in a turn that
+   *  started after this request was sent. A turn that merely starts next is never taken for it. Codex
+   *  may send that item only once the summary is back, so the wait has no fixed deadline. It ends
+   *  with the marker, with the compaction's turn ending without one, or with the child.
+   *
+   *  Like `/compact`, which Codex's TUI offers only while no task runs, it is refused with
+   *  {@link CompactRefused} while a turn runs, before anything is sent. An error answer throws
+   *  {@link AppServerRpcError} and Codex compacted nothing. Any other throw leaves the outcome unknown. */
+  async compactThread(): Promise<string> {
+    if (!this.threadId) throw new Error("thread not started");
+    if (this.compactClaim) throw new CompactRefused("a compaction is already on its way");
+    if (this.busy || this.turnRequestPending) throw new CompactRefused("a turn is running on the thread");
+    const gen = this.generation;
+    const sent = this.request(COMPACT, { threadId: this.threadId });
+    const claim = this.compactClaim as CompactClaim | undefined;
+    if (!claim) return sent.then(() => { throw new Error("the compaction request was not sent"); });
+    const claimed = new Promise<string>((resolve, reject) => { claim.settle = { resolve, reject }; });
+    // It can be given up while the request is still on its way, before anything awaits it.
+    claimed.catch(() => {});
+    this.awaitCompactionTurn(claim);
+    try {
+      await sent;
+    } catch (e) {
+      this.endCompactClaim(claim, e as Error);
+      await claimed.catch(() => {});
+      throw e;
+    }
+    const turnId = await claimed;
+    if (gen !== this.generation) throw new Error("the app-server restarted during the compaction");
+    return turnId;
+  }
+
+  /** Settle the compaction claim with its turn, or give it up with `error`. */
+  private endCompactClaim(claim: CompactClaim, outcome: string | Error): void {
+    if (this.compactClaim !== claim) return;
+    this.compactClaim = undefined;
+    if (claim.timer) clearTimeout(claim.timer);
+    if (typeof outcome === "string") claim.settle?.resolve(outcome);
+    else claim.settle?.reject(outcome);
+  }
+
+  /** Claim `turnId` for the compaction this host asked for, once Codex marks it as one. */
+  private claimCompaction(threadId: unknown, turnId: unknown): void {
+    const claim = this.compactClaim;
+    if (!claim || threadId !== this.threadId || typeof turnId !== "string" || !claim.since.has(turnId) || this.finishedTurns.has(turnId)) return;
+    this.ownedTurns.add(turnId);
+    this.compactionTurns.add(turnId);
+    this.endCompactClaim(claim, turnId);
+  }
+
+  /** Codex starts the compaction's turn as it takes the request. With no turn since the request
+   *  running {@link COMPACT_START_MS} from now, there is no compaction to wait for. */
+  private awaitCompactionTurn(claim: CompactClaim): void {
+    if (claim.timer) clearTimeout(claim.timer);
+    claim.timer = setTimeout(() => {
+      if (![...claim.since].some((id) => this.liveTurns.has(id))) this.endCompactClaim(claim, new Error(`Codex ran no compaction turn within ${COMPACT_START_MS}ms`));
+    }, COMPACT_START_MS);
+    claim.timer.unref?.();
+  }
+
+  /** A turn that started after the compaction request ended without the marker. Codex's compaction
+   *  first replaces any task that runs (codex-cli 0.173.0, `compact` aborts every task as
+   *  `Replaced`), so such a turn that ended `interrupted` may have made way for it, and the wait for
+   *  the compaction's own turn starts again. Any other end, with no other such turn running, means
+   *  the compaction did not run as a turn this host can name, and the claim ends unknown. */
+  private unmarkedEnd(turnId: string, status: TurnStatus): void {
+    const claim = this.compactClaim;
+    if (!claim || !claim.since.has(turnId)) return;
+    if ([...claim.since].some((id) => id !== turnId && this.liveTurns.has(id))) return;
+    if (status === "interrupted") return this.awaitCompactionTurn(claim);
+    this.endCompactClaim(claim, new Error(`the turn Codex ran after the compaction request ended ${status} without compacting`));
+  }
+
   /** Name the seat's own running thread with `thread/name/set`, the one native write the native
    *  controls carry out. Any other thread is refused before anything is sent. An error answer throws
    *  {@link AppServerRpcError} and Codex changed nothing (measured on codex-cli 0.172.0: an empty name
@@ -434,9 +541,10 @@ export class AppServerDriver extends EventEmitter {
     return this.liveTurns.size > 0;
   }
 
-  /** A turn start can be waiting for its first notification, or a steer for its final reply. */
+  /** A turn start can be waiting for its first notification, a compaction for the turn it runs in,
+   *  or a steer for its final reply. */
   get turnRequestPending(): boolean {
-    return this.pendingStarts.size > 0 || [...this.pending.values()].some(({ method }) => method === "turn/steer");
+    return this.pendingStarts.size > 0 || this.compactClaim !== undefined || [...this.pending.values()].some(({ method }) => method === "turn/steer");
   }
 
   /** After detaching the TUI, ask Codex about a turn whose start notification may still be in flight. */
@@ -602,6 +710,8 @@ export class AppServerDriver extends EventEmitter {
       // accounting on `closed` and re-drives the un-acked batch, so emitting a terminal for the
       // dead incarnation here would race the restart's accounting.
       this.pendingStarts.clear();
+      if (this.compactClaim) this.endCompactClaim(this.compactClaim, new Error("app-server gone during the compaction"));
+      this.compactionTurns.clear();
       this.buffered = [];
       this.finishedTurns.clear();
       // Whoever is awaiting MCP readiness is awaiting THIS child's. Releasing them here (rather
@@ -909,7 +1019,8 @@ export class AppServerDriver extends EventEmitter {
    *  already completed, the server rejects instead of silently binding to a newer turn. */
   async steer(text: string): Promise<boolean> {
     const turnId = this.currentTurnId;
-    if (!turnId) return false;
+    // A compaction's turn takes no words: they would wait in Codex's queue past this host's boundary.
+    if (!turnId || this.compactClaim || this.compactionTurns.has(turnId)) return false;
     try {
       await this.steerTurn(turnId, text);
       return true;
@@ -1071,6 +1182,7 @@ export class AppServerDriver extends EventEmitter {
       if (!this.writeLine({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }))
         return reject(new Error("app-server not running"));
       if (method === "turn/start") this.pendingStarts.add(id);
+      if (method === COMPACT) this.compactClaim = { since: new Set() };
       const timer = setTimeout(() => {
         this.pending.delete(id);
         if (this.pendingStarts.delete(id)) this.releaseBuffered(); // a start that never answers can hold nothing
@@ -1237,6 +1349,7 @@ export class AppServerDriver extends EventEmitter {
           return;
         }
         this.liveTurns.add(turn.id);
+        if (this.compactClaim && params.threadId === this.threadId) this.compactClaim.since.add(turn.id);
         // The turn starts with the mode Codex last reported, so that mode is now in force.
         if (this.settings && this.settings.turnMode !== this.settings.mode) {
           this.settings = { ...this.settings, turnMode: this.settings.mode };
@@ -1245,9 +1358,13 @@ export class AppServerDriver extends EventEmitter {
         this.emit("turnStarted", turn.id, this.ownedTurns.has(turn.id));
         return;
       }
+      case "thread/compacted":
+        this.claimCompaction(params.threadId, params.turnId);
+        return;
       case "item/started":
       case "item/completed": {
         const item = params.item as ThreadItem | undefined;
+        if (item?.type === "contextCompaction") this.claimCompaction(params.threadId, params.turnId);
         if (item) this.emit(method === "item/started" ? "itemStarted" : "itemCompleted", item, params.turnId as string | undefined);
         return;
       }
@@ -1331,6 +1448,8 @@ export class AppServerDriver extends EventEmitter {
             ? turn.status
             : "unknown";
         const condition = status === "failed" ? codexCondition(turn.error) : undefined;
+        if (!wasOwned) this.unmarkedEnd(turn.id, status);
+        this.compactionTurns.delete(turn.id);
         // HOLD FIRST, decide later. While one of our `turn/start` requests is outstanding, an
         // unclaimed terminal is undecidable: it may belong to the turn that request is about to
         // name. `turn/started` and `turn/completed` may each overtake the response independently,

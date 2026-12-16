@@ -9,7 +9,10 @@
  * no path on the wire. A listed skill runs as a turn of its own that starts the skill: `turn/start`
  * carries `{ type: "skill", name, path }` with the listed path and the args as text, and live Codex
  * puts the SKILL.md body into the model request. An unknown or disabled skill ends `refused` with
- * `not-found` and starts no turn. A skill queued behind a turn that never ends stays queued until the
+ * `not-found` and starts no turn. The list leads with Codex's `compact` command. Compact (fake only)
+ * sends `thread/compact/start`, which answers `{}` with no turn id, and reads started once Codex
+ * marks a turn as the compaction with its `contextCompaction` item; the agent is idle after that
+ * turn. Compact with arguments and an unknown command end `refused` and send nothing. A skill queued behind a turn that never ends stays queued until the
  * owner's `interrupt`, which answers `interrupted`; the stopped turn frees the thread and the skill
  * runs. With no turn running, `interrupt` answers `idle`, and so does one Codex refuses because the
  * turn ended while it was on its way (fake only). `turn-now` (fake only) stops the running turn by
@@ -289,10 +292,11 @@ try {
   const catalog = listed.ok && listed.value.ok ? (listed.value.data as { supported: boolean; commands?: CommandEntry[] }) : undefined;
   const echo = catalog?.commands?.find((e) => e.name === "smoke-echo");
   const names = catalog?.commands?.map((e) => e.name) ?? [];
-  check("commands lists Codex's enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
+  check("commands lists Codex's compact command first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
     catalog?.supported === true && same(echo, { name: "smoke-echo", target: "skill", description: "Reply with the word PINEAPPLE." })
     && names.filter((n) => n === "smoke-echo").length === 1 && !names.includes("smoke-off") && names.includes("imagegen")
-    && catalog.commands!.every((e) => e.target === "skill"), catalog ?? verdict(listed));
+    && catalog.commands![0]?.target === "command" && catalog.commands![0]?.name === "compact"
+    && catalog.commands!.slice(1).every((e) => e.target === "skill"), catalog ?? verdict(listed));
   check("the reply carries no skill path", !JSON.stringify(catalog ?? {}).includes("SKILL.md"), catalog);
   check("listing ran nothing", turnCount() === 0, turnCount());
 
@@ -311,11 +315,22 @@ try {
   const before = turnCount();
   const unknown = await run({ target: "skill", name: "nope" });
   const off = await run({ target: "skill", name: "smoke-off" });
-  const command = await call("command", { target: "command", name: "review" });
-  check("an unknown and a disabled skill are accepted and end refused, not-found, and a command target is unimplemented",
-    unknown.label === "refused/not-found" && off.label === "refused/not-found" && verdict(command) === "unimplemented/not-executed", [unknown, off, verdict(command)]);
+  const command = await run({ target: "command", name: "review" });
+  const compactArgs = await run({ target: "command", name: "compact", args: "now" });
+  check("an unknown and a disabled skill, a command Codex's app-server does not run, and compact with arguments are accepted and end refused",
+    unknown.label === "refused/not-found" && off.label === "refused/not-found" && command.label === "refused/not-found" && compactArgs.label === "refused/failed-precondition",
+    [unknown, off, command, compactArgs]);
   await sleep(500);
   check("none of them started a turn", turnCount() === before, turnCount() - before);
+  if (!live) {
+    check("none of them sent a compaction", fakeEntries().every((e) => e.method !== "thread/compact/start"));
+    const compacted = await run({ target: "command", name: "compact" });
+    const sent = fakeEntries().filter((e) => e.method === "thread/compact/start");
+    check("compact reads started once Codex marked the compaction's turn, after one thread/compact/start for the seat's thread",
+      compacted.label === "started" && sent.length === 1 && same(sent[0]?.params, { threadId: "t_skills" }), [compacted, sent]);
+    check("after the compaction's turn the agent is idle, and it started no turn/start",
+      await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle")) && turnCount() === before, turnCount() - before);
+  }
 
   const said = await call("turn", { text: "OWNER-WORDS" });
   const saidId = said.ok && said.value.ok ? (said.value.data as { id?: string }).id : undefined;
