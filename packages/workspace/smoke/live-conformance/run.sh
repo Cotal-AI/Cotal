@@ -29,7 +29,7 @@ JCODE_VERSION="${COTAL_LIVE_JCODE_VERSION:-v0.99.0}"
 UV_VERSION="${COTAL_LIVE_UV_VERSION:-0.13.15}"
 
 picked=()
-for arg in "$@"; do [[ "$arg" == -* ]] || picked+=("$arg"); done
+for arg in "$@"; do [[ "$arg" == -* || "$arg" =~ ^[0-9]+$ ]] || picked+=("$arg"); done
 if ((${#picked[@]} == 0)) && [[ -n "${COTAL_LIVE_HARNESSES:-}" ]]; then IFS=, read -ra picked <<< "$COTAL_LIVE_HARNESSES"; fi
 
 want() {
@@ -117,4 +117,15 @@ if command -v uv > /dev/null; then
   (cd extensions/connector-hermes && uv sync --quiet > /dev/null 2>&1 && uv run --quiet hermes --version 2>/dev/null | head -1) || echo "hermes: uv could not prepare the connector's Hermes"
 fi
 
-exec pnpm --silent smoke:live-conformance:live "$@"
+status=0
+pnpm --silent smoke:live-conformance:live "$@" || status=$?
+
+# Each harness heading, its tally and every cell row, one "INFO " line each, so a runner that keeps only
+# those lines still shows the version and every cell's result.
+results="${COTAL_LIVE_OUT:-live-conformance-results}/results.md"
+if [[ -f "$results" ]]; then
+  grep -E '^(## |Model: |> |\| [0-9]+ \|)' "$results" | sed 's/^/INFO /'
+else
+  echo "INFO no results file at $results"
+fi
+exit "$status"

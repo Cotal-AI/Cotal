@@ -13,7 +13,8 @@
  *
  * Writes `results.json` and `results.md` to `COTAL_LIVE_OUT` (default `./live-conformance-results`).
  * `COTAL_LIVE_HARNESSES=codex,pi` picks harnesses; `COTAL_LIVE_CELLS=1,3,15` picks cells. Arguments do the
- * same where the environment cannot be set: `pnpm smoke:live-conformance:live codex pi --cells=1,3,15`.
+ * same where the environment cannot be set: `pnpm smoke:live-conformance:live codex pi --cells=1,3,15`,
+ * or with the cell numbers as plain arguments: `pnpm smoke:live-conformance:live codex pi 1 3 15`.
  *
  * Run: pnpm smoke:live-conformance:live, or packages/workspace/smoke/live-conformance/run.sh from a
  * plain checkout. It is listed only where a machine has the harnesses and a provider, never in CI.
@@ -43,8 +44,10 @@ const OUT = resolve(process.env.COTAL_LIVE_OUT ?? "live-conformance-results");
 const TURN_MS = Number(process.env.COTAL_LIVE_TURN_MS ?? (route() === "real" ? 180_000 : 60_000));
 /** How long a seat may take to join past the Manager's own wait. */
 const JOIN_MS = Number(process.env.COTAL_LIVE_JOIN_MS ?? 300_000);
-const argvCells = process.argv.slice(2).find((arg) => arg.startsWith("--cells="))?.slice("--cells=".length);
-const argvHarnesses = process.argv.slice(2).filter((arg) => arg !== "--" && !arg.startsWith("--cells="));
+const args = process.argv.slice(2);
+const isCellNumber = (arg: string) => /^\d+$/.test(arg);
+const argvCells = [args.find((arg) => arg.startsWith("--cells="))?.slice("--cells=".length), ...args.filter(isCellNumber)].filter(Boolean).join(",") || undefined;
+const argvHarnesses = args.filter((arg) => arg !== "--" && !arg.startsWith("--cells=") && !isCellNumber(arg));
 const unknown = argvHarnesses.filter((name) => !HARNESSES[name]);
 if (unknown.length) {
   console.error(`unknown harness: ${unknown.join(", ")} (known: ${Object.keys(HARNESSES).join(", ")})`);
