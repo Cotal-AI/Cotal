@@ -312,7 +312,7 @@ serve `checkpoints`. The app-server lists no permission rules. The read-only `se
 has not reported or the connector does not recognize. They do not replace the thread's
 [session settings](#session-settings) or change how a provider handles a turn.
 
-The agent carries out three native actions on its sessions: `session-rename` of its own session, the `current` row, and `session-archive` and `session-unarchive` of its other sessions.
+The agent carries out three native actions on its sessions: `session-rename` of its own session, the `current` row, and `session-archive` and `session-unarchive` of its other sessions. It also carries out `mcp-sign-in` on an MCP server, described below.
 It sends `thread/name/set` for the agent's own thread and answers `applied` once `thread/read` shows the new name.
 Codex keeps the name in the agent's own Codex home and tells every attached client, so the attached TUI shows it too.
 The rename is refused as `bad-request` for a title that starts with `/` or names a URL. It is refused as `failed-precondition` while a turn runs, after the agent's thread changed, and for the title the session already has.
@@ -327,6 +327,12 @@ Codex archives a session's spawned workers with it, and shuts a running session 
 So a session Codex reports running offers archive locked, and the agent's own session offers neither.
 An archive of an archived row, an unarchive of a saved row, and either action on the agent's own session are refused as `failed-precondition` before Codex is asked.
 When Codex refuses, the state is `refused` and nothing changed. When Codex does not answer within 10 seconds, the state is `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that session.
+An MCP server that Codex reports not signed in, or needing authentication, offers `mcp-sign-in` when it is a streamable HTTP server, the only kind Codex signs in to.
+It sends `mcpServer/oauth/login` for that server and the agent's thread, as `codex mcp login` does, and answers `authorizing` with Codex's sign-in link.
+The link expires after 300 seconds, which is how long the agent asks Codex to wait.
+Open it on the agent's machine, because Codex receives the sign-in there.
+The state turns `applied` when Codex reports that sign-in complete, and `refused` when Codex reports it failed. A completion for another sign-in changes nothing.
+A server that offers no sign-in is refused before Codex is asked, and so is a second sign-in to a server while one is open.
 No other row offers an action, and any other action answers `unimplemented`.
 A Codex notification that changes a view moves presence `nativeControls.seq`.
 Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.

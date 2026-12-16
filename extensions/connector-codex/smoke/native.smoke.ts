@@ -5,7 +5,7 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: only sessions are writable. The measured build adds read-only conversation points;
+ * Covered: mcp and sessions are writable. The measured build adds read-only conversation points;
  * otherwise `checkpoints` is unimplemented. Rules are never served. Pages use the wire row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
@@ -53,14 +53,16 @@ class FakeHost extends EventEmitter implements NativeHost {
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
-  /** How `thread/archive` and `thread/unarchive` answer. */
+  /** How `thread/archive`, `thread/unarchive` and `mcpServer/oauth/login` answer. */
   writeAnswer: "ok" | "rpc-error" | "lost" = "ok";
+  /** What `mcpServer/oauth/login` answers when it answers. */
+  loginAnswer: unknown = { authorizationUrl: "https://auth.example.test/authorize?client_id=c&state=s", loginId: "login-1" };
   constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
-  async nativeWrite(method: "thread/archive" | "thread/unarchive", params: { threadId: string }): Promise<unknown> {
+  async nativeWrite(method: "thread/archive" | "thread/unarchive" | "mcpServer/oauth/login", params: { threadId: string; name?: string; timeoutSecs?: number }): Promise<unknown> {
     this.calls.push({ method, params });
     if (this.writeAnswer === "rpc-error") throw new AppServerRpcError(-32600, "no rollout found for thread id private-detail");
     if (this.writeAnswer === "lost") throw new Error(`${method} timed out after 10000ms`);
-    return {};
+    return method === "mcpServer/oauth/login" ? structuredClone(this.loginAnswer) : {};
   }
   async nameThread(threadId: string, name: string): Promise<void> {
     this.calls.push({ method: "thread/name/set", params: { threadId, name } });
@@ -112,8 +114,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the nine kinds Codex reads, in schema order, only sessions writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" }))),
+  check("the catalog lists the nine kinds Codex reads, in schema order, mcp and sessions writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" }))),
     cat.ok ? cat.data : cat);
   check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
   for (const kind of ["checkpoints", "rules"]) {
@@ -207,6 +209,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: needs-auth, connecting, and an unreported status reads unknown with no enabled flag",
     ab.oauth?.connection === "needs-auth" && ab.starting?.connection === "connecting" && ab.gone?.connection === "unknown" && ab.gone.origin === "configured" && !("enabled" in ab.gone) && !("tools" in ab.gone), a.items);
   check("mcp: a server the config does not name is profile scope, and no origin URL is shown", ab.oauth?.scope === "profile" && !JSON.stringify(a).includes("example.com"), ab.oauth);
+  check("mcp: only the HTTP server Codex reports not signed in offers mcp-sign-in",
+    JSON.stringify(ab.oauth?.actions) === JSON.stringify([{ action: "mcp-sign-in", availability: "enabled" }]) && a.items.filter((r) => r.actions.length > 0).length === 1, a.items);
   // A server the config names, from a layer Codex reports no origin for or one this seat cannot place, is left out, not guessed.
   const unplaced = new FakeHost({ ...base(), "config/read": () => {
     const c = structuredClone(fixtures["config/read"]) as { origins: Record<string, { name: { type: string } }> };
@@ -688,6 +692,64 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   }
 }
 
+// ---- mcp-sign-in -----------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-signin-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-sign-${++n}`; })();
+  const STATUS = () => ({ data: [{ name: "oauth", runtimeStatus: "authenticationRequired", tools: {}, authStatus: "notLoggedIn", httpOrigin: "https://mcp.example.com" },
+    { name: "stdio-one", runtimeStatus: "connected", tools: {}, authStatus: "unsupported" }], nextCursor: null });
+  const setup = () => {
+    const host = new FakeHost({ ...base(), "mcpServerStatus/list": STATUS });
+    return { host, lane: laneFor(host) };
+  };
+  const act = (lane: NativeLane, view: Page<"mcp">, resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "mcp-sign-in", resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const logins = (h: FakeHost) => h.calls.filter((c) => c.method === "mcpServer/oauth/login");
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!, other = view.items.find((r) => r.title === "stdio-one")!;
+    const r = await act(lane, view, oauth.id);
+    const st = r.ok ? r.data.state : undefined;
+    check("sign-in: mcpServer/oauth/login for that server and the seat's thread, waiting 300 s, answers authorizing with Codex's link",
+      st?.status === "authorizing" && st.url === "https://auth.example.test/authorize?client_id=c&state=s" && logins(host).length === 1
+      && JSON.stringify(logins(host)[0]!.params) === JSON.stringify({ name: "oauth", threadId: THREAD, timeoutSecs: 300 }), { r, calls: logins(host) });
+    const exp = st?.status === "authorizing" ? Date.parse(st.expiresAt) - Date.now() : 0;
+    check("sign-in: the link expires within 300 s", exp > 290_000 && exp <= 300_000, exp);
+    host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-other", success: true });
+    const k = r.ok ? r.data.key : "";
+    const still = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-1", success: true });
+    const done = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    check("sign-in: a completion for another login settles nothing; Codex's success for this login settles applied",
+      still.ok && still.data.state.status === "authorizing" && done.ok && done.data.state.status === "applied", { still, done });
+    const none = await act(lane, await page(lane, "mcp"), other.id);
+    check("sign-in: a server Codex does not report needing a sign-in is refused before Codex is asked", (!none.ok || none.data.state.status === "refused") && logins(host).length === 1, none);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!;
+    host.loginAnswer = { authorizationUrl: "https://auth.example.test/a", loginId: "login-2" };
+    const r = await act(lane, view, oauth.id);
+    host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-2", success: false, error: "private failure text" });
+    const st = lane.state({ runtimeId: "rt-codex", key: r.ok ? r.data.key : "" }, caller);
+    check("sign-in: Codex's failed completion settles refused, with none of Codex's words", st.ok && st.data.state.status === "refused" && !JSON.stringify(st).includes("private failure"), st);
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, await page(lane, "mcp"), oauth.id);
+    check("sign-in: Codex refusing to start it is refused", refused.ok && refused.data.state.status === "refused", refused);
+    host.writeAnswer = "ok";
+    host.loginAnswer = { authorizationUrl: "http://insecure.example.test/a", loginId: "login-3" };
+    const bad = await act(lane, await page(lane, "mcp"), oauth.id);
+    check("sign-in: a link that is not https is never shown, and reads unknown", bad.ok && bad.data.state.status === "unknown" && !JSON.stringify(bad).includes("insecure"), bad);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nativeWrite("mcpServer/oauth/login", { threadId: "someone-else", name: "x" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver signs in only on the seat's own thread", other === "a sign-in names an MCP server of the seat's own thread", other);
+  }
+}
+
 // ---- session-archive and session-unarchive ---------------------------------------------------------
 {
   const key = (() => { let n = 0; return () => `codex-archive-key-${String(++n).padStart(4, "0")}`; })();
@@ -721,7 +783,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
       && !own.actions.some((a) => a.action === "session-archive" || a.action === "session-unarchive"), view.items);
     const cat = await read(lane, "catalog");
     const writable = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items.filter((r) => r.writable).map((r) => r.kind) : undefined;
-    check("the catalog still says only sessions are writable", JSON.stringify(writable) === JSON.stringify(["sessions"]), cat);
+    check("the catalog says mcp and sessions are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "sessions"]), cat);
     const r = await act(lane, view, "session-archive", saved.id);
     check("archive: thread/archive for that thread only, and Codex's answer reads applied",
       r.ok && r.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/archive" && writes(host)[0]!.params.threadId === SAVED, { r, w: writes(host) });

@@ -118,9 +118,12 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list", "model/list",
 ]);
 /** The app-server methods the native actions may send (native.ts) besides `thread/name/set`. Each
- *  changes one saved thread the owner chose on a row Codex listed, never the seat's own thread:
- *  `thread/archive` shuts a loaded thread down before it archives it (codex-cli 0.173.0). */
-export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
+ *  changes one thing the owner chose on a row Codex listed. `thread/archive` and `thread/unarchive`
+ *  name another saved thread, never the seat's own: `thread/archive` shuts a loaded thread down
+ *  before it archives it (codex-cli 0.173.0). `mcpServer/oauth/login` starts a sign-in to one MCP
+ *  server of the seat's own thread. */
+export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive", "mcpServer/oauth/login"]);
+const THREAD_WRITES: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
 /** Codex's own compaction of a thread, the request its `/compact` sends. */
 const COMPACT = "thread/compact/start";
 /** How long a compaction request waits for Codex to start the compaction's turn. */
@@ -450,10 +453,16 @@ export class AppServerDriver extends EventEmitter {
    *  {@link NATIVE_WRITE_METHODS} is sent, and never for the seat's own thread. It has the native
    *  deadline and does not count toward the consecutive timeouts. An error answer throws
    *  {@link AppServerRpcError} and Codex changed nothing; a write that timed out may have landed. */
-  nativeWrite(method: string, params: { threadId: string }): Promise<unknown> {
+  nativeWrite(method: string, params: { threadId: string; name?: string; timeoutSecs?: number }): Promise<unknown> {
     if (!NATIVE_WRITE_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native action`));
-    if (typeof params.threadId !== "string" || !params.threadId || params.threadId === this.threadId) return Promise.reject(new Error("the seat's own thread is not archived or unarchived"));
-    return this.request(method, { threadId: params.threadId }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+    if (typeof params.threadId !== "string" || !params.threadId) return Promise.reject(new Error(`${method} names no thread`));
+    if (THREAD_WRITES.has(method)) {
+      if (params.threadId === this.threadId) return Promise.reject(new Error("the seat's own thread is not archived or unarchived"));
+      return this.request(method, { threadId: params.threadId }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+    }
+    if (params.threadId !== this.threadId || typeof params.name !== "string" || !params.name) return Promise.reject(new Error("a sign-in names an MCP server of the seat's own thread"));
+    const timeoutSecs = typeof params.timeoutSecs === "number" && Number.isSafeInteger(params.timeoutSecs) && params.timeoutSecs > 0 ? { timeoutSecs: params.timeoutSecs } : {};
+    return this.request(method, { name: params.name, threadId: params.threadId, ...timeoutSecs }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
   }
 
   /** Compact the seat's idle thread, as Codex's own `/compact` does, and resolve with the turn Codex

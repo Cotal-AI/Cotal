@@ -1,0 +1,77 @@
+/**
+ * `mcp-sign-in` of one MCP server the seat's thread runs, as Codex's own `codex mcp login` does:
+ * `mcpServer/oauth/login` for that server and the seat's thread. Codex answers with the
+ * authorization link and a login id, then reports `mcpServer/oauthLogin/completed` with that login
+ * id once the owner finished or the attempt ended (codex-cli 0.173.0, mcp_processor
+ * `mcp_server_oauth_login_response`). Codex waits 300 s by default (`perform_oauth_login.rs`
+ * `DEFAULT_OAUTH_TIMEOUT_SECS`), which is the longest a sign-in link may stay shown, so the link
+ * expires when Codex stops waiting. The callback lands on the seat's host, so the owner signs in on
+ * that machine.
+ */
+import { NativeRefused, type NativeActRequest, type NativeActResult, type NativeSettlement } from "@cotal-ai/connector-core";
+import { AGENT_NATIVE_SIGN_IN_TTL_MS, type NativeMcpRow } from "@cotal-ai/core";
+import { AppServerRpcError } from "./app-server.js";
+
+/** What the sign-in needs from the seat's app-server client. */
+export interface McpSignInHost {
+  readonly thread: string | undefined;
+  nativeWrite(method: "mcpServer/oauth/login", params: { name: string; threadId: string; timeoutSecs: number }): Promise<unknown>;
+}
+
+/** Sign-ins Codex is waiting on, by login id. */
+type Waiting = Map<string, { name: string; settle: (o: NativeSettlement) => void; timer: ReturnType<typeof setTimeout> }>;
+
+export function mcpSignIn(host: () => McpSignInHost) {
+  /** The server name Codex listed behind each MCP row id, and whether that row offered a sign-in. */
+  const servers = new Map<string, { name: string; signIn: boolean }>();
+  const waiting: Waiting = new Map();
+  /** Settled refused without a reason from Codex: its error text stays with the connector. */
+  const failed = (settle: (o: NativeSettlement) => void) => settle({ status: "refused", code: "failed-precondition", reason: "the MCP server sign-in did not complete" });
+
+  async function act(req: NativeActRequest, settle: (o: NativeSettlement) => void): Promise<NativeActResult> {
+    const server = servers.get(req.resourceId);
+    if (!server) throw new NativeRefused("the MCP server is not one this seat listed", "not-found");
+    if (!server.signIn) throw new NativeRefused("Codex does not report this MCP server needing a sign-in", "failed-precondition");
+    const threadId = host().thread;
+    if (!threadId) throw new NativeRefused("the Codex thread has not started", "failed-precondition");
+    if ([...waiting.values()].some((w) => w.name === server.name)) throw new NativeRefused("a sign-in to this MCP server is already open", "failed-precondition");
+    const timeoutSecs = AGENT_NATIVE_SIGN_IN_TTL_MS / 1000;
+    let answer: unknown;
+    try {
+      answer = await host().nativeWrite("mcpServer/oauth/login", { name: server.name, threadId, timeoutSecs });
+    } catch (e) {
+      if (e instanceof AppServerRpcError) throw new NativeRefused("Codex refused to start the sign-in", "failed-precondition");
+      throw e;
+    }
+    const url = (answer as { authorizationUrl?: unknown } | undefined)?.authorizationUrl;
+    const loginId = (answer as { loginId?: unknown } | undefined)?.loginId;
+    // Without a login id the completion cannot be told apart from another attempt's.
+    if (typeof url !== "string" || typeof loginId !== "string" || !loginId) throw new Error("Codex answered the sign-in without a link and a login id");
+    const timer = setTimeout(() => waiting.delete(loginId), AGENT_NATIVE_SIGN_IN_TTL_MS + 5_000);
+    timer.unref?.();
+    waiting.set(loginId, { name: server.name, settle, timer });
+    return { status: "authorizing", url, expiresAt: Date.now() + AGENT_NATIVE_SIGN_IN_TTL_MS };
+  }
+
+  return {
+    act,
+    /** Record what one MCP read listed: `listed` is Codex's own server list, `rows` what it read as. */
+    listed(listed: readonly unknown[], rows: readonly NativeMcpRow[], idOf: (name: string) => string): void {
+      for (const s of listed as ({ name?: unknown } | null)[]) {
+        if (typeof s?.name !== "string") continue;
+        const id = idOf(s.name);
+        servers.set(id, { name: s.name, signIn: rows.some((r) => r.id === id && r.actions.some((a) => a.action === "mcp-sign-in")) });
+      }
+    },
+    /** `mcpServer/oauthLogin/completed` for a login this seat started settles it. */
+    observe(method: string, params?: Record<string, unknown>): void {
+      if (method !== "mcpServer/oauthLogin/completed" || typeof params?.loginId !== "string") return;
+      const w = waiting.get(params.loginId);
+      if (!w || params.name !== w.name) return;
+      waiting.delete(params.loginId);
+      clearTimeout(w.timer);
+      if (params.success === true) w.settle({ status: "applied" });
+      else failed(w.settle);
+    },
+  };
+}

@@ -7,7 +7,8 @@
  * left out. No field copies a native path, URL, command line, native id, email address or workspace
  * name. Free text (a session title from Codex's preview of its first message, a goal's objective, a
  * skill's or plugin's description) is Codex's own or the user's words, cut to one line with control
- * characters removed, and is shown as it is. Every row offers no action.
+ * characters removed, and is shown as it is. An MCP row may offer a sign-in; native.ts adds the
+ * session rows' actions. Every other row offers no action.
  */
 import type {
   NativeAccountRow, NativeExtensionRow, NativeHistoryRow, NativeHookRow, NativeLimitRow, NativeMcpConnection, NativeMcpRow,
@@ -54,7 +55,8 @@ const LAYER_SCOPE: Record<string, NativeScope> = {
 /** The MCP servers the seat's thread runs: `mcpServerStatus/list` for that thread, with each
  *  server's transport and scope from `config/read`. A plugin's server, which the config does not
  *  name, is `profile`, as plugins install into the seat's own Codex home. A server the config names
- *  without a layer this seat can place is left out. `tools` is counted only for a connected server. */
+ *  without a layer this seat can place is left out. `tools` is counted only for a connected server.
+ *  An HTTP server Codex reports not signed in, or needing auth, offers `mcp-sign-in`. */
 export function mcpRows(status: unknown, config: unknown, idOf: (name: string) => string): NativeMcpRow[] {
   const servers = list(record(status)?.data, "mcpServerStatus/list");
   const configured = record(record(record(config)?.config)?.mcp_servers) ?? {};
@@ -73,8 +75,11 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     const tools = connection === "connected" && record(s.tools) ? Object.keys(record(s.tools)!).length : undefined;
     // Codex's own `enabled` from the config wins; a server it reports disabled is not enabled.
     const enabled = typeof def?.enabled === "boolean" ? def.enabled : runtime === "disabled" ? false : undefined;
+    // Codex signs in to a streamable HTTP server only, and this offers it where Codex reports none.
+    const signIn = transport === "http" && (s.authStatus === "notLoggedIn" || connection === "needs-auth");
     rows.push({
-      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, actions: [], origin: "configured", transport, connection,
+      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, origin: "configured", transport, connection,
+      actions: signIn ? [{ action: "mcp-sign-in", availability: "enabled" }] : [],
       ...(enabled === undefined ? {} : { enabled }), ...(tools === undefined ? {} : { tools }),
     });
   }
