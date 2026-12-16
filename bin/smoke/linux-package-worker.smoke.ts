@@ -40,13 +40,15 @@
  *  W24 control: the administrator unit installing while automatic installs are off leaves them off (the marker stays);
  *  W25 control: a dpkg hold on another package refuses nothing: the plain install installs once;
  *  W26 control: an rpm excludepkgs naming another package refuses nothing: the plain install installs once.
- * Where each hold is read from in this rig:
- *  - dpkg hold (W5, W6, W15, W25): the real dpkg selection database. A deb container registers a real cotal 0.206.0 with the real
- *    dpkg and keeps it aside; the stand-in passes `dpkg --get-selections` to it, and a cell sets the hold through the real
- *    `dpkg --set-selections`, which is what `apt-mark hold` writes through. Nothing declares the answer.
- *  - rpm versionlock and exclude (W21, W22, W23, W26): the real files at the paths dnf keeps them, read by the worker itself (its
- *    dnf runs with plugins off, so dnf would not apply versionlock). The versionlock path is dnf4's plugin list and is assumed for
- *    dnf5, not measured.
+ * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
+ * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
+ * separate.
+ *  - dpkg hold (W5, W6, W15, W25): a STAND-IN fact. The stand-in `dpkg --get-selections` answers `<package>\thold` for the package
+ *    a cell names (STANDIN_HOLD), and `install` otherwise.
+ *  - rpm versionlock and exclude (W21, W22, W23, W26): inert FIXTURE FILES the worker is expected to read itself (its dnf runs with
+ *    plugins off). The versionlock file is DNF4's default plugin list, `/etc/dnf/plugins/versionlock.list`, an ASSUMED fixture
+ *    only: DNF4's lock list is configurable, DNF5 keeps its locks in `/etc/dnf/versionlock.toml`, and neither applies locks to
+ *    repoquery.
  *  - APT pin (W19, W20): NOT REACHED. apt applies a pin when it chooses the candidate, and this rig's apt-cache is a stand-in with
  *    no repository, so apt's own reading cannot be reached here; that part of the product stays held.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
@@ -97,7 +99,7 @@ case $name in
     case $3 in Package) echo cotal; exit 0 ;; Version) echo "$candidate"; exit 0 ;; Replaces*) exit 0 ;; esac ;;
   dpkg)
     case " $* " in
-      *" --get-selections "*) exec /usr/local/lib/cotal-test/dpkg.real "$@" ;;
+      *" --get-selections "*) printf '%s\t%s\n' "${"$"}{STANDIN_HELD_PACKAGE:-cotal}" "${"$"}{STANDIN_HELD_PACKAGE:+hold}${"$"}{STANDIN_HELD_PACKAGE:-install}"; exit 0 ;;
       *" --install "*)
         printf 'install\n' >> /run/standin.events
         if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
@@ -141,16 +143,6 @@ function prepare(format: "deb" | "rpm" = "deb"): Box | undefined {
     ["exec", id, "install", "-d", "-m", "755", "/usr/lib/Cotal", STATE, "/usr/share/keyrings"],
     ["cp", WORKER, `${id}:/usr/lib/Cotal/package-update`],
     ["cp", standInFile, `${id}:/run/stand-in`],
-    // A deb container registers a real cotal 0.206.0 in the real dpkg database and keeps the real dpkg aside, before the
-    // stand-ins replace the package tools, so a hold is read from dpkg's own selections.
-    ...(format === "deb" ? [["exec", id, "bash", "-c", [
-      "install -d /root/cotal-pkg/DEBIAN /usr/local/lib/cotal-test",
-      "printf 'Package: cotal\\nVersion: 0.206.0\\nArchitecture: all\\nMaintainer: test <test@example.invalid>\\nDescription: stand-in\\n' > /root/cotal-pkg/DEBIAN/control",
-      "dpkg-deb --build /root/cotal-pkg /root/cotal.deb > /dev/null",
-      "dpkg -i /root/cotal.deb > /dev/null",
-      "rm -rf /root/cotal-pkg /root/cotal.deb",
-      "install -m 755 /usr/bin/dpkg /usr/local/lib/cotal-test/dpkg.real",
-    ].join(" && ")] as const] : []),
     ["exec", id, "bash", "-c", [
       `printf '${format}\\n' > /usr/lib/Cotal/package-format`,
       ": > /usr/lib/Cotal/cotal.repo",
@@ -173,8 +165,11 @@ function work(box: Box, mode: string, id: string | undefined, env: Readonly<Reco
 }
 
 const shell = (box: Box, script: string) => docker(["exec", box.id, "bash", "-c", script]);
-/** A hold set in the real dpkg database, as `apt-mark hold` sets it (it writes the selection through dpkg). */
-const hold = (box: Box, pkg: string): boolean => shell(box, `echo '${pkg} hold' | /usr/local/lib/cotal-test/dpkg.real --set-selections`).status === 0;
+/**
+ * A dpkg hold selection, as a labelled stand-in fact: the stand-in `dpkg --get-selections` answers `<package>\thold` for the package
+ * named here. Nothing is installed, registered or set in a package database; what dpkg itself would answer is not claimed.
+ */
+const STANDIN_HOLD = (pkg: string): Readonly<Record<string, string>> => ({ STANDIN_HELD_PACKAGE: pkg });
 function json(box: Box, path: string): Record<string, unknown> | undefined {
   const read = docker(["exec", box.id, "cat", path]);
   if (read.status !== 0) return undefined;
@@ -275,8 +270,7 @@ try {
   });
   inBox(names.w5, box => {
     const id = runId();
-    if (!hold(box, "cotal")) return "unreached";
-    const r = work(box, "install", id);
+    const r = work(box, "install", id, STANDIN_HOLD("cotal"));
     line("install_held", r);
     if (r.status === null) return "unreached";
     return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
@@ -284,8 +278,7 @@ try {
   inBox(names.w6, box => {
     shell(box, `touch ${STATE}/automatic-off`);
     const id = runId();
-    if (!hold(box, "cotal")) return "unreached";
-    const r = work(box, "admin-install", id);
+    const r = work(box, "admin-install", id, STANDIN_HOLD("cotal"));
     line("install_held_admin_off", r);
     if (r.status === null) return "unreached";
     return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
@@ -359,8 +352,7 @@ try {
   });
   inBox(names.w15, box => {
     const id = runId();
-    if (!hold(box, "cotal")) return "unreached";
-    const r = work(box, "scheduled", id);
+    const r = work(box, "scheduled", id, STANDIN_HOLD("cotal"));
     line("scheduled_held", r);
     if (r.status === null) return "unreached";
     return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
@@ -417,9 +409,8 @@ try {
     }, format);
   }
   inBox(names.w25, box => {
-    if (!hold(box, "bash")) return "unreached";
     const id = runId();
-    const r = work(box, "install", id);
+    const r = work(box, "install", id, STANDIN_HOLD("libother"));
     line("install_dpkg_hold_other", r);
     if (r.status === null) return "unreached";
     return installedOnce(box, id, r);
