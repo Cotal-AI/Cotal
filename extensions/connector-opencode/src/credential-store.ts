@@ -1,10 +1,18 @@
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
 
 export const CREDENTIAL_MARKER = ".cotal-opencode-credentials-lifecycle";
 const DATA_DIR = "opencode-private-data";
+const requireSqlite = createRequire(import.meta.url);
+
+/** Load SQLite only for claimed stores, so ordinary launches keep working on older Node releases. */
+function sqliteDatabase(): typeof DatabaseSync {
+  try { return (requireSqlite("node:sqlite") as typeof import("node:sqlite")).DatabaseSync; }
+  catch { throw new Error("OpenCode private credentials require a Node runtime with built-in SQLite enabled"); }
+}
 
 function ownedDir(path: string, uid: number, privateMode: boolean, existingSeat = false): void {
   mkdirSync(path, { mode: 0o700, recursive: true });
@@ -55,9 +63,9 @@ function checkDatabaseFiles(path: string, uid: number): boolean {
 }
 
 /** SQLite may leave credentials in old WAL frames. Prove the write and the truncation separately. */
-function scrubDatabase(path: string, uid: number): void {
+function scrubDatabase(path: string, uid: number, Database: typeof DatabaseSync): void {
   if (!checkDatabaseFiles(path, uid)) return;
-  const db = new DatabaseSync(path);
+  const db = new Database(path);
   try {
     db.exec("PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON; BEGIN EXCLUSIVE");
     if (db.prepare("PRAGMA secure_delete").get()?.secure_delete !== 1)
@@ -87,6 +95,7 @@ function truncateCredentialWal(db: DatabaseSync): void {
 
 /** Call under the launch lock, with the old server stopped. The returned data root excludes imports. */
 export function claimCredentialStore(home: string, dbPath: string, lifecycleUid: string, uid: number): string {
+  const Database = sqliteDatabase();
   const marker = join(home, CREDENTIAL_MARKER);
   const data = join(home, DATA_DIR);
   const global = join(data, "opencode");
@@ -97,7 +106,7 @@ export function claimCredentialStore(home: string, dbPath: string, lifecycleUid:
   if (["auth.json", "opencode-next.db"].some((file) => lstatSync(join(global, file), { throwIfNoEntry: false })))
     throw new Error("OpenCode private data contains an unexpected import source");
   if (markedLifecycle(marker, uid) !== expected) {
-    scrubDatabase(dbPath, uid);
+    scrubDatabase(dbPath, uid, Database);
     writeSecretFileAtomic(marker, expected);
     if (markedLifecycle(marker, uid) !== expected) throw new Error("OpenCode credential marker could not be verified");
   }
@@ -107,5 +116,5 @@ export function claimCredentialStore(home: string, dbPath: string, lifecycleUid:
 /** Cleanup starts by dropping the claim: even a failed scrub must not authorize the next start. */
 export function clearCredentialStore(home: string, dbPath: string, uid: number): void {
   rmSync(join(home, CREDENTIAL_MARKER), { force: true });
-  scrubDatabase(dbPath, uid);
+  scrubDatabase(dbPath, uid, sqliteDatabase());
 }
