@@ -123,8 +123,20 @@ pnpm --silent smoke:live-conformance:live "$@" || status=$?
 # Each harness heading, its tally and every cell row, one "INFO " line each, so a runner that keeps only
 # those lines still shows the version and every cell's result.
 results="${COTAL_LIVE_OUT:-live-conformance-results}/results.md"
+selected=0
+[[ -n "${COTAL_LIVE_CELLS:-}" ]] && selected=1
+for arg in "$@"; do [[ "$arg" == --cells=* || "$arg" =~ ^[0-9]+$ ]] && selected=1; done
 if [[ -f "$results" ]]; then
-  grep -E '^(## |Model: |> |\| [0-9]+ \|)' "$results" | sed 's/^/INFO /'
+  # With no cell selection, a number missing from a harness's rows is a cell the suite skips for it.
+  awk -v selected="$selected" '
+    /^## / { prev = 0 }
+    /^\| [0-9]+ \|/ {
+      n = $2 + 0
+      if (!selected) for (i = prev + 1; i < n; i++) print "| " i " | (no cell for this harness) |"
+      prev = n
+    }
+    /^(## |Model: |> |\| [0-9]+ \|)/ { print }
+  ' "$results" | sed 's/^/INFO /'
 else
   echo "INFO no results file at $results"
 fi
