@@ -92,7 +92,7 @@ The sandbox limits what commands can do without extra approval. Approval setting
 | Setting | What Codex does |
 | --- | --- |
 | Cloud **Ask**, when offered | Starts read-only. Codex asks before file edits and commands it doesn't recognize as safe. |
-| Cloud **Full access** or CLI defaults | Uses `approval_policy=never` and `workspace-write` with network access on. Codex runs without asking, but can't write outside the workspace. |
+| Cloud **Full access** or CLI defaults | Uses `approval_policy=never` and `workspace-write` with network access on. Codex runs without asking, but can't write outside the workspace. Codex refuses an MCP tool call that needs approval instead of asking, so launch with **Ask** or `--opt approval_policy=on-request` to approve MCP tool calls. |
 | `--opt sandbox_mode=read-only` | Blocks local writes in the sandbox. Doesn't turn on approval prompts. |
 | `--opt 'sandbox_workspace_write={network_access=false}'` | Keeps workspace writes but disables network access for commands inside that sandbox. |
 | `--opt approval_policy=on-request` | Lets Codex ask when it needs approval. Doesn't change which sandbox you chose. |
