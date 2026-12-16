@@ -415,8 +415,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   });
   const lane = laneFor(host);
   const withoutGoals = await page(lane, "tasks");
-  check("tasks: a native Goals-disabled reply omits only the goal; a terminal with no command item offers the stop locked", valid(withoutGoals) && withoutGoals.items.length === 1 &&
-    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 1 && withoutGoals.items[0].actions[0]!.availability === "locked", withoutGoals.items);
+  check("tasks: a native Goals-disabled reply omits only the goal; with no turn running, a terminal offers the stop", valid(withoutGoals) && withoutGoals.items.length === 1 &&
+    withoutGoals.items[0]?.taskType === "terminal" && JSON.stringify(withoutGoals.items[0].actions) === JSON.stringify([{ action: "task-stop", availability: "enabled" }]), withoutGoals.items);
   for (const [label, error] of [
     ["another invalid request", new AppServerRpcError(-32600, "thread not found")],
     ["the same message with a different RPC code", new AppServerRpcError(-32601, message)],
@@ -724,7 +724,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
         { itemId: "cmd-live", processId: "4102", command: "make test", cwd: CWD, osPid: 9002, cpuPercent: null, rssKb: null },
       ], nextCursor: null }) });
     // The dispatcher hears Codex's notifications from when the lane attaches it, so the command
-    // completes after that, as it does on a live seat.
+    // completes after that, as it does on a live seat. A turn runs, so the other command is still its own.
+    host.busy = true;
     const lane = laneFor(host);
     host.emit("native", "item/completed", { threadId: THREAD, turnId: "t1", item: { type: "commandExecution", id: "cmd-done" } });
     return { host, lane };
@@ -763,6 +764,18 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const view = await page(lane, "tasks");
     const lost = await act(lane, view, terminalsOf(view)[0]!.id);
     check("task-stop: a lost answer is unknown", lost.ok && lost.data.state.status === "unknown", lost);
+  }
+  {
+    // With no turn running, a terminal whose command this seat never saw complete (it completed
+    // before the seat listened, as after a restart) is free: it offers the stop and is stopped.
+    const host = new FakeHost({ ...base(), "thread/goal/get": () => ({ goal: null }),
+      "thread/backgroundTerminals/list": () => ({ data: [{ itemId: "cmd-before", processId: "4103", command: "x", cwd: CWD, osPid: null, cpuPercent: null, rssKb: null }], nextCursor: null }) });
+    const lane = laneFor(host);
+    const view = await page(lane, "tasks");
+    const row = terminalsOf(view)[0]!;
+    const r = await act(lane, view, row.id);
+    check("task-stop: with no turn running, an earlier terminal offers the stop and is stopped",
+      row.actions[0]?.availability === "enabled" && r.ok && r.data.state.status === "applied" && stops(host)[0]?.params.processId === "4103", { row, r });
   }
   {
     const { host, lane } = setup();

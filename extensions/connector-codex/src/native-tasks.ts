@@ -5,10 +5,10 @@
  * its exit (codex-cli 0.173.0, thread_processor `thread_background_terminals_terminate_inner`,
  * unified_exec `process_manager.rs` `terminate_process`).
  *
- * A terminal whose command item has not completed yet is still the running turn's command: Codex
- * keeps it in the turn until the command first yields (`process_manager.rs`
+ * While a turn runs, a terminal whose command item has not completed yet is still that turn's
+ * command: Codex keeps it in the turn until the command first yields (`process_manager.rs`
  * `initial_exec_command_active`), so stopping it would cut into the agent's own turn. Its row
- * offers the stop locked, and the stop is refused. A goal and a subagent row offer nothing.
+ * offers the stop locked, and the stop is refused. With no turn running, every terminal is free. A goal and a subagent row offer nothing.
  */
 import { NativeRefused, type NativeActRequest, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { NativeTaskRow } from "@cotal-ai/core";
@@ -17,6 +17,8 @@ import type { NativeWriteMethod, NativeWriteParams } from "./native.js";
 
 export interface TaskStopHost {
   readonly thread: string | undefined;
+  /** A turn runs on the thread. */
+  readonly busy: boolean;
   nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown>;
 }
 
@@ -30,7 +32,11 @@ export function taskStop(host: () => TaskStopHost) {
   const completed = new Set<string>();
   const MAX_COMPLETED = 4096;
 
-  const inTurn = (t: ListedTerminal): boolean => t.itemId === undefined || !completed.has(t.itemId);
+  /** Codex holds a process in the turn only while the command that started it has not first
+   *  yielded, which happens inside a turn's tool call (`initial_exec_command_active`). So with no
+   *  turn running none is; while one runs, only a terminal whose command this seat saw complete is
+   *  free of it. */
+  const inTurn = (t: ListedTerminal): boolean => host().busy && (t.itemId === undefined || !completed.has(t.itemId));
 
   async function act(req: NativeActRequest, _settle: (o: NativeSettlement) => void): Promise<{ status: "applied" }> {
     const terminal = terminals.get(req.resourceId);
