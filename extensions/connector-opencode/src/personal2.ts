@@ -96,7 +96,7 @@ export function contextPage(session: OpenCode2SessionCalls, id: string): (next: 
 /** The personal host over OpenCode's sessions: their records, their wake and their transcript. */
 export function createOpenCodePersonalHost(d: PersonalDeps): CodexPersonalHost {
   const offer = (session: string, text: string) =>
-    d.session.prompt({ sessionID: session, text, delivery: "steer" }).catch(() => log("a Cotal notice could not be delivered to this session"));
+    d.session.prompt({ sessionID: session, text, delivery: "steer" }).catch(() => { log("a Cotal notice could not be delivered to this session"); });
   return createCodexPersonalHost({
     cotal: d.cotal,
     env: d.env,
@@ -157,7 +157,7 @@ export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.Process
         },
       });
     }),
-    stop: () => host.closeAll().catch(() => log("some personal identities have pending cleanup; their saved lifecycle records were retained")),
+    stop: () => host.closeAll().catch(() => { log("some personal identities have pending cleanup; their saved lifecycle records were retained"); }),
   };
 }
 
