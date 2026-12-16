@@ -98,7 +98,7 @@ function markers(events: readonly AguiEvent[]) {
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const priorTmp = process.env.TMPDIR;
 process.env.TMPDIR = dir;
-  const env = { HOME: dir, TMPDIR: dir, PATH: process.env.PATH };
+const env = { HOME: dir, TMPDIR: dir, PATH: process.env.PATH };
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`;
 const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", join(dir, "js")], { stdio: "ignore" });
@@ -170,6 +170,9 @@ async function connected() {
     const replacement = await withDeadline(mod.next(), 5_000, "replacement compaction stream");
     check("reconnecting the same conversation gives the replacement its own binding",
       replacement?.op === "stream" && replacement.binding?.session === SESSION && replacement.binding.id !== stream.binding.id, replacement);
+    const late = await runHelper([process.execPath, join(plugin, "dist", "command-reader.cjs"), "answer", route],
+      JSON.stringify({ op: "compaction", id: stream.id, attemptId: "late-old-binding", phase: "completed", reason: "auto" }), env);
+    check("a late edge under the old stream id is refused after reconnect", late.exitCode === 1, late);
   } finally {
     mod.close();
     feed.close();
