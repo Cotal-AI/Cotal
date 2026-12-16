@@ -8,9 +8,9 @@ export const claudeReloadProof: Cell = async (p, ctx) => {
   const seed = async (tag: string) => {
     const marker = token(tag);
     const turn = await turnFor(p, p.harness.prompt(`Reply with ${marker}.`, `ECHO:${marker}`), marker, ctx.turnMs);
-    const settled = turn.replied && Boolean(await until(() => idle(p), 10_000));
+    const settled = turn.replied ? Boolean(await until(() => idle(p), 10_000)) : undefined;
     const saw = Boolean(p.providerSaw?.(0).some(s => s.includes(marker)));
-    return turn.replied && settled && saw ? undefined : `replied ${turn.replied}; idle ${settled}; provider saw marker ${saw}`;
+    return turn.replied && settled && saw ? undefined : `replied ${turn.replied}; idle ${settled ?? "not checked"}; provider saw marker ${saw}`;
   };
   const seeded = await seed("BEFORE-RELOAD");
   if (seeded) return cell(19, name, "fail", `positive-control turn did not finish: ${seeded}`);
