@@ -31,7 +31,6 @@ try {
   const comment = "# qualification comment";
   const configText = (config: Record<string, unknown>) => `${comment}\n${JSON.stringify(config)}\n`;
   writeFileSync(configPath, configText({ ...baseline, plugins: { enabled: ["qualification"] } }));
-  const before = readFileSync(configPath);
   const run = (bin: string, args: string[], timeout = 30_000) => spawnSync(bin, args, { cwd: root, env, encoding: "utf8", timeout });
   if (run("uv", ["--version"]).status !== 0) {
     console.log("install: not reached; uv is unavailable on PATH");
@@ -80,15 +79,7 @@ try {
   const snapshot = pinned("python", [script, "--config-snapshot"]);
   let actual: Record<string, unknown> | undefined;
   try { actual = JSON.parse(snapshot.stdout.split("\n").find((line) => line.startsWith("config snapshot: "))?.slice(17) ?? ""); } catch { /* No serialized snapshot. */ }
-  const expected: Record<string, unknown> = { ...baseline, plugins: { enabled: ["qualification"] } };
-  const changed = actual ? [...new Set([...Object.keys(expected), ...Object.keys(actual)])].filter((key) => !isDeepStrictEqual(expected[key], actual?.[key])) : [];
-  const safeKeys = changed.filter((key) => Object.hasOwn(expected, key));
-  const untouched = snapshot.status === 0 && !!actual && changed.length === 0;
-  const changedLabels = [...safeKeys, ...(safeKeys.length === changed.length ? [] : ["additional keys"])];
-  console.log(`other settings touched: ${untouched ? "none" : actual ? changedLabels.join(",") : "not proven"}`);
   const after = readFileSync(configPath);
-  console.log(`Hermes rewrote fixture config bytes: ${before.equals(after) ? "no" : "yes"}`);
-  console.log(`fixture config comment preserved: ${after.toString("utf8").includes(comment)}`);
   const stockHome = join(root, "hermes-stock");
   mkdirSync(stockHome);
   const stockConfig = join(stockHome, "config.yaml");
@@ -103,19 +94,21 @@ try {
   try { stockActual = JSON.parse(stockSnapshot?.stdout.split("\n").find((line) => line.startsWith("config snapshot: "))?.slice(17) ?? ""); } catch { /* No serialized snapshot. */ }
   let preserved = false;
   if (stockSnapshot?.status === 0 && stockActual && snapshot.status === 0 && actual) {
-    const stockChanged = [...new Set([...Object.keys(baseline), ...Object.keys(stockActual)])].filter((key) => !isDeepStrictEqual(Reflect.get(baseline, key), stockActual?.[key]));
-    const shared = changed.filter((key) => stockChanged.includes(key));
     const pluginSettings = (value: unknown) => {
       if (!value || typeof value !== "object" || Array.isArray(value)) return value;
       return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "enabled"));
     };
-    const fixtureOnly = changed.filter((key) => key === "plugins" ? !isDeepStrictEqual(pluginSettings(actual?.plugins), pluginSettings(stockActual?.plugins)) : !stockChanged.includes(key));
-    const keys = fixtureOnly.slice(0, 10).map((key) => /^[a-z][a-z0-9_]{0,40}$/.test(key) ? key : "unrecognized-key");
+    const comparable = { ...actual, plugins: pluginSettings(actual.plugins) };
+    const stockComparable = { ...stockActual, plugins: pluginSettings(stockActual.plugins) };
+    const keys = [...new Set([...Object.keys(comparable), ...Object.keys(stockComparable)])];
+    const differing = keys.filter((key) => Object.hasOwn(comparable, key) !== Object.hasOwn(stockComparable, key) ||
+      !isDeepStrictEqual(Reflect.get(comparable, key), Reflect.get(stockComparable, key))).length;
+    const enabled = actual.plugins && typeof actual.plugins === "object" && !Array.isArray(actual.plugins) ? Reflect.get(actual.plugins, "enabled") : undefined;
+    const enabledExact = isDeepStrictEqual(enabled, ["qualification"]);
     const stockAfter = readFileSync(stockConfig, "utf8");
-    console.log(`stock config rewrote bytes: ${stockAfter !== stockBefore}; changed key count: ${stockChanged.length}`);
-    console.log(`stock config comment preserved: ${stockAfter.includes(comment)}`);
-    console.log(`config changes shared with stock: ${shared.length}; fixture only: ${fixtureOnly.length}; keys: ${keys.join(",") || "none"}`);
-    preserved = fixtureOnly.length === 0;
+    const commentSame = after.toString("utf8").includes(comment) === stockAfter.includes(comment);
+    console.log(`config comparison: keys compared=${keys.length}; keys differing=${differing}; enabled exact=${enabledExact ? "yes" : "no"}; comment same=${commentSame ? "yes" : "no"}`);
+    preserved = differing === 0 && enabledExact && commentSame;
   } else console.log("stock config comparison: not proven");
   const passed = Number(classified) + outcomes.filter(Boolean).length + Number(preserved);
   const cells = labels.length + 2;
