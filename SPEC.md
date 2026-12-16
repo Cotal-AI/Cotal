@@ -7285,17 +7285,20 @@ Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, rev
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
 `steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
 `native-action` and `native-action-state`, revision 12 adds `model-choices`, revision 13 adds `turn-now`,
-and revision 14 adds optional MCP action persistence to the `native-controls` output. The revision 11
-through 13 `native-controls` output digest remains accepted on the principal route; a call pinning it
-gets the closed reply without persistence. A caller uses the revision 14 output pin only if the
+and revision 14 adds optional MCP action persistence to the `native-controls` output and the
+`session-resume` action to `native-controls` and `native-action`. The revision 11 through 13
+`native-controls` output digest and `native-action` input digest remain accepted on the principal
+route; a call pinning them gets the closed reply without persistence and without a `session-resume`
+offer, and cannot name `session-resume`. A caller uses a revision 14 pin of either only if the
 inline cluster returned by principal `describe` on the addressed runtime declares that digest and the
 downstream reader accepts it. A reader that sends no opt-in deliberately pins legacy without discovery
-on every page, including pages returned from a cache. An opting-in reader with no verified common
-digest gets `unavailable`, `not-executed`, with detail `{ kind: "ai.cotal.agent.native-controls-negotiation", reason }`.
+on every page or action, including pages returned from a cache. An opting-in reader with no verified common
+digest gets `unavailable`, `not-executed`, with detail `{ kind: "ai.cotal.agent.native-controls-negotiation", reason }`,
+for `native-action` too.
 The reason is `unreadable` for a missing or invalid description, `no-common` for no shared digest,
 `refused` for a discovery refusal, or `deadline` when discovery exceeds its budget. The caller may
 cache only verified results for the addressed space, principal, lifecycle and runtime; it never retries
-a refused native read to negotiate a pin. The other command digests are unchanged, so a caller pinned
+a refused native read or action to negotiate a pin. The other command digests are unchanged, so a caller pinned
 to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
@@ -7991,7 +7994,7 @@ row's kind, native identity and scope; a revision is 16 to 64; a cursor is 24 to
 | --- | --- | --- |
 | `mcp` | `origin` (`configured` or `catalog`), `transport` (`stdio`, `http`, `sse`, `sdk`, `other`), `connection` (`connected`, `connecting`, `disconnected`, `failed`, `needs-auth`, `disabled`, `unknown`), `enabled?`, `tools?` | `mcp-enable`, `mcp-disable`, `mcp-reconnect`, `mcp-remove`, `mcp-sign-in` on a configured row; `mcp-add` `{ name? }` on a catalog row only |
 | `extensions` | `category` (`plugin`, `skill`, `extension`, `output-style`), `enabled?`, `version?`, `origin?` (`installed`, `catalog`, `builtin`) | `extension-install`, `extension-remove`, `extension-enable`, `extension-disable`, `extension-reload` |
-| `sessions` | `state` (`saved`, `active`, `archived`, `unknown`), `updatedAt?`, `current?: true`, `parentId?` | `session-rename` `{ title }`, `session-archive`, `session-unarchive` |
+| `sessions` | `state` (`saved`, `active`, `archived`, `unknown`), `updatedAt?`, `current?: true`, `parentId?` | `session-rename` `{ title }`, `session-archive`, `session-unarchive`, `session-resume` |
 | `history` | `role` (`user`, `assistant`, `system`), `text` (0 to 4096 code points), `at?`, `cut?: true`, `checkpointId?` | none |
 | `checkpoints` | `checkpointType` (`conversation`, `files`), `at?`, `sessionId`, `filesAffected?` | `checkpoint-preview`, `checkpoint-restore` `{ previewKey }` |
 | `tasks` | `taskType` (`agent`, `background`, `terminal`, `goal`), `state` (`running`, `completed`, `failed`, `stopped`, `unknown`), `parentId?`, `startedAt?` | `task-stop` |
@@ -8065,6 +8068,7 @@ and is refused before the harness is asked, `not-executed`, and without binding 
 | The row does not offer the action, or offers it `locked` | `failed-precondition` |
 | `setting-set`'s value is not one of the row's choices | `bad-request` |
 | `checkpoint-restore`'s `previewKey` is not this runtime's live, restorable preview of that row | `failed-precondition` |
+| `session-resume` while the agent runs a turn, holds a `taken` or `started` item or command, or has a prompt open | `failed-precondition` |
 | Another action of this runtime is still with the harness | `unavailable` |
 | Under 11 s of the request's time is left | `unavailable` |
 | Otherwise | the action is handed to the harness and the key binds |
@@ -8106,6 +8110,20 @@ or a message. Once `expiresAt` passes, at most 300 s after it was issued, the st
 it does not. A caller whose `native-action` reply was lost reads it there on the same runtime, and
 never sends the action again under a new key. Records last as long as the runtime, settled ones
 included, and another runtime never knows them.
+
+**Resuming a saved session.** `session-resume` binds the row's saved session to the running agent,
+in its harness, between turns. The agent keeps its identity, lifecycle, runtime, queue and `sent`
+store: nothing is launched and nothing is copied, and the harness keeps that session's own id. A row
+offers it only for a session of the agent's own native store that is not `current` or `archived`
+and that no other agent holds; a connector that binds its agent to one native session for the
+agent's whole life never offers it. The agent refuses it, `failed-precondition`, `not-executed`,
+while it runs a turn, holds a `taken` or `started` item or command, or has a prompt open. While the
+action is `applying`, the agent takes no queued item and answers `turn-now` with `unavailable`,
+`not-executed`; queued items stay queued and run after it settles, in the session then bound.
+`applied` means the harness bound the row's session; `refused` means it proved the earlier session
+is still bound. A swap is a native change, so every revision is stale afterwards, and the agent's
+transcript continues on a new `threadId`. A resume typed at the agent's own terminal binds the same
+way.
 
 The connector opts in on its dispatcher with the kinds it reads, the actions it carries out, an
 optional cause that it serves none now, and an optional change signal. The endpoint serves the three
@@ -9706,6 +9724,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-16 | **Native MCP action persistence and resuming a saved session in place (§13.22), additive.** The `agent` endpoint is revision 14. An `mcp-enable`, `mcp-disable` or `mcp-remove` offer may say whether its effect lasts for the session or is saved. A `sessions` row may offer `session-resume`, which binds that saved session to the running agent between turns, with no launch and no fork. The agent refuses it while busy, holds its queue while it applies, and continues its transcript on a new thread. A caller pinned to the revision 13 `native-controls` output or `native-action` input is still served, without either change. |
 | 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
 | 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |

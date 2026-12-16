@@ -42,8 +42,11 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
-import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT } from "./agent-endpoint-schema.js";
-import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
+import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_ACTION, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT } from "./agent-endpoint-schema.js";
+import {
+  AGENT_NATIVE_ACTION_INPUT_SCHEMA, AGENT_NATIVE_ACTION_LEGACY_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA,
+  AGENT_NATIVE_RESUME_ACTION, type NativeControlsOutput,
+} from "./agent-native-schema.js";
 
 // ---- the serve table ---------------------------------------------------------------------------
 
@@ -804,29 +807,44 @@ interface PrincipalDef extends ServedCommand<EpPrincipalServeContext> {
 }
 
 let legacyNativeOutput: CompiledContract | undefined;
+let legacyNativeInput: CompiledContract | undefined;
 
-/** Old owners still pin the original closed native-controls output. Strip only persistence, and
- *  only after validating the current shape, so the legacy projection cannot hide a connector fault. */
-function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, cluster: ClusterDocument): PrincipalDef | undefined {
-  if (endpoint !== AGENT_ENDPOINT || cluster.urn !== AGENT_CLUSTER_URN) return undefined;
-  const current = defs.find(def => def.command === AGENT_CMD_NATIVE_CONTROLS);
-  const digests = current?.digests;
-  if (!current || !digests || digests.output !== singleDocumentClosure(AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA).closureDigest) return undefined;
-  const output = legacyNativeOutput ??= compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA });
-  return {
-    ...current,
-    digests: { input: digests.input, output: output.closureDigest },
-    validate: { args: current.validate.args, output: output.validate },
-    async handler(ctx) {
-      const data = await current.handler(ctx);
-      assertOutputValid(current.validate.output, data);
-      const page = data as NativeControlsOutput;
-      return page.kind === "mcp" ? {
-        ...page,
-        items: page.items.map(row => ({ ...row, actions: row.actions.map(({ persistence: _persistence, ...offer }) => offer) })),
-      } : page;
-    },
-  };
+/** A revision 13 page: no MCP persistence and no `session-resume` offer. */
+function legacyNativePage(page: NativeControlsOutput): unknown {
+  if (page.kind === "mcp")
+    return { ...page, items: page.items.map(row => ({ ...row, actions: row.actions.map(({ persistence: _persistence, ...offer }) => offer) })) };
+  if (page.kind === "sessions")
+    return { ...page, items: page.items.map(row => ({ ...row, actions: row.actions.filter(offer => offer.action !== AGENT_NATIVE_RESUME_ACTION) })) };
+  return page;
+}
+
+/** Old owners still pin the revision 13 `native-controls` output and `native-action` input. The
+ *  output is projected only after validating the current shape, so the projection cannot hide a
+ *  connector fault; the input is validated against the revision 13 actions, so such a caller cannot
+ *  name `session-resume`. */
+function legacyNativeDefs(defs: readonly PrincipalDef[], endpoint: string, cluster: ClusterDocument): PrincipalDef[] {
+  if (endpoint !== AGENT_ENDPOINT || cluster.urn !== AGENT_CLUSTER_URN) return [];
+  const out: PrincipalDef[] = [];
+  const controls = defs.find(def => def.command === AGENT_CMD_NATIVE_CONTROLS);
+  if (controls?.digests && controls.digests.output === singleDocumentClosure(AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA).closureDigest) {
+    const output = legacyNativeOutput ??= compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA });
+    out.push({
+      ...controls,
+      digests: { input: controls.digests.input, output: output.closureDigest },
+      validate: { args: controls.validate.args, output: output.validate },
+      async handler(ctx) {
+        const data = await controls.handler(ctx);
+        assertOutputValid(controls.validate.output, data);
+        return legacyNativePage(data as NativeControlsOutput);
+      },
+    });
+  }
+  const action = defs.find(def => def.command === AGENT_CMD_NATIVE_ACTION);
+  if (action?.digests && action.digests.input === singleDocumentClosure(AGENT_NATIVE_ACTION_INPUT_SCHEMA).closureDigest) {
+    const input = legacyNativeInput ??= compileContract({ root: AGENT_NATIVE_ACTION_LEGACY_INPUT_SCHEMA });
+    out.push({ ...action, digests: { input: input.closureDigest, output: action.digests.output }, validate: { args: input.validate, output: action.validate.output } });
+  }
+  return out;
 }
 
 /** One subscription of a process to its own principal-route subject. */
@@ -931,7 +949,7 @@ export function servePrincipalRoute(
     handler: () => answer,
   });
   const byCommand = new Map(defs.map((d) => [d.command, d]));
-  const legacyNative = legacyNativeControls(defs, serve.endpoint, cluster);
+  const legacyNative = legacyNativeDefs(defs, serve.endpoint, cluster);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {
@@ -985,10 +1003,9 @@ export function servePrincipalRoute(
           return steps.context(a);
         },
       };
-      const run = runRequest(nc, timed, (parsed, env) => {
-        if (legacyNative && parsed.command === legacyNative.command && env.op.outputDigest === legacyNative.digests?.output) return legacyNative;
-        return byCommand.get(parsed.command);
-      }, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+      const run = runRequest(nc, timed, (parsed, env) =>
+        legacyNative.find(def => def.command === parsed.command && env.op.inputDigest === def.digests?.input && env.op.outputDigest === def.digests?.output)
+        ?? byCommand.get(parsed.command), msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.set(run, entry);
       void run.finally(() => pending.delete(run));
     },

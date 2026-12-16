@@ -1,0 +1,3 @@
+# session-resume in agent revision 14: the revision 13 native-action input and native-controls output
+# still served equal the revision 13 bytes, and a revision 13 pin cannot see or name the action.
+smoke:native-session-resume

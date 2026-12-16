@@ -808,6 +808,8 @@
     "smoke:option-lane": "tsx extensions/connector-core/smoke/option-lane.smoke.ts",
     "smoke:native-lane": "tsx extensions/connector-core/smoke/native-lane.smoke.ts",
     "smoke:native-controls:auth": "tsx extensions/connector-core/smoke/native-controls-auth.smoke.ts",
+    "smoke:session-binding": "tsx extensions/connector-core/smoke/session-binding.smoke.ts",
+    "smoke:native-session-resume": "tsx packages/core/smoke/native-session-resume.smoke.ts",
     "smoke:claude-native-reads": "tsx extensions/connector-claude-code/smoke/structured-native.smoke.ts",
     "smoke:sent-store": "tsx extensions/connector-core/smoke/sent-store.smoke.ts",
     "smoke:command-catalogs": "tsx bin/smoke/command-catalogs.smoke.ts",

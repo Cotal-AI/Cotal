@@ -19,7 +19,7 @@ export const AGENT_NATIVE_CATALOG = "catalog";
 export const AGENT_NATIVE_ACTION_KINDS = Object.freeze({
   "mcp-enable": "mcp", "mcp-disable": "mcp", "mcp-reconnect": "mcp", "mcp-remove": "mcp", "mcp-sign-in": "mcp", "mcp-add": "mcp",
   "extension-install": "extensions", "extension-remove": "extensions", "extension-enable": "extensions", "extension-disable": "extensions", "extension-reload": "extensions",
-  "session-rename": "sessions", "session-archive": "sessions", "session-unarchive": "sessions",
+  "session-rename": "sessions", "session-archive": "sessions", "session-unarchive": "sessions", "session-resume": "sessions",
   "checkpoint-preview": "checkpoints", "checkpoint-restore": "checkpoints",
   "task-stop": "tasks",
   "account-sign-in": "accounts", "account-sign-out": "accounts",
@@ -29,6 +29,8 @@ export const AGENT_NATIVE_ACTION_KINDS = Object.freeze({
 } as const satisfies Record<string, NativeKind>);
 export type NativeActionName = keyof typeof AGENT_NATIVE_ACTION_KINDS;
 export const AGENT_NATIVE_ACTIONS = Object.freeze(Object.keys(AGENT_NATIVE_ACTION_KINDS) as NativeActionName[]);
+/** The action revision 14 adds. A caller pinned to a revision 13 digest is never offered it and cannot name it. */
+export const AGENT_NATIVE_RESUME_ACTION: NativeActionName = "session-resume";
 /** The two actions that may answer `authorizing`, and the one that answers `preview`. */
 export const AGENT_NATIVE_SIGN_IN_ACTIONS: readonly NativeActionName[] = Object.freeze(["mcp-sign-in", "account-sign-in"]);
 export const AGENT_NATIVE_PREVIEW_ACTION: NativeActionName = "checkpoint-preview";
@@ -200,6 +202,8 @@ const row = (kind: NativeKind, required: string[], properties: Record<string, un
     id: RESOURCE_ID, title: line(120), description: line(240), scope: SCOPE, actions: offers(offered, persistence), ...properties,
   });
 const MCP_TRANSPORT = { enum: ["stdio", "http", "sse", "sdk", "other"] };
+const sessionsRow = (offered: readonly NativeActionName[]) =>
+  row("sessions", ["state"], { state: { enum: ["saved", "active", "archived", "unknown"] }, updatedAt: TIMESTAMP, current: { const: true }, parentId: RESOURCE_ID }, offered);
 const mcpRow = (persistence: boolean) => ({ oneOf: [
   row("mcp", ["origin", "transport", "connection"], {
     origin: { const: "configured" }, transport: MCP_TRANSPORT,
@@ -212,7 +216,7 @@ const ROWS: Record<NativeKind, unknown> = {
   extensions: row("extensions", ["category"], {
     category: { enum: ["plugin", "skill", "extension", "output-style"] }, enabled: BOOL, version: line(80), origin: { enum: ["installed", "catalog", "builtin"] },
   }),
-  sessions: row("sessions", ["state"], { state: { enum: ["saved", "active", "archived", "unknown"] }, updatedAt: TIMESTAMP, current: { const: true }, parentId: RESOURCE_ID }),
+  sessions: sessionsRow(actionsOf("sessions")),
   history: row("history", ["role", "text"], { role: { enum: ["user", "assistant", "system"] }, text: HISTORY_TEXT, at: TIMESTAMP, cut: { const: true }, checkpointId: RESOURCE_ID }, []),
   checkpoints: row("checkpoints", ["checkpointType", "sessionId"], { checkpointType: { enum: ["conversation", "files"] }, at: TIMESTAMP, sessionId: RESOURCE_ID, filesAffected: COUNT }),
   tasks: row("tasks", ["taskType", "state"], {
@@ -245,19 +249,22 @@ export const AGENT_NATIVE_CONTROLS_INPUT_SCHEMA = freeze({ oneOf: [
   closed(["runtimeId", "kind", "resourceId"], { runtimeId: RUNTIME_ID, kind: { const: "history" }, resourceId: RESOURCE_ID, cursor: CURSOR, limit: LIMIT }),
   closed(["runtimeId", "kind"], { runtimeId: RUNTIME_ID, kind: { enum: NON_HISTORY }, cursor: CURSOR, limit: LIMIT }),
 ] });
-const nativeControlsOutput = (mcp: unknown) => freeze({ oneOf: [
+const nativeControlsOutput = (mcp: unknown, sessions: unknown) => freeze({ oneOf: [
   closed(["runtime", "kind", "revision", "items"], {
     runtime: RUNTIME, kind: { const: AGENT_NATIVE_CATALOG }, revision: REVISION,
     items: { type: "array", maxItems: AGENT_NATIVE_KINDS.length, items: closed(["kind", "writable"], { kind: { enum: [...AGENT_NATIVE_KINDS] }, writable: BOOL }) },
   }),
   ...AGENT_NATIVE_KINDS.map((kind) => closed(["runtime", "kind", "revision", "items"], {
     runtime: RUNTIME, kind: { const: kind }, revision: REVISION,
-    items: { type: "array", maxItems: AGENT_NATIVE_LIMIT_MAX, items: kind === "mcp" ? mcp : ROWS[kind] }, nextCursor: CURSOR,
+    items: { type: "array", maxItems: AGENT_NATIVE_LIMIT_MAX, items: kind === "mcp" ? mcp : kind === "sessions" ? sessions : ROWS[kind] }, nextCursor: CURSOR,
   })),
 ] });
-export const AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA = nativeControlsOutput(ROWS.mcp);
-/** Closed MCP offers pinned by clients through agent cluster revision 13. */
-export const AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA = nativeControlsOutput(mcpRow(false));
+/** The actions through agent cluster revision 13, in their wire order. */
+const LEGACY_ACTIONS = AGENT_NATIVE_ACTIONS.filter((a) => a !== AGENT_NATIVE_RESUME_ACTION);
+export const AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA = nativeControlsOutput(ROWS.mcp, ROWS.sessions);
+/** The output pinned by clients through agent cluster revision 13: closed MCP offers and no
+ *  `session-resume` offer. */
+export const AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA = nativeControlsOutput(mcpRow(false), sessionsRow(actionsOf("sessions").filter((a) => a !== AGENT_NATIVE_RESUME_ACTION)));
 
 const EMPTY_ARGS = closed([], {});
 const ARGS: Partial<Record<NativeActionName, unknown>> = {
@@ -267,10 +274,13 @@ const ARGS: Partial<Record<NativeActionName, unknown>> = {
   "rule-set-effect": closed(["effect"], { effect: { enum: ["allow", "ask", "deny"] } }),
   "setting-set": closed(["value"], { value: { anyOf: [BOOL, token(64)] } }),
 };
-export const AGENT_NATIVE_ACTION_INPUT_SCHEMA = freeze({ oneOf: AGENT_NATIVE_ACTIONS.map((action) =>
+const nativeActionInput = (actions: readonly NativeActionName[]) => freeze({ oneOf: actions.map((action) =>
   closed(["runtimeId", "revision", "key", "action", "resourceId", "args"], {
     runtimeId: RUNTIME_ID, revision: REVISION, key: KEY, action: { const: action }, resourceId: RESOURCE_ID, args: ARGS[action] ?? EMPTY_ARGS,
   })) });
+export const AGENT_NATIVE_ACTION_INPUT_SCHEMA = nativeActionInput(AGENT_NATIVE_ACTIONS);
+/** The input pinned by clients through agent cluster revision 13: every action but `session-resume`. */
+export const AGENT_NATIVE_ACTION_LEGACY_INPUT_SCHEMA = nativeActionInput(LEGACY_ACTIONS);
 const STATE = { oneOf: [
   closed(["status"], { status: { const: "applying" } }),
   closed(["status"], { status: { const: "applied" } }),
@@ -306,6 +316,8 @@ export function nativeRowDefect(kind: NativeKind, row: unknown): string | undefi
     seen.add(a);
   }
   if (kind === "mcp" && r.origin === "catalog" && [...seen].some((a) => a !== "mcp-add")) return `${at}: a catalog server offers only mcp-add`;
+  if (kind === "sessions" && seen.has(AGENT_NATIVE_RESUME_ACTION) && (r.current === true || r.state === "archived"))
+    return `${at}: the current or an archived session never offers session-resume`;
   if (kind === "mcp" && r.origin === "configured" && seen.has("mcp-add")) return `${at}: a configured server never offers mcp-add`;
   if (kind === "settings") {
     const choices = r.choices;
