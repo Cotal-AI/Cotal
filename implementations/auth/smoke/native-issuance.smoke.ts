@@ -203,12 +203,13 @@ try {
   // ---- direct plane recorder: foreign space and duplicate key refuse ----
   const tok = await validateUserToken(bearerW, { key: issuer.localKeySet(), issuer: ISS, audience: space });
   const userNkey = createUser().getPublicKey();
+  const nowSec = Math.floor(Date.now() / 1000), where = { serverId: setup!.nc.info!.server_id, cid: setup!.nc.info!.client_id };
   let err = "";
-  try { await plane.recordIssuance({ userNkey, token: { ...tok, space: `${space}-other` }, connId: "c", iat: 10, exp: 20 }); } catch (e) { err = (e as Error).message; }
+  try { await plane.recordIssuance({ userNkey, token: { ...tok, space: `${space}-other` }, connId: "c", iat: nowSec, exp: nowSec + 300, connection: where }); } catch (e) { err = (e as Error).message; }
   check("D1 the plane recorder refuses a foreign-space token and writes nothing", err.includes("space") && (await readNativeIssuance(kv, userNkey)) === undefined, err);
-  await plane.recordIssuance({ userNkey, token: tok, connId: "c", iat: 10, exp: 20 });
+  await plane.recordIssuance({ userNkey, token: tok, connId: "c", iat: nowSec, exp: nowSec + 300, connection: where });
   err = "";
-  try { await plane.recordIssuance({ userNkey, token: { ...tok, act: { ...tok.act, lifecycleUid: mintLifecycleUid() } }, connId: "c", iat: 10, exp: 20 }); } catch (e) { err = (e as Error).message; }
+  try { await plane.recordIssuance({ userNkey, token: { ...tok, act: { ...tok.act, lifecycleUid: mintLifecycleUid() } }, connId: "c", iat: nowSec, exp: nowSec + 300, connection: where }); } catch (e) { err = (e as Error).message; }
   check("D2 a second record for the same key refuses (create-only, any uid)", err !== "" && (await readNativeIssuance(kv, userNkey))?.lifecycleUid === w.uid, err);
 
   // ---- static absence ----

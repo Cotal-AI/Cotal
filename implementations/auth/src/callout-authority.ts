@@ -23,8 +23,9 @@ import type { UserTokenIssuer } from "./issuer.js";
 import { ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
 import { registryLinkReader, type LinkReader } from "./agent-link-reader.js";
 import { observeGate, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { recordConnection } from "./connection-records.js";
 import { recordSessionConnection } from "./session-connections.js";
-import { makeNativeIssuanceRecorder, type NativeIssuanceRecorder } from "./native-issuance.js";
+import { makeNativeIssuanceRecorder, type NativeIssuance, type NativeIssuanceRecorder } from "./native-issuance.js";
 import type { NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import { calloutPermissions, type EndpointCallerResolver, type ListingIssuer, type UserCallerIssuer } from "./permissions.js";
 import { effectiveEndpointCaller } from "./service-caller-effective.js";
@@ -143,6 +144,12 @@ export function pluginChannelStateResolver(recordsJsm: JetStreamManager, space: 
   };
 }
 
+/** The connection record of one admission. It is written before the issuance fence, as the natkey row is: a revoke that lands after the fence finds the record. */
+async function recordAdmission(registry: LifecycleRegistry, space: string, i: NativeIssuance): Promise<void> {
+  if (!i.connection) throw new Error("connection record requires the broker's coordinates for this connection");
+  await recordConnection(registryStores(registry).authKv, { space, token: i.token, connection: i.connection, exp: i.exp });
+}
+
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry);
   const fileArm = ledgerAuthorizeConnect(dir, links);
@@ -200,6 +207,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     recordIssuance: async (i) => {
       refuse();
       await recordSessionConnection(registryStores(registry).authKv, i, { jsm: deps.recordsJsm, space, secret: dataAccount.signingSeed });
+      await recordAdmission(registry, space, i);
       await recordIssuance(i);
     },
     authorizeManagerCaller: async (owner, instanceId) => {
