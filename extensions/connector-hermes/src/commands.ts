@@ -106,7 +106,10 @@ function busyOptions(live: () => BridgeServer): NonNullable<CommandDispatcher["o
     async options() {
       const { mode } = await live().ask("busy_mode");
       if (!valid(mode)) throw new Error("Hermes did not report its busy input mode");
-      return { supported: true, options: [{ id: "busy-input-mode", name: "Busy input mode", type: "select", value: mode, applies: "now", choices: BUSY_CHOICES }] };
+      return { supported: true, options: [{
+        id: "busy-input-mode", name: "Busy input mode", type: "select", value: mode, applies: "now", choices: BUSY_CHOICES,
+        description: "Session only. Resets to the profile default when the gateway restarts.",
+      }] };
     },
     async setOption(id, value) {
       if (id !== "busy-input-mode") throw new OptionRefused("Hermes has no such option", "not-found");

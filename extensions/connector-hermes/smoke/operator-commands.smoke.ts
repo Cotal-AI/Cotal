@@ -43,6 +43,7 @@ const out = JSON.parse(line.slice("RESULT ".length)) as {
   resume: { output?: string };
   cross_room: { code?: string };
   bad_compact: { code?: string };
+  unsupported_busy?: { code?: string; message: string; unchanged: boolean };
 };
 const names = (list: Entry[], target: string): string => list.filter((e) => e.target === target).map((e) => e.name).join(",");
 
@@ -62,6 +63,9 @@ check("the adapter binds both skill reads to the operator platform and does not 
 check("access is read for the operator chat with the gateway's config", out.seen.length === 2 && out.seen.every((s) => s.config === "the-gateway-config" && s.user === "operator" && s.chat === "operator"), out.seen);
 check("typed Compact and Resume invoke the native handlers in the operator chat", out.compact.output === "/compress" && out.resume.output === "/resume First chat", out);
 check("typed Compact rejects flags and Resume rejects cross-chat overrides", out.cross_room.code === "bad-request" && out.bad_compact.code === "bad-request", out);
+check("a Hermes build without busy input fields refuses the write without creating fields",
+  out.unsupported_busy?.code === "failed-precondition" && out.unsupported_busy.message === "this Hermes build does not expose the busy-input setting"
+  && out.unsupported_busy.unchanged, out.unsupported_busy);
 
 console.log(`hermes operator commands: ${pass} passed, ${fail} failed`);
 console.log(`COTAL_SMOKE_SENTINEL cells=${pass + fail} passed=${pass} failed=${fail}`);

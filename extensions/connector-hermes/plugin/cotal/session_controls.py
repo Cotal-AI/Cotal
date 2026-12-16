@@ -40,11 +40,15 @@ async def run(runner: Any, source: Any, frame: dict) -> dict:
 def busy_mode(runner: Any, adapter: Any, frame: dict) -> dict:
     if os.environ.get(MANAGED_ENV) != "1":
         raise NativeRefused("failed-precondition", "only a managed gateway serves the busy input option")
+    # Hermes 0.19.0 defines the runner fields in gateway/run.py:3040–3041 and reads
+    # them at :5856–5857. The adapter defines its field in gateway/platforms/base.py:2467
+    # and reads it at :4367. Match the gateway's synchronization at gateway/run.py:7659.
+    if not (hasattr(runner, "_busy_input_mode") and hasattr(runner, "_busy_text_mode") and hasattr(adapter, "_busy_text_mode")):
+        raise NativeRefused("failed-precondition", "this Hermes build does not expose the busy-input setting")
     if "mode" in frame:
         value = frame["mode"]
         if value not in ("queue", "steer", "interrupt"):
             raise NativeRefused("bad-request", "use queue, steer or interrupt")
-        # Hermes uses the runner for steer and the adapter's text gate for queue/interrupt.
         runner._busy_input_mode = value
         runner._busy_text_mode = "queue" if value == "queue" else "interrupt"
         adapter._busy_text_mode = runner._busy_text_mode

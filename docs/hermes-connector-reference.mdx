@@ -254,7 +254,8 @@ gateway does not serve `set-model`.
 
 A managed profile offers **Busy input mode** through `options` and `set-option`: queue, steer or
 interrupt. The setting controls how Hermes handles incoming platform messages while it is working
-and lasts until the gateway restarts. Owner turns through Cotal still wait for the seat to be idle.
+for the running gateway only. It resets to the profile default when the gateway restarts. Owner
+turns through Cotal still wait for the seat to be idle.
 Hermes's platform `/steer` can queue a new message or start a new turn when there is no active
 target. The seat does not advertise typed owner `steer`, which requires a handover to the specific
 running turn with no fallback. The seat is a messaging-platform adapter. Hermes's separate

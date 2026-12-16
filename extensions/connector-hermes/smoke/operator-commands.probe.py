@@ -202,4 +202,13 @@ out["compact"] = asyncio.run(execute("compact"))
 out["resume"] = asyncio.run(execute("resume", "First chat"))
 out["cross_room"] = asyncio.run(execute("resume", "--all"))
 out["bad_compact"] = asyncio.run(execute("compact", "--preview"))
+os.environ["COTAL_HERMES_MANAGED"] = "1"
+try:
+    asyncio.run(adapter._session_request({"t": "busy_mode", "mode": "queue"}))
+except Exception as exc:
+    out["unsupported_busy"] = {
+        "code": getattr(exc, "code", None), "message": str(exc),
+        "unchanged": not hasattr(adapter.gateway_runner, "_busy_input_mode")
+        and not hasattr(adapter.gateway_runner, "_busy_text_mode") and not hasattr(adapter, "_busy_text_mode"),
+    }
 print("RESULT " + json.dumps(out))
