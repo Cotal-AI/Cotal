@@ -31,7 +31,15 @@ const DM_PUBLISH_TIMEOUT_MS = 5_000;
 
 /** The options of a multicast: the concrete channel (default: the first concrete one joined), parts,
  *  thread and context links, and mentions. */
-export interface MulticastOptions { channel?: string; parts?: Part[]; replyTo?: string; contextId?: string; mentions?: string[] }
+export interface MulticastOptions {
+  channel?: string;
+  parts?: Part[];
+  replyTo?: string;
+  contextId?: string;
+  mentions?: string[];
+  /** Require a chat stream sequence, for a caller passing it to a chat-only verb. */
+  chatOnly?: boolean;
+}
 
 /** What the messaging component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time. */
@@ -88,6 +96,8 @@ export class EndpointMessaging {
       contextId: opts?.contextId,
     };
     const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    if (opts?.chatOnly && route.kind !== "chat")
+      throw new Error(`cannot publish a chat post to plugin channel ${JSON.stringify(channel)}`);
     const ack = await this.publishMsg(route.subject(this.identity.owner, this.identity.actor), msg, route.kind === "chat" ? undefined : route.stream);
     return { msg, seq: ack.seq, duplicate: ack.duplicate };
   }
