@@ -312,15 +312,22 @@ serve `checkpoints`. The app-server lists no permission rules. The read-only `se
 has not reported or the connector does not recognize. They do not replace the thread's
 [session settings](#session-settings) or change how a provider handles a turn.
 
-The agent carries out one native action: `session-rename` of its own session, the `current` row.
+The agent carries out three native actions on its sessions: `session-rename` of its own session, the `current` row, and `session-archive` and `session-unarchive` of its other sessions.
 It sends `thread/name/set` for the agent's own thread and answers `applied` once `thread/read` shows the new name.
 Codex keeps the name in the agent's own Codex home and tells every attached client, so the attached TUI shows it too.
 The rename is refused as `bad-request` for a title that starts with `/` or names a URL. It is refused as `failed-precondition` while a turn runs, after the agent's thread changed, and for the title the session already has.
 When Codex refuses the name, the state is `refused` and nothing changed.
 When Codex does not answer within 10 seconds, or answers and does not read the name back, the state is `unknown`.
 It turns `applied` once Codex reports or reads back the new name, and until then no second native action runs on the agent.
-No other row offers an action, and any other action answers `unimplemented`.
 A rename changes the session's title, never the agent's name on the mesh.
+
+Every other saved session offers `session-archive`, and every archived one offers `session-unarchive`, as Codex's own `/archive` and its archived list do.
+They send `thread/archive` and `thread/unarchive` for that session and answer `applied` when Codex answers, because Codex answers only once its store has changed.
+Codex archives a session's spawned workers with it, and shuts a running session down before it archives it.
+So a session Codex reports running offers archive locked, and the agent's own session offers neither.
+An archive of an archived row, an unarchive of a saved row, and either action on the agent's own session are refused as `failed-precondition` before Codex is asked.
+When Codex refuses, the state is `refused` and nothing changed. When Codex does not answer within 10 seconds, the state is `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that session.
+No other row offers an action, and any other action answers `unimplemented`.
 A Codex notification that changes a view moves presence `nativeControls.seq`.
 Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
 A background process can exit without a notification. When the task list changes, a cursor from

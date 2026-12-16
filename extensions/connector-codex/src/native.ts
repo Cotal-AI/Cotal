@@ -21,10 +21,15 @@
  * `checkpoints` offers read-only conversation points on the qualified build. The app-server has
  * no typed permission rule listing. Thread options remain on `options` (revision 10).
  *
- * The one native action is `session-rename` of the seat's own thread, offered only on its `current`
- * row: `thread/name/set`, then `thread/read` to see the name Codex keeps. It is refused while a turn
- * runs, for a title that starts with `/` or names a URL, and for any other session. Every other row
- * offers no action. Resource ids are HMACs of the
+ * `session-rename` of the seat's own thread is offered only on its `current` row: `thread/name/set`,
+ * then `thread/read` to see the name Codex keeps. It is refused while a turn runs, for a title that
+ * starts with `/` or names a URL, and for any other session. `session-archive` is offered on every
+ * other saved row and `session-unarchive` on every archived one: `thread/archive` and
+ * `thread/unarchive`, as Codex's own `/archive` and its archived list do. Codex archives a thread's
+ * spawned workers with it and shuts a loaded thread down first, so a row Codex reports running is
+ * offered archive locked, and the seat's own thread is never archived. Codex answers each only once
+ * its store changed, so an answer is `applied` and an error answer is refused; a lost answer is
+ * `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that thread. Resource ids are HMACs of the
  * native id under a key this process draws, so a session keeps its id across reads and nothing
  * outside this process can turn one back into a Codex thread id.
  */
@@ -40,8 +45,8 @@ import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, s
 export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]);
 const WITH_CHECKPOINTS: ReadonlySet<NativeKind> = new Set([...CODEX_NATIVE_KINDS, "checkpoints"]);
 const MAX_MCP_SERVERS = 256;
-/** The one action the Codex seat carries out. */
-export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["session-rename"]);
+/** The actions the Codex seat carries out. */
+export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename" | "session-archive" | "session-unarchive"> = new Set(["session-rename", "session-archive", "session-unarchive"]);
 
 /** What the native reads need from the seat's app-server client. */
 export interface NativeHost {
@@ -57,6 +62,8 @@ export interface NativeHost {
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
   /** Name the seat's own thread. An error answer throws `AppServerRpcError`, and Codex changed nothing. */
   nameThread(threadId: string, name: string): Promise<void>;
+  /** Archive or unarchive another saved thread. An error answer throws `AppServerRpcError`, and Codex changed nothing. */
+  nativeWrite(method: "thread/archive" | "thread/unarchive", params: { threadId: string }): Promise<unknown>;
   /** A turn runs on the thread, the host's or one typed into the attached TUI. */
   readonly busy: boolean;
   /** Every notification Codex sends, by method, with its params. */
@@ -79,6 +86,8 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
   const idOf = (kind: string, native: string): string => createHmac("sha256", key).update(`${kind}\u0000${native}`).digest("base64url").slice(0, 32);
   /** The native thread behind each session row id this process issued. */
   const threads = new Map<string, string>();
+  /** Whether each listed session row was archived when it was last listed. */
+  const archivedRows = new Map<string, boolean>();
   let generation = 0;
   const snapshot = (kind: string): string => `${kind}:${generation}`;
   const thread = (): string => {
@@ -170,8 +179,12 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       if (typeof nativeId !== "string" || (!own && nativeId === current)) return;
       const id = idOf("sessions", nativeId);
       threads.set(id, nativeId);
+      archivedRows.set(id, archived);
       const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (threads.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
       if (row && own) row.actions = [{ action: "session-rename", availability: "enabled" }];
+      else if (row && archived) row.actions = [{ action: "session-unarchive", availability: "enabled" }];
+      else if (row && row.state === "active") row.actions = [{ action: "session-archive", availability: "locked", reason: "Codex reports this session running; archiving it would shut it down" }];
+      else if (row) row.actions = [{ action: "session-archive", availability: "enabled" }];
       if (row) items.push(row);
     };
     if (q.position === undefined) {
@@ -194,6 +207,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
   }
 
   const naming = sessionNaming(host, threads);
+  const archiving = sessionArchiving(host, threads, archivedRows);
   return {
     get kinds() { return host().supportsCheckpoints ? WITH_CHECKPOINTS : CODEX_NATIVE_KINDS; },
     actions: CODEX_NATIVE_ACTIONS,
@@ -203,12 +217,14 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return reader(q);
     },
     async act(req, settle) {
-      if (req.action !== "session-rename") throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
-      return naming.rename(req, settle);
+      if (req.action === "session-rename") return naming.rename(req, settle);
+      if (req.action === "session-archive" || req.action === "session-unarchive") return archiving.act(req, settle);
+      throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
     },
     watchNative(changed) {
       host().on("native", (method, params) => {
         if (method === "thread/name/updated") naming.observe(params);
+        if (method === "thread/archived" || method === "thread/unarchived") archiving.observe(method, params);
         const currentThread = typeof params?.threadId === "string" && params.threadId === host().thread;
         if ((method === "thread/goal/updated" || method === "thread/goal/cleared") && !currentThread) return;
         const checkpointChange = (method === "thread/reverted" || method === "turn/started") && currentThread && host().supportsCheckpoints;
@@ -276,6 +292,40 @@ function sessionNaming(host: () => NativeHost, threads: ReadonlyMap<string, stri
     rename,
     observe(params?: Record<string, unknown>) {
       for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
+    },
+  };
+}
+
+function sessionArchiving(host: () => NativeHost, threads: ReadonlyMap<string, string>, archivedRows: ReadonlyMap<string, boolean>) {
+  /** Archive or unarchive one listed saved session, never the seat's own. The row is checked again
+   *  here: the thread it names, and the list it was in when last listed. */
+  async function act(req: NativeActRequest, settle: (o: NativeSettlement) => void): Promise<{ status: "applied" }> {
+    const archive = req.action === "session-archive";
+    const nativeId = threads.get(req.resourceId);
+    if (!nativeId) throw new NativeRefused("the session is not one this seat listed", "not-found");
+    if (nativeId === host().thread) throw new NativeRefused("the seat's own session is not archived", "failed-precondition");
+    if (archivedRows.get(req.resourceId) === archive) throw new NativeRefused(archive ? "the session is already archived" : "the session is not archived", "failed-precondition");
+    const method = archive ? "thread/archive" : "thread/unarchive";
+    try {
+      await host().nativeWrite(method, { threadId: nativeId });
+    } catch (e) {
+      // An error answer is Codex refusing, so nothing changed. Anything else may have landed.
+      if (e instanceof AppServerRpcError) throw new NativeRefused(archive ? "Codex refused to archive the session" : "Codex refused to unarchive the session", "failed-precondition");
+      pending.add({ method: archive ? "thread/archived" : "thread/unarchived", threadId: nativeId, settle });
+      throw e;
+    }
+    return { status: "applied" };
+  }
+  /** Writes whose answer was lost, settled `applied` when Codex reports the change on that thread. */
+  const pending = new Set<{ method: string; threadId: string; settle: (o: NativeSettlement) => void }>();
+  return {
+    act,
+    observe(method: string, params?: Record<string, unknown>) {
+      for (const w of [...pending]) {
+        if (w.method !== method || params?.threadId !== w.threadId) continue;
+        pending.delete(w);
+        w.settle({ status: "applied" });
+      }
     },
   };
 }

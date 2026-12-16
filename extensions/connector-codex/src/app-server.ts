@@ -117,6 +117,10 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
   "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/loaded/list", "thread/items/list", "thread/turns/list",
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list", "model/list",
 ]);
+/** The app-server methods the native actions may send (native.ts) besides `thread/name/set`. Each
+ *  changes one saved thread the owner chose on a row Codex listed, never the seat's own thread:
+ *  `thread/archive` shuts a loaded thread down before it archives it (codex-cli 0.173.0). */
+export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
 /** Codex's own compaction of a thread, the request its `/compact` sends. */
 const COMPACT = "thread/compact/start";
 /** How long a compaction request waits for Codex to start the compaction's turn. */
@@ -441,6 +445,16 @@ export class AppServerDriver extends EventEmitter {
 
   /** Native reads sent and not yet answered or given up. */
   private nativeInFlight = 0;
+
+  /** One native action on another saved thread of this seat's app-server: only a method in
+   *  {@link NATIVE_WRITE_METHODS} is sent, and never for the seat's own thread. It has the native
+   *  deadline and does not count toward the consecutive timeouts. An error answer throws
+   *  {@link AppServerRpcError} and Codex changed nothing; a write that timed out may have landed. */
+  nativeWrite(method: string, params: { threadId: string }): Promise<unknown> {
+    if (!NATIVE_WRITE_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native action`));
+    if (typeof params.threadId !== "string" || !params.threadId || params.threadId === this.threadId) return Promise.reject(new Error("the seat's own thread is not archived or unarchived"));
+    return this.request(method, { threadId: params.threadId }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+  }
 
   /** Compact the seat's idle thread, as Codex's own `/compact` does, and resolve with the turn Codex
    *  ran the compaction in, which this host owns like a turn it started.

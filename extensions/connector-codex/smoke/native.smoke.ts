@@ -18,6 +18,13 @@
  * Codex error answer is `unavailable`. A notification that changes a view makes the earlier revision
  * stale. The driver sends only its read methods, and `account/read` never with a token refresh.
  *
+ * Actions: the seat's own session offers a rename, every other saved session an archive (locked
+ * while Codex reports it running) and every archived one an unarchive. Archive and unarchive send
+ * `thread/archive` and `thread/unarchive` for that thread and read applied on Codex's answer. Codex's
+ * error answer is refused, a lost answer unknown until Codex reports the change, a row in the other
+ * list or the seat's own thread is refused before Codex is asked, and the driver sends neither for
+ * the seat's own thread.
+ *
  * Run: pnpm smoke:codex-native
  */
 import { readFileSync } from "node:fs";
@@ -26,7 +33,7 @@ import { AGENT_CONTRACTS, nativeRowDefect, type NativeControlsOutput, type Nativ
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, as the agent endpoint runs it.
 import { NativeLane } from "../../connector-core/dist/native-lane.js";
-import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS } from "../src/app-server.js";
+import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS, NATIVE_WRITE_METHODS } from "../src/app-server.js";
 import { codexNative, CODEX_NATIVE_KINDS, type NativeHost } from "../src/native.js";
 
 const { check, finish } = createSuite();
@@ -46,7 +53,15 @@ class FakeHost extends EventEmitter implements NativeHost {
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
+  /** How `thread/archive` and `thread/unarchive` answer. */
+  writeAnswer: "ok" | "rpc-error" | "lost" = "ok";
   constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
+  async nativeWrite(method: "thread/archive" | "thread/unarchive", params: { threadId: string }): Promise<unknown> {
+    this.calls.push({ method, params });
+    if (this.writeAnswer === "rpc-error") throw new AppServerRpcError(-32600, "no rollout found for thread id private-detail");
+    if (this.writeAnswer === "lost") throw new Error(`${method} timed out after 10000ms`);
+    return {};
+  }
   async nameThread(threadId: string, name: string): Promise<void> {
     this.calls.push({ method: "thread/name/set", params: { threadId, name } });
     if (this.nameAnswer === "rpc-error") throw new AppServerRpcError(-32600, "thread name must not be empty");
@@ -161,10 +176,13 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks", "settings"] as const) {
     const out = await page(lane, kind);
     const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
-    // Only the seat's own session row offers an action, and that action is a rename.
+    // The seat's own session offers a rename and the archived one an unarchive; no other kind offers anything.
     const offered = out.items.filter((r) => r.actions.length > 0);
-    const offersOk = kind === "sessions" ? offered.length === 1 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }]) : offered.length === 0;
-    check(`${kind}: the page passes the row schema, only the seat's own session offers a rename, and nothing private leaks`,
+    const offersOk = kind === "sessions"
+      ? offered.length === 2 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }])
+        && (offered[1] as { state?: string }).state === "archived" && JSON.stringify(offered[1]!.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
+      : offered.length === 0;
+    check(`${kind}: the page passes the row schema, sessions offer only a rename of the seat's own and an unarchive of the archived one, and nothing private leaks`,
       valid(out) && defects.length === 0 && offersOk && leaks(out).length === 0, { defects, leaks: leaks(out), offered });
   }
 }
@@ -590,7 +608,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const view = await page(lane, "sessions");
     const archived = view.items.find((r) => r.state === "archived")!;
     const r = await act(lane, view, archived.id, "Someone else's");
-    check("rename: an archived session offers nothing, and a rename of it is refused before Codex is asked", !r.ok && r.code === "failed-precondition" && names(host).length === 0 && archived.actions.length === 0, r);
+    check("rename: an archived session offers no rename, and a rename of it is refused before Codex is asked",
+      !r.ok && r.code === "failed-precondition" && names(host).length === 0 && !archived.actions.some((a) => a.action === "session-rename"), r);
   }
   {
     const { host, lane } = setup();
@@ -666,6 +685,87 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
     const other = await driver.nameThread(THREAD, "x").then(() => "sent", (e: Error) => e.message);
     check("the driver names only its own running thread", other === "only the seat's own thread is named", other);
+  }
+}
+
+// ---- session-archive and session-unarchive ---------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-archive-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-arch-${++n}`; })();
+  const savedTemplate = (structuredClone(fixtures["thread/list archived"]) as { data: Record<string, unknown>[] }).data[0]!;
+  const SAVED = "01a230c0-0000-7000-8000-00000000bbbb", RUNNING = "01a230c0-0000-7000-8000-00000000cccc";
+  const ARCHIVED = (savedTemplate.id as string);
+  const setup = () => {
+    const host = new FakeHost(base());
+    host.answers["thread/list"] = (p) => p.archived ? structuredClone(fixtures["thread/list archived"]) : {
+      data: [...(structuredClone(fixtures["thread/list"]) as { data: unknown[] }).data,
+        { ...savedTemplate, id: SAVED, name: "Saved one", status: { type: "notLoaded" } },
+        { ...savedTemplate, id: RUNNING, name: "Running one", status: { type: "active", activeFlags: [] } }],
+      nextCursor: null, backwardsCursor: null,
+    };
+    return { host, lane: laneFor(host) };
+  };
+  const act = (lane: NativeLane, view: Page<"sessions">, action: "session-archive" | "session-unarchive", resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action, resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const writes = (h: FakeHost) => h.calls.filter((c) => NATIVE_WRITE_METHODS.has(c.method));
+  const byTitle = (v: Page<"sessions">, t: string) => v.items.find((r) => r.title === t)!;
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const saved = byTitle(view, "Saved one"), running = byTitle(view, "Running one"), archived = view.items.find((r) => r.state === "archived")!;
+    const own = view.items.find((r) => r.current)!;
+    check("archive: a saved session offers archive, a running one offers it locked, an archived one unarchive, the seat's own neither",
+      JSON.stringify(saved.actions) === JSON.stringify([{ action: "session-archive", availability: "enabled" }])
+      && running.actions.length === 1 && running.actions[0]!.action === "session-archive" && running.actions[0]!.availability === "locked"
+      && JSON.stringify(archived.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
+      && !own.actions.some((a) => a.action === "session-archive" || a.action === "session-unarchive"), view.items);
+    const cat = await read(lane, "catalog");
+    const writable = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items.filter((r) => r.writable).map((r) => r.kind) : undefined;
+    check("the catalog still says only sessions are writable", JSON.stringify(writable) === JSON.stringify(["sessions"]), cat);
+    const r = await act(lane, view, "session-archive", saved.id);
+    check("archive: thread/archive for that thread only, and Codex's answer reads applied",
+      r.ok && r.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/archive" && writes(host)[0]!.params.threadId === SAVED, { r, w: writes(host) });
+    const locked = await act(lane, view, "session-archive", running.id);
+    check("archive: the locked offer on a running session is refused before Codex is asked", !locked.ok || locked.data.state.status === "refused", locked);
+    check("archive: nothing more was sent", writes(host).length === 1, writes(host));
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const archived = view.items.find((r) => r.state === "archived")!;
+    const saved = byTitle(view, "Saved one"), own = view.items.find((r) => r.current)!;
+    const wrongList = await act(lane, view, "session-archive", archived.id);
+    const wrongList2 = await act(lane, view, "session-unarchive", saved.id);
+    const ownArchive = await act(lane, view, "session-archive", own.id);
+    check("archive: an archived row, a saved row's unarchive and the seat's own session are refused, and Codex is not asked",
+      [wrongList, wrongList2, ownArchive].every((x) => !x.ok || x.data.state.status === "refused") && writes(host).length === 0, { wrongList, wrongList2, ownArchive });
+    const un = await act(lane, view, "session-unarchive", archived.id);
+    check("unarchive: thread/unarchive for that thread, applied on Codex's answer",
+      un.ok && un.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/unarchive" && writes(host)[0]!.params.threadId === ARCHIVED, { un, w: writes(host) });
+  }
+  {
+    const { host, lane } = setup();
+    let view = await page(lane, "sessions");
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, view, "session-archive", byTitle(view, "Saved one").id);
+    check("archive: Codex's error answer is refused, and Codex's words stay out of the reply",
+      refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+    host.writeAnswer = "lost";
+    view = await page(lane, "sessions");
+    const lost = await act(lane, view, "session-archive", byTitle(view, "Saved one").id);
+    check("archive: a lost answer is unknown", lost.ok && lost.data.state.status === "unknown", lost);
+    host.emit("native", "thread/archived", { threadId: RUNNING });
+    const k = lost.ok ? lost.data.key : "";
+    const still = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    host.emit("native", "thread/archived", { threadId: SAVED });
+    const settled = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    check("archive: thread/archived for another thread settles nothing; for that thread it settles applied",
+      still.ok && still.data.state.status === "unknown" && settled.ok && settled.data.state.status === "applied", { still, settled });
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nativeWrite("thread/delete", { threadId: THREAD }).then(() => "sent", (e: Error) => e.message);
+    check("the driver sends no write outside its list", other === "thread/delete is not a native action", other);
   }
 }
 
