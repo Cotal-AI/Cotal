@@ -725,6 +725,24 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   steer.onTurnBoundary(turn2, "stop", false);
   check("a pending steer from turn1 is dropped and never sent to turn2's boundary",
     same(await raced.pending, { outcome: "dropped" }) && !steer.pending && sent.length === 1);
+
+  const settlesRejected = async (p: Promise<unknown>): Promise<boolean> => {
+    try { await p; return false; } catch { return true; }
+  };
+  open = { threadId: "t1", runId: "r2", turn: turn2 };
+  const dispatchedEnd = await steer.dispatcher.steer(steer.dispatcher.steerTarget({ threadId: "t1", runId: "r2" }), { id: "st-4", text: "sent then ended" });
+  if (!dispatchedEnd) throw new Error("pi steer dispatcher must return SteerPending");
+  steer.onTurnBoundary(turn2, "stop", false);
+  steer.onAgentEnd();
+  check("a dispatched steer rejects as unknown if agent_end fires before message_start",
+    await settlesRejected(dispatchedEnd.pending) && !steer.pending);
+
+  const dispatchedAbort = await steer.dispatcher.steer(steer.dispatcher.steerTarget({ threadId: "t1", runId: "r2" }), { id: "st-5", text: "sent then aborted" });
+  if (!dispatchedAbort) throw new Error("pi steer dispatcher must return SteerPending");
+  steer.onTurnBoundary(turn2, "stop", false);
+  steer.onMessageStart({ role: "custom", customType: PI_STEER_CUSTOM_TYPE, details: { version: 1, steerId: "st-5", runId: "r2" } }, undefined);
+  check("a dispatched steer dequeued after abort (undefined activeTurn) rejects as unknown rather than dropped",
+    await settlesRejected(dispatchedAbort.pending) && !steer.pending);
 }
 
 console.log("\n14. session-rename and connected placement (no custody) serve native controls and model choices");

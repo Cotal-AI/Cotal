@@ -224,6 +224,19 @@ try {
     sawMissingCreds, `errors=${badErrors.length}; enoent=${sawMissingCreds}`);
   badEmbed.session.dispose();
 
+  let postSendTurnEndMode: "off" | "await-only" | "await-and-abort" = "off";
+  let postSendHookRuns = 0;
+  const afterSteerHook = (pi: ExtensionAPI) => {
+    pi.on("turn_end", async (_ev, ctx) => {
+      if (postSendTurnEndMode === "off") return;
+      const mode = postSendTurnEndMode;
+      postSendTurnEndMode = "off";
+      postSendHookRuns++;
+      await sleep(25);
+      if (mode === "await-and-abort") ctx.abort();
+    });
+  };
+
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
   Object.assign(process.env, {
     COTAL_SPACE: space, COTAL_NAME: "pi-connected", COTAL_ID: connectedId.id,
@@ -231,7 +244,7 @@ try {
     COTAL_ALLOW_PUBLISH: connectedEvents,
     ...materialEnv({ creds: connectedCredsPath, servers }, artifacts),
   });
-  const connectedResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter] });
+  const connectedResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter, afterSteerHook] });
   await connectedResources.reload();
   check("connected pi extension loaded without errors",
     connectedResources.getExtensions().errors.length === 0,
@@ -475,6 +488,92 @@ try {
         replayDelivered.ok && replayDelivered.data.id === firstSteerDetail?.id && replayDelivered.data.delivered === "running-turn" &&
         !staleSteer.ok && staleSteer.code === "failed-precondition",
         `started=${settledSteerItem?.state.kind === "started"}; steered=${sawSteeredReply}; runs=${runStartedIds.size}; replayOk=${replayDelivered.ok}; staleRefused=${!staleSteer.ok}`);
+    }
+
+    // (b) A second extension's turn_end handler awaits after Cotal's synchronous host.send, without aborting.
+    const awaitOkAt = connectedFrames.length;
+    const hooksBeforeOk = postSendHookRuns;
+    postSendTurnEndMode = "await-only";
+    faux.setResponses([
+      fauxAssistantMessage("Streaming before awaited turn_end ".repeat(25)),
+      fauxAssistantMessage("AWAITED-TURN-END-CONFIRMED"),
+    ]);
+    const awaitOkTurn = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Run awaited turn_end without abort." });
+    const sawAwaitOkStart = Boolean(awaitOkTurn.ok && await until(() =>
+      connectedFrames.slice(awaitOkAt).some((f) => f.events.some((e) => e.type === "RUN_STARTED"))));
+    const awaitOkFrame = connectedFrames.slice(awaitOkAt).find((f) => f.events.some((e) => e.type === "RUN_STARTED"));
+    if (sawAwaitOkStart && awaitOkFrame) {
+      const awaitOkArgs = {
+        text: "Include AWAITED-TURN-END-CONFIRMED",
+        run: { threadId: awaitOkFrame.threadId, runId: awaitOkFrame.runId },
+        key: keyOf("awaitok"),
+      };
+      const firstAwaitOk = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", awaitOkArgs);
+      const awaitOkId = !firstAwaitOk.ok ? (firstAwaitOk.details?.[0] as { id?: string } | undefined)?.id : undefined;
+      const settledAwaitOk = typeof awaitOkId === "string" ? await waitSentSettled(cPrincipal, awaitOkId) : undefined;
+      const sawAwaitOkText = await until(() =>
+        connectedFrames.slice(awaitOkAt).flatMap((f) => f.events)
+          .some((e) => e.type === "TEXT_MESSAGE_CONTENT" && String((e as { delta?: string }).delta ?? "").includes("AWAITED-TURN-END-CONFIRMED")));
+      await until(() => findPresence(connectedId.id)?.status === "idle");
+      const replayAwaitOk = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", awaitOkArgs);
+      check("second extension awaiting turn_end without abort still settles steer appended",
+        postSendHookRuns === hooksBeforeOk + 1 && settledAwaitOk?.state.kind === "started" &&
+        sawAwaitOkText && replayAwaitOk.ok && replayAwaitOk.data.delivered === "running-turn",
+        `hookRan=${postSendHookRuns === hooksBeforeOk + 1}; kind=${settledAwaitOk?.state.kind ?? "none"}; steered=${sawAwaitOkText}; replayOk=${replayAwaitOk.ok}`);
+    } else {
+      check("second extension awaiting turn_end without abort still settles steer appended", false, "started=false");
+    }
+
+    // (a) A second extension's turn_end handler awaits, then aborts after Cotal's synchronous host.send.
+    // Pi keeps the steered words across the abort and sends them in the next prompt's context, so the
+    // steer must settle `unknown` rather than `refused` (`dropped`).
+    const awaitAbortAt = connectedFrames.length;
+    const hooksBeforeAbort = postSendHookRuns;
+    postSendTurnEndMode = "await-and-abort";
+    faux.setResponses([
+      fauxAssistantMessage("Streaming before awaited turn_end abort ".repeat(25)),
+      fauxAssistantMessage("ABORTED-CONTINUATION-PLACEHOLDER"),
+    ]);
+    const awaitAbortTurn = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Run awaited turn_end then abort." });
+    const sawAwaitAbortStart = Boolean(awaitAbortTurn.ok && await until(() =>
+      connectedFrames.slice(awaitAbortAt).some((f) => f.events.some((e) => e.type === "RUN_STARTED"))));
+    const awaitAbortFrame = connectedFrames.slice(awaitAbortAt).find((f) => f.events.some((e) => e.type === "RUN_STARTED"));
+    if (sawAwaitAbortStart && awaitAbortFrame) {
+      const awaitAbortArgs = {
+        text: "POST-SEND-ABORT-STEER-WORDS",
+        run: { threadId: awaitAbortFrame.threadId, runId: awaitAbortFrame.runId },
+        key: keyOf("awaitabort"),
+      };
+      const firstAwaitAbort = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", awaitAbortArgs);
+      const awaitAbortId = !firstAwaitAbort.ok ? (firstAwaitAbort.details?.[0] as { id?: string } | undefined)?.id : undefined;
+      const settledAwaitAbort = typeof awaitAbortId === "string" ? await waitSentSettled(cPrincipal, awaitAbortId) : undefined;
+      await until(() =>
+        connectedFrames.slice(awaitAbortAt).some((f) => f.events.some((e) => e.type === "RUN_FINISHED" || e.type === "RUN_ERROR")) &&
+        findPresence(connectedId.id)?.status === "idle");
+      const replayAwaitAbort = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", awaitAbortArgs);
+      const replayAbortState = !replayAwaitAbort.ok
+        ? (replayAwaitAbort.details?.[0] as { state?: string } | undefined)?.state : undefined;
+
+      let nextPromptCarriedWords = false;
+      const afterAbortAt = connectedFrames.length;
+      faux.setResponses([
+        (context) => {
+          nextPromptCarriedWords = JSON.stringify(context.messages).includes("POST-SEND-ABORT-STEER-WORDS");
+          return fauxAssistantMessage("POST-ABORT-NEXT-PROMPT-DONE");
+        },
+      ]);
+      const nextAfterAbort = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Prompt after post-send abort." });
+      const nextAfterAbortDone = Boolean(nextAfterAbort.ok && await until(() =>
+        connectedFrames.slice(afterAbortAt).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) &&
+        findPresence(connectedId.id)?.status === "idle"));
+
+      check("post-send turn_end abort settles steer unknown while pi carries the words into the next prompt",
+        postSendHookRuns === hooksBeforeAbort + 1 && settledAwaitAbort?.state.kind === "unknown" &&
+        !replayAwaitAbort.ok && replayAwaitAbort.code === "internal" && replayAbortState === "unknown" &&
+        nextAfterAbortDone && nextPromptCarriedWords,
+        `hookRan=${postSendHookRuns === hooksBeforeAbort + 1}; kind=${settledAwaitAbort?.state.kind ?? "none"}; replayState=${replayAbortState ?? "ok"}; nextDone=${nextAfterAbortDone}; nextCarried=${nextPromptCarriedWords}`);
+    } else {
+      check("post-send turn_end abort settles steer unknown while pi carries the words into the next prompt", false, "started=false");
     }
   }
 
