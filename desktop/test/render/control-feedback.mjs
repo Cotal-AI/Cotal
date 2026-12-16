@@ -52,6 +52,9 @@ function observePress(control) {
     [...document.querySelectorAll('details[open], form:not([hidden]), [aria-selected="true"]')].filter(visible).map(element => element.id),
   ]);
   const before = snapshot();
+  const rowOf = () => control.dataset.space ? document.querySelector(`#connected-spaces li[data-space="${CSS.escape(control.dataset.space)}"]`) : null;
+  const look = row => { const style = row && getComputedStyle(row); return style ? [style.outlineStyle, style.outlineWidth, style.boxShadow, style.backgroundColor].join("|") : ""; };
+  const rowLookBefore = look(rowOf());
   const checked = control instanceof HTMLInputElement && control.checked;
   const native = window.__TAURI_INTERNALS__;
   const invoke = native.invoke;
@@ -79,7 +82,7 @@ function observePress(control) {
       const switchMark = indicator?.matches('.switch input') ? indicator.nextElementSibling : null;
       const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || (switchMark && getComputedStyle(switchMark, "::before").animationName === "spin") || [...indicator.querySelectorAll(".icon-spinner")].some(visible));
       const nameError = pane?.querySelector("#computer-name-error");
-      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, selected: control.getAttribute("aria-selected") === "true", label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner, nameError: nameError && visible(nameError) ? nameError.textContent : "" });
+      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, selected: control.getAttribute("aria-selected") === "true", label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner, nameError: nameError && visible(nameError) ? nameError.textContent : "", rowHighlighted: !!rowOf()?.hasAttribute("data-highlight") && look(rowOf()) !== rowLookBefore });
     }));
   };
   for (const event of ["click", "change"]) control.addEventListener(event, capture, { capture: true, once: true });
@@ -113,6 +116,9 @@ async function auditControl(page, target) {
   assert.ok(frame, "the control did not receive a click or change event");
   if (calls.length) held++;
   if (target.id === "connection-status") return frame.pane === "connection-view" ? undefined : "sidebar status did not open Home";
+  // "Show this space" makes no request and changes no text. Its response is a highlight on the row it names, in the first frame:
+  // focus alone is invisible after a pointer click, and a pressed button does not show where to look.
+  if (target.id === "open-row") return frame.rowHighlighted ? undefined : "Show this space did not highlight its row in the first frame";
   const tabPane = { "view-connection": "connection-view", "view-apps": "apps-panel", "view-settings": "settings-panel" }[target.id];
   // Opening a pane is the action. Its inventory/portrait reads can still be pending.
   if (tabPane) return frame.pane === tabPane && frame.selected ? undefined : "tab did not open its pane in the first frame";

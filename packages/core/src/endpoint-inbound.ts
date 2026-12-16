@@ -81,6 +81,7 @@ function answer(conn: Readonly<ConnectionState>, m: JsMsg, from: BoundConsumer, 
  *  acknowledged. */
 export function durableDelivery(m: JsMsg, ackWaitMs: number, conn: Readonly<ConnectionState>, from: BoundConsumer, deliveredOn: NatsConnection | undefined, stopped: () => boolean): Delivery {
   let settled = false;
+  let onSettle: (() => void) | undefined;
   const send = (payload: Uint8Array, final: boolean): void => {
     if (settled) return;
     try {
@@ -88,13 +89,18 @@ export function durableDelivery(m: JsMsg, ackWaitMs: number, conn: Readonly<Conn
     } catch (e) {
       if (!stopped()) throw e;
       settled = true;
+      onSettle?.();
       return;
     }
     settled = final;
+    if (final) onSettle?.();
   };
+  const nak = () => send(NAK, true);
+  conn.pendingDurableNaks.add(nak);
+  onSettle = () => { conn.pendingDurableNaks.delete(nak); };
   return {
     ack: () => send(ACK, true),
-    nak: () => send(NAK, true),
+    nak,
     durable: true,
     redelivery: { deliveryCount: m.info.deliveryCount, ackWaitMs, working: () => send(WORKING, false) },
   };

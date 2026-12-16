@@ -36,8 +36,12 @@ import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatRefer
 
 let failures = 0;
 function check(label: string, condition: boolean, extra?: unknown): void {
-  console.log(`${condition ? "ok" : "not ok"} - ${label}${condition ? "" : `: ${String(extra ?? "")}`}`);
   if (!condition) failures++;
+  if (condition) { console.log(`ok - ${label}`); return; }
+  let detail: string;
+  try { detail = typeof extra === "string" ? extra : extra instanceof Error ? `${extra.name}: ${extra.message}` : JSON.stringify(extra ?? ""); }
+  catch { detail = String(extra); }
+  console.log(`not ok - ${label}: ${detail}`);
 }
 
 interface FakeHandle extends AgentHandle {
@@ -145,6 +149,27 @@ const inventoryOf = (...agents: ManagerResumeAgent[]): ManagerResumeInventory =>
   space: "preserve-smoke",
   createdAt: new Date().toISOString(),
   agents,
+});
+/** A launch config file the seat's entry names, with the digest of the bytes it holds, so the checkpoint and the inventory record the same revision. */
+const launchConfigOf = (folder: string): { configPath: string; configSha256: string } => {
+  const configPath = join(folder, "seat-launch-config.md");
+  writeFileSync(configPath, "seat launch config\n");
+  return { configPath, configSha256: digest(configPath) };
+};
+/** The inventory a resume reads for one retained seat, complete enough for the shared parser. */
+const retainedSeatInventory = (space: string, cwd: string, lifecycleUid: string, config: { configPath: string; configSha256: string }): ManagerResumeInventory => ({
+  version: "cotal-manager-resume/v2",
+  space,
+  createdAt: new Date().toISOString(),
+  agents: [{
+    space,
+    name: "seat",
+    identity: { mode: "open", id: "seat_one", lifecycleUid },
+    launch: { connector: "preserve-connector", runtime: "fake", cwd, source: { kind: "persona", ref: "worker", ...config }, allowSubscribe: [], events: false },
+    dependencies: [],
+    spawner: "local.manager",
+    startedAt: new Date().toISOString(),
+  }],
 });
 
 function managerWith(
@@ -625,7 +650,7 @@ let openInventory: ManagerResumeAgent;
   const m = manager as unknown as {
     userMode: boolean;
     agents: Map<string, unknown>;
-    preservationComponent: { releaseManagedAgents(): { stop: unknown[]; failures: string[] } };
+    preservationComponent: { releaseManagedAgents(): Promise<{ stop: unknown[]; failures: string[] }> };
   };
   m.userMode = true;
   const handle = Object.assign(fakeHandle(alias), { reference: { kind: "fake", id: "hold-me" } });
@@ -641,8 +666,8 @@ let openInventory: ManagerResumeAgent;
   const originalError = console.error;
   console.error = (...args: unknown[]) => { errors.push(args.join(" ")); };
   try {
-    const release = m.preservationComponent.releaseManagedAgents();
-    m.preservationComponent.releaseManagedAgents();
+    const release = await m.preservationComponent.releaseManagedAgents();
+    await m.preservationComponent.releaseManagedAgents();
     check("user-mode release keeps the running held seat and its record untouched and reports the file once",
       release.stop.length === 0 && release.failures.length === 0 && handle.stops === 0 && handle.releases === 0 &&
       m.agents.has(alias) && readReleasedSeatReference(root, space, alias) === undefined && readFileSync(path, "utf8") === heldBytes &&
@@ -1872,6 +1897,82 @@ let openInventory: ManagerResumeAgent;
   check("normal stop drops the old manager's table", map.size === 0, map.size);
 }
 
+/** Wrap the Manager's releaseManagedAgents so a cell can read how long the release itself took, apart from
+ *  the rest of the stop. */
+function timeRelease(manager: Manager): { ms: number | undefined } {
+  const timed: { ms: number | undefined } = { ms: undefined };
+  const component = (manager as unknown as { preservationComponent: { releaseManagedAgents: () => Promise<unknown> } }).preservationComponent;
+  const release = component.releaseManagedAgents.bind(component);
+  component.releaseManagedAgents = async () => {
+    const started = Date.now();
+    try { return await release(); } finally { timed.ms = Date.now() - started; }
+  };
+  return timed;
+}
+
+// A normal stop asks each released seat whether its custodian holds it, and says so per seat on the
+// stop's result; stderr gets one line of counts with no seat names. The waits run together, so a
+// custodian that never answers costs the bound once, and every seat is still released.
+{
+  const manager = managerWith((name) => fakeHandle(name));
+  const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
+  type Outcome = { state: "held"; gen: number } | { state: "not-held"; reason: string } | { state: "no-reply"; reason: string };
+  const confirming = (name: string, answer: () => Promise<Outcome>) => {
+    const handle = Object.assign(fakeHandle(name), { reference: { kind: "fake", id: `${name}-ref` }, confirmed: 0 });
+    return Object.assign(handle, {
+      releaseConfirmed: () => { handle.confirmed++; handle.releases++; return answer(); },
+    });
+  };
+  const held = confirming("seat_held", async () => ({ state: "held", gen: 1 }));
+  const refused = confirming("seat_refused", async () => ({ state: "not-held", reason: "superseded" }));
+  const silent = confirming("seat_silent", () => new Promise<Outcome>((resolve) => setTimeout(() => resolve({ state: "no-reply", reason: "bound" }), 400)));
+  const silent2 = confirming("seat_silent_two", () => new Promise<Outcome>((resolve) => setTimeout(() => resolve({ state: "no-reply", reason: "bound" }), 400)));
+  for (const h of [held, refused, silent, silent2]) map.set(h.name, managed(h.name, `${h.name}_id`, h, "persona"));
+  const releaseTime = timeRelease(manager);
+  (manager as unknown as { retirement: { deprovision: () => Promise<void> } }).retirement.deprovision = async () => {};
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args.join(" ")); };
+  const started = Date.now();
+  let report: unknown;
+  try {
+    await manager.stop();
+    report = (manager as unknown as { preservationComponent: { lastRelease?: unknown } }).preservationComponent.lastRelease;
+  } finally {
+    console.error = originalError;
+  }
+  const tookMs = Date.now() - started;
+  const seats = (report as { seats?: Record<string, unknown> } | undefined)?.seats ?? {};
+  console.log(`measured ${JSON.stringify({ cell: "two silent custodians", stopMs: tookMs, releaseMs: releaseTime.ms })}`);
+  check("normal stop asks every released seat for a confirmed release",
+    [held, refused, silent, silent2].every((h) => h.confirmed === 1 && h.stops === 0), [held, refused, silent, silent2].map((h) => ({ c: h.confirmed, s: h.stops })));
+  check("the stop result says held, not held and no reply per seat",
+    seats.seat_held === "held" && seats.seat_refused === "not held" && seats.seat_silent === "no reply" && seats.seat_silent_two === "no reply", report);
+  const counted = errors.filter((line) => /released 4 seats: 1 held, 1 not held, 2 no reply/.test(line));
+  check("stderr has one count line and names no seat",
+    counted.length === 1 && !errors.some((line) => /seat_(held|refused|silent)/.test(line)), errors);
+  check("two silent custodians cost the bound once, not twice: the release takes under 600 ms", releaseTime.ms !== undefined && releaseTime.ms < 600, { releaseMs: releaseTime.ms, stopMs: tookMs });
+  check("every confirming seat is still released and dropped from the table", map.size === 0, map.size);
+}
+
+// The timing control: a stop over seats whose release is not confirmed (no releaseConfirmed) stays as
+// quick as before and reports nothing.
+{
+  const manager = managerWith((name) => fakeHandle(name));
+  const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
+  const plain = Object.assign(fakeHandle("plain_seat"), { reference: { kind: "fake", id: "plain-ref" } });
+  map.set("plain_seat", managed("plain_seat", "plain_id", plain, "persona"));
+  const releaseTime = timeRelease(manager);
+  (manager as unknown as { retirement: { deprovision: () => Promise<void> } }).retirement.deprovision = async () => {};
+  const started = Date.now();
+  await manager.stop();
+  const tookMs = Date.now() - started;
+  const report = (manager as unknown as { preservationComponent: { lastRelease?: { seats?: Record<string, unknown> } } }).preservationComponent.lastRelease;
+  console.log(`measured ${JSON.stringify({ cell: "control", stopMs: tookMs, releaseMs: releaseTime.ms })}`);
+  check("control: a stop with no confirming seat releases as before, its release in under 50 ms", plain.releases === 1 && releaseTime.ms !== undefined && releaseTime.ms < 50, { releases: plain.releases, releaseMs: releaseTime.ms, stopMs: tookMs });
+  check("control: that stop's result names the seat as not confirmed", report?.seats?.plain_seat === "not held", report);
+}
+
 {
   const manager = managerWith((name) => fakeHandle(name));
   const handle = fakeHandle("reaped");
@@ -2224,12 +2325,14 @@ let openInventory: ManagerResumeAgent;
         !sealedRestore.session.pointer!.restore!.path.startsWith("/"),
       [sealedRestore.session.pointer?.restore, sealedRestore.session.store[0]?.restore],
     );
+    // The status is a member of the repository shape only; a seat whose folder is no repository records none.
+    const recordedStatus = "status" in sealedRestore.repository ? sealedRestore.repository.status : undefined;
     // The status travels under the SAME selection rule the untracked set was produced under, or
     // every restore of a seat whose cwd is a mesh root would refuse on the control directory.
     check(
       "the recorded status excludes the control directory the capture excludes",
-      sealedRestore.repository.status === "MM tracked.txt\n?? untracked.txt\n",
-      JSON.stringify(sealedRestore.repository.status),
+      recordedStatus === "MM tracked.txt\n?? untracked.txt\n",
+      JSON.stringify(recordedStatus),
     );
 
     const restoreAt = (attempt: string, seatName = "seat") => {
@@ -2245,7 +2348,7 @@ let openInventory: ManagerResumeAgent;
     const restoredStatus = execFileSync("git", ["status", "--porcelain"], { cwd: seatCwd, encoding: "utf8" });
     check(
       "the restored tree reproduces the source's staging state, not just its file contents",
-      restoredStatus === sealedRestore.repository.status, JSON.stringify(restoredStatus),
+      restoredStatus === recordedStatus, JSON.stringify(restoredStatus),
     );
     check(
       "the staged content is restored to the index, not only to the worktree",
@@ -2414,15 +2517,14 @@ let openInventory: ManagerResumeAgent;
       writeFileSync(join(parent, ".gitignore"), "/nested/\n");
       execFileSync("git", ["add", ".gitignore"], { cwd: parent });
       execFileSync("git", ["-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "-qm", "base"], { cwd: parent });
+      const config = launchConfigOf(destRoot);
       captureSeatCheckpoint(directory, { name: "seat" }, {
         cwd: parent, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
-        workspaceRoot: workspace, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+        workspaceRoot: workspace, profile: { configSha256: config.configSha256 }, connector: undefined,
       });
       let message = "";
       try {
-        admitAndRestoreSeatCheckpoints(workspace, "restore-space", "nested-cut", {}, {
-          agents: [{ name: "seat", identity: { lifecycleUid: uid }, launch: { cwd: parent } }],
-        });
+        admitAndRestoreSeatCheckpoints(workspace, "restore-space", "nested-cut", {}, retainedSeatInventory("restore-space", parent, uid, config));
       } catch (error) { message = (error as Error).message; }
       check("a seat whose cwd contains the active workspace names its nested control directory",
         message.includes(`holds a control directory at ${join(canonicalRoot(workspace), ".cotal")}`), message);
@@ -2442,15 +2544,14 @@ let openInventory: ManagerResumeAgent;
       mkdirSync(mismatchCwd, { recursive: true });
       writeFileSync(join(mismatchCwd, "LIVE.txt"), "the live tree\n");
       const other = mintLifecycleUid();
+      const config = launchConfigOf(mismatchRoot);
       captureSeatCheckpoint(join(seatCheckpointDir(mismatchRoot, "uid-1"), "seat"), { name: "seat" }, {
         cwd, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
-        workspaceRoot: mismatchRoot, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+        workspaceRoot: mismatchRoot, profile: { configSha256: config.configSha256 }, connector: undefined,
       });
       check("a checkpoint naming another incarnation than the inventory refuses the resume", (() => {
         try {
-          admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-1", {}, {
-            agents: [{ name: "seat", identity: { lifecycleUid: other }, launch: { cwd: mismatchCwd } }],
-          });
+          admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-1", {}, retainedSeatInventory("restore-space", mismatchCwd, other, config));
           return false;
         } catch (e) { return /checkpoint records lifecycle .*the retained inventory says/.test((e as Error).message); }
       })());
@@ -2465,14 +2566,12 @@ let openInventory: ManagerResumeAgent;
       // rather than a helper that always throws.
       captureSeatCheckpoint(join(seatCheckpointDir(mismatchRoot, "uid-2"), "seat"), { name: "seat" }, {
         cwd, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
-        workspaceRoot: mismatchRoot, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+        workspaceRoot: mismatchRoot, profile: { configSha256: config.configSha256 }, connector: undefined,
       });
-      admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-2", {}, {
-        agents: [{ name: "seat", identity: { lifecycleUid: uid }, launch: { cwd: mismatchCwd } }],
-      });
+      admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-2", {}, retainedSeatInventory("restore-space", mismatchCwd, uid, config));
       check(
         "a matching incarnation restores the tree and claims the successor generation",
-        execFileSync("git", ["status", "--porcelain"], { cwd: mismatchCwd, encoding: "utf8" }) === sealedRestore.repository.status &&
+        execFileSync("git", ["status", "--porcelain"], { cwd: mismatchCwd, encoding: "utf8" }) === recordedStatus &&
           loadSeatWriterGeneration(mismatchRoot, "restore-space", "seat")?.generation === 1,
       );
       rmSync(mismatchRoot, { recursive: true, force: true });

@@ -80,7 +80,7 @@ export function publishExecutionTransaction(installed: string, path: string, res
   const finalBinding: ExecutionBinding = { name: "cotal-ai", version: meta.version, bootstrapSha256: executionSha256(bootstrap) };
   const replaced = replacedGeneration(installed, record.previous.descriptor);
   const descriptor: ExecutionDescriptor | null = restore ? record.previous.descriptor : {
-    v: 1, binding: finalBinding, ...(record.launchEntry ? { launch: executionLaunchBinding(installed, record.launchEntry) } : {}), generation: { id: record.target.id, version: record.target.version, inventorySha256: record.target.inventorySha256 },
+    v: 1, binding: finalBinding, ...(record.launchEntry ? { launch: executionLaunchBinding(installed, record.launchEntry) } : {}), generation: { id: record.target.id, version: record.target.version, inventorySha256: record.target.inventorySha256, platform: process.platform, arch: process.arch, abi: process.versions.modules },
     ...(replaced ? { previous: { id: replaced.id, version: replaced.version, inventorySha256: replaced.inventorySha256 } } : {}),
   };
   if (descriptor) {

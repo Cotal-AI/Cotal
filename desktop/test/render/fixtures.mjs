@@ -1,5 +1,6 @@
 // Only the native boundary is simulated. The built renderer and styles are unchanged.
 import assert from "node:assert/strict";
+import { STUCK_SERVICE_REASON } from "./stuck-service-reason.mjs";
 export function nativeStub(scenario) {
   const missing = (name, title, maker, source, extra = {}) => ({ name, title, maker, state: "missing", missing: [name === "hermes" ? "uv" : name], install: { source }, ...extra });
   const defaultApps = [
@@ -17,6 +18,21 @@ export function nativeStub(scenario) {
   if (state.fixedDateNow) {
     state.fixedDateNow = Date.now();
     Date.now = () => state.fixedDateNow;
+  }
+  // Cells that drive the window's own poll keep every timer of a second or more by id, cancellable, and run them all
+  // on window.__runTimers(), as a clock reaching them would. Shorter waits run as usual.
+  if (state.keepLongTimers) {
+    const schedule = window.setTimeout, cancel = window.clearTimeout;
+    const kept = new Map(); let next = 1_000_000;
+    window.setTimeout = function (callback, delay, ...args) {
+      if ((delay ?? 0) < 1000) return schedule.call(this, callback, delay, ...args);
+      const id = ++next; kept.set(id, () => callback(...args)); return id;
+    };
+    window.clearTimeout = function (id) { if (kept.has(id)) kept.delete(id); else cancel.call(this, id); };
+    window.__runTimers = async () => {
+      const due = [...kept.entries()]; kept.clear();
+      for (const [, run] of due) await run();
+    };
   }
   if (state.trackOwnerTimer) {
     const schedule = window.setTimeout;
@@ -59,8 +75,21 @@ export function nativeStub(scenario) {
         if (state.appUpdateAfterCheck && args?.manual === true) state.appUpdate = state.appUpdateAfterCheck;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
-      if (command === "app_update_receipt") return state.appReceipt;
-      if (command === "app_update_service_record") return state.serviceRecord ?? null;
+      // The agreed contract, for the cells that set `resultScript`: each ask takes the next scripted answer — a deferred
+      // one, a rejection, or an outcome kept and handed out again on later asks. Counts every kind. Other cells keep the
+      // bare record of today's reader.
+      if (command === "app_update_receipt") {
+        if (!state.resultScript) return state.appReceipt;
+        state.resultAsks = (state.resultAsks ?? 0) + 1;
+        let next = state.resultScript.length > 1 ? state.resultScript.shift() : state.resultScript[0];
+        // An entry can move the app on as it answers: { answer, set } applies `set` to the stub's state first.
+        if (next && next.answer !== undefined) { Object.assign(state, next.set ?? {}); if (next.set && "statusRefusal" in next.set && next.set.statusRefusal === undefined) delete state.statusRefusal; next = next.answer; }
+        if (next === "reject") { state.resultRejected = (state.resultRejected ?? 0) + 1; throw new Error("The window could not reach the app."); }
+        if (next.deferred) { state.resultDeferred = (state.resultDeferred ?? 0) + 1; return next; }
+        if (state.resultKept?.attempt !== next.attempt) { state.resultTakes = (state.resultTakes ?? 0) + 1; state.resultKept = next; }
+        return next;
+      }
+      if (command === "app_update_service_record") { state.serviceRecordReads = (state.serviceRecordReads ?? 0) + 1; return state.serviceRecord ?? null; }
       if (command === "app_platform") return state.platform ?? "darwin";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "app_update_apply") {
@@ -105,7 +134,13 @@ export function nativeStub(scenario) {
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
       (state.daemonOps ??= []).push(request.op);
-      // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
+      // A request that finds every slot taken waits in the app for one (request_slots.rs). The window sees a slow answer, never a refusal.
+      if (state.slotWait === request.op && !state.slotWaited) {
+        state.slotWaited = true; state.slotWaiting = true;
+        await new Promise(resolve => { window.__releaseSlot = resolve; });
+        state.slotWaiting = false; state.slotResolved = true;
+      }
+      // run_held refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
       if (state.holdInterruptedPortrait && request.op === "service") await new Promise(resolve => { window.__releaseInterruptedPortrait = resolve; });
       if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
@@ -121,8 +156,15 @@ export function nativeStub(scenario) {
       const send = message => callbacks.get(args.onEvent.id)({ message, index: index++ });
       if (request.op === "log") { state.logReads = (state.logReads ?? 0) + 1; if (state.logError) return fail("LOG_UNAVAILABLE", "The background service log could not be read."); return ok({ text: state.logText ?? "", truncated: state.logTruncated === true }); }
       if (request.op === "about") {
-        if (request.ownership) return ok({ ownership: state.serviceOwner && state.appManagement === "other-copy"
-          ? { state: "another-installation", owner: { kind: state.serviceOwner.kind } } : { state: "same-installation" } });
+        if (request.ownership) {
+          state.ownershipReads = (state.ownershipReads ?? 0) + 1;
+          // A case can hold the next ownership answer, or have it rejected or answered with a state the window can't read.
+          if (state.holdOwnership) { state.holdOwnership = false; await new Promise(resolve => { window.__releaseOwnership = resolve; }); }
+          if (state.ownershipAnswer === "rejected") return fail("OPERATION_FAILED", "The background service could not be read.");
+          if (state.ownershipAnswer === "malformed") return ok({ ownership: { state: "unexpected" } });
+          return ok({ ownership: state.serviceOwner && state.appManagement === "other-copy"
+            ? { state: "another-installation", owner: { kind: state.serviceOwner.kind } } : { state: "same-installation" } });
+        }
         if (state.loading) await new Promise(() => {});
         return ok({ version: "0.156.0", machine: state.aboutMachine ?? "Studio-Mac", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
@@ -149,7 +191,14 @@ export function nativeStub(scenario) {
           state.cancelledListings = (state.cancelledListings ?? 0) + 1;
           return fail("APP_READ_CANCELLED");
         }
-        return ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
+        const listing = ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
+        // A completed plain read held at the service: the answer is built now and delivered when the case calls __finishSnapshot.
+        if (state.holdSnapshot && !request.refresh) {
+          state.holdSnapshot = false;
+          await new Promise(resolve => { window.__finishSnapshot = resolve; });
+          state.snapshotDelivered = true;
+        }
+        return listing;
       }
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
@@ -182,6 +231,8 @@ export function nativeStub(scenario) {
         const app = { ...apps.find(item => item.name === request.name), state: installing && request.name === "claude" ? "signed-out" : installing ? "installed" : "signed-in", version: "2.1.332" };
         delete app.missing;
         state.agentApps = apps.map(item => item.name === request.name ? app : item);
+        // The sign-in answer says signed in; the list read after it says this instead (a state, or "absent").
+        if (!installing && state.listedAfterSignIn) state.agentApps = state.listedAfterSignIn === "absent" ? apps.filter(item => item.name !== request.name) : apps.map(item => item.name === request.name ? { ...app, state: state.listedAfterSignIn } : item);
         if (installing && state.ownerChangesOnInstall) {
           state.appManagement = "other-copy";
           state.serviceOwner = { kind: "app" };
@@ -346,6 +397,10 @@ export function nativeStub(scenario) {
         return ok({ state: "ready" });
       }
       if (request.op === "service-disconnect") {
+        if (state.holdDisconnect) {
+          state.accountRequests.push({ ...request });
+          await new Promise(resolve => { window.__releaseDisconnect = resolve; });
+        }
         if (state.accountAction) {
           state.accountRequests.push({ ...request });
           if (state.accountAction === "disconnect-busy") await new Promise(() => {});
@@ -548,11 +603,47 @@ const auditAgents = [{ space: "acme-team", state: "read", agents: Array.from({ l
 const longAccountSpaces = Array.from({ length: 12 }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, label: `Organization / engineering / projects / ${index + 1} / ${"long-unbroken-label".repeat(5)}`, idp: "https://cloud.cotal.ai/api/auth", mode: "user", kind: "team", role: "owner" }));
 const appState = (name, state, extra = {}) => ({ name, title: { claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name], maker: { claude: "Anthropic", codex: "OpenAI", opencode: "Anomaly", pi: "Earendil", jcode: "Jeremy Huang", hermes: "Nous Research" }[name], state, ...(state === "missing" ? { missing: [{ claude: "claude", codex: "codex", opencode: "opencode", pi: "pi", jcode: "jcode", hermes: "uv" }[name]] } : { version: "1.4.2" }), install: { source: { claude: "claude.ai", codex: "chatgpt.com", opencode: "opencode.ai", pi: "pi.dev", jcode: "jcode.sh", hermes: "astral.sh" }[name] }, ...(["claude", "codex"].includes(name) ? { signIn: true } : {}), ...extra });
 const connectedApps = { installed: true, signedIn: true, connected: true };
+/** The Remove question as a person sees it on opening: the heading focused and the heading, its sentence, the first and last
+ *  names and both buttons wholly inside the window and every ancestor that clips. */
+async function expectRemoveInView(page, count) {
+  const shown = (selector, nth = 0) => page.evaluate(([selector, nth]) => {
+    const all = document.querySelectorAll(selector);
+    const element = all[nth < 0 ? all.length + nth : nth];
+    const box = element.getBoundingClientRect();
+    let top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight), left = Math.max(box.left, 0), right = Math.min(box.right, window.innerWidth);
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (!/(auto|scroll|hidden|clip)/.test(style.overflowY + style.overflowX)) continue;
+      const clip = node.getBoundingClientRect();
+      top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); left = Math.max(left, clip.left); right = Math.min(right, clip.right);
+    }
+    return box.height > 0 && bottom - top >= box.height - 0.5 && right - left >= box.width - 0.5;
+  }, [selector, nth]);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-title", "the heading has focus");
+  assert.equal(await page.locator("#service-manage-title").textContent(), "Remove the background service?");
+  assert.equal(await shown("#service-manage-title"), true, "the heading is in view on opening");
+  assert.equal(await shown("#service-manage-copy"), true, "its sentence is in view on opening");
+  if (count > 0) {
+    assert.equal(await shown("#service-manage-agents li", 0), true, "the first name is in view on opening");
+    assert.equal(await shown("#service-manage-agents li", -1), true, "the last name is in view on opening");
+  }
+  assert.equal(await shown("#service-manage-confirm"), true, "Remove is in view on opening");
+  assert.equal(await shown("#service-manage-cancel"), true, "Cancel is in view on opening");
+}
+
+/** A press's ownership read starts at the press; waiting for it is bounded so a missing read fails in seconds, not at the
+ *  default 30 s, which would keep the dispatch's many cases inside its time limit. Later assertions keep their own waits. */
+const PRESS_READ = { timeout: 5000, polling: 20 };
+const stuckOlderService = { ...connectedApps, platform: "darwin", version: "0.155.0",
+  account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+  generation: { installed: "0.156.0", running: "0.155.0", waiting: STUCK_SERVICE_REASON } };
+const runningWriter = { space: "acme-team", state: "read", agents: [{ name: "writer", lifecycleUid: "lc-writer", application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" }] };
 const accountOnly = { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [] } };
 const openApps = async page => { await page.click("#view-apps"); await page.locator("#apps-panel:not([hidden]) .app-row").first().waitFor(); };
 const installClaude = async page => { await openApps(page); await appButton(page, "Install: Claude Code").click(); };
 const appButton = (page, label) => page.getByRole("button", { name: label, exact: true });
 const noApps = ["claude", "codex", "opencode", "pi", "jcode", "hermes"].map(name => appState(name, "missing"));
+const navigationApps = [appState("claude", "signed-in"), appState("codex", "signed-out"), appState("opencode", "missing"), appState("pi", "installed"), appState("jcode", "installed"), appState("hermes", "installed")];
 const viewTab = (page, name) => page.getByRole("tab", { name, exact: true });
 async function openAppsDuringSetup(page) {
   const tab = viewTab(page, "Agent apps");
@@ -574,6 +665,23 @@ async function expectAppRecovery(page, sentence, label) {
   assert.equal(await page.evaluate(() => window.__renderState.ownerTimers ?? 0), 0, "no 5s owner retry scheduled");
   return controls.and(panel.locator(":enabled"));
 }
+const unknownAppChangeText = "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.";
+/** The one visible, enabled Check again the open detail offers, whether the panel's or the app's own. */
+async function detailCheckAgain(page) {
+  const checks = page.locator("#apps-panel").getByRole("button", { name: /^Check again(: .+)?$/ }).filter({ visible: true }).and(page.locator(":enabled"));
+  assert.equal(await checks.count(), 1, "one visible, enabled Check again on the detail");
+  return checks;
+}
+const settleFrames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const holdFocusRead = async page => {
+  await page.evaluate(() => { window.__renderState.holdSnapshot = true; window.dispatchEvent(new Event("focus")); });
+  await page.waitForFunction(() => typeof window.__finishSnapshot === "function");
+};
+const deliverSnapshot = async page => {
+  await page.evaluate(() => window.__finishSnapshot());
+  await page.waitForFunction(() => window.__renderState.snapshotDelivered === true);
+  await settleFrames(page);
+};
 const appOwnerRefusals = [
   ["version-conflict", "The app and the background service are different versions."],
   ["older-service", "This background service is too old to manage agent apps here."],
@@ -591,7 +699,7 @@ const appsScenarios = [
       await row.getByRole("button", { name: "Install: Codex", exact: true }).click();
       const update = row.getByRole("button", { name: "Update Codex", exact: true });
       await update.waitFor();
-      assert.deepEqual(await row.getByRole("button").allTextContents(), ["Update Codex"]);
+      assert.deepEqual(await row.locator(".app-action").getByRole("button").allTextContents(), ["Update Codex"]);
       assert.match(await row.locator(".app-status").textContent(), /replace your older standalone Codex installation/);
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }]);
       if (outcome === "stale") {
@@ -602,7 +710,7 @@ const appsScenarios = [
           const before = window.__renderState.appsRequests.length;
           button.click();
           button.click();
-          return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] button')?.textContent };
+          return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] .app-action button')?.textContent };
         });
         assert.deepEqual(check, { before: check.before, disabled: true, text: "Check again", update: "Install" });
         await page.evaluate(() => window.__finishApps());
@@ -617,7 +725,7 @@ const appsScenarios = [
       await row.getByText("Checking Codex…", { exact: true }).waitFor();
       await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Checking Codex.");
       assert.equal(await row.locator(".app-bar").count(), 1);
-      assert.equal(await row.getByRole("button").count(), 0);
+      assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
       await page.evaluate(() => window.__codexProgress());
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
       await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Updating Codex.");
@@ -625,12 +733,12 @@ const appsScenarios = [
       await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it." }[outcome], { exact: true }).waitFor();
       if (outcome === "done") await row.getByText("Cotal uses the standalone copy in the location chosen by Update Codex.").waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
-      assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
+      assert.deepEqual(await row.locator(".app-action").getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
       if (outcome !== "done") {
         assert.equal(await row.locator("details pre").textContent(), "Refusing to replace non-empty directory");
         assert.match(await row.locator(".app-line").textContent(), /OpenAI\\Codex\\bin$/);
-        await row.getByRole("button").evaluate(button => { button.click(); button.click(); });
+        await row.locator(".app-action").getByRole("button").evaluate(button => { button.click(); button.click(); });
         await row.getByText("Opening Windows…", { exact: true }).waitFor();
         await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Opening Windows…");
         assert.equal(await page.evaluate(() => window.__renderState.codexRecovery), 1);
@@ -664,7 +772,7 @@ const appsScenarios = [
     await appButton(page, "Update Codex").click();
     const row = page.locator('[data-app="codex"]');
     await row.getByText("Cotal couldn’t start a Windows process group for the Codex installer. Choose Check again.", { exact: true }).waitFor();
-    assert.equal(await row.getByRole("button").count(), 0);
+    assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
     assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
   } },
   { name: "agent-apps-codex-update-folder-missing", state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, act: async page => {
@@ -673,7 +781,7 @@ const appsScenarios = [
     await appButton(page, "Install: Codex").click();
     await appButton(page, "Update Codex").click();
     await row.getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).waitFor();
-    assert.equal(await row.getByRole("button").count(), 0, "Check again is the only recovery action");
+    assert.equal(await row.locator(".app-action").getByRole("button").count(), 0, "Check again is the only recovery action");
     const reads = await page.evaluate(() => window.__renderState.appsRequests.length);
     await page.locator("#apps-refresh").click();
     await appButton(page, "Install: Codex").waitFor();
@@ -693,7 +801,7 @@ const appsScenarios = [
         await appButton(page, "Try again: Codex").waitFor();
       } else {
         await row.getByText("OpenAI’s installer found older Codex in a different folder. Choose Check again.", { exact: true }).waitFor();
-        assert.equal(await row.getByRole("button").count(), 0);
+        assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
         assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
       }
     },
@@ -728,7 +836,7 @@ const appsScenarios = [
     await row.getByText("Opening Windows…", { exact: true }).waitFor();
     await page.evaluate(() => window.__finishCodexRecovery());
     await row.getByText("The Codex folder could not be found.", { exact: true }).waitFor();
-    assert.equal(await row.getByRole("button").count(), 0);
+    assert.equal(await row.locator(".app-action").getByRole("button").count(), 0);
     assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
   } },
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
@@ -774,7 +882,7 @@ const appsScenarios = [
   } },
   { name: "agent-apps-other-copy", state: { appManagement: "other-copy", agentApps: noApps }, act: openAppsDuringSetup, expect: async page => {
     assert.match(await page.locator("#apps-owner").textContent(), /^Another copy of Cotal runs the background service/);
-    assert.equal(await page.locator("#app-list button").count(), 0);
+    assert.equal(await page.locator("#app-list .app-action button").count(), 0);
     await page.getByRole("button", { name: "Fix in Connection" }).click();
     assert.equal(await viewTab(page, "Home").getAttribute("aria-selected"), "true");
   } },
@@ -784,7 +892,7 @@ const appsScenarios = [
     act: openAppsDuringSetup,
     expect: async page => {
       const recovery = await expectAppRecovery(page, sentence, label);
-      assert.equal(await page.locator("#app-list button:enabled").count(), 0, "ownership refusal blocks app changes");
+      assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "ownership refusal blocks app changes");
       if (label === "Fix in Connection") {
         await recovery.click();
         assert.equal(await viewTab(page, "Home").getAttribute("aria-selected"), "true");
@@ -798,7 +906,7 @@ const appsScenarios = [
     await page.locator("#apps-message").filter({ hasText: /\S/ }).waitFor();
   }, expect: async page => {
     const recovery = await expectAppRecovery(page, "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.", "Check again");
-    assert.equal(await page.locator("#app-list button:enabled").count(), 0, "unknown outcome blocks app changes");
+    assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "unknown outcome blocks app changes");
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [], "inventory waits for Check again");
     await page.evaluate(() => {
       const state = window.__renderState;
@@ -811,7 +919,7 @@ const appsScenarios = [
   } },
   { name: "agent-apps-checking-owner", state: { appManagement: "checking", agentApps: noApps, trackOwnerTimer: true }, act: openAppsDuringSetup, expect: async page => {
     assert.match(await page.locator("#apps-owner").textContent(), /checking the background service/i);
-    assert.equal(await page.locator("#app-list button").count(), 0);
+    assert.equal(await page.locator("#app-list .app-action button").count(), 0);
     assert.equal(await page.locator("#apps-fix-connection").isVisible(), false);
     assert.equal(await page.evaluate(() => window.__renderState.ownerTimers), 1, "checking schedules one 5s owner retry");
     await page.evaluate(() => { window.__renderState.appManagement = "local"; });
@@ -874,13 +982,101 @@ const appsScenarios = [
     await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "");
     assert.deepEqual((await page.evaluate(() => window.__renderState.appsRequests)).at(-1), true);
   } },
+  // A sign-in notice is about one app. The stub answers the sign-in as signed in, then lists the app as `listed`.
+  ...["signed-out", "auth-unknown", "missing", "absent", "signed-in"].flatMap(listed => ["refresh", "reopen"].map(how => ({
+    name: `agent-apps-sign-in-notice-${listed}-on-${how}`,
+    state: { ...connectedApps, agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")], listedAfterSignIn: listed },
+    act: async page => {
+      await openApps(page);
+      await appButton(page, "Sign in: Codex").click();
+      await page.waitForFunction(() => document.querySelector("#apps-message")?.textContent === "Codex is signed in.");
+      const asked = (await page.evaluate(() => window.__renderState.appsRequests)).length;
+      if (how === "refresh") await page.click("#apps-refresh");
+      else { await page.click("#view-connection"); await openApps(page); }
+      await page.waitForFunction(n => window.__renderState.appsRequests.length > n, asked);
+      await page.waitForFunction(() => !document.querySelector("#apps-refresh").disabled);
+    },
+    expect: async page => {
+      const kept = listed === "signed-in";
+      assert.equal(await page.locator("#apps-message").textContent(), kept ? "Codex is signed in." : "");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  }))),
+  // A plain read held at the service while an action finishes, then delivered. "stale" delivers it after the action, "old-first" before.
+  ...[["darwin-local", "darwin", "local"], ["darwin-service", "darwin", "service"], ["win32-local", "win32", "local"]].map(([label, platform, management]) => ({
+    name: `agent-apps-late-read-sign-in-stale-${label}`,
+    state: { ...connectedApps, platform, appManagement: management, agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] },
+    act: async page => {
+      await openApps(page);
+      await holdFocusRead(page);
+      await appButton(page, "Sign in: Codex").click();
+      await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+      await deliverSnapshot(page);
+    },
+    expect: async page => {
+      assert.equal(await appButton(page, "Sign in: Codex").count(), 0, "the old read does not offer Sign in again");
+      assert.match(await page.locator('[data-app="codex"] .app-status').textContent(), /^Signed in/);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+    },
+  })),
+  { name: "agent-apps-late-read-sign-in-old-first-darwin-local", state: { ...connectedApps, platform: "darwin", appManagement: "local", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] }, act: async page => {
+    await openApps(page);
+    await holdFocusRead(page);
+    await deliverSnapshot(page);
+    await appButton(page, "Sign in: Codex").click();
+    await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+  }, expect: async page => {
+    assert.equal(await appButton(page, "Sign in: Codex").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+  } },
+  { name: "agent-apps-late-read-sign-in-newer-signed-out-darwin-local", state: { ...connectedApps, platform: "darwin", appManagement: "local", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out")] }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Sign in: Codex").click();
+    await page.locator('[data-app="codex"] .app-status').getByText(/^Signed in/).waitFor();
+    await page.evaluate(() => { const state = window.__renderState; state.agentApps = state.agentApps.map(app => app.name === "codex" ? { ...app, state: "signed-out" } : app); });
+    await page.click("#apps-refresh");
+    await appButton(page, "Sign in: Codex").waitFor();
+  }, expect: async page => {
+    assert.equal(await appButton(page, "Sign in: Codex").isEnabled(), true, "a newer signed out read changes the row");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
+  } },
+  // The same ordering for an install from Agent apps before setup; "owner" also changes who runs the service, "unknown" never confirms the install.
+  ...[["done", {}], ["owner", { ownerChangesOnInstall: true, trackOwnerTimer: true }], ["unknown", { appInstallUnknown: true, trackOwnerTimer: true }]].flatMap(([kind, flags]) => ["stale", "old-first"].map(order => ({
+    name: `agent-apps-late-read-install-${kind}-${order}`,
+    state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local", ...flags },
+    act: async page => {
+      await openAppsDuringSetup(page);
+      await holdFocusRead(page);
+      if (order === "old-first") await deliverSnapshot(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.waitForFunction(() => window.__renderState.appActions?.length === 1 && !document.querySelector("#apps-refresh").disabled);
+      if (kind === "owner") await page.locator("#apps-owner.warning").waitFor();
+      else await page.locator("#apps-message").filter({ hasText: /\S/ }).waitFor();
+      if (order === "stale") await deliverSnapshot(page);
+    },
+    expect: async page => {
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"]);
+      if (kind === "done") {
+        assert.equal(await appButton(page, "Install: Jcode").count(), 0, "the old read does not offer Install again");
+      } else if (kind === "owner") {
+        const warning = "Jcode is installed. Another copy of Cotal runs the background service (the Cotal app), so Jcode can't be used yet.";
+        await expectAppRecovery(page, warning, "Fix in Connection");
+        assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "the owner still blocks app changes");
+        assert.equal(await page.locator("#app-list .app-open:enabled").count(), 6, "every row can still be opened");
+      } else {
+        await expectAppRecovery(page, "Cotal couldn’t confirm whether the app changed. Choose Check again to see its current status.", "Check again");
+        assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "an unknown outcome blocks app changes");
+        assert.equal(await page.locator("#app-list .app-open:enabled").count(), 6, "every row can still be opened");
+      }
+    },
+  }))),
   ...[
     ["agent-apps-install-other-owner", "app", "the Cotal app"],
     ["agent-apps-install-command-line-owner", "cli", "a command-line install of Cotal"],
   ].map(([name, kind, owner]) => ({ name, state: { ...connectedApps, agentApps: noApps, appManagement: "other-copy", serviceOwner: { kind }, trackOwnerTimer: true }, act: openApps, expect: async page => {
     const action = await expectAppRecovery(page, `Another copy of Cotal runs the background service (${owner}). This copy can show your agent apps but can't change them.`, "Fix in Connection");
     assert.equal(await page.locator("#apps-owner.warning").count(), 1);
-    assert.equal(await page.locator("#app-list button:enabled").count(), 0);
+    assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0);
     assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), []);
     // One next step in both places: Fix in Connection lands on the card whose one button is Repair.
     await action.click();
@@ -926,7 +1122,7 @@ const appsScenarios = [
     await page.locator("#apps-refresh").click();
     await appButton(page, "Install: Jcode").waitFor();
   } },
-  { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="ready"]').waitFor(); }, expect: async page => {
+  { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="installed"]').waitFor(); }, expect: async page => {
     assert.match(await page.locator("#apps-message").textContent(), /OpenCode is installed\. Cotal added its folder to PATH in ~\/\.zshrc\./);
   } },
   { name: "agent-apps-installed-waiting", state: { ...connectedApps, appService: { state: "pending", reason: "agents-running" }, agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }] }, act: async page => {
@@ -935,7 +1131,7 @@ const appsScenarios = [
     await openApps(page);
     await page.evaluate(() => { window.__renderState.appsRequests = []; });
     await appButton(page, "Install: pi").click();
-    await page.locator('[data-app="pi"][data-state="ready"]').waitFor();
+    await page.locator('[data-app="pi"][data-state="installed"]').waitFor();
   }, expect: async page => {
     assert.equal(await page.locator("#apps-message").textContent(), "pi is installed. Your spaces can use it once the running agents finish.");
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [], "no pickup while the seat is running");
@@ -949,6 +1145,345 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [true], "status push triggers one inventory refresh");
     assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:pi"], "pickup does not replay install");
   } },
+  // Each app row is one navigation button that opens the app's detail in the window; an action the row already offers
+  // stays beside it as its own button, so one click still installs or signs in. Navigation sends nothing.
+  { name: "agent-apps-navigation-rows", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    assert.equal(await page.locator("#apps-panel .pane-description").textContent(), "Choose an app to see its status and available actions.");
+    for (const title of ["Claude Code", "Codex", "OpenCode", "pi", "Jcode", "Hermes"]) assert.equal(await appButton(page, `Open ${title} setup`).count(), 1, `one navigation button for ${title}`);
+    assert.equal(await page.locator("#app-list button button").count(), 0, "no button inside another");
+    assert.equal(await page.locator('[data-app="claude"] button').count(), 1, "a Ready row has only its navigation button");
+    assert.equal(await appButton(page, "Sign in: Codex").isVisible(), true, "Sign in stays on the list");
+    assert.equal(await appButton(page, "Install: OpenCode").isVisible(), true, "Install stays on the list");
+    assert.equal(await page.locator('[data-app="pi"] button').count(), 1, "a row with no action has only its navigation button");
+    assert.doesNotMatch(await page.locator('[data-app="pi"] .app-status').textContent(), /Ready/, "installed alone is not Ready");
+  } },
+  { name: "agent-apps-navigation-detail", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    const sent = () => page.evaluate(() => [...(window.__renderState.daemonOps ?? [])]);
+    const before = await sent();
+    await appButton(page, "Open Claude Code setup").focus();
+    await page.keyboard.press("Enter");
+    const heading = page.locator("#apps-panel").getByRole("heading", { name: "Claude Code", exact: true });
+    await heading.waitFor({ timeout: 5000 });
+    assert.equal(await heading.evaluate(el => el === document.activeElement), true, "the detail heading takes focus");
+    assert.equal(await page.locator("#apps-panel").getByText("Signed in", { exact: true }).isVisible(), true);
+    const back = appButton(page, "Back to Agent apps");
+    assert.equal(await back.isVisible(), true);
+    assert.equal(await back.locator('[aria-hidden="true"]').count() >= 1, true, "the chevron is hidden from assistive technology");
+    await page.keyboard.press("Escape");
+    assert.equal(await appButton(page, "Open Claude Code setup").evaluate(el => el === document.activeElement), true, "Escape returns to the row");
+    await appButton(page, "Open pi setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "pi", exact: true }).waitFor({ timeout: 5000 });
+    assert.equal(await page.locator("#apps-panel").getByText("Account", { exact: true }).count(), 0, "no Account section without a sign-in check");
+    await appButton(page, "Back to Agent apps").click();
+    assert.equal(await appButton(page, "Open pi setup").evaluate(el => el === document.activeElement), true, "Back returns to the row");
+    assert.deepEqual(await sent(), before, "opening and leaving a detail sends nothing");
+  } },
+  { name: "agent-apps-navigation-progress", state: { ...connectedApps, agentApps: noApps, appInstallHold: true }, act: openApps, expect: async page => {
+    await appButton(page, "Install: Jcode").click();
+    const status = page.locator('[data-app="jcode"] .app-status');
+    await status.filter({ hasText: "Installing from jcode.sh…" }).waitFor();
+    const before = await page.evaluate(() => [...window.__renderState.daemonOps]);
+    await appButton(page, "Open Jcode setup").click();
+    // The hidden list holds the same words, so only visible text outside the list counts as the detail's.
+    const shown = page.locator("#apps-panel").getByText("Installing Jcode from jcode.sh…").filter({ visible: true });
+    await shown.first().waitFor({ timeout: 5000 });
+    assert.deepEqual(await shown.evaluateAll(nodes => nodes.map(node => node.closest("#app-list") === null)), [true], "the detail shows the progress once");
+    await appButton(page, "Back to Agent apps").click();
+    assert.equal(await status.textContent(), "Installing from jcode.sh…", "the install keeps its progress");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"], "one install");
+    assert.deepEqual(await page.evaluate(() => [...window.__renderState.daemonOps]), before, "navigation sends nothing");
+  } },
+  // An install's progress line names the app it installs, so opening a different app's setup while it runs leaves no
+  // doubt which app is installing. The row keeps its own status; nothing else is sent.
+  ...[["jcode", "Install: Jcode", "Installing Jcode from jcode.sh…", "Open Codex setup"], ["hermes", "Install: Hermes", "Installing uv for Hermes from astral.sh…", "Open Codex setup"]].map(([name, button, line, other]) => ({
+    name: `agent-apps-install-progress-names-app-${name}`, state: { ...connectedApps, agentApps: noApps, appInstallHold: true }, act: openApps, expect: async page => {
+      await appButton(page, button).click();
+      await page.locator(`[data-app="${name}"] .app-status`).filter({ hasText: /Installing/ }).waitFor();
+      const before = await page.evaluate(() => [...window.__renderState.daemonOps]);
+      await appButton(page, other).click();
+      const shown = page.locator("[data-action-progress]").filter({ visible: true });
+      await shown.first().waitFor({ timeout: 5000 });
+      assert.deepEqual(await shown.allTextContents(), [line], "the progress line names the app being installed");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), [`agent-app-install:${name}`], "one install");
+      assert.deepEqual(await page.evaluate(() => [...window.__renderState.daemonOps]), before, "opening another app sends nothing");
+    } })),
+  { name: "agent-apps-navigation-read-only", state: { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }, act: openApps, expect: async page => {
+    // Another copy runs the service: navigation stays, and nothing that changes an app is offered, in the list or the detail.
+    assert.equal(await page.locator("#app-list button:enabled").count(), 6, "only the six navigation buttons are enabled");
+    assert.equal(await page.locator("#app-list .app-action button:enabled").count(), 0, "no action button is enabled");
+    const sent = () => page.evaluate(() => [...(window.__renderState.daemonOps ?? [])]);
+    const before = await sent();
+    await appButton(page, "Open Codex setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "Codex", exact: true }).waitFor({ timeout: 5000 });
+    for (const label of ["Sign in: Codex", "Install: Codex", "Check again"]) assert.equal(await appButton(page, label).filter({ visible: true }).and(page.locator(":enabled")).count(), 0, `no ${label} in the detail`);
+    assert.match(await page.locator("#apps-owner").textContent(), /^Another copy of Cotal runs the background service/, "the owner warning stays");
+    assert.equal(await page.locator("#apps-owner").isVisible(), true, "the owner warning is visible");
+    const offered = await page.locator("#apps-panel button:enabled").filter({ visible: true }).evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") ?? node.textContent.trim()));
+    assert.deepEqual(offered.filter(name => name !== "Back to Agent apps" && name !== "Fix in Connection"), [], "the detail offers no other button");
+    assert.equal(await page.getByRole("button", { name: "Fix in Connection", exact: true }).isVisible(), true, "the recovery stays");
+    await appButton(page, "Back to Agent apps").click();
+    assert.equal(await appButton(page, "Open Codex setup").evaluate(el => el === document.activeElement), true, "Back returns to the row");
+    assert.deepEqual(await sent(), before, "no request added");
+  } },
+  { name: "agent-apps-navigation-descriptions", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    // Each navigation button's accessible description is the status its row shows.
+    const pairs = await page.locator("#app-list .app-row").evaluateAll(rows => rows.map(row => {
+      const button = [...row.querySelectorAll("button")].find(node => /^Open .+ setup$/.test(node.getAttribute("aria-label") ?? ""));
+      const described = (button?.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)
+        .map(id => document.getElementById(id)?.textContent.trim() ?? "").join(" ") || (button?.getAttribute("aria-description") ?? "");
+      return [row.dataset.app, described, row.querySelector(".app-status")?.textContent.trim() ?? ""];
+    }));
+    assert.equal(pairs.length, 6);
+    // The description also names the maker, so it holds the visible status rather than equalling it.
+    for (const [app, described, shown] of pairs) assert.ok(shown && described.includes(shown), `${app}: the description holds the visible status`);
+  } },
+  { name: "agent-apps-navigation-hermes-space", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    await appButton(page, "Open Hermes setup").focus();
+    await page.keyboard.press("Space");
+    await page.locator("#apps-panel").getByRole("heading", { name: "Hermes", exact: true }).waitFor({ timeout: 5000 });
+    const visible = text => page.locator("#apps-panel").getByText(text).filter({ visible: true });
+    assert.ok(await visible(/uv installed/).count() >= 1, "the detail says uv is installed");
+    assert.ok(await visible(/1\.4\.2/).count() >= 1, "with uv's version");
+    assert.equal(await visible("Cotal uses uv to set up Hermes when you start an agent.").count(), 1);
+    assert.equal(await page.locator("#apps-panel").getByText("Account", { exact: true }).filter({ visible: true }).count(), 0, "no Account section");
+  } },
+  { name: "agent-apps-navigation-refresh", state: { ...connectedApps, agentApps: navigationApps }, act: openApps, expect: async page => {
+    const heading = name => page.locator("#apps-panel").getByRole("heading", { name, exact: true }).filter({ visible: true });
+    // A read is done when the list shows the rows it returned; the request count alone only says the read started.
+    const refresh = async (change, rows) => {
+      await page.evaluate(change);
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(n => document.querySelectorAll("#app-list .app-row").length === n, rows, { timeout: 5000 });
+    };
+    await appButton(page, "Open Codex setup").click();
+    await heading("Codex").waitFor({ timeout: 5000 });
+    // The window sorts every list it reads, so a reordered response alone moves nothing. Dropping Claude Code moves Codex from
+    // the second row to the first: the selection must follow the name, not the position.
+    const codexRow = () => page.locator("#app-list .app-row").evaluateAll(rows => rows.findIndex(row => row.dataset.app === "codex"));
+    assert.equal(await codexRow(), 1, "Codex is the second row before the refresh");
+    await refresh(() => { window.__renderState.agentApps = window.__renderState.agentApps.filter(app => app.name !== "claude"); }, 5);
+    assert.equal(await codexRow(), 0, "Codex is the first row after Claude Code left");
+    assert.equal(await page.locator("#app-list .app-row").nth(1).getAttribute("data-app"), "opencode", "OpenCode now holds Codex's old row");
+    assert.equal(await heading("Codex").count(), 1, "a refresh that moves Codex keeps its detail open");
+    assert.equal(await heading("OpenCode").count(), 0, "and does not open the app now at Codex's old row");
+    await refresh(() => { window.__renderState.agentApps = window.__renderState.agentApps.filter(app => app.name !== "codex"); }, 4);
+    assert.equal(await heading("Codex").count(), 0, "Codex's detail closes when it leaves the list");
+    assert.equal(await appButton(page, "Back to Agent apps").filter({ visible: true }).count(), 0, "no other detail opens");
+    assert.equal(await page.locator("#app-list").isVisible(), true, "the list is shown");
+  } },
+  // A detail that says "Choose Check again" offers one visible, enabled Check again on the detail itself.
+  ...[
+    ["jcode-install-unknown", { appManagement: "local", agentApps: noApps, appInstallUnknown: true }, "Jcode", false, ["agent-app-install:jcode"], async page => {
+      await openAppsDuringSetup(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    }],
+    ["pi-pickup-unconfirmed", { ...connectedApps, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, "pi", true, ["agent-app-install:pi"], async page => {
+      await openApps(page);
+      await appButton(page, "Install: pi").click();
+      await page.locator("#apps-message").filter({ hasText: "pi is installed. Cotal couldn't confirm that the background service can use it. Choose Check again." }).waitFor();
+    }],
+    ["no-user-services", { appManagement: "no-user-services", agentApps: noApps, platform: "linux" }, "Jcode", true, [], openAppsDuringSetup],
+    ["codex-folder-missing", { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, "Codex", true, ["agent-app-install:codex", "agent-app-install:codex"], async page => {
+      await openApps(page);
+      await appButton(page, "Install: Codex").click();
+      await appButton(page, "Update Codex").click();
+      await page.locator('[data-app="codex"]').getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).waitFor();
+    }],
+  ].map(([id, state, title, refresh, actions, act]) => ({ name: `agent-apps-detail-check-again-${id}`, state, act, expect: async page => {
+    await appButton(page, `Open ${title} setup`).click();
+    await page.locator("#apps-panel").getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 });
+    assert.ok(await page.locator("#apps-panel").getByText(/choose Check again/i).filter({ visible: true }).count() >= 1, "the detail says to choose Check again");
+    const check = await detailCheckAgain(page);
+    const reads = await page.evaluate(() => window.__renderState.appsRequests?.length ?? 0);
+    await check.click();
+    await page.waitForFunction(n => (window.__renderState.appsRequests?.length ?? 0) > n, reads, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), reads), [refresh], refresh ? "Check again asks for a refresh" : "after an unknown install, Check again only reads");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), actions, "Check again replays no action");
+  } })),
+  // A read-only panel drops the app's own Check again, so the detail of an app whose sign-in check is unknown still
+  // offers the list's one, and it only reads.
+  ...[
+    ["no-user-services", { appManagement: "no-user-services", platform: "linux", agentApps: [appState("claude", "auth-unknown"), appState("codex", "auth-unknown"), ...noApps.slice(2)] }, openAppsDuringSetup, true],
+    ["install-unknown", { appManagement: "local", appInstallUnknown: true, agentApps: [appState("claude", "auth-unknown"), appState("codex", "auth-unknown"), ...noApps.slice(2)] }, async page => {
+      await openAppsDuringSetup(page);
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    }, false],
+  ].flatMap(([id, state, act, refresh]) => ["Claude Code", "Codex"].map(title => ({ name: `agent-apps-detail-check-again-read-only-${id}-${title === "Codex" ? "codex" : "claude"}`, state, act, expect: async page => {
+    await appButton(page, `Open ${title} setup`).click();
+    await page.locator("#apps-panel").getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 });
+    const check = await detailCheckAgain(page);
+    const before = await page.evaluate(() => ({ reads: window.__renderState.appsRequests?.length ?? 0, actions: [...(window.__renderState.appActions ?? [])] }));
+    await check.click();
+    await page.waitForFunction(n => (window.__renderState.appsRequests?.length ?? 0) > n, before.reads, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), before.reads), [refresh], refresh ? "Check again asks for a refresh" : "after an unknown install, Check again only reads");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), before.actions, "Check again changes no app");
+  } }))),
+  { name: "agent-apps-detail-check-again-auth-unknown", state: { ...connectedApps, agentApps: [appState("claude", "auth-unknown"), ...noApps.slice(1)] }, act: openApps, expect: async page => {
+    // Guard, green before the change: the sign-in check's own Check again stays the only one on its detail.
+    await appButton(page, "Open Claude Code setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "Claude Code", exact: true }).waitFor({ timeout: 5000 });
+    await detailCheckAgain(page);
+  } },
+  // An action taken on a detail keeps focus in the Agent apps panel when its button changes or goes, and Escape still
+  // returns to the row.
+  ...[
+    ["install", { ...connectedApps, agentApps: noApps }, "Jcode", async page => {
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: "Jcode is installed." }).waitFor();
+    }],
+    ["install-failed", { ...connectedApps, agentApps: noApps, appInstallFails: true }, "Jcode", async page => {
+      await appButton(page, "Install: Jcode").click();
+      await appButton(page, "Try again: Jcode").waitFor();
+    }],
+    ["install-unknown", { appManagement: "local", agentApps: noApps, appInstallUnknown: true }, "Jcode", async page => {
+      await appButton(page, "Install: Jcode").click();
+      await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    }],
+    ["sign-in", { ...connectedApps, agentApps: [appState("codex", "signed-out")] }, "Codex", async page => {
+      await appButton(page, "Sign in: Codex").click();
+      await page.locator("#apps-panel").getByText("Signed in", { exact: true }).filter({ visible: true }).waitFor();
+    }],
+    ["sign-in-failed", { ...connectedApps, agentApps: [appState("codex", "signed-out")], signInFails: true }, "Codex", async page => {
+      await appButton(page, "Sign in: Codex").click();
+      await appButton(page, "Try again: Codex").waitFor();
+    }],
+    ["codex-update", { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, "Codex", async page => {
+      await appButton(page, "Install: Codex").click();
+      await appButton(page, "Update Codex").click();
+      await page.locator("#apps-panel").getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).filter({ visible: true }).first().waitFor();
+    }],
+  ].map(([id, state, title, run]) => ({ name: `agent-apps-detail-action-focus-${id}`, state, act: id === "install-unknown" ? openAppsDuringSetup : openApps, expect: async page => {
+    await appButton(page, `Open ${title} setup`).click();
+    await page.locator("#apps-panel").getByRole("heading", { name: title, exact: true }).waitFor({ timeout: 5000 });
+    await run(page);
+    assert.equal(await page.evaluate(() => document.getElementById("apps-panel").contains(document.activeElement)), true, "focus stays in the Agent apps panel");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#app-detail").isHidden(), true, "Escape closes the detail");
+    assert.equal(await appButton(page, `Open ${title} setup`).evaluate(el => el === document.activeElement), true, "Escape returns to the row");
+  } })),
+  ...[
+    ["local", { ...connectedApps, agentApps: navigationApps }],
+    ["other-copy", { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }],
+    ["all-missing", { ...connectedApps, agentApps: noApps }],
+  ].map(([id, state]) => ({ name: `agent-apps-navigation-hover-contrast-${id}`, state, act: openApps, expect: async page => {
+    // The pointer rests on each row in turn, on purpose, so the hover background is measured rather than met by chance.
+    await page.addScriptTag({ url: new URL("/axe.js", page.url()).href });
+    for (const app of ["claude", "codex", "opencode", "pi", "jcode", "hermes"]) {
+      const row = page.locator(`[data-app="${app}"] .app-main`);
+      assert.equal(await row.count(), 1, `${app}: its row is listed`);
+      await row.hover();
+      assert.equal(await row.locator(".app-open").evaluate(button => button.matches(":hover")), true, `${app}: the row's button is hovered before contrast is measured`);
+      const failures = await page.evaluate(async selector => (await axe.run(selector, { runOnly: ["color-contrast"] })).violations.flatMap(v => v.nodes.map(n => n.target.join(" "))), `[data-app="${app}"] .app-main`);
+      assert.deepEqual(failures, [], `${app}: maker and status keep their contrast on the row's hover`);
+    }
+    await page.mouse.move(0, 0);
+  } })),
+  ...[
+    ["local", { ...connectedApps, agentApps: navigationApps }],
+    ["other-copy", { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }],
+    ["all-missing", { ...connectedApps, agentApps: noApps }],
+  ].map(([id, state]) => ({ name: `agent-apps-navigation-label-in-name-${id}`, state, act: openApps, expect: async page => {
+    // The visible words of each navigation button are inside its accessible name; maker and status stay its description.
+    const buttons = await page.locator("#app-list .app-open").evaluateAll(nodes => nodes.map(node => {
+      const words = text => text.replace(/\s+/g, " ").trim().toLowerCase();
+      const described = (node.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent ?? "").join(" ");
+      return { label: node.getAttribute("aria-label") ?? "", visible: words(node.innerText), name: words(node.getAttribute("aria-label") ?? ""), described: words(described), row: words(node.closest(".app-row")?.querySelector(".app-maker")?.textContent ?? "") };
+    }));
+    assert.equal(buttons.length, 6);
+    for (const button of buttons) {
+      assert.ok(button.name.includes(button.visible), `${button.label}: visible text "${button.visible}" is inside the name`);
+      assert.match(button.label, /^Open .+ setup$/);
+      assert.ok(button.described.includes(button.row), `${button.label}: the maker is described`);
+    }
+  } })),
+  { name: "agent-apps-list-install-unknown-focus", state: { appManagement: "local", agentApps: noApps, appInstallUnknown: true }, act: openAppsDuringSetup, expect: async page => {
+    await appButton(page, "Install: Jcode").focus();
+    await page.keyboard.press("Enter");
+    await page.locator("#apps-message").filter({ hasText: unknownAppChangeText }).waitFor();
+    assert.equal(await page.evaluate(() => document.getElementById("apps-panel").contains(document.activeElement)), true, "focus stays in the Agent apps panel when Install goes");
+  } },
+  ...[
+    ["local", { ...connectedApps, agentApps: navigationApps }],
+    ["other-copy", { ...connectedApps, agentApps: navigationApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }],
+  ].map(([id, state]) => ({ name: `agent-apps-detail-return-visible-${id}`, state, act: openApps, expect: async page => {
+    // The row a detail returns to is in view, not only focused, in a short window.
+    const size = page.viewportSize();
+    await page.setViewportSize({ width: size.width, height: 540 });
+    try {
+      for (const leave of ["Escape", "Back"]) {
+        await appButton(page, "Open Hermes setup").click();
+        await page.locator("#apps-panel").getByRole("heading", { name: "Hermes", exact: true }).waitFor({ timeout: 5000 });
+        if (leave === "Escape") await page.keyboard.press("Escape");
+        else await appButton(page, "Back to Agent apps").click();
+        const row = appButton(page, "Open Hermes setup");
+        assert.equal(await row.evaluate(el => el === document.activeElement), true, `${leave} focuses the row`);
+        // The focus ring belongs to the row's whole part, so all of it must be in view.
+        const box = await row.evaluate(button => {
+          const el = button.closest(".app-main") ?? button;
+          const r = el.getBoundingClientRect();
+          let top = 0, bottom = innerHeight;
+          for (let node = el.parentElement; node; node = node.parentElement) {
+            if (!/(auto|scroll|hidden)/.test(getComputedStyle(node).overflowY)) continue;
+            const clip = node.getBoundingClientRect(); top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom);
+          }
+          return { top: r.top, bottom: r.bottom, clipTop: top, clipBottom: bottom };
+        });
+        assert.ok(box.top >= box.clipTop - 0.5 && box.bottom <= box.clipBottom + 0.5, `${leave}: the row is fully in view (${JSON.stringify(box)})`);
+      }
+    } finally { await page.setViewportSize(size); }
+  } })),
+  { name: "agent-apps-detail-action-focus-moved", state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "done" }, act: openApps, expect: async page => {
+    // Guard, green before the change: focus the person moved while an action ran is not taken back when it finishes.
+    await appButton(page, "Open Codex setup").click();
+    await page.locator("#apps-panel").getByRole("heading", { name: "Codex", exact: true }).waitFor({ timeout: 5000 });
+    await appButton(page, "Install: Codex").click();
+    await appButton(page, "Update Codex").click();
+    await page.waitForFunction(() => typeof window.__codexProgress === "function");
+    await appButton(page, "Back to Agent apps").focus();
+    await page.evaluate(() => window.__codexProgress());
+    await page.waitForFunction(() => typeof window.__codexFinish === "function");
+    await page.evaluate(() => window.__codexFinish());
+    await page.locator("#apps-panel").getByText("Codex is installed", { exact: true }).filter({ visible: true }).first().waitFor();
+    assert.equal(await appButton(page, "Back to Agent apps").evaluate(el => el === document.activeElement), true, "focus stays where the person put it");
+  } },
+  // Official Hermes installs only uv, so what the window shows and says after Install names uv. The owner, service and PATH
+  // facts keep their order. A connector that only carries the Hermes name, and every other app, keeps its own title.
+  ...[
+    ["plain", {}, "#apps-message", "uv is installed."],
+    ["unconfirmed", { appService: { state: "pending", reason: "unconfirmed" } }, "#apps-message", "uv is installed. Cotal couldn't confirm that the background service can use it. Choose Check again."],
+    ["agents-running", { appService: { state: "pending", reason: "agents-running" }, agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }] }, "#apps-message", "uv is installed. The background service can’t pick it up while agents are running."],
+    ["path", { pathAdded: "~/.zshrc" }, "#apps-message", "uv is installed. Cotal added its folder to PATH in ~/.zshrc."],
+    ["owner-changed", { ownerChangesOnInstall: true }, "#apps-owner", "uv is installed. Another copy of Cotal runs the background service (the Cotal app), so this copy can't finish setting up Hermes."],
+  ].map(([id, extra, where, sentence]) => ({ name: `agent-apps-hermes-uv-installed-${id}`, state: { ...connectedApps, agentApps: noApps, ...extra }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Install: Hermes").click();
+    await page.locator('[data-app="hermes"][data-state="installed"]').waitFor();
+  }, expect: async page => {
+    await page.waitForFunction(([selector, text]) => document.querySelector(selector)?.textContent === text, [where, sentence], { timeout: 5000 });
+    assert.equal(await page.locator(where).isVisible(), true, "the sentence is visible");
+    assert.equal(await page.locator("#announcer").textContent(), sentence, "the sentence is spoken");
+    assert.doesNotMatch(await page.locator("#apps-panel").innerText(), /Hermes is installed/, "nothing says Hermes is installed");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:hermes"], "the connector's own name is installed");
+    if (id === "owner-changed") assert.equal(await page.getByRole("button", { name: "Fix in Connection", exact: true }).isVisible(), true, "the owner's recovery stays");
+  } })),
+  { name: "agent-apps-hermes-uv-installing", state: { ...connectedApps, agentApps: noApps, appInstallHold: true }, act: openApps, expect: async page => {
+    await appButton(page, "Install: Hermes").click();
+    await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Installing uv for Hermes.", null, { timeout: 5000 });
+  } },
+  ...[
+    ["third-party-hermes", noApps.map(app => app.name === "hermes" ? { ...app, package: "cotal-connector-hermes-fork" } : app), "Hermes"],
+    ["pi", noApps, "pi"],
+  ].map(([id, agentApps, title]) => ({ name: `agent-apps-installed-title-${id}`, state: { ...connectedApps, agentApps }, act: async page => {
+    // Guard, green before the change.
+    await openApps(page);
+    await appButton(page, `Install: ${title}`).click();
+    await page.locator(`[data-app="${agentApps.find(app => app.title === title).name}"][data-state="installed"]`).waitFor();
+  }, expect: async page => {
+    await page.waitForFunction(text => document.querySelector("#apps-message")?.textContent === text, `${title} is installed.`, { timeout: 5000 });
+    assert.equal(await page.locator("#announcer").textContent(), `${title} is installed.`);
+  } })),
   { name: "agent-apps-signed-out-needs", state: { ...connectedApps, platform: "win32", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out"), { ...appState("opencode", "missing"), install: undefined }, appState("pi", "missing", { install: { source: "pi.dev", needs: ["node", "npm"] } }), appState("jcode", "installed"), appState("hermes", "missing")] }, act: openApps, expect: async page => {
     assert.equal(await appButton(page, "Sign in: Codex").isVisible(), true);
     assert.match(await page.locator('[data-app="opencode"] .app-status').textContent(), /No installer for Windows/);
@@ -956,7 +1491,65 @@ const appsScenarios = [
     assert.equal(await page.locator('[data-app="pi"] .app-action button').count(), 0);
   } },
 ];
+// A window that settled on a start-up result, then a later setup: held, a status push while held, two answers that
+// cannot say with a push after each, the bound with Check again at the third, then the confirmed end. And a late code
+// 25 that offers Install again and dispatches nothing by itself. Driven on the window's own poll by running its kept timers.
+const heldOutcome = (attempt, taken, result) => ({ attempt, taken, result });
+const startupSuccess = heldOutcome("p-1", "startup", { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true });
+const lateSuccess = heldOutcome("p-2", "late", { schema: 1, from: "0.156.0", target: "0.156.0", phase: "installed", reopen: true });
+const pollOnce = async page => { await page.evaluate(() => window.__runTimers()); await page.waitForTimeout(150); };
+const pushNow = page => page.evaluate(() => window.__pushStatus?.());
+const earlyWindowRenderScenarios = [
+  ...["unknown", "reject"].map(miss => ({
+    name: `setup-held-two-${miss === "reject" ? "rejected" : "unknown"}-then-bound-then-end`,
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: false, update: { ...update, automatic: false }, recordApplyVersion: true, keepLongTimers: true,
+      appUpdate: { phase: "current" },
+      resultScript: [startupSuccess, startupSuccess, { deferred: "held" }, miss === "reject" ? "reject" : { deferred: "unknown" }, miss === "reject" ? "reject" : { deferred: "unknown" }, miss === "reject" ? "reject" : { deferred: "unknown" }, lateSuccess] },
+    expect: async page => {
+      await page.waitForFunction(() => typeof window.__pushStatus === "function" && typeof window.__runTimers === "function");
+      await pollOnce(page);
+      // held, and a push while held
+      await pollOnce(page); await pushNow(page); await page.waitForTimeout(150);
+      assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "held");
+      for (let n = 1; n <= 3; n++) {
+        await pollOnce(page); await pushNow(page); await page.waitForTimeout(150);
+        const title = await page.locator("#connection-title").textContent();
+        if (n < 3) assert.equal(title, "Cotal is updating", `still in progress after miss ${n}`);
+        else {
+          assert.equal(await page.locator("#recover").textContent(), "Check again", "the bound at the third");
+          assert.match(await page.locator("main").innerText(), /Cotal couldn't read the update result\./);
+        }
+      }
+      await pollOnce(page); await pushNow(page); await page.waitForTimeout(150);
+      assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected", "the confirmed end");
+      assert.deepEqual(await page.evaluate(() => ({ takes: window.__renderState.resultTakes, applies: window.__renderState.appApplies ?? [], urls: window.__renderState.openedUrls ?? [] })),
+        { takes: 2, applies: [], urls: [] }, "two takes, nothing dispatched");
+    } })),
+  // Setup runs while the window is open (every request refused as setup running), then stops partway: the previous app
+  // stays and every request is refused as interrupted. Automatic updates are off, so nothing but the finish could apply.
+  { name: "setup-late-code-25-install-again-no-dispatch",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: false, update: { ...update, automatic: false },
+      recordApplyVersion: true, keepLongTimers: true,
+      statusRefusal: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." },
+      appUpdate: { phase: "available", version: "0.161.0" },
+      resultScript: [{ deferred: "held" }, { deferred: "held" },
+        { answer: heldOutcome("p-1", "late", { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 25,
+          reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }),
+          set: { statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } }] },
+    expect: async page => {
+      await page.waitForFunction(() => typeof window.__runTimers === "function");
+      for (let i = 0; i < 4; i++) await pollOnce(page);
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Install again", null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => ({ takes: window.__renderState.resultTakes, presented: window.__renderState.serviceRecordReads,
+        applies: window.__renderState.appApplies ?? [], urls: window.__renderState.openedUrls ?? [] })),
+        { takes: 1, presented: 1, applies: [], urls: [] }, "the late result is taken and shown once, nothing applied by itself");
+      await page.click("#recover");
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1, null, { timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true, version: "0.161.0" }], "one press, one apply");
+    } },
+];
 export const scenarios = [
+  ...earlyWindowRenderScenarios,
   ...appsScenarios,
   ...[false, true].map(confirm => ({
     name: `custody-recovery-${confirm ? "confirm" : "cancel"}`,
@@ -982,9 +1575,9 @@ export const scenarios = [
     { state: "held", saved: ["The local space connection is held by https://cloud.cotal.ai/api/auth.", "The local space connection is held by https://cloud.cotal.ai/api/auth."], text: "This space is set up under another sign-in on this computer.", label: "Remove" },
     { state: "no-app", saved: ["no available application"], text: "No agent app is installed.", label: "Set up agent apps" },
     { state: "sign-in", saved: ["not-signed-in"], text: "Sign in again to use this space.", label: "Sign in" },
-    { state: "starting", saved: ["Manager is not answering"], text: "Starting this space. Cotal keeps trying by itself.", label: "Check again", managerReason: "Manager exited (code 1)" },
-    { state: "unreachable", saved: ["unreachable"], text: "Can't reach this space. Cotal keeps trying by itself.", label: "Check again" },
-    { state: "removal-failed", saved: ["disconnect refused; inspect daemon status before retrying"], text: "Couldn't remove this space from this computer. Cotal keeps trying by itself.", label: "Check again" },
+    { state: "starting", saved: ["Manager is not answering"], text: "Starting this space. Cotal keeps trying by itself.", label: "Remove", managerReason: "Manager exited (code 1)" },
+    { state: "unreachable", saved: ["unreachable"], text: "Can't reach this space. Cotal keeps trying by itself.", label: "Remove" },
+    { state: "removal-failed", saved: ["disconnect refused; inspect daemon status before retrying"], text: "Couldn't remove this space from this computer. Cotal keeps trying by itself.", label: "Remove" },
     { state: "unknown", saved: ["NEVER_SEEN_REFUSAL: run `cotal daemon setup --space acme-team`"], text: "Can't connect this space.", label: "Repair" },
   ].map(({ state, saved, text, label, managerReason }) => ({
     name: `space-row-${state}`,
@@ -995,15 +1588,22 @@ export const scenarios = [
       assert.equal(await rows.count(), saved.length);
       for (let index = 0; index < saved.length; index++) {
         assert.equal(await rows.nth(index).locator("small").last().textContent(), text);
-        assert.deepEqual(await rows.nth(index).locator("button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
+        assert.deepEqual(await rows.nth(index).locator(".space-actions button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
       }
       assert.doesNotMatch(await page.locator("main").textContent(), /`|\bcotal [a-z]|https?:\/\/|held by|inspect |\bManager\b/);
       const statusReads = await page.evaluate(() => window.__renderState.statusRequests ?? 0);
       if (label === "Remove") {
-        let asked = "";
-        page.once("dialog", dialog => { asked = dialog.message(); return dialog.dismiss(); });
-        await rows.first().locator("button").click();
-        assert.equal(asked, "Remove Acme team from this computer? Agents from this space stop running here.");
+        const dialogs = [];
+        page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+        await rows.first().locator(".space-actions button").click();
+        const question = rows.first().locator(".remove-confirmation");
+        assert.equal(await question.locator("h3").textContent(), "Remove Acme team from this computer?");
+        assert.equal(await question.locator("p").textContent(), "Its agents on this computer will stop.");
+        assert.deepEqual(await question.locator("button").allTextContents(), ["Cancel", "Remove"]);
+        assert.equal(await question.getByRole("button", { name: "Cancel" }).evaluate(button => button === document.activeElement), true, "Cancel has focus");
+        await question.getByRole("button", { name: "Cancel" }).click();
+        assert.equal(await question.count(), 0, "Cancel closes the question");
+        assert.deepEqual(dialogs, [], "the question is in the window, never a script dialog");
         assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "Cancel removes nothing");
         return;
       }
@@ -1028,7 +1628,7 @@ export const scenarios = [
     }, expect: async page => {
       await page.locator("#recovery-panel:not([hidden])").waitFor();
       assert.equal(await page.locator("#connection-title").textContent(), "The agent host for this space stopped");
-      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Service stopped");
+      assert.notEqual(await page.locator("#connection-title").textContent(), "The background service is stopped");
       assert.equal(await page.locator("button:visible", { hasText: /^Repair$/ }).count(), 1, "1 Repair button on the screen");
       assert.doesNotMatch(await page.locator("main").textContent(), /`|\bcotal [a-z]|\bnpm\b|\/Users\//, "no command line, npm or path in the window or Details");
       await page.locator("#recover").click();
@@ -1046,7 +1646,7 @@ export const scenarios = [
       assert.deepEqual(await page.evaluate(() => window.__renderState.repairApplies), [{ op: "repair-apply", digest: "c".repeat(64), consent: [] }], "1 apply, asking for nothing");
       await page.locator("#repair-apply").click();
       await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is connected");
-      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
     } };
   })(),
   (() => {
@@ -1145,7 +1745,7 @@ export const scenarios = [
       const recover = page.locator("#recovery-panel").getByRole("button");
       assert.deepEqual(await recover.allTextContents(), ["Check again"], "one way on");
       assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0, "no Repair button in this view");
-      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed", "with no installed update receipt in the fixture, the refusal alone does not turn the sidebar to Repair needed");
+      assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal couldn't finish updating", "with no installed update receipt in the fixture, the refusal alone does not turn the sidebar to Repair needed");
       assert.doesNotMatch(await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.map(node => node.textContent).join("\n")), /LIFECYCLE_BLOCKED|HANDOVER_PENDING/, "no raw code outside Details");
       const details = await page.locator("#refusal-detail").textContent();
       assert.match(details, /HANDOVER_PENDING/, "Details keep the raw line");
@@ -1285,10 +1885,78 @@ export const scenarios = [
         assert.deepEqual(state.appApplies ?? [], [], "Download update never hands off to the installer");
       }
       else assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
+      if (phase === "failed") assert.equal((state.appChecks ?? []).filter(check => check.manual).length, 1, "Try again after a failed check checks again before it installs");
       assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
     },
   })),
+  // Try again after a failed check checks again first, in the same press: a confirmed candidate installs, "current" installs nothing,
+  // and a second failed check installs the held verified candidate. The press shows the check line while it runs.
+  ...[
+    ["settings", { phase: "ready", version: "0.161.0" }, true],
+    ["banner", { phase: "ready", version: "0.161.0" }, true],
+    ["settings", { phase: "current", checkedAt: Date.now() }, false],
+    ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
+    // The release is between publications: the updater keeps the verified candidate, and the retry installs it.
+    ["settings", { phase: "preparing", version: "0.161.0" }, true],
+  ].map(([place, after, applies]) => ({
+    name: `failed-check-try-again-${place}-then-${after.phase}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" },
+      appUpdateAfterCheck: after },
+    act: async page => {
+      await page.evaluate(() => {
+        window.__updateCalls = [];
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = (command, args) => {
+          if (command === "app_update_check" || command === "app_update_apply") window.__updateCalls.push({ command, ...args });
+          return invoke(command, args);
+        };
+      });
+      if (place === "settings") await page.click("#view-settings");
+      else await page.locator("#update-banner:visible").waitFor();
+    },
+    expect: async page => {
+      const button = page.locator(place === "settings" ? "#restart-update" : "#update-restart");
+      assert.equal(await button.textContent(), "Try again");
+      await button.click();
+      await page.waitForFunction(() => window.__updateCalls.length > 0);
+      const first = await page.evaluate(() => window.__updateCalls[0]);
+      console.log(`REPRO failed-check Try again (${place}, then ${after.phase}) first call:`, JSON.stringify(first));
+      assert.deepEqual(first, { command: "app_update_check", manual: true }, "a failed check is checked again before any install");
+      if (place === "settings") assert.equal(await page.locator("#settings-update-summary").textContent(), "Checking for updates…");
+      await page.evaluate(() => window.__releaseCheck());
+      if (applies) await page.waitForFunction(() => window.__updateCalls.some(call => call.command === "app_update_apply"));
+      else {
+        await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+        await page.waitForTimeout(300);
+      }
+      const calls = await page.evaluate(() => window.__updateCalls);
+      assert.deepEqual(calls, [{ command: "app_update_check", manual: true }, ...(applies ? [{ command: "app_update_apply", explicit: true }] : [])]);
+    },
+  })),
+  // Check now pressed while Try again's check runs is acknowledged once; the next Check now is a new check, not "already checking".
+  { name: "failed-check-try-again-check-now-acknowledged-once",
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      // The window's own automatic check at start is in appChecks too, so only manual checks are counted.
+      const manualChecks = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length);
+      await page.click("#restart-update");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 1);
+      await page.click("#check-updates");
+      assert.equal(await summary.textContent(), "Already checking for updates…");
+      assert.equal(await manualChecks(), 1, "Check now during the retry's check starts no second check");
+      await page.evaluate(() => window.__releaseCheck());
+      await page.waitForFunction(() => document.querySelector("#settings-update-summary").textContent === "Automatic updates are off. You are up to date.");
+      await page.click("#check-updates");
+      await page.waitForFunction(() => (window.__renderState.appChecks ?? []).filter(check => check.manual).length === 2);
+      assert.equal(await summary.textContent(), "Checking for updates…", "a new check after the retry's check ended is not already running");
+      await page.evaluate(() => window.__releaseCheck());
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+    } },
   ...[
     ["available", "on", "Version 0.161.0 is available. Download update, or close the window to update automatically."],
     ["available", "off", "Version 0.161.0 is available. Automatic updates are off. Choose Download update."],
@@ -1520,6 +2188,39 @@ export const scenarios = [
       assert.equal(await page.locator("#update-banner").isVisible(), !["current", "failed"].includes(mode));
     },
   })),
+  ...["on", "off", "unreadable", "checked"].map(mode => ({
+    name: `app-current-time-${mode}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: mode !== "off", policyError: mode === "unreadable",
+      appUpdate: { phase: "current", ...(mode === "checked" ? { checkedAt: Date.now() } : {}) },
+      appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      const last = page.locator("#settings-last-check");
+      const check = page.locator("#check-updates");
+      const manual = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(c => c.manual).length);
+      await page.locator('#settings-update-summary[data-update-state="current"]').waitFor();
+      if (mode === "checked") {
+        assert.equal(await summary.innerText(), "You are up to date.");
+        assert.match(await last.innerText(), /^Last checked /);
+        return;
+      }
+      await page.click("#view-connection");
+      await page.click("#view-settings");
+      assert.equal(await manual(), 0);
+      assert.equal(await last.innerText(), "Not checked yet");
+      assert.equal(await check.innerText(), mode === "unreadable" ? "Check again" : "Check now");
+      if (mode === "off") assert.match(await summary.innerText(), /Automatic updates are off\./);
+      if (mode === "unreadable") assert.match(await summary.innerText(), /Could not read the automatic update preference\./);
+      assert.doesNotMatch(await page.locator('section[aria-labelledby="updates-heading"]').innerText(), /You are up to date/i);
+      assert.match(await summary.innerText(), /Latest version unknown\./);
+      if (mode === "unreadable") return;
+      await check.click();
+      await page.waitForFunction(() => document.querySelector("#settings-last-check").textContent.startsWith("Last checked "));
+      assert.equal(await manual(), 1);
+      assert.match(await summary.innerText(), /You are up to date\./);
+    },
+  })),
   ...["current", "failed"].map(phase => ({
     name: `app-manual-check-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: false, appUpdate: { phase, checkedAt: Date.now(), reason: "Network unavailable" }, update },
@@ -1546,7 +2247,7 @@ export const scenarios = [
       assert.equal(state.releaseChecks, 1);
       assert.equal((state.appChecks ?? []).some(check => check.manual), false, "Linux has no built-in updater to ask");
       // The stopped service is said in plain words in Settings, with the one button that starts it.
-      assert.equal(await read("#settings-service-copy"), "The background service is stopped, so agents can't run on this computer.");
+      assert.equal(await read("#settings-service-copy"), "The background service is stopped.");
       assert.equal(await read("#settings-service-fix"), "Start service");
       assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
       await page.click("#settings-download");
@@ -1844,7 +2545,7 @@ export const scenarios = [
     state: { recordApplyVersion: true, installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
       appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
-      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current" } },
+      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
     expect: async page => {
       // The app opens on a stopped update and finishes it by itself once: here its check finds nothing.
       await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Download installer");
@@ -1930,10 +2631,11 @@ export const scenarios = [
       statusRefusal: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." },
       appUpdate: { phase: "idle" } },
     expect: async page => {
-      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "Cotal is being updated");
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "Cotal is updating");
       const main = await page.locator("main").innerText();
-      assert.match(main, /Cotal is being updated/);
-      assert.match(main, /Installing Cotal/);
+      assert.match(main, /Cotal is updating/);
+      assert.match(main, /Installing Cotal…/, "the step line takes the place of the sentence about agents");
+      assert.doesNotMatch(main, /Your agents keep running\./);
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
       assert.doesNotMatch(main, /Setup was interrupted|Download installer|didn't finish updating/i);
       assert.equal(await page.locator("#setup-installer").isVisible(), false);
@@ -1977,7 +2679,7 @@ export const scenarios = [
     ["macos", "darwin", { appUpdate: { phase: "available", version: "0.170.0" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }],
     ["macos-must-move", "darwin", { appUpdate: { phase: "available", version: "0.170.0", moveRequired: true }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }]].map(([system, platform, extra]) => ({ name: `settings-service-not-confirmed-update-offered-${system}`, state: {
     installed: true, signedIn: true, connected: true, platform, statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." }, ...extra,
-  }, act: async page => { await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Repair needed"); await page.click("#view-settings"); }, expect: async page => {
+  }, act: async page => { await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Needs you"); await page.click("#view-settings"); }, expect: async page => {
     const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
     assert.deepEqual(await row.getByRole("button").allTextContents(), ["Repair"], "the Updates row offers Repair only");
     for (const id of ["restart-update", "move-update", "check-updates"]) assert.equal(await page.locator(`#${id}`).isVisible(), false, `${id} is not shown while the record shows`);
@@ -1988,7 +2690,8 @@ export const scenarios = [
   } })),
   ...[false, true].map(retained => ({ name: `windows-update-gap-${retained ? "retained" : "ordinary"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, ...(retained ? { continuity: { state: "pending", before: {} } } : {}) } }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
     assert.equal(await page.locator("#connection-description").textContent(), retained ? "Restarting the background service… Your agents keep running." : "Restarting the background service…");
     assert.equal(await page.locator("#recovery-panel").isVisible(), false);
   } })),
@@ -1996,7 +2699,7 @@ export const scenarios = [
   // with the one sentence, at once. And the same wait on a receipt that carries continuity pending, past 30 s: the slow line, never a failure.
   { name: "windows-update-code-23-service-away", state: { installed: true, signedIn: true, connected: true, platform: "win32", statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Repair needed");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "Cotal couldn't finish updating");
     assert.equal(await page.locator("#connection-description").textContent(), "Cotal 0.156.0 is installed, but its background service has not answered. Repair starts it.");
     assert.deepEqual(await page.locator("#recovery-panel").getByRole("button").allTextContents(), ["Repair"], "one button");
@@ -2004,12 +2707,15 @@ export const scenarios = [
   } },
   { name: "windows-update-gap-retained-past-30-seconds", state: { installed: true, signedIn: true, connected: true, platform: "win32", statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, continuity: { state: "pending", before: {} } } }, act: async page => {
-    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Updating");
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working");
     await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 45_000; });
-    // While an update is in progress the window reads again every second, so the moved clock is seen without a push.
-    await page.waitForFunction(() => document.querySelector("#connection-description")?.textContent !== "Restarting the background service… Your agents keep running.", undefined, { timeout: 5000 });
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#settings-update-summary")?.textContent === "Restarting the background service is taking longer than usual. Your agents keep running.", undefined, { timeout: 5000 });
   }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating", "30 s of silence is not a failed restart");
+    assert.equal(await page.locator("#settings-update-summary").textContent(), "Restarting the background service is taking longer than usual. Your agents keep running.");
+    await page.click("#view-connection");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working", "30 s of silence is not a failed restart");
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
     assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service is taking longer than usual. Your agents keep running.");
     assert.equal(await page.locator("#recovery-panel").isVisible(), false, "no Repair");
     assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0);
@@ -2250,9 +2956,9 @@ export const scenarios = [
     await page.waitForTimeout(300);
     const paints = await page.evaluate(() => window.__paints);
     assert.ok(paints.length > 0, "the window painted");
-    assert.equal(paints.some(paint => paint.word === "Repair needed"), false, `Repair needed was painted: ${JSON.stringify(paints)}`);
+    assert.equal(paints.some(paint => paint.title === "Cotal couldn't finish updating"), false, `The failed update was painted: ${JSON.stringify(paints)}`);
     assert.equal(paints.some(paint => paint.title === "Cotal couldn't finish updating"), false, "the failed title was painted");
-    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal couldn't finish updating");
   } },
   // The first status read is held open. The watch is started only after a read has completed (refresh and start() both need ready), so with the
   // read pending no watch has been asked for, no read has ended, and the window holds the ordinary line and paints no verdict. Released with the service
@@ -2262,26 +2968,52 @@ export const scenarios = [
     await page.waitForFunction(() => window.__renderState.statusRequests >= 1 && typeof window.__releaseSelectionStatus === "function");
     await page.waitForTimeout(400);
     assert.equal((await page.evaluate(() => window.__renderState.daemonOps)).includes("status-watch"), false, "no watch is started while the first read is pending");
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
     assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service…");
     await page.evaluate(() => { window.__renderState.holdSelectionStatus = false; window.__releaseSelectionStatus(); });
     await page.waitForFunction(() => window.__renderState.daemonOps.includes("status-watch"));
     await page.waitForTimeout(300);
     const paints = await page.evaluate(() => window.__paints);
-    assert.equal(paints.some(paint => paint.word === "Repair needed"), false, `Repair needed was painted: ${JSON.stringify(paints)}`);
+    assert.equal(paints.some(paint => paint.title === "Cotal couldn't finish updating"), false, `The failed update was painted: ${JSON.stringify(paints)}`);
   } },
   // The mirror: the same receipt, and the first read ends by the app's own limit. A read that ended counts as completed, so the verdict shows.
   { name: "windows-update-code-23-first-read-times-out", state: { installed: true, signedIn: true, connected: true, platform: "win32", statusTimesOut: true, recordPaints: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
-    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Repair needed", undefined, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Needs you", undefined, { timeout: 5000 });
     assert.equal(await page.locator("#connection-description").textContent(), "Cotal 0.156.0 is installed, but its background service has not answered. Repair starts it.");
     const paints = await page.evaluate(() => window.__paints);
-    const first = paints.findIndex(paint => paint.word === "Repair needed");
-    assert.ok(first > 0 && paints.slice(0, first).every(paint => paint.word !== "Repair needed"), "the verdict follows an earlier state, it is not the first paint");
+    const first = paints.findIndex(paint => paint.title === "Cotal couldn't finish updating");
+    assert.ok(first > 0 && paints.slice(0, first).every(paint => paint.title !== "Cotal couldn't finish updating"), "the verdict follows an earlier state, it is not the first paint");
   } },
+  // macOS: the app stopped between writing "installing" and writing the result. At start-up the updater reads that record against the
+  // running version (update_receipt::finish_unrecorded), so the window gets the target installed, a failed install, or no record.
+  ...[["target", { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, relaunchPending: true, reason: null }, /^(Restarting the background service…|Updated to Cotal 0\.156\.0\.)$/],
+    ["previous", { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null }, /^Cotal 0\.157\.0 couldn't finish installing\.$/],
+    ["newer", undefined, /^$/]].map(([running, receipt, applied]) => ({ name: `mac-unfinished-install-record-${running}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: running === "previous" ? { phase: "available", version: "0.157.0" } : { phase: "current" }, appReceipt: receipt },
+    expect: async page => {
+      await page.waitForTimeout(1500);
+      const seen = { word: await page.locator("#sidebar-status-word").textContent(), title: await page.locator("#connection-title").textContent(), description: await page.locator("#connection-description").textContent(), applied: await page.locator("#applied-update").textContent() };
+      console.log(`unfinished install record (${running} version running):`, JSON.stringify(seen));
+      assert.notEqual(seen.description, "Installing Cotal…", "an install the app did not finish is not shown as still running");
+      assert.match(seen.applied, applied);
+    } })),
+  // The record an unfinished install becomes when the app is still on the old version: failed, with no reason. Details stays closed and empty.
+  { name: "mac-unfinished-install-failed-no-reason", state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: false,
+      appUpdate: { phase: "available", version: "0.157.0" }, appReceipt: { schema: 1, from: "0.156.0", target: "0.157.0", phase: "failed", reopen: true, relaunchPending: false, reason: null } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.157.0 couldn't finish installing.");
+      assert.equal(await page.locator("#applied-update-retry").textContent(), "Try again");
+      const details = { hidden: await page.locator("#details").isHidden(), text: await page.locator("#refusal-detail").textContent() };
+      assert.ok(details.hidden || details.text.trim() !== "", `no empty Details block: ${JSON.stringify(details)}`);
+      await page.click("#view-connection");
+      assert.ok(await page.locator("#details").isHidden() || (await page.locator("#refusal-detail").textContent()).trim() !== "", "no empty Details block on Home");
+    } },
   { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
-    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Updating");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal is updating");
     assert.equal(await page.locator("#applied-update").textContent(), "Updated to Cotal 0.156.0.");
     assert.equal(await page.locator("#notice").textContent(), "");
   } },
@@ -2441,9 +3173,77 @@ export const scenarios = [
   }, expect: async page => {
     const main = await page.locator("main").innerText();
     assert.doesNotMatch(main, /readable agent inventory|This computer is connected/);
-    assert.match(main, failed ? /Couldn't start cotal_cloud/ : /Starting cotal_cloud \(2 of 3\)/);
-    assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), failed ? ["Repair"] : []);
+    if (failed) {
+      assert.match(main, /Couldn't start cotal_cloud/);
+      assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), ["Repair"]);
+    } else {
+      // A space whose Manager is still starting cannot stand behind "Your agents keep running.", so its step line takes that place.
+      assert.match(main, /Cotal is updating/);
+      assert.match(main, /Starting cotal_cloud \(2 of 3\)/);
+      assert.doesNotMatch(main, /Your agents keep running\./);
+      assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
+    }
   } })),
+  ...[
+    ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection", ["done", "research"]],
+    ["unreachable", "Can't reach your space", "Cotal reconnects by itself when the space answers again.", "cotal.cloud is not answering", "Can't reach this space", ["research"]],
+  ].map(([kind, title, description, reason, row, lost]) => {
+    const ready = space => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ agent: "claude", state: "available" }] });
+    const managers = lost.length === 1 ? [ready("done"), { ...ready("research"), connection: { state: kind, reason } }] : lost.map(space => ({ ...ready(space), connection: { state: kind, reason } }));
+    const spaces = lost.length === 1 ? [{ space: "done", desired: true, observed: "connected" }, { space: "research", desired: true, observed: kind }] : lost.map(space => ({ space, desired: true, observed: kind }));
+    return { name: `update-${kind}-space`, state: {
+      installed: true, signedIn: true, connected: true,
+      appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+      account: { mode: "account", hostSupport: "supported", spaces },
+      managers,
+    }, expect: async page => {
+      for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`, "a row shows the outage at once");
+      assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "before 60 s the held surface is on screen");
+      assert.equal(await page.locator("#connection-description").textContent(), "Checking the background service…", "the held surface is the one painted before the first status");
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working", "the word is held with it");
+      await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 61_000; window.__pushStatus(); });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent !== "Cotal is updating", null, { timeout: 5000 });
+      const main = await page.locator("main").innerText();
+      assert.doesNotMatch(main, /Starting (research|done)|Cotal is updating|Couldn't start|Checking agent apps/, "an unreachable space is not an update step");
+      assert.equal(await page.locator("#connection-title").textContent(), title);
+      assert.equal(await page.locator("#connection-description").textContent(), description);
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+      for (const space of lost) assert.equal(await page.locator(`[data-space="${space}"] small`).last().textContent(), `${row}: ${reason}`);
+      assert.equal(await page.locator("#recovery-panel").isHidden(), true, "automatic reconnect must not show a Setup action");
+      await page.click("#view-settings");
+      assert.equal(await page.locator("#applied-update").textContent(), "Updated to Cotal 0.156.0.", "the update is installed and the space is offline");
+      await page.click("#view-connection");
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.account.spaces.forEach(item => { item.observed = "starting"; });
+        state.managers.forEach(item => { item.state = "starting"; delete item.connection; });
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is starting", null, { timeout: 5000 });
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+      assert.doesNotMatch(await page.locator("main").innerText(), /Starting (research|done)|Cotal is updating|Couldn't start|Checking agent apps/, "a space that starts again after the outage is not an update step");
+      await page.evaluate(() => {
+        const state = window.__renderState;
+        state.account.spaces.forEach(item => { item.observed = "connected"; });
+        state.managers.forEach(item => { item.state = "answering"; });
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is connected", null, { timeout: 5000 });
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+      assert.doesNotMatch(await page.locator("main").innerText(), /Starting |Cotal is updating|Couldn't start|Checking agent apps/, "nothing about the update comes back when the space answers");
+    } };
+  }),
+  { name: "update-unreachable-space-unreadable-agents", state: {
+    installed: true, signedIn: true, connected: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: "unreachable" }] },
+    managers: [{ space: "research", state: "answering", instanceId: "research-1", hostingIntent: true, connectors: [{ agent: "claude", state: "available" }], connection: { state: "unreachable", reason: "cotal.cloud is not answering" } }],
+    agents: [{ space: "research", state: "unreadable" }],
+  }, expect: async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating", "a running Manager whose agents cannot be read is still an update step");
+    assert.equal(await page.locator("#connection-description").textContent(), "Checking agent apps…");
+    assert.doesNotMatch(await page.locator("main").innerText(), /Couldn't start|Starting research/);
+  } },
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: phase !== "off", update,
@@ -2485,6 +3285,7 @@ export const scenarios = [
   } },
   // A start the daemon never admitted because Cotal was still starting. It arrives as the top-level code on the app's own path
   // and as the native field when a command line client's refusal is forwarded; both end in the same screen.
+  // The space owner has to allow this computer to start agents in the space, so the row needs the person and keeps its Check again.
   ...[["top-level", { code: "MANAGER_START_NOT_ADMITTED" }], ["native", { code: "LIFECYCLE_BLOCKED", native: "MANAGER_START_NOT_ADMITTED" }]].map(([form, refusal]) => ({ name: `manager-start-not-admitted-${form}`, state: {
     installed: true, signedIn: true, connected: true,
     account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." }] },
@@ -2494,6 +3295,7 @@ export const scenarios = [
     await page.waitForFunction(() => (window.__renderState.managerStarts ?? []).length === 1);
     await page.locator("#recovery-panel:not([hidden])").waitFor();
   }, expect: async page => {
+    assert.equal(await page.locator('[data-space="acme-team"] .space-word').textContent(), "Needs you", "the row needs the person");
     assert.equal(await page.locator("#connection-title").textContent(), "The agent host can't start yet");
     assert.equal(await page.locator("#connection-description").textContent(), "Cotal was still starting up, so the agent host for this space was not started.");
     assert.deepEqual(await page.locator("#recovery-panel").getByRole("button").allTextContents(), ["Check again"], "one way on");
@@ -2507,7 +3309,7 @@ export const scenarios = [
     assert.equal(sent.filter(op => op === "manager-start" || op === "repair-plan" || op === "repair-apply").length, 0, "Check again starts nothing and asks for no repair");
   } })),
   { name: "account-manager-starting", state: { installed: true, signedIn: true, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: "connected" }] } }, expect: async page => {
-    assert.equal(await page.locator('[data-space="research"] .space-state').textContent(), "Starting", "a space without a ready Manager must not claim Connected");
+    assert.equal(await page.locator('[data-space="research"] .space-state').textContent(), "Starting this space. Cotal keeps trying by itself.", "a space without a ready Manager must not claim it is connected");
   } },
   ...[false, true].map(failed => ({ name: `home-mixed-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, connected: true,
@@ -2521,13 +3323,13 @@ export const scenarios = [
     await page.getByRole("tab", { name: "Home" }).click();
   }, expect: async page => {
     assert.equal(await page.locator("#repair-panel").isVisible(), false);
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), failed ? "Can't connect" : "Starting");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
     assert.notEqual(await page.locator("#connection-title").textContent(), "This computer is connected");
-    assert.deepEqual(await page.locator('[data-space="cotal_cloud"] button').allTextContents(), failed ? ["Check again", "Remove"] : ["Remove"]);
+    assert.deepEqual(await page.locator('[data-space="cotal_cloud"] button').allTextContents(), ["Remove"], "a Reconnecting row offers only Remove");
   } })),
   ...[
-    ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "Offline", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection"],
-    ["unreachable", "Can't reach your space", "Cotal reconnects by itself when the space answers again.", "Can't connect", "cotal.cloud is not answering", "Can't reach this space"],
+    ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "Reconnecting", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection"],
+    ["unreachable", "Can't reach your space", "Cotal reconnects by itself when the space answers again.", "Reconnecting", "cotal.cloud is not answering", "Can't reach this space"],
   ].map(([kind, title, description, pill, reason, row]) => ({
     name: `account-connection-${kind}`,
     state: { installed: true, signedIn: true, connected: true, managers: [{ space: "research", state: "answering", instanceId: "machine-1", connectors: [{ agent: "claude", state: "available" }], connection: { state: kind, reason } }], account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: kind }] } },
@@ -2535,7 +3337,7 @@ export const scenarios = [
       assert.equal(await page.locator("#connection-title").textContent(), title, "a lost connection must not claim Connected or Starting");
       assert.equal(await page.locator("#connection-description").textContent(), description);
       assert.equal(await page.locator("#sidebar-status-word").textContent(), pill);
-      assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
+      assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "waiting");
       assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: pill }, "the native command must receive the sidebar's words");
       assert.equal(await page.locator("#recovery-panel").isHidden(), true, "automatic reconnect must not show a Setup action");
       assert.equal(await page.locator('[data-space="research"] small').last().textContent(), `${row}: ${reason}`);
@@ -2623,6 +3425,56 @@ export const scenarios = [
     state: { installed: true, signedIn: mode !== "signed-out", account: { mode: mode === "signed-out" ? "sign-in-required" : "account", hostSupport: "supported", spaces: mode === "unconnected" ? [] : [{ space: "acme-team", desired: true, observed: mode === "pending" ? "approval-pending" : "starting" }] } },
     expect: async page => { assert.equal(await page.locator("#running-agents").isVisible(), false); assert.equal(await page.locator("#view-apps").isVisible(), true); },
   })),
+  {
+    // A long list's last Remove: the removal's progress must show at the row the person confirmed it in, not at the top of
+    // the card, which is scrolled out of view. Run at 880 wide and again in a short window.
+    name: "remove-question-long-list-progress",
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, holdDisconnect: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: 24 }, (_, index) => ({ space: `team-${index + 1}`, desired: true, observed: "connected" })) } },
+    expect: async page => {
+      const size = page.viewportSize();
+      for (const viewport of [{ width: 880, height: 660 }, { width: 560, height: 540 }]) {
+        await page.setViewportSize(viewport);
+        const space = "team-24";
+        const row = page.locator(`#connected-spaces [data-space="${space}"]`);
+        const remove = row.getByRole("button", { name: `Remove ${space}`, exact: true });
+        await row.scrollIntoViewIfNeeded();
+        const idleWidth = await remove.evaluate(button => button.getBoundingClientRect().width);
+        await remove.click();
+        const question = row.locator(".remove-confirmation");
+        await question.getByRole("button", { name: "Cancel" }).waitFor();
+        await page.keyboard.press("Escape");
+        assert.equal(await question.count(), 0, "Escape closes the question");
+        await remove.click();
+        await question.getByRole("button", { name: "Remove", exact: true }).click();
+        await page.waitForFunction(() => window.__renderState.accountRequests.some(request => request.op === "service-disconnect"));
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const seen = await page.evaluate(name => {
+          const inView = box => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth;
+          const rowNow = document.querySelector(`#connected-spaces [data-space="${name}"]`);
+          const button = [...(rowNow?.querySelectorAll("button") ?? [])].find(item => item.getAttribute("aria-label") === `Remove ${name}`);
+          const spinner = button && getComputedStyle(button, "::after");
+          const box = button?.getBoundingClientRect();
+          return {
+            row: !!rowNow && inView(rowNow.getBoundingClientRect()),
+            button: !!button && inView(box),
+            busy: button?.getAttribute("aria-busy") === "true" && button.hasAttribute("data-progress-control") && button.disabled,
+            spinner: !!spinner && spinner.content !== "none" && parseFloat(spinner.width) > 0 && spinner.animationName !== "none",
+            requests: window.__renderState.accountRequests.filter(request => request.op === "service-disconnect").map(request => request.space),
+            width: box?.width,
+          };
+        }, space);
+        // A busy row button keeps its idle box, so the column every row shares does not change and the list does not reflow.
+        assert.equal(seen.width, idleWidth, `${viewport.width}x${viewport.height}: the busy Remove keeps its idle width`);
+        delete seen.width;
+        assert.deepEqual(seen, { row: true, button: true, busy: true, spinner: true, requests: [space] },
+          `${viewport.width}x${viewport.height}: the confirmed row stays in view and its Remove shows the progress, with one request for that space`);
+        await page.evaluate(() => window.__releaseDisconnect());
+        await page.reload();
+        await page.locator(`#connected-spaces [data-space="team-1"]`).waitFor();
+      }
+      await page.setViewportSize(size);
+    },
+  },
   ...[12, 30].map(count => ({
     name: `connected-long-spaces-${count}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: Array.from({ length: count }, (_, index) => ({ space: `team-${index + 1}-${"nested-project-path-".repeat(5)}`, desired: true, observed: "connected" })) } },
@@ -2632,7 +3484,7 @@ export const scenarios = [
       assert.equal(await page.locator("#spaces-heading").textContent(), `Spaces using this computer (${count})`);
       assert.ok(await page.locator("footer").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight), "long-space footer stays inside the viewport");
       assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected");
-      assert.deepEqual(await page.locator('[data-testid="connected-space-row"] .space-state').allTextContents(), Array(count).fill("Connected"));
+      assert.deepEqual(await page.locator('[data-testid="connected-space-row"] .space-state').allTextContents(), Array(count).fill("Connected to this space."));
       assert.equal(await page.locator("#settings-panel").isVisible(), false);
       const main = page.getByRole("main");
       assert.equal(await main.getAttribute("tabindex"), "0");
@@ -2781,9 +3633,9 @@ export const scenarios = [
     assert.equal(await page.locator("#sign-in-again").isVisible(), true);
     assert.equal(await page.locator("#sign-in-again").textContent(), "Sign in");
     assert.deepEqual(await page.locator("#connection-view button:visible").allTextContents(), ["Sign in"]);
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up");
-    assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "waiting");
-    assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Not set up" });
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
+    assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Needs you" });
     assert.equal(await page.locator("#dashboard").isVisible(), false);
   } },
   ...["signout", "disconnect"].flatMap(action => (action === "signout" ? ["confirmation", "agents-confirmation", "cancel", "success", "kept", "refusal", "disconnect-refusal", "retry", "busy"] : ["confirmation", "cancel", "success", "refusal", "partial", "unknown", "outcome-back", "busy"]).map(mode => ({
@@ -2862,9 +3714,9 @@ export const scenarios = [
         assert.equal(await page.locator("#connection-description").textContent(), "Sign in to use this computer from your spaces again.");
         assert.equal(await page.locator("#sign-in-again").isVisible(), true);
         assert.deepEqual(await page.locator("#connection-view button:visible").allTextContents(), ["Sign in"]);
-        assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up");
-        assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "waiting");
-        assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Not set up" });
+        assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
+        assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
+        assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Needs you" });
         return;
       }
       assert.equal(await page.locator("#settings-panel").evaluate(el => el.classList.contains("account-outcome-view")), true);
@@ -2958,12 +3810,12 @@ export const scenarios = [
   } },
   { name: "account-first-sign-in", state: { accountAfterLogin: { mode: "account", hostSupport: "supported", spaces: [] } }, act: async page => { await page.click("#login"); await page.locator("#connected-panel:not([hidden])").waitFor(); }, expect: async page => {
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected to your account");
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
   } },
   { name: "account-ready", state: { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, expect: async page => {
     assert.equal(await page.locator("#another-space").textContent(), "Add a space");
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected to your account");
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
     assert.equal(await page.locator("#dashboard").isVisible(), true);
     assert.equal(await page.locator("#dashboard-spaces-note").isVisible(), false);
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "ok");
@@ -2977,12 +3829,12 @@ export const scenarios = [
       state.signedIn = false;
       window.__pushStatus();
     });
-    await page.waitForFunction(() => document.querySelector("#sidebar-status-word").textContent === "Sign in required");
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word").textContent === "Needs you");
   }, expect: async page => {
     assert.equal(await page.locator("#connection-title").textContent(), "Sign in to keep this computer connected", "the page follows the canonical sign-in-required state");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
-    assert.match(await page.locator("#connection-status").getAttribute("title"), /^Sign in required · /);
-    assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Sign in required" });
+    assert.match(await page.locator("#connection-status").getAttribute("title"), /^Needs you · /);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Needs you" });
     assert.equal(await page.locator("#journey [data-stage=sign-in][data-state=done]:visible").count(), 0);
     assert.equal(await page.locator("#connect:visible, #refresh:visible, #retry-login:visible").count(), 0);
     assert.deepEqual(await page.locator(".connection-card button.primary:visible").allTextContents(), ["Sign in"]);
@@ -3004,10 +3856,10 @@ export const scenarios = [
     expect: async page => {
       assert.equal(await page.locator("#connected-panel").isVisible(), true);
       assert.equal(await page.locator("#sign-in-again").isVisible(), observed === "sign-in-required");
-      const pill = observed === "sign-in-required" ? "Sign in required" : observed === "refusal" ? "Can't connect" : ["connected", "removed on this computer"].includes(observed) ? "Connected" : "Starting";
+      const pill = observed === "sign-in-required" || observed === "refusal" ? "Needs you" : ["connected", "removed on this computer"].includes(observed) ? "Working" : "Reconnecting";
       assert.equal(await page.locator("#sidebar-status-word").textContent(), pill);
-      assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), pill === "Connected" ? "ok" : pill === "Starting" ? "waiting" : "problem");
-      assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: pill === "Connected", label: pill });
+      assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), pill === "Working" ? "ok" : pill === "Reconnecting" ? "waiting" : "problem");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: pill === "Working", label: pill });
       if (observed === "refusal") {
         assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
       }
@@ -3059,13 +3911,16 @@ export const scenarios = [
       };
       state.holdSelectionStatus = true;
     });
-    page.once("dialog", dialog => dialog.accept());
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
     await page.getByRole("button", { name: "Remove Acme team", exact: true }).click();
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
     await page.waitForFunction(() => window.__renderState.removeReplySent);
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   }, expect: async page => {
     const row = page.getByTestId("connected-space-row");
-    assert.equal(await row.locator(".space-state").textContent(), "Connected");
+    assert.equal(await row.locator(".space-state").textContent(), "Connected to this space.");
     assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
     assert.equal(await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).isVisible(), true);
     await page.waitForFunction(() => typeof window.__releaseSelectionStatus === "function");
@@ -3082,7 +3937,7 @@ export const scenarios = [
     } else {
       assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
       if (outcome === "connected") {
-        assert.equal(await row.locator(".space-state").textContent(), "Connected");
+        assert.equal(await row.locator(".space-state").textContent(), "Connected to this space.");
         assert.equal(await row.getByRole("button", { name: "Remove Acme team", exact: true }).isEnabled(), true);
       } else {
         assert.equal(await row.locator(".space-state").textContent(), "Couldn't remove this space from this computer.");
@@ -3121,7 +3976,7 @@ export const scenarios = [
       delete recovered.custodyRecovery; delete recovered.lastRefusal; recovered.observed = "connected";
       window.__pushStatus();
     });
-    await row.getByText("Connected", { exact: true }).waitFor();
+    await row.getByText("Connected to this space.", { exact: true }).waitFor();
     assert.equal(await move.count(), 0);
   } },
   ...[
@@ -3133,7 +3988,7 @@ export const scenarios = [
     ["credential-expired", "Credential expired"],
     ["not-signed-in", "Not signed in"],
   ].map(([observed, label]) => ({ name: `settled-space-${observed}`, state: { installed: true, signedIn: true, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed }] } }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
     assert.equal(await page.locator("#connection-description").textContent(), "Each space below shows what happened.");
     const row = page.locator('[data-testid="connected-space-row"]');
@@ -3150,7 +4005,7 @@ export const scenarios = [
     assert.deepEqual(await row.locator("button").allTextContents(), ["Check again", "Remove"]);
     assert.match(await row.locator(".space-state").textContent(), /Couldn't remove this space from this computer/);
     assert.equal(await page.locator("#other-spaces").isVisible(), false);
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
     await page.locator("#connection-status").click();
     assert.equal(await page.evaluate(() => document.activeElement?.dataset.space), "acme-team");
@@ -3165,7 +4020,7 @@ export const scenarios = [
     assert.deepEqual(await row.locator("button").allTextContents(), ["Move to this account", "Remove"]);
     assert.match(await row.locator(".space-state").textContent(), /another sign-in on this computer/);
     assert.equal(await page.locator("#other-spaces").isVisible(), false);
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
   } },
   // Once the refusal is gone, the same row leaves the main list and opens from Other spaces.
   { name: "removed-refusal-clears", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
@@ -3174,7 +4029,7 @@ export const scenarios = [
     const row = page.locator('[data-testid="connected-space-row"]');
     assert.equal(await row.count(), 1);
     assert.deepEqual(await row.locator("button").allTextContents(), ["Check again", "Remove"]);
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     await page.evaluate(() => {
       const row = window.__renderState.account.spaces.find(item => item.space === "acme-team");
       delete row.lastRefusal;
@@ -3187,24 +4042,24 @@ export const scenarios = [
     const removed = page.locator('[data-testid="other-space-row"]');
     assert.equal(await removed.locator("strong").textContent(), "Acme team");
     assert.equal(await removed.locator("button").textContent(), "Add");
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
     assert.equal(await page.locator("#connection-title").textContent(), "No space is using this computer");
   } },
-  ...[["offline", "Offline", "No internet connection"], ["unreachable", "Can't connect", "Can't reach your space"]].map(([observed, word, title]) => ({
+  ...[["offline", "Reconnecting", "No internet connection"], ["unreachable", "Reconnecting", "Can't reach your space"]].map(([observed, word, title]) => ({
     name: `account-network-${observed}`,
     state: { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed }] } },
     expect: async page => {
       assert.equal(await page.locator("#connection-title").textContent(), title);
       assert.equal(await page.locator("#sidebar-status-word").textContent(), word);
-      assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
+      assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "waiting");
       assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: word });
     },
   })),
   ...[
-    ["disk-full", { ...connectedApps, statusFields: { diskFull: true } }, "Disk full", "Your disk is full", "problem", "Check again"],
-    ["explicit-stop", { installed: true, serviceStopped: true, explicitStop: true }, "Service stopped", "The background service is stopped", "problem", "Start service"],
-    ["updating", { ...connectedApps, statusFields: { generation: { state: "starting" } } }, "Updating", "Cotal is updating", "waiting"],
-    ["repair", { ...accountOnly }, "Repair needed", "This computer needs a repair", "problem"],
+    ["disk-full", { ...connectedApps, statusFields: { diskFull: true } }, "Needs you", "Your disk is full", "problem", "Check again"],
+    ["explicit-stop", { installed: true, serviceStopped: true, explicitStop: true }, "Needs you", "The background service is stopped", "problem", "Start service"],
+    ["updating", { ...connectedApps, statusFields: { generation: { state: "starting" } } }, "Working", "Cotal is updating", "ok"],
+    ["repair", { ...accountOnly }, "Needs you", "This computer needs a repair", "problem"],
   ].map(([name, state, word, title, tone, action]) => ({
     name: `sidebar-status-${name}`, state,
     ...(name === "repair" ? { act: async page => {
@@ -3218,31 +4073,36 @@ export const scenarios = [
       assert.equal(await page.locator("#connection-title").textContent(), title);
       assert.equal(await page.locator("#sidebar-status-word").textContent(), word);
       assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), tone);
-      assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: word });
+      assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: word === "Working", label: word });
       if (action) assert.equal(await page.locator("#recover:visible").textContent(), action);
       if (name === "disk-full") {
         const requests = await page.evaluate(() => window.__renderState.statusRequests);
         await page.evaluate(() => { window.__renderState.statusFields.diskFull = false; });
         await page.click("#recover");
-        await page.waitForFunction(before => window.__renderState.statusRequests > before && document.querySelector("#sidebar-status-word").textContent === "Connected", requests, { timeout: 5000 });
+        await page.waitForFunction(before => window.__renderState.statusRequests > before && document.querySelector("#sidebar-status-word").textContent === "Working", requests, { timeout: 5000 });
       }
       if (name === "explicit-stop") {
         await page.click("#recover");
-        await page.waitForFunction(() => window.__renderState.statusRequests > 0 && document.querySelector("#sidebar-status-word").textContent !== "Service stopped");
+        // The service starts and answers; this stub has no account and no Manager, so the window is still at its welcome step, and its
+        // title is the step's. The word beside it is the computer's: not set up is Needs you.
+        await page.waitForFunction(() => window.__renderState.statusRequests > 0 && document.querySelector("#connection-title").textContent !== "The background service is stopped");
+        assert.equal(await page.locator("#connection-title").textContent(), "Welcome to Cotal");
+        assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
+        assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
         assert.deepEqual(await page.evaluate(() => window.__renderState.startRequests), [{ op: "start" }]);
         assert.equal(await page.evaluate(() => window.__renderState.installRequests ?? 0), 0);
       }
     },
   })),
   { name: "loading", state: { loading: true }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Starting");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
     assert.equal(await page.locator("#loading-icon .icon-spinner").count(), 1);
     assert.ok(await page.locator(".connection-card").evaluate(el => el.getBoundingClientRect().height) < 100);
   } },
   ...[
-    ["disk-full", { diskFull: true }, "Disk full", "Your disk is full", "Free up space on this computer. Cotal continues by itself once there is room."],
-    ["updating", { generation: { installed: "0.157.0", running: "0.156.0", waiting: "preparing" } }, "Updating", "Cotal is updating", "It finishes by itself. Agents keep running."],
-    ["repair", { recovery: { code: "DAEMON_LOST" } }, "Repair needed", "This computer needs a repair", "Repair it to use it from your spaces again."],
+    ["disk-full", { diskFull: true }, "Needs you", "Your disk is full", "Free up space on this computer. Cotal continues by itself once there is room."],
+    ["updating", { generation: { installed: "0.157.0", running: "0.156.0", waiting: "preparing" } }, "Working", "Cotal is updating", "Your agents keep running."],
+    ["repair", { recovery: { code: "DAEMON_LOST" } }, "Needs you", "This computer needs a repair", "Repair it to use it from your spaces again."],
   ].map(([name, extra, word, title, description]) => ({
     name: `surface-${name}`,
     state: { installed: true, signedIn: true, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] }, ...extra },
@@ -3258,7 +4118,7 @@ export const scenarios = [
       }
       // The word comes from the field. Dropping it returns the computer to Connected.
       await page.evaluate(key => { delete window.__renderState[key]; window.__pushStatus(); }, Object.keys(extra)[0]);
-      await page.waitForFunction(expected => document.querySelector("#sidebar-status-word").textContent === expected, "Connected");
+      await page.waitForFunction(expected => document.querySelector("#sidebar-status-word").textContent === expected, "Working");
     },
   })),
   { name: "service-stop-confirmation", state: { installed: true, connected: true, signedIn: true, confirmNames: ["alpha", "beta"] }, act: async page => {
@@ -3278,7 +4138,8 @@ export const scenarios = [
     const names = page.locator("#service-confirm-agents li");
     const requests = () => page.evaluate(() => window.__renderState.powerRequests);
     assert.equal(await confirmation.getByRole("heading", { name: "Stop the background service?", exact: true }).count(), 1);
-    assert.equal(await confirmation.locator("p").textContent(), "Stopping the background service stops these agents:");
+    assert.equal(await confirmation.locator("p").textContent(), "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:");
+    assert.match(await page.locator("#service-confirm-title").getAttribute("aria-describedby") ?? "", /\bservice-confirm-copy\b/, "the focused heading points at its warning");
     assert.deepEqual(await confirmation.getByRole("button").allTextContents(), ["Stop", "Cancel"]);
     assert.deepEqual(await names.allTextContents(), ["alpha", "beta"]);
     const initial = { op: "stop" };
@@ -3385,7 +4246,7 @@ export const scenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
     if (!["stopped", "unreadable"].includes(outcome)) {
       assert.equal(await page.locator("#settings-panel").isVisible(), true);
-      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
       const summary = page.locator("#service-stop-refusal");
       assert.equal(await summary.getByText("The background service is still running. It wasn't stopped.", { exact: true }).count(), 1);
       assert.deepEqual(await page.locator("#service-controls").getByRole("button").allTextContents(), ["Stop again"]);
@@ -3472,7 +4333,8 @@ export const scenarios = [
     await page.click("#restart-service");
     const ask = page.locator("#service-manage-confirmation");
     assert.equal(await ask.getByRole("heading", { name: "Restart the background service?", exact: true }).count(), 1);
-    assert.equal(await ask.locator("#service-manage-copy").textContent(), "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:");
+    assert.equal(await ask.locator("#service-manage-copy").textContent(), "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:");
+    assert.match(await page.locator("#service-manage-title").getAttribute("aria-describedby") ?? "", /\bservice-manage-copy\b/, "the focused heading points at its warning");
     assert.deepEqual(await ask.locator("li").allTextContents(), ["alpha in Acme", "Acme's agent host"]);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Restart", "Cancel"]);
     await page.click("#service-manage-cancel");
@@ -3593,7 +4455,7 @@ export const scenarios = [
     assert.equal(await ask.locator("li").count(), 0);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Remove", "Cancel"]);
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed. Agents won't run on this computer until you set it up again.");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed.");
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "remove-service")), [{ op: "remove-service", confirm: true, agents: [] }]);
     await page.getByRole("button", { name: "Set up again", exact: true }).waitFor();
@@ -3607,14 +4469,14 @@ export const scenarios = [
   } },
   { name: "service-remove-not-set-up", state: { installed: true, connected: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] } }, act: async page => {
     await page.click("#view-settings");
-    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Connected");
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working");
     await page.click("#remove-service");
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed. Agents won't run on this computer until you set it up again." && document.querySelector("#service-manage-action")?.disabled === false);
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is removed." && document.querySelector("#service-manage-action")?.disabled === false);
   }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up", "right after Remove the pill says Not set up");
-    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Starting");
-    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you", "right after Remove the pill needs the person");
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Working");
   } },
   { name: "service-portrait-absent", state: { installed: true, connected: true, signedIn: true, servicePortrait: { availability: "absent", version: null, kind: null, own: false, agents: [] } }, act: page => page.click("#view-settings"), expect: async page => {
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "No background service is set up.");
@@ -3815,34 +4677,34 @@ export const scenarios = [
     if (name === "takeover") assert.match(await page.locator("#repair-consent").textContent(), /moves it to this app/);
   } })),
   { name: "surface-service-stopped", state: { installed: true, signedIn: true, serviceStopped: true, stoppedByYou: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Service stopped");
-    assert.equal(await page.locator("#connection-description").textContent(), "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
+    assert.equal(await page.locator("#connection-description").textContent(), "Start it to manage agents on this computer.");
     assert.equal(await page.locator("#footer-note").isHidden(), true);
   } },
   // A daemon that answers is not an account. A Manager that is still starting stays Starting.
   { name: "surface-starting-manager", state: { installed: true, managers: [{ space: "acme-team", state: "starting", reason: "Synthetic Manager is still starting." }] }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Starting");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is starting");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "waiting");
-    assert.notEqual(await page.evaluate(() => window.__renderState.nativeConnection?.label), "Connected");
+    assert.notEqual(await page.evaluate(() => window.__renderState.nativeConnection?.label), "Working");
   } },
   // An intentional stop publishes its word and dot before any account frame exists.
   { name: "surface-stopped-no-account", state: { installed: true, serviceStopped: true, stoppedByYou: true }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Service stopped");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "The background service is stopped");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
-    assert.equal(await page.evaluate(() => window.__renderState.nativeConnection?.label), "Service stopped");
+    assert.equal(await page.evaluate(() => window.__renderState.nativeConnection?.label), "Needs you");
   } },
   // A sign-out frame follows an account. The window must not keep saying Connected from memory.
   { name: "surface-signed-out-after-account", state: { installed: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, act: async page => {
-    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Connected");
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working");
     await page.evaluate(() => { window.__renderState.signedOut = true; window.__pushStatus(); });
   }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is not set up");
   } },
   { name: "surface-not-set-up", state: { signedIn: true, installed: true, missingAfterSignIn: true, account: { mode: "account", hostSupport: "supported", spaces: [] } }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Not set up");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is not set up");
   } },
   // Every space refused. The names have different widths, and one label is a single token longer than the row.
@@ -3852,7 +4714,7 @@ export const scenarios = [
     { space: "long-space", label: `Organization / engineering / projects / 1 / ${"long-unbroken-label".repeat(5)}`, mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_long", kind: "team", role: "owner" },
   ], account: { mode: "account", hostSupport: "supported", spaces: ["cotal-cloud", "personal-space", "long-space"].map(space => ({ space, desired: true, observed: "connected", lastRefusal: "The local space connection is held by https://cloud.cotal.ai/api/auth." })) } }, expect: spacesCardGeometry },
   { name: "surface-both-refused", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected", lastRefusal: "This space is set up under another sign-in on this computer." })) } }, expect: async page => {
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
   } },
@@ -3874,19 +4736,21 @@ export const scenarios = [
   // Two launch-ready rows ask for a registration repair beside one that needs nothing: the sidebar word and the headline stay Connected, the description points at the rows.
   { name: "repair-rows-connected-two", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: ["acme-team", "research", "docs"].map(space => ({ space, desired: true, observed: "connected" })) }, statusFields: { serviceIdentityRepair: [{ space: "acme-team" }, { space: "research" }] } }, expect: async page => {
     await page.locator('[data-testid="connected-space-row"]').first().waitFor();
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "ok");
     assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected");
     assert.equal(await page.locator("#connection-description").textContent(), "2 spaces below need a repair.");
   } },
-  { name: "windows-deferred-space-restart", state: { platform: "win32", installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [
+  { name: "windows-deferred-space-reconnecting", state: { platform: "win32", installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "refused", lastRefusal: "The installed release takes effect the next time the background service starts.", windowsActivationDeferred: true },
   ] } }, expect: async page => {
     const row = page.locator('#connected-spaces [data-space="acme-team"]');
-    assert.match(await row.textContent(), /The installed release takes effect the next time the background service starts\./);
-    assert.equal(await row.locator("button").count(), 2);
+    assert.doesNotMatch(await row.textContent(), /takes effect|next time|wait/i);
+    assert.equal(await row.locator(".space-state").textContent(), "Cotal is updating this space. It connects again by itself.");
+    assert.equal(await row.locator(".space-word").textContent(), "Reconnecting");
+    assert.equal(await row.locator("button").count(), 1);
     assert.equal(await row.locator("button", { hasText: /^Remove$/ }).isVisible(), true);
-    assert.equal(await row.getByRole("button", { name: /Restart background service/ }).isVisible(), true);
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Reconnecting");
   } },
   { name: "welcome", state: {} },
   { name: "four-steps", state: {}, expect: async page => assert.equal(await page.locator('#connection-view #journey li').count(), 4) },
@@ -3979,7 +4843,7 @@ export const scenarios = [
     act: page => page.click("#recover"),
     expect: async page => {
       await page.waitForFunction(() => typeof window.__releaseStart === "function");
-      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Service stopped", "Start is not proof that the service is running");
+      assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you", "Start is not proof that the service is running");
       assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "start" }]);
       await page.evaluate(() => window.__releaseStart());
       await page.waitForFunction(() => document.querySelector("#recovery-panel")?.hidden === true);
@@ -3988,11 +4852,11 @@ export const scenarios = [
     } },
   { name: "service-start-from-stopped", state: { installed: true, serviceStopped: true, stoppedByYou: true, connected: true, signedIn: true, startStatusHold: true }, act: page => page.click("#recover"), expect: async page => {
     await page.waitForFunction(() => typeof window.__releaseStartStatus === "function");
-    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Service stopped");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Needs you");
     assert.equal(await page.locator("#footer-note").isHidden(), true);
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "start" }]);
     await page.evaluate(() => window.__releaseStartStatus());
-    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Connected");
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working");
     assert.equal(await page.locator("#service-start-result").isHidden(), true);
     assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1);
   } },
@@ -4022,7 +4886,7 @@ export const scenarios = [
     assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads), 1);
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "start" }]);
     if (outcome === "stopped" || outcome === "unknown") await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
-    if (outcome === "running") assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    if (outcome === "running") assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
     if (outcome === "unreadable") await page.getByRole("button", { name: "Repair", exact: true }).waitFor();
   } })),
   { name: "welcome-service-stopped", state: { serviceStopped: true }, expect: async page => {
@@ -4094,8 +4958,11 @@ export const scenarios = [
       assert.notEqual(await page.locator("#connection-description").textContent(), "Updating agent app connectors for acme-team");
       return;
     }
+    // A Manager still starting cannot stand behind "Your agents keep running.", so the per-step line takes its place under the title.
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Working");
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
     assert.equal(await page.locator("#connection-description").textContent(), "Updating agent app connectors for acme-team");
-    assert.equal(await page.locator("#connection-wait-time").isVisible(), true);
+    assert.equal(await page.locator("#connection-wait-time").isVisible(), false, "no timer while the word is Working");
     assert.equal(await page.getByRole("button", { name: "Repair", exact: true }).count(), 0);
     await page.evaluate(() => {
       window.__renderState.managers = [{ space: "acme-team", state: "refused", hostingIntent: true, startupFailure: "connector-generation-mismatch" }];
@@ -4150,8 +5017,8 @@ export const scenarios = [
   } },
   // The app was updated and the background service still runs the previous version while agents work.
   { name: "update-waits-for-agents", state: { installed: true, signedIn: true, connected: true, multiple: true, version: "0.155.0", serviceBehind: true, account: { mode: "account", hostSupport: "supported", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, { space: "research", desired: true, observed: "connected" }] }, agents: [{ space: "acme-team", state: "read", agents: [{ name: "acp_mx2ngejyr3", application: "claude-code", cwd: "/projects/cotal", startedAt: new Date(Date.now() - 600_000).toISOString(), state: "running" }, { name: "acp_uoeconhmic", application: "codex", cwd: "/projects/site", startedAt: new Date(Date.now() - 120_000).toISOString(), state: "running" }] }] }, expect: async page => {
-    await page.locator("#notice:not([hidden])").waitFor();
-    assert.equal(await page.locator("#notice").textContent(), "An update for the background service is waiting for 2 agents on this computer to finish: acp_mx2ngejyr3 (Claude Code) and acp_uoeconhmic (Codex). It installs by itself when they end.");
+    await page.locator("#agent-list .agent-row").first().waitFor();
+    assert.equal(await page.locator("#notice").isHidden(), true, "no sentence about waiting for agents");
     assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal was updated");
     assert.equal(await page.locator("#recovery-panel").isHidden(), true, "the window stays usable");
     assert.equal(await page.locator("#agent-list .agent-row").count(), 2, "the waiting agents are listed");
@@ -4162,10 +5029,12 @@ export const scenarios = [
     await page.waitForFunction(() => document.querySelector("#notice")?.hidden !== false && document.querySelector("#recovery-panel")?.hidden === true && document.querySelector("#connected-panel")?.hidden === false);
   } },
   // A refusal with several spaces listed keeps its explanation; the multi-space layout hides it only for the space list.
-  { name: "refusal-several-spaces-explained", state: { installed: true, signedIn: true, connected: true, multiple: true, version: "0.155.0", omitAgents: true, account: { mode: "account", hostSupport: "supported", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, { space: "research", desired: true, observed: "connected" }] } }, expect: async page => {
-    await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "Cotal was updated");
-    assert.ok(await page.evaluate(() => document.querySelectorAll("#connected-spaces li").length) >= 2, "both spaces are listed behind the refusal");
-    assert.equal(await page.locator("#connection-description").isVisible(), true, "the refusal explains itself");
+  { name: "refusal-several-spaces-explained", state: { installed: true, signedIn: true, connected: true, multiple: true, version: "0.155.0", omitAgents: true,
+    managers: ["acme-team", "research"].map((space, index) => ({ space, state: "answering", instanceId: `machine-${index + 1}`, connectors: [{ agent: "claude", state: "available" }] })), account: { mode: "account", hostSupport: "supported", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, { space: "research", desired: true, observed: "connected" }] } }, expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "Cotal is updating");
+    assert.ok(await page.evaluate(() => document.querySelectorAll("#connected-spaces li").length) >= 2, "both spaces are listed beside the update sentence");
+    assert.equal(await page.locator("#connection-description").textContent(), "Your agents keep running.");
+    assert.equal(await page.locator("#connection-description").isVisible(), true, "the sentence is shown");
     assert.equal(await page.locator("#connection-icon").count(), 0, "no separate pane status icon");
   } },
   { name: "no-spaces", state: { empty: true }, act: signIn },
@@ -4187,13 +5056,81 @@ export const scenarios = [
     await page.click("#refresh");
     await page.waitForFunction(() => document.querySelector("#connection-title").textContent === "This computer is connected");
   }, expect: async page => { assert.equal(await page.locator("#refresh").isVisible(), false); assert.equal(await page.locator("#dashboard").isVisible(), true); } },
+  // The window's own attempt to bring an older service onto its version, as it is today: it sends setup by itself only when it knows
+  // that no agent runs. A running agent or an unreadable agent list sends nothing.
+  ...[
+    ["busy", { agents: [runningWriter] }, false],
+    ["inventory-unknown", { agents: [{ space: "acme-team", state: "unreadable" }] }, false],
+    ["idle", { agents: [], serviceBehind: true }, true],
+  ].map(([name, extra, sends]) => ({ name: `older-service-automatic-attempt-${name}`, state: { ...stuckOlderService, ...extra },
+    expect: async page => {
+      if (sends) await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      else await page.waitForTimeout(3000);
+      const sent = await page.evaluate(() => ({ setups: (window.__renderState.setupRequests ?? []).length, restarts: (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length }));
+      assert.equal(sent.restarts, 0, "the window never sends a restart by itself");
+      if (sends) assert.ok(sent.setups >= 1, "with no agent running, the window sends setup by itself, as it does today");
+      else assert.equal(sent.setups, 0, `${name}: nothing is sent by itself`);
+    } })),
+  // After the app updated, the older service that never activates the installed version keeps running. With running agents the window
+  // shows the update's agents line, on Home and in Settings alike; with none, the window's own setup runs once, the service is still older
+  // after it, and Cotal checks it between attempts. A running agent that the window can read counts even when another space's agents cannot be read; the window's own restart still
+  // needs a known count of 0, so it sends nothing there. The app's version is the stub's, so the versions are the stub's pair; the unit
+  // cases in app-update.test.ts carry the reported 0.203.1 and 0.205.1.
+  ...[
+    ["agents-running", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] }] }, "Your agents keep running."],
+    // With none, the window's own setup goes; the stub accepts it and the service stays older, so through the interval the line
+    // says the service is being checked.
+    ["no-agents", { agents: [] }, "Checking the background service…", false, true],
+    ["agents-running-other-space-unreadable", { agents: [{ space: "acme-team", state: "read", agents: [runningWriter.agents[0], { ...runningWriter.agents[0], name: "reviewer", lifecycleUid: "lc-reviewer" }] },
+      { space: "other-team", state: "unreadable" }] }, "Your agents keep running.", true],
+  ].map(([name, extra, description, noSetup, ownSetup]) => ({ name: `older-service-after-update-${name}`, state: { ...stuckOlderService, ...extra,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Working", null, { timeout: 10_000 });
+    if (ownSetup) {
+      await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length >= 1, null, { timeout: 10_000 });
+      await page.waitForFunction(text => document.querySelector("#connection-description")?.textContent === text, description, { timeout: 10_000 });
+    }
+    assert.equal(await page.locator("#connection-title").textContent(), "Cotal is updating");
+    assert.equal(await page.locator("#connection-description").textContent(), description);
+    if (noSetup) {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "an unknown total sends no setup by itself");
+    }
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#settings-update-summary").textContent(), description, "Settings says what Home says");
+  } })),
+  // With no running agent known, the card's button sends setup, as it does today; the review is only for running agents. The agent list
+  // is unreadable here, so the window's own attempt stays off (it needs a known count of 0) and the setup counted comes from the press.
+  // A known count of 0 takes the same branch of the button (stuckServiceWithAgents is false for 0 and for unknown), but there the
+  // window's own setup would race the press.
+  { name: "older-service-stuck-press-without-agents-sends-setup", state: { ...stuckOlderService, agents: [{ space: "acme-team", state: "unreadable" }],
+      servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] } },
+    act: async page => {
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length), 0, "nothing is sent before the press");
+      await page.click("#view-settings");
+      await page.waitForFunction(() => document.querySelector("#settings-service-fix")?.textContent === "Restart background service", null, { timeout: 10_000 });
+      await page.click("#settings-service-fix");
+    },
+    expect: async page => {
+      await page.waitForFunction(() => (window.__renderState.setupRequests ?? []).length > 0, null, { timeout: 10_000 });
+      assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false, "no review without a running agent");
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "restart").length), 0, "no restart request");
+    } },
   { name: "version-mismatch", state: { installed: true, signedIn: true, version: "old" }, expect: async page => {
+    // The app is newer than the running service and no space is confirmed here. The word follows the spaces, so the main screen
+    // does not say Cotal is updating or that agents keep running, and it offers no button; the card is in Settings.
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Working");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal is updating");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "Cotal was updated");
+    assert.notEqual(await page.locator("#connection-description").textContent(), "Your agents keep running.");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no card and no button on the main screen");
+    await page.click("#view-settings");
     // The approved words: what happened, what the button does, and that agents are never stopped.
-    assert.equal(await page.locator("#connection-title").textContent(), "Cotal was updated");
-    assert.equal(await page.locator("#connection-description").textContent(), "Restart the background service to finish the update. If agents are running, the restart waits until they finish, then happens by itself.");
-    assert.equal(await page.locator("#recover").textContent(), "Restart background service");
-    assert.match(await page.locator("#refusal-detail").textContent(), /App version 0\.156\.0 · background service old\./);
-    assert.ok(!(await page.locator(".connection-card").textContent()).includes("connection needs"), "the internal word is gone");
+    assert.match(await page.locator("#settings-service-copy").textContent(), /Cotal was updated/);
+    assert.match(await page.locator("#settings-service-copy").textContent(), /Restart the background service to finish the update\./);
+    assert.equal(await page.locator("#settings-service-fix").textContent(), "Restart background service");
+    assert.ok(!(await page.locator("#settings-panel").textContent()).includes("connection needs"), "the internal word is gone");
   } },
   { name: "progress-done", state: { connecting: true }, prepare: connect, act: async page => {
     const row = page.getByTestId("progress-3");
@@ -4302,7 +5239,13 @@ export const scenarios = [
     assert.equal(await page.locator("#repair-progress").getAttribute("data-action-progress"), "", "the repair line carries the progress");
     await page.evaluate(() => window.__finishRepairPlan());
   } },
-  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: page => page.click("#connected-spaces button"), expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
+  { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: async page => {
+    const dialogs = [];
+    page.on("dialog", dialog => { dialogs.push(dialog.type()); return dialog.dismiss(); });
+    await page.click("#connected-spaces button");
+    await page.locator(".remove-confirmation").getByRole("button", { name: "Remove", exact: true }).click();
+    assert.deepEqual(dialogs, [], "Remove asks in the window, never with a script dialog");
+  }, expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },
   { name: "audit-service-install", state: { installWait: true }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Preparing your sign-in"); assert.equal(await page.getByRole("status").filter({ hasText: /^Preparing the background service…$/ }).count(), 1); } },
@@ -4356,6 +5299,430 @@ export const scenarios = [
     await page.evaluate(() => window.__emitTauri("desktop-shown", null));
     assert.equal(await page.evaluate(() => window.__renderState.statusRequests), afterStart, "status-watch stays open across hide, tray open, and show without polling status");
   } },
+  // After an update the window starts five requests at once against four slots. The app holds the fifth until one finishes: no card, no word, and it resolves.
+  // This is a guard, not the proof of the fix: the stub only delays the answer in the page, so it passes without the Rust change.
+  // The proof is the request_slots tests in desktop/src-tauri/src/request_slots.rs, which were red before the fix.
+  { name: "start-up-request-waits-for-a-slot", state: { installed: true, signedIn: true, connected: true, slotWait: "spaces",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true } }, expect: async page => {
+    await page.waitForFunction(() => window.__renderState.slotWaiting === true);
+    assert.notEqual(await page.locator("#connection-title").textContent(), "That didn't finish", "no card while the request waits");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no Try again card while it waits");
+    assert.equal(await page.locator("#details").isHidden(), true, "no Details while it waits");
+    await page.evaluate(() => window.__releaseSlot());
+    await page.waitForFunction(() => window.__renderState.slotResolved === true && typeof window.__pushStatus === "function" && !document.querySelector(".app").classList.contains("loading"));
+    await page.evaluate(() => window.__pushStatus());
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator("#space option[value='acme-team']").count(), 1, "the held request resolved and filled the space list");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "That didn't finish");
+    assert.equal(await page.locator("#recovery-panel").isHidden(), true, "no Try again card");
+    assert.equal(await page.locator("#details").isHidden(), true, "no Details");
+    assert.doesNotMatch((await page.locator("#refusal-detail").textContent()) ?? "", /Too many app requests/);
+  } },
+  // A Stop or Restart confirmation opens where it can be read and answered. A list that fits the window opens with its
+  // heading, sentence, first and last names and both buttons in view, before any key is pressed. A list taller than the
+  // window opens with its heading, sentence and first name in view, and Tab then shows each button in turn. Every check
+  // measures against the window and each clipping ancestor, before anything a click would scroll.
+  ...["stop", "restart"].flatMap(op => [["one-agent", 1], ["mixed", 2], ["24", 24], ["50", 50]].map(([shape, count]) => {
+    const lines = Array.from({ length: count }, (_, index) => shape === "mixed" && index === 1
+      ? { id: "host:acme", label: "Acme's agent host", kind: "host" }
+      : { id: `agent:acme:a${index + 1}`, label: `agent ${index + 1} in Acme`, kind: "agent" });
+    const parts = op === "stop"
+      ? { open: "#stop-service", panel: "#service-confirmation", title: "#service-confirm-title", copy: "#service-confirm-copy", names: "#service-confirm-agents li", confirm: "#service-confirm", cancel: "#service-cancel" }
+      : { open: "#restart-service", panel: "#service-manage-confirmation", title: "#service-manage-title", copy: "#service-manage-copy", names: "#service-manage-agents li", confirm: "#service-manage-confirm", cancel: "#service-manage-cancel" };
+    const tall = count === 50;
+    return { name: `service-${op}-confirmation-in-view-${shape}`, state: { installed: true, connected: true, signedIn: true,
+      ...(op === "stop" ? { confirmLines: lines } : { servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: lines.map(line => line.label), lines } }) }, act: async page => {
+      await page.click("#view-settings");
+      await page.click(parts.open);
+      await page.locator(parts.panel).waitFor();
+      await page.waitForTimeout(120);
+    }, expect: async page => {
+      /** Whether an element shows in full: its box cut by the window and by every ancestor that clips. */
+      const shown = (selector, nth = 0) => page.evaluate(([selector, nth]) => {
+        const element = document.querySelectorAll(selector)[nth < 0 ? document.querySelectorAll(selector).length + nth : nth];
+        const box = element.getBoundingClientRect();
+        let top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight), left = Math.max(box.left, 0), right = Math.min(box.right, window.innerWidth);
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (!/(auto|scroll|hidden|clip)/.test(style.overflowY + style.overflowX)) continue;
+          const clip = node.getBoundingClientRect();
+          top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom); left = Math.max(left, clip.left); right = Math.min(right, clip.right);
+        }
+        return box.height > 0 && bottom - top >= box.height - 0.5 && right - left >= box.width - 0.5;
+      }, [selector, nth]);
+      /** The confirmation's own height against the height its scrolling ancestor, or the window, can show. */
+      const room = await page.evaluate(selector => {
+        const panel = document.querySelector(selector);
+        let scroller = panel.parentElement;
+        while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+        const view = scroller ? Math.min(scroller.getBoundingClientRect().bottom, window.innerHeight) - Math.max(scroller.getBoundingClientRect().top, 0) : window.innerHeight;
+        return { panel: panel.getBoundingClientRect().height, view };
+      }, parts.panel);
+      const focused = selector => page.evaluate(selector => document.activeElement === document.querySelector(selector), selector);
+      const mutations = () => page.evaluate(() => [...(window.__renderState.powerRequests ?? []), ...(window.__renderState.serviceRequests ?? [])]
+        .filter(request => request.confirm === true || (request.op !== "service" && request.op !== "stop" && request.op !== "restart")));
+      if (tall) assert.ok(room.panel > room.view, `the 50-entry question is taller than the room it has (${room.panel} > ${room.view})`);
+      else assert.ok(room.panel <= room.view, `the question fits the room it has (${room.panel} <= ${room.view})`);
+      assert.equal(await focused(parts.title), true, "the heading has focus");
+      assert.equal(await shown(parts.title), true, "the heading is in view on opening");
+      assert.equal(await shown(parts.copy), true, "its sentence is in view on opening");
+      assert.equal(await shown(parts.names, 0), true, "the first name is in view on opening");
+      if (!tall) {
+        assert.equal(await shown(parts.names, -1), true, "the last name is in view on opening");
+        assert.equal(await shown(parts.confirm), true, `${op === "stop" ? "Stop" : "Restart"} is in view on opening`);
+        assert.equal(await shown(parts.cancel), true, "Cancel is in view on opening");
+      } else {
+        await page.keyboard.press("Tab");
+        assert.equal(await focused(parts.confirm), true, `the first Tab reaches ${op === "stop" ? "Stop" : "Restart"}`);
+        await page.waitForTimeout(120);
+        assert.equal(await shown(parts.confirm), true, `${op === "stop" ? "Stop" : "Restart"} is in view once it has focus`);
+        await page.keyboard.press("Tab");
+        assert.equal(await focused(parts.cancel), true, "the second Tab reaches Cancel");
+        await page.waitForTimeout(120);
+        assert.equal(await shown(parts.cancel), true, "Cancel is in view once it has focus");
+      }
+      assert.deepEqual(await mutations(), [], "nothing is confirmed or changed while the question is read");
+      await page.locator(parts.cancel).press("Enter");
+      await page.locator(parts.panel).waitFor({ state: "hidden" });
+      assert.deepEqual(await mutations(), [], "Cancel confirms nothing");
+    } };
+  })),
+  // Fix in Connection after another copy takes over the background service: the press checks, once, which copy runs it and
+  // lands on Home with the answer, and nothing else runs. Nine starts (the six installs that hand the service over, another
+  // copy at startup, a command-line copy learned on focus, and one that has gone back to this copy by the press), each pressed
+  // from the list and from the app's detail.
+  ...[
+    ...["claude", "codex", "opencode", "pi", "jcode", "hermes"].map(name => [`install-${name}`, { agentApps: noApps, ownerChangesOnInstall: true }, name, true]),
+    ["startup-app", { agentApps: noApps, appManagement: "other-copy", serviceOwner: { kind: "app" } }, "claude", true],
+    ["focus-cli", { agentApps: noApps, laterOwner: "cli" }, "claude", true],
+    ["back-to-service", { agentApps: noApps, laterOwner: "cli", backToService: true }, "claude", false],
+  ].flatMap(([start, extra, name, other]) => [false, true].map(onDetail => ({ name: `agent-apps-fix-connection-checks-owner-${start}-${onDetail ? "detail" : "list"}`,
+    state: { ...connectedApps, platform: "darwin", ...extra }, act: async page => {
+      await openApps(page);
+      if (start.startsWith("install-")) {
+        await appButton(page, `Install: ${{ claude: "Claude Code", codex: "Codex", opencode: "OpenCode", pi: "pi", jcode: "Jcode", hermes: "Hermes" }[name]}`).click();
+        await page.locator("#apps-owner.warning").waitFor();
+      }
+      if (extra.laterOwner) {
+        await page.evaluate(kind => { window.__renderState.appManagement = "other-copy"; window.__renderState.serviceOwner = { kind }; }, extra.laterOwner);
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await page.locator("#apps-owner.warning").waitFor();
+      }
+      if (onDetail) await page.locator(`#app-list [data-app="${name}"] .app-open`).click();
+      if (extra.backToService) await page.evaluate(() => { window.__renderState.appManagement = "service"; delete window.__renderState.serviceOwner; });
+    }, expect: async page => {
+      const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, ops: (window.__renderState.daemonOps ?? []).length }));
+      await page.locator("#apps-fix-connection").click();
+      await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), before.reads, PRESS_READ);
+      assert.equal(await page.getByRole("tab", { name: "Home" }).getAttribute("aria-selected"), "true", "Home is selected");
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "connection-title", "the heading has focus");
+      if (other) {
+        assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service");
+        assert.equal(await page.locator("#recover").textContent(), "Repair");
+        assert.equal(await page.locator("#recover").isEnabled(), true);
+      } else {
+        assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected");
+        assert.equal(await page.locator("#recovery-panel #recover").isVisible(), false, "no Repair");
+      }
+      const ops = await page.evaluate(n => (window.__renderState.daemonOps ?? []).slice(n), before.ops);
+      assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - before.reads, 1, "one ownership read");
+      const forbidden = ["agent-apps", "agent-app-install", "agent-app-sign-in", "repair-plan", "repair-apply", "setup", "install", "login", "restart", "stop", "start", "service-disconnect"];
+      assert.deepEqual(ops.filter(op => forbidden.includes(op)), [], "no inventory read, install, sign-in, plan, apply, setup, restart, stop or disconnect");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.openedUrls ?? []), [], "no page opens");
+    } }))),
+
+  // Remove the background service opens its question with the heading, its sentence, every listed name and both buttons in
+  // view, as Restart and Stop do, whether the service runs or is stopped and whatever the list; and again when a changed
+  // list asks once more. Measured against the window and every clipping ancestor before any scrolling click. Cancel and
+  // the question's approval ids are unchanged.
+  ...["running", "stopped"].flatMap(availability => [0, 1, 2].map(count => {
+    const names = Array.from({ length: count }, (_, index) => `agent ${index + 1} in Acme`);
+    return { name: `service-remove-confirmation-in-view-${availability}-${count}`, state: { installed: true, connected: true, signedIn: true,
+      ...(availability === "stopped" ? { serviceStopped: true } : {}),
+      servicePortrait: { availability, version: "0.185.3", kind: "app", own: true, agents: names } }, act: async page => {
+      await page.click("#view-settings");
+      await page.click("#remove-service");
+      await page.locator("#service-manage-confirmation").waitFor();
+      await page.waitForTimeout(120);
+    }, expect: async page => {
+      await expectRemoveInView(page, count);
+      const before = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service").length);
+      await page.locator("#service-manage-cancel").press("Enter");
+      await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service").length), before, "Cancel sends nothing");
+    } };
+  })),
+  // A tall list: 24 names fit the room, so the whole question shows on opening; a review that changes from 50 names to 24
+  // shows the whole question again. Measured on opening, before any key, after a real pointer press.
+  { name: "service-remove-confirmation-in-view-24", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: Array.from({ length: 24 }, (_, index) => `agent ${index + 1} in Acme`) } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 24);
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-confirm", "the first Tab reaches Remove");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-cancel", "the second Tab reaches Cancel");
+  } },
+  // These two re-ask cases press the old question's Remove to send the changed answer, and that click already scrolls the
+  // panel into view before the question is asked again. They are controls that must stay in view, not coverage of the
+  // re-ask's own reveal. On main, changed-list passes at both widths, and 50-to-24 passes at 880 but fails at 560; both
+  // passes come from that scroll.
+  { name: "service-remove-confirmation-in-view-50-to-24", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: Array.from({ length: 50 }, (_, index) => `agent ${index + 1} in Acme`) } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: window.__renderState.servicePortrait.agents.slice(0, 24) }; });
+    await page.locator("#service-manage-confirm").click();
+    await page.waitForFunction(() => document.querySelectorAll("#service-manage-agents li").length === 24);
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 24);
+    const confirmed = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents.length));
+    assert.deepEqual(confirmed, [50], "only the 50-name list was confirmed");
+  } },
+  // The list grows from one name to 24 between the question and the answer, and the answer is given from the keyboard, so
+  // nothing scrolls the panel before the re-ask: the re-asked question must come into view on its own.
+  { name: "service-remove-confirmation-in-view-1-to-24", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: Array.from({ length: 24 }, (_, index) => `agent ${index + 1} in Acme`) }; });
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "service-manage-confirm", "Tab reaches Remove");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelectorAll("#service-manage-agents li").length === 24);
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 24);
+    const removals = () => page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents));
+    assert.deepEqual(await removals(), [["agent 1 in Acme"]], "only the one-name list was confirmed");
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.deepEqual(await removals(), [["agent 1 in Acme"]], "Cancel sends no second removal");
+  } },
+  { name: "service-remove-confirmation-in-view-changed-list", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    // The list changes before the answer: the service asks again with two names.
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: ["agent 1 in Acme", "agent 2 in Acme"] }; });
+    await page.locator("#service-manage-confirm").click();
+    await page.locator("#service-manage-agents li").nth(1).waitFor();
+    await page.waitForTimeout(120);
+  }, expect: async page => {
+    await expectRemoveInView(page, 2);
+    const confirmed = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents));
+    assert.deepEqual(confirmed, [["agent 1 in Acme"]], "only the first list was confirmed");
+  } },
+
+  // Cancel returns focus to the button that asked the question: Remove's Cancel lands on Remove, and Enter then does not
+  // open Restart. Running and stopped, 0 and 1 names, by Enter and by pointer, and after a changed list asks again.
+  // Cancel sends nothing and leaves the approval ids alone.
+  ...["running", "stopped"].flatMap(availability => [0, 1].flatMap(count => ["enter", "pointer"].map(how => ({
+    name: `service-remove-cancel-returns-to-remove-${availability}-${count}-${how}`, state: { installed: true, connected: true, signedIn: true,
+      ...(availability === "stopped" ? { serviceStopped: true } : {}),
+      servicePortrait: { availability, version: "0.185.3", kind: "app", own: true, agents: Array.from({ length: count }, (_, index) => `agent ${index + 1} in Acme`) } }, act: async page => {
+      await page.click("#view-settings");
+      await page.click("#remove-service");
+      await page.locator("#service-manage-confirmation").waitFor();
+    }, expect: async page => {
+      const before = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op !== "service").length);
+      if (how === "enter") await page.locator("#service-manage-cancel").press("Enter");
+      else await page.locator("#service-manage-cancel").click();
+      await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => document.activeElement?.id), "remove-service", "focus returns to Remove");
+      await page.keyboard.press("Enter");
+      await page.locator("#service-manage-confirmation").waitFor();
+      assert.equal(await page.locator("#service-manage-title").textContent(), "Remove the background service?", "Enter asks Remove again, not Restart");
+      assert.equal(await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op !== "service").length), before, "Cancel and re-opening send nothing");
+    } })))),
+  { name: "service-remove-cancel-returns-to-remove-changed-list", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#remove-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+    await page.evaluate(() => { window.__renderState.servicePortrait = { ...window.__renderState.servicePortrait, agents: ["agent 1 in Acme", "agent 2 in Acme"] }; });
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    await page.locator("#service-manage-agents li").nth(1).waitFor();
+  }, expect: async page => {
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "remove-service", "focus returns to Remove after a changed list");
+    const confirmed = await page.evaluate(() => (window.__renderState.serviceRequests ?? []).filter(request => request.op === "remove-service" && request.confirm === true).map(request => request.agents));
+    assert.deepEqual(confirmed, [["agent 1 in Acme"]], "only the first list was confirmed, and Cancel sent nothing more");
+  } },
+  // Control: Restart's Cancel still returns to Restart.
+  { name: "service-restart-cancel-returns-to-restart", state: { installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: true, agents: ["agent 1 in Acme"] } }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#restart-service");
+    await page.locator("#service-manage-confirmation").waitFor();
+  }, expect: async page => {
+    await page.locator("#service-manage-cancel").press("Enter");
+    await page.locator("#service-manage-confirmation").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "restart-service", "focus returns to Restart");
+  } },
+  // The press's one ownership read is held: Home shows "Checking your connection…" once, with the heading focused and
+  // nothing else running; when the answer comes the line ends, and leaving for Settings meanwhile takes no focus back.
+  // Another copy, or this copy, lands as before; a rejected or unreadable answer on a Home that was healthy offers Repair,
+  // and only pressing Repair asks for one plan and one more ownership read, applying nothing.
+  // Each runs at both widths, so the app owner's darwin-at-560 and win32-at-880 pairs are both covered.
+  ...["darwin", "win32"].flatMap(platform => ["other", "same", "rejected", "malformed"].flatMap(answer =>
+    ["enter", "pointer", "pointer-leave"].map(press => ({ name: `agent-apps-fix-connection-held-${platform}-${answer}-${press}`,
+      state: { ...connectedApps, platform, agentApps: noApps, ownerChangesOnInstall: true }, act: async page => {
+        await openApps(page);
+        await appButton(page, "Install: Claude Code").click();
+        await page.locator("#apps-owner.warning").waitFor();
+        await page.locator('#app-list [data-app="claude"] .app-open').click();
+        await page.evaluate(answer => {
+          const state = window.__renderState;
+          state.holdOwnership = true;
+          if (answer === "same") { state.appManagement = "service"; delete state.serviceOwner; }
+          if (answer === "rejected" || answer === "malformed") state.ownershipAnswer = answer;
+        }, answer);
+      }, expect: async page => {
+        const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, ops: (window.__renderState.daemonOps ?? []).length }));
+        if (press === "enter") { await page.locator("#apps-fix-connection").focus(); await page.keyboard.press("Enter"); }
+        else await page.locator("#apps-fix-connection").click();
+        await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads, before.reads, PRESS_READ);
+        assert.deepEqual(await page.locator("[data-action-progress]:visible").allTextContents(), ["Checking your connection…"], "one visible line while the answer is held");
+        assert.equal(await page.evaluate(() => document.activeElement?.id), "connection-title", "the heading has focus while held");
+        if (press === "pointer-leave") await page.click("#view-settings");
+        await page.evaluate(() => window.__releaseOwnership());
+        await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
+        if (press === "pointer-leave") {
+          assert.equal(await page.getByRole("tab", { name: "Settings" }).getAttribute("aria-selected"), "true", "the person stays where they went");
+          assert.notEqual(await page.evaluate(() => document.activeElement?.id), "connection-title", "no focus is taken back");
+          await page.click("#view-connection");
+        }
+        const title = await page.locator("#connection-title").textContent();
+        if (answer === "other") {
+          assert.equal(title, "Another copy of Cotal runs the background service");
+          assert.equal(await page.locator("#recover").textContent(), "Repair");
+        } else if (answer === "same") {
+          assert.equal(title, "This computer is connected");
+          assert.equal(await page.locator("#recovery-panel #recover").isVisible(), false);
+        } else {
+          assert.equal(title, "Cotal couldn’t check which copy runs the background service");
+          assert.equal(await page.locator("#connection-description").textContent(), "Repair checks the service and shows you what you can change.");
+          assert.equal(await page.locator("#recover").textContent(), "Repair");
+        }
+        const forbidden = ["agent-apps", "agent-app-install", "agent-app-sign-in", "repair-plan", "repair-apply", "setup", "install", "login", "restart", "stop", "start", "service-disconnect"];
+        assert.deepEqual((await page.evaluate(n => (window.__renderState.daemonOps ?? []).slice(n), before.ops)).filter(op => forbidden.includes(op)), [], "the press starts nothing else");
+        assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - before.reads, 1, "one ownership read");
+        if (answer === "rejected" || answer === "malformed") {
+          const pressed = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads, plans: window.__renderState.repairPlans ?? 0 }));
+          await page.evaluate(() => { delete window.__renderState.ownershipAnswer; });
+          await page.locator("#recover").click();
+          await page.waitForFunction(plans => (window.__renderState.repairPlans ?? 0) > plans, pressed.plans);
+          assert.equal(await page.evaluate(() => window.__renderState.repairPlans) - pressed.plans, 1, "Repair asks for one plan");
+          assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - pressed.reads, 1, "and one more ownership read");
+          assert.equal((await page.evaluate(() => window.__renderState.daemonOps ?? [])).filter(op => op === "repair-apply").length, 0, "nothing is applied");
+        }
+      } })))),
+
+  // Guards: an older service with another copy recorded first. Fix in Connection's ownership read only observes. When it
+  // finds this copy now runs the service, it does not start the update a settled answer would start, whether agents are
+  // idle, running or unreadable, and whether another copy is still recorded; nothing appears between the press and its answer.
+  ...["same", "other"].flatMap(owner => ["idle", "running", "unreadable"].map(agents => ({ name: `agent-apps-fix-connection-guard-${owner}-${agents}`,
+    state: { ...stuckOlderService, agentApps: noApps, appManagement: "other-copy", serviceOwner: { kind: "app" },
+      agents: [agents === "idle" ? { space: "acme-team", state: "read", agents: [] } : agents === "running" ? runningWriter : { space: "acme-team", state: "unreadable" }] },
+    act: async page => {
+      await openApps(page);
+      await page.locator("#apps-owner.warning").waitFor();
+      if (owner === "same") await page.evaluate(() => { window.__renderState.appManagement = "service"; delete window.__renderState.serviceOwner; });
+    }, expect: async page => {
+      const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length, ops: (window.__renderState.daemonOps ?? []).length }));
+      await page.locator("#apps-fix-connection").click();
+      await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), before.reads, PRESS_READ);
+      await page.waitForTimeout(3000);
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length) - before.setups, 0, "no setup after the press, whatever the answer");
+      assert.equal(await page.evaluate(() => window.__renderState.ownershipReads) - before.reads, 1, "one ownership read");
+      const forbidden = ["agent-apps", "repair-plan", "repair-apply", "setup", "install", "restart", "stop", "start"];
+      assert.deepEqual((await page.evaluate(n => (window.__renderState.daemonOps ?? []).slice(n), before.ops)).filter(op => forbidden.includes(op)), [], "the press starts nothing");
+      if (owner === "other") assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service");
+    } }))),
+
+  // After an unreadable or rejected check, a newer supported list brings back Install and retires only the app-specific
+  // unknown-owner prompt. A list that merely says another copy is no ownership evidence: Home keeps the unknown-owner card,
+  // not a confirmed owner. A list starts no ownership read or setup, and the check's stale answer, released only after the
+  // list, does not bring the app's advice back.
+  ...["rejected", "malformed"].flatMap(answer => ["supported", "list-says-other", "stale-after-list"].map(then => ({ name: `agent-apps-fix-connection-unknown-then-${then}-${answer}`,
+    state: { ...connectedApps, platform: "darwin", agentApps: noApps, ownerChangesOnInstall: true }, act: async page => {
+      await openApps(page);
+      await appButton(page, "Install: Claude Code").click();
+      await page.locator("#apps-owner.warning").waitFor();
+      await page.evaluate(answer => { window.__renderState.ownershipAnswer = answer; }, answer);
+      const reads = await page.evaluate(() => window.__renderState.ownershipReads ?? 0);
+      if (then === "stale-after-list") await page.evaluate(() => { window.__renderState.holdOwnership = true; });
+      await page.locator("#apps-fix-connection").click();
+      if (then === "stale-after-list") await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && typeof window.__releaseOwnership === "function", reads, PRESS_READ);
+      else await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
+    }, expect: async page => {
+      const unknownTitle = "Cotal couldn’t check which copy runs the background service";
+      if (then !== "stale-after-list") assert.equal(await page.locator("#connection-title").textContent(), unknownTitle, "the unreadable check is shown first");
+      else assert.equal(await page.evaluate(() => typeof window.__releaseOwnership), "function", "the press's ownership read is held before the list");
+      const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length }));
+      await page.evaluate(says => {
+        const state = window.__renderState;
+        if (says) { state.appManagement = "other-copy"; state.serviceOwner = { kind: "app" }; }
+        else { state.appManagement = "service"; delete state.serviceOwner; }
+        state.agentApps = state.agentApps.map(app => app.name === "claude" ? { ...app, state: "missing", missing: ["claude"] } : app);
+      }, then === "list-says-other");
+      await openApps(page);
+      await page.waitForFunction(says => says ? !!document.querySelector("#apps-owner.warning") : document.querySelector("#apps-owner").hidden, then === "list-says-other");
+      if (then === "stale-after-list") {
+        await page.evaluate(() => window.__releaseOwnership());
+        await page.waitForFunction(() => !document.querySelector("[data-action-progress]"));
+      }
+      await page.click("#view-connection");
+      const title = await page.locator("#connection-title").textContent();
+      if (then === "list-says-other") assert.equal(title, unknownTitle, "a list is no ownership evidence: the unknown-owner card stays");
+      else {
+        assert.notEqual(title, unknownTitle, "the supported list retired the app-specific unknown prompt");
+        assert.notEqual(title, "Another copy of Cotal runs the background service");
+        await openApps(page);
+        assert.equal(await appButton(page, "Install: Claude Code").isEnabled(), true, "Install is back");
+        assert.equal(await page.locator("#apps-owner").isHidden(), true, "no app-only advice comes back");
+      }
+      assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length) - before.setups, 0, "the list authorizes no setup");
+      assert.equal(await page.evaluate(() => window.__renderState.ownershipReads ?? 0) - before.reads, 0, "a list is not an ownership check");
+    } }))),
+
+  // Positive control: the press gets a real answer that another copy runs the service. A later supported list brings back
+  // Install, and the independently proved warning on Home stays.
+  { name: "agent-apps-fix-connection-proved-other-then-supported-list", state: { ...connectedApps, platform: "darwin", agentApps: noApps, ownerChangesOnInstall: true }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Install: Claude Code").click();
+    await page.locator("#apps-owner.warning").waitFor();
+    const reads = await page.evaluate(() => window.__renderState.ownershipReads ?? 0);
+    await page.locator("#apps-fix-connection").click();
+    await page.waitForFunction(reads => (window.__renderState.ownershipReads ?? 0) > reads && !document.querySelector("[data-action-progress]"), reads, PRESS_READ);
+  }, expect: async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service", "the press proved another copy");
+    const before = await page.evaluate(() => ({ reads: window.__renderState.ownershipReads ?? 0, setups: (window.__renderState.setupRequests ?? []).length }));
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      state.appManagement = "service";
+      state.agentApps = state.agentApps.map(app => app.name === "claude" ? { ...app, state: "missing", missing: ["claude"] } : app);
+    });
+    await openApps(page);
+    await page.waitForFunction(() => document.querySelector("#apps-owner").hidden);
+    assert.equal(await appButton(page, "Install: Claude Code").isEnabled(), true, "Install is back");
+    await page.click("#view-connection");
+    assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service", "the proved warning stays");
+    assert.equal(await page.evaluate(() => (window.__renderState.setupRequests ?? []).length) - before.setups, 0);
+    assert.equal(await page.evaluate(() => window.__renderState.ownershipReads ?? 0) - before.reads, 0, "a list is not an ownership check");
+  } },
+
 ];
 
 // Audit regressions use the same real UI entry points as the original fixtures.
@@ -4367,6 +5734,27 @@ const auditCase = (source, name, expect) => {
     await expect(page);
   } });
 };
+// "Show this space" highlights the row it names for about 1.5 s: the mark is gone afterwards, a second press restarts it, and
+// under reduced motion it shows and clears without any animation on the row.
+const highlightOf = page => page.evaluate(() => document.querySelector('#connected-spaces li[data-space="acme-team"]')?.hasAttribute("data-highlight") ?? null);
+for (const reduced of [false, true]) {
+  auditCase("settled-space-refused", `show-this-space-highlight${reduced ? "-reduced-motion" : ""}`, async page => {
+    if (reduced) await page.emulateMedia({ reducedMotion: "reduce" });
+    assert.equal(await highlightOf(page), false, "no highlight before the press");
+    await page.click("#open-row");
+    assert.equal(await highlightOf(page), true, "the row is highlighted in the same frame");
+    if (reduced) {
+      const moving = await page.evaluate(() => document.getAnimations({ subtree: true }).filter(a => a.effect?.target?.closest?.('#connected-spaces li[data-space="acme-team"]')).length);
+      assert.equal(moving, 0, "reduced motion: nothing animates on the row");
+    }
+    await page.waitForTimeout(1000);
+    await page.click("#open-row");
+    await page.waitForTimeout(900);
+    assert.equal(await highlightOf(page), true, "a second press restarted it: still shown 1.9 s after the first");
+    await page.waitForFunction(() => !document.querySelector('#connected-spaces li[data-space="acme-team"]').hasAttribute("data-highlight"), undefined, { timeout: 3000 });
+    assert.equal(await highlightOf(page), false, "the highlight is gone afterwards");
+  });
+}
 for (const source of ["settings-available", "settings-missing", "audit-pin-offer", "audit-pin-message"]) {
   auditCase(source, `audit-e1-${source}`, async page => {
     await page.locator("#release-notes").scrollIntoViewIfNeeded();
@@ -4425,5 +5813,119 @@ for (const outcome of ["success", "partial", "refusal", "unknown"]) {
     assert.match(copy, /Acme team:/, `E5: ${outcome} outcome names Acme team`);
     assert.match(copy, /Research:/, `E5: ${outcome} outcome names Research`);
     assert.doesNotMatch(copy, /(?:acme-team|research):/, `E5: ${outcome} outcome does not use raw slug labels`);
+  });
+}
+
+// An agent row whose agent goes missing and returns while the row's removal fade runs. A paused fade ends only when the cell finishes it.
+const returnState = { installed: true, signedIn: true, connected: true, agentTerminal: true, agents: [runningWriter] };
+const returnCounts = { omitted: "(could not read)", empty: "(0)", unreadable: "(could not read)" };
+const returnOps = ["agent-stop", "agent-terminal"];
+const rowsShown = page => page.locator("#agent-list .agent-row").count();
+const buttonsShown = page => page.locator("#agent-list button").count();
+const enabledShown = page => page.locator("#agent-list button:visible:enabled").count();
+const focusedId = page => page.evaluate(() => document.activeElement?.id);
+const countIs = (page, text) => page.waitForFunction(text => document.querySelector("#agents-heading .agent-count")?.textContent === text, text, PRESS_READ);
+const pushAgents = (page, kind) => page.evaluate(({ kind, row }) => {
+  const state = window.__renderState, agent = row.agents[0];
+  const marked = { ...agent, model: "pushed-model" };
+  state.omitAgents = kind === "omitted";
+  state.agents = { omitted: [], empty: [], unreadable: [{ space: row.space, state: "unreadable" }], present: [row],
+    marked: [{ ...row, agents: [marked] }], replaced: [{ ...row, agents: [{ ...marked, lifecycleUid: "lc-writer-2" }] }] }[kind];
+  window.__pushStatus();
+}, { kind, row: runningWriter });
+const holdFades = page => page.evaluate(() => {
+  const animate = Element.prototype.animate;
+  window.__fades = [];
+  Element.prototype.animate = function (...args) {
+    const animation = animate.apply(this, args);
+    if (this.classList.contains("agent-row")) { animation.pause(); window.__fades.push(animation); }
+    return animation;
+  };
+});
+const holdAgentRequests = page => page.evaluate(() => {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__agentRequests = [];
+  window.__TAURI_INTERNALS__.invoke = (command, args) => {
+    if (command !== "daemon_request" || !["agent-stop", "agent-terminal"].includes(args.request.op)) return invoke(command, args);
+    window.__agentRequests.push(args.request);
+    return new Promise(resolve => { window.__releaseAgent = () => resolve({ v: 1, event: "result", ok: false, error: { code: "TARGET_NOT_FOUND", message: "The selected local agent is no longer running." } }); });
+  };
+});
+const readyReturnRow = async (page, prepare) => {
+  await page.locator("#agent-list .agent-row button:visible").first().waitFor();
+  await prepare(page);
+};
+const leave = async (page, kind) => { await pushAgents(page, kind); await countIs(page, returnCounts[kind]); };
+const comeBack = async (page) => {
+  await pushAgents(page, "present");
+  await countIs(page, "(1)");
+  await page.evaluate(() => { for (const fade of window.__fades) fade.finish(); });
+  await page.waitForTimeout(230);
+};
+const expectReturned = async (page, label) => {
+  assert.equal(await rowsShown(page), 1, `${label}: rows`);
+  assert.equal(await enabledShown(page), 2, `${label}: enabled buttons`);
+  assert.equal(await page.locator("#agents-heading .agent-count").textContent(), "(1)", `${label}: count`);
+};
+
+for (const kind of Object.keys(returnCounts)) {
+  scenarios.push({
+    name: `agents-row-return-bug-${kind}`,
+    state: returnState,
+    act: page => readyReturnRow(page, holdFades),
+    expect: async page => {
+      await leave(page, kind);
+      await comeBack(page);
+      await expectReturned(page, `${kind}, back within the fade`);
+    },
+  });
+  for (const op of returnOps) {
+    scenarios.push({
+      name: `agents-row-return-design-${kind}-${op}`,
+      state: returnState,
+      act: page => readyReturnRow(page, async page => { await holdFades(page); await page.locator(`#agent-list button[data-op="${op}"]`).focus(); }),
+      expect: async page => {
+        await leave(page, kind);
+        assert.equal(await rowsShown(page), 0, `${kind}: rows while the agent is missing`);
+        assert.equal(await buttonsShown(page), 0, `${kind}: buttons while the agent is missing`);
+        assert.equal(await focusedId(page), "agents-heading", `${kind}: focus while the agent is missing`);
+        await comeBack(page);
+        await expectReturned(page, `${kind}, back within the fade`);
+        assert.equal(await focusedId(page), "agents-heading", `${kind}: focus after the return`);
+      },
+    });
+  }
+}
+
+// Pressing twice sends one request. Whatever the next status says, the pressed row keeps its pending state until the held reply is released.
+const heldCases = [["design", "empty", 0], ["design", "unreadable", 0], ["control", "marked", 2], ["design", "replaced", 2]];
+for (const op of returnOps) for (const [label, kind, enabledAfter] of heldCases) {
+  scenarios.push({
+    name: `agents-row-return-held-${label}-${kind}-${op}`,
+    state: returnState,
+    act: page => readyReturnRow(page, holdAgentRequests),
+    expect: async page => {
+      await page.evaluate(op => {
+        const button = document.querySelector(`#agent-list button[data-op="${op}"]`);
+        window.__pressedButton = button;
+        button.click(); button.click();
+      }, op);
+      await page.waitForFunction(() => window.__agentRequests.length > 0, undefined, PRESS_READ);
+      assert.equal(await enabledShown(page), 0, "disabled at once");
+      assert.deepEqual(await page.evaluate(() => window.__agentRequests), [{ op, space: "acme-team", lifecycleUid: "lc-writer" }], "one request, only op, space and the original lifecycleUid");
+      await pushAgents(page, kind);
+      if (kind === "empty" || kind === "unreadable") await countIs(page, returnCounts[kind]);
+      else await page.getByText("Codex · pushed-model").waitFor();
+      if (kind === "unreadable") assert.equal(await rowsShown(page), 0, "rows after an unreadable status");
+      else assert.equal(await rowsShown(page), 1, `rows after a ${kind} status`);
+      if (kind === "empty") assert.doesNotMatch(await page.locator(".agent-time").textContent(), /^Running/, "the pending row does not claim Running");
+      if (kind === "replaced") assert.equal(await page.evaluate(() => window.__pressedButton.isConnected), false, "the pressed button is a different one");
+      assert.equal(await enabledShown(page), kind === "replaced" ? 2 : 0, `enabled buttons after a ${kind} status`);
+      await page.evaluate(() => window.__releaseAgent());
+      await page.waitForFunction(() => document.querySelector("#refusal-detail").textContent.includes("The selected local agent is no longer running."), undefined, PRESS_READ);
+      await page.waitForTimeout(300);
+      assert.equal(await page.evaluate(() => window.__agentRequests.length), 1, "no replay after TARGET_NOT_FOUND");
+      assert.equal(await enabledShown(page), enabledAfter, `enabled buttons after the reply`);
+    },
   });
 }

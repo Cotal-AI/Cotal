@@ -363,6 +363,7 @@
     "smoke:manager-renewal-boundary": { "seconds": 54.7, "shard": 1 },
     "smoke:manager-restart-fence": { "seconds": 5.3, "shard": 3 },
     "smoke:manager-restart-live": { "seconds": 5.4, "shard": 3 },
+    "smoke:chat-catalog-sync-wait": { "seconds": 393, "shard": 1 },
     "smoke:manager-runtime-deps": { "seconds": 1, "shard": 0 },
     "smoke:manager-scatter": { "seconds": 8.3, "shard": 0 },
     "smoke:manager-service": { "seconds": 5.4, "shard": 3 },
@@ -586,7 +587,7 @@
     "smoke:signing-key-rotation": { "seconds": 5.1, "shard": 1 },
     "smoke:space-auth-store": { "seconds": 2.5, "shard": 3 },
     "smoke:space-segmentation": { "seconds": 4.9, "shard": 1 },
-    "smoke:space-setup-existing": { "seconds": 15, "shard": 2 },
+    "smoke:space-setup-existing": { "seconds": 25, "shard": 2 },
     "smoke:sparse-history-walk": { "seconds": 2.1, "shard": 2 },
     "smoke:spawn-args": { "seconds": 1.5, "shard": 3 },
     "smoke:spawn-env-config": { "seconds": 1, "shard": 1 },
@@ -667,6 +668,7 @@
     "smoke:web-snapshot": { "seconds": 2.3, "shard": 3 },
     "smoke:wildcard-backfill": { "seconds": 3.6, "shard": 1 },
     "smoke:workflow-concurrency": { "seconds": 1, "shard": 0 },
-    "smoke:workspace-import-exports": { "seconds": 9.3, "shard": 2 }
+    "smoke:workspace-import-exports": { "seconds": 9.3, "shard": 2 },
+    "smoke:manager-sleep-wake": { "seconds": 241, "shard": 0 }
   }
 }

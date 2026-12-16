@@ -2,9 +2,10 @@ import { principalKey } from "@cotal-ai/core";
 import { existsSync } from "node:fs";
 import {
   AguiEmitter, AguiEmitterHolder, DeltaJournal, DeltaMergedSource, EventWal, FileSubjectFrontier,
-  ensureEventWalDir, resolveEventsStateRoot, streamSeed, type HeldEventWalLocation, type Merged, type MeshAgent, type PrincipalLock,
+  ensureEventWalDir, resolveEventsStateRoot, streamSeed,
+  type DisplayedRun, type HeldEventWalLocation, type Merged, type MeshAgent, type PrincipalLock,
 } from "@cotal-ai/connector-core";
-import { createPiMapper, piStreamKey, type PiSessionEntry } from "./agui-map.js";
+import { createTrackedPiMapper, piStreamKey, type PiSessionEntry, type TrackedPiMapper } from "./agui-map.js";
 import { PiSessionSource } from "./agui-source.js";
 
 const FIRST_FILE = "pi:first-file";
@@ -23,9 +24,16 @@ interface Adopted {
   journalPath: string;
 }
 
+export interface PiOpenRun extends DisplayedRun {
+  readonly turn: object;
+}
+
 /** One holder per native session. The file is the source, while hooks only wake its reader. */
 export class PiEvents {
   private holder?: AguiEmitterHolder<Merged<PiSessionEntry>>;
+  private mapper?: TrackedPiMapper;
+  private readonly continued = new Set<string>();
+  private readonly runTurns = new Map<string, object>();
   private lock?: PrincipalLock;
   private deltas?: DeltaJournal;
   private sessionId?: string;
@@ -85,11 +93,51 @@ export class PiEvents {
     this.pending = step.catch((error: Error) => this.fail(error));
   }
 
+  /** The run the event plane displays as open, bound to the in-process turn that produced it. */
+  openRun(): PiOpenRun | undefined {
+    const runId = this.holder?.running ? this.mapper?.openRun() : undefined;
+    const turn = runId ? this.runTurns.get(runId) : undefined;
+    return this.sessionId && runId && turn ? { threadId: this.sessionId, runId, turn } : undefined;
+  }
+
+  /** Record which in-process turn owns a stream key or saved assistant entry id that can open a run. */
+  noteRunTurn(runKey: string | undefined, turn: object | undefined): void {
+    if (!runKey || !turn) return;
+    this.runTurns.set(runKey, turn);
+    if (this.runTurns.size > 64) this.runTurns.delete(this.runTurns.keys().next().value!);
+  }
+
+  /** Mark a saved assistant entry whose turn continues via a queued steer, keeping its run open. */
+  noteContinuedEntry(entryId: string): void {
+    if (!entryId) return;
+    this.continued.add(entryId);
+    if (this.continued.size > 64) this.continued.delete(this.continued.values().next().value!);
+  }
+
+  /** Flush at `agent_end` and close any run an aborted continuation left open without a final entry. */
+  finishTurn(sessionId: string, path: string | undefined): void {
+    if (this.closing || !path) return;
+    const step = this.pending.then(async () => {
+      if (this.sessionId !== sessionId || this.path !== path || !this.holder) return;
+      this.holder.flush(path);
+      await this.holder.settled();
+      if (this.mapper?.openRun() !== undefined) {
+        await this.holder.closeRun(Date.now());
+        await this.holder.settled();
+      }
+    });
+    this.pending = step.catch((error: Error) => this.fail(error));
+  }
+
   /** A piece of the reply Pi is streaming. Thinking is journaled only when reasoning is published,
    *  and never once its block is redacted: Pi then streams a placeholder, not the model's reasoning. */
-  delta(update: PiStreamUpdate): void {
+  delta(update: PiStreamUpdate, turn?: object): void {
     if (this.closing || !this.deltas || update.partial === undefined || update.contentIndex === undefined || update.delta === undefined) return;
-    const at = (kind: "text" | "thinking") => piStreamKey(update.partial!.timestamp, kind, update.contentIndex!);
+    const at = (kind: "text" | "thinking") => {
+      const key = piStreamKey(update.partial!.timestamp, kind, update.contentIndex!);
+      this.noteRunTurn(key, turn);
+      return key;
+    };
     if (update.type === "text_delta") this.deltas.append({ key: at("text"), kind: "text", text: update.delta });
     else if (update.type === "thinking_delta" && this.reasoning && !update.partial.content?.[update.contentIndex]?.redacted)
       this.deltas.append({ key: at("thinking"), kind: "reasoning", text: update.delta });
@@ -110,6 +158,9 @@ export class PiEvents {
   private async release(): Promise<void> {
     const holder = this.holder;
     this.holder = undefined;
+    this.mapper = undefined;
+    this.continued.clear();
+    this.runTurns.clear();
     if (holder) await holder.close();
     this.deltas?.close();
     this.deltas = undefined;
@@ -120,10 +171,15 @@ export class PiEvents {
     this.path = undefined;
   }
 
+  private principal(): string {
+    const own = this.mesh.eventPlane.principal();
+    return principalKey(own.owner, own.actor).key;
+  }
+
   /** The thread's WAL directory, holding this principal's lock. */
   private async walDir(threadId: string): Promise<HeldEventWalLocation> {
     const workspaceRoot = resolveEventsStateRoot(process.env);
-    const principal = principalKey(this.mesh.ep.principal.owner, this.mesh.ep.principal.actor).key;
+    const principal = this.principal();
     const loc = await ensureEventWalDir({ workspaceRoot, space: this.space, principal, threadId });
     this.lock = loc.lock;
     return loc;
@@ -145,7 +201,7 @@ export class PiEvents {
 
   private async openWal(threadId: string): Promise<{ wal: EventWal; subjectPath: string }> {
     const { walPath, subjectPath } = await this.walDir(threadId);
-    const principal = principalKey(this.mesh.ep.principal.owner, this.mesh.ep.principal.actor).key;
+    const principal = this.principal();
     return { wal: await EventWal.open(walPath, { space: this.space, principal, threadId, subjectMayExist: false }), subjectPath };
   }
 
@@ -172,7 +228,7 @@ export class PiEvents {
       await this.mesh.waitUntilConnected();
       if (!freshFile && !existsSync(path))
         throw new Error("Pi AG-UI: resumed native session file does not exist; refusing to classify copied history as a fresh turn");
-      const principal = principalKey(this.mesh.ep.principal.owner, this.mesh.ep.principal.actor).key;
+      const principal = this.principal();
       const { wal, subjectPath } = await this.openWal(sessionId);
       const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: this.space, principal });
       // A re-establish starts this factory again with the cursor the first turns acknowledged, so
@@ -189,14 +245,15 @@ export class PiEvents {
       // brackets are the run, tool calls and streamed parts the wire will have open once it has.
       const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
       const at = wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor;
-      const map = createPiMapper(sessionId, brackets?.run, brackets?.tools, this.reasoning, await streamSeed(journalPath, at, brackets));
+      const mapper = createTrackedPiMapper(sessionId, brackets?.run, brackets?.tools, this.reasoning, await streamSeed(journalPath, at, brackets), (id) => this.continued.delete(id));
+      this.mapper = mapper;
       return AguiEmitter.start({
         withholdPayloads: this.withholdPayloads,
-        endpoint: this.mesh.ep, wal, subjectFrontier, source, map,
+        endpoint: this.mesh.eventPlane.events(), wal, subjectFrontier, source, map: mapper.map,
         onUnreadable: (gap) =>
           console.error(`Pi AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
       });
-    }, { onError: (error, retryInMs) => this.stopped(error, retryInMs), sourceEnd: () => source.end() });
+    }, { onError: (error, retryInMs) => this.stopped(error, retryInMs), sourceEnd: () => source.end(), onRunClosed: (runId) => this.mapper?.forgetOpenRun(runId) });
   }
 
   private fail(error: Error): void {

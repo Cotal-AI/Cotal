@@ -243,6 +243,7 @@ try {
     argvStr.includes('mcp_servers.cotal.bearer_token_env_var="COTAL_MCP_TOKEN"'),
     argv,
   );
+  check("child argv: MCP sign-ins go to the seat's own Codex home, through a launch override", argvStr.includes('mcp_oauth_credentials_store="file"'), argv);
   check(
     "child argv: cotal's own tools are pre-approved (no unanswerable elicitation)",
     argvStr.includes('mcp_servers.cotal.default_tools_approval_mode="approve"'),
@@ -1251,6 +1252,39 @@ try {
   symPeer.kill("SIGTERM");
   await Promise.race([once(symPeer, "exit"), sleep(8_000)]);
 
+  // (10d) an MCP sign-in token another lifecycle left in the seat home that cannot be removed
+  // refuses the launch: Codex runs with the file store, so it would load that token. A folder in
+  // the token file's place stands for a file the host cannot remove.
+  const tokName = "tokenpeer";
+  const tokSlug = `${space}-${tokName}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  const tokKey = createHash("sha256").update(`${space}\u0000${tokName}`).digest("hex").slice(0, 12);
+  const tokHome = join(dir, ".cotal", "codex", `${tokSlug}-${tokKey}`);
+  mkdirSync(join(tokHome, ".credentials.json"), { recursive: true });
+  writeFileSync(join(tokHome, ".credentials.json", "entry"), "foreign");
+  const tokLog = join(dir, "token.log.jsonl");
+  const tokPeer = spawn(TSX, [HOST_ENTRY], {
+    env: {
+      ...cleanEnv,
+      COTAL_SPACE: space,
+      COTAL_NAME: tokName,
+      COTAL_LIFECYCLE_UID: "t".repeat(30),
+      COTAL_SERVERS: servers,
+      COTAL_SUBSCRIBE: "team",
+      COTAL_CODEX_BIN: BIN,
+      COTAL_CODEX_HOME: dir,
+      FAKE_CODEX_LOG: tokLog,
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let tokErr = "";
+  tokPeer.stderr!.setEncoding("utf8");
+  tokPeer.stderr!.on("data", (d: string) => (tokErr += d));
+  const [tokCode] = (await Promise.race([once(tokPeer, "exit"), sleep(30_000).then(() => ["timeout"])])) as [number | null | "timeout"];
+  check("an unremovable foreign MCP token refuses the launch with the file named",
+    tokCode === 1 && tokErr.includes(`cannot remove ${join(tokHome, ".credentials.json")} left by another seat; refusing to start Codex`), [tokCode, tokErr.slice(-400)]);
+  check("no Codex process started for it", readJsonLines<LogEntry>(tokLog).every((e) => e.ev !== "argv"), readJsonLines<LogEntry>(tokLog).length);
+  if (tokCode === "timeout") tokPeer.kill("SIGKILL");
+
   // (10) auth honesty: a codex reporting NO credentials (and no OPENAI_API_KEY) must refuse to
   // join the mesh at startup — never advertise online and fail only at the first model turn.
   const noauthLog = join(dir, "noauth.log.jsonl");
@@ -1344,6 +1378,47 @@ try {
     noauthBoots.every((e) => e.pid === undefined || !alive(e.pid)),
     noauthBoots.map((e) => e.pid),
   );
+
+  // (10b) Codex's app-server does not read OPENAI_API_KEY from the environment: a seat with the
+  // variable set and no saved login sends no key, so every turn fails 401. The variable must not
+  // pass the auth check.
+  const envKeyLog = join(dir, "envkey.log.jsonl");
+  const envKey = spawn(TSX, [HOST_ENTRY], {
+    env: {
+      ...noauthEnv,
+      OPENAI_API_KEY: "sk-test-env-only",
+      COTAL_SPACE: space,
+      COTAL_NAME: "envkeypeer",
+      COTAL_SERVERS: servers,
+      COTAL_SUBSCRIBE: "team",
+      COTAL_CODEX_BIN: BIN,
+      COTAL_CODEX_HOME: dir,
+      FAKE_CODEX_LOG: envKeyLog,
+      FAKE_CODEX_NOAUTH: "1",
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let envKeyErr = "";
+  envKey.stderr!.setEncoding("utf8");
+  envKey.stderr!.on("data", (d: string) => (envKeyErr += d));
+  let envKeyEverOnline = false;
+  const onEnvKeyPresence = (e: { type: string; presence: { card: { name: string } } }): void => {
+    if (e.presence.card.name === "envkeypeer" && e.type !== "offline") envKeyEverOnline = true;
+  };
+  operator.on("presence", onEnvKeyPresence);
+  const envKeyExit = await Promise.race([
+    new Promise<number | null>((r) => envKey.on("exit", (code) => r(code))),
+    sleep(20_000).then(() => "timeout" as const),
+  ]);
+  await sleep(500);
+  operator.off("presence", onEnvKeyPresence);
+  if (envKeyExit === "timeout") envKey.kill("SIGTERM");
+  check(
+    "OPENAI_API_KEY in the environment is not a Codex login (fatal at startup)",
+    typeof envKeyExit === "number" && envKeyExit !== 0 && /no credentials/.test(envKeyErr),
+    { envKeyExit, err: envKeyErr.slice(-200) },
+  );
+  check("a seat with only OPENAI_API_KEY NEVER advertised online", !envKeyEverOnline);
 
   // (12) the Codex TUI. `cotal spawn --agent codex` must land the operator in Codex proper,
   // attached to the SAME thread the mesh drives — not a private session of its own, which would

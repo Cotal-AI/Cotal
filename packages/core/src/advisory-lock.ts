@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from 
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { createPrivateRecord } from "./secret-fs.js";
+import { WaitBudget } from "./wait-budget.js";
 
 /**
  * A machine-local, crash-safe advisory file lock, shared by every serialized workstation mutation
@@ -64,6 +65,9 @@ export interface AcquireOptions {
   readonly onWait?: () => void;
   /** The loud error thrown when the wait bound elapses with the lock still live-held. */
   readonly onTimeout?: (owner: LockOwner) => Error;
+  /** A budget the caller shares across several waits. Each pause of this wait is charged to it too, and
+   *  the wait stops when either it or `waitMs` is spent, so waits in sequence never exceed it together. */
+  readonly budget?: WaitBudget;
 }
 
 /** The default error when the wait bound elapses with the lock still live-held. It carries what a
@@ -335,24 +339,30 @@ function reclaimPollMs(pollMs: number): number {
 /**
  * Acquire the lock at `path`. Returns a handle whose {@link HeldLock.release} removes it (idempotent,
  * nonce-guarded). Reclaims a dead owner (serialized); waits up to `waitMs` on a live holder or a live
- * reclaimer, then throws. One deadline bounds both waits, as in {@link acquireLockAsync}: a reclaimer
+ * reclaimer, then throws. One budget bounds both waits, as in {@link acquireLockAsync}: a reclaimer
  * that never finishes used to hold a zero-wait acquisition, and this event loop, until it did (#3249).
+ * The budget counts only the time spent pausing between tries ({@link WaitBudget}), so a computer that
+ * sleeps during the wait does not spend it, and the last thing before a refusal is always a fresh try.
  */
 export function acquireLock(path: string, opts: AcquireOptions = {}): HeldLock {
   const waitMs = opts.waitMs ?? 300000;
   const pollMs = opts.pollMs ?? 200;
   const attempt = newAttempt(path, opts);
-  const deadline = Date.now() + waitMs;
+  const budgets = opts.budget ? [new WaitBudget(waitMs, pollMs), opts.budget] : [new WaitBudget(waitMs, pollMs)];
   let waiting = false;
 
   for (;;) {
     const result = tryAcquireOnce(attempt);
     if (result.kind === "acquired") return result.held;
     if (result.kind === "retry") continue;
-    const left = deadline - Date.now();
+    const left = Math.min(...budgets.map((b) => b.remaining()));
     if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);
     if (!waiting) { waiting = true; opts.onWait?.(); }
-    sleepSync(Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left));
+    const pause = Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left);
+    const started = Date.now();
+    sleepSync(pause);
+    const ended = Date.now();
+    for (const b of budgets) b.charge(pause, started, ended);
   }
 }
 
@@ -368,24 +378,27 @@ function lockTimeoutError(path: string, opts: AcquireOptions, { kind, owner }: {
  * {@link acquireLock} for callers on a live event loop: every attempt is the same non-blocking
  * try-acquire/reclaim step, and the wait between attempts is an awaited timer, so timers, RPCs and
  * cancellation keep running while a live holder or a live reclaimer is outstanding. `opts.waitMs` is one
- * deadline for the whole wait, whichever of the two is in the way.
+ * budget of paused time for the whole wait, whichever of the two is in the way.
  */
 export async function acquireLockAsync(path: string, opts: AcquireOptions = {}): Promise<HeldLock> {
   const waitMs = opts.waitMs ?? 300000;
   const pollMs = opts.pollMs ?? 200;
   const attempt = newAttempt(path, opts);
-  const deadline = Date.now() + waitMs;
+  const budgets = opts.budget ? [new WaitBudget(waitMs, pollMs), opts.budget] : [new WaitBudget(waitMs, pollMs)];
   let waiting = false;
 
   for (;;) {
     const result = tryAcquireOnce(attempt);
     if (result.kind === "acquired") return result.held;
     if (result.kind === "retry") continue;
-    const left = deadline - Date.now();
+    const left = Math.min(...budgets.map((b) => b.remaining()));
     if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);
     if (!waiting) { waiting = true; opts.onWait?.(); }
-    const interval = result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs;
-    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(interval, left)));
+    const pause = Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left);
+    const started = Date.now();
+    await new Promise<void>((resolve) => setTimeout(resolve, pause));
+    const ended = Date.now();
+    for (const b of budgets) b.charge(pause, started, ended);
   }
 }
 

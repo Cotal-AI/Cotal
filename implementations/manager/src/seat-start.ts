@@ -6,6 +6,8 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import { attestLaunchOwner } from "./launch-owner-match.js";
+import { writeRetainedControlRecord } from "./control-custody.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -93,6 +95,38 @@ export class SeatStart {
   // at use, so a field the Manager assigns later is current and a method a test replaces on the
   // Manager is the one that runs.
   private get auth() { return this.state.auth; }
+
+  /** Arm a spawned seat's restart, binding a continuation seat to the host session it proves. A
+   *  launch whose spec names no state file cannot prove a session (a Claude Code seat opened at its
+   *  session picker), so it is armed as a connector without continuation is. Returns why the session
+   *  could not be bound, and the caller stops the seat. */
+  private async armSpawnedSeat(managed: ManagedAgent, connector: { supportsSessionContinuation?: boolean }, exact: boolean, reopenSession: string | undefined, cwd: string): Promise<string | undefined> {
+    const restart = managed.restart;
+    if (restart === undefined) return undefined;
+    if (!connector.supportsSessionContinuation || restart.sessionStatePath === undefined) {
+      restart.armed = true;
+      return undefined;
+    }
+    try {
+      const proved = await this.sessionRecovery.armAtSpawn(managed);
+      // The capability flags are only a claim. An exact seat is recorded once the connector
+      // has proved its session over its authenticated control endpoint, never before.
+      if (exact && !restart.armed)
+        throw new Error("continuity: exact needs the connector to prove its session over an authenticated control endpoint, and it supplied none");
+      if (proved) managed.launch.sessionId = this.sessionRecovery.readManagedSession(managed);
+      if (reopenSession !== undefined && managed.launch.sessionId !== reopenSession)
+        throw new Error(`continuity: exact asked for session ${reopenSession}, the connector bound ${managed.launch.sessionId}`);
+      if (exact) {
+        const sessionId = managed.launch.sessionId;
+        if (sessionId === undefined) throw new Error("continuity: exact needs the connector to prove its session, and it has not");
+        managed.continuity = { space: this.config.space, name: managed.name, connector: managed.agent, cwd };
+        this.sessionRecovery.recordContinuity(managed, sessionId);
+      }
+      return undefined;
+    } catch (error) {
+      return `${managed.name} joined, but its exact host session could not be bound for supervised recovery: ${rejectionText(error)}`;
+    }
+  }
   private awaitReadiness(...args: Parameters<Manager["awaitReadiness"]>): ReturnType<Manager["awaitReadiness"]> { return this.deps.awaitReadiness(...args); }
   private awaitStartupOutcome(...args: Parameters<Manager["awaitStartupOutcome"]>): ReturnType<Manager["awaitStartupOutcome"]> { return this.deps.awaitStartupOutcome(...args); }
   private capabilityRefusal(...args: Parameters<Manager["capabilityRefusal"]>): ReturnType<Manager["capabilityRefusal"]> { return this.deps.capabilityRefusal(...args); }
@@ -149,9 +183,9 @@ export class SeatStart {
   /** Why this launch cannot run its variant or modes: a runtime that starts seats elsewhere carries no
    *  modes, and the connector's catalog, read with the harness files and spawn.env names the launch
    *  receives, must list both for the launched model. */
-  private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
+  private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
     if (choice.modes && runtime.spawnDelegated) return `runtime "${runtime.kind}" starts seats outside this host and carries no modes (modes)`;
-    return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice);
+    return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice, launch.resolvedPath);
   }
   private spawnerName(...args: Parameters<SeatLaunch["spawnerName"]>): ReturnType<SeatLaunch["spawnerName"]> { return this.launch.spawnerName(...args); }
   private spawnPersona(...args: Parameters<SeatLaunch["spawnPersona"]>): ReturnType<SeatLaunch["spawnPersona"]> { return this.launch.spawnPersona(...args); }
@@ -190,12 +224,16 @@ export class SeatStart {
     const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
       space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
     }) : undefined;
-    if (resumeFromHandle && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, resumeFromHandle: true, reopenSession,
+    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
+      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
         prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
     }
     return reopenSession;
   }
+
+  /** Whether a launch is a local one, which passes another installation's proven abandoned update.
+   *  Its runtime load, connector load and seat reservation all take this one decision. */
+  private get localLaunch(): boolean { return !this.userMode && !this.remoteAuthority; }
 
   async startActive(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     // Before the first await, so the grant, the launch, the retained form and the restart slot all read
@@ -212,9 +250,10 @@ export class SeatStart {
       if (!policy.success) return { ok: false, error: `supervise.${policy.error.issues[0]?.path.join(".")}: expected a positive integer` };
     }
     if (opts.once) opts.once = { deadlineMs: opts.once.deadlineMs };
+    const localLaunch = this.localLaunch;
     let runtime: ExecutionRuntime;
     try {
-      await this.loadSeatRuntime(opts.runtime);
+      await this.loadSeatRuntime(opts.runtime, localLaunch);
       runtime = this.runtimeFor(opts.runtime);
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
@@ -240,7 +279,7 @@ export class SeatStart {
     // imported it. A broken/missing connector fails loud here with a clear name + install hint.
     let connector: ExecutionConnector;
     try {
-      connector = await this.resolveConnector(agent);
+      connector = await this.resolveConnector(agent, localLaunch);
     } catch (e) {
       const error = rejectionText(e);
       // An action refusal here precedes capacity, allocation and onAccepted. Preserve that proof
@@ -568,9 +607,10 @@ export class SeatStart {
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
     try {
-      reopenSession = await this.prepareResume(connector, agent, { ...hostFields, name: identityName, role, configPath, model, variant,
+      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant,
         modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
+        ...hostFields,
       }, exact, resumeFromHandle);
     } catch (error) { return { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
@@ -927,14 +967,13 @@ export class SeatStart {
         : undefined;
       const manifestSha256 = manifestPath ? this.fileDigest(manifestPath) : undefined;
       const launchOpts: LaunchOpts = {
-        ...hostFields,
         name,
         role,
         // User mode: the principal IS the identity (the endpoint derives card.id from owner+actor);
         // no nkey id, no static creds.
         id: userLaunch ? undefined : identity.id,
         creds: credsPath,
-        userAuth: userLaunch,
+        userAuth: userLaunch && attestLaunchOwner(userLaunch, this.config.remoteAuthority),
         // The incarnation's lifecycle UID: the agent endpoint binds its lifecycle-keyed dm/dlv/
         // chathist durables by this exact value (its creds pin the same names, so a mismatch fails
         // at the broker, never silently).
@@ -974,6 +1013,8 @@ export class SeatStart {
         ...optInLaunchFields(opts),
         ...launchFixedOptions(opts),
         cwd,
+        // The host fields come last, so nothing a request, persona or record carries can stand in for them.
+        ...hostFields,
       };
       // A delegated seat gets no local launch at all: no launch-material file, control token or
       // manager path is produced for it, only the handoff its runtime writes into the child.
@@ -1000,12 +1041,13 @@ export class SeatStart {
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
-        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, !this.userMode && !this.remoteAuthority);
+        handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
       if (onceTask && !handle.waitForExit)
         throw new Error(`once: runtime "${handle.kind}" cannot prove the seat's exit, which is what ends its task when the seat goes first`);
       const launchedAt = Date.now();
       hooks?.onLaunched?.(); // The "launched" progress edge (process spawned, pre-presence)
+      const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
       const managed: ManagedAgent = {
         name,
         role,
@@ -1015,7 +1057,7 @@ export class SeatStart {
         lifecycleUid,
         // The lifecycle-keyed family this spawn just materialized (absent on an open mesh) — the
         // recorded truth teardown/preservation/health consume, never re-derived by name.
-        secretPaths: provisioned?.secretPaths,
+        secretPaths: provisioned?.secretPaths ?? (controlPath ? { control: controlPath } : undefined),
         ...(userLaunch ? { userOwner } : { seed: identity.seed }),
         ...(opts.delegatedIntent ? { delegated: true as const } : {}),
         ...(issued ? { issued } : {}),
@@ -1181,28 +1223,11 @@ export class SeatStart {
         }
       }
       if (managed.restart) {
-        if (connector.supportsSessionContinuation) {
-          try {
-            await this.sessionRecovery.armSessionRecovery(managed);
-            // The capability flags are only a claim. An exact seat is recorded once the connector
-            // has proved its session over its authenticated control endpoint, never before.
-            if (exact && !managed.restart.armed)
-              throw new Error("continuity: exact needs the connector to prove its session over an authenticated control endpoint, and it supplied none");
-            managed.launch.sessionId = this.sessionRecovery.readManagedSession(managed);
-            if (reopenSession !== undefined && managed.launch.sessionId !== reopenSession)
-              throw new Error(`continuity: exact asked for session ${reopenSession}, the connector bound ${managed.launch.sessionId}`);
-            if (exact) {
-              managed.continuity = { space: this.config.space, name, connector: agent, cwd };
-              this.sessionRecovery.recordContinuity(managed, managed.launch.sessionId);
-            }
-          } catch (error) {
-            const detail = `${managed.name} joined, but its exact host session could not be bound for supervised recovery: ${rejectionText(error)}`;
-            this.stopAndTrack(managed, "session-bind-failed");
-            await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
-            return { ok: false, error: detail };
-          }
-        } else {
-          managed.restart.armed = true;
+        const unbound = await this.armSpawnedSeat(managed, connector, exact, reopenSession, cwd);
+        if (unbound !== undefined) {
+          this.stopAndTrack(managed, "session-bind-failed");
+          await hooks?.onOutcome?.({ kind: "failed", data: { error: unbound } });
+          return { ok: false, error: unbound };
         }
         if (managed.restart.policy) {
           try {
@@ -1271,6 +1296,15 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private retainControlRecord(name: string, lifecycleUid: string, control: LaunchSpec["control"], provisioned?: TeardownTarget): string | undefined {
+    if (!control) return undefined;
+    const controlPath = writeRetainedControlRecord(this.config.workspaceRoot, {
+      version: 1, space: this.config.space, name, lifecycleUid, instanceId: this.managerInstanceId, control,
+    });
+    if (provisioned) provisioned.secretPaths = { ...provisioned.secretPaths, control: controlPath };
+    return controlPath;
   }
 
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {

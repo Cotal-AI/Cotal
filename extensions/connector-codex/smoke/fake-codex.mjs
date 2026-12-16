@@ -677,7 +677,10 @@ function onChunk(d) {
         break; // notification
       case "thread/resume":
         if (!resumeRollout(params?.threadId)) {
-          write({ jsonrpc: "2.0", id, error: { code: -32600, message: `no rollout found for thread ${params?.threadId}` } });
+          // FAKE_CODEX_RESUME_MISS_NOTE appends a suite's sentinel to this refusal, so the suite can
+          // check where the host's failure text travels.
+          const note = process.env.FAKE_CODEX_RESUME_MISS_NOTE ? ` ${process.env.FAKE_CODEX_RESUME_MISS_NOTE}` : "";
+          write({ jsonrpc: "2.0", id, error: { code: -32600, message: `no rollout found for thread ${params?.threadId}${note}` } });
           break;
         }
         if (process.env.FAKE_CODEX_WRONG_RESUME === "1") {

@@ -25,10 +25,11 @@ import {
   type SavedSessionInfo,
   type SavedSessionList,
   type SavedSessionListOpts,
+  type SavedSessionSource,
 } from "@cotal-ai/core";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { array, object, time } from "./native-rows2.js";
-import { qualifiedOpenCode2Version } from "./opencode-line.js";
+import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { privateOpenCodeApi, readOpenCodeExport } from "./opencode2-http.js";
 
 /** How many rows one listing offers, newest first. */
@@ -77,8 +78,9 @@ function service(): Service {
   const state = object(JSON.parse(text));
   const { id, url, password, version } = state;
   if (typeof id !== "string" || !id || id.length > 512 || typeof url !== "string" || !LOOPBACK.test(url) ||
-    typeof password !== "string" || !password || !qualifiedOpenCode2Version(typeof version === "string" ? version : undefined))
-    throw new Error("the service state file does not name a qualified OpenCode 2.4.3 service");
+    typeof password !== "string" || !password) throw new Error("the service state file does not name a private OpenCode service");
+  const reportedVersion = typeof version === "string" ? version : undefined;
+  if (!qualifiedOpenCode2Version(reportedVersion)) throw new Error(unqualifiedOpenCode2(reportedVersion));
   const username = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
   return {
     url,
@@ -116,7 +118,7 @@ async function current(svc: Service, id: string, cwd: string, signal: AbortSigna
   if (!active) throw new Error("OpenCode returned an invalid active-session map");
   const row = await api(`/api/session/${encodeURIComponent(id)}`, init, TIMEOUT_MS, MAX_BYTES);
   const found = listable(object(row).data, cwd, active);
-  if (!found) throw new Error("the session is busy, moved or reverted");
+  if (!found || found.id !== id) throw new Error("the session is busy, moved or reverted");
   return found;
 }
 
@@ -127,7 +129,7 @@ export async function listOpenCodeSavedSessions(opts: SavedSessionListOpts): Pro
   try {
     svc = service();
   } catch (e) {
-    return { supported: false, reason: `no running OpenCode 2.4.3 background service to read saved sessions through (${(e as Error).message})` };
+    return { supported: false, reason: `OpenCode saved sessions are unavailable: ${(e as Error).message}` };
   }
   const signal = AbortSignal.timeout(4 * TIMEOUT_MS);
   const api = privateOpenCodeApi(svc.url, svc.auth);
@@ -158,10 +160,22 @@ export async function captureOpenCodeSavedSession(opts: SavedSessionCaptureOpts)
   if (process.platform !== "linux") throw new Error("OpenCode saved sessions are offered on Linux only");
   const svc = service();
   if (svc.store !== opts.store) throw new Error("another store");
+  return stableExport(svc, opts.id, opts.cwd, opts.revision);
+}
+
+/** Capture one operator-named session from the same private store the picker reads. */
+export async function captureOpenCodeResume(opts: SavedSessionListOpts & { id: string }): Promise<SavedSessionSource> {
+  if (process.platform !== "linux" || !ID.test(opts.id) || opts.id.length > 128) throw new Error("invalid OpenCode resume source");
+  const svc = service();
+  const snapshot = await stableExport(svc, opts.id, opts.cwd);
+  return { cwd: opts.cwd, store: svc.store, revision: createHash("sha256").update(snapshot).digest("hex"), snapshot };
+}
+
+async function stableExport(svc: Service, id: string, cwd: string, revision?: string): Promise<Buffer> {
   const signal = AbortSignal.timeout(3 * TIMEOUT_MS);
-  const before = await current(svc, opts.id, opts.cwd, signal);
-  const bytes = await exported(svc, opts.id, opts.cwd, before.updated, signal);
-  if (createHash("sha256").update(bytes).digest("hex") !== opts.revision) throw new Error("changed since it was listed");
-  if ((await current(svc, opts.id, opts.cwd, signal)).updated !== before.updated) throw new Error("changed while it was read");
+  const before = await current(svc, id, cwd, signal);
+  const bytes = await exported(svc, id, cwd, before.updated, signal);
+  if (revision !== undefined && createHash("sha256").update(bytes).digest("hex") !== revision) throw new Error("changed since it was listed");
+  if ((await current(svc, id, cwd, signal)).updated !== before.updated) throw new Error("changed while it was read");
   return bytes;
 }

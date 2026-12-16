@@ -15,7 +15,7 @@ Files must be saved as UTF-8. UTF-16 files are refused.
 ---
 name: builder
 role: engineering
-description: Implements changes and runs tests in this repository.
+description: Maintains the desktop app for the engineering lead. Send window and tray bugs here.
 tags: [code, test]
 agent: claude
 model: opus
@@ -35,7 +35,7 @@ Run the test suite before reporting a task done.
 | `name` | `string` | yes | none | Unique agent name in the space. |
 | `role` | `string` | no | none | Presence label and anycast address. Use one token of letters, digits, underscores, or hyphens. |
 | `kind` | `"agent" \| "endpoint"` | no | `"agent"` | Endpoint kind. |
-| `description` | `string` | no | none | Short summary shown in the roster and agent cards. |
+| `description` | `string` | no | none | Short summary for authorized readers of the agent card and roster. Say what the agent owns, what to send it and who supervises it if applicable. |
 | `tags` | `string[]` | no | `[]` | Searchable capability or team tags. |
 | `subscribe` | `string[]` | no | `[]` | Channels the agent subscribes to on startup. Omit for a DM-only agent. |
 | `allowSubscribe` | `string[]` | no | same as `subscribe` | Read ACL. Every channel in `subscribe`, `quiet`, and `muted` must fall within `allowSubscribe`. |

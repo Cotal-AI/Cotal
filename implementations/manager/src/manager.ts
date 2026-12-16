@@ -1,22 +1,12 @@
-import type { ExecutionConnector } from "./execution-connector.js";
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
-import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type TurnAcceptance } from "./turn-relay.js";
+import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type OnceStopper, type TurnAcceptance } from "./turn-relay.js";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
 import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
-import {
-  createRuntime,
-  isCustodialRuntime,
-  materializeSeatRuntime,
-  requireRuntimeAdopt,
-  type AgentHandle,
-  type ExecutionRuntime,
-  type Runtime,
-  type RuntimeMode,
-} from "./runtime/index.js";
+import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 export type { ManagedAgent, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
@@ -119,6 +109,9 @@ export interface ManagerOptions {
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
+  /** On Linux with remote authority, start pty seats under custodians in systemd user scopes. An embedder
+   *  may set it; it needs a running user service manager, and without one seats run in this process. */
+  hostedCustody?: boolean;
   workspaceRoot?: string;
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
@@ -872,7 +865,7 @@ export class Manager {
         }
       }
     }
-    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`);
+    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`, opts.hostedCustody && opts.remoteAuthority && !opts.pooled ? { space: this.config.space, managerInstanceId: opts.remoteAuthority.instanceId } : undefined);
     if (opts.pooled && this.config.execution === "runtime" && isCustodialRuntime(this.requiredRuntime))
       throw new Error(`pooled control refuses custodial runtime "${this.requiredRuntime.kind}" before starting agents`);
     config.preserveStopTimeoutMs = opts.preserveStopTimeoutMs ?? PRESERVE_STOP_TIMEOUT_MS;
@@ -957,10 +950,10 @@ export class Manager {
   }
 
   /** Check installed runtime membership before resolving a backend for a new seat. */
-  protected async loadSeatRuntime(kind: string | undefined): Promise<void> {
+  protected async loadSeatRuntime(kind: string | undefined, localLaunch = false): Promise<void> {
     const asked = kind?.trim();
     if (!this.installedExtensions || this.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
-    await materializeSeatRuntime(asked, this.config.expectedConnectorGeneration);
+    await materializeSeatRuntime(asked, this.config.expectedConnectorGeneration, localLaunch);
   }
 
   /** The backend one seat launches, restarts, and is reaped through. An omitted or blank choice is
@@ -1293,7 +1286,7 @@ export class Manager {
           // An in-process seat cannot be detached from the process that is exiting, and a released
           // seat that already exited cannot come back, so the default stop stops and deprovisions
           // both as `withAgents` does instead of orphaning their footprints.
-          const detached = this.preservationComponent.releaseManagedAgents();
+          const detached = await this.preservationComponent.releaseManagedAgents();
           releaseFailures = detached.failures;
           await this.teardownManagedAgents(detached.stop);
         }
@@ -1662,15 +1655,15 @@ export class Manager {
   /** {@link SeatStop.stopWindowsSeat}. */
   protected stopWindowsSeat(...args: Parameters<SeatStop["stopWindowsSeat"]>): ReturnType<SeatStop["stopWindowsSeat"]> { return this.seatStopComponent.stopWindowsSeat(...args); }
 
-
   protected provisionUserAgent(name: string, opts: ProvisionUserAgentOpts): Promise<ProvisionedUserAgent | UserAgentRefusal> { return this.userProvision.provisionUserAgent(name, opts); }
 
   /** Shred a user agent's secret family from the store and from disk. Every removal is attempted,
    *  and each failure joins `unshredded`, so one fault cannot leave the rest of the family behind. */
-  protected async shredUserSecrets(unshredded: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; health?: string }): Promise<void> {
-    for (const path of [family.actorToken, family.sentinelCreds])
+  protected async shredUserSecrets(unshredded: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }): Promise<void> {
+    const control = family.control ?? (family.actorToken?.endsWith(".actor-token") ? family.actorToken.replace(/\.actor-token$/, ".control") : undefined);
+    for (const path of [family.actorToken, family.sentinelCreds, control])
       if (path) await attemptCleanup(unshredded, `secret ${path}`, () => this.config.secrets.delete(agentSecretKeyForFile(path, this.config.space)));
-    for (const path of [family.actorToken, family.sentinelCreds, family.health])
+    for (const path of [family.actorToken, family.sentinelCreds, control, family.health])
       if (path) await attemptCleanup(unshredded, `file ${path}`, () => rmSync(path, { force: true }));
   }
 
@@ -1719,9 +1712,7 @@ export class Manager {
     return this.sessionRecovery.readManagedSessionState(a);
   }
 
-  protected retainedSessionId(entry: ManagerResumeAgent, connector: ExecutionConnector): string | undefined {
-    return this.sessionRecovery.retainedSessionId(entry, connector);
-  }
+  protected retainedSessionId(...args: Parameters<SessionRecovery["retainedSessionId"]>): ReturnType<SessionRecovery["retainedSessionId"]> { return this.sessionRecovery.retainedSessionId(...args); }
 
   protected forkProvenance(a: ManagedAgent): ForkProvenance | undefined {
     return this.sessionRecovery.forkProvenance(a);
@@ -1739,8 +1730,8 @@ export class Manager {
     return this.sessionRecovery.recordContinuityAtStop(a, boundary);
   }
 
-  protected armSessionRecovery(a: ManagedAgent): Promise<void> {
-    return this.sessionRecovery.armSessionRecovery(a);
+  protected armSessionRecovery(a: ManagedAgent, deadline?: number): Promise<void> {
+    return this.sessionRecovery.armSessionRecovery(a, deadline);
   }
 
   /** Why an inline seat's snapshot no longer matches its launch, or `undefined` when it does or the
@@ -1914,10 +1905,16 @@ export class Manager {
 
   hostedSeatCount(): number { return this.statusAndModelsComponent.hostedSeatCount(); }
   hostedRunId(): string | undefined { return this.runHosting?.liveRunId; }
-  holdWorkflowStarts(held: boolean): boolean { return this.runHosting?.holdWorkflowStarts(held) ?? true; }
+  hostedWorkflowEffectInFlight(): boolean { return this.runHosting?.hasEffectInFlight ?? false; }
+  armWorkflowGate(attemptId: string, boundMs: number, onParked?: () => void): boolean { return this.runHosting?.armWorkflowGate(attemptId, boundMs, onParked) ?? true; }
+  disarmWorkflowGate(attemptId?: string): boolean { return this.runHosting?.disarmWorkflowGate(attemptId) ?? true; }
+  releaseWorkflowsForMove(attemptId: string) { return this.runHosting?.releaseForCustodiedMove(attemptId) ?? ("ok" as const); }
+  releaseCustodiedSeats() { return this.preservationComponent.releaseCustodiedSeats(); }
+  reclaimReleasedSeats() { return this.preservationComponent.adoptReleasedSeats(); }
+  holdWorkflowStarts(held: boolean, opts?: { allowLive?: boolean; attemptId?: string }): boolean { return this.runHosting?.holdWorkflowStarts(held, opts) ?? true; }
 
-  async holdServiceAdmission(held: boolean): Promise<boolean> {
-    if (held && (this.leaseStopping || this.maintenanceState !== "active" || this.resumeRequired || !this.holdWorkflowStarts(true))) return false;
+  async holdServiceAdmission(held: boolean, attemptId?: string): Promise<boolean> {
+    if (held && (this.leaseStopping || this.maintenanceState !== "active" || this.resumeRequired || !this.holdWorkflowStarts(true, { allowLive: true, attemptId }))) return false;
     this.serviceAdmissionHeld = held;
     if (held) await this.awaitLifecycleDrain();
     else this.holdWorkflowStarts(false);
@@ -2038,11 +2035,12 @@ export class Manager {
    *  next boot, as a failed deadline commit does. */
   protected serveTurnCancel(ctx: EpServeContext): Promise<{ goalId: string; state: string }> { return this.turnRelay.serveTurnCancel(ctx); }
 
-  /** The reap hook: a pending turn addressed to the reaped INCARNATION is MARKED dead, never
+  /** The reap hook: a pending run turn addressed to the reaped INCARNATION is MARKED dead, never
    *  settled early — no honest terminal exists for it (a completion must prove the executor's
    *  live currency, and the hold is only expirable once due), so the entry rides to its deadline
    *  and the deny then records both facts. The addressee's own client observes the death from
-   *  presence long before that, which is the run's L4002. */
+   *  presence long before that, which is the run's L4002. A once task is left out: its seat's
+   *  proved exit cancels it. */
   protected failSeatTurns(name: string, uid: string): void { return this.turnRelay.failSeatTurns(name, uid); }
 
   /** Adopt one inherited TURN goal at boot (the reconcile sweep's turn branch): a non-terminal
@@ -2131,7 +2129,7 @@ export class Manager {
     const retire = once.retire === undefined ? undefined : { connector: once.retire, name: a.name, uid: a.lifecycleUid };
     // A startup watch that failed stopped the seat itself, possibly before the launch read that outcome.
     void a.handle.waitForExit!().then(
-      () => this.settleOnceTurn(once.ref, once.stopReason ?? (a.handle.startupOutcome?.() === "failed" ? "launch-failed" : "seat-exited"), retire),
+      () => this.settleOnceTurn(once.ref, once.stopReason ?? (a.handle.startupOutcome?.() === "failed" ? "launch-failed" : "seat-exited"), retire, once.stoppedBy),
       (e) => console.error(`! ${a.name}: its exit could not be proved (${rejectionText(e)}); its once task stays owed`),
     );
   }
@@ -2140,7 +2138,7 @@ export class Manager {
    *  the seat's launched processes gone, cancel the task with `reason` if it has no terminal yet,
    *  then drop its index entry. One flight per task; a failure keeps it in {@link onceSettles} and
    *  the turn sweep retries it. */
-  protected settleOnceTurn(ref: GoalRef, reason: string, retire?: OnceRetire): Promise<void> { return this.turnRelay.settleOnceTurn(ref, reason, retire); }
+  protected settleOnceTurn(ref: GoalRef, reason: string, retire?: OnceRetire, stoppedBy?: OnceStopper): Promise<void> { return this.turnRelay.settleOnceTurn(ref, reason, retire, stoppedBy); }
 
   /** Cancel a once task with `reason` unless it already has a terminal. */
   protected commitOnceCancel(ref: GoalRef, reason: string): Promise<void> { return this.turnRelay.commitOnceCancel(ref, reason); }
@@ -2173,8 +2171,8 @@ export class Manager {
     return this.seatCustody.reserveCustody(runtime);
   }
 
-  protected spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined): Promise<AgentHandle> {
-    return this.seatCustody.spawnCustodied(runtime, name, spec, cwd, reserved);
+  protected spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, connector?: string): Promise<AgentHandle> {
+    return this.seatCustody.spawnCustodied(runtime, name, spec, cwd, reserved, false, connector);
   }
 
   /** Keep launch provenance independent of status and runtime wire contracts: {@link watchConnectorHolder}. */

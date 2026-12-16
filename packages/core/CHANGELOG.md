@@ -1,5 +1,78 @@
 # @cotal-ai/core
 
+## 0.206.0
+
+### Minor Changes
+
+- 7c4515f: An agent's owner can now stop the running turn and send new words in its place in one call. The `agent` endpoint, revision 13, adds `turn-now`: the agent queues the words ahead of everything else, stops only the turn that was running, and starts nothing until that stop answers, so the stop never reaches the new words. A key makes a repeat answer the first answer. Presence shows `agentEndpoint.turnNow` where it is served: Claude Code structured seats, Claude Code plugin seats with an event plane, and Codex.
+- 29b892a: Hosted retained-agent validation now returns typed refusals for revoked, retired, superseded and unknown lifecycles so a Manager can tell a permanently invalid seat apart from a damaged local token or a transient registry fault.
+- 719af3c: A steer on a Claude Code seat no longer says its words were delivered while they sit in the plugin's own list, and a steer whose turn is stopped before the next tool call now reads refused, with its words still readable. The agent answers `unavailable` with outcome `unknown` and a `steer-state` detail whose state is `pending`, frees the hand-over slot, and keeps the key. A repeat under the key then reads `delivered` once Claude Code accepted the words as a row for the turn's next request, which is all Claude Code reports, `refused` with `failed-precondition` when the turn ended first, and `unknown` when the seat cannot tell, never `delivered`. At most 5 steers wait this way at once.
+  
+  Each steer is now an item of the read-back store from its hand-over, `taken` until it settles, with its words as the preview, so a page that follows `sent` sees the change when the store's `seq` moves and needs no second request. The command mod parks a `settle` request for each queued steer and answers it when Claude Code accepted the words or the turn ended without them. The owner session reads `pending` as `taken`; a reader built before this change reads that state as no state and shows the steer as lost.
+  
+  An agent's `agentEndpoint` presence gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while it serves `steer` and its connector can say. The Claude Code seat shows `tool-boundary` and `note`; Codex shows neither. No command, schema or digest of the `agent` cluster changes.
+
+## 0.205.2
+
+### Patch Changes
+
+- 10f5d38: Setting up the streams of a space that already exists sends 34 requests to the broker where it sent 45, for a space without plugin channels. Setup reads each of the space's 33 streams once. For 12 of them it sends a create only when the read does not show the config the stream should have, and the broker still refuses one that differs. The other streams are created only when they are absent. A read the broker refuses or does not answer is an error, and is not taken for a missing stream.
+
+## 0.205.1
+
+### Patch Changes
+
+- e167d8e: An endpoint describe that gets no reply now waits longer between its repeat requests, so a 10 second wait sends about 8 requests where it sent about 40. The gap starts at 250 ms and doubles up to 2 seconds inside the same deadline, so a manager that registers late is still found, at most 2 seconds after it registers.
+
+## 0.205.0
+
+### Minor Changes
+
+- ac4e910: `fetchArtifact`, `beginPut` and `commitPut` can now be cancelled with an `AbortSignal`, passed as `{ signal }` in a new optional last argument. Once the signal aborts, the call rejects with the signal's reason, sends no further endpoint call or `fetch-chunk`, and stops a range request that the store has not answered. A call without a signal behaves as before.
+
+## 0.204.0
+
+### Minor Changes
+
+- 98e6b79: An agent holding the `artifacts` capability can now fetch a file attached in a channel it reads with the new `cotal_artifact_fetch` tool, which saves it in the agent's workspace. The tool takes the artifact's digest and channel. It checks the bytes against the digest before writing anything, and saves the file privately at `.cotal/attachments/<digest>/<name>` under the session's workspace root. A symbolic link or another user's file on the way is refused, and the attachments folder holds an ignore file so fetched files stay out of the workspace's commits. A PNG, JPEG, GIF or WebP image of up to 2 MiB also comes back as an image in hosts that show tool images: Claude Code, Codex, Jcode and pi. OpenCode and Hermes give the path. A session started outside a manager has no workspace root, and the tool refuses there.
+  
+  Each connector now passes the workspace root to every managed session, including one with events off. Only `COTAL_EVENTS` turns on the event plane, as before.
+  
+  For integrators, `@cotal-ai/core` adds `beginPut` and `commitPut`, the two ends of an artifact put for a caller that hashes the bytes itself and sends them to the upload link, such as a browser. `putArtifact` is unchanged and now uses them. Tool results in `@cotal-ai/connector-core` can carry images.
+
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+### Patch Changes
+
+- e2b2354: An update no longer stops a step as too slow because the computer slept or froze while it ran. The release archive check's limits on each npm call and the staging install's idle and overall limits now count the time the update runs, and a pause while the computer sleeps or the update is stopped counts for at most two seconds; each limit and its message are otherwise unchanged. `@cotal-ai/core` exports `runningTimer`, a limit that runs in one-second slices and charges a sleep or a stop at most two seconds.
+
+## 0.203.4
+
+### Patch Changes
+
+- e4f71bc: An OpenCode agent's session database is now removed when the agent is stopped or retired, and a new agent with the same name no longer opens an earlier agent's database. Each agent keeps its database under `<workspace>/.cotal/seat-stores/<lifecycle>/`, which a restart, a wake or a resume of that agent reopens. The Manager removes the folder when it retires the agent, including a run-once helper that finished, a shutdown and a sleeping agent that is retired, and `cotal spawn` removes it when its foreground agent exits. Startup logs move to `<workspace>/.cotal/opencode-boot/<name>.<token>.log` and stay after the database is removed. Folders left under `.cotal/opencode/<name>/` by earlier versions are not removed. A launch with no lifecycle, such as an example that runs the launcher by hand, still keeps one database per name there.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+### Patch Changes
+
+- 7758150: A chat on a static mesh whose short-lived control credential ran out before the chat-open request could be sent now tries once more with a fresh credential. The credential's expiry is fixed when it is issued, so if it had passed before the credential's issuance recorded it, or before its connection to the broker opened, no chat-open request was sent. In either case the chat now discards it, issues one fresh credential under the same checks as the first, and sends the chat-open request once; an open issues at most two credentials. If the second one fails the same way, the chat says so: "The credential expired before this issuance recorded it. No chat-open request was sent." or "The connection did not open, and the credential has now expired. No chat-open request was sent." Any other failure keeps its own message, and a request that may already have reached the Manager is never sent again.
+
+## 0.203.1
+
+### Patch Changes
+
+- 0a5a392: A call answered by whichever instance of an endpoint is free no longer discards a valid reply that arrives after the computer slept. The call measured its remaining time on the wall clock, which jumps by the whole sleep, while its own deadline timer had let the reply through; it now measures that time on the same clock as the timer, so the reply is checked and returned.
+- 397cb36: A command waiting for a lock, an update or the background service no longer gives up at once when the computer wakes from sleep. Lock waits, the wait for another command to finish changing the installation, the extension and update waits, and the background service's recovery waits now count only the time they spent waiting, so a computer that slept, a stopped process or a clock change no longer uses up the wait, and the command checks again before it reports that another process is in the way.
+
 ## 0.203.0
 
 ### Minor Changes

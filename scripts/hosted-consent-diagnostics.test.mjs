@@ -76,3 +76,44 @@ test('actual hosted matrix path archives before spawn assertion and Manager clea
   assert(source.indexOf('report.managerHost.diagnosticsBeforeCleanup = archiveHostedDiagnostics') < source.indexOf("report.managerHost.stop = await daemon('stop owned daemon-hosted Manager'"));
   assert(source.includes('const recorder = daemonHostedManager ? writeHostedSeatRecorder(fixture, seat) : undefined'));
 });
+
+test('generated daemon-hosted seat answers only an upgrade-proof request, once, with its lifecycle and loaded core', t => {
+  const root = mkdtempSync(join(tmpdir(), 'consent-turn-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const line = source.split('\n').find(line => line.trimStart().startsWith('? `import {CotalEndpoint'));
+  assert(line, 'the daemon-hosted seat program line');
+  const core = join(root, 'core', 'dist', 'index.js');
+  mkdirSync(join(root, 'core', 'dist'), { recursive: true });
+  writeFileSync(join(root, 'core', 'package.json'), JSON.stringify({ name: '@cotal-ai/core', version: '9.9.9' }));
+  writeFileSync(core, `import {writeFileSync} from 'node:fs';
+export const partsToText = parts => parts.map(p => p.text).join(' ');
+export class CotalEndpoint {
+  constructor(options) { this.options = options; this.handlers = {}; this.sent = []; this.acks = []; }
+  on(event, handler) { this.handlers[event] = handler; return this; }
+  async unicast(to, text, opts) { this.sent.push({ to, text, replyTo: opts?.replyTo }); return { id: 'r' + this.sent.length }; }
+  async stop() {}
+  async start() {
+    setTimeout(() => {
+      for (const message of JSON.parse(process.env.FAKE_MESSAGES)) this.handlers.message?.(message, { ack: () => this.acks.push(message.id) });
+      setTimeout(() => { writeFileSync(process.env.FAKE_RECORD, JSON.stringify({ consume: this.options.consume, sent: this.sent, acks: this.acks })); process.exit(0); }, 200);
+    }, 0);
+  }
+}
+`);
+  const expression = line.slice(line.indexOf('`'), line.lastIndexOf('`') + 1);
+  const seat = join(root, 'seat.mjs');
+  writeFileSync(seat, new Function('core', `return ${expression}`)(new URL(`file://${core}`).href));
+  writeFileSync(join(root, 'sentinel.creds'), 'sentinel');
+  const record = join(root, 'record.json');
+  const message = (id, text) => ({ id, from: { id: 'peer.id' }, parts: [{ kind: 'text', text }] });
+  const result = spawnSync(process.execPath, [seat], { encoding: 'utf8', timeout: 10000, env: { ...process.env,
+    COTAL_BEARER_CMD: JSON.stringify(['true']), COTAL_SENTINEL_CREDS: join(root, 'sentinel.creds'), COTAL_SPACE: 'space', COTAL_SERVERS: 'nats://127.0.0.1:1',
+    COTAL_OWNER: 'u_owner', COTAL_ACTOR: 'upgrade_proof_worker', COTAL_NAME: 'upgrade_proof_worker', COTAL_LIFECYCLE_UID: 'lc-1',
+    FAKE_RECORD: record, FAKE_MESSAGES: JSON.stringify([message('m1', 'upgrade-proof:before'), message('m2', 'hello')]) } });
+  assert.equal(result.status, 0, result.stderr);
+  const seen = JSON.parse(readFileSync(record, 'utf8'));
+  assert.equal(seen.consume, true, 'the seat consumes its inbox');
+  assert.deepEqual(seen.sent, [{ to: 'peer.id', text: 'upgrade-proof:before:lc-1:9.9.9', replyTo: 'm1' }]);
+  assert.deepEqual(seen.acks.sort(), ['m1', 'm2']);
+});

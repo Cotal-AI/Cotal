@@ -17,7 +17,7 @@ import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAutho
  *  - the service handle: the `auth-service` command name + the readiness contract (poll the
  *    discovery file the daemon writes only after BOTH planes are bound, then confirm /health).
  */
-import { assertDerivedOwnerToken, assertLifecycleToken, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationRequest, type RemoteRetainedAgentValidationResult, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, isCredentialTransportUrl, registry, retryAfterSeconds, type AuthPreflightInput, type AuthPreflightVerdict, type AuthPrepareInput, type AuthPrepared, type AuthProvider, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAdminAuthorizationResult, type RemoteManagerAuthorityMaterial, type RemoteManagerAuthorityRequest, type RemoteManagerGoalIndexScanRequest, type RemoteManagerGoalIndexScanResult, type RemoteManagerMaintenanceRequest, type RemoteManagerMaintenanceResult, type RemoteManagerParticipationAuthorizationRequest, type RemoteManagerParticipationAuthorizationResult, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagedAgentPrepareRetirementResult, type RemoteManagedAgentRuntimeRequest, type RemoteManagedAgentRuntimeResult, type RemoteRetainedAgentValidationAnswer, type RemoteRetainedAgentValidationRequest, type RemoteRunAdmissionRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptRequest, type RemoteRunAttemptResult, type SecretStore, type UserAuthGrant, type ManagerInstanceListing, type UserCredentialsRequest, type UserCredentialsResult } from "@cotal-ai/core";
 import { readLocalSpawnRouting, readRegisteredSpawnRouting, type SpawnBroker } from "./spawn-routing-observation.js";
 import { loginRecoveryCommand, assertUserAuthInfo, canonicalRoot, credentialFailure, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, loadMeshes, probeLiveness, readMesh, spaceSegment, userAuthStateDir, type UserAuthInfo } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
@@ -198,7 +198,15 @@ export const cotalAuthProvider: AuthProvider = {
   },
   async requestRemoteRunCancel({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "cancelling a hosted run");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run cancel") as Promise<import("@cotal-ai/core").RemoteRunCancelResult>;
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run cancel") as import("@cotal-ai/core").RemoteRunCancelResult;
+    } catch (error) {
+      // Inspect grants nothing, so a host refusal there executed nothing. The sentence is fixed: the host's
+      // own words differ by cause and would tell an unknown run from an unauthorized caller.
+      if (request.stage === "inspect" && error instanceof ManagerAuthorityRefusal && error.status < 500 && error.status !== 429)
+        throw new EpEnvelopeError("permission-denied", "run-cancel request is not authorized", undefined, "not-executed");
+      throw error;
+    }
   },
   async requestRemoteRunRevoke({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "revoking a hosted run");
@@ -529,9 +537,9 @@ export const cotalAuthProvider: AuthProvider = {
     return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager participation authorization") as Promise<RemoteManagerParticipationAuthorizationResult>;
   },
 
-  async validateRemoteRetainedAgent({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRetainedAgentValidationRequest }): Promise<RemoteRetainedAgentValidationResult> {
+  async validateRemoteRetainedAgent({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRetainedAgentValidationRequest }): Promise<RemoteRetainedAgentValidationAnswer> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "validating retained manager authority");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager retained-agent validation") as Promise<RemoteRetainedAgentValidationResult>;
+    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager retained-agent validation") as Promise<RemoteRetainedAgentValidationAnswer>;
   },
 
   /** Client half of host-owned managed agent enrollment (#1972 §3.4). The request carries only the

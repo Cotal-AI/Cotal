@@ -7,7 +7,8 @@ import { aclEnv, controlEndpoint, launchArmsEvents, launchEnv, materialEnv, mcpS
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
-import { STRUCTURED_VERSION, record, structuredArgs } from "./structured-transport.js";
+import { STRUCTURED_FLOOR, record, structuredArgs, structuredVersionRefusal } from "./structured-transport.js";
+import { pinSession } from "./session-state.js";
 
 export const PERMISSION_MODE_ID = "permission-mode";
 export const STRUCTURED_PERMISSION_MODES = ["default", "plan"] as const;
@@ -28,17 +29,19 @@ export function claudeSeatMode(value: unknown): "interactive" | "structured" {
   throw new Error("Claude Code seat-mode must be interactive or structured.");
 }
 
-function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record<string, string>): string | undefined {
+/** The Claude binary when its `--version` is a 2.1.x release at or above the floor, else the reason it cannot run structured mode. */
+function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record<string, string>): { bin: string } | { refusal: string } {
   const bin = resolveHostExe(opts.resolvedBinaries?.claude ?? "claude", env);
-  if (!bin) return undefined;
+  if (!bin) return { refusal: "Claude Code was not found on this host" };
   const version = spawnSync(bin, ["--version"], { env, encoding: "utf8", timeout: 2_000, maxBuffer: 8192, windowsHide: true });
-  const named = version.stdout?.trim().split(/\s/, 1)[0];
-  return version.status === 0 && named === STRUCTURED_VERSION ? bin : undefined;
+  if (version.status !== 0) return { refusal: "Claude Code did not report its version" };
+  const refusal = structuredVersionRefusal(version.stdout?.trim().split(/\s/, 1)[0]);
+  return refusal ? { refusal } : { bin };
 }
 
 export function claudeSeatModes(opts: SeatModeOpts = {}): readonly SeatModeInfo[] {
   const rows: SeatModeInfo[] = [{ id: "interactive", label: "Interactive" }];
-  if (qualifiedBinary(opts, launchEnv())) rows.push({ id: "structured", label: "Structured" });
+  if ("bin" in qualifiedBinary(opts, launchEnv({ path: opts.resolvedPath }))) rows.push({ id: "structured", label: "Structured" });
   return rows;
 }
 
@@ -79,8 +82,9 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (Object.values(opts.modes ?? {}).some((v) => v !== false)) throw new Error("Structured Claude Code does not enable paid or ultracode modes.");
   if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant)) throw new Error("Claude Code does not support that effort level.");
   if (opts.model?.startsWith("-")) throw new Error("Claude Code model ids cannot begin with a hyphen.");
-  const bin = qualifiedBinary(opts, nativeEnv);
-  if (!bin) throw new Error(`Structured Claude Code requires the direct Linux runtime and Claude Code ${STRUCTURED_VERSION}.`);
+  const qualified = qualifiedBinary(opts, nativeEnv);
+  if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or later on the direct Linux runtime: ${qualified.refusal}.`);
+  const { bin } = qualified;
   if (!trusted(opts.cwd, nativeEnv)) throw new Error("Trust this working directory in Claude Code before launching a structured seat.");
   const permissionMode = permission(opts);
   const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",
@@ -105,11 +109,13 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
   const artifacts: string[] = [];
   try {
     const control = controlEndpoint(opts.space, opts.name, artifacts);
+    const pin = pinSession(opts);
+    plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;
     if (persona) plan.args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", persona));
-    return { command: process.execPath, args: [controller], headless: true, control, artifacts, env: {
-      ...env, ...aclEnv(opts), ...nameEnv(opts),
+    return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
+      ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts),
       ...materialEnv({ ...opts, control }, artifacts),
       [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify(plan)),
       COTAL_CONTROL_SOCKET: control.path,
@@ -122,7 +128,9 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
       ...(agentFile ? { COTAL_AGENT_FILE: agentFile } : {}),
       ...(opts.model ? { COTAL_MODEL: opts.model } : {}),
       ...(opts.variant ? { COTAL_VARIANT: opts.variant } : {}),
-      ...(launchArmsEvents(opts) ? { COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: opts.workspaceRoot! } : {}),
+      ...(launchArmsEvents(opts) ? { COTAL_EVENTS: "1" } : {}),
+      // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
+      ...(opts.workspaceRoot ? { COTAL_WORKSPACE_ROOT: opts.workspaceRoot } : {}),
     } };
   } catch (error) {
     discardLaunchArtifacts(artifacts);

@@ -12,7 +12,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { GATEWAY_CONNECTING, GATEWAY_TOOLS, serveGatewayStdio, type GatewayConnection } from "@cotal-ai/connector-core";
 import { readCliRecord } from "./cli-record.js";
-import { CodexController, codexParentBinary } from "./native-queue.js";
+import { connectedCodexNative } from "./native-connected.js";
+import { CodexController, codexParentBinary, isCodexRefusal } from "./native-queue.js";
 import { createCodexPersonalHost, type ApprovalNotice } from "./personal-host.js";
 
 /** Every queued notice is marked as Cotal's, so the conversation never reads it as the person's. */
@@ -86,6 +87,13 @@ export async function serveCodexPersonal(): Promise<void> {
       void native().offer(thread, `${APPROVAL_KEY}${notice.id}-`, approvalNotice(notice))
         .catch(() => log("the person's decision could not be queued in this conversation"));
     },
+    // The connection's native controls: what Codex answers from its store for this conversation.
+    commands: (thread, facts) => ({
+      targets: new Set(),
+      list: async () => [],
+      dispatch: async () => { throw new Error("a connected Codex conversation runs no commands from Cotal"); },
+      native: connectedCodexNative({ request: (method, params) => native().native(method, params) }, thread, facts.cwd, isCodexRefusal),
+    }),
     released(thread, connection) {
       void native().withdraw(thread, `${WAKE_KEY}${connection}-`)
         .catch(() => log("a queued Cotal notice could not be withdrawn"));

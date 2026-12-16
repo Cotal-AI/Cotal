@@ -125,6 +125,8 @@ Answer a checkpoint on an active run directly with `cotal run answer`.
 cotal run resume <runId>
 ```
 
+Resume the run from the caller that started it; a resume from another caller is refused.
+
 A program that does not validate is refused before anything is recorded, with every problem in the
 answer as the validator would print it. The driver records the program beside the run, so `resume`
 takes the run id alone and the manager reads the source back. If a hosted resume refuses `--file`,

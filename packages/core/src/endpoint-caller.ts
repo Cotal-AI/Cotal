@@ -15,8 +15,13 @@ const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint
 /** A describe is the reserved read-only discovery bootstrap, so an unanswered request may be
  *  re-published within its ORIGINAL deadline. Core NATS does not retain a request sent before a
  *  responder subscribes; without this bounded retry, a responder that registers one moment later
- *  is invisible until the caller pays the whole deadline. Commands are never retried here. */
+ *  is invisible until the caller pays the whole deadline. Commands are never retried here.
+ *  The gap between re-publishes starts at DESCRIBE_RETRY_MS and doubles up to
+ *  DESCRIBE_RETRY_MAX_MS: 250, 500, 1000, 2000, 2000 ms. The base and the factor are SPEC 13.8's.
+ *  The cap here is 2 s, not its 15 s, and there is no jitter, so a responder that registers late
+ *  is found within 2 s of registering. */
 const DESCRIBE_RETRY_MS = 250;
+const DESCRIBE_RETRY_MAX_MS = 2000;
 
 /** Format a caught value on a path that cannot afford to throw (timer/callback). A
  *  poisoned `Error.message` getter or `toString` must not escape the catch; the
@@ -83,7 +88,7 @@ export async function describeEndpoint(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; signal?: AbortSignal } = {},
+  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; minEpoch?: number; signal?: AbortSignal } = {},
 ): Promise<{ answer: DescribeAnswer; responder: { instanceId: string; epoch: number } }> {
   opts.signal?.throwIfAborted();
   if (opts.classInstanceId !== undefined) {
@@ -110,7 +115,7 @@ export async function describeEndpoint(
   };
   let sub: Subscription | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let retryTimer: ReturnType<typeof setInterval> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let denialWatch: { denied: Promise<never>; release(): void } | undefined;
   let onAbort: (() => void) | undefined;
   const startedAt = performance.now();
@@ -148,6 +153,7 @@ export async function describeEndpoint(
           // select a replacement for their launching manager. The existing read-only retry
           // stays inside the original deadline and never retries a command here.
           if (opts.classInstanceId !== undefined && parsed.instanceId !== opts.classInstanceId) return;
+          if (opts.minEpoch !== undefined && parsed.epoch < opts.minEpoch) return;
           resolve({ body: reply as unknown as Record<string, unknown>, responder: { instanceId: parsed.instanceId, epoch: parsed.epoch } });
         },
       });
@@ -158,12 +164,17 @@ export async function describeEndpoint(
       // deadline expires; this neither extends the budget nor retries the command being resolved.
       // `publish` throws synchronously after close/drain. A timer throw escapes the caller's promise
       // and crashes the process, so make transport loss settle this describe instead.
-      retryTimer = setInterval(() => {
+      let gapMs = DESCRIBE_RETRY_MS;
+      const republish = () => {
         try { nc.publish(subject, request); }
         catch (e) {
           reject(new EpEnvelopeError("unavailable", `the describe retry for ${endpoint} could not publish: ${caughtText(e, "unknown publish failure")}`));
+          return;
         }
-      }, DESCRIBE_RETRY_MS);
+        gapMs = Math.min(gapMs * 2, DESCRIBE_RETRY_MAX_MS);
+        retryTimer = setTimeout(republish, gapMs);
+      };
+      retryTimer = setTimeout(republish, gapMs);
     });
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(unanswered(deadlineMs)), deadlineMs); });
     const { body: reply, responder } = await Promise.race([got, timeout, denialWatch.denied, cancelled]);
@@ -178,7 +189,7 @@ export async function describeEndpoint(
   } finally {
     sub?.unsubscribe();
     if (timer !== undefined) clearTimeout(timer);
-    if (retryTimer !== undefined) clearInterval(retryTimer);
+    if (retryTimer !== undefined) clearTimeout(retryTimer);
     if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
     // Release on EVERY exit, success included. See {@link openPublishDenialWatch}.
     denialWatch?.release();
@@ -233,6 +244,8 @@ export async function invokeCommand(
     caller?: IssuedCaller;
     /** Stay on the class rail even if the broker refuses the publish. */
     noInstanceRepair?: boolean;
+    /** Ignore reply subjects from epochs strictly below this floor while waiting for the addressed incarnation. */
+    minEpoch?: number;
     /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
     fitArgs?: EpArgsFit;
   },
@@ -304,6 +317,7 @@ export async function invokeCommand(
   }, {
     deadlineMs: deadline - Date.now(),
     signal: opts.signal,
+    ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
     currentEpoch: opts.currentEpoch ?? describeBound,
     // What the currency hook returns decides how a stale-epoch refusal is worded and marked: the

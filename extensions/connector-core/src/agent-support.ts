@@ -1,5 +1,8 @@
 import { hostname } from "node:os";
-import { AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, type DmDurableMissingError, type Presence } from "@cotal-ai/core";
+import {
+  AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type Presence,
+} from "@cotal-ai/core";
+import { isLocalServer } from "./agent-channels.js";
 import { eventPlaneArmed, type AgentConfig } from "./config.js";
 import type { CommandDispatcher } from "./agent-commands.js";
 import type { AgentNaming } from "./agent-naming.js";
@@ -78,6 +81,8 @@ export interface MeshAgentOptions {
   naming?: AgentNaming;
   /** Write a formatted connector diagnostic, including its newline. Defaults to stderr. */
   writeDiagnostic?: (line: string) => void;
+  /** Opaque handoff state returned by {@link MeshAgent.suspendForHandoff} for an in-process worker swap. */
+  handoff?: unknown;
 }
 
 /** Host-authorized participation for one native personal connection. The connector validates the
@@ -108,6 +113,16 @@ export const ENDPOINT_ERROR_LOG_WINDOW_MS = 30_000;
  *  cannot grow the map. */
 export const MAX_ENDPOINT_NOTICES = 16;
 
+
+/** What a mesh call says when the link is down: the concrete connection failure when there is one,
+ *  otherwise the one remedy that fits where the broker is. */
+export function notConnectedText(servers: string, issue: string | undefined): string {
+  if (issue) return `not connected to the mesh at ${servers}: ${issue}`;
+  const remedy = isLocalServer(servers)
+    ? "is it running? (`cotal up`)"
+    : "it did not become reachable — check that the mesh is up and that this machine can reach it.";
+  return `not connected to the mesh at ${servers} — ${remedy}`;
+}
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -155,4 +170,22 @@ export function missingInboxIssue(e: DmDurableMissingError): string {
   return "this session's direct-message inbox is missing on the broker, and on an authenticated mesh only a new launch " +
     "creates one, so reconnecting cannot restore it. Restart this session, or respawn it if a manager launched it. " +
     `Missing durable "${e.durable}" on stream "${e.stream}". Retries continue in case a broker restore brings it back.`;
+}
+
+/** Whether an invocation is a self-targeted lifecycle `run-answer` that the Manager which relayed this seat's
+ *  pending pause may take: a user-auth mesh with a Manager instance, no instance chosen by the caller, not an
+ *  amendment, and a run and step named. The caller still checks that the pause is pending. */
+export function pauseAnswerCandidate(
+  config: AgentConfig,
+  endpoint: string,
+  command: string,
+  args: Record<string, unknown> | undefined,
+  opts: NonNullable<Parameters<CotalEndpoint["invokeService"]>[3]>,
+): boolean {
+  const user = config.userAuth;
+  return (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
+    config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
+    opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
+    (args?.endpoint === undefined || args.endpoint === endpoint) &&
+    typeof args?.runId === "string" && typeof args?.stepKey === "string";
 }

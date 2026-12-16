@@ -60,7 +60,7 @@ function rig(session: string) {
   roots.push(root);
   process.env.COTAL_WORKSPACE_ROOT = root;
   const broker = new Broker();
-  const mesh = { ep: broker, waitUntilConnected: async () => {} } as unknown as MeshAgent;
+  const mesh = { eventPlane: { principal: () => broker.principal, events: () => broker }, waitUntilConnected: async () => {} } as unknown as MeshAgent;
   const stops: (number | null)[] = [];
   const errors: string[] = [];
   const events = new PiEvents(mesh, "plane", (error, retryInMs) => {

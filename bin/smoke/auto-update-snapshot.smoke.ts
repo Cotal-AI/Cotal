@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { acquireLock, inspectLock, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, claimUpdateClosureAccess, connectorConfigDir, retainConnectorConfig, prepareCotalHomeForWrite, ProtectedRecordStore, protectedResolvedDirectory } from "@cotal-ai/workspace";
-import { snapshotUpdateClosure } from "../../implementations/cli/src/lib/update-snapshot.js";
+import { claimSnapshotLocks, snapshotUpdateClosure } from "../../implementations/cli/src/lib/update-snapshot.js";
 import { reclaimInterruptedUpdateSnapshots } from "../daemon/update-snapshot-cleanup.js";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 
@@ -124,14 +124,14 @@ try {
     mkdirSync(unsafe, { mode: 0o700 });
     chmodSync(unsafe, 0o777);
     process.env.XDG_CONFIG_HOME = unsafe;
-    assert.throws(() => snapshotUpdateClosure());
+    assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks()));
     assert.equal(existsSync(join(unsafe, "cotal")), false);
     assert.equal(statSync(unsafe).mode & 0o777, 0o777);
     chmodSync(unsafe, 0o700);
     const linked = join(root, "linked");
     symlinkSync(join(root, "missing-target"), linked);
     process.env.XDG_CONFIG_HOME = linked;
-    assert.throws(() => snapshotUpdateClosure());
+    assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks()));
     assert.equal(existsSync(join(root, "missing-target")), false);
     const physical = join(root, "physical-home"), home = join(root, "linked-home");
     mkdirSync(physical, { mode: 0o700 });
@@ -145,13 +145,13 @@ try {
     const directory = store.directory(true)!;
     assert.equal(directory, realpathSync(directory), "service children receive a physical state directory");
     for (let attempt = 0; attempt < 2; attempt++) {
-      const linkedSnapshot = snapshotUpdateClosure();
+      const linkedSnapshot = snapshotUpdateClosure(claimSnapshotLocks());
       assert.ok(existsSync(linkedSnapshot.path));
-      snapshotUpdateClosure(linkedSnapshot.path).discard();
+      snapshotUpdateClosure(claimSnapshotLocks(linkedSnapshot.path)).discard();
       assert.equal(existsSync(linkedSnapshot.path), false);
     }
     chmodSync(physical, 0o777);
-    assert.throws(() => snapshotUpdateClosure(), /writable/);
+    assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks()), /writable/);
     assert.throws(() => prepareCotalHomeForWrite(), /writable/);
     chmodSync(physical, 0o700);
     const linkParent = join(root, "link-parent");
@@ -161,7 +161,7 @@ try {
     process.env.XDG_CONFIG_HOME = join(linkParent, "home", "fresh-config");
     const linkedStore = new ProtectedRecordStore("services", "link-parent", value => value);
     chmodSync(linkParent, 0o777);
-    assert.throws(() => snapshotUpdateClosure(), /link-parent.*writable/);
+    assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks()), /link-parent.*writable/);
     assert.equal(existsSync(join(physical, "fresh-config")), false);
     assert.throws(() => prepareCotalHomeForWrite(), /link-parent.*writable/);
     assert.throws(() => linkedStore.directory(true), /link-parent.*writable/);
@@ -173,11 +173,11 @@ try {
     chmodSync(linkParent, 0o1777);
     assert.throws(() => protectedResolvedDirectory(join(linkParent, "home")), /link-parent.*writable/);
     chmodSync(linkParent, 0o700);
-    const safeSnapshot = snapshotUpdateClosure();
+    const safeSnapshot = snapshotUpdateClosure(claimSnapshotLocks());
     safeSnapshot.discard();
     assert.ok(linkedStore.directory(true));
     chmodSync(linkParent, 0o777);
-    assert.throws(() => snapshotUpdateClosure(), /link-parent.*writable/);
+    assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks()), /link-parent.*writable/);
     assert.throws(() => linkedStore.directory(), /link-parent.*writable/);
     chmodSync(linkParent, 0o700);
     const intermediate = join(root, "intermediate");
@@ -194,18 +194,18 @@ try {
     process.env.XDG_CONFIG_HOME = join(root, "config");
   }
   assert.equal(existsSync(config), false);
-  const fresh = snapshotUpdateClosure();
+  const fresh = snapshotUpdateClosure(claimSnapshotLocks());
   assert.ok(existsSync(fresh.path));
   if (process.platform !== "win32") assert.equal(statSync(config).mode & 0o777, 0o700);
   fresh.discard();
   if (process.platform !== "win32") {
     chmodSync(config, 0o755);
-    const existing = snapshotUpdateClosure();
+    const existing = snapshotUpdateClosure(claimSnapshotLocks());
     assert.equal(statSync(config).mode & 0o777, 0o755);
     existing.discard();
   }
   for (const dir of [seed, extensions]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "stamp"), "previous"); }
-  const snapshot = snapshotUpdateClosure();
+  const snapshot = snapshotUpdateClosure(claimSnapshotLocks());
   for (const dir of [seed, extensions]) writeFileSync(join(dir, "stamp"), "replacement");
   writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "restoring", snapshot: snapshot.path, reason: "smoke" });
   snapshot.restore();
@@ -213,7 +213,7 @@ try {
   assert.ok(readUpdateRecovery()!.renames!.every(entry => entry.done));
   snapshot.discard(); clearUpdateRecovery();
 
-  const resumed = snapshotUpdateClosure();
+  const resumed = snapshotUpdateClosure(claimSnapshotLocks());
   writeFileSync(join(seed, "stamp"), "replacement");
   const failed = join(resumed.path, "failed-stamp");
   renameSync(join(seed, "stamp"), failed);
@@ -221,14 +221,14 @@ try {
     { from: join(seed, "stamp"), to: failed, done: true },
     { from: `${resumed.path}${sep}seed${sep}..${sep}seed${sep}stamp`, to: join(seed, "stamp"), done: false },
   ] });
-  snapshotUpdateClosure(resumed.path).restore();
+  snapshotUpdateClosure(claimSnapshotLocks(resumed.path)).restore();
   assert.equal(readFileSync(join(seed, "stamp"), "utf8"), "previous");
   assert.equal(readFileSync(failed, "utf8"), "replacement");
   assert.ok(readUpdateRecovery()!.renames!.every(entry => entry.done));
   resumed.discard(); clearUpdateRecovery();
 
   for (const outside of ["from", "to"] as const) {
-    const refused = snapshotUpdateClosure();
+    const refused = snapshotUpdateClosure(claimSnapshotLocks());
     const external = join(root, "outside");
     writeFileSync(external, "untouched");
     writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "restoring", snapshot: refused.path, reason: "refuse", renames: [{
@@ -241,7 +241,7 @@ try {
     refused.discard(); clearUpdateRecovery();
   }
   if (process.platform === "linux" || process.platform === "darwin") {
-    const legacy = snapshotUpdateClosure();
+    const legacy = snapshotUpdateClosure(claimSnapshotLocks());
     const entry = join(root, "prefix/lib/node_modules/cotal-ai/dist/cotal.js");
     mkdirSync(join(entry, ".."), { recursive: true, mode: 0o700 });
     writeFileSync(entry, "// installed entry\n");
@@ -255,7 +255,7 @@ try {
       writeFileSync(join(retained, name, "stamp"), "target retained");
     }
     writeUpdateRecovery({ previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "paused", snapshot: legacy.path, reason: "interrupted after retained selection" });
-    snapshotUpdateClosure(legacy.path).restore();
+    snapshotUpdateClosure(claimSnapshotLocks(legacy.path)).restore();
     for (const name of ["seed", "extensions"]) {
       assert.equal(readFileSync(join(config, name, "stamp"), "utf8"), "previous");
       assert.equal(readFileSync(join(retained, name, "stamp"), "utf8"), "target retained");
@@ -273,12 +273,12 @@ try {
     }
     const recovery = { previous: "1.0.0", target: "2.0.0", installed: "2.0.0", phase: "restoring", snapshot: saved, reason: "interrupted retained update" } as const;
     writeUpdateRecovery({ ...recovery, previous: "3.0.0" });
-    assert.throws(() => snapshotUpdateClosure(saved), /invalid update snapshot/);
+    assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks(saved)), /invalid update snapshot/);
     const linkedHome = join(root, "retained-home-alias");
     symlinkSync(root, linkedHome);
     const linkedSnapshot = join(linkedHome, relative(root, saved));
     writeUpdateRecovery({ ...recovery, snapshot: linkedSnapshot });
-    const rollback = snapshotUpdateClosure(linkedSnapshot);
+    const rollback = snapshotUpdateClosure(claimSnapshotLocks(linkedSnapshot));
     rollback.restore();
     for (const name of ["seed", "extensions"]) {
       assert.equal(readFileSync(join(previous, name, "stamp"), "utf8"), "previous snapshot");
@@ -290,7 +290,7 @@ try {
       if (kind === "file") writeFileSync(path, "not a directory");
       if (kind === "symlink") symlinkSync(retained, path);
       if (kind === "foreign") mkdirSync(path, { mode: 0o700 });
-      assert.throws(() => snapshotUpdateClosure(path));
+      assert.throws(() => snapshotUpdateClosure(claimSnapshotLocks(path)));
       assert.equal(readFileSync(join(retained, "seed", "stamp"), "utf8"), "target retained");
     }
   }

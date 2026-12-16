@@ -1,5 +1,105 @@
 # @cotal-ai/workspace
 
+## 0.206.0
+
+### Minor Changes
+
+- f17d698: A Manager the machine daemon runs as its own service unit on Linux starts its terminal agents under custodians outside its own process. Each agent runs under a custodian in a systemd user scope of its own. An agent that cannot be held that way runs in the Manager's process as before, and `cotal manager seats` and `cotal doctor auth` now list every agent a Manager's next stop ends. `@cotal-ai/workspace/control` exports `seatsOutsideCustodyLines` and `readLocalManagerStatuses`, and `launchSeat` in `@cotal-ai/seat` takes a `wrapper` for the program that starts the custodian.
+
+### Patch Changes
+
+- d440d6a: Opening a seat or loading its commands no longer waits for a seat's card unless the seat started within the last 20 seconds.
+- Updated dependencies [7c4515f]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/owner-session@0.206.0
+
+## 0.205.2
+
+### Patch Changes
+
+- 7c0e519: A damaged update recovery record does not stop the daemon from starting or `cotal update --check` from reporting. The daemon starts with automatic updates paused, `cotal update --check` ends in its usual report with one warning, and the record stays where it is. `cotal update` and `cotal update --self` exit 2 with `LIFECYCLE_BLOCKED`, print one line and do not start an update.
+- 64df901: When `update-settings.json` is damaged, Cotal keeps each choice it can still read and treats a choice it cannot read as off until it is set again. Setting a choice copies the damaged file aside first. A file from a newer Cotal is not changed.
+- Updated dependencies [10f5d38]
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/owner-session@0.205.2
+
+## 0.205.1
+
+### Patch Changes
+
+- 9c0ee4d: On Windows, `cotal update --self` no longer waits without end when an npm call of the release archive check stops answering. The check's time limits now apply on Windows as on Linux and macOS: when one comes, or when Cotal stops checking the release being left, it ends the npm processes it captures under cmd.exe at that moment, reading cmd.exe's identity when the stop comes while Cotal still holds it as its child, removes the check's private cache and refuses with the existing timeout message. A process started after that capture which holds none of npm's output is neither ended nor detected. If the tree cannot be shown ended, or a process outside it still holds npm's output after a second, the update refuses and keeps the private cache; on Windows no later update removes that cache.
+- Updated dependencies [e167d8e]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/owner-session@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+  - @cotal-ai/owner-session@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- Updated dependencies [98e6b79]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/owner-session@0.204.0
+
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+  - @cotal-ai/owner-session@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/owner-session@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- Updated dependencies [e4f71bc]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/owner-session@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+  - @cotal-ai/owner-session@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- 7758150: A chat on a static mesh whose short-lived control credential ran out before the chat-open request could be sent now tries once more with a fresh credential. The credential's expiry is fixed when it is issued, so if it had passed before the credential's issuance recorded it, or before its connection to the broker opened, no chat-open request was sent. In either case the chat now discards it, issues one fresh credential under the same checks as the first, and sends the chat-open request once; an open issues at most two credentials. If the second one fails the same way, the chat says so: "The credential expired before this issuance recorded it. No chat-open request was sent." or "The connection did not open, and the credential has now expired. No chat-open request was sent." Any other failure keeps its own message, and a request that may already have reached the Manager is never sent again.
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+
+## 0.203.1
+
+### Patch Changes
+
+- 397cb36: A command waiting for a lock, an update or the background service no longer gives up at once when the computer wakes from sleep. Lock waits, the wait for another command to finish changing the installation, the extension and update waits, and the background service's recovery waits now count only the time they spent waiting, so a computer that slept, a stopped process or a clock change no longer uses up the wait, and the command checks again before it reports that another process is in the way.
+- c7bf595: A Manager no longer refuses a local launch because another Cotal installation's update was interrupted. When two installations share a Cotal home and the interrupted update record and snapshot prove the other installation owns it, the Manager now loads the connector and runtime of a local launch as it already reserved the seat. Any other connector load, an update of the Manager's own installation, a live updater, and a record whose journal or snapshot is missing or disagrees still refuse with "an interrupted update needs restoration".
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/owner-session@0.203.1
+
 ## 0.203.0
 
 ### Patch Changes

@@ -133,6 +133,58 @@ async function ensureInstalled(opts: InstallOptions, steps: SetupStep[]) {
   finally { closure.release(); }
 }
 
+/** What `install` learned when it looked at a running service. `pending` names the one closed reason it did not restart. */
+export type ServicePickup =
+  | { readonly state: "refreshed" }
+  | { readonly state: "pending"; readonly reason: "agents-running" | "generation-pending" | "unconfirmed" | "another-installation"; readonly owner?: { readonly kind: "app" | "cli" } };
+
+/** Bring a running service this installation owns onto this app's version, with no space named and none touched.
+ *  The restart fence is the setup path's own: a Manager that is not stopped is asked first, and a refusal restarts nothing.
+ *  A restart that was requested counts as done only when the daemon is seen answering this version.
+ *  The caller has already read a daemon at another version than `opts.version`; a service at this version is answered before this. */
+export async function pickUpOlderService(opts: InstallOptions): Promise<ServicePickup> {
+  const closure = claimSuspendableDaemonClosure();
+  try { return await pickUpUnderClosure(opts); }
+  finally { closure.release(); }
+}
+
+async function pickUpUnderClosure(opts: InstallOptions): Promise<ServicePickup> {
+  const reply = await queryDaemon(opts);
+  if (!reply.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not answer its status; no service was started");
+  const installation = installedDaemonIdentity(opts.paths, opts.daemonHome);
+  if (!installation.same) {
+    if (reply.result.protocol !== DAEMON_PROTOCOL_VERSION) throw new CommandFailure("refused", "CONFLICT", `the daemon at ${installation.installed} runs Cotal ${reply.result.version}, while this CLI is ${installation.current}; its protocol is incompatible and it was not restarted`, { native: { code: "ANOTHER_INSTALLATION", detail: { owner: installationOwner(installation.installedEntry) } } });
+    return { state: "pending", reason: "another-installation", owner: installationOwner(installation.installedEntry) };
+  }
+  if (reply.result.managers === undefined) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "This service did not report its running agents. Nothing was restarted.");
+  const hosted = reply.result.managers.some((manager) => manager.state !== "stopped");
+  if (hosted) {
+    try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
+    catch (error) {
+      if (!(error instanceof CommandFailure)) throw error;
+      if (error.native?.code === "GENERATION_PENDING") return { state: "pending", reason: "generation-pending" };
+      if (error.native?.code === "SEATS_ACTIVE") return { state: "pending", reason: "agents-running" };
+      throw error;
+    }
+  }
+  let restarted;
+  try { restarted = await restartInstalled(opts.paths, opts.daemonHome, false, opts.version, restartProgress(opts)); }
+  catch (error) {
+    if (hosted && process.platform !== "win32") {
+      try { await managerViaDaemon(opts, { op: "managers-abort-restart" }); }
+      catch { /* The native restart failure remains the primary outcome. */ }
+    }
+    throw error;
+  }
+  if (restarted.recoveredVersion && restarted.recoveredVersion !== opts.version) return { state: "pending", reason: "unconfirmed" };
+  try { await waitForDaemon(opts, 60); }
+  catch (error) {
+    if (error instanceof CommandFailure && error.code === "DEPENDENCY_UNAVAILABLE") return { state: "pending", reason: "unconfirmed" };
+    throw error;
+  }
+  return { state: "refreshed" };
+}
+
 /** A verified unit, including a recovered one. A failed inspection of a recorded unit still refuses setup. */
 export function installedUnitForSetup(paths: DaemonPaths, home?: string): string | undefined {
   try { return planUninstall(paths, home).unit; }
@@ -527,6 +579,14 @@ function refreshSpaces(opts: SetupOptions) {
   return reportWhileWaiting(opts.report, "discover", "still waiting for the sign-in provider", () => exchangeDesktopRequest(opts, { op: "spaces", refresh: true }));
 }
 
+/** Setup's refusal for a Manager that did not answer. A Manager still starting is not absent, so the
+ *  refusal says only what setup could confirm. */
+export function managerNotAnswering(manager: HostedManager, unit: string, space: string, daemonHome: string | undefined): CommandFailure {
+  return new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${manager.reason ?? "the hosted Manager is not answering yet"}. The background service ${unit} answered. Setup could not confirm an answering Manager for ${space} on this computer.`, {
+    remedy: manager.next ?? `read ${codeSpan(daemonCommandCopy("status", daemonHome, [["--space", space]]))}`, native: { code: manager.state.toUpperCase() },
+  });
+}
+
 /** Run setup through an answering Manager, or a connected machine service with the opt-out. */
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   // As in connect-check, a stopped local stack is recorded as prepared, not registered.
@@ -615,7 +675,8 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     if (isWorkflowUpdateWait(manager.reason)) opts.report(manager.reason);
     steps.push({ step: "manager", outcome: manager.state, detail: manager.reason ?? manager.instanceId ?? manager.state });
     opts.report(`manager: ${manager.state}${manager.instanceId ? `, instance ${manager.instanceId}` : ""}`, steps.at(-1));
-    if (manager.state !== "answering") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", manager.reason ?? "the hosted Manager is not answering yet", { remedy: manager.next ?? `read ${codeSpan(daemonCommandCopy("status", opts.daemonHome, [["--space", opts.space]]))}`, native: { code: manager.state.toUpperCase() } });
+    // The service answered every request above, so it stays installed and running; say so rather than leave it unmentioned.
+    if (manager.state !== "answering") throw managerNotAnswering(manager, unit, opts.space, opts.daemonHome);
     const available = manager.connectors?.filter(connector => connector.state === "available") ?? [];
     const names: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
     const applications = [...new Set((manager.connectors ?? []).flatMap(connector => {

@@ -331,7 +331,7 @@ See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) 
 
 ### Open a structured session
 
-Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332, set `seat-mode=structured` to use the session controls instead:
+Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332 or later, when the session protocol matches, set `seat-mode=structured` to use the session controls instead:
 
 ```bash
 cotal spawn --harness claude --detach --opt seat-mode=structured
@@ -339,7 +339,7 @@ cotal spawn --harness claude --detach --opt seat-mode=structured
 
 Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
 
-Send text and images, stop a running turn, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
 
 The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
 
@@ -349,7 +349,21 @@ On an authenticated mesh, the structured seat's `native-controls` catalog lets i
 connection status and selected applied settings without starting a model turn. MCP rows can show the
 reported transport, but omit server configuration, credential data and raw native errors. Context
 token counts and cost remain on `usage`. The structured seat does not report native rate limits.
-Interactive seats do not serve these native reads.
+An interactive seat on an authenticated mesh serves its `native-controls` catalog through the Cotal
+command mod. It shows the same selected preferences, the permission effects and the hook events from
+your user, project, local and `--settings` sources. Managed policy settings are left out. On Claude
+Code 2.1.333 or later it also shows the permission mode, each MCP server's name, scope and connection
+state, and each loaded plugin. Claude Code does not report an MCP server's transport to a mod, so the
+panel leaves it unlabeled. These rows are read-only. To enable, disable or reconnect a server, or to
+install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the seat: the mods API
+does not offer those changes to a plugin.
+
+On Claude Code 2.1.333 or later the interactive seat also lists conversation points: each prompt after
+the first that the conversation can return to. The owner can preview a point to check it still holds
+the same prompt, then restore it. Restore rewinds the conversation to just before that prompt, the way
+Claude Code's own rewind does, and keeps the permission mode. It runs only between turns and does not
+restore files. The catalog is empty while the command mod is not running, for example under `--bare` or
+`disableAllHooks`.
 
 Use **Refresh** in **MCP servers** after a native registration change. Claude Code 2.1.332 can return
 an updated list on request without sending a change notice. It can also keep reporting **Connected**
@@ -381,7 +395,13 @@ request for that session, and Claude Code refuses it if the seat has moved to an
 rename counts as applied once the new name is in the session's transcript. A name that starts with
 `/` or contains a URL is refused, and so is the name the session already has. Sessions still lists
 every Claude session as "Claude session", so the new name shows in Claude Code's own session list,
-not in Sessions. Interactive seats do not offer Rename.
+not in Sessions.
+
+An interactive seat lists its own session in Sessions as "Claude session". Where Claude Code's command
+list offers `/rename`, the owner can rename it from there: Cotal runs Claude Code's own `/rename` between
+turns, and the rename counts as applied once the new name is in the session's transcript. The same
+title rules apply. The owner can search the models and effort levels `claude` lists for the seat's
+login with `model-choices`, the same list `/model` and `/effort` offer.
 
 
 ## Resume a session [#resume-a-session]
@@ -478,9 +498,8 @@ In a supported Code host, the installed native hooks module binds the conversati
 It can deliver complete short messages at idle or supported busy boundaries. Larger messages retain a preview and the inbox path.
 If the module is unavailable or blocked, use `cotal_wait`; an attached reader does not prove the host can start a turn.
 
-Apps that run Claude Code for you, such as T3 Code and Orca, stop an idle session's process. Both do so about 30 minutes after the last turn, which disconnects Cotal, ends the watch on a request you have yet to approve, and leaves nothing to wake.
-The plugin treats every session that Claude Code's own terminal did not start as one such an app may stop. It does not go by the app's name, so an app it has never seen is covered. There, `cotal_connect` asks Claude to start a silent hold as a background task, which keeps the session running. It asks when the connection opens, and also when the request is pending, so the conversation is still there when you approve. While the conversation has a Cotal connection or a pending request and no hold running, the plugin's Stop hook does not let a turn end until Claude starts one.
-Claude Code stops a background command after 2 hours at most, so a hold ends by itself after 110 minutes and asks Claude to start the next one. While the conversation is otherwise idle, that is one short turn about every 2 hours.
+Apps that run Claude Code for you, such as T3 Code and Orca, stop an idle session's process unless it has a background task running. That disconnects Cotal, ends the watch on a request you have yet to approve, and leaves nothing to wake. When each app does so depends on the app and its settings.
+The plugin treats every session that Claude Code's own terminal did not start as one such an app may stop. It does not go by the app's name, so an app it has never seen is covered. There, while the conversation has a Cotal connection or a request waiting for your approval, the plugin's hooks module keeps a silent hold running as a background task. It starts one when the connection opens or the request is left pending, and before Claude Code's 2-hour limit for a background task it starts the next one and stops the current one. It stops the hold when the conversation disconnects, the session ends, or the request is decided. Claude is not asked to run anything, and no turn is spent on it. If the app refuses the plugin's stop, that hold runs to its limit, and Claude Code then tells Claude the task ended, which takes one turn. When the plugin is updated while a conversation is held, it keeps the hold on macOS and Linux. On Windows the plugin cannot tell a reload from a new process, so after an update the hold is not renewed, and a new hold starts at the conversation's next `cotal_connect`.
 
 For ordinary Claude Desktop chat or Claude web, use the hosted HTTPS connector described in [Choose a connection path](#connect-a-claude-chat).
 Authorization and conversation approval are separate steps. Desktop chat has no native module, so ask Claude to retry after approval.

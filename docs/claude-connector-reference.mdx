@@ -315,8 +315,9 @@ Call it before starting a program that uses `participant()`, and renew it before
 reconnect. The manager verifies the current foreground grant still has `run`, the exact lifecycle is
 current and live, and the request came from that lifecycle. A hosted program can then bind only the
 conversation that admitted the run. Pending turns arrive through the native session reader. An
-explicit `cotal_yield` reports `done`, `blocked` or `handoff`; ending the native host turn reports
-`done` automatically. Participation never adds stop, attach, input or terminal custody. Persona text
+explicit `cotal_yield` reports `done`, `blocked` or `handoff`. Ending the native host turn reports
+`done` automatically for ordinary turns, skips turns that carry an open `ask` or `checkpoint`
+token, and reports `blocked` with Claude Code's error when the turn ends on `StopFailure`. Participation never adds stop, attach, input or terminal custody. Persona text
 and model pins do not change the conversation's own instructions or model.
 
 The plugin's ordinary command hooks supply the session and transcript binding. Its native module
@@ -708,7 +709,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 | `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
-| `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary. On the [event plane](#event-plane) it closes the run with `RUN_ERROR`. |
+| `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary, yields each run turn the session was shown `blocked` with the error as its note where `Stop` yields `done`, and on the [event plane](#event-plane) closes the run with `RUN_ERROR`. |
 | `SessionEnd` | `offline` (graceful leave) |
 
 An interrupt, such as Escape in the session, fires no hook. Claude Code writes it to the transcript
@@ -862,10 +863,25 @@ plugin's note, with the model's next request: after the turn's next tool call, o
 which the mod then holds open for one more request. The note begins `Cotal: your owner sent this`,
 and the mod adds a line to the session's system prompt that says such a note is the person's own
 message. The event
-plane shows the words as a user message inside the run. A steer never starts a turn: an interrupt or
-an error that ends the turn first drops the words it had not taken, and the seat's log says so. A
-run that a background task's notification began, and one that was open when the session's MCP server
-restarted, name no prompt, so a steer on either is refused.
+plane shows the words as a user message inside the run. A steer never starts a turn.
+
+The mod answers a steer `queued` once it holds the words in its own list, which is not yet the turn.
+The agent then answers the steer `pending`, an `unavailable` refusal with outcome `unknown` and a
+`steer-state` detail whose state is `pending`, and asks the mod to settle the words. The mod answers
+that request once Claude Code accepted the words as a row for the turn's next request (`appended`) or
+the turn ended without accepting them (`dropped`). Claude Code reports the acceptance and nothing
+later, so no report says that a request of the turn carried the row. A later request under the same
+key then reads `delivered` for words Claude Code accepted, and `refused` with `failed-precondition`
+for words that were dropped. An interrupt or an
+error that ends the turn drops the words it had not taken, and the seat's log says so too. A mod that holds no such steer
+leaves the words `unknown`, and so does a reader that leaves with the settle parked. At most five
+steers wait at once, and a sixth is refused `resource-exhausted` and not executed. A waiting steer
+ends when the turn ends, the reader leaves or the connection closes, and the agent sets no time limit
+of its own on the wait, so a turn that never ends keeps its steers waiting. Each settle moves
+the steer's row in `sent`, with its words, so a page sees the change without asking for the key.
+Presence shows `steerReach` as `tool-boundary` and `steerAs` as `note`. A run that a background task's
+notification began, and one that was open when the session's MCP server restarted, name no prompt, so
+a steer on either is refused.
 
 `usage` reports what Claude Code's status line shows: the input tokens of the last response over the
 model's context window, and the session's cost in US dollars as `/cost` totals it. Before the first
@@ -893,6 +909,10 @@ A `/model` the person runs at the seat ends the switch, and an `/effort` ends it
 next turn, so the seat runs what Claude Code shows them. The seat's card keeps showing the switch,
 since Claude tells the connector of neither. A Manager that restarts the seat launches it on the
 switched model and effort, so Claude Code's own view shows them too.
+
+`turn-now` is served on a seat that publishes its activity: the run the event plane shows open names
+the turn by the prompt it began with, and the mod stops that prompt's turn only. Another turn, or
+none, answers `idle`. The owner's words then start as a `turn`.
 
 The seat's presence shows `interrupt`, `turn`, `images`, `usage` and `setModel` served only while a
 mod serves the session, and it changes as the mod's reader connects or leaves. A client such as an

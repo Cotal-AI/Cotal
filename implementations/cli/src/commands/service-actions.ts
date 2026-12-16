@@ -1,24 +1,26 @@
 import { spawn } from "node:child_process";
 import { codeSpan, serviceWebSessionPath, readLocalRecordSource, WEB_SERVICE_ADAPTER, webBoundUrl } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
-import { lstatSync, readlinkSync } from "node:fs";
+import { accessSync, constants, lstatSync, readlinkSync, statSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
-import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
+import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, homeCotalDir, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
 import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
+import { assertSystemdUnitSources } from "../lib/service-systemd-unit.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
 import { installSystemdService } from "../lib/service-systemd-install.js";
 import { uninstallSystemdService } from "../lib/service-systemd-uninstall.js";
 import { controlSystemdService } from "../lib/service-systemd-control.js";
+import { recoverableReseed } from "../lib/service-systemd-reseed.js";
 import { reserveStoppedServiceInstance } from "../lib/service-stopped-allocation.js";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedWriterKind } from "../seed/paths.js";
-import { serviceInstallIntentFor, serviceInstallIntentProjection } from "../lib/service-install-intent.js";
-import { serviceUninstallIntentFor, serviceUninstallIntentProjection } from "../lib/service-uninstall-intent.js";
-import { serviceUnitActionFor } from "../lib/service-unit-action.js";
+import { serviceInstallIntentFor, serviceInstallIntentProjection, serviceInstallIntents } from "../lib/service-install-intent.js";
+import { serviceUninstallIntentFor, serviceUninstallIntentProjection, serviceUninstallIntents } from "../lib/service-uninstall-intent.js";
+import { serviceUnitActionFor, serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { followServiceJournal, readServiceJournal } from "../lib/service-journal.js";
 import { followServiceLog } from "./service-log-follow.js";
 import { canPrompt } from "./meshes-wizard.js";
@@ -76,6 +78,19 @@ function stopSignalText(signal: { scope: "process-group" | "process"; pid: numbe
   return signal.scope === "process-group"
     ? `SIGTERM to process group ${signal.pid} (${signal.processes} ${signal.processes === 1 ? "process" : "processes"}), then SIGKILL to any still in it after ${grace}`
     : `SIGTERM to PID ${signal.pid} alone, then SIGKILL after ${grace} if it still runs`;
+}
+
+/** The install's own unit-path inspection fails for every instance ID when `directory` exists but cannot hold or show a
+ *  child: it is not a folder, or this user cannot search it. Checked through the same path resolution before an instance
+ *  is allocated, so the install's inspection refusal arrives without one. A missing folder is created later. */
+function assertUnitDirectoryInspectable(directory: string, target: object): void {
+  try {
+    if (!statSync(directory).isDirectory()) throw Object.assign(new Error("not a folder"), { code: "ENOTDIR" });
+    accessSync(directory, constants.X_OK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the proposed unit path could not be inspected; no absent unit was inferred", { target });
+  }
 }
 
 function previewNativeInstall(definition: ServiceDefinitionSnapshot, selected: ServiceInstanceSnapshot | undefined, presentation: ReturnType<typeof presentationOf>, commandName: string): void {
@@ -243,7 +258,12 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   const scope = { space, name, ...(resolved && resolved.requested !== name ? { requested: resolved.requested } : {}) };
   const selected = values["new-instance"] ? undefined : selectServiceInstance(rows, scope, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
   const target = { ...scope, instanceId: selected?.name ?? null };
-  if (["start", "stop", "restart"].includes(mode)) assertNoServiceUnitAttempts(space, name);
+  // A reseed this CLI may finish is the start's own work. It passes this gate only when it is the one retained attempt
+  // naming the definition; any other attempt still refuses here.
+  const recovering = mode === "start" && selected !== undefined && recoverableReseed(space, selected.name, definition) !== undefined &&
+    ![...serviceInstallIntents(space), ...serviceUninstallIntents(space)].some(row => row.record.value.definition === name) &&
+    serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected.name);
+  if (["start", "stop", "restart"].includes(mode) && !recovering) assertNoServiceUnitAttempts(space, name);
   // The owned unit entry runs only a direct process, so an adapter definition's install refuses
   // before anything is allocated.
   if (mode === "install" && definition.record.value.launch.type === "adapter") {
@@ -256,11 +276,13 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     if (process.platform !== "linux") throw new CommandFailure("refused", "UNSUPPORTED", "native service installation currently needs the supported Linux user manager; no detached process was substituted", { target });
     const allocated = selected === undefined;
     if (allocated) {
-      systemdUserUnitDirectory();
+      assertUnitDirectoryInspectable(systemdUserUnitDirectory(), target);
       let cli: string[];
       try { cli = selfArgv(); }
       catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit requires a durable installed Cotal executable before allocating an instance"); }
       if (cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit cannot allocate from a transient loader or extra Node launch flags");
+      const launch = definition.record.value.launch;
+      if (launch.type === "process") assertSystemdUnitSources({ controlHome: homeCotalDir(), workingDirectory: launch.cwd, searchPath: process.env.PATH ?? "", cli });
     }
     const owned = selected ?? reserveStoppedServiceInstance(definition);
     let installed: ReturnType<typeof installSystemdService>;

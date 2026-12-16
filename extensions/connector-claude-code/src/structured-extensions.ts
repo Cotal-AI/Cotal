@@ -1,5 +1,5 @@
 import type { NativeRows } from "@cotal-ai/core";
-import { STRUCTURED_VERSION, record } from "./structured-transport.js";
+import { record, structuredInitFrameRefusal } from "./structured-transport.js";
 
 const MAX_NAMES = 256;
 const PLUGIN_NAME = /^[a-z0-9][a-z0-9_.-]*$/i;
@@ -23,8 +23,7 @@ export function structuredExtensions(threadId: string, cwd: string) {
       changed?.();
     },
     observe(frame: Record<string, unknown>) {
-      if (items || frame.type !== "system" || frame.subtype !== "init" || frame.session_id !== threadId ||
-          frame.parent_tool_use_id != null || frame.cwd !== cwd || frame.claude_code_version !== STRUCTURED_VERSION) return;
+      if (items || structuredInitFrameRefusal(frame, { threadId, cwd })) return;
       const { plugins, skills } = frame;
       if (!Array.isArray(plugins) || !Array.isArray(skills) || plugins.length + skills.length > MAX_NAMES) return;
       const snapshot: ExtensionItem[] = [];

@@ -3,7 +3,7 @@ import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
-import type { ConnectCheckResult, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
+import type { ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
@@ -15,6 +15,7 @@ import { withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
+import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
@@ -26,6 +27,22 @@ import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import type { ManagerControl } from "./manager-unit.js";
+
+const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
+const PREPARING_WAIT_REASONS = new Set([
+  "preparing activation", "verifying the installed entry", "preparing the worker runtime",
+  "worker runtime retained", "systemd started the worker process", "worker authenticated",
+  "worker initialized", "Daemon worker verified retained Managers",
+]);
+
+function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): DaemonGenerationMeta {
+  const agentsWaiting = meta?.agentsWaiting || AGENTS_WAIT_PREFIX.test(waiting) ? true : undefined;
+  if (meta?.state) return { state: meta.state, ...(agentsWaiting ? { agentsWaiting } : {}) };
+  if (agentsWaiting) return { agentsWaiting };
+  if (waiting.startsWith("activation failed:")) return { state: "attempt-failed" };
+  if (PREPARING_WAIT_REASONS.has(waiting)) return { state: "preparing" };
+  return {};
+}
 
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
@@ -48,6 +65,9 @@ export function managerResultError(op: string, error: unknown, log: (message: st
     };
   }
   if (error instanceof HostedManagerRefusal) return { code: error.code, message: error.message.slice(0, 1500), remedy: error.remedy.slice(0, 1500) };
+  // A refused update choice keeps this request's code and carries the app's plain sentence, never the raw cause.
+  const settingsSentence = op === "update-settings" ? updateSettingsRefusalSentence(error) : undefined;
+  if (settingsSentence !== undefined) return { code: "MANAGER_UNAVAILABLE" as const, message: settingsSentence };
   if (op !== "agent-stop" && op !== "agent-terminal") return managerUnavailable(op, cause);
   const failure = isConnectRefusal(error) ? error.failure() : error;
   if (!isCommandFailure(failure)) return managerUnavailable(op, cause);
@@ -337,7 +357,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
   const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
-  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
+  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers, log);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
@@ -411,8 +431,16 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     generationSeats: managers.generationSeats,
     prepareHostedHandoff: async () => { await resumed; return managers.prepareHandoff(); },
     abortHostedHandoff: managers.abortHandoff,
-    generationPending(installed: string | undefined, waiting = "preparing activation") {
-      generation = installed ? { installed, running: opts.version, waiting } : undefined;
+    generationPending(installed: string | undefined, waiting = "preparing activation", meta?: DaemonGenerationMeta) {
+      if (!installed) { generation = undefined; notifyStatusWatchers(); return; }
+      const resolved = inferGenerationMeta(waiting, meta);
+      generation = {
+        installed,
+        running: opts.version,
+        waiting,
+        ...(resolved.state ? { state: resolved.state } : {}),
+        ...(resolved.agentsWaiting ? { agentsWaiting: true } : {}),
+      };
       notifyStatusWatchers();
     },
     async prepareGenerationRestart(owner: string) {

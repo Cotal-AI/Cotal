@@ -57,7 +57,8 @@ To use a persona file on the execution host, add `--file <persona-file>`.
 `--model <model>` overrides that file's `model:` field.
 The connector passes the model name to pi unchanged.
 To list the models your pi can run, use `cotal models --harness pi`.
-It lists each available model as `provider/id`. If pi returns no models, check that pi has a model
+It lists each available model as `provider/id`. The list asks pi only for its models. It selects no model, so it never changes the default model that pi saves in its settings file.
+If pi returns no models, the list is empty. Check that pi has a model
 definition for the intended provider on the machine running the Manager. If that provider needs
 credentials, check its sign-in with `/login` in pi or its configured API key.
 Provider keys come from the connector's declared list and the names explicitly allowed in `spawn.env`.
@@ -71,11 +72,15 @@ cotal spawn --harness pi --model anthropic/claude-opus-4-6 --variant high
 ```
 
 `cotal models --harness pi` lists the levels pi offers for each model as its variants.
-It needs pi 0.81.0 or later, the first pi that lists them; with an older pi the list is unavailable and names the command pi refused.
+The connector reads them from the description pi gives of each model, with the function from that pi's own install.
+When the pi program is not inside an installed pi package, or a model's description does not say whether it reasons, the models are listed without levels and the list's source says why.
+That function runs in a short-lived child process of its own, under the `node` found on the Manager's `PATH`, with the same scrubbed environment pi gets and nothing of Cotal's. A level is accepted only as lower case letters, digits, `_` and `-`, up to 32 characters; otherwise the models are listed without levels. The child is stopped after five seconds. Like pi itself, it keeps network and home folder access, and a process it started can outlive it.
+
+When the program is the launcher of pi's own installer (`<agent>/bin/pi`), the levels come from the release that launcher selected at the time of the read, checked before pi is asked and again after the levels are read. If the installation's marker, its version file or the release's package cannot be checked, or the selection differs between the two checks, the models are listed without levels and the reason says Cotal couldn't confirm which pi installation supplied them.
 A level that is not one of pi's own (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) is refused before launch.
 A restarted or resumed seat passes the level again, so it runs the level it was launched with.
 
-On managed Pi 0.84.3 and 1.7.0 seats, the owner can search the current session's available models and thinking levels with `model-choices`. When Pi has a configured model scope, the search stays within it. It reports IDs and supported thinking levels without selecting a model, changing settings, or starting a turn.
+On Pi 0.84.3 and newer sessions, both managed seats and connected Pi hosts let the owner search the current session's available models and thinking levels with `model-choices`. When Pi has a configured model scope, the search stays within it. It reports IDs and supported thinking levels without selecting a model, changing settings, or starting a turn.
 
 To give pi an initial task, add `--prompt`:
 

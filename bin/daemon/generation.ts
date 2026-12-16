@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
 import { windowsActivationDeferral, windowsActivationDeferred } from "./update-windows-result.js";
 import { daemonCommandCopy } from "./guidance.js";
+import type { DaemonGenerationMeta } from "./protocol.js";
+
+const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
 
 export function installedGenerationVersion(): string {
   const selected = selectExecutionProgram(dirname(packageFile()));
@@ -123,21 +126,32 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
   });
 }
 
-/** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true, workflowWait?: () => Promise<string | undefined>): () => void {
+/** Poll cheap package metadata. Expensive validation and activation attempts back off on failure.
+ *  `activate` may be a function, read at each poll, so ownership verified after the watch began counts. */
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string, meta?: DaemonGenerationMeta) => void = () => {}, activate: boolean | (() => boolean) = true, workflowWait?: () => Promise<string | undefined>): () => void {
+  const mayActivate = typeof activate === "function" ? activate : () => activate;
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
   const initialProbeMs = 5000, maxProbeMs = 60_000;
-  let busy = false, closed = false, candidate: string | undefined;
+  let busy = false, closed = false, candidate: string | undefined, candidateActivates = false;
   let retryAt = 0, delay = 5000, lastReport = "";
   let probeMs = initialProbeMs;
   let nextWorkflowRead = 0;
   const announce = (line: string) => { if (line !== lastReport) { lastReport = line; report(line); } };
   const failed = (next: string, reason: string) => {
-    pending(next, reason);
-    announce(isWorkflowUpdateWait(reason) ? reason : `daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
-    retryAt = Date.now() + (isWorkflowUpdateWait(reason) ? 5_000 : delay);
-    if (!isWorkflowUpdateWait(reason)) delay = Math.min(300_000, delay * 2);
+    const workflow = isWorkflowUpdateWait(reason);
+    const agentsWaiting = AGENTS_WAIT_PREFIX.test(reason);
+    if (!closed && mayActivate()) {
+      retryAt = Date.now() + (workflow ? 5_000 : delay);
+      if (!workflow) delay = Math.min(300_000, delay * 2);
+    }
+    const armed = !closed && mayActivate() && candidate === next && retryAt > Date.now();
+    const meta: DaemonGenerationMeta = {
+      ...(agentsWaiting ? { agentsWaiting: true as const } : {}),
+      ...(workflow || agentsWaiting ? {} : { state: armed ? "retry-pending" : "attempt-failed" }),
+    };
+    pending(next, reason, meta);
+    announce(workflow ? reason : `daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
     busy = false;
   };
   const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
@@ -174,14 +188,15 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         return;
       }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }
-    if (candidate !== next) {
-      candidate = next; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
-      const reason = activate ? "verifying the installed entry" : "no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon";
-      pending(next, reason);
+    const activates = mayActivate();
+    if (candidate !== next || candidateActivates !== activates) {
+      candidate = next; candidateActivates = activates; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
+      const reason = activates ? "verifying the installed entry" : "no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon";
+      pending(next, reason, activates ? { state: "preparing" } : undefined);
       announce(`daemon: installed CLI generation changed to ${next}; ${reason}`);
       return;
     }
-    if (!activate || Date.now() < retryAt) return;
+    if (!activates || Date.now() < retryAt) return;
     busy = true;
     const child = spawn(process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let output = "", settled = false, timedOut = false;
@@ -205,9 +220,11 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         const deferred = deferral(next);
         if (updateActivationBlocked() || deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) { busy = false; return; }
       } catch { busy = false; return; }
+      retryAt = 0;
+      pending(next, "preparing activation", { state: "preparing" });
       void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });
     });
   }, 1000);
   timer.unref();
-  return () => { closed = true; clearInterval(timer); };
+  return () => { closed = true; retryAt = 0; clearInterval(timer); };
 }

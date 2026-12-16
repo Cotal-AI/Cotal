@@ -4,7 +4,11 @@
 import { AGENT_MODEL_SET_META_KEY, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
+import { hasOpenPauseToken } from "./agent-turns.js";
 
+
+/** The longest note the manager's `turn-yield` takes. */
+const YIELD_NOTE_MAX = 4096;
 
 /** What {@link AgentPresence} reads from the MeshAgent. Every entry is read at use, so a field the handler
  *  assigns after construction is always current, and a handler method a suite replaces is the one that runs. */
@@ -90,7 +94,9 @@ export class AgentPresence {
     this.presenceChain = Promise.resolve();
   }
 
-  async setStatus(status: PresenceStatus, activity?: string): Promise<void> {
+  /** `failure` says the turn ending here failed, in the harness's words, so its run turns yield
+   *  `blocked` with it rather than `done`. */
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> {
     if (this.quiesced) return;
     await this.inOrder(async () => {
     if (this.quiesced) return;
@@ -110,7 +116,7 @@ export class AgentPresence {
       // hooks set idle), so the automatic `done` yield and the immediate re-poll live here once
       // instead of per connector. `waiting` is not a boundary — a seat blocked on a permission has
       // not finished, and its deadline is what bounds a stuck one.
-      if (prev === "working" && status === "idle") this.onTurnBoundary();
+      if (prev === "working" && status === "idle") this.onTurnBoundary(failure);
     }
     });
   }
@@ -199,14 +205,21 @@ export class AgentPresence {
     this.ep.noteActivity(at);
   }
 
-  /** The working→idle boundary: yield `done` for every SURFACED turn (its payload was in the
-   *  context of the turn that just ended; ending without an explicit yield IS the done signal).
-   *  The manager's notice for each settled yield brings the next queued turn. Fire-and-forget
-   *  from the presence path — a yield must never block a status write. */
-  private onTurnBoundary(): void {
+  /** The working→idle boundary: yield every SURFACED turn (its payload was in the context of the
+   *  turn that just ended; ending without an explicit yield IS the signal), `done`, or `blocked`
+   *  with the failure as its note when the turn failed. Turns carrying an open `ask` or
+   *  `checkpoint` pause token are skipped on `done` so ending a host turn does not withdraw the
+   *  seat's pending-relay answer authorization on the Manager. The manager's notice for each
+   *  settled yield brings the next queued turn. Fire-and-forget from the presence path — a yield
+   *  must never block a status write. */
+  private onTurnBoundary(failure: string | undefined): void {
+    const status = failure === undefined ? "done" : "blocked";
+    const note = failure?.slice(0, YIELD_NOTE_MAX);
+    const now = Date.now();
     for (const t of [...this.activeTurns.values()]) {
       if (!t.surfaced) continue;
-      void this.yieldTurn("done", { turn: t.goalId })
+      if (status === "done" && hasOpenPauseToken(t, now)) continue;
+      void this.yieldTurn(status, { turn: t.goalId, ...(note !== undefined ? { note } : {}) })
         .then((r) => { if (!r.ok) this.log(`turn ${t.goalId} auto-yield: ${r.error ?? "refused"}`); })
         .catch((e) => this.log(`turn ${t.goalId} auto-yield: ${(e as Error).message}`));
     }
@@ -245,6 +258,9 @@ export class AgentPresence {
       await this.ep.setCardMeta({ model, variant, [AGENT_MODEL_SET_META_KEY]: set });
     });
   }
+
+  exportSwitchedModel(): { model: string; variant?: string } | undefined { return this.switched ? { ...this.switched } : undefined; }
+  restoreSwitchedModel(switched: { model: string; variant?: string } | undefined): void { this.switched = switched ? { ...switched } : undefined; }
 
   /** Report the session's working directory as its harness supplied it. Advisory display data. */
   async setCwd(cwd: string): Promise<void> {

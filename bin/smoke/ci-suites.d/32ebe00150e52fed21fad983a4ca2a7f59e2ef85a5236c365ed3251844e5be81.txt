@@ -1,0 +1,3 @@
+# turn-now on the command lane with a fake dispatcher: nothing starts while the stop is in flight, the words go first,
+# a stop that did not take leaves them queued and cancellable, the caller's deadline, keys and presence. No broker.
+smoke:turn-now-lane

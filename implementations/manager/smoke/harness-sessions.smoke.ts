@@ -134,7 +134,7 @@ const savedListing = (dir: string) => ({ supported: true as const, store: storeI
 // It cannot read its store at launch, so the Manager hands it the captured bytes.
 let captureFailure = false;
 const captures: { id: string; store: string; revision: string; cwd: string }[] = [];
-const approvedLaunches: { resume?: string; snapshot?: string; store?: string }[] = [];
+const approvedLaunches: { resume?: string; snapshot?: string; store?: string; fromHandle?: true }[] = [];
 const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
   sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir }) => {
     captures.push({ id, store, revision, cwd: dir });
@@ -142,12 +142,22 @@ const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", na
     return new TextEncoder().encode(`snapshot of ${id} at ${revision}`);
   } },
   buildLaunch: (o) => {
-    approvedLaunches.push({ resume: o.resume, store: o.resumeSource?.store, snapshot: o.resumeSource?.snapshot && new TextDecoder().decode(o.resumeSource.snapshot) });
+    approvedLaunches.push({ resume: o.resume, store: o.resumeSource?.store, snapshot: o.resumeSource?.snapshot && new TextDecoder().decode(o.resumeSource.snapshot), fromHandle: o.resumeFromHandle });
     return childLaunch(o);
   } };
 const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-closed", requires: ["node"],
   sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
-registry.register(probe); registry.register(plain); registry.register(approvedOnly); registry.register(closedOnly);
+const namedSource: import("@cotal-ai/core").Connector = {
+  ...approvedOnly, name: "sessions-named", supportsResume: true,
+  sessions: { ...approvedOnly.sessions!, async captureResume({ id, cwd: dir }) {
+    const listing = savedListing(dir);
+    const row = listing.sessions.find(s => s.id === id);
+    if (!row) throw new Error("missing fixture source in private store");
+    const snapshot = await approvedOnly.sessions!.capture!({ id, cwd: dir, store: listing.store, revision: row.revision });
+    return { cwd: dir, store: listing.store, revision: row.revision, snapshot };
+  } },
+};
+registry.register(probe); registry.register(plain); registry.register(approvedOnly); registry.register(closedOnly); registry.register(namedSource);
 // A runtime that runs seats on this host but not as the pty runtime's local child.
 let paneSpawns = 0;
 registry.register({ kind: "runtime", name: "pane-sim", available: () => true,
@@ -417,6 +427,19 @@ try {
     { name: "capturer", identity: "capturer_two", resume: (await capturedRows())[0]?.handle ?? missing }, /changed or is gone since it was listed/);
   captureFailure = false;
   cell("capture: no child was built for the refused capture", approvedLaunches.length === launchesBeforeFailure);
+
+  const direct = { name: "capturer", identity: "capturer_named", agent: "sessions-named", cwd: project, events: false, resume: "native-session-alpha" };
+  const wrongDirectory = await call(launcher, "spawn", { ...direct, cwd: elsewhere }, 30000);
+  cell("named resume: another directory refuses before launch without exposing the store's error",
+    wrongDirectory.kind === "manager-refused" && wrongDirectory.error?.outcome === "not-executed" &&
+    !JSON.stringify(wrongDirectory).includes("private store") && approvedLaunches.length === launchesBeforeFailure, wrongDirectory);
+  const named = await call(launcher, "spawn", direct, 60000);
+  const namedLaunch = approvedLaunches.at(-1);
+  cell("named resume: the Manager passes the captured source to the new seat without handle provenance",
+    named.kind === "answered" && namedLaunch?.resume === direct.resume && namedLaunch.fromHandle === undefined &&
+    namedLaunch.snapshot === "snapshot of native-session-alpha at rev-1" && sha(transcript(direct.resume)) === sourceHash,
+    { named, namedLaunch });
+  await despawnSeat("capturer_named");
 
   // ---- one handle, two spawns at once ----------------------------------------------------------------
   // The Manager's second listing is held until both requests could have reached it.

@@ -24,6 +24,7 @@ import { targetWords, yesRequired } from "../lib/confirmation-required.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
 import { cotalRoot } from "../lib/paths.js";
 import { releaseDeadForegroundHold } from "../lib/foreground-hold.js";
+import { removeAuthRelaunchRecord } from "../lib/auth-relaunch-record.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { stackStoreWarnings } from "../lib/store-identity.js";
@@ -763,8 +764,9 @@ async function applyStackStop(root: string, values: ParsedArgs["values"], presen
     try { cleared = removeStaleLocalRecords(root, journal.space); }
     catch (error) { failure = new CommandFailure("partial", "OPERATION_PARTIAL", `every member stopped, but a stale process record under the root was not removed (${(error as Error).message})`, { target, changed, remedy: "inspect the process records under the root's .cotal; nothing was retried" }); }
   }
-  // A foreground holder that was killed leaves its record, and a stopped stack has no holder.
-  if (!failure) releaseDeadForegroundHold(root);
+  // A foreground holder that was killed leaves its record, and a stopped stack has no holder. A
+  // stopped stack's auth member starts with no relaunch history.
+  if (!failure) { releaseDeadForegroundHold(root); removeAuthRelaunchRecord(root, journal.space); }
   settle(failure ? (failure.outcome === "unknown" ? "unknown" : failure.outcome === "partial" ? "partial" : failure.outcome === "failed" ? "failed" : "refused") : "completed");
   const warnings: OutputWarning[] = [
     ...storeWarnings,

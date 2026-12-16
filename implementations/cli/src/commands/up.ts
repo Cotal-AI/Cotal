@@ -68,6 +68,7 @@ import {
   replaceDeadOrdinaryResumeListener,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
   releaseMaintenanceLock,
@@ -90,7 +91,7 @@ import { NATS_DEFAULT_MAX_PAYLOAD, natsServerLabel, resolveNatsServer, unreadVer
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { channelsReads, loadChannelsFile, readChannelsFile, readDefaultChannelsFile } from "../lib/channel-seed.js";
 import { controllerManifestRemedy, detachedNext, exitRecorded, recordDegraded, renderDetachedSummary } from "../lib/up-report.js";
-import { seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
+import { noteSelectedUpRoot, seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
 import { seedDir } from "../seed/paths.js";
 import { seedStoreMoved } from "../seed/reconcile.js";
 import { upSystemdSupervisionWarning } from "../lib/systemd-supervision.js";
@@ -109,8 +110,9 @@ import {
   stackUpInterrupted,
 } from "./stack-up.js";
 import { handOverStartupNotice, noticeOnInterrupt, releaseStartupNotice } from "../lib/interrupt-notice.js";
-import { claimForegroundHold, foregroundHolder, foregroundStackEnd, foregroundStopLauncher, hangupForegroundStack, releaseForegroundHold } from "../lib/foreground-hold.js";
+import { claimForegroundHold, foregroundHolder, foregroundStopLauncher, hangupForegroundStack, releaseForegroundHold } from "../lib/foreground-hold.js";
 import { settleInterruptedLaunches } from "../lib/service-process.js";
+import { holdAfterStart } from "./up-hold.js";
 import { assertUserStackTransport, preflightUserStack } from "./stack-user-auth.js";
 import { stopForegroundStack } from "./stack-down.js";
 import { acquireStackOperationLock, admittedStackRestore, readStackJournal, type StackJournal } from "../lib/stack-journal.js";
@@ -177,6 +179,7 @@ import {
   folderNamedSpace,
   recordsNameNoSpace,
   inheritedMachineHomeRoot,
+  emptyAncestorRoot,
   assertFreshTeamBootOwnership,
   publicExchangeArgs,
   serviceEndpointsArgs,
@@ -207,6 +210,7 @@ import {
 } from "./up-detach.js";
 import { holdForegroundListener, recordForegroundUpStop } from "./up-foreground-listener.js";
 import { createUpControlDirectory, removeEmptyRecords, withUpProjectTrust } from "./up-project-trust.js";
+import { noteFoundRoot, noteSplitRoot } from "./up-root-notice.js";
 import { controllerStackNative, manifestFileRefusal, upManifest } from "./up-manifest.js";
 import {
   printRestoreReceipt,
@@ -376,34 +380,7 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     if (failure) throw failure.error;
     if (requested) return;
   }
-  return new Promise<void>((resolveHold) => {
-    const observed = held ?? (() => { try { return readStackJournal(root)?.journal; } catch { return undefined; } })();
-    let stopping = false;
-    const checkLifetime = () => {
-      if (stopping) return;
-      const code = foregroundStackEnd(root, observed);
-      if (code === undefined) return;
-      stopping = true;
-      process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup);
-      clearInterval(lifetime);
-      process.exitCode = code;
-      resolveHold();
-    }, lifetime = setInterval(checkLifetime, 1000);
-    const stop = (signal: "SIGINT" | "SIGTERM") => {
-      if (stopping) return;
-      stopping = true;
-      process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup);
-      clearInterval(lifetime);
-      void stopForegroundStack(root, signal, false, observed?.space).finally(resolveHold);
-    };
-    const interrupt = () => stop("SIGINT");
-    const terminate = () => stop("SIGTERM");
-    const hangup = () => { checkLifetime(); if (!stopping) hangupForegroundStack(root, space, outsideCmd); };
-    process.on("SIGINT", interrupt); process.on("SIGTERM", terminate); process.on("SIGHUP", hangup);
-    releaseStart();
-    handOverStartupNotice();
-    releaseRestoreNotice?.();
-  });
+  return holdAfterStart(root, space, outsideCmd, held, releaseStart, releaseRestoreNotice);
 }
 
 /** The registered `up` command. When a background run is the main process of a systemd unit, it
@@ -414,7 +391,7 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   try {
     await up(args);
     // A run that started no process, such as one that found its stack running, still reconciles.
-    await seedBeforeLaunch();
+    await seedBeforeLaunch(true);
   } catch (error) {
     throw seedMovedFailure(error);
   }
@@ -452,6 +429,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
     const pin = args.values.file ? undefined : await localTlsDial(args.values.server as string | undefined, args.values.host as string | undefined);
     const root = args.values.root === undefined ? undefined : preparedUpRoot(String(args.values.root));
     const fresh = args.values.root === undefined ? freshFolderRoot(args.values) : undefined;
+    const skipped = fresh && !inheritedMachineHomeRoot() ? emptyAncestorRoot() : undefined;
     checkNewUpSpace(args.values.space, root ?? fresh);
     // Validate a seed before writing stack records only on the route that uses it.
     if (typeof args.values.channels === "string" && args.values.file) recordOperationWarning({ code: "MANIFEST_CHANNEL_SEED_IGNORED", target: null, message: "--channels is not used with -f. Set channels and defaults in the manifest." }, { echo: args.values.json !== true });
@@ -462,7 +440,8 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
     // every later step uses this folder. A run that stops before writing there removes it again.
     if (fresh) {
       createUpControlDirectory(fresh);
-      for (const line of hang("", `made ${join(fresh, ".cotal")} for this folder's records; the machine's home .cotal was not used`, terminalWidth(process.stderr), c.dim)) console.error(line);
+      if (skipped) noteSplitRoot(args.values.json === true);
+      else for (const line of hang("", `made ${join(fresh, ".cotal")} for this folder's records; the machine's home .cotal was not used`, terminalWidth(process.stderr), c.dim)) console.error(line);
     }
     const previousCwd = process.cwd();
     // Path flags still mean paths relative to the invoking directory, not the selected root.
@@ -483,6 +462,7 @@ export async function up(args: ParsedArgs, inheritedLock?: MaintenanceLock, fres
         restoreUpCwd(previousCwd);
         throw new CommandFailure("refused", "CONFLICT", "the selected --root changed before startup; no inherited workspace was used", { target: { root } });
       }
+      noteSelectedUpRoot(root);
     }
     try { return await withBrokerStartupDial(pin, () => runUp(invocation, previousCwd, inheritedLock, () => { adopted = true; }, freshTeamBoot, restoreSink, pin?.endpoint)); }
     catch (error) {
@@ -526,6 +506,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     __ordinaryResumeAttempt?: string;
     __invokedRoot?: string;
     __folderNamed?: boolean;
+    __rootNoted?: boolean;
   };
   if (freshTeamBoot && (!values.file || values.restore || values.__restoreAttempt || values.__ordinaryResumeAttempt || values["rotate-sys"] || values["no-manager"])) throw new CommandFailure("refused", "USAGE_INVALID", "fresh team boot accepts one manifest and its selected lifetime, not a restore, rotation or manager-free override");
   if (values["manager-name"] !== undefined && (values.restore || values.file || values["no-manager"])) throw new CommandFailure("refused", "USAGE_INVALID", "--manager-name names the manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
@@ -533,6 +514,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // `space create` and `down` refuse a root other local accounts can write, so `up` refuses it too,
   // before anything is written: a stack started there could not be stopped from it.
   protectedLocalDirectory(canonicalRoot(cotalRoot()), "the project root");
+  // A restore or a recorded maintenance attempt acts on this root before the split below can run.
+  const restoreQuiet = restoreSink !== undefined || (values.__restoreAttempt !== undefined && restoreSinks.has(values.__restoreAttempt));
+  if (values.restore !== undefined || (!values.file && readMaintenanceJournal(cotalRoot()))) noteFoundRoot(values, invokedFrom, restoreQuiet);
   if (values.restore !== undefined) {
     if (values.file || values.channels)
       throw new Error("--restore cannot be combined with --file/-f or --channels");
@@ -722,6 +706,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
         recoveredRestore = resumeInterruptedRestore(root, journal);
+        parseResumeInventory(journal.cut.attemptId, recoveredRestore.inventory);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))
@@ -741,7 +726,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         const resume = readMaintenanceResumeDocument(root, journal.resume);
         const attemptId = `resume-${randomUUID()}`;
         const launch = resume.launch as { server?: unknown; storeDir?: unknown; maxFileStore?: unknown };
-        const agents = (resume.inventory as { agents?: Array<{ launch?: { runtime?: unknown } }> }).agents ?? [];
+        const agents = parseResumeInventory(journal.cut.attemptId, resume.inventory).agents;
         const runtimes = [...new Set(agents.map((agent) => agent.launch?.runtime).filter((value): value is string => typeof value === "string"))];
         if (runtimes.length > 1) throw new Error(`resume inventory requires multiple runtimes: ${runtimes.join(", ")}`);
         const resumeServer = typeof launch.server === "string" ? launch.server : DEFAULT_SERVER;
@@ -838,6 +823,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         pendingOrdinaryResumes.set(attemptId, pending);
       } else if (journal && (journal.state === "resume-intent" || journal.state === "resume-active" || journal.state === "resume-committed" || journal.state === "resume-degraded")) {
         const resume = readMaintenanceResumeDocument(root, journal.resume);
+        parseResumeInventory(journal.cut.attemptId, resume.inventory);
         const launch = journal.ordinaryResume.launch as {
           server?: unknown; storeDir?: unknown; maxFileStore?: unknown; runtime?: unknown; detached?: unknown;
           serverName?: unknown; serverNonce?: unknown;
@@ -1033,6 +1019,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     } else {
       ensureRootForSpace(spaceForRoot, values.root !== undefined || values.json === true || values.plain === true);
     }
+    noteFoundRoot(values, invokedFrom, restoreQuiet);
   }
   // A running manager keeps the name it started with.
   const managerName = values["manager-name"] === undefined ? undefined : assertManagerName(values["manager-name"]);
@@ -1084,7 +1071,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // `quiet` suppresses the serving/inheriting lines until that commit (or a dry-run announce).
   // An unprepared manifest preview reads no home policy: applying from this folder would first
   // require its own project root, while dry-run must write nothing to create one.
-  const previewRoot = values.file && values["dry-run"] && !values.root && inheritedMachineHomeRoot() ? process.cwd() : undefined;
+  const previewRoot = values.file && values["dry-run"] && !values.root && (inheritedMachineHomeRoot() || emptyAncestorRoot()) ? process.cwd() : undefined;
   const meshRoot = previewRoot ?? cotalRoot();
   const ownerHome = legacyStackOtherHome(meshRoot);
   if (ownerHome !== undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "this folder's running stack belongs to another Cotal home; nothing was started", { target: { root: meshRoot, home: ownerHome }, remedy: stackHomeRemedy(ownerHome) });

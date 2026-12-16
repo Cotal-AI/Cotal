@@ -567,6 +567,33 @@ export function deprovisionerPermissions(space: string, pr: MintPrincipal, depro
   };
 }
 
+/**
+ * Ephemeral, TARGET-PINNED boundary-hold pause profile for ONE lifecycle's two bind-only durables.
+ *
+ * Holds ONLY `CONSUMER.PAUSE` and `CONSUMER.INFO` on that lifecycle's exact `dm_` and `dlv_` durable
+ * names (never wildcards, never `svc_<role>`, never a peer or same-alias successor, and NO
+ * `CONSUMER.DELETE`, `CONSUMER.MSG.NEXT`, `$JS.ACK`, or KV/chat publish). Lifetime is bounded to the
+ * operator wait cap via the JWT `exp`. Because the broker cannot cap the `pause_until` timestamp
+ * inside a pause request body, abandoning, hitting the wait cap, or completing the cut MUST
+ * explicitly unpause both durables (`resume` / `pause_until: new Date(0)`).
+ */
+export function boundaryPauserPermissions(space: string, pr: MintPrincipal, boundaryTarget: DeprovisionTarget): Record<string, unknown> {
+  const DM = dmStream(space), DLV = dlvStream(space);
+  const t = deprovisionTargetPrincipal(boundaryTarget);
+  return {
+    pub: {
+      allow: [
+        "$JS.API.INFO",
+        `$JS.API.CONSUMER.PAUSE.${DM}.${dmDurable(t.owner, t.actor, t.lifecycleUid)}`,
+        `$JS.API.CONSUMER.PAUSE.${DLV}.${dlvDurable(t.owner, t.actor, t.lifecycleUid)}`,
+        `$JS.API.CONSUMER.INFO.${DM}.${dmDurable(t.owner, t.actor, t.lifecycleUid)}`,
+        `$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(t.owner, t.actor, t.lifecycleUid)}`,
+      ],
+    },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] },
+  };
+}
+
 /** The scoped `delivery` daemon permission set (server-side Plane-3 infra; NEVER allow-all, never
  *  minted for an agent — `cotal mint` excludes it, like `manager`). Least-privilege: exactly what the
  *  fan-out writer + trusted reader + activation catch-up + membership/ACL reads + members-KV writes +

@@ -76,8 +76,11 @@ export function createModelLane(dispatcher: CommandDispatcher | undefined, o: Mo
 
   async function list(ctx: EpPrincipalServeContext): Promise<ModelChoicesOutput> {
     notSelf(ctx, "lists its own model choices");
-    if (!o.authed || !dispatcher?.setModel || !dispatcher.listModelChoices || dispatcher.unsupported?.() !== undefined)
+    if (!o.authed || !dispatcher?.setModel || dispatcher.unsupported?.() !== undefined)
       throw refused("unimplemented", "this agent does not serve live model choices");
+    const cause = dispatcher.modelChoicesUnsupported?.();
+    if (cause !== undefined || !dispatcher.listModelChoices)
+      throw refused("unimplemented", cause ?? "this agent does not serve live model choices");
     if (o.policed !== undefined) throw refused("failed-precondition", "this agent's launch policy locks its model");
     if (closed) throw refused("unavailable", "this agent is stopping");
     const { query } = ctx.request.args as unknown as ModelChoicesInput;

@@ -36,6 +36,7 @@ import { isCasLoss, decodeRecordJson } from "./endpoint-records.js";
 import { assertGeneration, callerTokens, type EpCaller } from "./endpoint-subjects.js";
 export { assertGeneration, isIssuedCaller, EP_RAIL_V1, type IssuedCaller } from "./endpoint-subjects.js";
 import type { IssuedCaller } from "./endpoint-subjects.js";
+import { readStream } from "./stream-read.js";
 import { subjectMatches, token } from "./subjects.js";
 import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
 export { acceptedBucket, acceptedKey, assertIssuedSpace, issuedCallerOfToken, readAcceptedRow } from "./issued-accepted.js";
@@ -70,6 +71,16 @@ export const ISSUED_RETAIN_MARGIN_SEC = 60;
 export const STATIC_GENERATION_HORIZON_SEC = 30 * 24 * 60 * 60;
 
 const nowSec = (): number => Math.floor(Date.now() / 1000);
+
+/** The refusal of {@link IssuedStore.stage}'s entry check: the generation reached its horizon before
+ *  the stage read or wrote anything, so this stage recorded nothing. It is the same refusal on the wire
+ *  as every other horizon refusal; only an in-process caller can tell it apart, by its type. */
+export class GenerationExpiredBeforeStage extends EpEnvelopeError {
+  constructor(generation: string, horizon: number) {
+    super("permission-denied", `generation ${generation} expired at ${horizon} (SPEC 13.15)`);
+    this.name = "GenerationExpiredBeforeStage";
+  }
+}
 
 /** Refuse a generation at or past its horizon, before anything of it is read or written: its rows
  *  may already be gone, and a key re-created after that is never its evidence. */
@@ -500,8 +511,9 @@ export function openIssuedStore(kv: KV, jsm: JetStreamManager, space: string): I
       const evidence = evidenceSnapshot(input);
       const key = own(evidence.ref);
       // A fresh generation only, before its horizon: an explicit read refuses first, the create-only
-      // CAS is the second line.
-      liveHorizon(evidence.ref.generation, nowSec());
+      // CAS is the second line. Nothing has been read or written yet, which the refusal's type says.
+      const horizon = issuedHorizon(evidence.ref.generation);
+      if (nowSec() >= horizon) throw new GenerationExpiredBeforeStage(evidence.ref.generation, horizon);
       if (await read(key, "first") !== undefined) throw new EpEnvelopeError("conflict", `generation ${evidence.ref.generation} already has issued evidence; a generation is never reused (SPEC 13.15)`);
       const digest = rawDigest(canonicalJson(evidence));
       await create(key, evidence.ref, evidence);
@@ -633,7 +645,7 @@ export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space:
   // never read as that generation's row.
   for (const { bucket, createOptions, hardenAfterCreate: shape } of issuedStoreDefinitions(space)) {
     const stream = `KV_${bucket}`;
-    const found = await jsm.streams.info(stream).catch(() => undefined);
+    const found = await readStream(jsm, stream);
     if (found === undefined) {
       await kvm.create(bucket, createOptions);
       const created = (await jsm.streams.info(stream)).config;

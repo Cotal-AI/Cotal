@@ -150,8 +150,9 @@ try {
     const child = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script], {
       env, cwd: root, encoding: "utf8", timeout: 30_000,
     });
-    assert.equal(child.status, 0, `${child.stdout}${child.stderr}`);
-    assert.match(child.stdout, /Claude plugin refresh deferred: `claude` was not found on PATH/);
+    assert.notEqual(child.status, 0, "the refresh defers with the typed refusal");
+    assert.match(child.stderr, /ConnectorRefreshDeferredError/);
+    assert.ok(child.stderr.includes("Claude plugin refresh deferred: Cotal couldn’t find Claude Code. The installed Cotal plugins are unchanged."), child.stderr);
     assert.equal(readFileSync(recordsPath, "utf8"), before);
   });
   console.log(`plugin-upgrade-live.smoke: ${result.checks.length} checks passed (${result.host})`);

@@ -18,6 +18,7 @@ import {
   openSpaceNames,
   personaDir,
   pinnedFetch,
+  pinnedRegistrationFetch,
   PinnedFetchRefused,
   JoinRefusal,
   preflightCode,
@@ -265,7 +266,8 @@ export function userExchangeIssuer(space: string): string {
  *  different authority, however reachable) and `/jwks` must serve a non-empty key set (the
  *  verification material the pins promise). Nothing here trusts the response beyond consistency
  *  with the pins the operator supplied. */
-export async function verifyUserExchange(base: string, issuer: string): Promise<Check<void>> {
+export async function verifyUserExchange(base: string, issuer: string, purpose: "registration" | "spawn-enrollment"): Promise<Check<void>> {
+  const read = purpose === "registration" ? pinnedRegistrationFetch : pinnedFetch;
   const url = (p: string) => new URL(p, base.endsWith("/") ? base : `${base}/`).toString();
   // The exchange base is a PIN. It must be an https URL (or loopback), and neither probe below
   // may be redirected off it — otherwise the "pinned" exchange is whatever a 302 chooses.
@@ -277,7 +279,7 @@ export async function verifyUserExchange(base: string, issuer: string): Promise<
   }
   let health: { ok?: boolean; issuer?: string };
   try {
-    const res = await pinnedFetch(url("health"), `the pinned exchange at ${base}`);
+    const res = await read(url("health"), `the pinned exchange at ${base}`);
     if (!res.ok) return bad(`✗ the pinned exchange at ${base} answered /health with ${res.status} - it is not serving as the bundle promises`, "TARGET_UNAVAILABLE");
     health = (await res.json()) as never;
   } catch (e) {
@@ -287,7 +289,7 @@ export async function verifyUserExchange(base: string, issuer: string): Promise<
   if (health.issuer !== issuer)
     return bad(`✗ the exchange at ${base} answers for issuer ${JSON.stringify(health.issuer)} but the bundle pins ${JSON.stringify(issuer)} - a different issuer is a different authority; nothing was registered`, "CONFLICT");
   try {
-    const res = await pinnedFetch(url("jwks"), `the pinned exchange at ${base}`);
+    const res = await read(url("jwks"), `the pinned exchange at ${base}`);
     if (!res.ok) return bad(`✗ the pinned exchange at ${base} answered /jwks with ${res.status}`, "TARGET_UNAVAILABLE");
     const jwks = (await res.json()) as { keys?: unknown[] };
     if (!Array.isArray(jwks.keys) || jwks.keys.length === 0)

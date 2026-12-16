@@ -300,6 +300,8 @@ interface Pending {
   readonly version: string;
   failure?: { outcome: Outcome; code: ErrorCode | null };
   error?: ErrorText;
+  /** A line the command printed for its failure, used only when nothing else was recorded. */
+  printed?: { failure: { outcome: Outcome; code: ErrorCode }; error: ErrorText };
 }
 
 let pending: Pending | undefined;
@@ -309,6 +311,13 @@ export function recordTelemetryFailure(outcome: Outcome, code: ErrorCode | null,
   if (!pending) return;
   pending.failure = { outcome, code };
   if (error !== undefined) recordTelemetryError(error);
+}
+
+/** Record a fixed reason, or none, for a failure a command printed but did not record. A recorded
+ *  failure or thrown error wins over it. The reason is sent as given and is not masked: the caller
+ *  passes a fixed sentence, never the printed text, which can carry values no mask recognises. */
+export function recordPrintedTelemetryFailure(outcome: Outcome, code: ErrorCode, reason: string | null): void {
+  if (pending && !pending.printed) pending.printed = { failure: { outcome, code }, error: { message: reason, stack: null } };
 }
 
 /** Retain a fixed classifier before a parser refusal can record the original words. */
@@ -410,7 +419,8 @@ function base(p: Pending) {
 /** Prefer the recorded failure to the generic meaning of a nonzero exit code. */
 function classify(p: Pending, exitCode: number): { outcome: "ok" | "error" | "refused"; errorCode: ErrorCode | null } {
   if (exitCode === 0) return { outcome: "ok", errorCode: null };
-  if (p.failure) return { outcome: p.failure.outcome === "refused" ? "refused" : "error", errorCode: p.failure.code };
+  const failure = p.failure ?? (p.error ? undefined : p.printed?.failure);
+  if (failure) return { outcome: failure.outcome === "refused" ? "refused" : "error", errorCode: failure.code };
   if (exitCode === 2) return { outcome: "refused", errorCode: null };
   return { outcome: "error", errorCode: exitCode === 3 ? "OPERATION_UNKNOWN" : exitCode === 4 ? "OPERATION_PARTIAL" : null };
 }
@@ -419,7 +429,7 @@ function commandEvent(p: Pending, exitCode: number, now: Date) {
   const { outcome, errorCode } = classify(p, exitCode);
   const minimal = { ...base(p), event: "command" as const, command: p.command, outcome, exitCode, durationMs: now.getTime() - p.startedAt };
   if (p.level === "minimal") return minimal;
-  const error = outcome === "ok" ? undefined : p.error;
+  const error = outcome === "ok" ? undefined : p.error ?? (p.failure ? undefined : p.printed?.error);
   return {
     ...minimal,
     account: p.account,

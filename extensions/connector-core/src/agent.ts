@@ -42,14 +42,17 @@ import { takeFirstCommand } from "./first-command.js";
 import type { CommandDispatch } from "./agent-commands.js";
 import type { PromptDesk } from "./prompt-desk.js";
 import { AgentInbox, deliveryNoticeOf, type InboxItem, type InboxSnapshot, type InboxScope, type ExactDrainResult, type RecallMark } from "./agent-inbox.js";
+import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
-import { AgentChannels, isLocalServer } from "./agent-channels.js";
+import { AgentChannels } from "./agent-channels.js";
 import { AgentMessaging } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
 import { receiveThrough, type LogicPort } from "./agent-port.js";
+import { holdLogicPort } from "./agent-port-held.js";
+import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
   buildMeta,
@@ -57,6 +60,8 @@ import {
   ENDPOINT_ERROR_LOG_WINDOW_MS,
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
+  notConnectedText,
+  pauseAnswerCandidate,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -154,6 +159,12 @@ export class MeshAgent extends EventEmitter {
   private readonly owner: AgentOwner;
   /** The only way the agent's logic reaches the mesh. */
   private logicPort!: LogicPort;
+
+  /** What a connector's event plane needs: the principal and the emitter's surface, gated by the port. */
+  readonly eventPlane: EventPlanePort = Object.freeze({
+    principal: () => this.logicPort.read.principal(),
+    events: () => this.logicPort.events(),
+  });
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
   private readonly quiesceGate: AgentQuiesce;
@@ -173,6 +184,7 @@ export class MeshAgent extends EventEmitter {
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
     this.inboxState.seedChannelModes(config);
+    if (options.handoff !== undefined) applyAgentHandoff(options.handoff, { inbox: this.inboxState, unanswered: this.unanswered, activeTurns: this.activeTurns, settledTurns: this.settledTurns, messaging: this.messaging, presence: this.presence });
     const userAuth = config.userAuth;
     this.ep = new CotalEndpoint({
       space: config.space,
@@ -234,7 +246,8 @@ export class MeshAgent extends EventEmitter {
       },
     });
     this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
-    receiveThrough(this.logicPort = this.owner.port(), { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
+    holdLogicPort(this, this.logicPort = this.owner.port());
+    receiveThrough(this.logicPort, { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     if (config.autoName && options.naming)
       this.naming = new AutoNaming({
         events: this,
@@ -644,6 +657,11 @@ export class MeshAgent extends EventEmitter {
     return this.agentEndpoint?.commands.queued ?? 0;
   }
 
+  /** The next waiting command is the owner's `turn-now` words, which go before any waiting message. */
+  get ownerFirst(): boolean {
+    return this.agentEndpoint?.commands.ownerFirst ?? false;
+  }
+
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
   dispatchNextCommand(): Promise<CommandDispatch> {
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
@@ -663,11 +681,14 @@ export class MeshAgent extends EventEmitter {
 
   private stopFlight?: Promise<void>;
 
-  stop(): Promise<void> {
-    return this.stopFlight ??= this.stopOnce();
+  stop(): Promise<void> { return this.stopFlight ??= this.stopOnce(true); }
+  /** Suspend this MeshAgent for an in-process worker swap without publishing `offline`, returning opaque handoff state. */
+  async suspendForHandoff(surfacedIds: readonly string[] = []): Promise<unknown> {
+    const handoff = exportAgentHandoff({ inbox: this.inboxState, unanswered: this.unanswered, activeTurns: this.activeTurns, settledTurns: this.settledTurns, messaging: this.messaging, presence: this.presence }, surfacedIds);
+    await (this.stopFlight ??= this.stopOnce(false)); return handoff;
   }
 
-  private async stopOnce(): Promise<void> {
+  private async stopOnce(publishOffline: boolean): Promise<void> {
     // Before stopping refuses presence writes, so the departure record carries no naming key.
     this.naming?.end();
     this._stopping = true;
@@ -706,9 +727,9 @@ export class MeshAgent extends EventEmitter {
     // endpoint must still stop, so ep.stop() runs directly once there. Every write admitted AFTER
     // this point is refused at once by inOrder() (see there) rather than queued behind departure,
     // so a straggler cannot land after offline and does not sit out setStatus's connect grace.
-    const departure = this.inOrder(() => this.ep.stop(), true);
+    const departure = this.inOrder(() => this.ep.stop({ publishOffline }), true);
     await waitForStop(departure);
-    await this.ep.stop();
+    await this.ep.stop({ publishOffline });
     await departure;
     // A late initial bind must finish its stopped teardown before custody is released.
     // A permanent startup refusal is reported by start(); stop must still release its custody.
@@ -1100,10 +1121,12 @@ export class MeshAgent extends EventEmitter {
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
     const user = this.config.userAuth;
-    const pauseAnswer = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
-      this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
-      opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
-      (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    const pauseCandidate = pauseAnswerCandidate(this.config, endpoint, command, args, opts);
+    let pauseAnswer = pauseCandidate && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    if (pauseCandidate && !pauseAnswer) {
+      await this.turns.pollTurns().catch(() => {});
+      pauseAnswer = this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    }
     if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
     let selected: Presence | undefined;
     let dropBearer: (() => void) | undefined;
@@ -1267,14 +1290,7 @@ export class MeshAgent extends EventEmitter {
   /** `cotal up` starts a broker on THIS machine, so it is only advice when the configured one is
    *  local. Someone whose agent joins a hosted mesh cannot fix it by starting their own, and being
    *  told to try sends them to repair the wrong thing entirely. */
-  private notConnectedMessage(): string {
-    const issue = this.connectionIssue;
-    if (issue) return `not connected to the mesh at ${this.config.servers}: ${issue}`;
-    const remedy = isLocalServer(this.config.servers)
-      ? "is it running? (`cotal up`)"
-      : "it did not become reachable — check that the mesh is up and that this machine can reach it.";
-    return `not connected to the mesh at ${this.config.servers} — ${remedy}`;
-  }
+  private notConnectedMessage(): string { return notConnectedText(this.config.servers, this.connectionIssue); }
 
   /** Keep an ordered-consumer reset storm from painting hundreds of status lines through an
    * attached Codex TUI. Consumer names are generated per reset, so normalize them before
@@ -1473,7 +1489,7 @@ export class MeshAgent extends EventEmitter {
 
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
-  async setStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.setStatus(status, activity); }
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }

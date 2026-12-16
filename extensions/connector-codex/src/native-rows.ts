@@ -7,7 +7,8 @@
  * left out. No field copies a native path, URL, command line, native id, email address or workspace
  * name. Free text (a session title from Codex's preview of its first message, a goal's objective, a
  * skill's or plugin's description) is Codex's own or the user's words, cut to one line with control
- * characters removed, and is shown as it is. Every row offers no action.
+ * characters removed, and is shown as it is. An MCP row may offer a sign-in; native.ts adds the
+ * session rows' actions. Every other row offers no action.
  */
 import type {
   NativeAccountRow, NativeExtensionRow, NativeHistoryRow, NativeHookRow, NativeLimitRow, NativeMcpConnection, NativeMcpRow,
@@ -44,7 +45,7 @@ const CONNECTION: Record<string, NativeMcpConnection> = {
   connected: "connected", starting: "connecting", notStarted: "disconnected", cancelled: "disconnected",
   authenticationRequired: "needs-auth", failed: "failed", disabled: "disabled",
 };
-/** The scope of each Codex config layer, by its source type (codex-cli 0.172.0 `ConfigLayerSource`).
+/** The scope of each Codex config layer, by its source type (codex-cli 0.173.0 `ConfigLayerSource`).
  *  A type not listed here has no scope this seat can name. */
 const LAYER_SCOPE: Record<string, NativeScope> = {
   sessionFlags: "session", project: "project", user: "profile", system: "profile", packagedDefaults: "profile",
@@ -54,11 +55,14 @@ const LAYER_SCOPE: Record<string, NativeScope> = {
 /** The MCP servers the seat's thread runs: `mcpServerStatus/list` for that thread, with each
  *  server's transport and scope from `config/read`. A plugin's server, which the config does not
  *  name, is `profile`, as plugins install into the seat's own Codex home. A server the config names
- *  without a layer this seat can place is left out. `tools` is counted only for a connected server. */
+ *  without a layer this seat can place is left out. `tools` is counted only for a connected server.
+ *  An HTTP server Codex reports not signed in, or needing auth, offers `mcp-sign-in`, but only when
+ *  the seat's Codex keeps MCP sign-ins in its file store (see {@link privateMcpCredentials}). */
 export function mcpRows(status: unknown, config: unknown, idOf: (name: string) => string): NativeMcpRow[] {
   const servers = list(record(status)?.data, "mcpServerStatus/list");
   const configured = record(record(record(config)?.config)?.mcp_servers) ?? {};
   const origins = record(record(config)?.origins) ?? {};
+  const privateStore = privateMcpCredentials(config);
   const rows: NativeMcpRow[] = [];
   for (const s of servers.map(record)) {
     const name = str(s?.name);
@@ -73,31 +77,168 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     const tools = connection === "connected" && record(s.tools) ? Object.keys(record(s.tools)!).length : undefined;
     // Codex's own `enabled` from the config wins; a server it reports disabled is not enabled.
     const enabled = typeof def?.enabled === "boolean" ? def.enabled : runtime === "disabled" ? false : undefined;
+    // Codex signs in to a streamable HTTP server only, and this offers it where Codex reports none.
+    const signIn = privateStore && transport === "http" && (s.authStatus === "notLoggedIn" || connection === "needs-auth");
     rows.push({
-      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, actions: [], origin: "configured", transport, connection,
+      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, origin: "configured", transport, connection,
+      actions: signIn ? [{ action: "mcp-sign-in", availability: "enabled" }] : [],
       ...(enabled === undefined ? {} : { enabled }), ...(tools === undefined ? {} : { tools }),
     });
   }
   return rows.sort(byTitle);
 }
 
+/** Whether the token an MCP sign-in gets stays with this seat. Codex 0.173.0 keeps it in the OS
+ *  keyring by default (`mcp_oauth_credentials_store` `auto`, keyring first), under a key made of the
+ *  server's name and URL only (rmcp-client `oauth.rs` `compute_store_key`). That keyring belongs to
+ *  the OS user, so every Codex of that user, the operator's own and other seats', would load the
+ *  token for a server of the same name and URL. Only the `file` store writes it inside the seat's
+ *  private CODEX_HOME (`.credentials.json`, mode 0600), where no other Codex home looks. */
+export function privateMcpCredentials(config: unknown): boolean {
+  return record(record(config)?.config)?.mcp_oauth_credentials_store === "file";
+}
+
+/** `[field, setting id, title, allowed values, Codex's value when no layer sets it]`. With no
+ *  default, a key no layer sets is not shown: Codex sends nothing for it (codex-cli 0.173.0, core
+ *  `config/mod.rs` builds `model_verbosity` straight from the config at :4953 and resolves
+ *  `web_search` from feature flags at :2904-2914; `check_for_update_on_startup` is `unwrap_or(true)`
+ *  at :4572). */
 const SETTINGS = [
-  ["model_verbosity", "response-verbosity", "Response verbosity", new Set<unknown>(["low", "medium", "high"])],
-  ["check_for_update_on_startup", "check-updates-on-startup", "Check for updates on startup", new Set<unknown>([false, true])],
-  ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
+  ["model_verbosity", "response-verbosity", "Response verbosity", new Set<unknown>(["low", "medium", "high"]), undefined],
+  ["check_for_update_on_startup", "check-updates-on-startup", "Check for updates on startup", new Set<unknown>([false, true]), true],
+  ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"]), undefined],
 ] as const;
 
-/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump. */
-export function settingRows(answer: unknown, idOf: (setting: string) => string): NativeSettingRow[] {
+/** Codex's config layers by precedence, a higher one overriding a lower one (codex-cli 0.173.0,
+ *  config `config_layer_source.rs:80-98` `ConfigLayerSource::precedence`), keyed by the layer type
+ *  `config/read` reports: the serde tag of app-server-protocol `v2/config.rs:31-111`
+ *  `ConfigLayerSource`, camelCase. A `setting-set` writes the user layer (rank 20), so it takes
+ *  effect only where the value comes from that layer or one below it. OpenAI's managed
+ *  configuration page (developers.openai.com/codex/enterprise/managed-configuration) splits admin
+ *  control the same way: requirements are "admin-enforced constraints that users can't override",
+ *  while configuration defaults are "system or cloud-managed config.toml settings that users can
+ *  override". A requirement reaches `config/read` with no origin, so its row is left out. The 0.173
+ *  loader pushes macOS managed config as `legacyManagedConfigTomlFromMdm` (config `loader/mod.rs:506-507`),
+ *  above user. `config/read` reports no origin for a key only Codex's packaged defaults set, as it
+ *  drops that layer's origins (app-server `config_manager_service.rs:179-181`). */
+const LAYER_RANK: Record<string, number> = {
+  packagedDefaults: -10, mdm: 0, system: 10, enterpriseManaged: 15, user: 20,
+  project: 25, sessionFlags: 30, legacyManagedConfigTomlFromFile: 40, legacyManagedConfigTomlFromMdm: 50,
+};
+const USER_RANK = 20;
+/** The layer `config/read` names for a set key: its type when this seat knows it, `null` when the
+ *  origin is missing or names a layer this seat cannot place (the row is then left out). */
+function layerOf(origins: Json | undefined, key: string): string | null {
+  const type = record(record(origins?.[key])?.name)?.type;
+  return typeof type === "string" && Object.hasOwn(LAYER_SCOPE, type) ? type : null;
+}
+
+/** Whether a write to the user layer would decide a value whose origin is `layer`: an absent
+ *  origin is a default, below every layer; a user-layer one is the write's own layer. */
+function userWriteWins(layer: string | undefined): boolean {
+  if (layer === undefined) return true;
+  const rank = Object.hasOwn(LAYER_RANK, layer) ? LAYER_RANK[layer] : undefined;
+  return rank !== undefined && rank <= USER_RANK;
+}
+
+/** The TUI settings of Codex's own `/config` panel whose value is one of a closed set (codex-cli
+ *  0.173.0): the panel's toggles and choice editors (tui `config_panel/mod.rs` `settings()`), each
+ *  written to the `[tui]` key its editor writes (tui `config_panel/toggle.rs`
+ *  `ConfigPreference::edit` and `ConfigToggle::edit`), with the choices and the default of its
+ *  `config/src/types.rs` field. A key the seat's config does not set reads its default. Theme,
+ *  effects, the status line and terminal title, keyboard shortcuts, mouse scroll speed and the
+ *  notification switch take free-form or composite values, so they are not offered here.
+ *  `[field, setting id, title, choices, default]`. */
+export const TUI_SETTINGS: readonly TuiSetting[] = [
+  ["animations", "tui-animations", "Animations", [false, true], true], // types.rs:933, default_true
+  ["show_tooltips", "tui-tips", "Tips", [false, true], true], // types.rs:949, default_true
+  ["status_line_use_colors", "tui-status-line-colors", "Status line colors", [false, true], true], // types.rs:1041, default_true
+  ["notification_condition", "tui-notify-when", "Notify when", ["unfocused", "always"], "unfocused"], // types.rs:787-793, 855-856
+  ["vim_mode_default", "tui-start-in-vim-mode", "Start in Vim mode", [false, true], false], // types.rs:970
+  ["disable_paste_burst", "tui-disable-paste-detection", "Turn off paste detection", [false, true], false], // types.rs:965; toggle.rs writes !enabled
+  ["auto_recap", "tui-automatic-recaps", "Automatic recaps", [false, true], true], // types.rs:959, default_true
+  ["session_picker_view", "tui-session-picker-layout", "Session picker layout", ["dense", "comfortable"], "dense"], // types.rs:96-100, 1073
+  // Unset means "ask each time", which Codex writes by clearing the key (toggle.rs ResumeDirectory(None)): shown once set.
+  ["resume_cwd", "tui-resume-directory", "Resume directory", ["current", "session"], undefined], // types.rs:120-125, 1082
+  ["copy_on_select", "tui-copy-on-select", "Copy on select", ["auto", "always", "never"], "auto"], // types.rs:830-838, 1006
+  ["copy_on_select_clear_selection", "tui-deselect-after-copy", "Deselect after copy", [false, true], false], // types.rs:1012
+  ["right_click_paste", "tui-right-click-paste", "Right-click paste", ["auto", "on", "off"], "auto"], // types.rs:817-825, 1018
+  ["collapse_turn_details", "tui-collapse-turn-details", "Collapse turn details", [false, true], false], // types.rs:988
+];
+/** One TUI setting: its `[tui]` field, setting id, title, Codex's choices and Codex's default. */
+export type TuiSetting = readonly [field: string, setting: string, title: string, choices: readonly (string | boolean)[], fallback: string | boolean | undefined];
+
+/** The settings an owner may change, by setting id, with the config key Codex writes. Web search
+ *  mode is not among them: `live` lets Codex fetch from the web, a reach the launch decides. */
+export const WRITABLE_SETTINGS: ReadonlyMap<string, string> = new Map([["response-verbosity", "model_verbosity"], ["check-updates-on-startup", "check_for_update_on_startup"]]);
+/** The TUI settings an owner may change while a Codex TUI is attached to the seat's thread, by
+ *  setting id, with the `[tui]` key Codex writes. */
+export const WRITABLE_TUI_SETTINGS: ReadonlyMap<string, string> = new Map(TUI_SETTINGS.map(([field, setting]) => [setting, `tui.${field}`]));
+
+// In Codex 0.172.0 and 0.173.0 batch writes reload server-side config (codex-rs/app-server/src/
+// request_processors/config_processor.rs:181-205 / :182-205). The TUI refresh path is separate
+// (codex-rs/tui/src/app/config_persistence.rs:494-521, resume_config.rs:44, session_picker.rs:127).
+const TUI_SETTING_DESCRIPTION = "Saved to this agent's Codex config. Restart the Codex TUI if you still see the old value.";
+
+/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
+ *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
+ *  private CODEX_HOME) or from a layer below it, Codex's default included, offers `setting-set`
+ *  among its allowed values: a write to that file decides it. One from a layer above (a project's
+ *  `.codex` folder, the launch's flags, managed config) offers nothing, as that layer would still win. */
+export function settingRows(answer: unknown, idOf: (setting: string) => string, tuiAttached = false): NativeSettingRow[] {
+  return settingRowsWithLayer(answer, idOf, tuiAttached).map(({ row }) => row);
+}
+
+/** {@link settingRows}, each row with the config layer its value comes from (undefined: Codex's
+ *  default), for the write's read-back (native-settings.ts). */
+export function settingRowsWithLayer(answer: unknown, idOf: (setting: string) => string, tuiAttached = false): { row: NativeSettingRow; layer: string | undefined }[] {
   const config = record(record(answer)?.config);
   if (!config) throw new Error("config/read answered with no configuration");
   const origins = record(record(answer)?.origins);
-  return SETTINGS.flatMap(([field, setting, title, allowed]) => {
-    const value = config[field];
-    const layer = record(record(origins?.[field])?.name)?.type;
-    if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
-      (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
-    return [{ id: idOf(setting), title, scope: LAYER_SCOPE[layer]!, actions: [], setting, value, editable: false }];
+  return SETTINGS.flatMap(([field, setting, title, allowed, fallback]): { row: NativeSettingRow; layer: string | undefined }[] => {
+    const set = config[field];
+    // No value and no origin: no layer above the packaged defaults sets it, so Codex runs its default.
+    const layer = set === undefined || set === null ? undefined : layerOf(origins, field);
+    if (layer === null) return [];
+    const value: unknown = set === undefined || set === null ? fallback : set;
+    if ((typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
+    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
+    if (userWriteWins(layer) && WRITABLE_SETTINGS.has(setting)) {
+      const actions: NativeSettingRow["actions"] = [{ action: "setting-set", availability: "enabled" }];
+      return [{ layer, row: typeof value === "boolean"
+        ? { ...base, actions, setting, value, choices: [...allowed].filter((c): c is boolean => typeof c === "boolean"), editable: true }
+        : { ...base, actions, setting, value, choices: [...allowed].filter((c): c is string => typeof c === "string"), editable: true } }];
+    }
+    return [{ layer, row: typeof value === "boolean" ? { ...base, actions: [], setting, value, editable: false } : { ...base, actions: [], setting, value, editable: false } }];
+  }).concat(tuiAttached ? tuiSettingRows(config, origins, idOf) : []);
+}
+
+/** The {@link TUI_SETTINGS} rows, shown only while a Codex TUI is attached to the seat's thread,
+ *  since only that TUI reads them. A key the effective config sets reads its value and layer; a key
+ *  no layer sets reads Codex's default and is profile scope, the seat's own config.toml being where
+ *  a write lands. Editable by the same layer rule as the other settings. */
+function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting: string) => string): { row: NativeSettingRow; layer: string | undefined }[] {
+  const tui = record(config.tui) ?? {};
+  return TUI_SETTINGS.flatMap(([field, setting, title, choices, fallback]): { row: NativeSettingRow; layer: string | undefined }[] => {
+    const set = tui[field];
+    const value: unknown = set === undefined || set === null ? fallback : set;
+    if ((typeof value !== "boolean" && typeof value !== "string") || !choices.includes(value)) return [];
+    const key = `tui.${field}`;
+    // Codex fills in TUI defaults without origins. ConfigRequirementsToml cannot set tui keys
+    // (codex-cli 0.172.0 and 0.173.0, codex-rs/config/src/config_requirements.rs:1221-1277).
+    // A named but unrecognized origin still fails closed.
+    const layer = set === undefined || set === null || !Object.hasOwn(origins ?? {}, key) ? undefined : layerOf(origins, key);
+    if (layer === null) return [];
+    const writable = userWriteWins(layer);
+    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]!,
+      description: TUI_SETTING_DESCRIPTION };
+    const actions: NativeSettingRow["actions"] = writable ? [{ action: "setting-set", availability: "enabled" }] : [];
+    if (typeof value === "boolean") {
+      const options = choices.filter((c): c is boolean => typeof c === "boolean");
+      return [{ layer, row: writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false } }];
+    }
+    const options = choices.filter((c): c is string => typeof c === "string");
+    return [{ layer, row: writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false } }];
   });
 }
 
@@ -107,7 +248,10 @@ const SKILL_SCOPE: Record<string, NativeScope> = { user: "profile", repo: "proje
 
 /** The installed plugins (`plugin/installed`) and the skills Codex finds for the seat's working
  *  directory (`skills/list`). A catalog plugin that is not installed is not listed. */
-export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): NativeExtensionRow[] {
+/** The installed plugins and skills as extension rows, with each skill row's listed path and state
+ *  by row id, for the skill switch (native-skills.ts). A skill an administrator manages is not listed there, so it offers no switch. */
+export function extensionInventory(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): { rows: NativeExtensionRow[]; skills: Map<string, { path: string; enabled: boolean }> } {
+  const listedSkills = new Map<string, { path: string; enabled: boolean }>();
   const inventory = record(plugins);
   if (list(inventory?.marketplaceLoadErrors, "plugin/installed load errors").length > 0) {
     throw new Error("Codex did not load the complete plugin inventory");
@@ -136,14 +280,16 @@ export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: st
       if (!s || !name) continue;
       const ui = record(s.interface);
       const description = oneLine(ui?.shortDescription ?? s.shortDescription ?? s.description, 240);
+      const id = idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`);
+      if (typeof s.path === "string" && s.path && typeof s.enabled === "boolean" && s.scope !== "admin") listedSkills.set(id, { path: s.path, enabled: s.enabled });
       rows.push({
-        id: idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`), title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
+        id, title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
         ...(description ? { description } : {}), scope: SKILL_SCOPE[String(s.scope)] ?? "profile", actions: [], category: "skill",
         origin: s.scope === "system" ? "builtin" : "installed", ...(typeof s.enabled === "boolean" ? { enabled: s.enabled } : {}),
       });
     }
   }
-  return rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1));
+  return { rows: rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1)), skills: listedSkills };
 }
 
 // ---- sessions and history -----------------------------------------------------------------------

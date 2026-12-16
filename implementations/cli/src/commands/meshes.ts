@@ -15,7 +15,7 @@ import {
   meshesDir,
   migrateProjectTrust,
   loadMeshes,
-  pinnedFetch,
+  pinnedRegistrationFetch,
   PinnedFetchRefused,
   recordMesh,
   removeMeshes,
@@ -342,9 +342,7 @@ async function addUserMesh(spaceArg: string | undefined, v: Values): Promise<voi
       process.exit(1);
     }
     try {
-      // The policy refresh re-fetches this document through `pinnedFetch`, so registration must
-      // judge it by the same redirect and timeout rule.
-      const res = await pinnedFetch(disco.toString(), `--from ${disco}`);
+      const res = await pinnedRegistrationFetch(disco.toString(), `--from ${disco}`);
       if (!res.ok) {
         stderrLine("✗ ", `${disco} answered ${res.status} - no discovery document there`, c.red);
         process.exit(1);
@@ -408,7 +406,7 @@ async function addUserMesh(spaceArg: string | undefined, v: Values): Promise<voi
   // design (preflightTarget refuses user targets outright for exactly that reason). Both run even
   // under --force: unlike a static mesh, there is no "register it while it is down" story here —
   // an unverifiable pin set is not a record worth writing.
-  take(await verifyUserExchange(bundle.userAuth.endpoints.url, userExchangeIssuer(bundle.space)));
+  take(await verifyUserExchange(bundle.userAuth.endpoints.url, userExchangeIssuer(bundle.space), "registration"));
   take(await checkEnforcementAt("user", server, space, root, v.server === undefined ? "the bundle's server" : "--server"));
 
   const result = persistRemoteUserEntry(space, server, root, bundle, tlsRequired, Boolean(dial.residual));

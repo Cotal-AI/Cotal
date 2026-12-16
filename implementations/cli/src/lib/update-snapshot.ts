@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirNoSymlink, globalConfigDir } from "@cotal-ai/core";
-import { claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { assertUpdateRecoveryFits, claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { acquireReconcileLock } from "../seed/lock.js";
 
@@ -11,8 +11,23 @@ export interface UpdateSnapshot {
   discard(): void;
 }
 
-/** Capture the seed and operator prefix under their native writer barriers. */
-export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
+/** The config folder a snapshot lives in, and the existing snapshot folder it names, checked and needing no lock. */
+export interface SnapshotFolder {
+  readonly existing: string | undefined;
+  readonly config: string;
+}
+
+/** The seed reconcile lock and the extension writer of one snapshot, held. `release` is safe to call more than once. */
+export interface SnapshotLocks extends SnapshotFolder {
+  release(): void;
+}
+
+const recordedConfig = (config: string) => resolve(config) === resolve(connectorConfigDir()) ? undefined : config;
+const claimWriter = (root: string | undefined) => root === undefined ? claimExtensionMutation({ waitMs: 30000 }) : claimExtensionMutationLock({ waitMs: 30000 }, root);
+
+/** Check the folder a snapshot is made in or read from. This takes no lock, so a caller that must not act on a failed wait can keep
+ *  its failures apart from the waits of {@link lockSnapshotFolder}. */
+export function checkSnapshotFolder(existing?: string): SnapshotFolder {
   const recovery = existing ? readUpdateRecovery() : undefined;
   const config = recovery && recovery.snapshot === existing ? updateSnapshotConfig(recovery)
     : existing && dirname(resolve(existing)) === resolve(globalConfigDir()) ? globalConfigDir() : connectorConfigDir();
@@ -28,18 +43,40 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
     ensureDirNoSymlink(ancestor, ...missing);
   }
   protectedResolvedDirectory(config, "the Cotal config folder");
-  const recordedConfig = () => resolve(config) === resolve(connectorConfigDir()) ? undefined : config;
-  const claimWriter = (root: string | undefined) => root === undefined ? claimExtensionMutation({ waitMs: 30000 }) : claimExtensionMutationLock({ waitMs: 30000 }, root);
-  const snapshotRoot = recordedConfig();
+  if (existing && (dirname(resolve(existing)) !== resolve(config) || !basename(existing).startsWith(".update-snapshot-") || !lstatSync(existing).isDirectory() || lstatSync(existing).isSymbolicLink())) throw new Error("invalid update snapshot directory");
+  return { existing, config };
+}
+
+/** Take the seed reconcile lock and then the extension writer of a checked folder. The only failures are those of the two claims. */
+export function lockSnapshotFolder(folder: SnapshotFolder): SnapshotLocks {
+  const snapshotRoot = recordedConfig(folder.config);
   const lock = acquireReconcileLock(snapshotRoot);
-  let release = () => {};
+  let releaseWriter = () => {};
+  try { releaseWriter = claimWriter(snapshotRoot); }
+  catch (error) { lock.release(); throw error; }
+  let released = false;
+  return {
+    ...folder,
+    release() {
+      if (released) return;
+      released = true;
+      try { releaseWriter(); } finally { lock.release(); }
+    },
+  };
+}
+
+export function claimSnapshotLocks(existing?: string): SnapshotLocks {
+  return lockSnapshotFolder(checkSnapshotFolder(existing));
+}
+
+/** Capture the seed and operator prefix under their native writer barriers, which the caller took and this releases. */
+export function snapshotUpdateClosure(locks: SnapshotLocks): UpdateSnapshot {
+  const { existing, config } = locks;
   let path: string;
   let created: string | undefined;
   const present = new Set<string>();
   const copied = new Set<string>();
   try {
-    if (existing && (dirname(resolve(existing)) !== resolve(config) || !basename(existing).startsWith(".update-snapshot-") || !lstatSync(existing).isDirectory() || lstatSync(existing).isSymbolicLink())) throw new Error("invalid update snapshot directory");
-    release = claimWriter(snapshotRoot);
     path = existing ?? (created = mkdtempSync(join(config, ".update-snapshot-")));
     chmodSync(path, 0o700);
     for (const name of ["seed", "extensions"]) {
@@ -58,7 +95,7 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
     if (process.platform === "win32" && created) try { rmSync(created, { recursive: true, force: true }); }
     catch { /* Preserve the original snapshot failure. */ }
     throw error;
-  } finally { release(); lock.release(); }
+  } finally { locks.release(); }
   if (!existing) updateSnapshotEntries(copied.size);
   let restored = false;
   return {
@@ -75,7 +112,7 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
         return;
       }
       // Keep the lock's original directory in place until its holder releases it.
-      const restoreRoot = recordedConfig();
+      const restoreRoot = recordedConfig(config);
       const seedLock = acquireReconcileLock(restoreRoot);
       let releaseWriter = () => {};
       try {
@@ -90,7 +127,6 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
           const seed = join(config, "seed");
           const previousSeed = join(path, "seed");
           const failedSeed = join(path, "failed-seed");
-          mkdirSync(failedSeed, { mode: 0o700, recursive: true });
           for (const entry of readdirSync(seed)) {
             if (entry.startsWith("reconcile.lock")) continue;
             renames.push({ from: join(seed, entry), to: join(failedSeed, entry), done: false });
@@ -99,7 +135,13 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
             if (entry.startsWith("reconcile.lock")) continue;
             renames.push({ from: join(previousSeed, entry), to: join(seed, entry), done: false });
           }
-          writeUpdateRecovery({ ...recovery, phase: "restoring", renames });
+          // The journal as first written has every entry not done, and each later write turns one entry done, which is one byte shorter. So this is the
+          // largest the record gets: measure that object, before anything is created, and write the same one. A refusal leaves the record on disk and
+          // every entry in place.
+          const journal = { ...recovery, phase: "restoring" as const, renames };
+          assertUpdateRecoveryFits(journal);
+          mkdirSync(failedSeed, { mode: 0o700, recursive: true });
+          writeUpdateRecovery(journal);
         }
         for (let index = 0; index < renames.length; index++) {
           const entry = renames[index]!;

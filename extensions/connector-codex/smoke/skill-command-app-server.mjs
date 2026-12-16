@@ -15,7 +15,11 @@
 // `thread/start` answers the model, effort, approval policy and
 // sandbox, but not the mode, which starts `default`. A turn whose text contains TUI-PLAN switches the
 // thread to plan as an attached TUI would, which sends `thread/settings/updated` and nothing else. Each
-// journaled `turn/start` carries `runs`, the model, effort and mode that turn runs on. When
+// journaled `turn/start` carries `runs`, the model, effort and mode that turn runs on.
+// `thread/compact/start` answers `{}` with no turn id, as codex-cli 0.173.0 does, then runs the
+// compaction as a turn of its own: `turn/started`, an unrelated `item/started` first, then the
+// `contextCompaction` item started and completed, each naming the turn, and `turn/completed`. While a
+// turn runs it first ends that turn `interrupted`, as Codex replaces a running task. When
 // `<FAKE_CODEX_LOG>.crash` exists, this app-server removes it and exits, as a crash does.
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -54,6 +58,7 @@ const SKILLS = [
   skill("imagegen", "Generate or edit raster images.", "/codex-home/skills/.system/imagegen/SKILL.md", "system"),
 ];
 let turnSeq = 0;
+let compactSeq = 0;
 let held;
 let racing;
 const model = (name, efforts, effort) => ({
@@ -72,7 +77,7 @@ const settingsNow = () => ({
 function seen(msg) {
   if (msg.method === "turn/start")
     return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode } };
-  if (["thread/resume", "thread/settings/update", "model/list"].includes(msg.method)) return { params: msg.params };
+  if (["thread/resume", "thread/settings/update", "model/list", "turn/interrupt", "thread/compact/start"].includes(msg.method)) return { params: msg.params };
   return {};
 }
 
@@ -113,6 +118,22 @@ function reportUsage(turnId) {
   notify("thread/tokenUsage/updated", { threadId: THREAD, turnId, tokenUsage: { total: tokens(5000), last: tokens(1000 + turnSeq), modelContextWindow: 258400 } });
 }
 
+function compact(msg) {
+  reply(msg.id, {});
+  if (held !== undefined) {
+    endTurn(held, "interrupted");
+    held = undefined;
+  }
+  // Its own id space, so turn numbers (and the usage they report) still count turn/start only.
+  const turnId = `compact_${++compactSeq}`;
+  const item = (method, it) => notify(method, { threadId: THREAD, turnId, item: it, startedAtMs: Date.now() });
+  notify("turn/started", { threadId: THREAD, turn: { id: turnId, status: "inProgress" } });
+  item("item/started", { type: "reasoning", id: `r_${turnId}`, summary: [], content: [] });
+  item("item/started", { type: "contextCompaction", id: `c_${turnId}` });
+  item("item/completed", { type: "contextCompaction", id: `c_${turnId}` });
+  endTurn(turnId, "completed");
+}
+
 function onMessage(msg) {
   journal({ ev: "recv", method: msg.method, id: msg.id, ...seen(msg) });
   if (msg.method === "initialize") {
@@ -135,6 +156,7 @@ function onMessage(msg) {
   else if (msg.method === "plugin/installed") reply(msg.id, { marketplaces: [], marketplaceLoadErrors: [] });
   else if (msg.method === "model/list") listModels(msg);
   else if (msg.method === "thread/settings/update") updateSettings(msg);
+  else if (msg.method === "thread/compact/start") compact(msg);
   else if (msg.method === "turn/start") {
     const turnId = `turn_${++turnSeq}`;
     reply(msg.id, { turn: { id: turnId, status: "inProgress" } });

@@ -68,7 +68,7 @@ import {
 } from "@cotal-ai/core";
 import {
   calloutPermissions, createCalloutAuth, createUserTokenIssuer, deriveOwnerToken, generateSigningKey,
-  grantActor, ledgerAclResolver, ledgerAuthorizeConnect, revokeActor, startAuthCallout,
+  grantActor, ledgerAclResolver, ledgerAuthorizeConnect, NO_AGENT_LINKS, revokeActor, startAuthCallout,
 } from "@cotal-ai/auth";
 import {
   connectionEvictorCredsKey, CONNECTION_EVICTOR_CREDS_KIND, deliveryCredsKey, findCotalRoot,
@@ -259,8 +259,8 @@ try {
     space: spaceA,
     token: { key: issuer.localKeySet(), issuer: ISS },
     recordIssuance: async () => {},
-    authorizeActor: ledgerAuthorizeConnect(ledgerDir),
-    permissionsFor: calloutPermissions(ledgerAclResolver(ledgerDir)),
+    authorizeActor: ledgerAuthorizeConnect(ledgerDir, NO_AGENT_LINKS),
+    permissionsFor: calloutPermissions(ledgerAclResolver(ledgerDir, NO_AGENT_LINKS)),
     log: () => {},
   });
 

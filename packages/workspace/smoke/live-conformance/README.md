@@ -14,7 +14,10 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 
 | Variable | Effect |
 | --- | --- |
-| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`). Nothing is installed system-wide. |
+| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`), only the picked ones when any are. Nothing is installed system-wide. A failed install exits 1 and names the harness. Jcode and uv come from their release assets, checked against the SHA-256 in `checksums.sha256`; a mismatch fails the install. |
+| `COTAL_LIVE_CHECKSUMS`, `COTAL_LIVE_ASSET_ROOT` | Test-only. A checksum file to use instead of `checksums.sha256`, and a local directory laid out as its keys that replaces the download URL. `pnpm smoke:live-conformance-install-guard` sets them to show, with no network, that a tampered asset, an asset with no entry, an unfetchable asset and a failing install command each exit 1, name the harness or asset and install nothing. |
+| `pnpm smoke:live-conformance:live claude 1 2 16` | Cell numbers as plain arguments, for a runner that refuses `=` and `,`. They add to `--cells=`. |
+| `pnpm smoke:live-conformance:harness opencode` | `run.sh` with install on and the build skipped, for a runner that builds first and cannot set env vars. Its arguments are the harness names and cell numbers. After the suite, `run.sh` prints each harness heading, its tally and every cell row of `results.md`, each prefixed `INFO `, and exits with the suite's status. |
 | `COTAL_LIVE_PROVIDER=real` | Use the operator's own logins and routes. The default, `mock`, is the suite's scripted provider and needs no credentials. |
 | `COTAL_LIVE_MODEL_<HARNESS>`, `..._2` | On the real route, the model each harness runs, and a second one for `set-model`. |
 | `COTAL_LIVE_CODEX_BASE_URL` | On the real route, the OpenAI-compatible base URL Codex's seat uses (`openai_base_url`). Needed when your Codex reaches a proxy through `~/.codex/config.toml`, which a seat's own `CODEX_HOME` does not read. The key stays in your `auth.json`. |
@@ -23,9 +26,11 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_VARIANT_<HARNESS>` | On the real route, the variant (reasoning effort) cell 11's seat launches with, as `cotal spawn --variant` takes it. Some models return reasoning only at a higher effort, and a seat launched without one runs the model's default. The cell's detail names the variant. |
 | `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
+| `pnpm smoke:live-conformance:live codex pi --cells=1,3,15` | The same two choices as arguments, for a runner that cannot set env vars. An argument wins over its variable, and an unknown harness name exits 1. |
 | `COTAL_LIVE_OPEN_MESH=1` | Use an open mesh instead of the default static-auth mesh to verify native control refusals. |
 | `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
 | `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and check native owner admission against a restricted observer. |
+| `COTAL_LIVE_USER_AUTH=1` | Use a sandbox-local user-auth mesh with a disposable signed-in user: the suite starts `implementations/auth/smoke/_live-user-auth-fixture.ts` as its own process (a local identity provider, no external sign-in), runs `cotal up --user-auth`, signs the user in and grants its `cli` actor. The Manager is a local user-mode Manager with no remote authority. A cell reads the signed-in owner from `ctx.userAuth` and returns no evidence on any other mesh. Setting it with `COTAL_LIVE_STATIC_AUTH` or `COTAL_LIVE_OPEN_MESH` exits 1. Start the suite through `run.sh`, which preloads the auth package into the suite's own process only (`implementations/auth/smoke/_register-auth-provider.ts`); started directly, the suite exits 1 and says so. |
 | `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
 
 Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
@@ -55,26 +60,29 @@ cannot show it, with the reason).
 11. With `reasoningEvents`, reasoning is published.
 12. Tool arguments and results arrive on the payload rail.
 13. `sent` reads back the turn and the command from a second connection (revision 8).
-14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
+14. `steer` joins the running turn, and stale and idle steers are refused (revision 9). When a seat answers `unavailable` with a pending `steer-state` detail, the cell watches `sent` and `sent-item` without sending a second steer and reports `no-evidence` with `NOT REACHED` if it does not settle in time.
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
-16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and MCP writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
+16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and MCP writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code lists MCP servers, plugins, its own session, conversation points, settings with the permission mode, rules and hooks through its command mod (Claude Code 2.1.333 or later), with the same private values hidden; tasks and every write except checkpoint preview and restore and session rename are refused, and a second owner connection sees the same catalog.
 17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
 18. Stock pi refuses native MCP reads.
 19. pi lists the loaded skill fixture without a package or reload offer. Structured Claude Code reloads active plugins with no model request, refuses `--force`, and keeps its Cotal tool connection. The old inventory is withdrawn until the next turn reports the changed skill. A guarded reload that would add an MCP server leaves the existing inventory in place.
 20. pi pages the launched session's transcript and refuses an unrelated history handle.
-21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot. Structured Claude Code distinguishes an empty Compact from one with a manual boundary. The fixture delays a provider reply past the ordinary replay deadline. The owner still reads the confirmed result, the native view changes, and a later normal turn works.
-22. pi reports the configured automatic compaction and retry flags without offering edits or starting a turn. An older embedded API without the getter refuses the read. The separate `ask-before-tools` option stays locked.
+21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot, and serves typed Compact without arguments. Structured Claude Code distinguishes an empty Compact from one with a manual boundary. Interactive Claude Code lists `/compact`, starts it on its command lane, and the next turn replies. The fixture delays a provider reply past the ordinary replay deadline. The owner still reads the confirmed result, the native view changes, and a later normal turn works.
+22. Interactive Claude Code lists the models and efforts its login offers, with a search, on two owner connections. pi reports the configured automatic compaction and retry flags without offering edits or starting a turn. An older embedded API without the getter refuses the read. The separate `ask-before-tools` option stays locked.
 23. Stock pi refuses native task reads. A structured Claude Code owner sees two numbered background commands with opaque IDs and Stop offers. The selected run stops and its same-key read-back confirms it. The sibling remains live, and a stale stop is refused. No command text appears in the view.
-24. pi refuses a native read pinned to another runtime. A fresh saved session offers no write, a rename request does not bind an action key, and the journals stay unchanged.
+24. Interactive Claude Code renames its own session with Claude Code's `/rename`, applied once the transcript shows the title, and refuses a command title. pi refuses a native read pinned to another runtime, refuses a command-shaped rename without writing the journal, applies one racing `session-rename` to the active session journal, reads the title back on a second owner connection, and refuses the earlier revision.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
+29. Replaying a `steer` with the same key returns the same id and current state with no second delivery.
+30. After an image turn, a text turn's reply does not claim an image, and the provider's request shows a text-only last message over a history that still holds the image. Scripted provider only; a seat that does not send its history back reports no evidence.
+31. Interactive Claude Code restores a conversation point on its own seat. After two fixture turns the owner previews the point before the second prompt. An unknown preview key, a restore while a turn runs, and the spent preview after the restore are refused. The restore applies, and the next request the scripted provider receives lacks the second prompt and its reply and still carries the first. If Claude Code does not rewind, the cell fails and says so.
 
 OpenCode uses the same native cell numbers:
 
-16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. On 2.4.3 only Tasks advertises an action. An open mesh or an unqualified binary refuses discovery.
-17. The owner's native session read redacts the native title, and the restricted observer cannot call the read. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
-18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
+16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. MCP and Sessions are writable on qualified builds; Tasks is writable on 2.4.3. An open mesh or an unqualified binary refuses discovery.
+17. The owner reads one current session row with a single-line native title of up to 120 code points. A restricted observer is denied without seeing the title. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
+18. OpenCode reads the connection state of connected and failed MCP servers. The owner disconnects the failed fixture and reads back its disabled state.
 19. OpenCode pages its plugins and skills with stable, distinct row IDs.
-20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
+20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. The owner renames the disposable seat and a write on the old revision is refused.
 21. On 2.4.3 the owner can run Compact with no arguments. The empty session reports no change, the seeded session confirms the delayed native summary in `sent-item`, and the next turn replies. The stock 2.0.20 command list omits Compact.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
 23. OpenCode 2.4.3 offers Stop for a real background command. The action confirms the exact process exit on its original key, retires the offer, and refuses a stale stop. A direct subagent stays read-only and settles or disappears. The goal keeps its ID when paused and advances the owner counter when cleared. Tasks returns no command text, prompts or output. OpenCode 2.0.20 refuses Tasks.
@@ -105,9 +113,9 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
-16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
+16. The catalog lists `mcp`, `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
 17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
-18. Jcode refuses native MCP reads.
+18. The seat's own Cotal MCP server reads connected over stdio with its tools, no path or relay token, and MCP writes are refused.
 19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
 20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
 21. On a qualified Jcode release, the managed seat can have a point from its readiness turn. Two fixture turns add two paged points and preserve earlier ids. The view carries no text, file data or actions, and the reads start no inference. Other releases refuse the view.

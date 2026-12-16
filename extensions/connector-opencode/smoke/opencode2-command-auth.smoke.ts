@@ -133,7 +133,7 @@ for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4
   const current = version === "opencode v2.4.3";
   check(`${version}: Checkpoints requires a qualified build and task Stop still requires 2.4.3`,
     dispatcher.kinds.size === (qualified ? 8 : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === qualified &&
-    !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === Number(current) &&
+    !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === (qualified ? 5 : 0) + Number(current) &&
     Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
   let hints = 0;
   dispatcher.watchNative?.(() => { hints++; });
@@ -173,8 +173,8 @@ for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4
   }
   const query = { kind: "sessions", limit: 1 } as const;
   const view = await dispatcher.read(query);
-  check(`${version}: the owned session title is bounded, one line and read-only`, view.items.length === 1 &&
-    view.items[0]?.title === `Owner ${"🧭".repeat(113)}…` && !view.items[0].actions.length &&
+  check(`${version}: the owned session title is bounded, one line and offers Rename`, view.items.length === 1 &&
+    view.items[0]?.title === `Owner ${"🧭".repeat(113)}…` && view.items[0].actions[0]?.action === "session-rename" &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "sessions", revision: "test-revision-1234", items: view.items }));
   title = undefined;
   const withoutTitle = await dispatcher.read(query);
@@ -663,8 +663,8 @@ async function checkCompact(): Promise<void> {
     check(`OpenCode Compact cannot confirm a ${kind === "move" ? "replaced session" : "different record"}`, !result.ok &&
       result.error instanceof Error && result.error.message === "OpenCode did not confirm the result of Compact.");
   }
-  check("only the qualified OpenCode builds offer Compact", supportsCompact2("opencode v2.4.3") &&
-    [undefined, "2.0.19", "2.0.20", "2.0.20-rc.1", "2.4.2", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
+  check("only the qualified OpenCode builds offer Compact", ["opencode v2.4.3", "2.5.1"].every(supportsCompact2) &&
+    [undefined, "2.0.19", "2.0.20", "2.0.20-rc.1", "2.4.2", "2.4.3-rc.1", "2.4.4", "2.5.0", "2.5.1-rc.1", "2.5.2", "2.6.0"].every(v => !supportsCompact2(v)));
 }
 await checkCompact();
 const WAIT = 15_000;
@@ -767,7 +767,7 @@ const oc = createServer((req, res) => {
       return json(res, 200, { data: [{ key: "cotal-persona", value: instructionValue }] });
     }
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
-    if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
+    if (req.method === "GET" && req.url?.split("?")[0] === "/api/mcp") return json(res, 200, { location, data: [] });
     if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
     if (req.method === "GET" && req.url === "/api/skill") {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });
@@ -933,7 +933,7 @@ try {
     call(siblingEp, "native-controls", { ...nativeArgs, kind: "catalog" }),
   ]);
   const nativeWire = JSON.stringify([accounts, empty, failed]);
-  check("read-only native controls are owner-only, omit credentials on a shared profile, and distinguish empty from unavailable without exposing native errors",
+  check("native controls are owner-only, omit credentials on a shared profile, and distinguish empty from unavailable without exposing native errors",
     verdict(accounts) === "unimplemented/not-executed" && verdict(empty) === "ok" && nativeWire.includes('"items":[]') &&
     verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
     !nativeWire.includes("never-forward-this-value") && calls.length === 0,

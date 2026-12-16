@@ -85,6 +85,7 @@ export function hermesLaunchUnavailable(opts: Pick<LaunchOpts, "cwd" | "resume">
 export const hermesConnector: Connector = {
   kind: "connector",
   name: "hermes",
+  setup: { kind: "connector-setup", name: "hermes" },
   supportsFreshStart: true,
   supportsResume: true,
   sessions: { list: listHermesSavedSessions },
@@ -177,8 +178,9 @@ export const hermesConnector: Connector = {
     if (launchArmsEvents(opts)) {
       if (!opts.workspaceRoot) throw new Error("the Hermes connector needs a workspace root for its event plane's state");
       env.COTAL_EVENTS = "1";
-      env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     }
+    // The workspace root rides with or without events (attachments are saved there); only COTAL_EVENTS arms.
+    if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     if (opts.validateOnly) {
       if (!adoptHome && !opts.model)
         throw new Error("A managed Hermes profile needs a model. Set one with --model or the agent file's model: field" +

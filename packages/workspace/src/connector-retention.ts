@@ -10,6 +10,7 @@ import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWr
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
+import { connectorSetKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
 import { formatBytes, olderSetsSummary, recordSetSizes, setBytes } from "./connector-set-sizes.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
@@ -382,14 +383,6 @@ function writeSelection(path: string, record: Selection): void {
   } finally { rmSync(pending, { force: true }); }
 }
 
-function retentionEntryKey(logicalEntry: string): string {
-  // pnpm dlx unpacks into `<cache>/pnpm/dlx/<pkg-hash>/<instance-id>/node_modules/...` and replaces
-  // `<instance-id>` whenever its dlx cache refreshes. Keying across that transient segment keeps
-  // seeded built-ins and added extensions visible across refreshes instead of leaking a new set tree.
-  return logicalEntry.replace(/([/\\]pnpm[/\\]dlx[/\\][^/\\]+[/\\])[^/\\]+(?=[/\\]node_modules[/\\])/, "$1*");
-}
-const retentionKey = (entry: string) => createHash("sha256").update(retentionEntryKey(entry)).digest("hex");
-const windowsRetentionKey = (entry: string) => retentionKey(entry).slice(0, 24);
 /** Platforms where connector retention is on. */
 function retentionOs(): boolean {
   return process.platform === "linux" || process.platform === "darwin" || process.platform === "win32";
@@ -411,9 +404,9 @@ function identity(verifiedVersion?: string): { entry: string; version: string; p
   const version: unknown = verifiedVersion ?? hostedConnectorExecution?.version ?? JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")).version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
   const entry = retentionEntryKey(execution.logicalEntry);
-  const key = process.platform === "win32" ? windowsRetentionKey(entry) : retentionKey(entry);
-  return { entry, version, path: join(globalConfigDir(), "installs", key, "sets", version) };
+  return { entry, version, path: join(globalConfigDir(), "installs", connectorSetKey(execution.logicalEntry), "sets", version) };
 }
+
 function ownedDirectory(path: string): void {
   const stat = lstatSync(path);
   if (stat.isDirectory() && !stat.isSymbolicLink()) {

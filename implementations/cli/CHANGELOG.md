@@ -1,5 +1,143 @@
 # @cotal-ai/cli
 
+## 0.206.0
+
+### Patch Changes
+
+- f17d698: A Manager the machine daemon runs as its own service unit on Linux starts its terminal agents under custodians outside its own process. Each agent runs under a custodian in a systemd user scope of its own. An agent that cannot be held that way runs in the Manager's process as before, and `cotal manager seats` and `cotal doctor auth` now list every agent a Manager's next stop ends. `@cotal-ai/workspace/control` exports `seatsOutsideCustodyLines` and `readLocalManagerStatuses`, and `launchSeat` in `@cotal-ai/seat` takes a `wrapper` for the program that starts the custodian.
+- Updated dependencies [d440d6a]
+- Updated dependencies [7c4515f]
+- Updated dependencies [f17d698]
+- Updated dependencies [29b892a]
+- Updated dependencies [719af3c]
+  - @cotal-ai/workspace@0.206.0
+  - @cotal-ai/core@0.206.0
+  - @cotal-ai/seat@0.206.0
+  - @cotal-ai/owner-session@0.206.0
+
+## 0.205.2
+
+### Patch Changes
+
+- 7c0e519: A damaged update recovery record does not stop the daemon from starting or `cotal update --check` from reporting. The daemon starts with automatic updates paused, `cotal update --check` ends in its usual report with one warning, and the record stays where it is. `cotal update` and `cotal update --self` exit 2 with `LIFECYCLE_BLOCKED`, print one line and do not start an update.
+- 64df901: When `update-settings.json` is damaged, Cotal keeps each choice it can still read and treats a choice it cannot read as off until it is set again. Setting a choice copies the damaged file aside first. A file from a newer Cotal is not changed.
+- de0fd59: `cotal service install` now refuses a user unit folder it cannot look inside before it creates a service instance, so the first attempt names the reason and leaves nothing behind.
+- 8e0475e: A service installed from a retained Cotal release starts its private connector seed and its unit on the stable installed `cotal` entry, so both read the same connector key.
+- 1d8fa83: Interrupting or stopping the release archive check confirms the stop and removes its private cache when the last listing of the check's process group is empty. When the start token of a listed process cannot be read, the group is listed again, up to three times, and only the last listing counts: a process that exited in between is gone from it, and one that is still listed keeps the stop unconfirmed.
+- Updated dependencies [7c0e519]
+- Updated dependencies [64df901]
+- Updated dependencies [10f5d38]
+  - @cotal-ai/workspace@0.205.2
+  - @cotal-ai/core@0.205.2
+  - @cotal-ai/owner-session@0.205.2
+  - @cotal-ai/seat@0.205.2
+
+## 0.205.1
+
+### Patch Changes
+
+- 23ac908: `cotal service install` now refuses a PATH, working folder or CLI entry the unit cannot use before it creates a service instance, so the first attempt names the reason and leaves nothing behind.
+- 0a320f5: `cotal up` in a new folder no longer puts its records in an ancestor folder whose `.cotal` is empty. It makes the folder's own `.cotal` and says it is using the folder as its own project root, as it already does under the home folder; `up -f` and `up --restore` there refuse until the folder is prepared. An ancestor `.cotal` that holds personas, a channels file or a space's records is still the project root, and `up` now says on stderr, before it starts anything, when it uses a project root in a folder above, naming `--root <dir>` to choose another.
+- bc69d2a: On Linux and macOS, interrupting `cotal update --self` while it checks the release archives no longer leaves an npm process and a `cotal-release-check` folder behind. Ctrl-C, a termination or a hangup during that check now stops the check's npm process groups, removes their private caches, and then ends the command as the signal would have, before any installed package is replaced.
+- 9c0ee4d: On Windows, `cotal update --self` no longer waits without end when an npm call of the release archive check stops answering. The check's time limits now apply on Windows as on Linux and macOS: when one comes, or when Cotal stops checking the release being left, it ends the npm processes it captures under cmd.exe at that moment, reading cmd.exe's identity when the stop comes while Cotal still holds it as its child, removes the check's private cache and refuses with the existing timeout message. A process started after that capture which holds none of npm's output is neither ended nor detected. If the tree cannot be shown ended, or a process outside it still holds npm's output after a second, the update refuses and keeps the private cache; on Windows no later update removes that cache.
+- 757722b: On Windows, interrupting `cotal update --self` while it checks the release archives no longer leaves npm processes and a `cotal-release-check` folder behind. Ctrl-C or closing the console during that check now ends the npm processes it finds under cmd.exe and removes the check's private cache before the command ends, with exit status 1, before any installed package is replaced. Windows never sends a termination signal, and after a console close it gives the command only a few seconds, so the cleanup may not finish in that case.
+- a4449d2: On Windows, `cotal update` no longer stops on a remote user-auth space when no Manager runs on this computer. It now asks the Windows process listing whether a `cotal manager start` or `cotal supervise` process of this install may serve that space, as Linux and macOS already did, and when none does it names the space and goes on with the update. A Manager recorded on this computer, or a supervisor of the space that is running, is still read for custody, and a process listing that cannot be read still stops the update with its reason.
+- Updated dependencies [e167d8e]
+- Updated dependencies [9c0ee4d]
+  - @cotal-ai/core@0.205.1
+  - @cotal-ai/workspace@0.205.1
+  - @cotal-ai/owner-session@0.205.1
+  - @cotal-ai/seat@0.205.1
+
+## 0.205.0
+
+### Patch Changes
+
+- Updated dependencies [ac4e910]
+  - @cotal-ai/core@0.205.0
+  - @cotal-ai/owner-session@0.205.0
+  - @cotal-ai/workspace@0.205.0
+  - @cotal-ai/seat@0.205.0
+
+## 0.204.0
+
+### Patch Changes
+
+- d270616: On Linux, installing, starting, stopping, repairing and checking the background service, and updating Cotal, work when the systemd user environment is larger than 64 KiB. Before, these commands said the systemd user manager did not answer, although it had. The user manager's environment is now read up to 8 MiB, the same bound hosted Managers use.
+- Updated dependencies [98e6b79]
+  - @cotal-ai/core@0.204.0
+  - @cotal-ai/owner-session@0.204.0
+  - @cotal-ai/workspace@0.204.0
+  - @cotal-ai/seat@0.204.0
+
+## 0.203.6
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.6
+  - @cotal-ai/owner-session@0.203.6
+  - @cotal-ai/seat@0.203.6
+  - @cotal-ai/workspace@0.203.6
+
+## 0.203.5
+
+### Patch Changes
+
+- b811ff7: A failed update now reports its reason in telemetry when telemetry is on: the event carries a fixed reason for the failure, with no values. The update names that reason where its own code decides to fail, such as "staged pre-install check refused" or "update snapshot refused", and never reads it from printed text, which can hold package names, hosts and other program output. A staged timeout is named as a timeout only when the updater stopped the step itself. A failure with no named reason sends its error code only.
+- e2b2354: An update no longer stops a step as too slow because the computer slept or froze while it ran. The release archive check's limits on each npm call and the staging install's idle and overall limits now count the time the update runs, and a pause while the computer sleeps or the update is stopped counts for at most two seconds; each limit and its message are otherwise unchanged. `@cotal-ai/core` exports `runningTimer`, a limit that runs in one-second slices and charges a sleep or a stop at most two seconds.
+- Updated dependencies [e2b2354]
+  - @cotal-ai/core@0.203.5
+  - @cotal-ai/owner-session@0.203.5
+  - @cotal-ai/workspace@0.203.5
+  - @cotal-ai/seat@0.203.5
+
+## 0.203.4
+
+### Patch Changes
+
+- e4f71bc: An OpenCode agent's session database is now removed when the agent is stopped or retired, and a new agent with the same name no longer opens an earlier agent's database. Each agent keeps its database under `<workspace>/.cotal/seat-stores/<lifecycle>/`, which a restart, a wake or a resume of that agent reopens. The Manager removes the folder when it retires the agent, including a run-once helper that finished, a shutdown and a sleeping agent that is retired, and `cotal spawn` removes it when its foreground agent exits. Startup logs move to `<workspace>/.cotal/opencode-boot/<name>.<token>.log` and stay after the database is removed. Folders left under `.cotal/opencode/<name>/` by earlier versions are not removed. A launch with no lifecycle, such as an example that runs the launcher by hand, still keeps one database per name there.
+- Updated dependencies [e4f71bc]
+- Updated dependencies [9e47591]
+  - @cotal-ai/core@0.203.4
+  - @cotal-ai/seat@0.203.4
+  - @cotal-ai/owner-session@0.203.4
+  - @cotal-ai/workspace@0.203.4
+
+## 0.203.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.203.3
+  - @cotal-ai/owner-session@0.203.3
+  - @cotal-ai/seat@0.203.3
+  - @cotal-ai/workspace@0.203.3
+
+## 0.203.2
+
+### Patch Changes
+
+- 1e28747: `cotal models` no longer reports a failed read for an agent application that is not installed. An application whose program is not on the manager's PATH is listed with `supported: false` and the PATH reason in `unavailable`, adds no `MODEL_CATALOG_UNREADABLE` warning and does not make the read partial, so a computer with only some applications installed gets exit 0. When no application lists a catalog, the report ends with one sentence naming them. A logged-out or broken application, a program that moved on PATH and a PATH the manager could not read stay failed reads with exit 4, and `--harness` naming a missing application is still refused with exit 2.
+- 2ec9033: `cotal stop <agent>` without `--json` now refuses an unreachable mesh with `TARGET_UNAVAILABLE` and exit 2, as `--json` and `cotal ps` already did. It used to print the refusal and exit 1, the exit status for invalid input.
+- b4031a7: `cotal up` and `cotal up --restore` no longer refuse because another Cotal installation's update was interrupted. When two installations share a Cotal home and the interrupted update record and snapshot prove the other installation owns it, `up` starts the stack if this installation's connectors are already reconciled, as a local `cotal spawn --detach` already could. An update of this installation, a live updater, a record whose journal or snapshot is missing or disagrees, connectors that would need a reconcile, a user-auth stack, `cotal up -f` and `cotal backup restore` still refuse with "an interrupted update needs restoration".
+- Updated dependencies [7758150]
+  - @cotal-ai/core@0.203.2
+  - @cotal-ai/workspace@0.203.2
+  - @cotal-ai/owner-session@0.203.2
+  - @cotal-ai/seat@0.203.2
+
+## 0.203.1
+
+### Patch Changes
+
+- 40d5315: A chat or other command aimed at a local mesh no longer waits for your account's space catalog when you are signed in. When `--space`, the selected space or the current folder names a mesh registered on this computer by `cotal up` or `meshes add`, the command does not refresh catalogs or contact the sign-in service before it runs. A slow or unreachable sign-in service therefore no longer holds such commands back, and several started at once are no longer refused with "holds the space catalog sync". A space from a catalog, a name not registered yet, `--server` alone, `use`, `meshes`, `status` and `sync` still refresh first.
+- Updated dependencies [0a5a392]
+- Updated dependencies [397cb36]
+- Updated dependencies [c7bf595]
+  - @cotal-ai/core@0.203.1
+  - @cotal-ai/workspace@0.203.1
+  - @cotal-ai/owner-session@0.203.1
+  - @cotal-ai/seat@0.203.1
+
 ## 0.203.0
 
 ### Patch Changes

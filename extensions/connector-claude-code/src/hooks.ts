@@ -30,6 +30,7 @@ import {
 import type { AguiEmitterHolder } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
+import { recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
@@ -138,11 +139,23 @@ async function waitForStopText(ev: HookEvent): Promise<void> {
 function stopFailure(ev: HookEvent): { message: string; code?: string } | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
   const code = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  const detail = typeof ev.error_details === "string" ? ev.error_details.trim() : "";
   return {
-    message: detail || `claude turn ended on ${code ?? "an unreported error"}`,
+    message: failureText(ev) ?? `claude turn ended on ${code ?? "an unreported error"}`,
     ...(code ? { code } : {}),
   };
+}
+
+/** The note a failed turn's run turns yield `blocked` with: claude's code, then its words. */
+function failureNote(failed: { message: string; code?: string }): string {
+  return failed.code && !failed.message.includes(failed.code) ? `${failed.code}: ${failed.message}` : failed.message;
+}
+
+/** Claude's own words for a failed turn. Its hook schema names `error_details`, and 2.1.340 sends the
+ *  text of a `model_not_found` in `last_assistant_message` with no `error_details`. */
+function failureText(ev: HookEvent): string | undefined {
+  for (const field of [ev.error_details, ev.last_assistant_message])
+    if (typeof field === "string" && field.trim()) return field.trim();
+  return undefined;
 }
 
 const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
@@ -164,10 +177,22 @@ const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
 function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
   const source = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  const message = typeof ev.error_details === "string" && ev.error_details.trim() ? ev.error_details.trim() : undefined;
+  const message = failureText(ev);
   return {
     code: source === undefined ? "failed" : (CLAUDE_FAILURE_CONDITIONS[source] ?? "failed"),
     ...(source ? { source } : {}),
+    ...(message ? { message } : {}),
+    since: Date.now(),
+  };
+}
+
+/** The condition a Notification raises: approval for a permission prompt, input when Claude needs an answer. */
+function notificationCondition(ev: HookEvent, message: string | undefined): PresenceCondition | undefined {
+  const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
+  if (notificationType !== "permission_prompt" && notificationType !== "agent_needs_input") return undefined;
+  return {
+    code: notificationType === "permission_prompt" ? "approval" : "input",
+    source: notificationType,
     ...(message ? { message } : {}),
     since: Date.now(),
   };
@@ -193,6 +218,8 @@ interface ClaudeHandleDeps {
   orientation?: () => Promise<string | undefined>;
   /** Told each time the main turn ended and the seat reads idle. */
   idle?: () => void;
+  /** Optional handoff state restored during an in-process worker swap. */
+  initial?: { turnOpen?: boolean; lastDelivery?: { count: number; event: string } };
 }
 
 /** Prefixed to a batch containing anything whose previous delivery went unconfirmed. */
@@ -231,6 +258,8 @@ export interface ClaudeHooks {
    *  transcript record when a mod stops a turn, so the call returned ends that turn as `Stop` ends
    *  one. A turn that ended, or opened, since the mark is left as it is. */
   interrupting(agent: MeshAgent): () => Promise<void>;
+  /** Export minimal hook-side handoff state for an in-process worker swap. */
+  exportState(): { turnOpen: boolean; lastDelivery: { count: number; event: string } | undefined };
 }
 
 /**
@@ -331,7 +360,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    */
   let pendingTool: string | undefined;
   /** SessionStart can arrive during an open turn, including after compaction. */
-  let turnOpen = false;
+  let turnOpen = deps.initial?.turnOpen ?? false;
   /** A session start found the seat unbound, so its card goes with the next prompt instead. */
   let cardOwed = false;
   const orientation = async (): Promise<string | undefined> => {
@@ -370,7 +399,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  it labels a possible repeat for the model. Bounded; on overflow the label is dropped (never
    *  the message), because the label is a courtesy and the message is the product. */
   const unconfirmed = new Set<string>();
-  let lastDelivery: { count: number; event: string } | undefined;
+  let lastDelivery: { count: number; event: string } | undefined = deps.initial?.lastDelivery ? { ...deps.initial.lastDelivery } : undefined;
 
   /** Flag deliveries whose confirmation this process could not obtain (keyed by receive key, #624:
    *  an id-less item's wire id is "", so raw-id keying would label EVERY later id-less message a
@@ -382,9 +411,9 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   };
 
   /** Presence is advisory — never let a failed publish skip the delivery work around it. */
-  const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string): Promise<void> => {
+  const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
     try {
-      await agent.setStatus(status, activity);
+      await agent.setStatus(status, activity, failure);
     } catch {
       /* best-effort */
     }
@@ -566,6 +595,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // the connector-owned source factory.
           adoptEvents(ev.transcript_path, ev.source);
           recordCarriedFork(deps.env ?? process.env, ev);
+          recordSessionState(deps.env ?? process.env, ev, "running");
           // Claude Code reports the session's actual model here (the ONLY hook that carries it; absent
           // after /clear or conversation recovery, so guard on string). Surface it in presence when the
           // operator didn't pin one. A mid-session /model switch fires no hook, so this holds until the
@@ -649,14 +679,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // Both writes are queued before either settles, so a batch relayed meanwhile queues its
           // `working` behind the condition; queued between them, the condition would outlive the turn.
           const writes = [safeStatus(agent, "waiting", activity)];
-          const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
-          if (notificationType === "permission_prompt" || notificationType === "agent_needs_input")
-            writes.push(safeCondition(agent, {
-              code: notificationType === "permission_prompt" ? "approval" : "input",
-              source: notificationType,
-              ...(msg ? { message: msg } : {}),
-              since: Date.now(),
-            }));
+          const condition = notificationCondition(ev, msg);
+          if (condition) writes.push(safeCondition(agent, condition));
           await Promise.all(writes);
           return {};
         }
@@ -685,9 +709,10 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
           // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
           // second terminal to follow it.
-          await closeEvents(stoppedAt, stopFailure(ev));
+          const failed = stopFailure(ev);
+          await closeEvents(stoppedAt, failed);
           if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
-          await safeStatus(agent, "idle");
+          await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
           // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
           // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
           // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
@@ -706,6 +731,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           unwatchTurn();
           promptOpen = false;
           flushEvents(ev.transcript_path); // best-effort — the process may exit before it lands
+          // `/clear` and `/resume` end one conversation and start another in the same process.
+          if (ev.reason !== "clear" && ev.reason !== "resume") recordSessionState(deps.env ?? process.env, ev, "quit");
           await safeStatus(agent, "offline");
           return {};
         default:
@@ -769,6 +796,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   return {
     handle, onReply, adoptTranscript: adoptEvents, interrupting,
+    exportState: () => ({ turnOpen, lastDelivery: lastDelivery ? { ...lastDelivery } : undefined }),
     inboxDeliveryNote: () => lastDelivery
       ? `No unread messages remain. The most recent confirmed Claude Code hook handoff carried ${lastDelivery.count} message${lastDelivery.count === 1 ? "" : "s"} as additionalContext (${lastDelivery.event}). This is a delivery receipt, not a new message.`
       : undefined,

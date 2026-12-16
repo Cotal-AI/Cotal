@@ -95,7 +95,7 @@ export async function listHermesModels(opts: ModelCatalogOpts = {}): Promise<Mod
   const adopted = process.env.COTAL_HERMES_ADOPT_HOME?.trim();
   const home = adopted || mkdtempSync(join(tmpdir(), "cotal-hermes-models-"));
   try {
-    const env = { ...launchEnv({ providerKeys: HERMES_PROVIDER_KEYS, envAllow: opts.envAllow }), HERMES_HOME: home };
+    const env = { ...launchEnv({ providerKeys: HERMES_PROVIDER_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath }), HERMES_HOME: home };
     const line = await runScript(opts.resolvedBinaries?.uv ?? "uv", env);
     let read: { provider?: string; models?: unknown; efforts?: unknown; unavailable?: string };
     try {

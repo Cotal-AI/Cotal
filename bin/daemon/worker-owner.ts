@@ -13,8 +13,9 @@ import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
 import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
+import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
-import type { DaemonStatus } from "./protocol.js";
+import type { DaemonGenerationMeta, DaemonGenerationState, DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
@@ -143,8 +144,38 @@ function withdrawManagerStart(peer: Peer, id: number): void {
   pending.resolve();
 }
 
-function ownerStatus(snapshot: DaemonStatus, startedAt: string, generation?: DaemonStatus["generation"]): DaemonStatus {
-  return { ...snapshot, pid: process.pid, startedAt, uptimeMs: Date.now() - Date.parse(startedAt), generation: generation ?? snapshot.generation };
+function ownerStatus(snapshot: DaemonStatus, startedAt: string, generation?: DaemonStatus["generation"], allowRetry = true): DaemonStatus {
+  const raw = generation ?? snapshot.generation;
+  const resolved = raw && !allowRetry && raw.state === "retry-pending" ? { ...raw, state: "attempt-failed" as const } : raw;
+  return { ...snapshot, pid: process.pid, startedAt, uptimeMs: Date.now() - Date.parse(startedAt), generation: resolved };
+}
+
+function buildOwnerWaiting(
+  installed: string,
+  running: string,
+  reason: string,
+  state?: DaemonGenerationState,
+  agentsWaiting?: true,
+): NonNullable<DaemonStatus["generation"]> {
+  return {
+    installed,
+    running,
+    waiting: reason,
+    ...(state ? { state } : {}),
+    ...(agentsWaiting ? { agentsWaiting: true } : {}),
+  };
+}
+
+function resolveWaitingOnPublish(
+  current: DaemonStatus["generation"],
+  snapshot: DaemonStatus,
+  busy: boolean,
+  failedClosed: boolean,
+): DaemonStatus["generation"] {
+  if (failedClosed || busy || !current) return current;
+  if (snapshot.generation === undefined) return undefined;
+  if (current.state === "attempt-failed" && snapshot.generation.installed === current.installed && snapshot.generation.state === "retry-pending") return undefined;
+  return current;
 }
 
 async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEntry = logicalEntry): Promise<string> {
@@ -185,7 +216,7 @@ async function retainedWorkerLaunch(options: Options, generation: Generation, re
   await linuxDaemonWorkerHost.launch(generation.ticket.unit, ownerUnit, {
     node: `${dirname(entry)}/cotal-node`, root: dirname(entry),
     args: [entry, "daemon", "serve", ...(opts.sessionDir ? ["--daemon-home", opts.sessionDir] : [])],
-    env: { ...process.env, COTAL_DAEMON_NATIVE_SERVICE: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_DAEMON_WORKER_UNIT: generation.ticket.unit, COTAL_DAEMON_WORKER_NONCE: generation.ticket.nonce },
+    env: { ...process.env, COTAL_DAEMON_NATIVE_SERVICE: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_DAEMON_WORKER_UNIT: generation.ticket.unit, COTAL_DAEMON_WORKER_NONCE: generation.ticket.nonce, COTAL_DAEMON_SUPERVISOR_INVOCATION: process.env.INVOCATION_ID },
   }, workerEnvironmentFolder(opts.paths));
 }
 
@@ -309,7 +340,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: true, result: { ...service, ...(manager ? { manager } : {}) } });
       return;
     }
-    if (!peer || (switchingWriter && workerRequestMutates(request)) || peer.pending.size >= 256) {
+    if (!peer || (switchingWriter && (workerRequestMutates(request) || request.op === "status" || request.op === "login-start")) || peer.pending.size >= 256) {
       if (request.op === "status" && ready()) void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: true, result: status() });
       else void connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: "the daemon worker is changing or unavailable; the request was not started" } });
       return;
@@ -337,7 +368,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
   };
 }
 
-function connectionWorker({ active, fenced, ready, retiring, services, status, project, state, admissions, lifecycle }: {
+function connectionWorker({ active, fenced, ready, retiring, services, status, project, state, clearState, admissions, lifecycle }: {
   active: () => Peer | undefined;
   fenced: () => boolean;
   ready: () => boolean;
@@ -345,7 +376,8 @@ function connectionWorker({ active, fenced, ready, retiring, services, status, p
   services: ServiceConnections;
   status: () => DaemonStatus;
   project: (snapshot: DaemonStatus) => DaemonStatus;
-  state: (version: string, reason: string) => void;
+  state: (version: string, reason: string, phase?: DaemonGenerationState, agentsWaiting?: true) => void;
+  clearState: () => void;
   admissions: Map<string, Peer>;
   lifecycle: Pick<DaemonRequestWorker, "start" | "close" | "settled">;
 }): DaemonRequestWorker {
@@ -370,7 +402,10 @@ function connectionWorker({ active, fenced, ready, retiring, services, status, p
     generationSeats: async () => await call("seats") as Awaited<ReturnType<DaemonRequestWorker["generationSeats"]>>,
     prepareHostedHandoff: async () => true,
     abortHostedHandoff() {},
-    generationPending(installed, reason) { if (installed) state(installed, reason ?? "preparing activation"); },
+    generationPending(installed, reason, meta?: DaemonGenerationMeta) {
+      if (installed) state(installed, reason ?? "preparing activation", meta?.state, meta?.agentsWaiting);
+      else clearState();
+    },
     async holdServiceAdmission(owner, isClosed) {
       const peer = active();
       if (!peer || isClosed()) throw new Error("Daemon service admission is unavailable");
@@ -443,6 +478,77 @@ async function closeWorkers(retiring: Set<Peer>, generations: Map<string, Genera
   }));
 }
 
+/** Tell the old worker to abort each restart it admitted, and forget those admissions. */
+async function abortAdmissions(control: ReturnType<typeof controls<Peer>>, admissions: Map<string, Peer>, from: Peer): Promise<void> {
+  for (const [owner, holder] of admissions) {
+    if (holder !== from) continue;
+    await control.call("abort-restart", [owner]);
+    admissions.delete(owner);
+  }
+}
+
+function stopFailedReplacement(
+  next: Peer,
+  isWriter: boolean,
+  generations: Map<string, Generation>,
+  retire: (peer: Peer) => void,
+  paths: DaemonPaths,
+  log: (line: string) => void,
+): void {
+  if (!isWriter) { retire(next); return; }
+  generations.delete(next.generation.ticket.unit);
+  next.channel.close();
+  void linuxDaemonWorkerHost.stop(next.generation.ticket.unit, workerEnvironmentFolder(paths))
+    .catch(() => log("daemon: stopping the replacement worker failed: stop=failed"));
+}
+
+function ownerLifecycle(deps: {
+  options: Options;
+  generations: Map<string, Generation>;
+  retiring: Set<Peer>;
+  sockets: Set<Socket>;
+  path: string;
+  closeListener: () => void;
+  activate: (peer: Peer) => Promise<void>;
+  retire: (peer: Peer) => void;
+  activationProgress: (version: string, evidence: string, failed?: boolean) => void;
+  state: (version: string, reason: string, phase?: DaemonGenerationState) => void;
+  markClosed: () => void;
+  getReplacement: () => Promise<void> | undefined;
+  log: (line: string) => void;
+}): Pick<DaemonRequestWorker, "start" | "close" | "settled"> {
+  let activateTask: Promise<void> = Promise.resolve();
+  const { options, generations, retiring, sockets, path, closeListener, activate, retire, activationProgress, state, markClosed, getReplacement, log } = deps;
+  const { opts, services } = options;
+  return {
+    start(_isClosed, resumeServices) {
+      activateTask = (async () => {
+        const peer = await stageGeneration(options, generations, opts.version, (evidence, failed) => activationProgress(opts.version, evidence, failed));
+        try { await activate(peer); }
+        catch (error) { retire(peer); throw error; }
+        notifySystemdStartup("Daemon worker activated; restoring machine connections");
+        await resumeServices((completed, total) => notifySystemdStartup(`Daemon restored ${completed} of ${total} remembered connections`));
+        peer.channel.send({ kind: "service-state", version: peer.version, services: services.snapshot?.() ?? [] });
+      })();
+      void activateTask.catch(error => {
+        const reason = error instanceof Error ? error.message : String(error);
+        state(opts.version, `activation failed: ${reason}`, "attempt-failed");
+        log(`daemon: ${reason}`);
+      });
+    },
+    settled: () => activateTask,
+    async close(retain) {
+      markClosed();
+      for (const generation of generations.values()) generation.failed?.(new Error("The daemon owner is stopping"));
+      await getReplacement()?.catch(() => {});
+      await closeWorkers(retiring, generations, retain, opts.paths);
+      for (const socket of sockets) socket.destroy();
+      closeListener();
+      reapUnixManagerSocket(path);
+    },
+  };
+}
+
 export async function createWorkerOwner(options: Options): Promise<DaemonRequestWorker> {
   const { opts, machineHome, services, notify } = options;
   const log = opts.log ?? (() => {});
@@ -457,61 +563,75 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
   const admissions = new Map<string, Peer>();
   let authoritative: Generation | undefined;
   let switchingWriter = false;
+  let recovering: Recovery<Peer> | undefined;
+  let recoveryFailedClosed = false;
   let closed = false;
   let replacement: Promise<void> | undefined;
-  let activateTask: Promise<void> = Promise.resolve();
   const startedAt = new Date().toISOString();
   let published: DaemonStatus = { state: "ready", protocol: DAEMON_PROTOCOL_VERSION, pid: process.pid,
     version: opts.version, startedAt, uptimeMs: 0, hostedHandoff: true };
   let waiting: DaemonStatus["generation"];
   const sockets = new Set<Socket>();
-  const project = (snapshot: DaemonStatus) => ({ ...ownerStatus(snapshot, startedAt, waiting), ...serviceReconnectStatus(services) });
+  const project = (snapshot: DaemonStatus) => ({ ...ownerStatus(snapshot, startedAt, waiting, !recovering && !recoveryFailedClosed && !switchingWriter), ...serviceReconnectStatus(services) });
   const status = () => project(published);
   const publish = (peer: Peer, snapshot: DaemonStatus) => {
     peer.snapshot = snapshot;
     if (peer !== active) return;
     published = snapshot;
+    waiting = resolveWaitingOnPublish(waiting, snapshot, switchingWriter || recovering !== undefined || replacement !== undefined, recoveryFailedClosed);
     notify();
   };
-  const state = (version: string, reason: string) => { waiting = { installed: version, running: published.version, waiting: reason }; notify(); };
+  const state = (version: string, reason: string, phase?: DaemonGenerationState, agentsWaiting?: true) => {
+    if (recoveryFailedClosed) return;
+    waiting = buildOwnerWaiting(version, published.version, reason, phase, agentsWaiting);
+    notify();
+  };
+  const clearState = () => { if (!recoveryFailedClosed) { waiting = undefined; notify(); } };
   const activationProgress = (version: string, evidence: string, failed = false) => {
-    state(version, evidence);
+    state(version, evidence, failed ? "attempt-failed" : "preparing");
     if (!authoritative) {
       if (failed) notifySystemd(`--status=${evidence}`);
       else notifySystemdStartup(evidence);
     }
   };
   const retire = (peer: Peer) => retirePeer(peer, generations, retiring, opts.paths, log);
-  const activate = async (peer: Peer) => {
+  const activate = async (peer: Peer, restarting = false) => {
     peer.snapshot = await peer.calls.call("preflight", []) as DaemonStatus;
-    activationProgress(peer.generation.ticket.version, "Daemon worker verified retained Managers");
+    state(peer.generation.ticket.version, "Daemon worker verified retained Managers", restarting ? "worker-restarting" : "preparing");
+    if (!authoritative) notifySystemdStartup("Daemon worker verified retained Managers");
     writer = peer;
     try { await peer.calls.call("activate", [peer.generation.token]); }
     catch (error) { writer = undefined; throw error; }
     authoritative = peer.generation;
     active = peer;
-    waiting = undefined;
+    if (!recoveryFailedClosed) waiting = undefined;
     publish(peer, peer.snapshot!);
+  };
+  const recoveryHost: RecoveryHost<Peer> = {
+    active: () => active, closed: () => closed, current: () => recovering, setCurrent: value => { recovering = value; },
+    grant: peer => { writer = peer; }, revoke: () => { writer = undefined; }, log,
+    onFailedClosed: () => {
+      recoveryFailedClosed = true;
+      waiting = buildOwnerWaiting(waiting?.installed ?? published.version, published.version, "activation failed: recovery failed closed", "attempt-failed");
+      notify();
+    },
   };
   const replace = async (from: Peer, version: string) => {
     if (active !== from || closed) throw new Error("The serving daemon worker changed before activation");
+    if (switchingWriter || recovering || recoveryFailedClosed) throw new Error("the serving daemon worker has not answered; activation waits");
     let next: Peer | undefined;
-    let paused = false;
-    state(version, "preparing activation");
+    const control = controls(from, DAEMON_WORKER_CALL_TIMEOUT_MS);
+    state(version, "preparing activation", "preparing");
     try {
       next = await stageGeneration(options, generations, version, (evidence, failed) => activationProgress(version, evidence, failed));
       next.snapshot = await next.calls.call("preflight", []) as DaemonStatus;
       if (closed || active !== from) throw new Error("The serving daemon worker changed during activation");
-      paused = true;
       switchingWriter = true;
-      await from.calls.call("quiesce", []);
+      state(version, "switching daemon worker", "switching");
+      await control.call("quiesce");
       if (closed || active !== from) throw new Error("The serving daemon worker changed during activation");
-      for (const [owner, holder] of admissions) {
-        if (holder !== from) continue;
-        await from.calls.call("abort-restart", [owner]);
-        admissions.delete(owner);
-      }
-      await from.calls.call("revoke", []);
+      await abortAdmissions(control, admissions, from);
+      await control.call("revoke");
       writer = next;
       await next.calls.call("reconcile", [next.generation.token]);
       await next.calls.call("activate", [next.generation.token]);
@@ -522,23 +642,27 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
       retire(from);
       log(`daemon: activated worker ${version} with machine connections retained`);
     } catch (error) {
-      state(version, `activation failed: ${error instanceof Error ? error.message : String(error)}`);
+      state(version, `activation failed: ${error instanceof Error ? error.message : String(error)}`, "attempt-failed");
       if (next) {
-        if (writer === next) {
-          writer = undefined;
-          generations.delete(next.generation.ticket.unit);
-          await linuxDaemonWorkerHost.stop(next.generation.ticket.unit, workerEnvironmentFolder(opts.paths));
-          next.channel.close();
-        } else retire(next);
+        const wasWriter = writer === next;
+        if (wasWriter) writer = undefined;
+        stopFailedReplacement(next, wasWriter, generations, retire, opts.paths, log);
       }
-      if (paused && active === from) { writer = from; await from.calls.call("resume", [from.generation.token]); }
+      recover(recoveryHost, from, control.owed(), control.outstanding());
       throw error;
     } finally { switchingWriter = false; }
   };
   const callOwner = ownerCalls({ machineHome, services, stopAllowed: opts.stopAllowed, relay, writer: () => writer,
     initialized(peer) {
       if (peer.generation.ready) peer.generation.ready(peer);
-      else if (authoritative === peer.generation && !active && !closed) void activate(peer).catch(error => { log(`daemon: worker restart failed: ${error.message}`); peer.channel.close(); });
+      else if (authoritative === peer.generation && !active && !closed) {
+        state(peer.generation.ticket.version, "worker restarted; re-activating", "worker-restarting");
+        void activate(peer, true).catch(error => {
+          state(peer.generation.ticket.version, `activation failed: ${error.message}`, "attempt-failed");
+          log(`daemon: worker restart failed: ${error.message}`);
+          peer.channel.close();
+        });
+      }
     },
     replace(peer, version) {
       if (replacement) throw new Error("A daemon worker activation is already in progress");
@@ -552,38 +676,16 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     socket.once("close", () => { sockets.delete(socket); });
     acceptWorker(socket, readPeer, options, generations, callOwner, publish, peer => {
       if (peer === writer) writer = undefined;
+      if (recovering?.from === peer) recovering = undefined;
       if (peer !== active || closed) return;
       active = undefined;
-      state(peer.generation.ticket.version, "worker exited; waiting for systemd to restart it");
+      clearState();
     }, project);
   });
-  return connectionWorker({ active: () => active, fenced: () => switchingWriter, ready: () => authoritative !== undefined,
-    retiring, services, status, project, state, admissions, lifecycle: {
-      start(_isClosed, resumeServices) {
-        activateTask = (async () => {
-          const peer = await stageGeneration(options, generations, opts.version, (evidence, failed) => activationProgress(opts.version, evidence, failed));
-          try { await activate(peer); }
-          catch (error) { retire(peer); throw error; }
-          notifySystemdStartup("Daemon worker activated; restoring machine connections");
-          await resumeServices((completed, total) => notifySystemdStartup(`Daemon restored ${completed} of ${total} remembered connections`));
-          peer.channel.send({ kind: "service-state", version: peer.version, services: services.snapshot?.() ?? [] });
-        })();
-        void activateTask.catch(error => {
-          const reason = error instanceof Error ? error.message : String(error);
-          state(opts.version, `activation failed: ${reason}`);
-          log(`daemon: ${reason}`);
-        });
-      },
-      settled: () => activateTask,
-      async close(retain) {
-        closed = true;
-        for (const generation of generations.values()) generation.failed?.(new Error("The daemon owner is stopping"));
-        await replacement?.catch(() => {});
-        await closeWorkers(retiring, generations, retain, opts.paths);
-        for (const socket of sockets) socket.destroy();
-        closeListener();
-        reapUnixManagerSocket(path);
-      },
-    },
+  const lifecycle = ownerLifecycle({
+    options, generations, retiring, sockets, path, closeListener, activate, retire, activationProgress, state,
+    markClosed: () => { closed = true; recovering = undefined; }, getReplacement: () => replacement, log,
   });
+  return connectionWorker({ active: () => active, fenced: () => switchingWriter || recovering !== undefined || recoveryFailedClosed, ready: () => authoritative !== undefined,
+    retiring, services, status, project, state, clearState, admissions, lifecycle });
 }

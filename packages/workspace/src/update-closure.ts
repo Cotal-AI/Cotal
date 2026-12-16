@@ -1,11 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
-import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
-import { acquireLock, inspectLock, processStartToken, type HeldLock } from "./advisory-lock.js";
+import { readUpdateRecovery, UPDATE_RECOVERY_LIMIT, type UpdateRecovery } from "./updates.js";
+import { acquireLock, inspectLock, processStartToken, WaitBudget, type HeldLock } from "./advisory-lock.js";
 import { nativeWin32CreationToken } from "./win32-process.js";
 import { liveWindowsUpdateClosureOwner } from "./update-closure-win32.js";
 import { foreignUpdateInstallation } from "./connector-retention.js";
@@ -25,6 +26,11 @@ const NONCE = "COTAL_UPDATE_CLOSURE_NONCE";
 const START = "COTAL_UPDATE_CLOSURE_START";
 let held: HeldLock | undefined;
 let references = 0;
+/** Whether `held` was taken by a local launch, which passes another installation's proven abandoned
+ *  update that a strict claim refuses. */
+let heldForLaunch = false;
+/** The hold the current async context descends from, see {@link runInClosureHold}. */
+const operation = new AsyncLocalStorage<HeldLock>();
 const lockPath = () => join(homeCotalDir(), ".update-closure.lock");
 
 const interruptedUpdate = () => new Error("an interrupted update needs restoration; run `cotal update --self`");
@@ -39,7 +45,7 @@ function abandonedForeignUpdate(record: UpdateRecovery): boolean {
       if (!start || start === owner.start) return false;
     }
     protectedLocalDirectory(homeCotalDir());
-    const bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), 256 * 1024, true);
+    const bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), UPDATE_RECOVERY_LIMIT, true);
     return !!bytes && JSON.stringify(JSON.parse(bytes.toString("utf8"))) === JSON.stringify(record) && foreignUpdateInstallation(record);
   } catch { return false; }
 }
@@ -68,14 +74,22 @@ function waitForClosure(ready?: () => boolean): boolean {
 const CLOSURE_POLL_MS = 25;
 const CLOSURE_LOCK_OPTIONS = { label: "a closure writer", waitMs: 300_000 };
 
+/** Each bound counts only the time this wait spent pausing ({@link WaitBudget}), so a computer that
+ *  sleeps during the wait does not spend it. */
 function* closureWait(ready?: () => boolean, acquire?: () => boolean): Generator<number, boolean> {
   let waitedForUpdate = false;
-  const started = Date.now();
-  const deadline = started + CLOSURE_LOCK_OPTIONS.waitMs;
-  let updateDeadline: number | undefined;
-  let restoreDeadline: number | undefined;
+  const overall = new WaitBudget(CLOSURE_LOCK_OPTIONS.waitMs, CLOSURE_POLL_MS);
+  let update: WaitBudget | undefined;
+  let restore: WaitBudget | undefined;
   let announced = false;
   let announcedWriter = false;
+  /** One pause, charged to every bound that is running. */
+  function* pause(): Generator<number, void> {
+    const started = Date.now();
+    yield CLOSURE_POLL_MS;
+    const ended = Date.now();
+    for (const budget of [overall, update, restore]) budget?.charge(CLOSURE_POLL_MS, started, ended);
+  }
   for (;;) {
     const current = inspectLock(lockPath());
     const record = readUpdateRecovery();
@@ -86,28 +100,28 @@ function* closureWait(ready?: () => boolean, acquire?: () => boolean): Generator
         if (JSON.stringify(readUpdateRecovery()) !== JSON.stringify(record)) throw interruptedUpdate();
       }
       if (!acquire || acquire()) return waitedForUpdate;
-      if (Date.now() >= deadline) throw new Error("could not acquire the Cotal installation lock within 300 seconds; retry after the active command finishes");
-      yield CLOSURE_POLL_MS;
+      if (overall.remaining() <= 0) throw new Error("could not acquire the Cotal installation lock within 300 seconds; retry after the active command finishes");
+      yield* pause();
       continue;
     }
     if (String(current.owner.pid) === process.env[OWNER] && current.owner.nonce === process.env[NONCE]) return false;
     const updating = record?.owner?.pid === current.owner.pid && record.owner.nonce === current.owner.nonce;
     if (updating) {
       waitedForUpdate = true;
-      updateDeadline ??= Date.now() + 120_000;
+      update ??= new WaitBudget(120_000, CLOSURE_POLL_MS);
       if (!announced) { console.error("waiting for a Cotal update to finish"); announced = true; }
       // The restoring writer may be waiting for this caller's Manager lifecycle to drain.
       // Refuse before the Manager's ten-second fence expires, without borrowing the writer's lock.
       if (record?.phase === "restoring") {
-        restoreDeadline ??= Date.now() + 2_000;
-        if (Date.now() >= restoreDeadline) throw new Error("an update is in progress, retry in a minute");
-      } else restoreDeadline = undefined;
-    } else if (!announcedWriter && Date.now() - started >= 1_000) {
+        restore ??= new WaitBudget(2_000, CLOSURE_POLL_MS);
+        if (restore.remaining() <= 0) throw new Error("an update is in progress, retry in a minute");
+      } else restore = undefined;
+    } else if (!announcedWriter && overall.waited() >= 1_000) {
       console.error(`waiting for another cotal command (pid ${current.owner.pid}) to finish changing this installation`);
       announcedWriter = true;
     }
-    if (Date.now() >= (updating ? updateDeadline! : deadline)) throw new Error(updating ? "Cotal update did not finish within 120 seconds; retry once it finishes" : `closure writer pid ${current.owner.pid} did not finish within 300 seconds`);
-    yield CLOSURE_POLL_MS;
+    if ((updating ? update! : overall).remaining() <= 0) throw new Error(updating ? "Cotal update did not finish within 120 seconds; retry once it finishes" : `closure writer pid ${current.owner.pid} did not finish within 300 seconds`);
+    yield* pause();
   }
 }
 
@@ -142,17 +156,32 @@ export async function claimUpdateClosureAccessAsync(localLaunch = false): Promis
     }
     try { assertClosedInstallation(localLaunch); }
     catch (error) { lock.release(); throw error; }
-    ownClosure(lock, start);
+    ownClosure(lock, start, localLaunch);
     return true;
   });
   for (;;) {
     const borrowed = borrowClosure();
     if (borrowed) return borrowed;
-    if (held) return referenceClosure();
+    if (held) return shareClosure(localLaunch);
     const step = wait.next();
     if (step.done) return referenceClosure();
     await sleep(step.value);
   }
+}
+
+/** Run `fn` marked with this process's current hold. A claim made in an async descendant of `fn`,
+ *  while the same lock is still held, shares the hold under the policy it was taken with. That
+ *  includes a callback `fn` scheduled that runs after `fn` returned. Any other claim decides its own. */
+export function runInClosureHold<T>(fn: () => T): T {
+  return held ? operation.run(held, fn) : fn();
+}
+
+/** Share this process's hold. When a local launch took it, a strict claim that is not an async
+ *  descendant of {@link runInClosureHold} for this same lock checks the installation itself, so it
+ *  refuses a foreign record the launch passed. */
+function shareClosure(localLaunch: boolean): () => void {
+  if (heldForLaunch && !localLaunch && operation.getStore() !== held) assertClosedInstallation(false);
+  return referenceClosure();
 }
 
 /** A seat reservation writes only its own selected connector set, under the ordinary barrier. */
@@ -193,9 +222,10 @@ function claimClosure(recover: boolean, localLaunch = false): () => void {
         assertClosedInstallation(localLaunch);
       } catch (error) { lock.release(); throw error; }
     }
-    ownClosure(lock, start);
+    ownClosure(lock, start, localLaunch);
+    return referenceClosure();
   }
-  return referenceClosure();
+  return shareClosure(localLaunch);
 }
 
 function assertClosedInstallation(localLaunch: boolean): void {
@@ -203,8 +233,9 @@ function assertClosedInstallation(localLaunch: boolean): void {
   if (record && record.phase !== "verified-ready" && (!localLaunch || !abandonedForeignUpdate(record))) throw interruptedUpdate();
 }
 
-function ownClosure(lock: HeldLock, start: string): void {
+function ownClosure(lock: HeldLock, start: string, localLaunch = false): void {
   held = lock;
+  heldForLaunch = localLaunch;
   process.env[OWNER] = String(process.pid);
   process.env[NONCE] = lock.nonce;
   process.env[START] = start;
@@ -217,7 +248,7 @@ function referenceClosure(): () => void {
     if (released) return;
     released = true;
     if (--references === 0) {
-      held!.release(); held = undefined;
+      held!.release(); held = undefined; heldForLaunch = false;
       delete process.env[OWNER]; delete process.env[NONCE]; delete process.env[START]; delete process.env.COTAL_UPDATE_CLOSURE_TRANSACTION;
     }
   };

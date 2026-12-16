@@ -85,18 +85,18 @@ export function shownSpawnName(name: string, id: string | undefined, role?: stri
   return role !== undefined && role.trim() ? peerLabel({ name: ident, role }) : ident;
 }
 
-/** The `cotal_spawn` line for a seat the manager reports started: who it is, where it is and the next
- *  move. It names only the `join` channels the caller passed. The reply carries no channel list, and
- *  a persona the caller does not own may list channels the caller cannot read, so without `join` it
- *  says the seat has only what its persona lists. A rename leads, so the caller addresses the seat it
+/** The `cotal_spawn` line for a seat the manager reports started: who it is, which harness it runs,
+ *  where it is and the next move. It names only the `join` channels the caller passed. The reply
+ *  carries no channel list, and a persona the caller does not own may list channels the caller cannot
+ *  read, so without `join` it says the seat has only what its persona lists. A rename leads, so the caller addresses the seat it
  *  got. A seat waiting at an operator screen has not joined the mesh yet, and the line says so. A once
  *  seat is stopped by its manager, so it is not told to despawn it. */
 export function spawnResult(s: {
-  requested: string; started: string; renamed: boolean; mode?: string; model?: string;
+  requested: string; started: string; renamed: boolean; agent?: string; mode?: string; model?: string;
   join?: readonly string[]; waitingFor?: string; once: boolean;
 }): string {
   const lead = s.renamed ? `Started ${s.started} ("${s.requested}" was taken)` : `Started ${s.started}`;
-  const facts = [s.mode, s.model ? `recorded model ${JSON.stringify(s.model)}` : undefined].filter(Boolean);
+  const facts = [s.agent ? `harness ${s.agent}` : undefined, s.mode, s.model ? `recorded model ${JSON.stringify(s.model)}` : undefined].filter(Boolean);
   const about = facts.length ? ` (${facts.join(", ")})` : "";
   const on = s.join?.length ? s.join.map((c) => `#${c}`).join(", ") : undefined;
   const persona = "it starts only on the channels its persona lists, which may be none";
@@ -119,7 +119,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         "A subagent that your own harness starts, such as Claude Code's Task tool, runs inside your session, where nobody else can see or reach it. " + DELEGATION_GUIDANCE + " " +
         "Usually you write the new agent's persona here: pass persona, whose prompt says who it is, and a name. The top-level prompt is the first message it works on, so say there what to do. If others could use its work, put it on the task's channel with join and say in the prompt where the brief is. " +
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
-        'Example: `{name: "reviewer", join: ["review.login-page"], persona: {prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there, then despawn yourself."}` ' +
+        'Example: `{name: "reviewer", join: ["review.login-page"], persona: {description: "Reviews login changes for the app lead. Send sign-in bugs here.", prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there, then despawn yourself."}` ' +
         "The new agent can read and post wherever its persona allows. A persona you pass here, or an operator's persona, that names no channels gets your read and post grants and no more; one you save with cotal_persona gets only the channels it lists. Give a helper only the channels its job needs. " +
         "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. cotal_orientation shows what you hold, and cotal_endpoints the endpoint commands you can call. " +
         "For a single job, pass once: true with the prompt, and the helper is stopped when it ends that turn; or tell it in the prompt to despawn itself when done, as in the example. A standing teammate keeps running until it despawns itself or you call cotal_despawn. " +
@@ -132,7 +132,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             role: z.string().min(1).optional().describe("The helper's role (e.g. reviewer). The top-level `role` wins."),
             model: z.string().min(1).optional().describe("The helper's model. The top-level `model` wins. The spawn fails if the manager does not record this pin."),
             variant: z.string().min(1).optional().describe("The helper's model variant. The top-level `variant` wins."),
-            description: z.string().min(1).optional().describe("A one-line description, shown in the catalog when the persona is saved."),
+            description: z.string().min(1).optional().describe("A short summary for roster readers: what the agent owns, what to send it and its lead if applicable. Keep private details out."),
             subscribe: z.array(z.string()).optional().describe("Channels the helper reads at start. Omit every channel field to take your own read and post grants; pass [] for none."),
             allowSubscribe: z.array(z.string()).optional().describe("Channels the helper may read. Each must be one you may read."),
             allowPublish: z.array(z.string()).optional().describe("Channels the helper may post to. Each must be one you may post to."),
@@ -249,7 +249,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           }
           if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}`);
           const d = reply.data as {
-            name?: string; goalId?: string; mode?: string; model?: string; id?: string; actor?: string; executor?: { lifecycleUid: string };
+            name?: string; goalId?: string; agent?: string; mode?: string; model?: string; id?: string; actor?: string; executor?: { lifecycleUid: string };
             pinAudit?: { requested: string; error: string; unreported?: true };
             once?: { goalId: string; deadlineAt?: number }; waitingFor?: string; startupNotice?: string;
           } | undefined;
@@ -270,12 +270,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             const state = pending ? "it has not joined the mesh within its readiness window and may still be booting" : "it joined the mesh";
             const audit = unreported ? "was not reported by this manager" : "could not be audited";
             const error = pinAuditResultError(auditError);
-            const message = `${lead} (id ${id}, manager ${manager}${mode ? `, runtime ${mode}` : ""})${d.goalId ? `, accepted goal "${d.goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ` +
+            const message = `${lead} (id ${id}, manager ${manager}${d.agent ? `, harness ${d.agent}` : ""}${mode ? `, runtime ${mode}` : ""})${d.goalId ? `, accepted goal "${d.goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ` +
               (pending ? "An identical retry in this session while it is starting returns the same goal. To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options." : "It is running, so spawning it again would start a second agent. To check which model it runs, inspect it with cotal_invoke on the manager endpoint.");
             return {
               text: message,
               structured: {
-                status: "partial", name: actual, id, manager, goalId: d.goalId, ...(mode ? { runtime: mode } : {}), joined: !pending,
+                status: "partial", name: actual, id, manager, goalId: d.goalId, ...(d.agent ? { agent: d.agent } : {}), ...(mode ? { runtime: mode } : {}), joined: !pending,
                 model: { requested, audited: false, reported: !unreported, error }, message,
               },
             };
@@ -292,7 +292,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // The manager's word that nothing wakes the seat while idle: a DM to it waits for a turn
           // somebody else starts, so the spawner must not hand it work and go idle waiting.
           const wake = d?.startupNotice ? ` It joined, but ${d.startupNotice}. A message to it waits until someone starts its next turn.` : "";
-          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake);
+          return ok(spawnResult({ requested: name, started: who, renamed: actual !== name, agent: d?.agent, mode, model: d?.model, join, waitingFor: d?.waitingFor, once: d?.once !== undefined }) + task + wake);
         } catch (e) {
           return controlFailure(`Couldn't spawn ${name}`, e);
         }
@@ -461,11 +461,11 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             if (missing) return missing;
             const reply = await agent.run("status", { runId: a.runId, endpoint: a.endpoint }, a.instance);
             if (!reply.ok) return err(renderRunRefusal("status", reply));
-            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string }> };
+            const v = reply.data as { runId: string; endpoint: string; status?: { state: string; holder: string; epoch: number }; journal: Array<{ n: number; kind: string; holder?: string; epoch?: number; replayedTo?: number; step?: string; outcome?: string; asks?: string; addressee?: string; errorCode?: string; errorMessage?: string }> };
             const head = `run ${v.runId} on ${v.endpoint}: ${v.status ? `${v.status.state}, holder ${v.status.holder}, epoch ${v.status.epoch}` : "(no status)"}`;
             const lines = v.journal.map((r) => r.kind === "activation"
               ? `#${r.n}  activation  holder=${r.holder} epoch=${r.epoch} replayedTo=${r.replayedTo}`
-              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}`);
+              : `#${r.n}  step  ${r.step}  ${r.outcome}${r.asks !== undefined ? `\n      asks: ${r.asks}${r.addressee !== undefined ? ` (escalates to ${r.addressee})` : ""}` : ""}${r.errorCode || r.errorMessage ? `\n      error: ${r.errorCode && r.errorMessage ? `${r.errorCode}: ${r.errorMessage}` : (r.errorCode ?? r.errorMessage)}` : ""}`);
             return ok([head, ...(lines.length ? lines : ["(no journal records: never started, or retired)"])].join("\n"));
           }
           const missing = need("runId", "answer") ?? need("stepKey", "answer");
@@ -485,7 +485,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       title: "Cotal: define a persona",
       description:
         "Save a persona that cotal_spawn can start by name. Most jobs need a persona written for them. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. No cotal_* tool removes one: remove one you own with cotal_invoke, endpoint `manager`, command `remove-persona`, args `{ name }`; the operator removes any with `cotal persona remove <name>`. " +
-        "Name it after what it does, such as review-login-page. Write the prompt about the job: what to do, where the brief is, how to report, and when to stop. Point to sources for facts rather than stating them. Set role when others should reach it through a role. " +
+        "Name it after what it does, such as review-login-page. For a new persona, include description in the prompt's frontmatter. Say what the agent owns, what to send it and who supervises it if applicable. Keep private details and current activity out of the description. Write the prompt body about the job: what to do, where the brief is, how to report, and when to stop. Point to sources for facts rather than stating them. Set role when others should reach it through a role. " +
         "List its channels and give it only what the job needs: subscribe for where it starts, allowSubscribe for what it may read, and allowPublish for what it may post to. A wildcard works in all three. For example, review.> covers every channel under review, including ones opened later, and review.* covers one level. If you list subscribe alone, it may read just those channels and can't post anywhere. Leave all three out and it can read and post nowhere, so list the channels it needs. A persona you pass to cotal_spawn differs here: with no channel field it takes your own read and post grants. " +
         "To give its agent one of your capabilities, list it in capabilities. cotal_orientation shows the ones you hold. To let it call an endpoint command, list it in endpoints, a per-user auth mesh excepted. You can give only channels, capabilities and endpoint commands you hold, and each later spawn of the persona is checked again against its spawner. A wire save does not keep launch options. Only you or an operator can change a persona you saved.\n\n" +
         "Before you write one, check what you can give. cotal_orientation shows your own channels and capabilities, and cotal_channels lists the channels in the space. cotal_endpoints lists the endpoints you can call, and cotal_describe shows what one lets a caller do. The agent-files page in cotal_docs lists every persona field.\n\n" +
@@ -496,7 +496,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         '  role: "reviewer",\n' +
         '  subscribe: ["review.login-page"],\n' +
         '  allowPublish: ["review.login-page"],\n' +
-        '  prompt: "You review the login page change in PR 812. The brief is on #review.login-page. Check the session timeout and the error messages against docs/auth.md. Post each finding there with its file and line. When you are done, post a one-line verdict and despawn yourself."\n' +
+        '  prompt: "---\\ndescription: Reviews login changes for the app lead. Send sign-in bugs here.\\n---\\nYou review the login page change in PR 812. The brief is on #review.login-page. Check the session timeout and the error messages against docs/auth.md. Post each finding there with its file and line. When you are done, post a one-line verdict and despawn yourself."\n' +
         "}\n" +
         "```",
       schema: {

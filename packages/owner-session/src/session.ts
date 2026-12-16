@@ -16,7 +16,7 @@
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
   AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
-  AGENT_PROMPT_STATE_DETAIL,
+  AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
@@ -32,9 +32,17 @@ import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } fr
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
-export type Serves = Required<PresenceAgentEndpoint> & { readonly prompts: boolean; readonly endpoint: boolean };
+export type Serves = Required<Omit<PresenceAgentEndpoint, "steerReach" | "steerAs">> & {
+  readonly prompts: boolean;
+  readonly endpoint: boolean;
+  /** Where a steer reaches the turn on this seat, and how its words show in the harness's own record.
+   *  Present only while the seat serves steer and says so: a page draws its control from these. */
+  readonly steerReach?: "next-request" | "tool-boundary";
+  readonly steerAs?: "user" | "note";
+};
 
-const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false, prompts: false };
+const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false,
+  turnNow: false, prompts: false };
 
 /** One open prompt as the list shows it. */
 export interface OpenPrompt {
@@ -97,7 +105,10 @@ export class NotServed extends Error {
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true, prompts: p.prompts !== undefined };
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
+    turnNow: e.turnNow === true, prompts: p.prompts !== undefined,
+    ...(e.steer === true && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
+    ...(e.steer === true && (e.steerAs === "user" || e.steerAs === "note") ? { steerAs: e.steerAs } : {}) };
 }
 
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
@@ -176,7 +187,7 @@ export class OwnerSession {
   private readingHistory = false;
   private historyAgain = false;
   private readonly promptList = new PromptList();
-  private readonly tracker = new SentTracker(undefined, (id) => this.pins.delete(id));
+  private readonly tracker = new SentTracker(undefined, (id) => { this.pins.delete(id); this.adopted.delete(id); });
   private readonly steerKeys: SteerKeys;
   private readonly sentList = new SentList();
   private readonly optionList = new OptionList();
@@ -185,6 +196,8 @@ export class OwnerSession {
   /** Lists asked for again while their read was out; the read in progress reads once more. */
   private readonly again = new Set<string>();
   private readonly pins = new Map<string, ProcessPin>();
+  /** Items taken on from the read-back list rather than sent by this session. */
+  private readonly adopted = new Set<string>();
   private readonly native: NativeReads;
   private readonly listeners = new Set<(s: SessionState) => void>();
   private extra: Pick<SessionState, "historyUnread" | "payloadsUnread" | "commands" | "usage"> = {};
@@ -359,12 +372,57 @@ export class OwnerSession {
         // and one from another runtime than presence shows now is dropped by the list.
         if (!servesOf(this.observePresence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
         if (list.take(out, ticket) !== undefined) return;
-        // The seat's list is what changes an item's status: items it shows as ended end here too.
-        this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
+        this.adoptQueued(pin);
+        // The seat's list is what changes an item's status: items it shows as ended end here too. The
+        // list holds no message, so each refusal it ended is owed one read of the seat's own reason.
+        const ended = this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
+        if (ended.length === 0) return;
+        // Subscribers see `pending` before any read can answer.
+        this.changed();
+        for (const id of ended) void this.readReason(id);
       },
       failed: (e) => list.failed(messageOf(e)),
       conflict: () => list.conflict,
     });
+  }
+
+  /** Take on each `queued` turn or command the list just taken shows and this session does not hold,
+   *  as after a reload, pinned to the process that answered that list, so it can be cancelled there.
+   *  Only `queued` is taken on, since only a queued item can be cancelled; nothing is sent again. A
+   *  list answered by a process presence has since replaced adopts nothing. */
+  private adoptQueued(pin: ProcessPin): void {
+    const now = pinOf(this.observePresence());
+    if (!now || now.uid !== pin.uid || now.runtimeId !== pin.runtimeId) return;
+    for (const { item: row, kept } of this.sentList.rows()) {
+      if (!kept || row.status !== "queued" || row.kind === "steer") continue;
+      if (!this.tracker.adopt(row.id, row.kind, row.kind === "turn" ? row.preview ?? "" : row.name, this.now())) continue;
+      this.pins.set(row.id, pin);
+      this.adopted.add(row.id);
+    }
+  }
+
+  /** The one read of the seat's own reason for an item the list ended (`detail: "pending"`). It is
+   *  bounded by the session's read deadline, made once for the item and never repeated: a failure, a
+   *  deadline, an answer from a process that has stopped being the agent's or one that is not well
+   *  formed all end it as `unavailable`, and an answer after that changes nothing. It never changes the
+   *  item's id, kind, code or outcome. */
+  private async readReason(id: string): Promise<void> {
+    let seen: CommandState | undefined;
+    try {
+      const pin = this.pins.get(id) ?? pinOf(this.observePresence());
+      if (!pin) throw new Error("no process to ask");
+      const out = await within(this.call<SentItemOutput>(AGENT_CMD_SENT_ITEM, { id }, pin), this.readDeadlineMs, `the agent's reason for ${id}`);
+      this.observePresence();
+      if (!this.sentList.holds(pin.runtimeId)) throw new Error("the reply came from a process that is no longer the agent's");
+      const row = this.sentList.row(id);
+      const preview = row && row.kind !== "command" ? row.preview : undefined;
+      if (sentItemDefect(out, id, preview) === undefined) seen = out.state;
+    } catch {
+      seen = undefined;
+    }
+    if (this.closed) return;
+    this.tracker.settleDetail(id, seen);
+    this.changed();
   }
 
   /** Read one item's words, answer and state message (SPEC 13.22). A detail that disagrees with the
@@ -784,6 +842,11 @@ export class OwnerSession {
   private async readItem(id: string, command: string): Promise<SentItem | undefined> {
     const pin = this.pins.get(id);
     if (!pin) return this.tracker.get(id);
+    if (command === AGENT_CMD_COMMAND_CANCEL && this.adopted.has(id)) {
+      const now = pinOf(this.observePresence());
+      if (!now || now.uid !== pin.uid || now.runtimeId !== pin.runtimeId)
+        throw new NotServed("another process now serves the agent, not the one that queued this item, so it was not cancelled");
+    }
     try {
       const out = await this.call<{ state: CommandState }>(command, { id }, pin);
       return this.tracker.update(id, out.state);

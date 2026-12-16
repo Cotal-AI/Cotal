@@ -52,6 +52,7 @@ import { decode, encodeUser, type AuthorizationRequest, type AuthorizationRespon
 import { fromCurveSeed, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
 import { decodeJwt } from "jose";
+import { decodeDisplayLabelRecord } from "../../../packages/core/src/display-label-record.js";
 
 const names = [
   "U1 eligible managed seat receives issued authority and accepted-row read",
@@ -83,7 +84,8 @@ const names = [
   "U1 a retried enrollment whose grant records no read set is refused before its subscribe set becomes the read",
   "U1 a no-read enrollment retried with a subscribe set is refused before that set becomes the read",
   "U1 the signerless Manager becomes ready while its run inventory credential is pending",
-  "an enrolled child with verified original delegation gets the uniform tags refusal and stores nothing",
+  "an enrolled child with verified original delegation adds a display label and the stored record names it as an agent",
+  "U1 a run's helper wider than the grant its admission froze is refused with one message and status 403 on the verify door and on enrollment",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -332,6 +334,10 @@ try {
     assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:child#0", value: true })).ok);
     await readyStatus(human, humanCaller, runId, "completed");
   });
+  // The person's `cli` (explicit `tags` and read of every channel) asks the real Manager to spawn a child with `tags` and
+  // read of one channel. The child exchanges its own secret and calls `label-add` on that channel with its own credential.
+  // The row's edge is read from the ledger, the reply is the Auth label service's, and the stored record is read from the
+  // broker's label stream: it must name the child as an agent, not the starter.
   await cell(29, async () => {
     const actor = "attested_labels";
     await seedChannelRegistry({ servers: fx.servers, space: a.space, tls: false,
@@ -358,9 +364,8 @@ try {
       const labels = await resolveService(child, a.space, "auth", caller, { commands: ["label-add"] });
       const reply = (await invokeCommand(child, a.space, labels, "label-add", { channel: actor, tag: "attested" },
         { caller: issued, noInstanceRepair: true })).reply;
-      assert.equal(reply.ok, false);
-      assert.deepEqual(reply.error, { code: "permission-denied", outcome: "not-executed",
-        message: "You are not authorized to use display labels on that channel." });
+      assert.ok(reply.ok, JSON.stringify(reply));
+      assert.deepEqual(reply.data, { channel: actor, labelVersion: 1, status: "stored" });
       const bucket = displayLabelBucket(a.space), stream = displayLabelStream(a.space);
       const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
         dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:attested-label-reader",
@@ -369,7 +374,16 @@ try {
         const jsm = await jetstreamManager(reader.nc);
         const stored = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.channel.${actor}` })
           .catch(error => { if (!isStreamNotFound(error) && !isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
-        assert.equal(stored ?? null, null);
+        assert.ok(stored, `${actor}: no stored label record`);
+        const record = decodeDisplayLabelRecord(stored.json(), a.space, actor);
+        assert.ok(typeof record !== "string", `stored record does not decode: ${record}`);
+        assert.ok(record.audit.operation === "add" && record.audit.principal);
+        const { generation, ...principal } = record.audit.principal;
+        assert.match(generation ?? "", /^[0-9a-f]{32}$/);
+        assert.deepEqual(principal, { kind: "agent", owner, actor, uid: row.lifecycleUid });
+        assert.notEqual(principal.uid, parent.uid);
+        assert.deepEqual({ channel: record.channel, labels: record.labels, version: record.version, operation: record.audit.operation, tag: record.audit.tag },
+          { channel: actor, labels: ["attested"], version: 1, operation: "add", tag: "attested" });
       } finally { await reader.close(); }
     } finally { await child.close(); }
   });
@@ -552,6 +566,31 @@ try {
       grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
     }
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:verifywiden#0", value: true })).ok);
+    await readyStatus(d, caller, runId, "completed");
+  });
+  // The answer to a run's overreach is pinned whole, status included, on both doors that reach the run check: the verify door and enrollment.
+  await cell(30, async () => {
+    assert.ok(d && caller);
+    const started = await call(d, caller, "run-start", { source: 'await checkpoint("pinwiden", "Widen the starter?");' });
+    assert.ok(started.ok, started.error?.message);
+    const runId = (started.data as { runId: string }).runId;
+    await readyStatus(d, caller, runId, "pending", "/checkpoint:pinwiden#0");
+    const row = findManagedActor(a.stateDir, owner, "runner")!;
+    grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, allowPublish: [...row.allowPublish, "secret"], tokenHash: row.tokenHash! });
+    try {
+      const refusal = new RegExp(`^HTTP 403: agent "(pinverify|pinenroll)" would exceed what run ${runId}'s starter "${owner}\\.runner" held when the run was admitted - a run hands on only that: post \\[secret\\] beyond \\[[^\\]]*\\] - start the run from a caller that holds these, or spawn the helper without them$`);
+      for (const [actor, door] of [["pinverify", verify], ["pinenroll", (request: RemoteManagedAgentEnrollmentRequest) => post("/manager-service-authority", { idpToken, request })]] as const) {
+        const served = await observeSpawn(mediators.get(runId)!.nc, runDriverCaller(runId, owner), `${actor}${mintLifecycleUid()}`);
+        const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch,
+          { actor, tokenHash: newActorToken().tokenHash, label: actor, allowSubscribe: [], allowPublish: ["secret"] }, { served, runId });
+        const outcome = await door(request).then(() => "enrolled", (error: Error) => error.message);
+        assert.match(outcome, refusal, `${actor}: ${outcome}`);
+        assert.equal(findManagedActor(a.stateDir, owner, actor), undefined);
+      }
+    } finally {
+      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, tokenHash: row.tokenHash! });
+    }
+    assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:pinwiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
   });
   await cell(20, async () => {

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { discardLaunchArtifacts, type AgentHandle, type AttachSession, type LaunchSpec, type RuntimeReference } from "@cotal-ai/core";
 import type { CustodialRuntime, RuntimeReapEvidence } from "./index.js";
-import { adoptSeatSync, launchSeat, loadSeat, reapSeat, seatId, unsupportedTransport, type SeatRecord } from "@cotal-ai/seat";
+import { adoptSeatSync, launchSeat, loadSeat, reapSeat, seatId, unsupportedTransport, type LaunchSeatOpts, type SeatRecord } from "@cotal-ai/seat";
 
 /** Where custodial pty seats keep their records: `COTAL_SEAT_ROOT`, else `~/.cotal/seats`. */
 export function custodyRoot(): string {
@@ -49,6 +49,12 @@ export class CustodialPtyRuntime implements CustodialRuntime {
   }
 
   spawn(name: string, spec: LaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
+    return this.spawnWrapped(name, spec, cwd, reference, undefined);
+  }
+
+  /** {@link spawn}, with the custodian started through `wrapper` (see `LaunchSeatOpts.wrapper`), and held
+   *  for the next claim after its holder releases it when `holdLifecycleUid` is given. */
+  spawnWrapped(name: string, spec: LaunchSpec, cwd: string, reference: RuntimeReference | undefined, wrapper: LaunchSeatOpts["wrapper"], holdLifecycleUid?: string): AgentHandle {
     try {
       if (spec.headless) throw new Error("The custodial terminal runtime cannot supervise a headless connector.");
       if (process.platform !== "linux") throw unsupportedTransport();
@@ -67,6 +73,8 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       cwd,
       ...(reference ? { id: reference.id } : {}),
       ...this.assignment,
+      ...(wrapper ? { wrapper } : {}),
+      ...(holdLifecycleUid === undefined ? {} : { holdLifecycleUid }),
     });
     this.records.set(rec.id, rec);
     const seat = adoptSeatSync(rec);
@@ -75,6 +83,10 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       release: () => {
         this.records.delete(rec.id);
         seat.release();
+      },
+      releaseConfirmed: (timeoutMs?: number) => {
+        this.records.delete(rec.id);
+        return seat.releaseConfirmed(timeoutMs);
       },
     } as AgentHandle;
   }
@@ -90,6 +102,10 @@ export class CustodialPtyRuntime implements CustodialRuntime {
       release: () => {
         this.records.delete(rec.id);
         seat.release();
+      },
+      releaseConfirmed: (timeoutMs?: number) => {
+        this.records.delete(rec.id);
+        return seat.releaseConfirmed(timeoutMs);
       },
     } as AgentHandle;
   }

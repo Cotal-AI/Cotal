@@ -217,6 +217,14 @@ the command installs and starts nothing.
 The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
+An automatic attempt that stops on a refusal only a person can clear, such as a damaged mesh record,
+a permission problem or an unsupported installation, counts as a failed attempt and waits the same way.
+Once the update has begun its checks, any other stop that records nothing is tried again after a minute
+and is not counted. A release that npm's date filter excludes, and an attempt that waits for the registry,
+are retried after an hour and are not counted. A workflow in progress is retried after a minute.
+Under systemd, an updater ended by a signal, or by a kill for lack of memory, that had recorded nothing
+is not counted and is tried again after an hour.
+A manual update is never delayed or refused by these records.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
 Every manual and automatic update also records how long it took in `update-attempt.json`, under
 `lastAttemptTiming`. The record holds only numbers: when the update started, its total time, its exit
@@ -232,12 +240,13 @@ inside another, so they are not summed. `reconcile-verify` runs inside `reconcil
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
-If `update-settings.json` contains damaged JSON or invalid settings, these preference commands
-save its contents in a private `update-settings.json.corrupt.<id>` copy in the same folder,
-report that path, and restore the defaults: automatic updates and notices on. A supplied
-`on` or `off` value is then saved. Bare `--auto` and `--notify` also recover the file.
-Filesystem read or write failures still stop the command. Background checks and desktop
-preference requests leave damaged settings unchanged until you run a CLI preference command.
+If `update-settings.json` cannot be read, Cotal treats each choice it cannot read as off. It does
+not check for updates or install them for that choice, and it does not change the file. Setting a
+preference with `cotal update --auto` or `--notify` and `on` or `off`, or from the desktop app,
+saves that choice. A damaged file is first copied to a private `update-settings.json.corrupt.<id>`
+in the same folder. The other choice keeps its saved value, or stays off if it could not be read.
+A file this account does not own, cannot read or can share with other accounts, and a file from a
+newer Cotal, are never changed. Reading a preference with bare `--auto` or `--notify` changes nothing.
 `COTAL_NO_UPDATE_CHECK=1` disables both checks and automatic installation for that process.
 
 On Windows, an interrupted helper in the same boot pauses automatic installation. Status and
@@ -643,7 +652,17 @@ command says that this is not a hot update and prints `exact`, `fork`, `fresh`, 
 for every seat. A seat whose name is missing or only whitespace is listed by its id, or as `(unnamed)` when the inventory has no id. This report sends no stop, preservation-commit, or replacement command.
 It does not preserve a running PTY on a legacy manager. The built-in pty runtime spawns
 in-process on every platform and reports `legacy`. On Linux it still adopts seats that an earlier
-manager left under a detached custodian, but it starts no new custodian. An incompatible native
+manager left under a detached custodian, but it starts no new custodian. A Manager the machine
+daemon runs as a service unit of its own on Linux starts its terminal seats under custodians, and
+reports `custodied` only while every live seat has one. While any seat runs in its process, it
+reports `legacy`. A seat whose custodian socket path would be longer than a Unix socket allows
+starts in the Manager's process and is listed as not held. A Manager started that way that stops on its own hands
+each custodied seat to its custodian, which keeps the agent running until the next Manager of the
+same instance takes it back, however long that takes. A Manager that crashes or is killed hands
+nothing over: its seats are not held, and they stop ten minutes later. When an owner revokes an agent, it is cut off
+from the mesh at once, but its process keeps running on this machine until that Manager starts
+again, a person runs `cotal manager seats --stop-held <seat-id>`, or the machine restarts. Until
+then it can still act on local files with no supervisor. An incompatible native
 `@lydell/node-pty` or ConPTY ABI break remains an explicit per-seat maintenance cut.
 
 
@@ -743,10 +762,14 @@ Each npm call of the release archive check also has a time limit, as a backstop 
 answering: 60 seconds for a package's metadata and 10 minutes for a group of archives. When it comes, Cotal stops
 the check's npm processes, removes the check's private cache, leaves the installation unchanged, names what npm was
 reading and exits with status 1. Run `cotal update --self` again.
-This limit applies on Linux and macOS. On Windows the check can still wait without end.
-On Linux and macOS, Cotal also stops checking the release being left if the target's check refuses or defers.
+These limits, the staging limits below, the target's two-minute pre-install check and each wait for an answer from the
+background service count the time the update runs. A pause while the computer sleeps or the update is stopped counts for
+at most two seconds, however long it lasts.
+Cotal also stops checking the release being left if the target's check refuses or defers.
 The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
 If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
+On Windows no later update removes that cache. On Windows Cotal ends the npm processes it finds under cmd.exe when
+it stops the check. A process started after that, which holds none of npm's output, is neither ended nor detected.
 Entry version verification allows up to five minutes for a busy or slow machine. A verification
 timeout is reported separately from a wrong version or an entry that exits unsuccessfully.
 Cotal then installs the exact version it validated, resolves and verifies that

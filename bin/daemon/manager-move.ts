@@ -5,11 +5,13 @@ import { dirname, join } from "node:path";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { findMesh, isDiskFull, seatRecordPath } from "@cotal-ai/workspace";
 import type { ConnectorWriter } from "./connector-writer.js";
-import type { HostedManagerChildren } from "./manager-children.js";
+import type { GenerationRetries } from "./generation-retry.js";
+import type { HostedGenerationWork, HostedManagerChildren } from "./manager-children.js";
 import type { Live } from "./manager.js";
 import type { HostedManager } from "./protocol.js";
 import { ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
 import { managerStartupCode } from "./manager-start-failure.js";
+import { createCustodiedMover, readBlockingCustodiedSleepers } from "./manager-move-custodied.js";
 
 export const MOVE_QUIET_MS = 60_000;
 const MOVE_RETRY_MS = 300_000;
@@ -151,10 +153,13 @@ export type MoverDeps = {
   probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>;
   generationCall: HostedManagerChildren["generationCall"];
   attempts: Map<ManagerChild, string>;
+  retries: Pick<GenerationRetries, "local" | "keep" | "settle">;
   /** Recomputes whether a generation operation is pending, after the mover has let go of its attempt. */
   resume: () => void;
   stop: (l: Live) => Promise<unknown>;
+  stopCooperative?: (l: Live) => Promise<boolean | void>;
   launch: (l: Live) => Promise<HostedManager>;
+  launchRetainedOld?: (l: Live) => Promise<HostedManager>;
   /** The daemon's own handling of a failed launch: refusal, or a held unit to adopt again. */
   failed: (l: Live, error: unknown) => HostedManager;
   schedule: (l: Live) => void;
@@ -165,6 +170,7 @@ export type MoverDeps = {
   mismatch: () => Promise<string | undefined> | undefined;
   reason: (error: unknown) => string;
   prerequisites: (space: string) => Promise<void>;
+  probeReplacementBoot?: (space: string) => Promise<void>;
 };
 
 /** A replacement that fails to start is retried once by the daemon's own backoff. That retry's failure is the daemon's refusal. */
@@ -178,21 +184,31 @@ function replacementLauncher(d: MoverDeps) {
   }).finally(() => { l.starting = undefined; });
 }
 
-/** One call per health tick of a Manager. Moves it when it is older than the service, empty for a minute, and every check passes. */
+/** One call per health tick of a Manager. Moves an idle Manager after a quiet minute, or a custodied Manager once its release is confirmed. */
 export function createIdleMover(d: MoverDeps) {
   const replacement = replacementLauncher(d);
   const clock = d.now ?? Date.now;
+  const custodied = createCustodiedMover(d, clock, quietPeriod);
   return async (l: Live, child: ManagerChild, current: () => boolean): Promise<void> => {
     const space = l.view.space, instance = l.view.instanceId;
     const rows = l.agents?.state === "read" ? l.agents.agents : undefined;
-    if (!d.enabled || !(child instanceof ManagerUnit) || child.version === d.version || !instance || l.view.state !== "answering" || l.starting || !rows || rows.length > 0) {
+    if (!d.enabled || !(child instanceof ManagerUnit) || child.version === d.version || !instance || l.view.state !== "answering" || l.starting || !rows) {
       l.quiet = undefined;
       l.moveBlock = undefined;
       return;
     }
+    if (rows.length > 0 || (readSleepers(d.root(space), space) === "some" && readBlockingCustodiedSleepers(d.root(space), space) === "none")) {
+      await custodied(l, child, current);
+      return;
+    }
     const sleepers = () => readSleepers(d.root(space), space);
-    const inspect = () => d.generationCall(child, randomUUID(), "inspect");
+    const seen: { work?: HostedGenerationWork } = {};
+    const inspect = async () => (seen.work = await d.generationCall(child, randomUUID(), "inspect"));
     const idle = await hostsNothing({ status: () => d.probe(l, instance), inspect, sleepers });
+    if (!idle && seen.work?.workflowsActive === true && seen.work.seats === 0) {
+      await custodied(l, child, current);
+      return;
+    }
     if (!idle) l.moveBlock = undefined;
     const now = clock();
     if (l.quietAt !== undefined && now - l.quietAt > QUIET_GAP_MS) l.quiet = undefined;
@@ -205,8 +221,8 @@ export function createIdleMover(d: MoverDeps) {
     const abort = async () => {
       if (!fenced) return;
       fenced = false;
-      try { await d.generationCall(child, attempt, "abort"); d.attempts.delete(child); }
-      catch (error) { console.log(`machine daemon: the hosted Manager for ${space} did not confirm the end of its move check (${d.reason(error)}); the next health check releases it`); }
+      try { await d.generationCall(child, attempt, "abort"); d.retries.settle(child, attempt); }
+      catch (error) { d.retries.keep(child, attempt, error); }
       l.stopping = false;
       d.resume();
       if (!l.child && !l.starting && !l.timer && !d.closed() && !d.held()) d.schedule(l);
@@ -219,6 +235,7 @@ export function createIdleMover(d: MoverDeps) {
         preflight: () => movePreflight({ repairMismatch: () => d.mismatch(), reconcile: () => d.prerequisites(space) }),
         prepare: async () => {
           if (!current() || l.starting || l.child !== child || d.closed() || d.held()) return false;
+          d.retries.local(attempt);
           d.attempts.set(child, attempt);
           prepareMark();
           fenced = true;

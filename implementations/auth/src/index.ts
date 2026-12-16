@@ -105,6 +105,7 @@ export {
   type DeviceLoginPrompt,
 } from "./login.js";
 export { calloutPermissions, type AclResolver, type UserCallerIssuer } from "./permissions.js";
+export { NO_AGENT_LINKS } from "./agent-link-reader.js";
 export {
   USER_AUTH_TRUST_SCHEME,
   userAuthTrustFingerprint,
@@ -185,9 +186,13 @@ export { parseRemoteManagerMaintenanceRequest, authorizeRemoteManagerMaintenance
 export {
   parseRemoteRetainedAgentValidationRequest,
   authorizeRemoteRetainedAgentValidation,
+  classifyRemoteRetainedAgentRefusal,
+  completeRemoteRetainedAgentRefusal,
   completeRemoteRetainedAgentValidation,
+  retainedAgentRefusalAuditLine,
   remoteManagerCurrentRegistrationProof,
   type AuthorizeRemoteRetainedAgentValidationArgs,
+  type ReadRetainedLifecycleHead,
 } from "./retained-manager-validation.js";
 export { parseRemoteManagerAdminAuthorizationRequest, authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
 export { parseRemoteManagerParticipationAuthorizationRequest, authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";

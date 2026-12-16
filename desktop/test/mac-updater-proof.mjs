@@ -43,7 +43,9 @@ const server = createServer((req, res) => {
   requests.push({ at: Date.now(), path: req.url, mode });
   if (req.url === '/latest.json') {
     if (mode === 'publication') { res.writeHead(404); res.end(); return; }
-    const manifest = { version: '0.164.9', platforms: { [`darwin-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`]: { url: 'http://127.0.0.1:43189/update.tar.gz', ...(mode === 'missing-signature' ? {} : { signature: mode === 'install-error' ? invalidSignature : mode === 'bad-signature' ? signature.slice(0, -8) + 'AAAAAAAA' : signature }) } } };
+    // A dropped connection fails the check; a 404 or 500 status is read as a publication gap instead.
+    if (mode === 'check-error') { res.destroy(); return; }
+    const manifest = { version: mode === 'current' ? '0.164.8' : '0.164.9', platforms: { [`darwin-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`]: { url: 'http://127.0.0.1:43189/update.tar.gz', ...(mode === 'missing-signature' ? {} : { signature: mode === 'install-error' ? invalidSignature : mode === 'bad-signature' ? signature.slice(0, -8) + 'AAAAAAAA' : signature }) } } };
     res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(manifest)); return;
   }
   if (req.url === '/update.tar.gz') {
@@ -293,7 +295,48 @@ try {
     await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
     await ax('click', 'restart-update');
     await until('verified manual update', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+    const count = path => requests.filter(item => item.path === path).length;
+    const failCheck = async () => {
+      mode = 'check-error';
+      await ax('click', 'check-updates');
+      await until('check fails while the verified update is held', () => ax('text', 'settings-update-summary'), text => text.startsWith('Desktop update failed:'));
+    };
+    // Each leg starts from a held verified candidate and a failed check, then presses Try again. Today an install ends the
+    // sequence, so the legs are split by runner to show each one red: Apple silicon re-checks into a second failure, which
+    // installs the held candidate; Intel first re-checks into "no update", which installs nothing, then into the same candidate.
+    const legs = process.arch === 'arm64' ? ['check-error'] : ['current', 'valid'];
+    for (const recheck of legs) {
+      if (recheck !== legs[0]) {
+        mode = 'valid';
+        await ax('click', 'check-updates');
+        await until('candidate offered again', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
+        await ax('click', 'restart-update');
+        await until('verified manual update again', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+      }
+      await failCheck();
+      const checks = count('/latest.json'), downloads = count('/update.tar.gz');
+      mode = recheck;
+      await ax('click', 'restart-update');
+      if (recheck === 'current') {
+        const upToDate = await until('Try again after a failed check, no update offered', async () => ({ checks: count('/latest.json') - checks, version: installed(), summary: await ax('text', 'settings-update-summary') }),
+          item => item.version !== '0.164.8' || (item.checks > 0 && item.summary === 'Automatic updates are off. You are up to date.'));
+        assert.ok(upToDate.version === '0.164.8' && upToDate.checks > 0, `Try again after a failed check must check again and install nothing when no update is offered: ${JSON.stringify(upToDate)}`);
+        await delay(5000);
+        assert.equal(installed(), '0.164.8');
+        assert.equal(count('/update.tar.gz'), downloads);
+        record('failed check retried, no update offered, nothing installed', { ...upToDate, version: installed() });
+        continue;
+      }
+      const retried = await until(`Try again after a failed check, re-check ${recheck}`, async () => ({ checks: count('/latest.json') - checks, version: installed(), replacedAt: installed() === '0.164.8' ? undefined : Date.now() }), item => item.version !== '0.164.8');
+      const firstCheck = requests.filter(item => item.path === '/latest.json')[checks];
+      assert.ok(firstCheck && firstCheck.mode === recheck && firstCheck.at < retried.replacedAt, `Try again after a failed check must read the manifest before it installs: ${JSON.stringify({ retried, firstCheck })}`);
+      assert.equal(count('/update.tar.gz'), downloads, 'The held verified bytes are not downloaded again');
+      record('failed check retried before install', { recheck, ...retried, firstCheck });
+    }
+    // The feed serves the release again for every later check; the Apple silicon leg ends with it dropping connections.
+    mode = 'valid';
   }
+  const retryInstalled = !hiddenApply;
   const windowSamples = [];
   let sampling = true;
   const sampleWindow = (async () => {
@@ -320,7 +363,7 @@ try {
   })();
   try {
     if (hiddenApply) await ax('close');
-    else await ax('click', 'restart-update');
+    else if (!retryInstalled) await ax('click', 'restart-update');
     await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
     const updated = await until('launchd service answers on target with a new process', async () => {
       const reply = await call('daemon', 'status');
@@ -345,16 +388,16 @@ try {
     record('seat survives service handover', { name: started.name, pid: started.pid, birth: seatBirth, daemon: updated.pid, manager: retained.instanceId });
     const targetApp = await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
     if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible && value.pid === targetApp.pid); }
-    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.reduce((count, sample) => count + sample.count, 0) >= 3 && samples.at(-1).sidebar === 'Connected' && samples.at(-1).title === 'This computer is connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
+    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.reduce((count, sample) => count + sample.count, 0) >= 3 && samples.at(-1).sidebar === 'Working' && samples.at(-1).title === 'This computer is connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
   } finally {
     sampling = false;
     await sampleWindow;
     record('target window samples', windowSamples);
   }
   const words = windowSamples.map(item => item.sidebar);
-  const firstConnected = words.indexOf('Connected');
-  assert.ok(words.every(word => ['Updating', 'Starting', 'Connected'].includes(word)) && words.at(-1) === 'Connected' && firstConnected !== -1 && words.slice(firstConnected).every(word => word === 'Connected'),
-    `The target window may show only Updating, Starting, then Connected during handover: ${JSON.stringify(windowSamples)}`);
+  const firstWorking = words.indexOf('Working');
+  assert.ok(words.every(word => ['Working', 'Reconnecting'].includes(word)) && words.at(-1) === 'Working' && firstWorking !== -1 && words.slice(firstWorking).every(word => word === 'Working'),
+    `The target window may show only Reconnecting, then Working during handover: ${JSON.stringify(windowSamples)}`);
   await seat.stop(manager.instanceId); seat = undefined;
   manager = await until('target service and ready Manager', async () => {
     const reply = await call('daemon', 'status');
@@ -378,6 +421,32 @@ try {
   const secondResult = await ax('dump');
   assert.ok(!secondResult.nodes.some(item => item.text.includes('Updated to Cotal 0.164.9.')), 'The result line is first-session only');
   record('second start result retired', { version: installed() });
+  // Stand-in for a kill between the "installing" record and the result (updater.rs apply): the test writes the record an interrupted
+  // install leaves, then launches the app. A real kill there cannot be timed without a hook in the app.
+  const receiptFile = join(homedir(), 'Library/Application Support/ai.cotal.desktop/desktop-apply.json');
+  const unfinished = async target => {
+    await quitApp(`app exited before the unfinished ${target} record`);
+    writeFileSync(receiptFile, JSON.stringify({ schema: 1, from: '0.164.8', target, phase: 'installing', reopen: true, relaunchPending: true, reason: null }), { mode: 0o600 });
+    await run('/usr/bin/open', ['-n', app]);
+    await until(`visible after the unfinished ${target} record`, () => ax('describe'), value => value.visible);
+  };
+  const shown = async () => {
+    const nodes = (await ax('dump')).nodes;
+    return { description: nodes.find(item => item.id === 'connection-description')?.text, applied: nodes.find(item => item.id === 'applied-update')?.text, installing: nodes.some(item => item.text.startsWith('Installing Cotal')) };
+  };
+  // A check that answers "current" retires a failed record (main.ts), so the feed stays in its publication gap for these launches.
+  mode = 'publication';
+  for (const [target, expected] of [['0.164.9', 'Updated to Cotal 0.164.9.'], ['0.164.10', "Cotal 0.164.10 couldn't finish installing."], ['0.164.7', undefined]]) {
+    await unfinished(target);
+    if (expected) await until(`unfinished ${target} record settles`, shown, item => item.applied === expected || item.installing, 90_000);
+    else await delay(10_000);
+    const seen = await shown();
+    record(`unfinished ${target} record on ${installed()}`, seen);
+    assert.equal(seen.installing, false, `An install that stopped before its result is not shown as running: ${JSON.stringify(seen)}`);
+    if (expected) assert.equal(seen.applied, expected, JSON.stringify(seen));
+    else assert.ok(!seen.applied, `A record superseded by a newer build shows nothing: ${JSON.stringify(seen)}`);
+    assert.equal(existsSync(receiptFile), false, 'The record is taken once');
+  }
   assert.equal((await run(node, [cli, '--version'])).trim().includes('0.164.9'), true);
   record('cotal command after the update in a new login shell', await terminalCotal());
   assert.equal((await terminalCotal()).includes('0.164.9'), true);

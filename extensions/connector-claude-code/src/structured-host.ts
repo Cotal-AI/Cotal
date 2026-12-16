@@ -7,7 +7,7 @@ import {
   type AgentCommand, type AgentTurn, type CommandDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
-import { ClaudeStructuredTransport, STRUCTURED_VERSION, record } from "./structured-transport.js";
+import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
 import { structuredNative } from "./structured-native.js";
@@ -28,7 +28,9 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
     list: () => read().list(),
     dispatch: (command: AgentCommand) => read().dispatch(command),
     turn: (turn: AgentTurn) => read().turn(turn),
-    interrupt: () => read().interrupt(),
+    interrupt: (handle) => read().interrupt(handle),
+    // Before the seat opens no turn runs.
+    running: () => read()?.running(),
     usage: () => read().usage(),
     setModel: (model, variant) => read().setModel(model, variant),
     listModelChoices: signal => read().listModelChoices(signal),
@@ -41,12 +43,8 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
 }
 
 function checkInitialization(reply: Record<string, unknown>, plan: StructuredLaunchPlan): void {
-  if (reply.claude_code_version !== STRUCTURED_VERSION) throw new Error("Claude Code did not identify as the qualified version.");
-  if (reply.current_permission_mode !== plan.permissionMode) throw new Error("Claude Code did not confirm its starting permission mode.");
-  const account = record(reply.account);
-  if (account?.tokenSource === "none" && (!account.apiKeySource || account.apiKeySource === "none")) {
-    throw new Error("Claude Code has no configured provider credential for this seat.");
-  }
+  const refusal = structuredHandshakeRefusal(reply, plan.permissionMode);
+  if (refusal) throw new StructuredRefused(refusal);
 }
 
 async function waitForCotalTools(transport: ClaudeStructuredTransport): Promise<void> {
@@ -73,7 +71,10 @@ async function runStructuredHost(): Promise<void> {
   const config = { ...configFromEnv(), connector: "claude" };
   scrubLaunchMaterial();
   let seat: StructuredSeat | undefined;
-  const threadId = randomUUID();
+  // The launch pins the session id in the plan and names it in the session-state file, so the seat
+  // proves its session as soon as its control socket listens.
+  const pinned = plan.args.indexOf("--session-id");
+  const threadId = (pinned >= 0 ? plan.args[pinned + 1] : undefined) ?? randomUUID();
   const extensions = structuredExtensions(threadId, process.cwd());
   const tasks = structuredTasks(threadId);
   const childEnv = structuredChildEnv(plan);
@@ -119,11 +120,11 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGINT", stop);
   agent.on("error", () => {});
   try {
-    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop });
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId });
     await once(controlServer, "listening");
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
-    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, "--session-id", threadId, "--mcp-config", tools.path], childEnv,
+    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(pinned >= 0 ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
       (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
     const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
     checkInitialization(reply, plan);
@@ -137,7 +138,7 @@ async function runStructuredHost(): Promise<void> {
     await agent.waitUntilConnected();
     await stopped;
   } catch (error) {
-    close(error instanceof Error && ["Claude Code did not identify as the qualified version.", "Claude Code did not confirm its starting permission mode.", "Claude Code has no configured provider credential for this seat.", "Claude Code did not connect its Cotal tool server."].includes(error.message)
+    close(error instanceof Error && (error instanceof StructuredRefused || error.message === "Claude Code did not connect its Cotal tool server.")
       ? error.message : "Could not start the structured Claude Code session.");
   } finally {
     await stopped;

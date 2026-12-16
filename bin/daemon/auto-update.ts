@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { openPrivateAppend, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, readUpdateFallback, type UpdateFallback, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, readUpdateFallback, type UpdateFallback, type UpdateRecovery, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecoveryState, isDamagedUpdateRecord, unverifiedUpdateRecord, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -13,6 +13,7 @@ import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/wo
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
 import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUnresolved, startLinuxUpdate } from "./update-linux.js";
+import { UPDATE_HANDOFF_INTERRUPTED, UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
 import { daemonServiceRequirement } from "./guidance.js";
 
 function reconciliationPending(version: string): boolean {
@@ -44,9 +45,15 @@ function fallbackFor(state: Attempt, latest: string | undefined): UpdateFallback
   return fallback && latest !== undefined && fallback.version === latest ? fallback : undefined;
 }
 const failureLimit = (version: string) => `version ${version} failed twice; waiting for a newer version or manual update`;
+/** A timeout result kept once the attempts are capped: one that promises a retry is not, since none follows. */
+const keptWhenCapped = (result: string) => result.startsWith(linuxUpdateTimeout) && !result.endsWith(UPDATE_RETRY_SUFFIX);
 
-function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; output: string }, target: string): Attempt {
-  if (ended.code === 0 || recorded.deferred || recorded.next === Number.MAX_SAFE_INTEGER || recorded.result === waitingRestore) return recorded;
+/** An updater ended by a signal that wrote nothing: the record is still the one the scheduler persisted. */
+const endedBySignalUntouched = (before: Attempt, recorded: Attempt, signal: NodeJS.Signals | null): boolean =>
+  signal !== null && recorded.version === before.version && recorded.failures === before.failures && recorded.result === before.result && recorded.next === before.next;
+
+function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; signal: NodeJS.Signals | null; output: string }, target: string): Attempt {
+  if (ended.code === 0 || recorded.deferred || recorded.result === waitingRestore || endedBySignalUntouched(before, recorded, ended.signal)) return recorded;
   const failures = Math.max(recorded.failures, (before.version === recorded.version ? before.failures : 0) + 1);
   const result = failures >= 2 ? failureLimit(recorded.version ?? target) : recorded.result === before.result
     ? `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`
@@ -68,13 +75,12 @@ interface UpdateHost {
 /** An automatic update runs without a person to act on a native filesystem error. */
 export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unknown): string {
   if (isDiskFull(error)) return "The automatic update could not start because the disk is full. Free up space on this computer.";
-  const message = `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
-  return platform === "launchd" ? `${message}. Run \`cotal update --self\`` : message;
+  return `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
 }
 
 function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean, linuxUnresolved: string | undefined): DaemonUpdateStatus {
   const cached = readUpdateCheck();
-  let automatic = false, notify = false, capped = false, reason = state.result;
+  let automatic = false, notify = false, capped = false, paused = false, reason = state.result;
   try {
     const settings = readUpdateSettings();
     notify = settings.notify;
@@ -86,7 +92,9 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
         : "Automatic updates require the installed background service. Run `cotal daemon install`, or run `cotal update --self` manually.";
     }
     if (automatic && eligibility === "pending") reason = "verifying native service ownership";
-    const recovery = readUpdateRecovery();
+    const recoveryState = readUpdateRecoveryState();
+    const recovery = recoveryState.kind === "valid" ? recoveryState.record : undefined;
+    if (isDamagedUpdateRecord(recoveryState)) { automatic = false; paused = true; reason = unverifiedUpdateRecord; }
     const decision = recovery && recoveryDisposition(recovery);
     if (recovery && decision && !state.linuxInterrupted) {
       const waiting = decision.action === "restore" && isWaitingRestore(recovery);
@@ -95,9 +103,9 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
       if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
     }
     capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
-    if (capped && state.version && !state.result.startsWith(linuxUpdateTimeout) && fallbackFor(state, state.version) === undefined) reason = failureLimit(state.version);
+    if (capped && state.version && !keptWhenCapped(state.result) && fallbackFor(state, state.version) === undefined) reason = failureLimit(state.version);
     if (linuxUnresolved) { automatic = false; reason = state.result.startsWith(linuxUpdateTimeout) ? `${state.result}. ${linuxUnresolved}` : linuxUnresolved; }
-    if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
+    if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; paused = true; reason = WINDOWS_INTERRUPTED_UPDATE; }
   } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
   if (process.platform === "win32") {
     try {
@@ -112,7 +120,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
   }
   if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
   if (desktop) reason = "update the desktop app with its signed platform installer";
-  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && !paused && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
 function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore: boolean, observe?: ObserveWrite) {
@@ -130,7 +138,7 @@ function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore:
 }
 
 function spawnDetachedFixtureUpdater(observe: ObserveWrite | undefined, home: string, onSpawn: (child: ChildProcess) => void) {
-  return new Promise<{ code: number | null; output: string }>(resolve => {
+  return new Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }>(resolve => {
     const logPath = join(home, "update-attempt.log");
     const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
     let child: ChildProcess;
@@ -141,8 +149,8 @@ function spawnDetachedFixtureUpdater(observe: ObserveWrite | undefined, home: st
     } finally { closeSync(outputFd); }
     onSpawn(child);
     const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
-    child.once("error", error => resolve({ code: null, output: error.message }));
-    child.once("close", code => resolve({ code, output: readOutput() }));
+    child.once("error", error => resolve({ code: null, signal: null, output: error.message }));
+    child.once("close", (code, signal) => resolve({ code, signal, output: readOutput() }));
   });
 }
 
@@ -153,11 +161,17 @@ function readAttempt(file: string): Attempt {
 }
 
 function recoverAttempt(file: string, state: Attempt, report: (line: string) => void): Attempt {
-  try {
-    const recorded = readAttempt(file);
-    if (recorded.result !== "automatic updates paused: unreadable attempt record" || recorded.next !== Number.MAX_SAFE_INTEGER) return recorded;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return state;
+  let recorded: Attempt | undefined;
+  try { recorded = readAttempt(file); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return state; }
+  if (recorded) {
+    if (recorded.next !== Number.MAX_SAFE_INTEGER) return recorded;
+    if (recorded.result !== "automatic updates paused: unreadable attempt record") {
+      // An earlier release recorded this refusal as never to be tried again. It is due now, once, in the shape a refusal is recorded in today.
+      const due = { ...recorded, deferred: recorded.deferred ?? recorded.result, next: Date.now() };
+      writeSecretFileAtomic(file, `${JSON.stringify(due)}\n`);
+      return due;
+    }
   }
   const backup = `${file}.corrupt.${randomBytes(8).toString("hex")}`;
   writeSecretFileCreateOnly(backup, readFileSync(file));
@@ -165,6 +179,28 @@ function recoverAttempt(file: string, state: Attempt, report: (line: string) => 
   writeSecretFileAtomic(file, `${JSON.stringify(recovered)}\n`);
   report(recovered.result);
   return recovered;
+}
+
+/** The attempt to keep when a macOS or Windows hand-off's cleanup fails: the record on disk, which may
+ *  hold a count cleanup, the runner or the helper wrote, with only its result and next check set. The
+ *  in-memory attempt may be a restarted daemon's initial one, so it is never what is written.
+ *  Undefined when the record cannot be read: it is then left as it is, never overwritten. */
+function unresolvedAttempt(file: string, result: string): Attempt | undefined {
+  let recorded: Attempt;
+  try { recorded = readAttempt(file); } catch { return undefined; }
+  return { ...recorded, result, next: Date.now() + UPDATE_HOUR_MS };
+}
+
+/** Whether the update recovery record cannot be verified. The automatic updater waits while it cannot: it settles nothing, repairs no attempt record
+ *  and starts nothing, because a record it cannot read may belong to an update that is still running. */
+function recordDamaged(): boolean {
+  return isDamagedUpdateRecord(readUpdateRecoveryState());
+}
+
+/** The record the updater decides from, read once: the valid record or none, and whether the record is damaged, which makes the updater wait. */
+function updaterRecovery(): { readonly damaged: boolean; readonly record: UpdateRecovery | undefined } {
+  const state = readUpdateRecoveryState();
+  return { damaged: isDamagedUpdateRecord(state), record: state.kind === "valid" ? state.record : undefined };
 }
 
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
@@ -179,7 +215,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   let linuxUnresolved: string | undefined;
   let child: ChildProcess | undefined, busy: Promise<void> | undefined, closed = false, launchdPending = process.platform === "darwin" && (existsSync(join(homeCotalDir(), "update-launchd.json")) || existsSync(join(homeCotalDir(), "update-launchd-result.json")));
   const persist = () => observeWrite(observe, home, () => writeSecretFileAtomic(file, `${JSON.stringify(state)}\n`));
-  try { if (!linuxPending && !windowsPending && !launchdPending) { state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report)); persist(); } } catch (error) { host.report(`automatic update record repair will retry: ${String(error)}`); }
+  try { if (!linuxPending && !windowsPending && !launchdPending && !recordDamaged()) { state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report)); persist(); } } catch (error) { host.report(`automatic update record repair will retry: ${String(error)}`); }
+  const unresolvedCustody = (result: string): void => { const recorded = unresolvedAttempt(file, result); if (recorded) { state = recorded; persist(); } host.report(result); };
   const status = (): DaemonUpdateStatus => {
     if (!busy || linuxUnresolved) try { state = readAttempt(file); } catch { /* Keep the last validated state. */ }
     return automaticUpdateStatus(host, state, desktop, linuxUnresolved);
@@ -191,7 +228,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         linuxPending = custody === "pending";
         linuxUnresolved = undefined;
         if (linuxPending) return false;
-        if (custody === "settled") { state = JSON.parse(readFileSync(file, "utf8")) as Attempt; host.report(state.result); }
+        if (custody === "settled") { state = readAttempt(file); host.report(state.result); }
       } catch (error) {
         const reason = error instanceof Error ? error.message : linuxUpdateUnresolved;
         if (linuxUnresolved !== reason) host.report(reason);
@@ -209,8 +246,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (custody !== "absent") state = readAttempt(file);
       } catch (error) {
         launchdPending = true;
-        state = { ...state, result: `launchd automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}; retrying observation automatically`, next: Date.now() + UPDATE_HOUR_MS };
-        persist(); host.report(state.result);
+        unresolvedCustody(`launchd automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}; retrying observation automatically`);
         return false;
       }
     }
@@ -220,31 +256,39 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         const custody = observeWrite(observe, home, cleanWindowsUpdate);
         if (custody === "pending") return false;
         windowsPending = false;
-        if (custody === "paused") { state = { ...state, result: WINDOWS_INTERRUPTED_UPDATE, next: Number.MAX_SAFE_INTEGER }; persist(); return false; }
+        // A paused hand-off keeps the attempt cleanup wrote under its gate, read back rather than this
+        // possibly older in-memory copy; only its result is set, never its count or next check.
+        if (custody === "paused") {
+          state = readAttempt(file);
+          if (state.result !== UPDATE_HANDOFF_INTERRUPTED) { state = { ...state, result: UPDATE_HANDOFF_INTERRUPTED }; persist(); }
+          return false;
+        }
         const recorded = custody === "absent" ? observeWrite(observe, home, () => recoverAttempt(file, state, host.report)) : readAttempt(file);
-        const cleared = recorded.next === Number.MAX_SAFE_INTEGER && recorded.result === WINDOWS_INTERRUPTED_UPDATE;
+        // A pause written by an earlier release records the shared sentence; a counted interruption records its own.
+        const cleared = recorded.result === UPDATE_HANDOFF_INTERRUPTED || recorded.result === WINDOWS_INTERRUPTED_UPDATE;
         state = cleared ? { ...recorded, next: 0, result: "Windows automatic update interruption cleared" } : recorded;
         if (cleared || custody !== "absent") persist();
       } catch (error) {
-        state = { ...state, result: `Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + UPDATE_HOUR_MS };
-        persist(); host.report(state.result); return false;
+        unresolvedCustody(`Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
       }
     }
     return true;
   };
   const tick = async (): Promise<void> => {
-    if (closed || !settleHandoffs()) return;
+    if (closed || recordDamaged() || !settleHandoffs()) return;
     const settings = readUpdateSettings();
     state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report));
     const refreshed = await refreshWorkflowAttempt(state, file, host.workflowWait);
     if (refreshed !== state) { state = refreshed; persist(); }
-    const recovery = readUpdateRecovery();
+    const { damaged, record: recovery } = updaterRecovery();
+    if (damaged) return;
     const decision = recovery && recoveryDisposition(recovery);
     const restoring = decision?.action === "restore" && (isWaitingRestore(recovery) || state.linuxInterrupted === true);
     const cached = !restoring && process.env.COTAL_NO_UPDATE_CHECK !== "1" && (settings.auto || settings.notify) ? await check() : readUpdateCheck();
     const retiring = decision?.action === "retire";
     const newTarget = state.failures >= 2 && cached?.latest && state.version !== cached.latest && !cached.error;
-    if (closed || state.next === Number.MAX_SAFE_INTEGER || (!newTarget && Date.now() < state.next && !(retiring && state.failures === 0 && !state.deferred))) return;
+    if (closed || (!newTarget && Date.now() < state.next && !(retiring && state.failures === 0 && !state.deferred))) return;
     if (desktop) {
       state = { ...state, next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS };
       persist();
@@ -257,7 +301,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (!restoring) {
       const reconciling = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version);
       if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
-      if (state.failures >= 2) { state = { ...state, result: state.result.startsWith(linuxUpdateTimeout) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
+      if (state.failures >= 2) { state = { ...state, result: keptWhenCapped(state.result) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
       if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }; persist(); return; }
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }

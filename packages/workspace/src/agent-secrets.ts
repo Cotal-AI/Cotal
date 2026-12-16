@@ -63,6 +63,7 @@ const agentFile = {
   creds: (base: string) => `${base}.creds`,
   actorToken: (base: string) => `${base}.actor-token`,
   sentinelCreds: (base: string) => `${base}.sentinel.creds`,
+  control: (base: string) => `${base}.control`,
   health: (base: string) => `${base}.auth-health.json`,
 };
 
@@ -87,7 +88,7 @@ const PROVISIONABLE_BASE = /^[A-Za-z0-9_-]+(\.[a-z0-9]{26,32})?$/;
 
 /** The three SECRET suffixes, longest first: `<name>.sentinel.creds` must never parse as
  *  `<name>.sentinel` + `.creds`. Order is the contract, not a convenience. */
-const SECRET_SUFFIXES = [".sentinel.creds", ".actor-token", ".creds"] as const;
+const SECRET_SUFFIXES = [".sentinel.creds", ".actor-token", ".control", ".creds"] as const;
 
 /** The suffixes a MIGRATION moves — the three secret kinds plus the non-secret health file.
  *
@@ -206,7 +207,7 @@ export const agentLifecycleSentinelCredsKey = (
  *  (the bearer re-exec's `--token-file`, a launch's creds handoff), never an alternate source of
  *  truth: under the local FS composition each path IS its key's storage location. */
 export function agentSecretFilePaths(root: string, space: string, name: string): {
-  creds: string; actorToken: string; sentinelCreds: string; health: string;
+  creds: string; actorToken: string; sentinelCreds: string; control: string; health: string;
 } {
   return familyPaths(agentCredsDir(root, space), agentSecretSegment(name));
 }
@@ -216,20 +217,21 @@ export function agentSecretFilePaths(root: string, space: string, name: string):
  *  {@link agentIncarnationBase} so a retired incarnation's teardown can never address a same-alias
  *  successor's files. */
 export function agentLifecycleSecretFilePaths(root: string, space: string, name: string, lifecycleUid: string): {
-  creds: string; actorToken: string; sentinelCreds: string; health: string;
+  creds: string; actorToken: string; sentinelCreds: string; control: string; health: string;
 } {
   return familyPaths(agentCredsDir(root, space), agentIncarnationBase(name, lifecycleUid));
 }
 
-/** One base's four paths under an already-resolved dir — the one place the family's shape is
+/** One base's paths under an already-resolved dir — the one place the family's shape is
  *  spelled, so the standing and lifecycle builders cannot project different families. */
 function familyPaths(dir: string, base: string): {
-  creds: string; actorToken: string; sentinelCreds: string; health: string;
+  creds: string; actorToken: string; sentinelCreds: string; control: string; health: string;
 } {
   return {
     creds: join(dir, agentFile.creds(base)),
     actorToken: join(dir, agentFile.actorToken(base)),
     sentinelCreds: join(dir, agentFile.sentinelCreds(base)),
+    control: join(dir, agentFile.control(base)),
     health: join(dir, agentFile.health(base)),
   };
 }

@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { ConnectorNotInstalled, type ExecutionConnector } from "./execution-connector.js";
 import { observeSeat } from "./runtime/seat-observation.js";
+import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -38,6 +39,13 @@ const NO_OWNER_MATCHES = "-no-owner-";
 
 import type { AsleepPsRow } from "./sleep-relaunch.js";
 
+/** A catalog probe that ran out of the read's budget. */
+class ProbeBudgetSpent extends Error {}
+
+/** The answer a spawn gets while the Manager starts, given to a models read for the same reason. */
+const bootRefusal = (): EpEnvelopeError =>
+  new EpEnvelopeError("unavailable", "the manager is still reconciling accepted goals at boot; retry shortly (SPEC 13.6)", undefined, "not-executed");
+
 /** What {@link StatusAndModels} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StatusAndModelsDeps {
@@ -59,6 +67,8 @@ export interface StatusAndModelsDeps {
   isProcessBoundSeat: (...args: Parameters<Manager["isProcessBoundSeat"]>) => ReturnType<Manager["isProcessBoundSeat"]>;
   resolveConnector: (...args: Parameters<Manager["resolveConnector"]>) => ReturnType<Manager["resolveConnector"]>;
   staticReconciliationStatus: (...args: Parameters<Manager["staticReconciliationStatus"]>) => ReturnType<Manager["staticReconciliationStatus"]>;
+  /** The Manager's start while it runs; undefined once it has settled. */
+  starting: () => Promise<void> | undefined;
 }
 
 /** Builds the {@link StatusAndModelsDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -83,6 +93,7 @@ export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
     isProcessBoundSeat: (...args) => m["isProcessBoundSeat"](...args),
     resolveConnector: (...args) => m["resolveConnector"](...args),
     staticReconciliationStatus: (...args) => m["staticReconciliationStatus"](...args),
+    starting: () => m["startTask"],
   };
 }
 
@@ -114,6 +125,18 @@ export class StatusAndModels {
   private resolveConnector(...args: Parameters<Manager["resolveConnector"]>): ReturnType<Manager["resolveConnector"]> { return this.deps.resolveConnector(...args); }
   private staticReconciliationStatus(...args: Parameters<Manager["staticReconciliationStatus"]>): ReturnType<Manager["staticReconciliationStatus"]> { return this.deps.staticReconciliationStatus(...args); }
 
+  /** Whether the Manager's start has settled, waiting for it until `endsAt` at most. A failed start counts as settled. */
+  private async startSettledBy(endsAt: number): Promise<boolean> {
+    const starting = this.deps.starting();
+    if (!starting) return true;
+    const remaining = endsAt - performance.now();
+    if (remaining <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([starting.then(() => true, () => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), remaining); })]);
+    } finally { clearTimeout(timer); }
+  }
+
   /** Return connector-provided model catalogs for selector UIs. Optional by connector: a host with no
    *  local model-list API reports `supported:false` rather than blocking the manager. A connector that
    *  fails to import shows an `error:` row (from manifest enumeration) and never blocks the others. */
@@ -126,9 +149,15 @@ export class StatusAndModels {
     // A deadline at or below the reserve leaves no time to probe. Return error rows.
     const probeBudgetMs = Math.max(0, Math.min(2_147_483_647, deadlineMs - replyMarginMs));
     const probeEndsAt = receivedAt + probeBudgetMs;
+    // A read served while start() still runs can find an application not yet readable and report it as
+    // an error the started Manager would not show. Hold it until start settles, within the same budget.
+    // A held read that wakes into a stop, or whose budget the start used up before every application
+    // answered, is refused as a whole: no row blames an application for the time the start took.
+    const held = this.deps.starting() !== undefined;
+    if (!await this.startSettledBy(probeEndsAt) || (held && this.leaseStopping)) throw bootRefusal();
     const readWithinBudget = async <T>(name: string, read: () => Promise<T>): Promise<T> => {
       const remaining = probeEndsAt - performance.now();
-      const expired = () => new Error(`${name} did not list its models within ${probeBudgetMs / 1000}s`);
+      const expired = () => new ProbeBudgetSpent(`${name} did not list its models within ${probeBudgetMs / 1000}s`);
       if (remaining <= 0) throw expired();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -145,13 +174,16 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    const one = async (connector: ExecutionConnector): Promise<ConnectorModelCatalog | { readError: string }> => {
+    // An application whose programs are not on PATH has no catalog to list. Across all applications it
+    // reads as unavailable; a read of that one application keeps the refusal.
+    const one = async (connector: ExecutionConnector, all = false): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
+      if ("refusal" in harness && all && harness.notInstalled) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
-        const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh);
+        const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh, held, harness.path);
         return { agent: connector.name, supported: catalog.unavailable === undefined, ...catalog };
       } catch (e) {
         return { readError: rejectionText(e) };
@@ -173,6 +205,7 @@ export class StatusAndModels {
         if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
         return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
       } catch (e) {
+        if (held && e instanceof ProbeBudgetSpent) throw bootRefusal();
         return { ok: false, code: "internal", error: rejectionText(e) };
       }
     }
@@ -180,6 +213,7 @@ export class StatusAndModels {
     // Enumerate from the manifest (published binary) so a connector that fails to import still gets
     // a row — `registry.all` can't list one that never registered. Each resolves lazily; an import
     // failure becomes an `error:` catalog row and never blocks the healthy ones.
+    let heldBudgetSpent = false;
     const catalogs = await Promise.all(
       this.parts.seatLaunch.connectorNames().map(async (name): Promise<ConnectorModelCatalog> => {
         // A probe timeout cannot determine whether an extension provides a model catalog.
@@ -188,11 +222,15 @@ export class StatusAndModels {
         catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
         if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
         try {
-          const result = await readWithinBudget(name, () => one(connector));
+          const result = await readWithinBudget(name, () => one(connector, true));
           return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
-        } catch (e) { return { agent: connector.name, supported: true, models: [], error: rejectionText(e) }; }
+        } catch (e) {
+          if (held && e instanceof ProbeBudgetSpent) heldBudgetSpent = true;
+          return { agent: connector.name, supported: true, models: [], error: rejectionText(e) };
+        }
       }),
     );
+    if (heldBudgetSpent) throw bootRefusal();
     return { ok: true, data: catalogs };
   }
 
@@ -238,6 +276,17 @@ export class StatusAndModels {
     return servedConnectorStatuses(connectorInventory.connectorStatuses);
   }
 
+  /** `custodied` says every seat a stop would leave running is held outside this process. A hosted
+   *  Manager holds only some of its seats, so it says so only while every live seat has a custody
+   *  reference; with any seat in its process it reads `legacy`, which understates and never overstates. */
+  private custodyReport(): ManagerStatus["custody"] {
+    if (this.config.execution === "none") return "none";
+    const runtime = this.requiredRuntime;
+    if (runtime instanceof HostedPtyRuntime)
+      return [...this.agents.values()].every((a) => a.handle.reference !== undefined) ? "custodied" : "legacy";
+    return runtime.kind === "pty" && runtime.supportsRelease === true ? "custodied" : "legacy";
+  }
+
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
    *  learn how many seats other owners hold on it. */
@@ -252,7 +301,7 @@ export class StatusAndModels {
       version: MANAGER_VERSION,
       execution: this.config.execution,
       runtime: this.runtimeKind,
-      custody: this.config.execution === "none" ? "none" : this.requiredRuntime.kind === "pty" && this.requiredRuntime.supportsRelease === true ? "custodied" : "legacy",
+      custody: this.custodyReport(),
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,

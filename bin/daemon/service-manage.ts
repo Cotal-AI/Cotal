@@ -16,6 +16,8 @@ import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client
 import { DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { heldAgentsOfStoppedService, heldNeedsConfirmation } from "./held-display.js";
+import type { HeldAgents } from "./held-agents.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
 import { nativeRun } from "./install-native-run.js";
 import { pendingServiceRemoval } from "./install-removal.js";
@@ -38,6 +40,8 @@ export interface ServicePortrait {
   readonly lines: readonly ServiceLine[] | null;
   /** Another live process holds the repair lock. The installation was not read. */
   readonly busy?: boolean;
+  /** Display only, on a stopped service: how many agents a custodian still holds, or that it could not tell. Never part of `agents`, `lines` or a confirmation. */
+  readonly heldAgents?: HeldAgents;
 }
 
 type Peer = Pick<QueryOptions, "peerUid" | "peerPid">;
@@ -508,7 +512,10 @@ async function removeChecked(paths: DaemonPaths, home: string | undefined, opts:
 }
 
 export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
-  if (req.op === "service") return (await readServicePortrait(paths, home, opts)).portrait;
+  if (req.op === "service") {
+    const { portrait } = await readServicePortrait(paths, home, opts);
+    return portrait.availability === "stopped" ? { ...portrait, heldAgents: await heldAgentsOfStoppedService(home) } : portrait;
+  }
   if (req.op === "restart") return restartDesktopService(req, paths, home, opts);
   if (req.confirm !== true && (process.platform === "linux" || process.platform === "darwin")) {
     const identity = claimedIdentity(paths, home);
@@ -516,6 +523,9 @@ export async function manageDesktopService(req: { readonly op: "service" } | ({ 
       const lines = (await runningAgentNames(paths, opts, home))?.lines;
       if (lines === undefined) throw unread("removed");
       if (lines.length) return listed(lines);
+      // A held seat, or a held state that could not be read, is not a managed agent, so the confirmation lists nothing and only the asking changes.
+      const { portrait } = await readServicePortrait(paths, home, opts);
+      if (portrait.availability === "stopped" && heldNeedsConfirmation(await heldAgentsOfStoppedService(home))) return listed(lines);
       return removeDesktopService([], paths, home, opts);
     }
   }

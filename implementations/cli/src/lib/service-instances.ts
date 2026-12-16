@@ -230,20 +230,24 @@ export function localServiceRecordSpaces(): string[] {
  *  still run under its live custodian. */
 export type ServiceProcessState = "running" | "members-running" | "gone" | "previous-boot" | "foreign-host" | "foreign-pid" | "unreadable" | "unresolved-launch";
 const sameHost = (current: ServiceHost, recorded: ServiceHost) => current.machine === recorded.machine && current.platform === recorded.platform && current.uid === recorded.uid && current.sid === recorded.sid;
+/** Linux: the recorded process has exited and is not yet reaped (state Z, X or x) under its recorded start
+ *  token, read from one `/proc/<pid>/stat` so the start time and the exit are the same process's. A start
+ *  token alone still matches such a process. Elsewhere, or when procfs cannot be read, `false`. */
+export function exitedUnreaped(record: ProcessIdentityRecord): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    const stat = readFileSync(`/proc/${record.pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return fields[19] === record.token && /^[ZXx]$/.test(fields[0] ?? "");
+  } catch { return false; }
+}
 export function observeServiceProcess(value: ServiceInstance): ServiceProcessState {
   const current = processServiceHost();
   if (!sameHost(current, value.host)) return "foreign-host";
   if (current.platform === "win32") return observeCustodiedProcess(value);
   if (current.boot !== value.host.boot) return "previous-boot";
   if (!value.process) return value.state === "failed" || value.state === "stopped" ? "gone" : "unresolved-launch";
-  if (process.platform === "linux") {
-    try {
-      const stat = readFileSync(`/proc/${value.process.pid}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      // Match the recorded start time in the same read that shows the process has exited.
-      if (fields[19] === value.process.token && /^[ZXx]$/.test(fields[0] ?? "")) return "gone";
-    } catch { /* Keep the identity verdict when procfs cannot be read. */ }
-  }
+  if (exitedUnreaped(value.process)) return "gone";
   const observed = assertRecordIdentity(value.process);
   return observed.kind === "match" ? "running" : observed.kind === "gone" ? "gone" : observed.kind === "mismatch" ? "foreign-pid" : "unreadable";
 }

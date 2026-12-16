@@ -27,13 +27,19 @@ import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readd
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
+import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, withoutCredentialEnv } from "./seat-own-env.js";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
+import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
-import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout } from "./opencode-line.js";
+import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
+import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-material";
+import { credentialCustodyCause, credentialCustodyRefusalText } from "./credential-eligibility.js";
+import { claimCredentialStore, clearCredentialStore, credentialStorePresent, prepareCredentialDirectory } from "./credential-store.js";
+import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuation.js";
 
 /** The opencode binary to spawn. `COTAL_OPENCODE_BIN` overrides. On Windows, `opencode` on PATH is
  *  an npm `.cmd` shim that child_process can't spawn, and the real `opencode.exe` it wraps
@@ -143,8 +149,9 @@ function isLiveOpencodeServe(pid: number): boolean {
 
 function reserveForkDatabase(versionRaw: string, dbPath: string): void {
   if (process.env[OPENCODE_FORK_FILE_ENV] !== undefined || process.env[OPENCODE_FORK_REVISION_ENV] !== undefined) {
-    if (!process.env[OPENCODE_FORK_FILE_ENV] || !process.env[OPENCODE_FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
-      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
+    if (!process.env[OPENCODE_FORK_FILE_ENV] || !process.env[OPENCODE_FORK_REVISION_ENV] || process.platform !== "linux")
+      throw new Error("approved OpenCode forks require Linux and a local snapshot");
+    if (!qualifiedOpenCode2Version(versionRaw)) throw new Error(unqualifiedOpenCode2(versionRaw));
     // Reserve an empty destination database under this launch's existing name lock. `wx` also
     // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
     try {
@@ -169,25 +176,28 @@ function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
   if (line === 1) return env;
   // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
   // Inline config overrides project/user files without changing them or sending keepalive turns.
-  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { experimental?: Record<string, unknown> };
+  const config = JSON.parse(env[SEAT_CONFIG_ENV] ?? "{}") as { experimental?: Record<string, unknown> };
   config.experimental = { ...config.experimental, location_idle_timeout: false };
-  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
+  return { ...env, [SEAT_CONFIG_ENV]: JSON.stringify(config) };
 }
 
-export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<void> {
-  const port = process.env.COTAL_OPENCODE_PORT?.trim() || String(await freePort());
-  const url = `http://127.0.0.1:${port}`;
-  // Own SQLite DB per agent: opencode auth/config stay on the operator's normal HOME/XDG roots,
-  // while sessions avoid the global DB write lock that stalls concurrent `opencode serve`s.
-  const name = process.env.COTAL_NAME?.trim() || "agent";
+/** Where a launch keeps its database and its boot logs. The database lives as long as the seat's
+ *  lifecycle: a restart or a wake of it reopens the store, and whoever ends the lifecycle removes it.
+ *  A launch outside any lifecycle, such as an example running this launcher by hand, has no such
+ *  owner and keeps one store per name. Boot logs are kept apart from the store, so a failed start's
+ *  log outlives the lifecycle that removes it. */
+function launchPaths(name: string) {
   // Data root the connector pins (the manager's workspace, or the launch dir for standalone spawn) —
   // NOT process.cwd(), which the manager can point at any repo per-agent. Fail loud if it's missing
   // rather than silently scattering the DB/pidfile into the launch cwd.
   const dataRoot = process.env.COTAL_OPENCODE_HOME?.trim();
   if (!dataRoot) throw new Error("COTAL_OPENCODE_HOME is not set — the connector must pin the agent's data root");
-  const agentHome = join(dataRoot, ".cotal", "opencode", name);
-  const dbPath = join(agentHome, "opencode.db");
+  const lifecycleUid = process.env.COTAL_LIFECYCLE_UID?.trim();
+  const agentHome = lifecycleUid ? seatStoreDir(dataRoot, lifecycleUid) : join(dataRoot, ".cotal", "opencode", name);
+  return { agentHome, dbPath: join(agentHome, "opencode.db"), bootDir: join(dataRoot, ".cotal", "opencode-boot"), lifecycleUid };
+}
 
+function lockLaunch(agentHome: string, name: string): void {
   // One launcher of a name at a time. The check below reads the serve records, and a serve records
   // itself only after the version probe and the spawn, so two overlapping launches both passed it and
   // both started a serve on this database (#3040). The claim is core's advisory lock, held until this
@@ -232,7 +242,9 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       throw new Error(`agent "${name}" is already running (opencode serve pid ${pid}) — kill it first`);
     rmSync(record, { force: true });
   }
+}
 
+function probeVersion(): string {
   // Detect the OpenCode line (1.x opencode-ai vs 2.x @opencode/cli) once, before any spawn, so the
   // plugin and the viewer below can each act on it without probing anything themselves.
   let versionRaw = "";
@@ -243,19 +255,43 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     process.stderr.write(`[cotal-connector] OpenCode version probe failed${stderr ? `: ${stderr.split(/\r?\n/).slice(-2).join(" | ")}` : ""}\n`);
     process.exit(1);
   }
+  return versionRaw;
+}
+
+export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<void> {
+  const port = process.env.COTAL_OPENCODE_PORT?.trim() || String(await freePort());
+  const url = `http://127.0.0.1:${port}`;
+  const name = process.env.COTAL_NAME?.trim() || "agent";
+  const { agentHome, dbPath, bootDir, lifecycleUid } = launchPaths(name);
+  const materialPath = process.env[LAUNCH_MATERIAL_ENV];
+  const userAuth = materialPath ? readLaunchMaterial(materialPath).userAuth : undefined;
+  const versionRaw = probeVersion();
   const line = opencodeLine(versionRaw, BIN);
   if (line === 2 && !supportsLocationIdleTimeout(versionRaw))
     throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
+  const uid = process.getuid?.();
+  const refusal = userAuth && credentialCustodyCause(userAuth, versionRaw, process.env, uid);
+  const refusalText = refusal && credentialCustodyRefusalText(refusal);
+  const custody = userAuth !== undefined && refusal === undefined && uid !== undefined && lifecycleUid !== undefined;
+  if (custody) prepareCredentialDirectory(agentHome, uid);
+  lockLaunch(agentHome, name);
+  if (userAuth && !custody) {
+    process.stderr.write(`[cotal-connector] Accounts and MCP sign-in unavailable: ${refusalText ?? "this seat has no lifecycle"}.\n`);
+  }
+  if (!custody && lifecycleUid && credentialStorePresent(agentHome))
+    throw new Error(`OpenCode cannot reopen the private credential store: ${refusalText ?? "this launch has no proven owner and lifecycle"}. Restore custody to retain the session, or remove the store at ${agentHome} to start fresh (this discards its local session history).`);
   mkdirSync(agentHome, { recursive: true });
+  mkdirSync(bootDir, { recursive: true });
   reserveForkDatabase(versionRaw, dbPath);
+  const privateData = custody ? await claimCredentialStore(agentHome, dbPath, lifecycleUid, uid) : undefined;
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
   // its own pid and only then becomes the serve, which keeps that pid. Windows has no exec, so there
   // the launcher records it after the spawn.
   const launchToken = randomBytes(16).toString("hex");
   const pidFile = join(agentHome, `serve.${launchToken}.pid`);
-  const bootLog = join(agentHome, `boot.${launchToken}.log`);
+  const bootLog = join(bootDir, `${name}.${launchToken}.log`);
   const bootFd = openPrivateAppend(bootLog);
   process.on("exit", () => closeSync(bootFd));
   const bootOutput = (d: Buffer | string): void => {
@@ -270,13 +306,15 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const tuiControl = process.env.COTAL_SERVE_HEADLESS?.trim() === "1" ? undefined : mintTuiEndpoint();
   const serve = spawn(serveCommand, serveArgs, {
     env: {
-      ...seatServerEnv({ ...process.env, ...serveEnv?.(agentHome) }, line),
+      ...seatServerEnv(withoutCredentialEnv({ ...process.env, ...serveEnv?.(agentHome) }, custody), line),
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
       COTAL_OPENCODE_VERSION: versionRaw,
-      OPENCODE_SERVER_USERNAME: USERNAME,
+      [SEAT_USERNAME_ENV]: USERNAME,
       OPENCODE_SERVER_PASSWORD: SECRET,
-      OPENCODE_DB: dbPath,
+      [SEAT_DB_ENV]: dbPath,
+      ...(privateData && { [SEAT_DATA_ENV]: privateData, [SEAT_CREDENTIAL_PROOF_ENV]: lifecycleUid }),
+      ...(refusal && { [SEAT_CREDENTIAL_REFUSAL_ENV]: refusal }),
       ...(tuiControl ? { [TUI_SOCKET_ENV]: tuiControl.path, [TUI_TOKEN_ENV]: tuiControl.token } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -336,17 +374,27 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // failure into exit 0: this handler runs before the abort's own `process.exit(1)` (#3878). A serve
   // that ends on its own before the handshake is a failed launch too, even when it exits 0.
   let bootFailed = false;
+  let viewerExit: number | undefined;
   let viewer: { detach(): Promise<boolean>; close(): void } | undefined;
-  serve.on("close", (code, signal) => {
+  serve.on("close", async (code, signal) => {
+    let cleanupFailed = false;
+    const clean = code === 0 || (!bootFailed && (stopping || viewerExit === 0) && signal === "SIGTERM");
+    if (custody && clean && !sessionWasQuiesced(sessionStatePathFromEnv(), sessionId)) {
+      try { await clearCredentialStore(agentHome, dbPath, uid); }
+      catch {
+        cleanupFailed = true;
+        bootOutput("[cotal-connector] OpenCode could not clear the private credential store.\n");
+      }
+    }
     if (attached) {
       // The TUI's own control server is the launcher's LAST live handle: a bare return here kept
       // that server listening forever and the launcher process alive after `serve` left (a sleep
       // detach, a shutdown, or a crash). Reap the viewer and close its server, THEN exit, so the
       // launcher always ends with the serve. `onUnexpectedExit` is suppressed the same way the
       // `if (attached)` return above suppressed it: the serve it would tear down is already gone.
-      void (viewer ? viewer.detach() : Promise.resolve(true)).finally(() => {
+      void (viewerExit === undefined && viewer ? viewer.detach() : Promise.resolve(true)).finally(() => {
         viewer?.close();
-        process.exit(code || (signal ? 1 : 0));
+        process.exit(cleanupFailed ? 1 : viewerExit ?? (code || (signal ? 1 : 0)));
       });
       return;
     }
@@ -355,7 +403,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
         (connectorLine ? `Last connector message: ${connectorLine}. ` : "") +
         (lastOutput.trim() ? `Last output: ${lastOutput.trim().split(/\r?\n/).slice(-2).join(" | ")}\n` : "\n"),
     );
-    process.exit(bootFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
+    process.exit(bootFailed || cleanupFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });
 
   // Poke the server until the plugin's session handshake lands (lazy plugin load → mesh join +
@@ -406,10 +454,10 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   attached = true;
   viewer = runAttachedViewer({
     endpoint: tuiControl, tuiArgv, url, session: id, line, dbPath, stopping: () => stopping,
-    onGone: (code, signal) => void terminate(serve).then(() => {
-      viewer?.close();
-      process.exit(code === null ? 1 : code || (signal ? 1 : 0));
-    }),
+    onGone: (code, signal) => {
+      viewerExit = code === null ? 1 : code || (signal ? 1 : 0);
+      void terminate(serve);
+    },
   });
 }
 
@@ -424,8 +472,8 @@ function runAttachedViewer(input: {
   stopping(): boolean;
   onGone(code: number | null, signal: NodeJS.Signals | null): void;
 }): { detach(): Promise<boolean>; close(): void } {
-  const env: NodeJS.ProcessEnv = { ...process.env, OPENCODE_SERVER_USERNAME: USERNAME, OPENCODE_SERVER_PASSWORD: SECRET, OPENCODE_DB: input.dbPath };
-  delete env.OPENCODE_CONFIG_CONTENT;
+  const env: NodeJS.ProcessEnv = { ...process.env, [SEAT_USERNAME_ENV]: USERNAME, OPENCODE_SERVER_PASSWORD: SECRET, [SEAT_DB_ENV]: input.dbPath };
+  delete env[SEAT_CONFIG_ENV];
   for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
   const tui = startTuiControl({
     endpoint: input.endpoint,

@@ -47,6 +47,7 @@ button:disabled { cursor: not-allowed; }
 .dot.connected, #sidebar-status-dot[data-tone=ok] { background: var(--green); }
 #sidebar-status-dot[data-tone=waiting] { background: var(--amber); }
 .dot.error, #sidebar-status-dot[data-tone=problem] { background: var(--red); }
+.dot.waiting { background: var(--amber); }
 #sidebar-status-dot[data-tone=ok] + #sidebar-status-word { color: var(--green); }
 #sidebar-status-dot[data-tone=waiting] + #sidebar-status-word { color: var(--amber); }
 #sidebar-status-dot[data-tone=problem] + #sidebar-status-word { color: var(--red); }
@@ -77,6 +78,7 @@ p { margin: 0 0 12px; }
 .button:not(:disabled):hover { filter: brightness(.94); }
 .text-button:not(:disabled):hover { background: var(--rule); }
 [data-click-feedback], #desktop-views [data-click-feedback] { box-shadow: inset 0 0 0 2px var(--gold); }
+#connected-spaces li[data-highlight] { box-shadow: inset 0 0 0 2px var(--gold); }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 label { display: block; margin: 12px 0 6px; font-size: 12px; font-weight: 600; }
 input[type=url], select { width: 100%; min-width: 0; background: var(--card); border: 1px solid var(--ink); border-radius: 8px; padding: 6px 10px; min-height: 32px; }

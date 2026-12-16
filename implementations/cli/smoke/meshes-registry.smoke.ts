@@ -559,12 +559,24 @@ try {
   // A stand-in exchange: answers /health with its own issuer and /jwks with a key set.
   let policyRefreshHits = 0;
   let policyRefreshFails = false;
+  let delayRefresh = false;
+  const rollingReads: string[] = [];
   const exchange = createHttpServer((req, res) => {
     res.setHeader("content-type", "application/json");
+    if (req.url?.startsWith("/rolling/")) {
+      rollingReads.push(req.url);
+      if (req.url === "/rolling/jwks") return void res.end(JSON.stringify({ keys: [{ kty: "OKP" }] }));
+      setTimeout(() => res.end(JSON.stringify({ ok: true, issuer: EXCHANGE_ISSUER })), 5_500);
+      return;
+    }
     if (req.url === "/health") return void res.end(JSON.stringify({ ok: true, issuer: EXCHANGE_ISSUER }));
     if (req.url === "/jwks") return void res.end(JSON.stringify({ keys: [{ kty: "OKP" }] }));
     if (req.url === "/.well-known/cotal-mesh") {
       policyRefreshHits++;
+      if (delayRefresh) {
+        setTimeout(() => res.end(JSON.stringify(bundleFor())), 5_500);
+        return;
+      }
       if (policyRefreshFails) { res.statusCode = 503; return void res.end("unavailable"); }
       return void res.end(JSON.stringify(bundleFor()));
     }
@@ -698,6 +710,24 @@ try {
   check("`cotal meshes` lists a pre-policy manual entry without refreshing it, even when its exchange refuses",
     expiredList.code === 0 && expiredList.out.includes("hosted") && policyRefreshHits === hitsBeforeList,
     { code: expiredList.code, hits: policyRefreshHits - hitsBeforeList });
+
+  // Hold all four reads past the ordinary five-second budget. Only registration waits.
+  const { verifyUserExchange, assertPinnedFetchUrl, pinnedFetch } = await import("../src/commands/meshes-add.js");
+  const refreshBefore = policyRefreshHits;
+  delayRefresh = true;
+  const [registered, spawnCheck, timedOut, refreshTimedOut] = await Promise.all([
+    verifyUserExchange(`${exchangeUrl}/rolling`, EXCHANGE_ISSUER, "registration"),
+    verifyUserExchange(`${exchangeUrl}/rolling/spawn`, EXCHANGE_ISSUER, "spawn-enrollment"),
+    pinnedFetch(`${exchangeUrl}/rolling/ordinary`, "ordinary read").then(() => false, (e) => e.name === "TimeoutError"),
+    refreshHosted().then(() => false, (e) => e.name === "TimeoutError"),
+  ]);
+  delayRefresh = false;
+  check("registration waits through a restart without retrying health or skipping the key set", registered.ok &&
+    rollingReads.sort().join(",") === "/rolling/health,/rolling/jwks,/rolling/ordinary,/rolling/spawn/health", rollingReads);
+  check("the ordinary pinned read still times out", timedOut);
+  check("spawn enrollment keeps the short exchange deadline", !spawnCheck.ok && spawnCheck.code === "TARGET_UNAVAILABLE");
+  check("an expired policy refresh times out once and does not record a policy", refreshTimedOut &&
+    policyRefreshHits === refreshBefore + 1 && findMesh("hosted")?.policy === undefined);
   removeMesh("hosted");
   // A bundle missing ANY pin refuses — each of the trust fields, not just one.
   for (const strip of ["idp-url", "issuer", "audience", "endpoints", "sentinel"] as const) {
@@ -763,7 +793,6 @@ try {
   });
   const redirectorUrl = `http://127.0.0.1:${await onFreePort((port) => listenOn(redirector, port))}`;
 
-  const { verifyUserExchange, assertPinnedFetchUrl } = await import("../src/commands/meshes-add.js");
   // A non-loopback plain-http exchange base is refused outright: the pin cannot ride plaintext.
   check("a plain-http (non-loopback) exchange base is refused by the pinned-fetch policy",
     assertPinnedFetchUrl(new URL("http://exchange.example.com"), "x") !== undefined,
@@ -789,7 +818,7 @@ try {
   }
   // A 302 is REFUSED, not followed — asserted against a live redirector.
   exchangeHits = 0;
-  const redirected = await verifyUserExchange(redirectorUrl, ISSUER);
+  const redirected = await verifyUserExchange(redirectorUrl, ISSUER, "registration");
   check("the exchange probe refuses a 302 instead of following it",
     !redirected.ok && /redirect/i.test(redirected.ok ? "" : redirected.message), redirected);
   check("…and the redirect target is never contacted", exchangeHits === 0, { exchangeHits });
@@ -991,15 +1020,20 @@ try {
   catalogCalls.length = 0;
   let localRefreshError: Error | undefined;
   const localRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }).catch((e: Error) => void (localRefreshError = e)));
-  check("non-catalog selection refreshes every account and keeps the selection",
-    localRefreshError === undefined && catalogCalls.length === 1 && catalogCalls[0] === undefined && getCurrent() === "local-selected",
+  check("a non-catalog selection asks no account and keeps the selection",
+    localRefreshError === undefined && catalogCalls.length === 0 && getCurrent() === "local-selected" && localRefresh.err === "",
     { catalogCalls, current: getCurrent(), err: localRefresh.err, thrown: localRefreshError?.message });
+  const namedLocal = await capture(() => prepareCatalogCommand({ positionals: [], values: { space: "local-selected" }, raw: [] }));
+  check("--space naming a non-catalog mesh asks no account", catalogCalls.length === 0 && namedLocal.err === "", { catalogCalls, err: namedLocal.err });
+  // `use` still refreshes every account, so the outage warnings are read there.
+  const useRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
+  check("use refreshes every account", catalogCalls.length === 1 && catalogCalls[0] === undefined, catalogCalls);
   check("a dead account transport error never recommends cotal login",
-    localRefresh.err.includes(deadIdp) && localRefresh.err.includes("fetch failed") && !localRefresh.err.includes("cotal login"),
-    localRefresh.err);
+    useRefresh.err.includes(deadIdp) && useRefresh.err.includes("fetch failed") && !useRefresh.err.includes("cotal login"),
+    useRefresh.err);
   // A failure that continues an outage is warned about once, and a target in that account still refuses.
   Object.assign(deadResult, { ongoing: true });
-  const quietRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }));
+  const quietRefresh = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
   check("a failure that continues an outage is not warned about again", !quietRefresh.err.includes(deadIdp), quietRefresh.err);
   recordMesh({
     space: "dead-selected", server: DEAD, root: shared, mode: "user", origin: "catalog", catalogOwner: "dead-owner",

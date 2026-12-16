@@ -81,7 +81,8 @@ async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBin
   const at = plane.start ?? (plane.start = await captureStart(deps, id));
   await deps.agent.whenConnected(20_000);
   const workspaceRoot = resolveEventsStateRoot(process.env);
-  const principal = principalKey(deps.agent.ep.principal.owner, deps.agent.ep.principal.actor).key;
+  const own = deps.agent.eventPlane.principal();
+  const principal = principalKey(own.owner, own.actor).key;
   const paths = await ensureEventWalDir({ workspaceRoot, space: deps.config.space, principal, threadId: id });
   deps.setLock(paths.lock);
   const subjectFrontier = await FileSubjectFrontier.open(paths.subjectPath, { space: deps.config.space, principal });
@@ -100,7 +101,7 @@ async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBin
   const mapper = createOpenCodeMapper({ threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: deps.config.reasoningEvents, seed });
   plane.setMapper(mapper);
   return AguiEmitter.start<Merged<OpenCodeRecord>>({
-    endpoint: deps.agent.ep,
+    endpoint: deps.agent.eventPlane.events(),
     withholdPayloads: deps.config.eventPayloadsWithheld,
     wal,
     subjectFrontier,

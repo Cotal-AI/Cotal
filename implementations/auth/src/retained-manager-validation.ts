@@ -7,11 +7,17 @@ import {
   remoteManagerActors, remoteManagerServePrincipal,
   parseRemoteManagerEnvelope,
   type EpGateState,
+  type LifecycleMapping,
+  type RemoteRetainedAgentRefusalReason,
+  type RemoteRetainedAgentRefusalResult,
   type RemoteRetainedAgentValidationRequest,
   type RemoteRetainedAgentValidationResult,
   type RetainedAgentAuthority,
 } from "@cotal-ai/core";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { findManagedActor } from "./ledger.js";
+import { readRevocationTombstone } from "./managed-revocations.js";
 import type { ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { requireManagerAuthorityHolder, type ManagerAuthorityHolder } from "./platform-control.js";
 
@@ -186,4 +192,74 @@ export function completeRemoteRetainedAgentValidation(
     authority,
   };
 }
+/** Leader-served lifecycle-head reader for retained-agent refusal classification. Returns `undefined`
+ *  only on confirmed not-found; any read, parse, or deletion-marker fault must throw. */
+export type ReadRetainedLifecycleHead = (owner: string, actor: string) => Promise<LifecycleMapping | undefined>;
+
+/** Decide whether an already-authorized retained-agent validation request has a confirmed typed
+ *  refusal before any token comparison. Every read error, chat alias, row at the target lifecycle,
+ *  active or retiring head without a row, or contradiction returns `undefined` so the caller stays
+ *  on the untyped refusal sentence. */
+export async function classifyRemoteRetainedAgentRefusal(
+  dir: string,
+  target: RemoteRetainedAgentValidationRequest["target"],
+  readLifecycleHead: ReadRetainedLifecycleHead,
+): Promise<RemoteRetainedAgentRefusalReason | undefined> {
+  let row: ReturnType<typeof findManagedActor>;
+  let tombstone: ReturnType<typeof readRevocationTombstone>;
+  try {
+    if (chatSessionAliasPresent(dir, target.owner, target.actor)) return undefined;
+    row = findManagedActor(dir, target.owner, target.actor);
+    tombstone = readRevocationTombstone(dir, target.owner, target.actor, target.lifecycleUid);
+  } catch {
+    return undefined;
+  }
+  if (row !== undefined && row.lifecycleUid === target.lifecycleUid) return undefined;
+  let head: LifecycleMapping | undefined;
+  try {
+    head = await readLifecycleHead(target.owner, target.actor);
+  } catch {
+    return undefined;
+  }
+  if (row !== undefined) {
+    if (!row.lifecycleUid) return undefined;
+    if (head !== undefined && head.lifecycleUid === target.lifecycleUid && head.state === "active") return undefined;
+    return "superseded";
+  }
+  if (head !== undefined && head.lifecycleUid === target.lifecycleUid && head.state === "retired") return "retired";
+  if (tombstone !== undefined) {
+    if (head !== undefined && head.lifecycleUid !== target.lifecycleUid) return undefined;
+    return "revoked";
+  }
+  if (head === undefined) return "unknown-lifecycle";
+  return undefined;
+}
+
+/** Build the closed non-secret refusal result after owner-limited Manager authorization. */
+export function completeRemoteRetainedAgentRefusal(
+  r: RemoteRetainedAgentValidationRequest,
+  owner: string,
+  reason: RemoteRetainedAgentRefusalReason,
+): RemoteRetainedAgentRefusalResult {
+  return {
+    v: 1,
+    kind: "manager-retained-agent-refusal",
+    space: r.space,
+    owner,
+    actor: r.actor,
+    instanceId: r.instanceId,
+    managerLifecycleUid: r.managerLifecycleUid,
+    requestId: r.requestId,
+    registrationProof: r.registrationProof,
+    serveEpoch: r.serveEpoch,
+    target: r.target,
+    reason,
+  };
+}
+
+/** One auth-host audit line per typed refusal; carries no secret. */
+export function retainedAgentRefusalAuditLine(refusal: RemoteRetainedAgentRefusalResult): string {
+  return `auth-service: refused retained-agent validation: seat=${refusal.target.owner}.${refusal.target.actor} lifecycle=${refusal.target.lifecycleUid} reason=${refusal.reason}`;
+}
+
 export const LOCAL_RETAINED_EXPIRY_PATH = "/managed-lifecycle/retained-expiry";

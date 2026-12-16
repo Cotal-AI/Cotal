@@ -1,5 +1,54 @@
 # @cotal-ai/acp
 
+## 0.206.0
+
+### Patch Changes
+
+- d440d6a: Opening a seat or loading its commands no longer waits for a seat's card unless the seat started within the last 20 seconds.
+- 081c026: A model switch or a setting change made on an agent that is still starting now waits for the agent to show what it can do, up to 20 seconds, and then says the agent is still starting, instead of telling the person to despawn it.
+
+## 0.205.2
+
+No changes in this release.
+
+## 0.205.1
+
+No changes in this release.
+
+## 0.205.0
+
+No changes in this release.
+
+## 0.204.0
+
+No changes in this release.
+
+## 0.203.6
+
+No changes in this release.
+
+## 0.203.5
+
+No changes in this release.
+
+## 0.203.4
+
+No changes in this release.
+
+## 0.203.3
+
+No changes in this release.
+
+## 0.203.2
+
+No changes in this release.
+
+## 0.203.1
+
+### Patch Changes
+
+- b20a279: Agent renames between prompts no longer produce a thread-title error in ACP clients. The bridge sends the latest title through the client's thread server during the next prompt.
+
 ## 0.203.0
 
 No changes in this release.

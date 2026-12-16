@@ -711,8 +711,10 @@ cotal tags set <channel> <category:value> [--space <s>] [--server <url>] [--json
 ```
 
 Display labels are shared on user-auth meshes. You can list and edit them from your own signed-in
-web or terminal session with `tags` and permission to read the channel. Started agents and connected
-chats cannot use these commands in this release.
+web or terminal session with `tags` and permission to read the channel. A started agent can add, set and
+remove one channel's labels with its own credential when every start in its chain is an issued spawn up to a
+person's own signed-in session and each link holds `tags` and covers that channel. Started agents cannot list
+labels, and connected chats cannot use these commands in this release.
 Use a concrete channel name, with an optional leading `#`. A label is `name` or `name:value`.
 Each part starts with a lowercase ASCII letter or digit and holds up to 64 letters, digits,
 underscores, or hyphens. `set` replaces all values in one category and keeps any bare label

@@ -283,7 +283,7 @@ the accepted generation through that connection. The class queue may deliver a c
 responder. The request names the instance and epoch that answered describe, and a different
 incarnation refuses before running the command.
 
-The Auth endpoint lists these commands to any caller that can describe it; being listed is not permission; in this release only a person’s own signed-in session can use them.
+The Auth endpoint lists these commands to any caller that can describe it; being listed is not permission. A person’s own signed-in session can use every one of them under the conditions this page gives. A started agent can use only `label-add`, `label-set` and `label-remove`, under the conditions in Channel display labels below, and none of the others.
 
 Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
 50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
@@ -295,8 +295,10 @@ refusal of channel read before execution returns `error-reply` with `reply.error
 `permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn
 after an edit commits, the same error code can carry `executed`. For an `error-reply`, read
 `reply.error.outcome`. If no reply arrives by the deadline, `invoke` throws `deadline-exceeded`
-with `outcome: "unknown"` on the exception. If either form reports `unknown`, list the channel's
-current labels before deciding what to do. Do not resend the edit blindly. The top-level
+with `outcome: "unknown"` on the exception. If either form reports `unknown`, a caller that may list on its
+own authority, such as the person's own signed-in session, lists the channel's current labels before
+deciding what to do. A started agent must not list with a person's credential and must not resend the
+edit. Do not resend the edit blindly. The top-level
 `refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
 throws `unsupported-version` before any command is sent. An older Auth service without display
 labels throws `unimplemented`; update the Auth service.
@@ -334,14 +336,20 @@ on its own; `reopen` acquires again and re-checks every pin.
 
 ### Channel display labels
 
-Only a person’s own signed-in web or terminal session can use these commands in this release.
-Started agents and connected chats cannot use these commands in this release.
+A person's own signed-in web or terminal session can use every one of these commands under the
+conditions this page gives. A started agent can use only `label-add`, `label-set` and `label-remove`,
+one channel per call, with its own credential, when every start in its chain is an issued
+spawn up to a person's own signed-in session and each link holds `tags` and covers that channel.
+A started agent cannot use `label-list`, `label-list-many` or `label-purge`. Connected chats cannot use these
+commands, and an agent started by a run is refused. An eligible Manager-started agent can call these
+three edit commands directly through `resolveDisplayLabelCall` with its own credential.
 
-Use the signed-in person's own user-auth exchange bearer, the space's sentinel credential, and
-the registered broker and TLS settings. With that connection, use `resolveDisplayLabelCall` from
+For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
+sentinel credential, and the registered broker and TLS settings. A started agent connects with its own
+credential instead. With that connection, use `resolveDisplayLabelCall` from
 `@cotal-ai/core` to discover `auth` and bind one call to the issued generation. The `tags` grant
 and channel read must still hold when the service handles the call. A user ID in the body cannot
-supply attribution. If an edit's outcome is unknown, offer a fresh list on the same channel.
+supply attribution. If an edit's outcome is unknown, a person's own signed-in session offers a fresh list on the same channel. Only an independently authorized reader can list after an unknown edit: a started agent must not replay the edit or borrow a person's credential to list.
 
 For a view of several channels, discover `auth` and invoke `label-list-many` on the same issued
 connection. Pass 1 to 50 unique concrete names as `channels`. The reply keeps the request order
@@ -397,7 +405,11 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
   that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
   whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
-  `lost` and is never sent again. A steer keeps its key. Asking again with it is a lookup only once
+  `lost` and is never sent again. A steer whose words wait in the connector's own list is refused
+  with the steer's own state `pending`, which the session records as `taken`. It moves to `started`
+  or `refused` when the seat's `sent` counter moves, and the session reads the list again, so the
+  page needs no second request. `Serves` carries `steerReach` and `steerAs` while the seat serves
+  steer and says so. A steer keeps its key. Asking again with it is a lookup only once
   the agent has answered for that key, with the steer's item or its own state: the agent binds a key
   when it hands the words over, and then answers what it answered first without handing them over
   twice. A steer whose first request got no such answer is not sent again under its key, since that
@@ -408,6 +420,34 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
   age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
   clock set back never makes an expired key young.
+- The read-back list ends an item with a status and a code and no message. When it ends a turn,
+  command or steer as `refused` or `unknown` before the agent's own state has reached the session,
+  the item shows the generic text, and the session reads the agent's own reason once with the
+  existing `sent-item` command. No new command or field goes on the wire. While that read is out the
+  item has `detail: "pending"`, and the session notifies a subscriber when it starts and when it
+  ends. The read is bounded by the session's read deadline, 30 s unless `openSession` is given
+  another `readDeadlineMs`, and is never repeated, by a later list, a reconnect or a failed read. It
+  ends once, in one of three ways:
+  - `loaded`: the agent answered with the same kind and code, and `state.message` is now the agent's
+    own reason. A later `command-state` that names another kind or code still turns it into
+    `conflict`, once.
+  - `conflict`: the agent named another kind or code, in the read or in a later `command-state`. The
+    item keeps its outcome and its code, and no reason is shown. Its `state.message` is the generic
+    text when the read itself contradicted the item. When the contradiction came after `loaded` it is
+    the agent's own message, which can be precise, and a page must not show it. `conflict` does not
+    change again.
+  - `unavailable`: the read failed, ran past the deadline, or came from a process that is no longer
+    the agent's. The item keeps its generic text, nothing will read again, and a page should say that
+    the reason could not be read, not that it will retry. `unavailable` does not change again.
+
+  An item with no `detail` owes no read and gets none: it is queued or taken, it ended `started` or
+  `cancelled`, or the agent's own `command-state` reached the session first, which is final at once
+  with the agent's message. A page shows `state.message` as the reason only when `detail` is absent
+  on an item that ended through `command-state`, or when it is `loaded`. In `pending`, `conflict` and
+  `unavailable` it shows the outcome and no reason, whatever `state.message` holds. The id, kind,
+  code and outcome of an item never change, so a page raises one notice for it and updates that
+  notice when `detail` moves. A reader built before this field exists never sets it, so on such a
+  reader an absent `detail` on a refused item says nothing about whether the message is the agent's.
 - The session holds its transport's one seat. Frames of another seat are refused and counted, and
   with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
   epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names

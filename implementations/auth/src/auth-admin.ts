@@ -144,6 +144,8 @@ export function joinOrStartRetirement(
 
 export interface AuthAdminListener {
   close(): Promise<void>;
+  /** The listener connection's terminal close, as {@link AuthorityClient.closeClass}. */
+  closeClass: Promise<string>;
 }
 
 /**
@@ -314,5 +316,6 @@ export async function openAuthAdminListener(opts: {
       await handle.stop();
       await client.close();
     },
+    closeClass: client.closeClass,
   };
 }

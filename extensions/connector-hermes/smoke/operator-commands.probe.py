@@ -32,7 +32,7 @@ class BasePlatformAdapter:
 
 class MessageEvent:
     def __init__(self, **kw):
-        pass
+        self.__dict__.update(kw)
 
 
 class MessageType:
@@ -81,11 +81,14 @@ _commands = types.ModuleType("hermes_cli.commands")
 _commands.COMMAND_REGISTRY = [
     CommandDef("status", "Show session info"),
     CommandDef("model", "Switch model", "[model]"),
+    CommandDef("compress", "Compress the context", aliases=("compact",)),
+    CommandDef("resume", "Resume a session", "[name]"),
     CommandDef("paste", "Paste from the clipboard", cli_only=True),
     CommandDef("verbose", "Toggle tool progress", cli_only=True, gateway_config_gate="display.verbose"),
     CommandDef("quiet", "Hide tool progress", cli_only=True, gateway_config_gate="display.quiet"),
     # Widens the approvals the launch set, so the seat never lists it (permissions.py).
     CommandDef("yolo", "Toggle YOLO mode", aliases=("unsafe",)),
+    CommandDef("approvals", "Set the approval mode"),
 ]
 # Hermes's rule: a command not marked CLI-only, or a CLI-only one whose config gate is on.
 _commands._is_gateway_available = lambda cmd, gates: not cmd.cli_only or (cmd.gateway_config_gate is not None and cmd.name in gates)
@@ -173,6 +176,41 @@ out["open"] = asyncio.run(adapter._commands())["commands"]
 POLICY["enabled"] = True
 out["gated"] = asyncio.run(adapter._commands())["commands"]
 out["extensions"] = asyncio.run(adapter._native({"t": "native", "kind": "extensions"}))["rows"]
-out["skillPlatforms"] = SKILL_PLATFORMS
-out["seen"] = SEEN
+out["skillPlatforms"] = list(SKILL_PLATFORMS)
+out["seen"] = list(SEEN)
+
+
+async def handler(event):
+    return event.text
+
+
+POLICY["enabled"] = False
+adapter.gateway_runner._handle_compress_command = handler
+adapter.gateway_runner._handle_resume_command = handler
+adapter.gateway_runner._is_user_authorized = lambda _: True
+adapter.gateway_runner._session_key_for_source = lambda _: "operator"
+adapter.gateway_runner._running_agents = {}
+adapter._active_sessions = {}
+
+
+async def execute(name, args=""):
+    try:
+        return await adapter._session_request({"t": "session_command", "name": name, "args": args})
+    except Exception as exc:
+        return {"code": getattr(exc, "code", None), "message": str(exc)}
+
+
+out["compact"] = asyncio.run(execute("compact"))
+out["resume"] = asyncio.run(execute("resume", "First chat"))
+out["cross_room"] = asyncio.run(execute("resume", "--all"))
+out["bad_compact"] = asyncio.run(execute("compact", "--preview"))
+os.environ["COTAL_HERMES_MANAGED"] = "1"
+try:
+    asyncio.run(adapter._session_request({"t": "busy_mode", "mode": "queue"}))
+except Exception as exc:
+    out["unsupported_busy"] = {
+        "code": getattr(exc, "code", None), "message": str(exc),
+        "unchanged": not hasattr(adapter.gateway_runner, "_busy_input_mode")
+        and not hasattr(adapter.gateway_runner, "_busy_text_mode") and not hasattr(adapter, "_busy_text_mode"),
+    }
 print("RESULT " + json.dumps(out))

@@ -14,6 +14,7 @@ import type { MeshAgent, InboxItem } from "./agent.js";
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
 import { attributionSafe, fmtFrom } from "./framing.js";
 import { isAuthed, type AgentConfig } from "./config.js";
+import { logicPortOf } from "./agent-port-held.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
 import { connectorVersion } from "./connector-version.js";
@@ -21,6 +22,7 @@ import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDec
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
+import { artifactFetchSpec, artifactsOffered } from "./tool-specs-artifacts.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -31,6 +33,11 @@ function shownParticipant(name: string, id: string): string {
   if (name.trim()) return attributionSafe(name);
   const ident = attributionSafe(id);
   return ident.trim() ? ident : "(unnamed)";
+}
+
+function rosterDescription(value: unknown): string {
+  const description = typeof value === "string" ? value.trim() : "";
+  return description ? ` · description: ${presenceText(description)}` : "";
 }
 
 /** nats.js refuses a frame over the broker's `max_payload` before writing any of it. */
@@ -546,7 +553,7 @@ export function cotalToolSpecs(
       name: "cotal_roster",
       title: "Cotal: who's present",
       description:
-        "List the agents currently present in your Cotal space, with their role, status, and current activity. A name that is only whitespace is shown as that participant's id.",
+        "List the agents in your Cotal space with their role, status, current activity and any description they publish. A name that is only whitespace is shown as that participant's id.",
       async run(agent) {
         if (!agent.connected) return ok(`Not connected to the mesh yet (${config.servers}).`);
         // #1229: rendering never refuses, but it must not present a last-known roster as a
@@ -586,7 +593,7 @@ export function cotalToolSpecs(
           const condition = (p.condition ? ` (${presenceText(p.condition.code)}${age.conditionSince === undefined ? "" : ` for ${formatAge(age.conditionSince)}`})` : "") + unchanged + active;
           const progress = p.status === "working" ? `working${condition} · progress unknown` : `${p.status}${condition}`;
           const activity = p.activity ? `: ${presenceText(p.activity)}${age.activitySince === undefined ? "" : ` (set ${formatAge(age.activitySince)} ago)`}` : "";
-          return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}`;
+          return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`;
         });
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
       },
@@ -683,7 +690,7 @@ export function cotalToolSpecs(
           }
           if (payloadRefused(e)) {
             let limit: number | undefined;
-            try { limit = agent.ep.maxPayload; } catch { /* the connection can close after the refusal */ }
+            try { limit = logicPortOf(agent).read.maxPayload(); } catch { /* the connection can close after the refusal */ }
             const ceiling = limit === undefined ? "message limit" : `${limit}-byte message limit`;
             return err(`Couldn't DM: the message with its envelope exceeds this broker's ${ceiling}. Nothing was sent. Shorten the message or split it across several DMs.`);
           }
@@ -994,7 +1001,7 @@ export function cotalToolSpecs(
         const label = view === "manager" ? "the manager-call credential" : "this session";
         try {
           const input = { ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) };
-          const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await agent.ep.listEndpoints(input);
+          const r = view === "manager" ? await agent.listManagerEndpoints(input, instance) : await logicPortOf(agent).call.listEndpoints(input);
           if ("none" in r) return err(`There is no manager view: ${r.none}.`);
           if (r.unbound)
             return err(`The credential of ${label} has no listing binding, so the registry cannot list what it may call. A credential issued before the listing existed, or one with no expiry, has none; a new credential does.`);
@@ -1025,7 +1032,7 @@ export function cotalToolSpecs(
       async run(agent, config, { endpoint, instance, refresh }: { endpoint: string; instance?: string; refresh?: boolean }) {
         try {
           const instanceId = instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
-          const svc = await agent.ep.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
+          const svc = await logicPortOf(agent).call.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
           const commands = [...svc.commands.values()]
             .sort((a, b) => a.command.localeCompare(b.command))
             .map((c) => ({
@@ -1099,9 +1106,9 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return specs
+  return [...specs, artifactFetchSpec(env)]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
-    .filter((spec) => !offered || offered.has(spec.name))
+    .filter((spec) => artifactsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
     .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
 }

@@ -13,6 +13,7 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { ExecutionRuntime } from "./runtime/index.js";
+import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
 import { SeatStart } from "./seat-start.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
@@ -403,7 +404,8 @@ export class SeatLaunch {
     if (launch.autoName) return "once: a once seat cannot label itself from its first message (autoName)";
     if (!connector.supportsTurnRelay)
       return `once: the ${connector.name} connector cannot take a once task${connector.turnRelayRefusal ? `: ${connector.turnRelayRefusal}` : ""}`;
-    if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome)
+    // A hosted runtime starts a once seat in this process, where its startup outcome is reported.
+    if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome && !(runtime instanceof HostedPtyRuntime))
       return `once: runtime "${runtime.kind}" does not report how a seat's startup ended, which a once seat on the ${connector.name} connector needs`;
     if (runtime.spawnDelegated) return `once: runtime "${runtime.kind}" starts seats outside this host, where this manager cannot prove the seat's exit`;
     const operator = await connector.waitsForOperator?.(launch.launchOptions);
@@ -725,10 +727,18 @@ export class SeatLaunch {
    *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
    *  back to `opts.resume` as the session id it stands for. The host fields carry its validated
    *  source to the connector. A plain `resume` passes through unchanged. */
-  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
-    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
+  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
+    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries, harness.resolvedPath);
     if (modeRefused) return modeRefused;
-    if (!isSessionHandle(opts.resume)) return undefined;
+    const id = opts.resume;
+    if (!isSessionHandle(opts.resume)) {
+      if (!id || !connector.sessions?.captureResume) return undefined;
+      if (opts.resumeClaim !== undefined) return "resume: a local session ID does not take a carried transcript";
+      const source = await this.harnessSessions.resolveResume(id, { caller, connector, cwd, ...harness });
+      if ("refusal" in source) return source.refusal;
+      harness.resumeSource = source;
+      return undefined;
+    }
     if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";
     if (!connector.sessions && !connector.supportsSnapshotFork) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
     const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });

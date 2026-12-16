@@ -7,8 +7,8 @@
  * Cells: the whole put, commit, attach and fetch path; every named commit refusal; a begin of someone
  * else's digest that sends nothing; possession refused when the store holds other bytes of the same
  * length at the stage or at the kept copy; a revision 2 client; the read gate before any link; dedupe;
- * parallel begins; the sweep and the stray pass; another location refused at re-adoption; no link in
- * any log.
+ * parallel begins; the sweep and the stray pass; another location refused at re-adoption; a reader
+ * narrowed out of the channel through the real read ACL; no link in any log.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -20,10 +20,10 @@ import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND,
   ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS,
-  ARTIFACT_ATTACHMENT_TTL_MS, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach, CotalEndpoint,
+  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_LINK_MAX_TTL_SECONDS, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, composeSpaceAuth, confirmAttach, CotalEndpoint,
   createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
-  type SecretStore,
+  beginPut, commitPut, principalKey, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
@@ -39,7 +39,7 @@ import { DigestLocks } from "../src/artifact-verbs.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 30;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -122,6 +122,7 @@ try {
   handle = await start();
 
   const channel = "work.files";
+  const uidOf = new Map<CotalEndpoint, string>();
   const agentOf = async (actor: string, read: string[], write: string[]) => {
     const uid = mintLifecycleUid();
     const principal = { owner: DEV_OWNER, actor };
@@ -133,6 +134,7 @@ try {
     ep.on("error", () => {});
     endpoints.push(ep);
     await ep.start();
+    uidOf.set(ep, uid);
     return ep;
   };
   const alice = await agentOf("alice", [channel], [channel]);
@@ -370,6 +372,71 @@ try {
     const back = await refusal(renewDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
     const afterBack = await fetchArtifact(bob, theirs.digest, channel).then((r) => sha(r.bytes), (e: Error) => `!${e.message}`);
     check("putting the original store back binds again, and the artifact is still there", back === "ok" && afterBack === theirs.digest, { back, afterBack });
+  }
+
+  // ---- beginPut and commitPut: the caller hashes, PUTs to the link itself as a browser does, and commits ----
+  {
+    const bytes = randomBytes(5000);
+    const begun = await beginPut(alice, { name: "begun.bin", mediaType: "application/octet-stream", size: bytes.byteLength, digest: sha(bytes) });
+    const headers = { ...begun.upload?.headers };
+    delete headers["content-length"];
+    const sent = begun.upload !== undefined ? (await fetch(begun.upload.url, { method: "PUT", headers, body: new Blob([bytes]) })).status : undefined;
+    const committed = await commitPut(alice, begun.uploadId);
+    check("beginPut returns an upload link on a direct store, and commitPut commits the bytes PUT there",
+      begun.upload !== undefined && sent !== undefined && sent < 300 && committed.digest === sha(bytes) && committed.size === bytes.byteLength, { link: begun.upload !== undefined, sent, committed });
+  }
+
+  // ---- a reader removed through the real read ACL ----
+  // The provisioner narrows bob's live row in the registry the daemon reads, as a revoke does. Every
+  // read verb then refuses him before anything digest-dependent is read. A range link issued before
+  // the narrowing is not revoked: it stays usable until its signed expiry, at most 300 s after issue.
+  {
+    const bytes = randomBytes(70_001);
+    const x = await share(alice, bytes, "revoked.bin");
+    const listedBefore = (await listArtifacts(bob, { channel })).rows.some((r) => r.digest === x.digest);
+    const readBefore = sha((await fetchArtifact(bob, x.digest, channel)).bytes) === x.digest;
+    const inlineBefore = await refusal(raw(bob, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest: x.digest, channel, offset: 0 }));
+    const issued = await raw(bob, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest: x.digest, channel, offset: 0, accept: ["link"] });
+    const receivedAt = Date.now();
+    const held = issued.link as { url: string; headers: Record<string, string>; expiresAt: string };
+
+    const bobKey = principalKey(DEV_OWNER, "bob").key;
+    await provisionerEp.commitAcl(bobKey, uidOf.get(bob)!, []);
+    const denied = async (p: Promise<unknown>) => p.then(() => "ok", (e: { code?: string; message?: string; outcome?: string; details?: unknown }) =>
+      JSON.stringify({ code: e.code, message: e.message, outcome: e.outcome, details: e.details }));
+    const missing = sha(randomBytes(5));
+    const after = {
+      list: await denied(listArtifacts(bob, { channel })),
+      begin: await denied(raw(bob, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest: x.digest, channel })),
+      beginMissing: await denied(raw(bob, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest: missing, channel })),
+      inline: await denied(raw(bob, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest: x.digest, channel, offset: 0 })),
+      link: await denied(raw(bob, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest: x.digest, channel, offset: 0, accept: ["link"] })),
+      linkMissing: await denied(raw(bob, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest: missing, channel, offset: 0, accept: ["link"] })),
+    };
+    const refusedAs = (r: string, command: string) =>
+      r === JSON.stringify({ code: "permission-denied", message: `${command}: not authorized for that channel`, outcome: "not-executed" });
+    const collapsed = refusedAs(after.list, "list") && refusedAs(after.begin, "fetch-begin") && refusedAs(after.inline, "fetch-chunk")
+      && refusedAs(after.link, "fetch-chunk") && after.beginMissing === after.begin && after.linkMissing === after.link;
+
+    // The held link: its signed expiry is the one the store enforces, and it lies within 300 s of issue.
+    const claims = JSON.parse(Buffer.from(new URL(held.url).searchParams.get("c")!, "base64url").toString("utf8")) as
+      { method: "GET"; key: string; exp: number; offset: number; length: number };
+    const bounded = claims.exp === Date.parse(held.expiresAt) && claims.exp - receivedAt <= ARTIFACT_LINK_MAX_TTL_SECONDS * 1000;
+    const honoured = await fetch(held.url, { headers: held.headers });
+    const stillHonoured = honoured.status;
+    await honoured.arrayBuffer();
+    // The held link's own claims, signed by the store with only the expiry reached: the store's rule
+    // refuses it, so the held link stops at its signed `exp` without the cell waiting 300 s. The
+    // daemon shares this process, so its clock is not moved.
+    const lapsed = await fetch(objectServer.sign({ ...claims, exp: Date.now() - 1 }), { headers: held.headers });
+    const lapsedBody = await lapsed.text();
+
+    await provisionerEp.commitAcl(bobKey, uidOf.get(bob)!, [channel]);
+    const restored = sha((await fetchArtifact(bob, x.digest, channel)).bytes) === x.digest;
+    check("a reader narrowed out of the channel through the real read ACL is refused list, fetch-begin and fetch-chunk with the collapsed refusal; a range link already issued is not revoked and stays usable until its signed expiry, at most 300 s after issue, and the store refuses it after that expiry",
+      listedBefore && readBefore && /needs a client that downloads directly/.test(inlineBefore) && collapsed
+        && bounded && stillHonoured === 206 && lapsed.status === 403 && lapsedBody === "the link has expired" && restored,
+      { listedBefore, readBefore, inlineBefore, after, bounded, exp: claims.exp, receivedAt, stillHonoured, lapsed: lapsed.status, lapsedBody, restored });
   }
 
   // ---- no link anywhere ----

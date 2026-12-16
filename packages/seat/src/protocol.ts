@@ -27,6 +27,8 @@ export const UNATTENDED_MS = 10 * 60_000;
  *  authenticated socket keeps the unattended bound disarmed, so a stray or half-started controller
  *  must not be able to hold it off for ever. */
 export const CLAIM_WINDOW_MS = 5_000;
+/** How long a confirmed release waits for the custodian's answer before it reads as no reply. */
+export const RELEASE_REPLY_MS = 2_000;
 
 /** {@link UNATTENDED_MS}, or the override in `COTAL_SEAT_UNATTENDED_MS` (milliseconds, > 0). A
  *  malformed or non-positive value throws rather than silently restoring the default: a test or
@@ -99,7 +101,9 @@ export type ClientRequest =
   | { id: number; op: "interrupt" }
   | { id: number; op: "stop"; mode: StopMode }
   | { id: number; op: "wait-exit" }
-  | { id: number; op: "health" };
+  | { id: number; op: "health" }
+  // A person ends a held seat without claiming it. Admitted only while the seat is held.
+  | { id: number; op: "stop-held" };
 
 /** How the child ended, as the custodian observed it: node-pty's exit code and signal, and as its
  *  diagnostic either the custodian's own reason when it stopped the child (a startup confirmation
@@ -132,7 +136,9 @@ export type ServerReply =
       protocol?: number;
     }
   | { id: number; ok: true; op: "claim"; gen: number }
-  | { id: number; ok: true; op: "release"; gen: number }
+  // `held` is true when the release left the seat held for the next claim. A custodian that predates the
+  // hold leaves it out, which a reader takes as not held.
+  | { id: number; ok: true; op: "release"; gen: number; held?: boolean }
   | { id: number; ok: true; op: "snapshot"; data: string; cols: number; rows: number }
   | { id: number; ok: true; op: "subscribe-output"; sub: number }
   | { id: number; ok: true; op: "unsubscribe-output" }
@@ -140,6 +146,7 @@ export type ServerReply =
   | { id: number; ok: true; op: "resize" }
   | { id: number; ok: true; op: "interrupt" }
   | { id: number; ok: true; op: "stop" }
+  | { id: number; ok: true; op: "stop-held" }
   | { id: number; ok: true; op: "wait-exit"; exit?: SeatExit }
   | {
       id: number;

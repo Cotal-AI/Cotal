@@ -352,4 +352,47 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 
+// ── a steer whose words are pending, and the page that follows it without asking its key again ──
+{
+  const ID = "p".repeat(26);
+  const seat = new FakeSeat({ steer: true, sent: true });
+  seat.presenceNow = { ...seat.presenceNow!, sent: { waiting: 0, seq: 1 } } as SeatPresence;
+  const row = (status: string, extra: Any = {}) => ({ id: ID, n: 1, kind: "steer", status, at: "2026-11-30T00:00:00.000Z", preview: "use tabs", key: "k".repeat(20), run: RUN, ...extra });
+  const listAt = (seq: number, items: unknown[]) => ({ runtime: { id: "rt1", startedAt: 1 }, seq, accepted: items.length, dropped: 0, items });
+  let items: unknown[] = [];
+  seat.answers.set("sent", () => listAt((seat.presenceNow as { sent: { seq: number } }).sent.seq, items));
+  const s = openSession(seat, { now: () => 5 });
+  await settle();
+  seat.answers.set("steer", () => { throw new CallRefused("accepted, not yet in the turn", "unavailable", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: ID, state: "pending" }]); });
+  items = [row("taken")];
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 2 } } as SeatPresence);
+  const pending = await outcomeOf(() => call(s, "steer", "use tabs", RUN));
+  await settle();
+  const held = (s.state().sent as unknown as Any[]).find((i) => i.id === ID);
+  check("a pending answer rejects and records the steer under its id as taken, not lost", pending instanceof CallRefused && held?.kind === "steer" && (held.state as Any).kind === "taken", { pending: String(pending), held });
+  check("...and the key is bound, so asking again is a lookup", (held?.steer as Any | undefined)?.key !== undefined && seat.count("steer") === 1, held);
+  const reads = seat.count("sent");
+  items = [row("started")];
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 3 } } as SeatPresence);
+  await settle();
+  const after = (s.state().sent as unknown as Any[]).find((i) => i.id === ID);
+  check("a steer that settles moves the seat's sent counter, the session reads sent again, and the item reads started with no key asked again",
+    seat.count("sent") > reads && (after?.state as Any | undefined)?.kind === "started" && seat.count("steer") === 1, { reads: seat.count("sent") - reads, after, steers: seat.count("steer") });
+  items = [row("refused", { code: "failed-precondition" })];
+  const other = new FakeSeat({ steer: true, sent: true });
+  other.presenceNow = { ...other.presenceNow!, sent: { waiting: 0, seq: 1 } } as SeatPresence;
+  other.answers.set("sent", () => listAt((other.presenceNow as { sent: { seq: number } }).sent.seq, items));
+  const t = openSession(other, { now: () => 5 });
+  await settle();
+  other.answers.set("steer", () => { throw new CallRefused("accepted, not yet in the turn", "unavailable", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: ID, state: "pending" }]); });
+  await outcomeOf(() => call(t, "steer", "use tabs", RUN));
+  other.setPresence({ ...other.presenceNow!, sent: { waiting: 0, seq: 2 } } as SeatPresence);
+  await settle();
+  const dropped = (t.state().sent as unknown as Any[]).find((i) => i.id === ID);
+  check("a steer the turn dropped reads refused in the page's list, with its words still its label so the owner can send them again",
+    (dropped?.state as Any | undefined)?.kind === "refused" && dropped?.label === "use tabs", dropped);
+  s.close();
+  t.close();
+}
+
 finish();

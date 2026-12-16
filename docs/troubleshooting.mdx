@@ -65,6 +65,8 @@ Run the checks from the intended project folder. Replace `workbench` with your s
 | The space or a running component doesn't answer. | The CLI may be looking at the wrong space, or part of the stack may not be running. | Run `cotal status --space workbench`, then `cotal status --components --space workbench`. Check the reported space and component status before restarting anything. |
 | The stack is up but a local credential is being refused. | The credential may be missing, expired, or unreadable. | Run `cotal doctor auth --space workbench` on the computer with the credential. Read the finding and follow its suggested action. The command only inspects credentials unless you add `--fix`. |
 
+![Terminal output of cotal doctor auth showing local credential files, issue and expiry timestamps, and the recorded renewal pass for the workbench space](../assets/cli-doctor.webp)
+
 **Never run bare `cotal down`.** It can find a different stack by looking in parent folders. Use the [scoped shutdown procedure](self-hosted-mesh.mdx#stop-the-intended-stack) from the exact project folder and check the preview before stopping anything.
 
 See [Operate and upgrade](operate-and-upgrade.mdx) for component logs and recovery steps.

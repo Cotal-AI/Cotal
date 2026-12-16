@@ -876,6 +876,7 @@ export class EndpointConnection {
     }
     this.delivery.streamMsgs.length = 0;
     this.conn.boundConsumers.clear();
+    this.conn.pendingDurableNaks.clear();
     this.conn.bound = undefined;
     this.lifecycle.presenceEpoch++;
     this.parts.presence.cancelRebind();
@@ -1029,7 +1030,7 @@ export class EndpointConnection {
     return true;
   }
 
-  async stopOnce(): Promise<void> {
+  async stopOnce(publishOffline = true): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
     this.parts.deliveryPlane.clearPluginRouteRetry();
@@ -1074,11 +1075,15 @@ export class EndpointConnection {
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    for (const msgs of this.delivery.streamMsgs) {
-      try {
-        msgs.stop();
-      } catch {
-        /* already closed */
+    if (!publishOffline) {
+      await Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close()));
+    } else {
+      for (const msgs of this.delivery.streamMsgs) {
+        try {
+          msgs.stop();
+        } catch {
+          /* already closed */
+        }
       }
     }
     this.parts.presence.retireWatch();
@@ -1087,7 +1092,7 @@ export class EndpointConnection {
     this.parts.deliveryLease.stopDeliveryLeaseWatch();
     await Promise.all(principalStops);
     try {
-      if (this.identity.doRegister) {
+      if (this.identity.doRegister && publishOffline) {
         await this.parts.presence.publishOffline();
       }
     } catch {
@@ -1104,6 +1109,18 @@ export class EndpointConnection {
       const settleMs = this.identity.dmOnly.settleTimeoutMs ?? 30_000;
       dmOnlyUnsettled = await withDeadline(Promise.all(dmOnlyFlights).then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
+    }
+    if (!publishOffline && this.conn.nc && !this.conn.nc.isClosed()) {
+      // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
+      await this.conn.nc.flush().catch(() => {});
+      const naks = [...this.conn.pendingDurableNaks];
+      this.conn.pendingDurableNaks.clear();
+      for (const nak of naks) {
+        try { nak(); } catch { /* closing */ }
+      }
+      if (naks.length > 0) await this.conn.nc.flush().catch(() => {});
+    } else {
+      this.conn.pendingDurableNaks.clear();
     }
     await this.parts.credentials.closeWithoutLibraryReconnect(this.conn.nc);
     // #1356: stop() does its own teardown and never runs clearConnectionScoped, so clear here too —

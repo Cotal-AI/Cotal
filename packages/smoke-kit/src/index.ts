@@ -28,6 +28,8 @@ export { PortInUseError, freePort, listenOn, onFreePort } from "./free-port.js";
 export { openTelemetryIntake } from "./telemetry-intake.js";
 export { assertSmokeTelemetryOff, smokeTelemetryEnv, smokeTelemetryOff } from "./telemetry-env.mjs";
 export { withDeadline } from "./deadline.js";
+export { runBounded, type BoundedCommandResult } from "./bounded-command.js";
+export { writeStandInConnector, type StandInConnector } from "./stand-in-connector.js";
 export { memorySubjectFrontier, type MemorySubjectFrontier } from "./subject-frontier.js";
 export { brokerHeap, heapSnapshotTop, procMem, type BrokerHeap, type BrokerPart, type HeapRow, type ProcMem } from "./memory-profile.js";
 export { controlTranscriptMac } from "./control-transcript.js";

@@ -436,7 +436,7 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; signal?: AbortSignal; fitArgs?: EpArgsFit },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
@@ -451,7 +451,10 @@ export async function epCall(
   const args = validatedArgs(op);
   const req = buildValidatedRequest(space, route, op, { replyExpected: true, deadlineMs }, args);
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
-  const started = Date.now();
+  // Timed on the clock the exchange's own deadline timer runs on, so the time left below agrees with
+  // that timer: a reply the timer let through was answered within the budget. The wall clock does not
+  // agree after the computer slept, jumping by the whole sleep while the timer did not fire.
+  const started = performance.now();
   // A no-responders reply-to that lands on THIS caller's OWN rail (within its §13.9 read grant, no
   // inbox prefix needed): responders answer on the DERIVED rail, so this sentinel only ever carries
   // the broker's no-responders 503, which our rail subscription observes and disposes with everything
@@ -462,6 +465,7 @@ export async function epCall(
     sentinel: noRespondersReplyTo(space, op.caller, req.n),
     what: `${op.endpoint}.${op.command}`,
     unanswered: unansweredDetail(op),
+    ...(opts.minEpoch !== undefined ? { accepts: (subject: string) => { const p = parseEpSubject(subject); return p !== null && p.plane === "reply" && p.epoch >= opts.minEpoch!; } } : {}),
     // The broker dropped the publish, so no responder received the command: `not-executed` (§13.3).
     refusal: () => new EpEnvelopeError("permission-denied",
       `the call for ${op.endpoint}.${op.command} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${req.subject}"${route.mode === "inst" ? ` (the instance rail for ${route.instanceId})` : ""}. The responder may be perfectly healthy. The current credential did not authorize this route, command or target, and the broker does not say which; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"),
@@ -510,7 +514,7 @@ export async function epCall(
     // deliberate disposition: a VALID reply that lands with no budget left to verify currency is
     // `deadline-exceeded`, not the reply — the operation could not complete-and-verify within its
     // budget. Recorded for the panel's §13.5 reconciliation (dedicated one-rail currency budget?).
-    const remaining = deadlineMs - (Date.now() - started);
+    const remaining = deadlineMs - (performance.now() - started);
     if (remaining <= 0) throw new EpEnvelopeError("deadline-exceeded", `no budget left to verify the \`one\` responder's currency within ${deadlineMs}ms (SPEC 13.5)`);
     // The hook is an untrusted caller-supplied boundary (same class as scatter's reconcile): its
     // own throw is normalized into the documented catalog, and its VALUE is runtime-fenced — a

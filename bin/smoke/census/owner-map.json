@@ -754,6 +754,7 @@
   "cli:manager--plain": "current:manager --plain",
   "cli:manager--server": "current:manager reconcile",
   "cli:manager--space": "current:manager reconcile",
+  "cli:manager--stop-held": "current:manager seats --stop-held",
   "cli:manager--yes": [
    "current:manager reconcile --yes",
    "current:manager seats --drain --yes"
@@ -944,6 +945,7 @@
   "cli:seats--dry-run": "current:manager seats --drain --dry-run",
   "cli:seats--json": "current:manager seats --json",
   "cli:seats--plain": "current:manager seats --plain",
+  "cli:seats--stop-held": "current:manager seats --stop-held",
   "cli:seats--yes": "current:manager seats --drain --yes",
   "cli:send": "current:send",
   "cli:send--channel": "current:send --channel",
@@ -1294,6 +1296,7 @@
   "env:COTAL_CLAUDE_CARRIED": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CLAUDE_PROMPT": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CLAUDE_RESOLVED_BIN": "internal:connector plumbing the launcher sets for one harness",
+  "env:COTAL_CLAUDE_SESSION_STATE": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CLAUDE_STRUCTURED_PLAN": "internal:launch plan the Claude Code connector passes to its structured host",
   "env:COTAL_CLAUDE_TURN_IMAGES": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CODEX_BIN": "pending:config",

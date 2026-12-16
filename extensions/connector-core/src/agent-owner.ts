@@ -9,6 +9,7 @@
 import type { CotalEndpoint, CotalMessage, Delivery, MessageMeta, TransportState } from "@cotal-ai/core";
 import type { DeliveryRef, Inbound, LogicPort, ReceiptKind, ReceiptResult } from "./agent-port.js";
 import { OwnerCalls } from "./agent-owner-calls.js";
+import { emitterSurface } from "./agent-owner-events.js";
 
 /** One copy as the owner tracks it: the broker's handle, the port generation it was issued on, and
  *  how long this reader can still vouch that it holds the copy (its ack wait as last restarted). */
@@ -274,6 +275,8 @@ export class AgentOwner {
       onSettled: (handler) => { this.onSettled.set(generation, handler); },
       receipt: (ref, kind) => this.receipt(generation, ref, kind),
       take: (ref) => this.take(generation, ref),
+      events: () => emitterSurface(ep, (use) => this.admit(generation, use),
+        <T>(use: string, started: Promise<T>) => this.calls.track(generation, use, started) as Promise<T>),
       publish: {
         multicast: (text, opts) => ep().multicast(text, opts),
         unicast: (to, text, opts) => ep().unicastAttributed(to, text, opts),
@@ -311,6 +314,7 @@ export class AgentOwner {
         deliveryLeaseHolder: (shard) => ep().deliveryLeaseHolder(shard),
         chatFrontier: () => ep().chatFrontier(),
         recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
+        maxPayload: () => ep().maxPayload,
       },
       call: {
         joinChannel: (channel) => ep().joinChannel(channel),
@@ -319,6 +323,8 @@ export class AgentOwner {
         followServiceGoal: (endpoint, submit, deadlineMs, opts) => ep().followServiceGoal(endpoint, submit, deadlineMs, opts),
         serviceRailCaller: () => ep().serviceRailCaller(),
         tap: (handler, subject) => ep().tap(handler, { subject }),
+        listEndpoints: (input) => ep().listEndpoints(input),
+        describeService: (endpoint, opts) => ep().describeService(endpoint, opts),
       },
     };
   }
@@ -337,4 +343,5 @@ const ASYNC_MEMBERS = new Set([
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
   "read.deliveryLeaseHolder", "read.chatFrontier", "read.recallChannel",
   "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
+  "call.listEndpoints", "call.describeService",
 ]);

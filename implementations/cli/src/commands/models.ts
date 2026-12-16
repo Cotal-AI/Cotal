@@ -24,8 +24,9 @@ export function modelsComplete(argv: string[]): CompletionResult {
 
 /** What `cotal models` read: each connector's catalog exactly as the manager returned it. A
  *  connector that exposes no catalog says so (`supported: false`, with the reason in `unavailable`
- *  when it implements a catalog this install cannot list); one whose catalog could not be
- *  read, or that the manager could not load, carries its `error` and makes the read partial. */
+ *  when it implements a catalog this install cannot list, or its application's programs are not on
+ *  the manager's PATH); one whose catalog could not be read, or that the manager could not load,
+ *  carries its `error` and makes the read partial. */
 export interface ModelsResult {
   readonly space: string;
   readonly requestedManagerInstanceId: string | null;
@@ -103,13 +104,23 @@ function modelsView(result: ModelsResult, read: string, refresh: string, default
       ...(notAsked.length ? [{ text: `This space has ${notAsked.length + 1} live managers, and only the answering one was asked.`, tone: "hint" } as const] : []),
     ] }] },
     // A manager lists a row for every application its install names, so an empty list means it has none.
-    ...(result.items.length ? result.items.map(catalogSection) : [{ title: "Models", blocks: [{ kind: "lines" as const, lines: ["No model catalogs were returned: the answering manager has no agent application installed."] }] }]),
+    ...(result.items.length ? [...result.items.map(catalogSection), ...noCatalogSection(result.items)] : [{ title: "Models", blocks: [{ kind: "lines" as const, lines: ["No model catalogs were returned: the answering manager has no agent application installed."] }] }]),
     { title: "Next", blocks: [{ kind: "commands", items: [
       ...(result.space && token(result.space) ? notAsked.filter(token).map((id) => ({ command: `${read} --on ${id}`, description: "Ask a manager this read did not ask" })) : []),
       { command: `${refresh} --on ${selected}`, description: "Refresh one application's catalog on the selected manager" },
       { command: defaults, description: "See your launch defaults" },
     ] }] },
   ] };
+}
+
+/** One closing sentence when no application listed a catalog and none failed, so the rows' reasons
+ *  are not the only thing the person sees. */
+function noCatalogSection(items: readonly ConnectorModelCatalog[]): Section[] {
+  if (!items.every((row) => !row.supported && !row.error)) return [];
+  const text = items.length === 1
+    ? `The only application this manager knows, ${items[0]!.agent}, listed no model catalog. Its reason is shown above.`
+    : `None of the ${items.length} applications this manager knows listed a model catalog: ${items.map((row) => row.agent).join(", ")}. The reason for each is shown above.`;
+  return [{ blocks: [{ kind: "lines", lines: [text] }] }];
 }
 
 function catalogSection(row: ConnectorModelCatalog): Section {

@@ -51,18 +51,110 @@ mod disabled_tests {
     }
 }
 
+/// The update result as the window receives it. A record taken when the process opened, with no setup holding
+/// the mutex then, is a start-up outcome. Otherwise the result is owed: while a setup holds the mutex the window
+/// is told so, while the check cannot tell it is told that (never completion), and once no setup holds it the
+/// record is taken once, as a late outcome. An outcome is kept and handed out unchanged to every ask in this
+/// process until a new install starts; a setup that holds the mutex again ends it, and that setup's end is a new
+/// attempt. Nothing here records whether a window showed an outcome: only the window knows that.
+#[cfg(any(test, all(cotal_updater, not(target_os = "linux"))))]
+pub(crate) mod delivery {
+    use crate::setup_state::SetupMutex;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Taken { Startup, Late }
+
+    /// What one take of the record found.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Found<R> { Record(R), Nothing, Unreadable }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Outcome<R> { pub attempt: String, pub taken: Taken, pub found: Found<R> }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Answer<R> { Held, Unknown, Outcome(Outcome<R>) }
+
+    enum State<R> { Owed, Kept(Outcome<R>) }
+
+    /// Held under one lock with the take and with every clear of the record on disk, so neither can act on a
+    /// state the other has already changed.
+    pub struct Delivery<R> { nonce: String, attempts: u64, state: State<R> }
+
+    impl<R: Clone> Delivery<R> {
+        /// The process opens. `found` is the start-up take when no setup held the mutex, `None` when it is owed.
+        pub fn open(nonce: String, found: Option<Found<R>>) -> Self {
+            let mut delivery = Self { nonce, attempts: 0, state: State::Owed };
+            if let Some(found) = found {
+                let outcome = delivery.outcome(Taken::Startup, found);
+                delivery.state = State::Kept(outcome);
+            }
+            delivery
+        }
+        fn outcome(&mut self, taken: Taken, found: Found<R>) -> Outcome<R> {
+            self.attempts += 1;
+            Outcome { attempt: format!("{}-{}", self.nonce, self.attempts), taken, found }
+        }
+        /// One ask from a window. Only an absent mutex while the result is owed reads the disk, and then once.
+        pub fn ask(&mut self, mutex: SetupMutex, take: impl FnOnce() -> Found<R>) -> Answer<R> {
+            if mutex == SetupMutex::Held { self.state = State::Owed; return Answer::Held; }
+            if let State::Kept(outcome) = &self.state { return Answer::Outcome(outcome.clone()); }
+            if mutex == SetupMutex::Unknown { return Answer::Unknown; }
+            let found = take();
+            let outcome = self.outcome(Taken::Late, found);
+            self.state = State::Kept(outcome.clone());
+            Answer::Outcome(outcome)
+        }
+        /// Whether the record on disk is still owed to a window, so no clear may touch it.
+        pub fn owed(&self) -> bool { matches!(self.state, State::Owed) }
+        /// Clears the record on disk only when it is not owed.
+        pub fn clear_unless_owed(&self, clear: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+            if self.owed() { Ok(()) } else { clear() }
+        }
+        /// A new install starts: the kept outcome belonged to an attempt that is over, so it is replaced by a new
+        /// attempt with nothing to report, and the record the install writes is not owed to a window.
+        pub fn install_started(&mut self) {
+            if !self.owed() {
+                let outcome = self.outcome(Taken::Late, Found::Nothing);
+                self.state = State::Kept(outcome);
+            }
+        }
+    }
+
+    impl<R: serde::Serialize> Answer<R> {
+        /// `{ "deferred": "held" | "unknown" }` or `{ "attempt", "taken": "startup" | "late", "result": receipt |
+        /// null | { "unreadable": true } }`.
+        pub fn to_json(&self) -> serde_json::Value {
+            match self {
+                Answer::Held => serde_json::json!({ "deferred": "held" }),
+                Answer::Unknown => serde_json::json!({ "deferred": "unknown" }),
+                Answer::Outcome(outcome) => serde_json::json!({
+                    "attempt": outcome.attempt,
+                    "taken": match outcome.taken { Taken::Startup => "startup", Taken::Late => "late" },
+                    "result": match &outcome.found {
+                        Found::Record(record) => serde_json::to_value(record).unwrap_or(serde_json::Value::Null),
+                        Found::Nothing => serde_json::Value::Null,
+                        Found::Unreadable => serde_json::json!({ "unreadable": true }),
+                    },
+                }),
+            }
+        }
+    }
+}
+
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 mod configured {
     use super::UpdateView;
     use crate::update_view::{Cache, UpdateReasonCode};
     use crate::update_check_time::{cached_success, last_success};
-    use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
+    use crate::{app_activity::Activity, read_limit::limited, request_slots::{begin_automatic, Begin, RequestSlots}, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
     use tokio::sync::Mutex as AsyncMutex;
 
     use super::ENDPOINT;
+    use super::delivery::{Delivery, Found};
+    use crate::setup_state::SetupMutex;
     const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
 
     fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
@@ -74,6 +166,8 @@ mod configured {
     struct Watch { target: String, until: Option<u64> }
     pub struct Updates {
         gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>, watch: Mutex<Option<Watch>>, service: Mutex<Option<ServiceRecord>>,
+        /// The result as windows receive it; `receipt` above stays the start-up take that `reopen` reads.
+        delivery: Mutex<Delivery<Receipt>>,
         #[cfg(all(windows, feature = "updater-e2e"))]
         receipt_reads: std::sync::atomic::AtomicU64,
     }
@@ -82,6 +176,7 @@ mod configured {
             Self { gate: AsyncMutex::new(()), pending: Mutex::new(Pending {
                 view: UpdateView { phase: "idle", reason: None, ..UpdateView::disabled() }, update: None, bytes: None,
             }), receipt: Mutex::new(None), watch: Mutex::new(None), service: Mutex::new(None),
+                delivery: Mutex::new(Delivery::open(nonce(), None)),
                 #[cfg(all(windows, feature = "updater-e2e"))]
                 receipt_reads: std::sync::atomic::AtomicU64::new(0),
             }
@@ -137,10 +232,29 @@ mod configured {
             if let Ok(mut pending) = state.pending.lock() { pending.view.move_required = Some(true); }
         }
         // A window opened while setup still runs must not read the update result: setup has not written it
-        // yet, so it would be recorded as failed. The receipt stays for the app setup opens when it ends.
-        let setup_running = crate::setup_state::running();
-        let saved = if setup_running { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
-        let saved = match saved {
+        // yet, so it would be recorded as failed. The record stays owed to the window, which asks for it once no
+        // setup holds the mutex. A check that cannot tell is not the end of a setup either.
+        let mutex = crate::setup_state::mutex_state();
+        let setup_running = mutex != SetupMutex::Absent;
+        let saved = if setup_running { None } else { take_record(app, &state) };
+        // Where the service is started by the updater itself and no setup records the outcome, the start-up
+        // waits for it to answer. Windows setup writes its own record (code 23) into the receipt.
+        #[cfg(not(target_os = "windows"))]
+        if let Some(Ok(receipt)) = &saved {
+            if receipt.phase == "installed" && receipt.target == app.package_info().version.to_string() {
+                *state.watch.lock().expect("new update watch mutex") = Some(Watch { target: receipt.target.clone(), until: receipt.handover_until });
+            }
+        }
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        receipt_observation(app, &format!("startup mutexFound={setup_running} recordPresent={}", matches!(&saved, Some(Ok(_)))));
+        *state.delivery.lock().expect("new update delivery mutex") = Delivery::open(nonce(), (!setup_running).then(|| found(&saved)));
+        *state.receipt.lock().expect("new update receipt mutex") = saved;
+        state
+    }
+    /// Takes the record from disk once and reconciles it with the setup result, as the start-up take always has.
+    fn take_record(app: &AppHandle, state: &Updates) -> Option<Result<Receipt, String>> {
+        let saved = receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path));
+        match saved {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
                 let receipt = {
@@ -172,23 +286,30 @@ mod configured {
                     }
                     receipt
                 };
-                Some(Ok(receipt))
+                // Where no setup records the outcome, the app itself can stop between "installing" and the result.
+                #[cfg(not(target_os = "windows"))]
+                let receipt = crate::update_receipt::finish_unrecorded(receipt, &app.package_info().version.to_string());
+                #[cfg(target_os = "windows")]
+                let receipt = Some(receipt);
+                #[cfg(not(target_os = "windows"))]
+                let _ = state;
+                receipt.map(Ok)
             }
             Ok(None) => None,
             Err(reason) => Some(Err(reason)),
-        };
-        // Where the service is started by the updater itself and no setup records the outcome, the start-up
-        // waits for it to answer. Windows setup writes its own record (code 23) into the receipt.
-        #[cfg(not(target_os = "windows"))]
-        if let Some(Ok(receipt)) = &saved {
-            if receipt.phase == "installed" && receipt.target == app.package_info().version.to_string() {
-                *state.watch.lock().expect("new update watch mutex") = Some(Watch { target: receipt.target.clone(), until: receipt.handover_until });
-            }
         }
-        #[cfg(all(windows, feature = "updater-e2e"))]
-        receipt_observation(app, &format!("startup mutexFound={setup_running} recordPresent={}", matches!(&saved, Some(Ok(_)))));
-        *state.receipt.lock().expect("new update receipt mutex") = saved;
-        state
+    }
+    /// What one take found, as a window receives it.
+    fn found(saved: &Option<Result<Receipt, String>>) -> Found<Receipt> {
+        match saved {
+            Some(Ok(receipt)) => Found::Record(receipt.clone()),
+            Some(Err(_)) => Found::Unreadable,
+            None => Found::Nothing,
+        }
+    }
+    /// Names this process's attempts, so a later process never repeats one.
+    fn nonce() -> String {
+        format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())
     }
     fn save(app: &AppHandle, state: &Updates) -> Result<(), String> {
         let cache = with_pending(state, |pending| Cache::from_view(&pending.view, pending.update.as_ref().map(|update| update.raw_json.clone())))?;
@@ -248,7 +369,8 @@ mod configured {
             }
         })?;
         if with_pending(state, |pending| pending.view.phase == "current")? {
-            clear_failed_receipt(&app)?;
+            // A record still owed to a window is not this check's to clear; the take and this clear share one lock.
+            state.delivery.lock().map_err(|_| "Desktop update result is unavailable.")?.clear_unless_owed(|| clear_failed_receipt(&app))?;
             *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
         }
         if let Err(reason) = save(&app, &state) {
@@ -313,36 +435,29 @@ mod configured {
         Ok(state.service.lock().map_err(|_| "The update record is unavailable.")?.clone())
     }
     fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
-    /// One status read through the app's own request path, and what it showed.
-    async fn read_status(app: &AppHandle, target: &str, wait_for_slot: bool) -> Seen {
+    /// One status read through the app's own request path, and what it showed. It waits for a slot like any other request,
+    /// outside its five seconds and outside the handover deadline; the five seconds start once it has one.
+    async fn read_status(app: &AppHandle, target: &str) -> Seen {
         let slots = app.state::<RequestSlots>();
-        let sent = if wait_for_slot {
-            tokio::time::timeout(Duration::from_secs(30), crate::app::run_request_waiting(app, &slots, DesktopRequest::Status {})).await
-        } else {
-            tokio::time::timeout(Duration::from_secs(5), crate::app::run_request(app, &slots, DesktopRequest::Status {}, None)).await
-        };
-        match sent {
-            Err(_) => Seen::Silent,
-            Ok(Err(reason)) if reason == crate::app::SLOTS_BUSY => Seen::SlotBusy,
-            Ok(Err(_)) => Seen::Silent,
+        let Ok(_permit) = slots.take(&DesktopRequest::Status {}).await else { return Seen::Silent };
+        match tokio::time::timeout(Duration::from_secs(5), crate::app::run_held(app, DesktopRequest::Status {}, None, None)).await {
             Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
-            Ok(Ok(_)) => Seen::Silent,
+            _ => Seen::Silent,
         }
     }
     /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
-    /// guard uses, whatever a single read does. At it, a service that never answered is recorded as started but not confirmed.
-    /// A refusal for lack of a request slot is not an unanswered read. One read at a time, a pause between, so the
-    /// window's own requests always find a slot.
+    /// guard uses once the read that holds a slot has finished; a read that waits for a slot counts from when it gets one, so
+    /// with every slot held a "did not answer" record is written late, and it is still true. At the deadline, a service that
+    /// never answered is recorded as started but not confirmed.
+    /// One read at a time, a pause between, so the window's own requests always find a slot.
     pub fn watch_service(app: AppHandle) {
         let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
         tauri::async_runtime::spawn(async move {
-            let mut waited_for_slot = false;
             loop {
-                let seen = read_status(&app, &target, waited_for_slot).await;
-                match after_read(seen, now_ms(), until, waited_for_slot) {
+                let seen = read_status(&app, &target).await;
+                match after_read(seen, now_ms(), until) {
                     Step::Done => return,
                     Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
-                    Step::ReadForSlot => waited_for_slot = true,
                     Step::Record => {
                         let record = not_confirmed(&target);
                         if let Ok(mut held) = app.state::<Updates>().service.lock() { *held = Some(record.clone()); }
@@ -364,14 +479,17 @@ mod configured {
             }
         }
     }
-    pub fn receipt(_app: &AppHandle, state: &Updates) -> Result<Option<Receipt>, String> {
-        let result = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.take().transpose();
+    /// One ask from a window: `{ "deferred": "held" | "unknown" }`, or the kept outcome. Only the first ask that
+    /// finds no setup holding the mutex reads the disk.
+    pub fn receipt(app: &AppHandle, state: &Updates) -> Result<serde_json::Value, String> {
+        let mut delivery = state.delivery.lock().map_err(|_| "Desktop update result is unavailable.")?;
+        let answer = delivery.ask(crate::setup_state::mutex_state(), || found(&take_record(app, state)));
         #[cfg(all(windows, feature = "updater-e2e"))]
         {
             let count = state.receipt_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            receipt_observation(_app, &format!("pageLoad count={count} recordPresent={}", matches!(&result, Ok(Some(_)))));
+            receipt_observation(app, &format!("pageLoad count={count} recordPresent={}", matches!(&answer, super::delivery::Answer::Outcome(super::delivery::Outcome { found: Found::Record(_), .. }))));
         }
-        result
+        Ok(answer.to_json())
     }
     #[cfg(target_os = "windows")]
     fn read_setup_result() -> Result<Option<serde_json::Value>, String> {
@@ -398,10 +516,17 @@ mod configured {
     #[cfg(target_os = "windows")]
     const ALLOW_AUTOMATIC_RETAINED_HANDOFF: bool = false;
 
+    /// The slot an automatic update check needs for its reads, taken without waiting. `None`: every slot is taken, the check
+    /// skips this round and the next scheduled one runs as usual.
+    fn automatic_slot(app: &AppHandle) -> Result<Option<crate::request_slots::Hold>, String> {
+        app.state::<RequestSlots>().try_take(&automatic_request()).map_err(|error| error.to_string())
+    }
+    fn automatic_request() -> DesktopRequest { DesktopRequest::UpdatePolicy { auto: None, notify: None } }
+
+    /// Reads the agent inventory under the slot the caller holds.
     #[cfg(target_os = "windows")]
     async fn windows_active_agents(app: &AppHandle) -> Result<Option<crate::update_receipt::AgentInventoryWait>, String> {
-        let slots = app.state::<RequestSlots>();
-        let frame = crate::app::run_request(app, &slots, DesktopRequest::Status {}, None).await?;
+        let frame = crate::app::run_held(app, DesktopRequest::Status {}, None, None).await?;
         // Stock status alone is not retained admission. Until the native preflight is
         // available, this switch cannot authorize skipping the existing check.
         #[cfg(target_os = "windows")]
@@ -424,9 +549,9 @@ mod configured {
         crate::update_receipt::clear_failed(&receipt_path(app)?)
     }
 
+    /// Reads the automatic update preference under the slot the caller holds.
     async fn automatic(app: &AppHandle) -> Result<bool, String> {
-        let slots = app.state::<RequestSlots>();
-        let frame = crate::app::run_request(app, &slots, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None).await?;
+        let frame = crate::app::run_held(app, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None, None).await?;
         if frame["ok"].as_bool() != Some(true) { return Err("The automatic update preference could not be read.".into()); }
         frame["result"]["auto"].as_bool().ok_or_else(|| "The automatic update preference is unavailable.".into())
     }
@@ -506,10 +631,18 @@ mod configured {
     }
 
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
-        let _gate = match state.gate.try_lock() {
-            Ok(guard) => guard,
-            Err(_) if !explicit => return with_pending(state, |pending| pending.view.clone()),
-            Err(_) => return waiting(&app, state, "A desktop update check or download is already running."),
+        // An automatic apply finds out before it takes the gate whether it may read at all, so a skipped round never holds the
+        // gate against a check the person starts. The slot is held for the reads only, not for the download.
+        let (slot, _gate) = if explicit {
+            match state.gate.try_lock() {
+                Ok(guard) => (None, guard),
+                Err(_) => return waiting(&app, state, "A desktop update check or download is already running."),
+            }
+        } else {
+            match begin_automatic(&app.state::<RequestSlots>(), &automatic_request(), &state.gate).map_err(|error| error.to_string())? {
+                Begin::Go { _slot, _gate } => (Some(_slot), _gate),
+                Begin::Skip | Begin::GateBusy => return with_pending(state, |pending| pending.view.clone()),
+            }
         };
         #[cfg(target_os = "windows")]
         with_pending(state, |pending| {
@@ -521,15 +654,22 @@ mod configured {
         if !explicit && !unprivileged_replacement(&app)? {
             return waiting(&app, state, "This app needs administrator permission to update. Update from Settings or use the installer.");
         }
-        if !explicit && !automatic(&app).await? { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+        if !explicit {
+            let enabled = limited(automatic(&app)).await
+                .ok_or("The automatic update preference did not answer within five seconds. No app files were changed.")??;
+            if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+        }
         #[cfg(target_os = "windows")]
         if !explicit {
-            if let Some(reason) = windows_active_agents(&app).await? {
+            let reason = limited(windows_active_agents(&app)).await
+                .ok_or("The background service status did not answer within five seconds. No app files were changed.")??;
+            if let Some(reason) = reason {
                 return waiting_for_agents(&app, state, reason);
             }
         }
+        drop(slot);
         let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
-        if recovery_reason.is_none() { clear_failed_receipt(&app)?; }
+        if recovery_reason.is_none() { state.delivery.lock().map_err(|_| "Desktop update result is unavailable.")?.clear_unless_owed(|| clear_failed_receipt(&app))?; }
         *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
         if !with_pending(state, |pending| pending.bytes.is_some())? {
             // No replacement admission during network activity: Open, app operations and Quit still work.
@@ -571,22 +711,31 @@ mod configured {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if !explicit && windows(&app, false).await? { return publish(&app, state); }
+            let reads = if explicit { None } else {
+                match automatic_slot(&app)? {
+                    Some(slot) => Some(slot),
+                    None => return publish(&app, state),
+                }
+            };
             if !explicit {
-                let enabled = tokio::time::timeout(Duration::from_secs(5), automatic(&app)).await
-                    .map_err(|_| "The automatic update preference did not answer within five seconds. No app files were changed.".to_string())??;
+                let enabled = limited(automatic(&app)).await
+                    .ok_or("The automatic update preference did not answer within five seconds. No app files were changed.")??;
                 if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
             }
             #[cfg(target_os = "windows")]
             if !explicit {
-                let reason = tokio::time::timeout(Duration::from_secs(5), windows_active_agents(&app)).await
-                    .map_err(|_| {
+                let reason = match limited(windows_active_agents(&app)).await {
+                    Some(reason) => reason?,
+                    None => {
                         reason_code = Some(UpdateReasonCode::StatusTimeout);
-                        "The background service status did not answer within five seconds. No app files were changed.".to_string()
-                    })??;
+                        return Err("The background service status did not answer within five seconds. No app files were changed.".into());
+                    }
+                };
                 if let Some(reason) = reason {
                     return waiting_for_agents(&app, state, reason);
                 }
             }
+            drop(reads);
             crate::native_presence::updater_location(&app, explicit)?;
             if !explicit && !unprivileged_replacement(&app)? {
                 return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
@@ -626,7 +775,12 @@ mod configured {
                 clear_setup_result();
                 update.restart_after_install(!quit)
             };
-            write_receipt(&app, &receipt)?;
+            {
+                // A new install starts: the outcome a window was offered belonged to an attempt that is over.
+                let mut delivery = state.delivery.lock().map_err(|_| "Desktop update result is unavailable.")?;
+                write_receipt(&app, &receipt)?;
+                delivery.install_started();
+            }
             with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; pending.view.reason_code = None; })?;
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
@@ -696,6 +850,161 @@ pub fn app_update_service_record(state: tauri::State<'_, configured::Updates>) -
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
-pub fn app_update_receipt(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::Receipt>, String> {
+pub fn app_update_receipt(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>) -> Result<serde_json::Value, String> {
     configured::receipt(&app, &state)
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::delivery::{Answer, Delivery, Found, Outcome, Taken};
+    use crate::setup_state::SetupMutex::{Absent, Held, Unknown};
+    use crate::update_receipt::{self, Receipt};
+    use std::{cell::Cell, fs, path::{Path, PathBuf}};
+
+    fn receipt(phase: &str, reason: Option<&str>) -> Receipt {
+        Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: phase.into(), reopen: true, relaunch_pending: true,
+            reason: reason.map(str::to_string), code: None, outcome: None, blocking: None, continuity: None, handover_until: None }
+    }
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("cotal-delivery-{name}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        root.join("desktop-apply.json")
+    }
+    fn take(path: &Path) -> Found<Receipt> {
+        match update_receipt::take_session(path) {
+            Ok(Some(receipt)) => Found::Record(receipt),
+            Ok(None) => Found::Nothing,
+            Err(_) => Found::Unreadable,
+        }
+    }
+    /// Answers compare by what the window receives. `handoverUntil` is set from the file's time at the take, so it is
+    /// left out where two files are compared.
+    fn found_json(answer: &Answer<Receipt>) -> serde_json::Value {
+        let mut result = answer.to_json()["result"].clone();
+        if let Some(object) = result.as_object_mut() { object.remove("handoverUntil"); }
+        result
+    }
+    fn json(answer: &Answer<Receipt>) -> serde_json::Value { answer.to_json() }
+
+    #[test]
+    fn a_start_up_outcome_is_kept_and_replayed_without_reading_the_disk_again() {
+        let mut delivery = Delivery::open("p".into(), Some(Found::Record(receipt("installed", None))));
+        let reads = Cell::new(0);
+        let first = delivery.ask(Absent, || { reads.set(reads.get() + 1); Found::Nothing });
+        let second = delivery.ask(Absent, || { reads.set(reads.get() + 1); Found::Nothing });
+        assert_eq!(reads.get(), 0, "a repeated ask reads nothing");
+        assert_eq!(json(&first), json(&second));
+        assert_eq!(first.to_json()["taken"], "startup");
+        assert_eq!(first.to_json()["attempt"], second.to_json()["attempt"]);
+    }
+
+    #[test]
+    fn an_owed_result_is_held_or_unknown_until_no_setup_holds_the_mutex_then_taken_once_as_late() {
+        let mut delivery: Delivery<Receipt> = Delivery::open("p".into(), None);
+        let reads = Cell::new(0);
+        let mut ask = |mutex| delivery.ask(mutex, || { reads.set(reads.get() + 1); Found::Record(receipt("installed", None)) });
+        assert_eq!(ask(Held).to_json(), serde_json::json!({ "deferred": "held" }));
+        assert_eq!(ask(Unknown).to_json(), serde_json::json!({ "deferred": "unknown" }), "unknown is never completion");
+        assert_eq!(reads.get(), 0, "nothing is taken while held or unknown");
+        let late = ask(Absent);
+        assert_eq!(late.to_json()["taken"], "late");
+        assert_eq!(json(&ask(Absent)), json(&late), "the same outcome, unchanged");
+        assert_eq!(json(&ask(Unknown)), json(&late), "an unknown check after the take keeps the outcome");
+        assert_eq!(reads.get(), 1, "taken once");
+    }
+
+    #[test]
+    fn a_later_setup_ends_a_start_up_outcome_and_its_end_is_a_new_late_attempt() {
+        let mut delivery = Delivery::open("p".into(), Some(Found::Record(receipt("installed", None))));
+        let startup = delivery.ask(Absent, || Found::Nothing);
+        assert_eq!(json(&delivery.ask(Held, || Found::Nothing)), serde_json::json!({ "deferred": "held" }), "a start-up outcome does not mask a later setup");
+        assert!(delivery.owed());
+        let later = delivery.ask(Absent, || Found::Record(receipt("failed", Some("Setup code 25: stopped partway"))));
+        let (Answer::Outcome(Outcome { attempt: a, .. }), Answer::Outcome(Outcome { attempt: b, taken, .. })) = (&startup, &later) else { panic!("outcomes") };
+        assert_ne!(a, b, "a new attempt");
+        assert_eq!(*taken, Taken::Late);
+    }
+
+    #[test]
+    fn an_identical_record_from_a_later_setup_is_a_new_attempt() {
+        let mut delivery: Delivery<Receipt> = Delivery::open("p".into(), None);
+        let first = delivery.ask(Absent, || Found::Record(receipt("installed", None)));
+        delivery.ask(Held, || Found::Nothing);
+        let second = delivery.ask(Absent, || Found::Record(receipt("installed", None)));
+        assert_eq!(found_json(&first), found_json(&second));
+        assert_ne!(first.to_json()["attempt"], second.to_json()["attempt"]);
+    }
+
+    #[test]
+    fn an_unreadable_record_is_a_final_typed_answer() {
+        let mut delivery: Delivery<Receipt> = Delivery::open("p".into(), None);
+        let answer = delivery.ask(Absent, || Found::Unreadable);
+        assert_eq!(found_json(&answer), serde_json::json!({ "unreadable": true }));
+        assert_eq!(answer.to_json()["taken"], "late");
+    }
+
+    /// The interleaving the desktop review reproduced on 0.206.0: after a setup ends and before the first ask takes
+    /// the record, a check that reads current or a declined apply runs the failed-record clear. Each record kind must
+    /// reach the window as it would with no clear between. Both clears go through the same `clear_unless_owed`.
+    #[test]
+    fn a_clear_between_the_end_of_setup_and_the_first_take_leaves_the_record_owed_to_the_window() {
+        let cases: Vec<(&str, Option<Receipt>, Option<&[u8]>)> = vec![
+            ("failed, not 25", Some(receipt("failed", Some("Setup code 21: Close programs."))), None),
+            ("25", Some(receipt("failed", Some("Setup code 25: Setup stopped partway."))), None),
+            ("installed", Some(receipt("installed", None)), None),
+            ("installing", Some(receipt("installing", None)), None),
+            ("none", None, None),
+            ("malformed", None, Some(b"{ not json")),
+        ];
+        for (label, record, raw) in cases {
+            for clear in ["a check that reads current", "a declined apply"] {
+                let without = scratch("without");
+                let with = scratch("with");
+                for path in [&without, &with] {
+                    if let Some(record) = &record { update_receipt::write(path, record).unwrap(); }
+                    if let Some(raw) = raw { fs::write(path, raw).unwrap(); }
+                }
+                let mut quiet: Delivery<Receipt> = Delivery::open("p".into(), None);
+                let mut cleared: Delivery<Receipt> = Delivery::open("p".into(), None);
+                // The setup has ended; the clear runs before any window asks.
+                cleared.clear_unless_owed(|| update_receipt::clear_failed(&with)).unwrap();
+                let expected = quiet.ask(Absent, || take(&without));
+                let actual = cleared.ask(Absent, || take(&with));
+                assert_eq!(found_json(&actual), found_json(&expected), "{label}, {clear}");
+                assert_eq!(actual.to_json()["taken"], "late", "{label}, {clear}");
+                for path in [without, with] { let _ = fs::remove_dir_all(path.parent().unwrap()); }
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_after_the_outcome_is_kept_runs_as_before() {
+        let path = scratch("after");
+        update_receipt::write(&path, &receipt("failed", Some("Setup code 21: Close programs."))).unwrap();
+        let mut delivery: Delivery<Receipt> = Delivery::open("p".into(), Some(Found::Nothing));
+        assert!(!delivery.owed());
+        let cleared = Cell::new(false);
+        delivery.clear_unless_owed(|| { cleared.set(true); update_receipt::clear_failed(&path) }).unwrap();
+        assert!(cleared.get(), "a record nobody is owed is cleared as today");
+        assert!(!path.exists());
+        let _ = delivery.ask(Absent, || Found::Nothing);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_new_install_ends_the_kept_outcome_with_a_new_attempt_that_reports_nothing() {
+        let mut delivery = Delivery::open("p".into(), Some(Found::Record(receipt("failed", Some("Setup code 25: stopped partway")))));
+        let before = delivery.ask(Absent, || Found::Nothing);
+        delivery.install_started();
+        let after = delivery.ask(Absent, || panic!("an install does not make the result owed"));
+        assert_ne!(before.to_json()["attempt"], after.to_json()["attempt"]);
+        assert_eq!(found_json(&after), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn attempts_of_two_processes_never_share_a_name() {
+        let mut one: Delivery<Receipt> = Delivery::open("one".into(), Some(Found::Nothing));
+        let mut two: Delivery<Receipt> = Delivery::open("two".into(), Some(Found::Nothing));
+        assert_ne!(one.ask(Absent, || Found::Nothing).to_json()["attempt"], two.ask(Absent, || Found::Nothing).to_json()["attempt"]);
+    }
 }

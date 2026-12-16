@@ -7,6 +7,7 @@ import { build } from "vite";
 import type { AppUpdate, AppUpdateReceipt } from "../src/app-update";
 import type { UpdateStatus } from "../src/updates";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
+import { MAX_MANAGER_MAX_AGENTS as MAX_HELD_AGENTS } from "../../packages/workspace/src/manager-seat-limit.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 test("Desktop explains why it cannot adopt the terminal command yet", async () => {
@@ -58,7 +59,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -83,12 +84,32 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
     return () => { applyWait = undefined; release(); };
   };
   let installed = options.installed ?? false, stopped = false, stoppedByYou = false;
-  let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
+  // setup: the native side of a Windows setup the window may open during. While the handover phase is
+  // "running" every bridge request is refused as setup running; from "ready" the bridge answers. While the
+  // setup mutex is held, or cannot be told apart from held, the update result is deferred, which is not the
+  // same as no result; once the mutex is gone it is taken once, atomically, and never again.
+  // The native contract the window is held to. A record taken at process open, because no setup mutex existed then,
+  // is delivered as today: the bare result, once. Any other take is late: while the mutex is held the answer is
+  // { deferred: "held" }, while its check cannot answer { deferred: "unknown" } (never completion), and once it is
+  // absent the record is taken once and the outcome { attempt, taken: "late", result } is kept and redelivered,
+  // unchanged, to every ask in the same app process (a reload of the window included) until a new install starts.
+  // A setup that holds the mutex again drops it; that setup's end is a new attempt.
+  // taken: takes of a record from disk; delivered: answers that reached the window; after: asks after one reached it;
+  // failed: asks that rejected.
+  const startupTake = options.setup?.mutex === "released" && !options.setupEndsAtFirstRead && !options.retainedOutcome;
+  let attempts = options.retainedOutcome ? 1 : 0;
+  // The native side's own kept outcome, with its own attempt name: a reload asks the same app process.
+  let retained: { attempt: string; taken: "startup" | "late"; result: unknown } | undefined = options.retainedOutcome
+    ? { attempt: options.retainedOutcome.attempt ?? "attempt-1", taken: options.retainedOutcome.taken ?? "late", result: options.retainedOutcome.result } : undefined;
+  let failuresLeft = options.deliveryFailures?.count ?? 0, startupSuperseded = false;
+  const receiptReads = { deferred: 0, held: 0, unknown: 0, taken: options.retainedOutcome ? 1 : 0, delivered: 0, after: 0, failed: 0, loaded: 0, serviceRecord: 0 };
+  let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined, releaseResultRead: (() => void) | undefined;
   let releaseOwnership: (() => void) | undefined;
   let holdManualCheck = false;
   let releaseManualCheck: (() => void) | undefined;
   let holdAutomaticCheck = false;
   let releaseAutomaticCheck: (() => void) | undefined;
+  let releasePolicy: (() => void) | undefined;
   let closeWatch: ((frame: Frame) => void) | undefined;
   let pushWatchStatus: (() => void) | undefined;
   const manager = { space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] };
@@ -97,7 +118,26 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   let clock: (() => void) | undefined;
   let now = Date.now();
   win.Date.now = () => now;
-  win.setTimeout = (fn: () => Promise<void>) => { tick = fn; return 1; }; win.clearTimeout = () => {};
+  // The setup cells keep the poll captured but let the window's short waits (250 ms and the like) run, so a wait
+  // loop in an action does not take the poll's place and never return.
+  // The setup cells run short waits (250 ms and the like) at once, and keep every longer timer by id with its due
+  // time, cancellable, so a quiet tick runs whatever is due, the poll among them, as a clock would. Other cells keep
+  // the single captured poll they were written against.
+  const timers = new Map<number, { fn: () => unknown; due: number; delay: number }>();
+  let nextTimer = 10;
+  win.setTimeout = (fn: () => Promise<void>, delay?: number) => {
+    if (options.setup && (delay ?? 0) < 1000) { realTimeout(() => void fn(), 0); return 3; }
+    if (!options.setup) { tick = fn; return 1; }
+    const id = ++nextTimer;
+    timers.set(id, { fn, due: now + (delay ?? 0), delay: delay ?? 0 });
+    return id;
+  };
+  win.clearTimeout = (id?: number) => { if (options.setup && id !== undefined) timers.delete(id); };
+  // Runs every timer due by the clock, in due order; a timer armed while they run waits for its own time.
+  const runDue = async () => {
+    const due = [...timers.entries()].filter(([, timer]) => timer.due <= now).sort((x, y) => x[1].due - y[1].due);
+    for (const [id, timer] of due) { if (!timers.has(id)) continue; timers.delete(id); await timer.fn(); }
+  };
   win.setInterval = (fn: () => void) => { clock = fn; return 2; }; win.clearInterval = () => { clock = undefined; };
   let copied = "";
   Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { if (options.copyFailure) throw new Error("Clipboard unavailable"); copied = value; } } });
@@ -115,6 +155,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (cmd === "prepare_command_line") return options.commandLineUnavailable ? "tcsh" : null;
       if (cmd === "take_command_line_note") return options.takeCommandLineNote?.() ?? false;
       if (cmd === "set_connection_state") return;
+      if (cmd === "app_platform" && options.platform) return options.platform;
       nativeCalls.push(cmd);
       if (cmd === "app_update_check") {
         checkArgs.push({ manual: args.manual });
@@ -124,10 +165,55 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         if (!args.manual && holdAutomaticCheck) await new Promise<void>(resolve => { releaseAutomaticCheck = resolve; });
         return options.appUpdate ?? { phase: "unconfigured" };
       }
-      if (cmd === "app_update_receipt") return options.appReceipt;
-      if (cmd === "app_update_service_record") return options.serviceRecord ?? null;
+      if (cmd === "app_update_receipt") {
+        if (!options.setup) return options.appReceipt;
+        // A cell can hold one read open, to see what the window shows while it waits for the answer.
+        if (options.holdResultRead) { options.holdResultRead = false; await new Promise<void>(resolve => { releaseResultRead = resolve; }); }
+        // An older result the app took at start-up, before it saw this setup's mutex.
+        if (options.loadedReceipt) {
+          const loaded = options.loadedReceipt; options.loadedReceipt = undefined; receiptReads.loaded++;
+          return options.legacyStartup ? loaded : { attempt: "attempt-0", taken: "startup", result: loaded };
+        }
+        // Setup ends between the refused about and the window's first request for the result.
+        if (options.setupEndsAtFirstRead) { const after = options.setupEndsAtFirstRead; options.setupEndsAtFirstRead = undefined; moveSetup({ phase: "ended", mutex: "released" }, after as Partial<typeof options>); }
+        // A record taken at process open: today's app hands it over bare (legacyStartup, the controls of today's
+        // reader); under the agreed contract it is { attempt, taken: "startup", result }, retained like a late one.
+        if (startupTake && options.setup.mutex === "released" && !startupSuperseded) {
+          if (options.legacyStartup) {
+            if (receiptReads.taken > 0) { receiptReads.after++; return null; }
+            receiptReads.taken++; receiptReads.delivered++;
+            return options.appReceipt ?? null;
+          }
+          if (retained === undefined) { receiptReads.taken++; attempts++; retained = { attempt: `attempt-${attempts}`, taken: "startup", result: options.appReceipt ?? null }; }
+          if (receiptReads.delivered > 0) receiptReads.after++;
+          receiptReads.delivered++;
+          return retained;
+        }
+        if (options.setup.mutex !== "released") {
+          receiptReads.deferred++; receiptReads[options.setup.mutex]++;
+          // A setup that holds the mutex again drops what was kept, a start-up result included; its end is a new, late attempt.
+          if (options.setup.mutex === "held" && retained !== undefined) { retained = undefined; receiptReads.delivered = 0; }
+          if (options.setup.mutex === "held") startupSuperseded = true;
+          return { deferred: options.setup.mutex };
+        }
+        if (receiptReads.delivered > 0) receiptReads.after++;
+        if (failuresLeft > 0 && options.deliveryFailures?.when === "before-take" && retained === undefined) {
+          failuresLeft--; receiptReads.failed++; throw new Error("The window could not reach the app.");
+        }
+        if (retained === undefined) {
+          receiptReads.taken++; attempts++;
+          retained = { attempt: `attempt-${attempts}`, taken: "late", result: options.unreadableResult ? { unreadable: true } : options.appReceipt ?? null };
+        }
+        if (failuresLeft > 0) { failuresLeft--; receiptReads.failed++; throw new Error("The window could not reach the app."); }
+        receiptReads.delivered++;
+        return retained;
+      }
+      if (cmd === "app_update_service_record") { receiptReads.serviceRecord++; return options.serviceRecord ?? null; }
       if (cmd === "app_update_apply") {
         applyArgs.push({ explicit: args.explicit });
+        // In the setup cells an apply that is accepted starts installing, as the native updater reports it.
+        if (options.setup && options.applyRefusedReason && options.appUpdate?.version) return { phase: "available", version: options.appUpdate.version, reason: options.applyRefusedReason };
+        if (options.setup && options.appUpdate?.version) options.appUpdate = { phase: "installing", version: options.appUpdate.version };
         if (applyWait) await applyWait;
         if (applyFailure) {
           fire("desktop-update", applyFailure);
@@ -144,11 +230,16 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return;
       }
       assert.equal(cmd, "daemon_request"); const r = args.request! as Request & { ownership?: boolean }; calls.push(r);
+      if (options.setup?.phase === "running") return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } } satisfies Frame;
+      // After a setup that stopped partway the app refuses every bridge request, the update preference included
+      // (app.rs run_held), until the update is finished.
+      if (options.setup && options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } satisfies Frame;
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
-      const serviceControl = options.serviceControl?.(r);
+      const held = options.serviceControl?.(r);
+      const serviceControl = held instanceof Promise ? await held : held;
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
-      if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
+      if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyHold) await new Promise<void>(resolve => { releasePolicy = resolve; }); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
       if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "0.0.0", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
@@ -234,7 +325,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
-      const statusPayload = () => options.homeStatus ?? ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]), ...options.serviceControl?.({ op: "status" }) });
+      const statusPayload = () => options.homeStatus ?? ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", ...(options.agentsRead ? { agents: [] } : {}), version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]), ...options.serviceControl?.({ op: "status" }) });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: typeof options.statusError === "string" ? options.statusError : "NOT_ANSWERING", message: "The service did not answer." } };
@@ -294,6 +385,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         }
         return ok({ launchReady: true, manager: added });
       }
+      // The setup cells' window may read its agent apps once the bridge answers; none are installed here.
+      if (options.setup && r.op === "agent-apps") return ok({ management: "local", apps: [] });
       throw new Error(`Unexpected ${r.op}`);
     },
   };
@@ -304,15 +397,33 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       super(value, base);
     }
   };
+  if (options.finishedStoppedUpdate) win.localStorage.setItem("finished-stopped-update", options.finishedStoppedUpdate);
+  if (options.sessionStorageThrows) Object.defineProperty(win, "sessionStorage", { get() { throw new Error("Session storage is unavailable."); } });
+  // A reload of the same window keeps its storage: both kinds carry over.
+  for (const [key, value] of Object.entries(options.storageFrom?.local ?? {})) win.localStorage.setItem(key, value);
+  if (!options.sessionStorageThrows) for (const [key, value] of Object.entries(options.storageFrom?.session ?? {})) win.sessionStorage.setItem(key, value);
   win.eval(await bundle); await settle();
   const node = <T extends HTMLElement = HTMLElement>(id: string) => doc.getElementById(id) as T;
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
   const finishOwnership = async () => { assert.ok(releaseOwnership); releaseOwnership(); await settle(); };
   const pauseCheck = () => { holdManualCheck = true; };
   const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
+  const finishPolicy = async () => { assert.ok(releasePolicy); options.policyHold = false; releasePolicy(); await settle(); };
   const pauseAutomaticCheck = () => { holdAutomaticCheck = true; };
   const finishAutomaticCheck = async () => { assert.ok(releaseAutomaticCheck); holdAutomaticCheck = false; releaseAutomaticCheck(); await settle(); };
-  return { finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  // Setup moves on. The window is told nothing: it learns only through what it already does.
+  function moveSetup(setup: NonNullable<typeof options.setup>, after: Partial<typeof options> = {}) {
+    Object.assign(options, after, { setup });
+    if (after.installed !== undefined) installed = after.installed;
+    if (after.connected) managers.set(manager.space, manager);
+  }
+  // The window's own poll with no new status frame pushed first.
+  const quietTick = async () => { if (options.setup) await runDue(); else await tick?.(); await settle(); };
+  const holdNextResultRead = () => { options.holdResultRead = true; };
+  const finishResultRead = async () => { assert.ok(releaseResultRead, "a result read is held"); const release = releaseResultRead; releaseResultRead = undefined; release(); await settle(); };
+  const storage = () => ({ local: { ...win.localStorage }, session: options.sessionStorageThrows ? {} : { ...win.sessionStorage } }) as { local: Record<string, string>; session: Record<string, string> };
+  const retainedAttempt = () => retained?.attempt;
+  return { moveSetup, quietTick, retainedAttempt, holdNextResultRead, finishResultRead, receiptReads, storage, finishPolicy, finishOwnership, pauseCheck, finishCheck, pauseAutomaticCheck, finishAutomaticCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); if (options.setup) await runDue(); else await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -386,7 +497,7 @@ for (const phase of ["current", "failed"] as const) {
 }
 
 test("manual updater explains why a busy app cannot check", async () => {
-  const a = await app({ installed: true, appUpdate: { phase: "current" } });
+  const a = await app({ installed: true, appUpdate: { phase: "current", checkedAt: Date.now() } });
   try {
     await a.click("connect");
     assert.equal(a.calls.filter(call => call.op === "setup").length, 1);
@@ -423,6 +534,30 @@ test("manual updater visibly repeats a check for the same version in the same mi
     await a.finishCheck();
     assert.match(summary.textContent!, /0\.165\.0/);
     assert.notEqual(a.node("settings-last-check").textContent, previous, "a same-minute refresh visibly updates the check time");
+  } finally { a.dom.window.close(); }
+});
+
+test("Check now is not turned away while the background read of the update preference waits for a request slot", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" }, policyPending: true });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.deepEqual(a.checkArgs, [{ manual: false }], "the automatic check ran and its preference read is waiting");
+    await a.click("check-updates");
+    assert.doesNotMatch(a.node("settings-update-summary").textContent!, /Already checking/i, "a waiting background read is not another check");
+    assert.match(a.node("settings-update-summary").textContent!, /Checking.*updates/);
+    assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: true }], "the person's check is sent");
+  } finally { a.dom.window.close(); }
+});
+
+// A guard, not the proof of the fix: it passes without the change in checkAppUpdates, because the preference read was always awaited
+// before the apply. It fails if the apply ever stops waiting for that read. The red test for the change is the one above.
+test("an automatic update is applied once the preference read that waited for a request slot has answered", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", appUpdate: { phase: "available", version: "0.165.0" }, policyHold: true });
+  try {
+    assert.deepEqual(a.checkArgs, [{ manual: false }]);
+    assert.deepEqual(a.applyArgs, [], "an unread preference never decides to install");
+    await a.finishPolicy();
+    assert.deepEqual(a.applyArgs, [{ explicit: false }], "the answer that arrives late still starts the automatic install");
   } finally { a.dom.window.close(); }
 });
 
@@ -572,7 +707,7 @@ for (const [phase, preference, copy, action] of [
     const a = await app({ installed: true, connected: true, autoUpdates: preference !== "off", policyError: preference === "unreadable", appUpdate: { phase, version: "0.165.0" } });
     try {
       assertHomeUpdate(a, copy, action);
-      assert.notEqual(a.node("sidebar-status-word").textContent, "Updating");
+      assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
       await a.emit("desktop-open-settings");
       assert.equal(a.node("settings-update-summary").textContent, copy);
     } finally { a.dom.window.close(); }
@@ -629,7 +764,7 @@ test("Home update banner shares a Windows wait reason that needs no other action
 });
 
 test("manual updater puts a failed check beside the check button and recovers on retry", async () => {
-  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" } });
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current", checkedAt: Date.now() } });
   try {
     await a.emit("desktop-open-settings");
     a.options.nativeCheckError = true;
@@ -1082,11 +1217,673 @@ test("Settings opens the release page of the app's own version", async () => {
 test("a window opened during a running setup says the update is in progress, not interrupted", async () => {
   const a = await app({ runningAbout: true });
   try {
-    assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    assert.equal(a.node("connection-description").textContent, "Installing Cotal…", "the step line, with no sentence about agents");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Setup was interrupted/);
     assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
+test("a window opened during a running setup offers no retry, download or second apply", async () => {
+  const a = await app({ runningAbout: true });
+  try {
+    assert.equal(a.node("applied-update-retry").hidden, true);
+    assert.equal(a.node("settings-download-row").hidden, true);
+    assert.equal(a.node("recovery-panel").hidden, true);
+    assert.equal(a.node("notice").textContent, "");
+    assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
+// A window opened while a Windows setup still runs, then setup ends. The window is told nothing: it learns only
+// through what it already does (its own tick, being shown, focus), never from a relaunch, and it ends where a
+// window opened after the same setup is. The update result is deferred while the setup mutex is held or cannot be
+// told apart from held, deferred is not "no result", and the result is taken once, after setup ended, and never
+// again on focus, a tick or an update check. Outcomes: success, code 23 (the new service did not answer), code 25
+// (stopped partway: the previous app, the same update still offered) with its once-only automatic finish used
+// and unused, and a setup that ends with no result at all.
+const earlyTarget = "0.199.0";
+const installedReceipt = { schema: 1, from: "0.198.0", target: earlyTarget, phase: "installed", reopen: true } as AppUpdateReceipt;
+const setupEnds = {
+  "success": { installed: true, connected: true, appVersion: earlyTarget, agentsRead: true, statusError: false, interrupted: false, interruptedAbout: false,
+    appUpdate: { phase: "current" } as AppUpdate, appReceipt: installedReceipt },
+  "code 23": { installed: true, connected: false, appVersion: earlyTarget, statusError: "NOT_RUNNING", interrupted: false, interruptedAbout: false,
+    appUpdate: { phase: "current" } as AppUpdate, appReceipt: { ...installedReceipt, code: 23, outcome: "started-unconfirmed" } as AppUpdateReceipt },
+  "code 25, finish used": { installed: true, connected: true, appVersion: "0.198.0", agentsRead: true, statusError: false, interrupted: true, interruptedAbout: true,
+    appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    appReceipt: { schema: 1, from: "0.198.0", target: earlyTarget, phase: "failed", reopen: true, code: 25,
+      reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." } as AppUpdateReceipt },
+  "code 25, finish unused": { installed: true, connected: true, appVersion: "0.198.0", agentsRead: true, statusError: false, interrupted: true, interruptedAbout: true,
+    appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    appReceipt: { schema: 1, from: "0.198.0", target: earlyTarget, phase: "failed", reopen: true, code: 25,
+      reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." } as AppUpdateReceipt },
+  "no result": { installed: true, connected: true, appVersion: earlyTarget, agentsRead: true, statusError: false, interrupted: false, interruptedAbout: false,
+    appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined },
+} as const;
+type SetupEnd = keyof typeof setupEnds;
+const finishUsed = (end: SetupEnd) => end === "code 25, finish unused" ? undefined : earlyTarget;
+// Mutex held and handover phase ready: the copy is done and the bridge answers, the service is not started yet and
+// no result is written (service-update.mjs:333-346).
+const readyHeld = { installed: true, connected: false, appVersion: earlyTarget, statusError: "NOT_RUNNING", interrupted: false, interruptedAbout: false,
+  appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined };
+const ended = { phase: "ended", mutex: "released" } as const;
+type SetupApp = Awaited<ReturnType<typeof app>>;
+const seen = (a: SetupApp) => ({
+  title: a.node("connection-title").textContent,
+  description: a.node("connection-description").textContent,
+  applied: a.node("applied-update").hidden ? null : a.node("applied-update").textContent,
+  recover: a.node("recovery-panel").hidden ? null : a.node("recover").textContent,
+  version: a.node("version").textContent,
+  machine: a.node("machine-details").textContent,
+  storedFinish: a.dom.window.localStorage.getItem("finished-stopped-update"),
+});
+// The window's own ways of learning: its tick with no new status frame, being shown, focus from the tray.
+const ownTicks = async (a: SetupApp) => {
+  for (let i = 0; i < 3; i++) { a.advance(60_000); await a.quietTick(); }
+};
+const shownAndFocused = async (a: SetupApp) => {
+  await a.emit("desktop-shown"); await a.emit("desktop-tray-open");
+  a.advance(60_000); await a.tick();
+};
+// Only a window that opens after setup ended keeps the existing start-up finish for code 25 (main.ts:2710-2712). A
+// window that was already open and learns the result late makes no apply by itself: it offers Install again.
+// [Owner expectation, held apart for Core and Access: no unsolicited dispatch from a surviving window.]
+const startedNothing = (a: SetupApp, end?: SetupEnd, openedAfterSetup = false) => {
+  const automatic = openedAfterSetup && end === "code 25, finish unused" ? [{ explicit: true }] : [];
+  assert.deepEqual(a.applyArgs, automatic, "no apply of the window's own, beyond the start-up finish of a window opened after setup");
+  assert.equal(a.calls.some(call => call.op === "setup" || call.op === "install"), false, "no setup or install request");
+  assert.deepEqual(a.urls, [], "no installer opened");
+};
+const fresh = async (end: SetupEnd, legacyStartup = false) => {
+  const a = await app({ platform: "win32", finishedStoppedUpdate: finishUsed(end), setup: ended, legacyStartup, ...setupEnds[end] });
+  if (setupEnds[end].connected) a.connect();
+  await shownAndFocused(a); await ownTicks(a);
+  return a;
+};
+const expectedAfter = async (end: SetupEnd) => {
+  const a = await fresh(end, true);
+  try { return { view: seen(a), applies: [...a.applyArgs] }; } finally { a.dom.window.close(); }
+};
+type AppOptions = NonNullable<Parameters<typeof app>[0]>;
+const early = (setup: AppOptions["setup"], end: SetupEnd, state: Partial<AppOptions> = {}) =>
+  app({ platform: "win32", finishedStoppedUpdate: finishUsed(end), installed: true, appUpdate: setupEnds[end].appUpdate, setup, ...state });
+const endAndLearn = async (a: SetupApp, end: SetupEnd) => {
+  a.moveSetup(ended, setupEnds[end]);
+  await ownTicks(a);
+};
+const noSecondTake = async (a: SetupApp) => {
+  await shownAndFocused(a); await ownTicks(a);
+  await a.emit("desktop-open-settings");
+  if (!a.node("check-updates").hidden) await a.click("check-updates");
+  // A settled window keeps asking on its existing tick, so that it can see a later setup; asking again is not taking
+  // again, and the same attempt is not acted on twice.
+  const applied = seen(a).applied, applies = a.applyArgs.length;
+  const abouts = () => a.calls.filter(call => call.op === "about").length;
+  const aboutsBefore = abouts();
+  await ownTicks(a);
+  assert.equal(a.receiptReads.taken, 1, "the result is taken once");
+  assert.equal(seen(a).applied, applied, "the same attempt is not presented again");
+  assert.equal(a.applyArgs.length, applies, "and not applied again: no second automatic finish");
+  // The repeated ask is cheap: it reads the result answer only, and does not read about or ownership again each tick.
+  assert.equal(abouts(), aboutsBefore, "no about or ownership request per tick once settled");
+};
+
+// A window opened after setup ended, under today's bare start-up answer (legacy, labelled: these are the controls
+// of today's reader) and under the agreed start-up envelope { attempt, taken: "startup", result } (the contract the
+// product must meet). Only a start-up result keeps the start-up finish for code 25.
+// GREEN ON TODAY'S READER FOR THE WRONG REASON, measured (ogw30): the start-up envelope with no result. Today's reader
+// stores the envelope object as a receipt, and the first update check reading "current" drops it because its target is
+// not the app's version (main.ts:418), so the window shows no result row, which is also what the contract asks. It turns
+// red if a reader renders the envelope as a receipt before a check answers, or keeps a result row for a null result.
+for (const legacy of [true, false]) for (const end of Object.keys(setupEnds) as SetupEnd[]) {
+  test(`${legacy ? "control (today's bare start-up answer)" : "start-up envelope"}: a window opened after setup ended (${end}) takes the result once and shows it`, async () => {
+    const a = await fresh(end, legacy);
+    try {
+      assert.deepEqual({ deferred: a.receiptReads.deferred, taken: a.receiptReads.taken }, { deferred: 0, taken: 1 });
+      if (end === "success") assert.match(seen(a).applied ?? "", /0\.199\.0/);
+      if (end === "no result") assert.equal(seen(a).applied, null, "no result shows no result row");
+      if (end === "code 23") assert.equal(seen(a).recover, "Repair");
+      if (end === "code 25, finish used") assert.equal(seen(a).recover, "Install again");
+      // Unused, the window finishes the update once by itself, and the card shows that update installing.
+      if (end === "code 25, finish unused") assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+      startedNothing(a, end, true);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// Opened while setup runs (every request refused as setup running, the result deferred), then setup ends.
+for (const end of Object.keys(setupEnds) as SetupEnd[]) {
+  test(`a window opened while setup runs ends where one opened after it is (${end})`, async () => {
+    // A late code 25 is shown as a window opened after setup shows it before any finish: Install again, the once
+    // key untouched, nothing applied by itself.
+    const expected = end === "code 25, finish unused"
+      ? await expectedAfter("code 25, finish used").then(({ view }) => ({ view: { ...view, storedFinish: null }, applies: [] as { explicit?: boolean }[] }))
+      : await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end);
+    try {
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating", "opened while setup runs");
+      await ownTicks(a);
+      assert.equal(a.receiptReads.taken, 0, "nothing is taken while setup runs");
+      const before = a.calls.length;
+      await endAndLearn(a, end);
+      await shownAndFocused(a);
+      assert.deepEqual(seen(a), expected.view);
+      assert.deepEqual(a.applyArgs, expected.applies);
+      startedNothing(a, end);
+      if (!end.startsWith("code 25")) {
+        assert.ok(a.calls.slice(before).some(call => call.op === "about" && !(call as { ownership?: boolean }).ownership), "about is read again once the bridge answers");
+        assert.ok(a.calls.slice(before).some(call => call.op === "about" && (call as { ownership?: boolean }).ownership), "ownership is read once the bridge answers");
+      }
+      await noSecondTake(a);
+      if (end.startsWith("code 25")) {
+        await a.click("recover");
+        assert.equal(a.applyArgs.length, expected.applies.length + 1, "one press, one apply");
+        assert.deepEqual(a.urls, []);
+      }
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// The handover says ready (so the bridge answers and nothing reads as interrupted) while the setup mutex is still
+// held and no result is written; then the mutex goes with no new status frame, so only the window's tick can learn it.
+for (const end of ["success", "code 23"] as const) {
+  test(`opened while setup runs, through ready with the mutex held, released with no new status frame (${end})`, async () => {
+    const expected = await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end);
+    try {
+      a.moveSetup({ phase: "ready", mutex: "held" }, readyHeld);
+      await ownTicks(a); await shownAndFocused(a);
+      assert.equal(a.receiptReads.taken, 0, "ready with the mutex held is not the end of setup");
+      assert.ok(a.receiptReads.deferred > 0);
+      if (end === "success") a.connect();
+      a.moveSetup(ended, setupEnds[end]);
+      await ownTicks(a);
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, end);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("opened after ready with the mutex still held, then released with no new status frame", async () => {
+  const expected = await expectedAfter("success");
+  const a = await early({ phase: "ready", mutex: "held" }, "success", readyHeld);
+  try {
+    await ownTicks(a);
+    assert.equal(a.receiptReads.taken, 0, "the about answered, but setup has not ended");
+    a.connect();
+    a.moveSetup(ended, setupEnds.success);
+    await ownTicks(a);
+    assert.deepEqual(seen(a), expected.view);
+    startedNothing(a, "success");
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+// Never seeing SETUP_RUNNING: the window opens after the handover is ready, with a successful about, a valid
+// version and a live pushed status, while the mutex is still held and no result is written. And the same from a
+// window opened during the copy, whose version is missing until the bridge answers. After the release no new
+// status frame is needed: the tick learns it even while the push watch is active.
+const readyLive = { installed: true, connected: true, appVersion: earlyTarget, agentsRead: true, statusError: false, interrupted: false, interruptedAbout: false,
+  appUpdate: { phase: "current" } as AppUpdate, appReceipt: undefined };
+for (const opened of ["after ready", "during the copy"] as const) {
+  test(`opened ${opened} with a live pushed status, released with no new status frame, shows the success`, async () => {
+    const expected = await expectedAfter("success");
+    const a = await early(opened === "after ready" ? { phase: "ready", mutex: "held" } : { phase: "running", mutex: "held" }, "success",
+      opened === "after ready" ? readyLive : {});
+    try {
+      if (opened === "during the copy") { a.moveSetup({ phase: "ready", mutex: "held" }, readyLive); await ownTicks(a); }
+      assert.ok(a.calls.some(call => call.op === "status-watch"), "the push watch is live before the release");
+      assert.equal(a.receiptReads.taken, 0, "nothing is taken while the mutex is held");
+      a.moveSetup(ended, setupEnds.success);
+      await ownTicks(a); await shownAndFocused(a); await a.push();
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, "success");
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// Zero deferral: about is refused as setup running at start-up, setup ends before the window's first request for the
+// result, and that first read is already the final result while the version is still unknown. The version is
+// recovered from the bridge and the result is not fetched a second time.
+for (const end of ["success", "code 23"] as const) {
+  test(`setup ends between the refused about and the first result read (${end}): version recovered, no second fetch`, async () => {
+    const expected = await expectedAfter(end);
+    const a = await early({ phase: "running", mutex: "held" }, end, { setupEndsAtFirstRead: setupEnds[end] });
+    try {
+      assert.equal(a.receiptReads.taken, 1, "the first read is the final result");
+      await ownTicks(a); await shownAndFocused(a);
+      assert.deepEqual(seen(a), expected.view);
+      startedNothing(a, end);
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// The app took an older success at start-up (updater.rs:142 ran before this setup's mutex existed), then about is
+// refused as setup running, so the version is missing. The window says the update is installing and offers no
+// installer beside it (main.ts:552 reads a missing version as a mismatch).
+// An older success the app took at start-up, before this setup's mutex existed, then about refused as setup running.
+// Kept twice: under today's bare reply (the regression the desktop review measured: Download installer beside
+// Installing Cotal, a red of today's reader) and under the start-up envelope of the agreed contract.
+// GREEN ON TODAY'S READER FOR THE WRONG REASON, measured (ogw30) and by the desktop review: under the envelope, today's
+// reader stores an object with no phase, so main.ts:552 never reads it as an installed result on another version and
+// offers no Download installer. It turns red if a reader unwraps the envelope's result while setup runs and treats a
+// missing version as a mismatch; the bare-reply arm above is the one that is red on today's reader.
+for (const legacyStartup of [true, false]) test(`an older success taken at start-up shows no Download installer beside Installing Cotal while setup runs (${legacyStartup ? "today's bare reply" : "start-up envelope"})`, async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success",
+    // The updater has not answered a check yet (the shipped setup-running fixture's "idle"); a check that reads current
+    // would drop the older result by itself (main.ts:418) and hide what the window shows before it.
+    { legacyStartup, loadedReceipt: { schema: 1, from: "0.197.0", target: "0.198.0", phase: "installed", reopen: true } as AppUpdateReceipt, appUpdate: { phase: "idle" } as AppUpdate });
+  try {
+    await ownTicks(a);
+    assert.equal(a.receiptReads.loaded, 1);
+    assert.equal(a.node("connection-description").textContent, "Installing Cotal…");
+    const retry = a.node("applied-update-retry");
+    assert.ok(retry.hidden || retry.textContent !== "Download installer", "no Download installer while setup runs");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// Delivery of the result after setup ended. The native side takes the record from disk once and keeps the outcome
+// for the same attempt; an ask whose delivery was lost gets the same outcome again, and nothing is taken twice. A
+// record that cannot be read is a final answer of its own, not a lost delivery.
+const endedEarly = async (end: SetupEnd, state: Partial<AppOptions> = {}) => {
+  const a = await early({ phase: "running", mutex: "held" }, end, state);
+  await ownTicks(a);
+  a.moveSetup(ended, setupEnds[end]);
+  return a;
+};
+for (const when of ["before-take", "after-take"] as const) {
+  test(`a delivery of the result that is lost ${when === "before-take" ? "before the take" : "after the take"} is asked again and shows the same result`, async () => {
+    const expected = await expectedAfter("success");
+    const a = await endedEarly("success", { deliveryFailures: { count: 1, when } });
+    try {
+      await ownTicks(a); await shownAndFocused(a);
+      assert.equal(a.receiptReads.failed, 1, "one ask was rejected");
+      assert.equal(a.receiptReads.taken, 1, "the record is taken from disk once");
+      // The window keeps asking on its tick, so the kept answer comes back again; it is presented once. One
+      // presentation reads the service record once, and the row and card stay as they were through further polling.
+      assert.ok(a.receiptReads.delivered >= 2, `the same attempt was answered again (${a.receiptReads.delivered} answers)`);
+      assert.equal(a.receiptReads.serviceRecord, 1, "one presentation");
+      assert.deepEqual(seen(a), expected.view);
+      for (let i = 0; i < 3; i++) { a.advance(60_000); await a.quietTick(); }
+      assert.equal(a.receiptReads.serviceRecord, 1, "still one presentation after more polling");
+      assert.deepEqual(seen(a), expected.view, "the row and card are unchanged by more polling");
+      startedNothing(a, "success");
+      await noSecondTake(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("an update check that reads current between the take and the delivery does not turn the result into none", async () => {
+  const expected = await expectedAfter("success");
+  const a = await endedEarly("success", { deliveryFailures: { count: 1, when: "after-take" } });
+  try {
+    a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.taken, 1);
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    await a.emit("desktop-open-settings");
+    await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual(seen(a), expected.view);
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+test("an update check that reads current while the result is deferred does not make it none", async () => {
+  const expected = await expectedAfter("success");
+  const a = await early({ phase: "ready", mutex: "held" }, "success", readyLive);
+  try {
+    await ownTicks(a);
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    assert.equal(a.receiptReads.taken, 0);
+    a.moveSetup(ended, setupEnds.success);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual(seen(a), expected.view);
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+test("a result record that cannot be read is a final answer: the window says so, leaves Installing, and asks once", async () => {
+  const a = await endedEarly("success", { unreadableResult: true });
+  try {
+    await ownTicks(a); await shownAndFocused(a);
+    assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/);
+    assert.equal(a.receiptReads.taken, 1);
+    startedNothing(a);
+    await noSecondTake(a);
+  } finally { a.dom.window.close(); }
+});
+
+test("a delivery that keeps failing is not setup running: the window leaves Installing, shows no success and starts nothing", async () => {
+  const a = await endedEarly("success", { deliveryFailures: { count: Number.POSITIVE_INFINITY, when: "after-take" } });
+  try {
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.ok(a.receiptReads.failed >= 3);
+    assert.equal(a.receiptReads.taken, 1, "never taken twice");
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating", "no perpetual Installing");
+    assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/, "no success it was never told");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A late code 25: the surviving window gets the recoverable result and offers Install again, dispatching nothing by
+// itself; a reload of that window neither shows the result again nor acts on it, and a newer install's window does
+// not act on the old result.
+for (const sessionStorageThrows of [false, true]) test(`late code 25 offers Install again with no dispatch of its own, and a reload of the window neither re-presents nor applies it${sessionStorageThrows ? " (session storage unavailable)" : ""}`, async () => {
+  const a = await endedEarly("code 25, finish unused", { sessionStorageThrows });
+  let kept: ReturnType<SetupApp["storage"]>;
+  let attempt: string | undefined;
+  try {
+    await ownTicks(a); await shownAndFocused(a);
+    assert.deepEqual({ taken: a.receiptReads.taken, delivered: a.receiptReads.delivered > 0 }, { taken: 1, delivered: true }, "the late result was taken and reached the window");
+    assert.equal(seen(a).recover, "Install again");
+    assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
+    kept = a.storage();
+    attempt = a.retainedAttempt();
+  } finally { a.dom.window.close(); }
+  // The same app process: the native side still holds the outcome it took, under the same attempt.
+  const reloaded = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.198.0", interrupted: true, interruptedAbout: true,
+    setup: ended, storageFrom: kept!, sessionStorageThrows, appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    retainedOutcome: { result: setupEnds["code 25, finish unused"].appReceipt, taken: "late", attempt } });
+  try {
+    await ownTicks(reloaded); await shownAndFocused(reloaded);
+    assert.ok(reloaded.receiptReads.delivered >= 1, "the reloaded window received the retained late outcome");
+    assert.equal(reloaded.receiptReads.taken, 1, "and nothing was taken again");
+    assert.deepEqual(reloaded.applyArgs, [], "a reload does not act on the result again: it was taken late");
+    if (!sessionStorageThrows) {
+      assert.equal(reloaded.receiptReads.serviceRecord, 0, "with storage intact the reload does not present the same attempt again");
+      assert.doesNotMatch(reloaded.doc.body.textContent ?? "", /stopped partway through installing/, "and does not show it again");
+    }
+  } finally { reloaded.dom.window.close(); }
+  const newer = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.200.0",
+    setup: ended, storageFrom: kept!, appUpdate: { phase: "current" } as AppUpdate });
+  try {
+    await ownTicks(newer); await shownAndFocused(newer);
+    assert.deepEqual(newer.applyArgs, [], "a newer install does not act on the old result");
+    assert.doesNotMatch(newer.doc.body.textContent ?? "", /stopped partway through installing|0\.199\.0/);
+  } finally { newer.dom.window.close(); }
+});
+
+// A late code 25 over many ticks: no apply of the window's own; one press of Install again sends one apply, and when
+// the updater refuses it, nothing follows it by itself.
+test("late code 25: no apply over many ticks, one press sends one, and a refused press is not followed by another", async () => {
+  const a = await endedEarly("code 25, finish unused", { applyRefusedReason: "An app operation is still running." });
+  try {
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.deepEqual({ taken: a.receiptReads.taken, delivered: a.receiptReads.delivered > 0 }, { taken: 1, delivered: true }, "the late result was taken and reached the window");
+    assert.deepEqual(a.applyArgs, [], "no unsolicited dispatch");
+    assert.equal(seen(a).recover, "Install again");
+    await a.click("recover");
+    for (let i = 0; i < 5; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "one press, one apply, and nothing after a refusal");
+  } finally { a.dom.window.close(); }
+});
+
+// Held and unknown are different answers. A setup that really runs is waited for however long it takes; only
+// consecutive answers that cannot say (an unknown mutex, or a request that rejects) end the wait, after three of them,
+// with the sentence and an action that asks for the result again. Unknown is never completion.
+test("a setup that holds its mutex for many ticks is waited for, with no warning", async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success");
+  try {
+    for (let i = 0; i < 10; i++) { a.advance(60_000); await a.quietTick(); }
+    await shownAndFocused(a);
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Cotal couldn't read the update result/);
+    assert.ok(a.receiptReads.held >= 10, `the window asked on its own ticks and was told held each time (${a.receiptReads.held} held answers)`);
+    assert.equal(a.receiptReads.unknown, 0);
+    assert.equal(a.receiptReads.taken, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("three unknown answers in a row show the sentence and an action that asks for the result again", async () => {
+  const a = await early({ phase: "running", mutex: "held" }, "success");
+  try {
+    a.connect();
+    a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+    // Count answers, not ticks: tick until two unknown answers have reached the window, at most ten ticks.
+    for (let i = 0; i < 10 && a.receiptReads.unknown < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.receiptReads.unknown, 2, "two unknown answers reached the window");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Cotal couldn't read the update result/, "not after two");
+    a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.unknown, 3, "the third unknown answer reached the window");
+    assert.match(a.doc.body.textContent ?? "", /Cotal couldn't read the update result\./);
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Updated to Cotal/);
+    assert.equal(a.node("recovery-panel").hidden, false, "an action is offered");
+    assert.equal(a.node("recover").textContent, "Check again");
+    a.moveSetup(ended, setupEnds.success);
+    const checks = a.checkArgs.length, calls = a.calls.length, applies = a.applyArgs.length;
+    a.holdNextResultRead();
+    a.node<HTMLButtonElement>("recover").click(); await settle();
+    // One observation: it says so at once and cannot be pressed again while it runs.
+    assert.equal(a.node("recover").textContent, "Checking the update result…");
+    assert.equal(a.node<HTMLButtonElement>("recover").disabled, true);
+    await a.finishResultRead();
+    assert.equal(a.receiptReads.taken, 1, "the action read the result");
+    assert.equal(a.checkArgs.length, checks, "it does not check for updates");
+    assert.equal(a.calls.slice(calls).some(call => ["install", "setup", "start"].includes(call.op)), false, "it starts nothing");
+    assert.equal(a.applyArgs.length, applies, "it applies nothing and runs no finish");
+    assert.match(seen(a).applied ?? "", /0\.199\.0/);
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A setup that starts again after the result was taken: the window goes back to waiting, and that setup's end is a
+// new attempt, presented even when its record is identical (a same-version retry).
+test("a later setup returns the window to waiting, and its identical result is a new attempt that is presented", async () => {
+  const a = await endedEarly("code 23");
+  try {
+    await ownTicks(a);
+    assert.equal(seen(a).recover, "Repair");
+    a.moveSetup({ phase: "running", mutex: "held" }, readyHeld);
+    await ownTicks(a);
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    a.moveSetup(ended, setupEnds["code 23"]);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 2, "two setups, two takes");
+    assert.equal(seen(a).recover, "Repair", "the second, identical result is presented");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A window that settled on a result keeps asking on its existing tick, so a setup that starts later is seen: the
+// window goes back to waiting, and that setup's end is a new, late attempt that is presented and dispatches nothing.
+// First start: a start-up result, then a later setup.
+test("a window settled on a start-up result sees a later setup and presents its end as a late attempt, dispatching nothing", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    assert.match(seen(a).applied ?? "", /0\.199\.0/);
+    a.moveSetup({ phase: "running", mutex: "held" }, readyHeld);
+    await ownTicks(a);
+    assert.ok(a.receiptReads.held >= 1, "the settled window asked again and saw the setup");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    a.moveSetup(ended, setupEnds["code 23"]);
+    // The window's own learning, with no status push: its ticks, being shown, and focus from the tray.
+    await ownTicks(a);
+    await a.emit("desktop-shown"); await a.emit("desktop-tray-open");
+    a.advance(60_000); await a.quietTick();
+    assert.equal(a.receiptReads.taken, 2, "the later setup's result is a new take");
+    assert.equal(seen(a).recover, "Repair", "and is presented");
+    startedNothing(a);
+    // Then a status push that answers ready at the target version retires Repair, as a real matching answer does.
+    await a.push();
+    assert.equal(seen(a).recover, null, "Repair is not kept after a matching ready answer");
+    assert.equal(a.node("connection-title").textContent, "This computer is connected");
+    assert.equal(a.receiptReads.taken, 2);
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// While a later setup holds the mutex, a status push from the still-running service does not end "Cotal is updating":
+// only the result's end, or the bound on answers that cannot say, does.
+test("a status push while a later setup holds the mutex keeps the window saying the update is in progress", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    a.moveSetup({ phase: "running", mutex: "held" }, { ...readyLive, appVersion: earlyTarget });
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= 1);
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    await a.push();
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating", "a push while held does not clear it");
+    startedNothing(a);
+    // After the setup ends, its result is learned on a tick, and a matching ready push then shows the window connected.
+    a.moveSetup(ended, setupEnds.success);
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.receiptReads.taken, 2, "the later setup's end is a new take");
+    await a.push();
+    assert.equal(a.node("connection-title").textContent, "This computer is connected", "a matching ready answer after the release is not held back");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A later setup was seen held, then the answers stop saying: the mutex check cannot tell, or the ask itself is
+// rejected. The update stays in progress through the first two such answers, also when a status push arrives after
+// each, and the third shows the bound with Check again. Nothing is taken or dispatched meanwhile; once the real
+// result arrives it is taken and the window is connected.
+for (const miss of ["unknown", "rejected"] as const) for (const pushed of [false, true]) {
+  test(`after a held answer, ${miss} answers keep the update in progress until the third${pushed ? ", with a status push after each" : ""}`, async () => {
+    const a = await app({ platform: "win32", setup: ended, ...setupEnds.success,
+      ...(miss === "rejected" ? { deliveryFailures: { count: 3, when: "before-take" as const } } : {}) });
+    try {
+      a.connect();
+      await ownTicks(a);
+      a.moveSetup({ phase: "running", mutex: "held" }, { ...readyLive, appVersion: earlyTarget });
+      a.advance(60_000); await a.quietTick(); await a.push();
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating", "held");
+      if (miss === "unknown") a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+      else a.moveSetup(ended, setupEnds.success);
+      for (let n = 1; n <= 3; n++) {
+        a.advance(60_000); await a.quietTick();
+        if (pushed) await a.push();
+        assert.equal(miss === "unknown" ? a.receiptReads.unknown : a.receiptReads.failed, n, `miss ${n} reached the window`);
+        if (n < 3) assert.equal(a.node("connection-title").textContent, "Cotal is updating", `still in progress after miss ${n}`);
+        else assert.equal(seen(a).recover, "Check again", "the bound at the third");
+      }
+      assert.equal(a.receiptReads.taken, 1, "nothing taken while it could not say");
+      startedNothing(a);
+      if (miss === "unknown") a.moveSetup(ended, setupEnds.success);
+      for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+      await a.push();
+      assert.equal(a.receiptReads.taken, 2, "the real result is taken");
+      assert.equal(a.node("connection-title").textContent, "This computer is connected");
+      startedNothing(a);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// A stopped service with no problem of its own on the card: a later setup that holds its mutex shows the update in
+// progress, which is correct; it is not a higher-priority problem that the update must leave in place.
+test("a later setup that holds its mutex shows the update in progress over a stopped service with no problem of its own", async () => {
+  const a = await fresh("success");
+  try {
+    a.connect();
+    await ownTicks(a);
+    await a.stop();
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    const before = a.node("connection-title").textContent;
+    assert.notEqual(before, "Cotal is updating", `before the setup the window shows its own state (${before})`);
+    assert.equal(seen(a).recover, null, "with no action");
+    const held = a.receiptReads.held;
+    a.moveSetup({ phase: "running", mutex: "held" }, {});
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= held + 1, "the window asked and was told held");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    startedNothing(a);
+  } finally { a.dom.window.close(); }
+});
+
+// A problem of higher priority already on the card, another copy running the background service, stays with its
+// Repair while a later setup holds its mutex.
+test("a held answer does not replace a higher-priority problem already standing on the card", async () => {
+  const a = await app({ platform: "win32", setup: ended, ...setupEnds.success, recovery: true });
+  try {
+    a.connect();
+    await ownTicks(a);
+    await a.finishOwnership();
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
+    assert.equal(seen(a).recover, "Repair");
+    const held = a.receiptReads.held;
+    a.moveSetup({ phase: "running", mutex: "held" }, {});
+    for (let i = 0; i < 2; i++) { a.advance(60_000); await a.quietTick(); }
+    assert.ok(a.receiptReads.held >= held + 1, "the window asked and was told held");
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service", "the standing problem stays");
+    assert.equal(seen(a).recover, "Repair", "with its Repair");
+    assert.equal(a.calls.some(call => ["repair-plan", "repair-apply", "setup", "install"].includes(call.op)), false, "no plan, apply or setup");
+    assert.deepEqual(a.applyArgs, []);
+  } finally { a.dom.window.close(); }
+});
+
+// A start-up code 25 finished once, then a later setup ending in code 25 for the same version: the late result offers
+// Install again and applies nothing, and a reload of that window applies nothing either. No duplicate apply.
+test("a start-up code 25 finished once and a later late code 25 apply exactly once in all, across a reload", async () => {
+  const a = await fresh("code 25, finish unused");
+  let kept: ReturnType<SetupApp["storage"]>;
+  let attempt: string | undefined;
+  try {
+    await ownTicks(a);
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "the start-up finish, once");
+    a.moveSetup({ phase: "running", mutex: "held" }, { ...readyHeld, interrupted: false, interruptedAbout: false });
+    await ownTicks(a);
+    a.moveSetup(ended, { ...setupEnds["code 25, finish used"], appUpdate: { phase: "available", version: earlyTarget } as AppUpdate });
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 2);
+    assert.equal(seen(a).recover, "Install again", "the late code 25 is offered, not acted on");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }], "no second apply");
+    kept = a.storage();
+    attempt = a.retainedAttempt();
+  } finally { a.dom.window.close(); }
+  const reloaded = await app({ platform: "win32", installed: true, connected: true, agentsRead: true, appVersion: "0.198.0", interrupted: true, interruptedAbout: true,
+    setup: ended, storageFrom: kept!, appUpdate: { phase: "available", version: earlyTarget } as AppUpdate,
+    retainedOutcome: { result: setupEnds["code 25, finish used"].appReceipt, taken: "late", attempt } });
+  try {
+    await ownTicks(reloaded); await shownAndFocused(reloaded);
+    assert.ok(reloaded.receiptReads.delivered >= 1, "the reload received the retained late outcome");
+    assert.equal(reloaded.receiptReads.taken, 1, "nothing is taken again");
+    assert.equal(reloaded.receiptReads.serviceRecord, 0, "the same attempt is not presented again");
+    assert.deepEqual(reloaded.applyArgs, [], "a reload applies nothing");
+  } finally { reloaded.dom.window.close(); }
+});
+
+// Native behaviour the renderer cannot show; these wait for the native function and the hosted desktop job.
+const NOT_REACHED = "NOT REACHED: the native setup state and retained outcome do not exist yet; the hosted desktop job runs this once they do";
+test("native: a late outcome does not change whether a relaunched app reopens its window (updater.rs reopen)", { skip: NOT_REACHED }, () => {});
+test("native: a declined or skipped apply keeps an outcome the window has not received (updater.rs apply)", { skip: NOT_REACHED }, () => {});
+test("native: a setup that starts and ends between two asks leaves a newer record that the next ask takes as a new attempt", { skip: NOT_REACHED }, () => {});
+test("native: an OpenMutexW error other than not found is unknown, never absent (setup_state.rs)", { skip: NOT_REACHED }, () => {});
+test("native: only a record taken at process open, with no setup mutex then, is delivered as a start-up result", { skip: NOT_REACHED }, () => {});
+
+// The mutex check could not answer (neither present nor absent): that is not confirmed completion.
+test("a setup end that cannot be confirmed takes nothing and shows no result until it is confirmed", async () => {
+  const expected = await expectedAfter("success");
+  const a = await early({ phase: "running", mutex: "held" }, "success");
+  try {
+    a.connect();
+    a.moveSetup({ phase: "ended", mutex: "unknown" }, setupEnds.success);
+    await ownTicks(a); await shownAndFocused(a);
+    assert.equal(a.receiptReads.taken, 0, "an indeterminate read is not completion");
+    assert.equal(seen(a).applied, null, "no result is shown from an unconfirmed end");
+    a.moveSetup(ended, setupEnds.success);
+    await ownTicks(a);
+    assert.deepEqual(seen(a), expected.view);
+    await noSecondTake(a);
   } finally { a.dom.window.close(); }
 });
 
@@ -1095,9 +1892,9 @@ for (const statusError of ["NOT_RUNNING", "SERVICE_STOPPED", "DAEMON_LOST", "NOT
     const a = await app({ platform: "win32", appVersion: "0.197.1", installed: true, statusError,
       appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
     try {
-      assert.equal(a.node("sidebar-status-word").textContent, "Updating");
-      assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
-      assert.equal(a.node("connection-description").textContent, "Restarting the background service…");
+      assert.equal(a.node("sidebar-status-word").textContent, "Working");
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+      assert.equal(a.node("connection-description").textContent, "Restarting the background service…", "no continuity record, so no sentence about agents");
       assert.equal(a.node("recovery-panel").hidden, true);
       assert.equal(a.node("notice").textContent, "");
     } finally { a.dom.window.close(); }
@@ -1109,7 +1906,7 @@ test("a continuity loss reports the installed version and no update recovery but
   const a = await app({ platform: "win32", appVersion: "0.197.1", installed: true, appReceipt: receipt });
   try {
     assert.equal(a.node("applied-update").textContent, "Cotal 0.197.1 is installed, but writer stopped while it was installing.");
-    assert.notEqual(a.node("sidebar-status-word").textContent, "Updated");
+    assert.notEqual(a.node("connection-title").textContent, "Cotal is updating", "an update that stopped partway is not in progress");
     assert.equal(a.node("notice").textContent, "");
     assert.equal(a.node("applied-update-retry").hidden, true);
     assert.equal(a.node("recovery-panel").hidden, true);
@@ -1137,7 +1934,7 @@ test("a record is not shown once the service answers on the target version", asy
     await settle();
     assert.notEqual(a.node("connection-title").textContent, "Cotal couldn't finish updating");
     assert.doesNotMatch(a.node("connection-description").textContent ?? "", /has not answered\. Repair starts it/);
-    assert.notEqual(a.node("sidebar-status-word").textContent, "Repair needed");
+    assert.notEqual(a.node("connection-title").textContent, "This computer needs a repair");
   } finally { a.dom.window.close(); }
 });
 
@@ -1154,12 +1951,89 @@ test("a record for another version is not shown, and no record keeps the update 
   } finally { none.dom.window.close(); }
 });
 
+test("an update that waits for running agents says Your agents keep running. and no waiting sentence, on Home and in Settings", async () => {
+  // Each wait is graded on its own, so a failure in one still runs the other.
+  const failures: string[] = [];
+  for (const waiting of ["1 seat(s) in team", "workflow run run-11111111111111111111111111111111 in space team"]) {
+    const homeStatus = { state: "ready", version: "0.197.1", agents: [], generation: { installed: "0.197.1", running: "0.197.0", waiting },
+      managers: [{ space: "team", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }],
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } };
+    const a = await app({ appVersion: "0.197.1", installed: true, homeStatus, appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
+    try {
+      assert.equal(a.node("sidebar-status-word").textContent, "Working", waiting);
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating", waiting);
+      assert.equal(a.node("connection-description").textContent, "Your agents keep running.", waiting);
+      assert.doesNotMatch(a.doc.querySelector(".connection-card")?.textContent ?? "", /Waiting for (running agents|a workflow)/, `${waiting}: Home has no waiting sentence`);
+      await a.click("view-settings");
+      assert.doesNotMatch(a.node("settings-update-summary").textContent ?? "", /Waiting for/, `${waiting}: nor has Settings`);
+      assert.equal(a.node("settings-update-summary").textContent, "Your agents keep running.", `${waiting}: Settings says what Home says`);
+    } catch (error) { failures.push(error instanceof Error ? error.message : String(error)); }
+    finally { a.dom.window.close(); }
+  }
+  assert.deepEqual(failures, []);
+});
+
+test("while an update downloads, Home says Cotal is updating with the download line and no sentence about agents", async () => {
+  const version = "0.165.0";
+  const a = await app({ installed: true, connected: true, platform: "win32", autoUpdates: true, appUpdate: { phase: "ready", version } });
+  try {
+    a.failApply({ phase: "failed", version, reason: lateStatusReason, reasonCode: "status-timeout" });
+    await a.emit("desktop-hidden");
+    const release = a.holdApply();
+    try {
+      a.advance(600_000);
+      await a.tick();
+      await a.emit("desktop-shown");
+      await a.emit("desktop-update", { phase: "downloading", version, downloaded: 25, total: 100 });
+      assert.equal(a.node("sidebar-status-word").textContent, "Working");
+      assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+      assert.match(a.node("connection-description").textContent ?? "", /^Downloading Cotal 0\.165\.0/);
+      assert.doesNotMatch(a.node("connection-description").textContent ?? "", /Your agents keep running/);
+      assert.equal(a.node("recovery-panel").hidden, true);
+    } finally { release(); await settle(); }
+  } finally { a.dom.window.close(); }
+});
+
+test("while the agent apps are checked after an update, Home says Cotal is updating with that line and no sentence about agents", async () => {
+  const homeStatus = { state: "ready", version: "0.197.1", agents: [{ space: "team", state: "unreadable" }],
+    managers: [{ space: "team", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }],
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } };
+  const a = await app({ appVersion: "0.197.1", installed: true, homeStatus, appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
+  try {
+    assert.equal(a.node("sidebar-status-word").textContent, "Working");
+    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
+    assert.equal(a.node("connection-description").textContent, "Checking agent apps…");
+    assert.equal(a.node("recovery-panel").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("the elapsed-time line is hidden while the word is Working and still shows for a setup wait", async () => {
+  const homeStatus = { state: "ready", version: "0.197.1", agents: [], generation: { installed: "0.197.1", running: "0.197.0", waiting: "1 seat(s) in team" },
+    managers: [{ space: "team", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }],
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } };
+  const updating = await app({ appVersion: "0.197.1", installed: true, homeStatus, appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
+  try {
+    assert.equal(updating.node("sidebar-status-word").textContent, "Working");
+    assert.equal(updating.node("connection-title").textContent, "Cotal is updating");
+    updating.advance(5_000); await updating.tick();
+    assert.equal(updating.node("connection-wait-time").hidden, true, "an update that is Working shows no timer after 5 s");
+  } finally { updating.dom.window.close(); }
+
+  const setup = await app({ installed: true });
+  try {
+    await setup.click("connect");
+    setup.advance(5_000); await setup.tick();
+    assert.equal(setup.node("connection-wait-time").hidden, false, "a setup wait still shows its timer after 5 s");
+    assert.match(setup.node("connection-wait-time").textContent ?? "", /^Waiting for \d+ s$/);
+  } finally { setup.dom.window.close(); }
+});
+
 test("the terminal command note waits for Home after updating and appears on only one launch", async () => {
   let claims = 0;
   const options = { commandLineUnavailable: true, takeCommandLineNote: () => ++claims === 1 };
   const updating = await app({ ...options, appVersion: "0.197.1", appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
   try {
-    assert.equal(updating.node("connection-title").textContent, "Cotal is being updated");
+    assert.equal(updating.node("connection-title").textContent, "Cotal is updating");
     assert.equal(updating.node("connection-description").textContent, "Restarting the background service…");
     assert.equal(updating.node("command-line-note").hidden, true);
     assert.equal(claims, 0);
@@ -1246,7 +2120,7 @@ test("Start service starts a stopped background service and leaves no notice", a
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("recover").textContent, "Start service");
-    assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(a.node("connection-description").textContent, "Start it to manage agents on this computer.");
     assert.equal(a.node("details").hidden, true);
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, true);
     const from = a.calls.length;
@@ -1322,8 +2196,8 @@ test("a stop the person made reads Service stopped in the window and the tray", 
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
-    assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
-    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    assert.equal(a.node("connection-description").textContent, "Start it to manage agents on this computer.");
+    assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
     assert.equal(a.node("recover").textContent, "Start service");
   } finally { a.dom.window.close(); }
 });
@@ -1447,7 +2321,7 @@ test("a Manager that is still starting shows the Starting card and no Repair", a
   try {
     await a.click("login"); await a.login();
     await a.tick();
-    assert.equal(a.node("sidebar-status-word").textContent, "Starting");
+    assert.equal(a.node("sidebar-status-word").textContent, "Reconnecting");
     assert.equal(a.node("connection-title").textContent, "This computer is starting");
     assert.equal(a.node("recovery-panel").hidden, true, "a start still inside its bound is not a failure");
     assert.match(a.node("refusal-detail").textContent ?? "", /waiting for the hosted Manager to initialize and register/, "Details keeps the reason while the card stays Starting");
@@ -1498,7 +2372,7 @@ test("a space stopped on its connector setup offers one Repair, which sets the c
     await a.tick();
     assert.equal(a.node("repair-panel").hidden, true);
     assert.equal(a.node("connection-title").textContent, "This computer is connected", "the screen returns to connected");
-    assert.equal(a.node("sidebar-status-word").textContent, "Connected", "the sidebar word says Connected");
+    assert.equal(a.node("sidebar-status-word").textContent, "Working", "the sidebar word says Working");
     assert.equal(a.node("recovery-panel").hidden, true, "no recovery button is left to press");
     assert.equal(a.node("details").hidden, true, "nothing is left in Details");
   } finally { a.dom.window.close(); }
@@ -2136,6 +3010,7 @@ test("an incomplete live space removal keeps its row", async () => {
   const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
   try {
     row()?.querySelector("button")?.click(); await settle();
+    removeQuestion(a).part("remove")!.click(); await settle();
     assert.ok(a.calls.some(request => request.op === "service-disconnect"));
     assert.equal(row()?.querySelector("button")?.textContent, "Repair");
     row()?.querySelector("button")?.click(); await settle();
@@ -2144,7 +3019,7 @@ test("an incomplete live space removal keeps its row", async () => {
   } finally { a.dom.window.close(); }
 });
 
-test("a live spawn-scope refusal says which permission is missing", async () => {
+test("a live spawn-scope refusal says which permission is missing, is Needs you, and its Check again starts the Manager", async () => {
   const { refused, started } = process.env.SPAWN_GRANT_FIXTURE ? JSON.parse(readFileSync(process.env.SPAWN_GRANT_FIXTURE, "utf8")) : {
     refused: { state: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." },
     started: { state: "answering" },
@@ -2153,10 +3028,13 @@ test("a live spawn-scope refusal says which permission is missing", async () => 
     { space: "team", desired: true, observed: "refused", lastRefusal: refused.lastRefusal },
   ] } }, [{ ...refused, space: "team" }]);
   try {
-    assert.match(a.node("connected-spaces").textContent ?? "", /space owner needs to allow this computer to start agents in this space/i);
+    assert.match(a.node("connected-spaces").textContent ?? "", /space owner needs to allow this computer to start agents in this space\. Cotal starts it as soon as they do\./i);
     const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+    assert.equal(row?.querySelector(".space-word")?.textContent, "Needs you");
+    assert.deepEqual([...row!.querySelectorAll("button")].map(button => button.textContent), ["Check again", "Remove"]);
+    assert.equal(a.node("sidebar-status-word").textContent, "Needs you", "alone, no row is Working or Reconnecting");
     row?.querySelector("button")?.click(); await settle();
-    assert.ok(a.calls.some(request => request.space === "team" && request.op === "manager-start"));
+    assert.ok(a.calls.some(request => request.space === "team" && request.op === "manager-start"), "Check again sends the Manager start");
   } finally { a.dom.window.close(); }
 });
 
@@ -2165,10 +3043,11 @@ test("Ready removes a space and adds another only after confirmation", async () 
   try {
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 1);
     (a.doc.querySelector('#connected-spaces button') as HTMLButtonElement).click(); await settle();
+    removeQuestion(a).part("remove")!.click(); await settle();
     assert.equal(JSON.stringify(a.calls.filter(r => r.op === "service-disconnect")), JSON.stringify([{ op: "service-disconnect", space: "team" }]));
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 0);
-    assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
-    assert.equal(a.node("sidebar-status-dot").dataset.tone, "waiting");
+    assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
+    assert.equal(a.node("sidebar-status-dot").dataset.tone, "problem");
     await a.click("another-space");
     a.node<HTMLSelectElement>("space").value = "other";
     a.node("space").dispatchEvent(new a.dom.window.Event("change")); await settle();
@@ -2198,20 +3077,19 @@ test("Open dashboard keeps the explicitly added account space without retargetin
   } finally { a.dom.window.close(); }
 });
 
-test("deferred Windows space Restart uses the existing agent confirmation", async () => {
-  const a = await app({ installed: true, platform: "win32", account: { mode: "account", hostSupport: "supported", spaces: [
-    { space: "team", desired: true, observed: "refused", lastRefusal: "private diagnostic", windowsActivationDeferred: true },
+test("a release that waits for a restart is Reconnecting on its row until its Manager is confirmed, the row offers no Restart, and Settings keeps its Restart", async () => {
+  const a = await app({ installed: true, connected: true, platform: "win32", account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "connected", lastRefusal: "private diagnostic", windowsActivationDeferred: true },
   ] } });
   try {
-    const button = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button');
-    assert.equal(button?.textContent, "Restart background service");
-    button!.click(); await settle();
-    assert.equal(a.node("settings-panel").hidden, false);
-    assert.equal(a.node("service-manage-confirmation").hidden, false);
-    assert.equal(a.node("service-manage-agents").textContent, "reviewer");
-    assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false);
-    await a.click("service-manage-confirm");
-    assert.equal(JSON.stringify(a.calls.filter(r => r.op === "restart" && r.confirm === true)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent-reviewer"] }]));
+    const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]')!;
+    assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), ["Remove"], "the row has no Restart button");
+    assert.equal(row.querySelector(".space-word")?.textContent, "Reconnecting", "the marker alone is not a confirmed Manager");
+    assert.equal(row.querySelector("small")?.textContent, "Cotal is updating this space. It connects again by itself.");
+    assert.doesNotMatch(row.textContent ?? "", /takes effect|next time|background service starts|wait|agents keep running|Starting this space/i);
+    await a.click("view-settings");
+    await a.click("restart-service");
+    assert.equal(a.node("service-manage-confirmation").hidden, false, "Settings still restarts the service, with its agent confirmation");
   } finally { a.dom.window.close(); }
 });
 
@@ -2334,14 +3212,14 @@ test("a launch-ready space row that asks for Repair is not drawn as connected", 
 });
 
 for (const [count, description] of [[1, "One space below needs a repair."], [2, "2 spaces below need a repair."]] as const) {
-  test(`the headline stays Connected and the description points at the ${count === 1 ? "row" : "rows"} that ask for a registration repair`, async () => {
+  test(`the headline stays Working and the description points at the ${count === 1 ? "row" : "rows"} that ask for a registration repair`, async () => {
     const spaces = ["team", "research", "plain"].slice(0, count).map(space => ({ space, desired: true, observed: "connected" }));
     const account = { mode: "account", hostSupport: "supported", spaces: [...spaces, { space: "plain", desired: true, observed: "connected" }] };
     const status = { state: "ready", version: "test", account, serviceIdentityRepair: spaces.map(({ space }) => ({ space })),
       managers: account.spaces.map(({ space }) => ({ space, state: "answering", instanceId: `instance-${space}`, connectors: [{ state: "available" }] })) };
     const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
     try {
-      assert.equal(a.node("sidebar-status-word").textContent, "Connected");
+      assert.equal(a.node("sidebar-status-word").textContent, "Working");
       assert.equal(a.node("connection-title").textContent, "This computer is connected");
       assert.equal(a.node("connection-description").textContent, description);
     } finally { a.dom.window.close(); }
@@ -2393,6 +3271,104 @@ for (const [op, panel] of [["stop", "service-confirmation"], ["restart", "servic
   });
 }
 
+// Restart and Stop name what can be lost while nothing yet reports that an agent's recovery is verified: any list with an
+// agent warns that conversation history can be lost. The focused heading points at that warning.
+const host = { id: "host:team", label: "My team's agent host", kind: "host" };
+const HISTORY = {
+  restart: {
+    agent: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:",
+    mixed: "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:",
+    host: "These agent hosts stop, and they start again with the background service:",
+  },
+  stop: {
+    agent: "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:",
+    mixed: "Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents and hosts:",
+    host: "These agent hosts will stop:",
+  },
+} as const;
+const PARTS = {
+  restart: { open: "restart-service", panel: "service-manage-confirmation", title: "service-manage-title", copy: "service-manage-copy", list: "service-manage-agents", confirm: "service-manage-confirm", cancel: "service-manage-cancel" },
+  stop: { open: "stop-service", panel: "service-confirmation", title: "service-confirm-title", copy: "service-confirm-copy", list: "service-confirm-agents", confirm: "service-confirm", cancel: "service-cancel" },
+} as const;
+for (const op of ["restart", "stop"] as const) {
+  for (const [shape, lines] of [["agent", [reviewer]], ["mixed", [reviewer, host]], ["host", [host]]] as const) {
+    const warns = shape !== "host";
+    test(`${op} with ${shape === "agent" ? "an agent" : shape === "mixed" ? "an agent and an agent host" : "only an agent host"} ${warns ? "warns that conversation history can be lost" : "keeps the host wording, with no history warning"}`, async () => {
+      const parts = PARTS[op];
+      const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: lines.map(line => line.label), lines } : r.op === op ? r.confirm === true ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: lines.map(line => line.label), lines } : undefined });
+      try {
+        await a.click("view-settings");
+        await a.click(parts.open);
+        assert.equal(a.node(parts.panel).hidden, false);
+        assert.equal(a.node(parts.copy).textContent, HISTORY[op][shape]);
+        assert.equal(a.node(parts.list).textContent, lines.map(line => line.label).join(""));
+        assert.equal(a.doc.activeElement, a.node(parts.title), "the heading has focus");
+        const described = (a.node(parts.title).getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean);
+        assert.equal(described.includes(parts.copy), warns, `the heading ${warns ? "points at" : "does not need"} its warning`);
+        assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "nothing runs before the confirmation");
+        await a.click(parts.cancel);
+        assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "Cancel sends nothing");
+      } finally { a.dom.window.close(); }
+    });
+  }
+}
+
+for (const op of ["restart", "stop"] as const) {
+  test(`${op} asks again with the warning when the list changes between the question and the answer`, async () => {
+    const parts = PARTS[op];
+    let listed: readonly typeof host[] | readonly typeof reviewer[] = [host];
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: listed.map(line => line.label), lines: listed } : r.op === op ? r.confirm === true && JSON.stringify(r.agents) === JSON.stringify(listed.map(line => line.id)) ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: listed.map(line => line.label), lines: listed } : undefined });
+    try {
+      await a.click("view-settings");
+      await a.click(parts.open);
+      assert.equal(a.node(parts.copy).textContent, HISTORY[op].host);
+      listed = [reviewer];
+      await a.click(parts.confirm);
+      assert.equal(a.node(parts.panel).hidden, false, "a changed list asks again");
+      assert.equal(a.node(parts.copy).textContent, HISTORY[op].agent, "the fresh question carries the warning for the agent now listed");
+      assert.equal(a.node(parts.list).textContent, reviewer.label);
+      assert.equal(a.doc.activeElement, a.node(parts.title));
+      assert.ok((a.node(parts.title).getAttribute("aria-describedby") ?? "").split(/\s+/).includes(parts.copy));
+      assert.equal(a.calls.filter(r => r.op === op && r.confirm === true).length, 1, "only the first confirmation was sent");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+for (const op of ["restart", "stop"] as const) {
+  test(`${op} asks again with the warning when the same name now belongs to a different agent`, async () => {
+    const parts = PARTS[op];
+    const again = { ...reviewer, id: "agent:team:reviewer-2" };
+    let listed: readonly typeof reviewer[] = [reviewer];
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: listed.map(line => line.label), lines: listed } : r.op === op ? r.confirm === true && JSON.stringify(r.agents) === JSON.stringify(listed.map(line => line.id)) ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: listed.map(line => line.label), lines: listed } : undefined });
+    try {
+      await a.click("view-settings");
+      await a.click(parts.open);
+      listed = [again];
+      await a.click(parts.confirm);
+      assert.equal(a.node(parts.panel).hidden, false, "a different agent under the same name is asked about again");
+      assert.equal(a.node(parts.list).textContent, reviewer.label);
+      // The requests come from the window's realm; read them as plain values, as this file does elsewhere.
+      assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(r => r.op === op && r.confirm === true).map(r => r.agents))), [[reviewer.id]], "only the first agent was confirmed");
+      assert.equal(a.node(parts.copy).textContent, HISTORY[op].agent);
+      assert.equal(a.doc.activeElement, a.node(parts.title));
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Remove after a Restart warning keeps its own words and no history warning", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    assert.equal(a.node("service-manage-copy").textContent, HISTORY.restart.agent);
+    await a.click("service-manage-cancel");
+    await a.click("remove-service");
+    assert.match(a.node("service-manage-copy").textContent!, /agents on other computers.*keep running/i);
+    assert.doesNotMatch(a.node("service-manage-copy").textContent!, /conversation history/);
+    assert.equal((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), false, "Remove's heading carries no history warning");
+  } finally { a.dom.window.close(); }
+});
+
 test("Settings re-prompts when the Remove agent list becomes empty", async () => {
   const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "remove-service" ? { state: "needs-confirm", agents: [], lines: [] } : undefined });
   try {
@@ -2416,6 +3392,31 @@ test("Settings Remove warning names what keeps running", async () => {
   } finally { a.dom.window.close(); }
 });
 
+// After Remove, the outcome says only what happened. Removal stops the Manager units it finds and does not end an agent held outside
+// the service, so the outcome makes no claim about agents, whether a held agent was read, read as none, or could not be read. The
+// service reply's display-only `heldAgents` member carries that held state; Set up again stays, and the approval ids are unchanged.
+for (const [held, heldAgents] of [
+  ["one held agent", { state: "read", agents: [{ id: "held:team:uid0", label: "builder in My team" }] }],
+  ["no held agent", { state: "read", agents: [] }],
+  ["the held state unknown", { state: "unknown" }],
+] as const) {
+  test(`Remove with ${held}: the outcome says the service is removed and nothing about agents, with Set up again`, async () => {
+    let removed = false;
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service"
+      ? (removed ? { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [], heldAgents } : { ...runningService, availability: "stopped", agents: [reviewer.label], lines: [reviewer], heldAgents })
+      : r.op === "remove-service" ? (r.confirm === true ? (removed = true, { state: "removed", unit: "test-service" }) : { state: "needs-confirm", agents: [reviewer.label], lines: [reviewer] }) : undefined });
+    try {
+      await a.click("view-settings");
+      await a.click("remove-service");
+      await a.click("service-manage-confirm");
+      assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(r => r.op === "remove-service"))), [{ op: "remove-service", confirm: true, agents: [reviewer.id] }], "one confirmed Remove with the reviewed id");
+      assert.equal(a.node("service-portrait").textContent, "The background service is removed.", "the outcome makes no claim about agents");
+      assert.equal(a.node("service-manage-action").textContent, "Set up again");
+      assert.equal(a.node("service-manage-action").hidden, false);
+    } finally { a.dom.window.close(); }
+  });
+}
+
 test("Settings keeps the service state, version and agent list visible after Restart", async () => {
   const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "restart" ? { state: "restarted" } : undefined });
   try {
@@ -2425,6 +3426,350 @@ test("Settings keeps the service state, version and agent list visible after Res
     assert.equal(a.calls.filter(r => r.op === "service").length, 2, "the service was re-read after Restart");
     assert.match(a.node("service-portrait").textContent!, /Running.*version 0\.192\.0/);
     assert.equal(a.node("service-agent-names").textContent, reviewer.label);
+  } finally { a.dom.window.close(); }
+});
+
+// What the stopped service says about a seat a custodian holds. The service reply carries it as the display-only member `heldAgents`, a closed union that holds
+// a count and nothing else: absent (an older daemon), { state: "known", count } with a whole count from 0 to the bound, or { state: "unknown" } with no other key.
+// Anything else that is present reads as unknown, never as absent and never as zero, and shows no value. Unknown is possibly held: a review asks before it confirms.
+// The bound is the daemon's MAX_HELD_AGENTS, which is MAX_MANAGER_MAX_AGENTS, imported from the same file the app takes it from.
+// The assertions read visible text only.
+const stoppedPortraitReply = { availability: "stopped", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
+const known = (count: number) => ({ state: "known", count });
+const STOPPED_SENTENCE = "The background service is stopped.";
+const heldSentence = (count: number) => `${count} agent${count === 1 ? " is" : "s are"} still running while the service is stopped.`;
+const UNCHECKED = "Cotal couldn’t check whether any agents are running.";
+const UNCHECKED_OTHER = "Cotal couldn’t check whether any other agents are running.";
+const NONE = "No agents are running.";
+const UNREADABLE = "The agents could not be read.";
+const withOps = (service: Record<string, unknown>) => (r: Request): Record<string, unknown> | undefined => r.op === "service" ? service
+  : r.op === "restart" ? (r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [], lines: [] })
+  : r.op === "remove-service" ? (r.confirm === true ? { state: "kept" } : { state: "needs-confirm", agents: [], lines: [] }) : undefined;
+const sent = (a: { calls: Request[] }, op: string): unknown => JSON.parse(JSON.stringify(a.calls.filter(r => r.op === op && r.confirm === true).map(r => r.agents)));
+const occurrences = (text: string, part: string): number => text.split(part).length - 1;
+/** The text a person can read: every hidden element, and what it holds, is left out. */
+const visibleText = (root: Element): string => {
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) parts.push(node.textContent ?? "");
+    else if (node.nodeType === 1 && !(node as HTMLElement).hidden) node.childNodes.forEach(walk);
+  };
+  walk(root);
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+};
+const stoppedSettings = async (reply: Record<string, unknown>) => {
+  const a = await app({ installed: true, connected: true, serviceControl: withOps({ ...stoppedPortraitReply, ...reply }) });
+  await a.click("view-settings");
+  return a;
+};
+const connectedAccount = { hostSupport: "supported", spaces: [{ space: "s", desired: true, observed: "connected" }] } as const;
+
+test("Settings says the service is stopped in one sentence for a stop the person made, with the Start button", async () => {
+  const a = await app({ installed: true, connected: true, account: connectedAccount, serviceControl: withOps(stoppedPortraitReply) });
+  try {
+    await a.click("login"); await a.login();
+    await a.stopByYou(); await a.tick();
+    await a.click("view-settings");
+    assert.equal(a.node("settings-service-row").hidden, false);
+    assert.equal(a.node("settings-service-copy").textContent, STOPPED_SENTENCE);
+    assert.equal(a.node("settings-service-fix").textContent, "Start service");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings with a stop the person made and held agents says each sentence once, and says nothing that contradicts it", async () => {
+  const a = await app({ installed: true, connected: true, account: connectedAccount, serviceControl: withOps({ ...stoppedPortraitReply, heldAgents: known(2) }) });
+  try {
+    await a.click("login"); await a.login();
+    await a.stopByYou(); await a.tick();
+    await a.click("view-settings");
+    const shown = visibleText(a.node("settings-panel"));
+    assert.equal(occurrences(shown, STOPPED_SENTENCE), 1, "the stopped sentence is said once");
+    assert.equal(occurrences(shown, heldSentence(2)), 1, "the count sentence is said once");
+    assert.ok(!shown.includes("can't run"), "a stopped service with held agents does not say agents can't run");
+    assert.ok(!shown.includes(NONE), "and does not say none are running");
+  } finally { a.dom.window.close(); }
+});
+
+for (const count of [1, 2, MAX_HELD_AGENTS]) {
+  test(`Settings shows ${count} known held agent${count === 1 ? "" : "s"} as a count once, apart from the managed list, and never says none`, async () => {
+    const a = await stoppedSettings({ heldAgents: known(count) });
+    try {
+      const row = visibleText(a.node("service-manage-row"));
+      assert.equal(occurrences(row, heldSentence(count)), 1);
+      assert.ok(!row.includes(NONE) && !row.includes("can't run") && !row.includes(STOPPED_SENTENCE), "no none, no can't run and no second stopped prefix on the held note");
+      assert.equal(a.node("service-agent-names").textContent, "", "the managed list holds nothing of the held count");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Settings with a managed agent and known held agents lists the managed agent alone in the managed list", async () => {
+  const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: known(1) });
+  try {
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(a.node("service-agent-names").textContent, reviewer.label);
+    assert.equal(occurrences(row, heldSentence(1)), 1);
+    assert.ok(!row.includes(NONE));
+  } finally { a.dom.window.close(); }
+});
+
+test("an agent host is not counted among the held agents", async () => {
+  const a = await stoppedSettings({ agents: [host.label], lines: [host], heldAgents: known(1) });
+  try {
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(occurrences(row, heldSentence(1)), 1, "the count is the daemon's, and a host adds nothing to it");
+    assert.ok(!row.includes(heldSentence(2)));
+  } finally { a.dom.window.close(); }
+});
+
+test("a known count of zero is a known empty: Settings says none are running and nothing about a check", async () => {
+  const a = await stoppedSettings({ heldAgents: known(0) });
+  try {
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(occurrences(row, NONE), 1);
+    assert.ok(!row.includes("still running while the service is stopped") && !row.includes("couldn’t check"));
+  } finally { a.dom.window.close(); }
+});
+
+for (const [name, reply, sentence] of [
+  ["alone", {}, UNCHECKED],
+  ["beside a proven managed agent", { agents: [reviewer.label], lines: [reviewer] }, UNCHECKED_OTHER],
+  ["beside an agent host only", { agents: [host.label], lines: [host] }, UNCHECKED],
+] as [string, Record<string, unknown>, string][]) {
+  test(`an unchecked held state ${name} says it could not check, says other only for a proven agent, and never says none`, async () => {
+    const a = await stoppedSettings({ ...reply, heldAgents: { state: "unknown" } });
+    try {
+      const row = visibleText(a.node("service-manage-row"));
+      assert.equal(occurrences(row, sentence), 1);
+      if (sentence === UNCHECKED) assert.ok(!row.includes("any other agents"), "a host is not a running agent, so the sentence does not say other");
+      assert.ok(!row.includes(NONE) && !row.includes("can't run"));
+      assert.equal(a.node("service-agent-names").textContent, "agents" in reply ? (reply.agents as string[])[0] : "");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+for (const [name, held] of [["known held agents", known(1)], ["an unchecked held state", { state: "unknown" }], ["no held member", undefined]] as [string, unknown][]) {
+  test(`unreadable agents with ${name} say so once and offer Check again, then Repair`, async () => {
+    const a = await stoppedSettings({ agents: null, lines: null, ...(held === undefined ? {} : { heldAgents: held }) });
+    try {
+      const counted = name === "known held agents";
+      const check = (): void => {
+        const row = visibleText(a.node("service-manage-row"));
+        assert.equal(occurrences(row, UNREADABLE), 1, "the unreadable sentence is said once");
+        assert.ok(!row.includes(NONE));
+        assert.equal(occurrences(row, heldSentence(1)), counted ? 1 : 0, "a known count is shown apart; no other case adds a held sentence");
+        assert.ok(!row.includes("couldn’t check"), "an unchecked held state adds nothing beside the unreadable sentence");
+      };
+      check();
+      assert.equal(a.node("service-manage-action").textContent, "Check again");
+      await a.click("service-manage-action");
+      check();
+      assert.equal(a.node("service-manage-action").textContent, "Repair", "the second unreadable result offers Repair");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+/** Every present value the closed union does not allow. Each reads as unknown as a whole, shows no value, and is asked about before anything is confirmed. */
+const malformedHeld: [string, unknown][] = [
+  ["null", null], ["a bare number", 3], ["a text", "known"], ["a list", []], ["an old list shape", { state: "read", agents: [{ id: "held:team:x", label: "builder in My team" }] }],
+  ["an object with no state", { count: 1 }], ["an object with a state word it does not know", { state: "maybe" }], ["an empty object", {}],
+  ["known with no count", { state: "known" }], ["known with a count that is not a number", { state: "known", count: "1" }], ["known with a fractional count", { state: "known", count: 1.5 }],
+  ["known with a negative count", { state: "known", count: -1 }], ["known with an infinite count", { state: "known", count: Infinity }],
+  [`known with a count over the bound`, { state: "known", count: MAX_HELD_AGENTS + 1 }],
+  ["known with a key it should not carry", { state: "known", count: 1, agents: [] }], ["unknown with a count", { state: "unknown", count: 1 }],
+  ["unknown with a key it should not carry", { state: "unknown", note: "x" }],
+];
+for (const [shape, member] of malformedHeld) {
+  test(`a held member that is ${shape} is read as unchecked as a whole: no value, never none, and a review asks first and approves nothing`, async () => {
+    const a = await stoppedSettings({ heldAgents: member });
+    try {
+      const row = visibleText(a.node("service-manage-row"));
+      assert.equal(occurrences(row, UNCHECKED), 1);
+      assert.ok(!row.includes(NONE) && !/\d+ agents? (is|are) still running/.test(row), "no count of a bad member is shown");
+      await a.click("restart-service");
+      assert.equal(a.node("service-manage-confirmation").hidden, false, "a malformed member is asked about, never taken as no held agents");
+      assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false, "nothing is confirmed before the person confirms");
+      assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), UNCHECKED), 1);
+      assert.equal(a.node("service-manage-agents").textContent, "");
+      await a.click("service-manage-confirm");
+      assert.deepEqual(sent(a, "restart"), [[]], "one confirmation, with no agent id");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("a reply with no held member is an older daemon: Settings and Restart read as before, with no check sentence", async () => {
+  const a = await stoppedSettings({});
+  try {
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(occurrences(row, NONE), 1);
+    assert.ok(!row.includes("couldn’t check") && !row.includes("still running while the service is stopped"));
+    await a.click("restart-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.equal(occurrences(panel, NONE), 1);
+    assert.ok(!panel.includes("couldn’t check"));
+    await a.click("service-manage-confirm");
+    assert.deepEqual(sent(a, "restart"), [[]]);
+  } finally { a.dom.window.close(); }
+});
+
+for (const [op, open] of [["restart", "restart-service"], ["remove-service", "remove-service"]] as const) {
+  const panelOf = (a: { node: (id: string) => HTMLElement }): string => visibleText(a.node("service-manage-confirmation"));
+  test(`${op} with known held agents and no managed agent asks with an empty list, says the count once, and sends no held id`, async () => {
+    const a = await stoppedSettings({ heldAgents: known(2) });
+    try {
+      await a.click(open);
+      assert.equal(a.node("service-manage-agents").textContent, "", "no held agent is in the list a person approves");
+      assert.equal(occurrences(panelOf(a), heldSentence(2)), 1);
+      assert.ok(!panelOf(a).includes(NONE) && !panelOf(a).includes(STOPPED_SENTENCE));
+      await a.click("service-manage-confirm");
+      assert.deepEqual(sent(a, op), [[]]);
+    } finally { a.dom.window.close(); }
+  });
+
+  test(`${op} with one managed agent and known held agents lists and confirms the managed id only`, async () => {
+    const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: known(1) });
+    try {
+      await a.click(open);
+      assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
+      assert.equal(occurrences(panelOf(a), heldSentence(1)), 1);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(sent(a, op), [[reviewer.id]]);
+    } finally { a.dom.window.close(); }
+  });
+
+  for (const [name, reply, sentence, ids] of [
+    ["alone", {}, UNCHECKED, []],
+    ["beside a proven managed agent", { agents: [reviewer.label], lines: [reviewer] }, UNCHECKED_OTHER, [reviewer.id]],
+    ["beside an agent host only", { agents: [host.label], lines: [host] }, UNCHECKED, [host.id]],
+  ] as [string, Record<string, unknown>, string, string[]][]) {
+    test(`${op} with an unchecked held state ${name} asks first, says it could not check, never says none, and approves only the managed ids`, async () => {
+      const a = await stoppedSettings({ ...reply, heldAgents: { state: "unknown" } });
+      try {
+        await a.click(open);
+        assert.equal(a.node("service-manage-confirmation").hidden, false, "an unchecked held state is asked about, never taken as no held agents");
+        assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false, "nothing is confirmed before the person confirms");
+        assert.equal(occurrences(panelOf(a), sentence), 1);
+        if (sentence === UNCHECKED) assert.ok(!panelOf(a).includes("any other agents"));
+        assert.ok(!panelOf(a).includes(NONE));
+        await a.click("service-manage-confirm");
+        assert.deepEqual(sent(a, op), [ids]);
+      } finally { a.dom.window.close(); }
+    });
+  }
+}
+
+test("Restart with a known count of zero keeps its none-are-running sentence", async () => {
+  const a = await stoppedSettings({ heldAgents: known(0) });
+  try {
+    await a.click("restart-service");
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), NONE), 1);
+    await a.click("service-manage-confirm");
+    assert.deepEqual(sent(a, "restart"), [[]]);
+  } finally { a.dom.window.close(); }
+});
+
+test("Restart asked again after a changed list keeps the held count once and still lists managed agents only", async () => {
+  let listed: readonly typeof reviewer[] = [];
+  const control = (r: Request): Record<string, unknown> | undefined => r.op === "service" ? { ...stoppedPortraitReply, heldAgents: known(1) }
+    : r.op === "restart" ? (r.confirm === true ? { state: "needs-confirm", agents: listed.map(line => line.label), lines: listed } : undefined) : undefined;
+  const a = await app({ installed: true, connected: true, serviceControl: control });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    listed = [reviewer];
+    await a.click("service-manage-confirm");
+    assert.equal(a.node("service-manage-confirmation").hidden, false, "a changed list asks again");
+    assert.equal(a.node("service-manage-agents").textContent, reviewer.label, "the fresh list is the managed agent");
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), heldSentence(1)), 1);
+  } finally { a.dom.window.close(); }
+});
+
+// A malformed or unchecked member leaves the approval set where it was: the confirmation names the managed ids the service listed, and nothing else.
+for (const [op, open] of [["restart", "restart-service"], ["remove-service", "remove-service"]] as const) {
+  test(`${op}: the approval set is the managed ids whatever the held member says`, async () => {
+    for (const member of [known(3), { state: "unknown" }, { state: "read", agents: [{ id: "held:team:x", label: "builder in My team" }] }, undefined]) {
+      const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], ...(member === undefined ? {} : { heldAgents: member }) });
+      try {
+        await a.click(open);
+        await a.click("service-manage-confirm");
+        assert.deepEqual(sent(a, op), [[reviewer.id]]);
+      } finally { a.dom.window.close(); }
+    }
+  });
+}
+
+const REMOVE_EXPLANATION = "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running. Your sign-in and spaces stay in Cotal. After Set up again, you can reconnect this computer to your spaces.";
+
+test("Settings keeps the version and setup line in the portrait beside the stopped sentence", async () => {
+  const a = await stoppedSettings({ heldAgents: known(1) });
+  try {
+    assert.match(a.node("service-portrait").textContent!, /version 0\.192\.0/);
+    assert.match(a.node("service-portrait").textContent!, /set up by this app/);
+  } finally { a.dom.window.close(); }
+});
+
+test("unreadable agents and an unreadable held state show the version line then the unreadable sentence, with no second unknown sentence", async () => {
+  const a = await stoppedSettings({ agents: null, lines: null, heldAgents: { state: "unknown" } });
+  try {
+    const row = visibleText(a.node("service-manage-row"));
+    assert.equal(occurrences(row, UNREADABLE), 1);
+    assert.equal(occurrences(row, UNCHECKED) + occurrences(row, UNCHECKED_OTHER), 0);
+    assert.ok(row.indexOf("version 0.192.0") < row.indexOf(UNREADABLE), "the version line sits before the unreadable sentence");
+    assert.equal(a.node("service-manage-action").textContent, "Check again");
+  } finally { a.dom.window.close(); }
+});
+
+test("Remove with no managed agent keeps its full explanation and shows the held note once, after the explanation", async () => {
+  const a = await stoppedSettings({ heldAgents: known(2) });
+  try {
+    await a.click("remove-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.equal(a.node("service-manage-copy").textContent, REMOVE_EXPLANATION);
+    assert.equal(occurrences(panel, heldSentence(2)), 1);
+    assert.ok(panel.indexOf(REMOVE_EXPLANATION) < panel.indexOf(heldSentence(2)));
+    assert.ok(!panel.includes(NONE));
+  } finally { a.dom.window.close(); }
+});
+
+test("Remove with a known count of zero shows no held note and never a none-running line", async () => {
+  const a = await stoppedSettings({ heldAgents: known(0) });
+  try {
+    await a.click("remove-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.equal(a.node("service-manage-copy").textContent, REMOVE_EXPLANATION);
+    assert.ok(!panel.includes(NONE) && !panel.includes("still running while the service is stopped") && !panel.includes("couldn’t check"));
+  } finally { a.dom.window.close(); }
+});
+
+test("Restart with managed agents keeps the history warning and its accessible description and shows the held note once", async () => {
+  const a = await stoppedSettings({ agents: [reviewer.label], lines: [reviewer], heldAgents: known(2) });
+  try {
+    await a.click("restart-service");
+    assert.equal(a.node("service-manage-copy").textContent, "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"));
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), heldSentence(2)), 1);
+  } finally { a.dom.window.close(); }
+});
+
+test("the held note is said once across the summary and an open review", async () => {
+  const a = await stoppedSettings({ heldAgents: known(2) });
+  try {
+    assert.equal(occurrences(visibleText(a.node("service-manage-row")), heldSentence(2)), 1);
+    await a.click("restart-service");
+    assert.equal(occurrences(visibleText(a.node("service-manage-row")), heldSentence(2)), 1, "the note is said once across the summary and the review");
+    await a.click("service-manage-cancel");
+    assert.equal(occurrences(visibleText(a.node("service-manage-row")), heldSentence(2)), 1, "and returns once when the review closes");
+  } finally { a.dom.window.close(); }
+});
+
+test("no held note stays on an outcome", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...stoppedPortraitReply, heldAgents: known(2) }
+    : r.op === "remove-service" ? (r.confirm === true ? { state: "removed", unit: "test-service" } : { state: "needs-confirm", agents: [], lines: [] }) : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    await a.click("service-manage-confirm");
+    const row = visibleText(a.node("service-manage-row"));
+    assert.ok(!row.includes("still running while the service is stopped") && !row.includes("couldn’t check") && !row.includes(NONE));
   } finally { a.dom.window.close(); }
 });
 
@@ -2443,7 +3788,7 @@ test("loading stays neutral until the native service answers", async () => {
   const a = await app({ loading: true });
   try {
     assert.ok(a.doc.querySelector(".app.loading"));
-    assert.equal(a.node("sidebar-status-word").textContent, "Starting");
+    assert.equal(a.node("sidebar-status-word").textContent, "Reconnecting");
     assert.equal(a.node("sidebar-status-dot").dataset.tone, "waiting");
     assert.equal(a.calls.length, 1);
   }
@@ -2626,6 +3971,17 @@ test("empty catalog, pending approval, offline and version mismatch expose recov
         assert.equal(a.doc.querySelector(".connection-card")!.classList.contains("has-refusal"), false);
         continue;
       }
+      if (options.mismatch) {
+        // The service is older than the app: nothing to press on the main screen. The card and its button are in Settings and work.
+        assert.equal(a.node("recovery-panel").hidden, true);
+        assert.notEqual(a.node("connection-title").textContent, "Cotal was updated", "no space is confirmed here, so the normal rules decide the title");
+        await a.click("view-settings");
+        assert.equal(a.node("settings-service-row").hidden, false);
+        assert.match(a.node("settings-service-copy").textContent ?? "", /Cotal was updated/);
+        assert.equal(a.node("settings-service-fix").textContent, "Restart background service");
+        const before = a.calls.length; await a.click("settings-service-fix"); assert.ok(a.calls.length > before, "the Settings button works");
+        continue;
+      }
       assert.equal(a.node("recovery-panel").hidden, false);
       assert.equal(a.node<HTMLButtonElement>("recover").disabled, false);
       const calls = a.calls.length; await a.click("recover"); assert.ok(a.calls.length > calls);
@@ -2671,8 +4027,8 @@ for (const idpUrl of [COTAL_CLOUD_IDP, "https://example.com/api/auth"]) {
       assert.equal(a.node("sign-in-again").textContent, "Sign in");
       assert.equal(a.node("dashboard").hidden, true);
       assert.equal(a.node("another-space").hidden, true);
-      assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
-      assert.equal(a.node("sidebar-status-dot").dataset.tone, "waiting");
+      assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
+      assert.equal(a.node("sidebar-status-dot").dataset.tone, "problem");
       a.options.account = {
         idpUrl,
         sub: "user-1",
@@ -2688,7 +4044,7 @@ for (const idpUrl of [COTAL_CLOUD_IDP, "https://example.com/api/auth"]) {
       assert.equal(logins[0]?.idp, idpUrl);
       await a.login();
       assert.equal(a.node("connection-title").textContent, "This computer is connected");
-      assert.equal(a.node("sidebar-status-word").textContent, "Connected");
+      assert.equal(a.node("sidebar-status-word").textContent, "Working");
       assert.equal(a.node("sidebar-status-dot").dataset.tone, "ok");
     } finally { a.dom.window.close(); }
   });
@@ -2703,7 +4059,7 @@ test("signing out while the background service was stopped by the user leaves th
   try {
     await a.stopByYou();
     await a.tick();
-    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
     await a.click("view-settings");
     assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, false);
@@ -2711,13 +4067,13 @@ test("signing out while the background service was stopped by the user leaves th
     await a.click("account-confirm");
     assert.equal(a.calls.some(r => r.op === "start" || r.op === "install"), false);
     assert.equal(a.calls.some(r => r.op === "logout"), true);
-    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
     await a.click("view-settings");
     assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, true);
     await a.click("view-connection");
     await a.click("recover");
     assert.equal(a.node("connection-title").textContent, "You signed out");
-    assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
+    assert.equal(a.node("sidebar-status-word").textContent, "Needs you");
     assert.equal(a.node("sign-in-again").hidden, false);
   } finally { a.dom.window.close(); }
 });
@@ -2879,7 +4235,9 @@ for (const fault of ["approval", "remove", "headline", "inventory"] as const) {
         assert.doesNotMatch(row.textContent!, /Can't connect/);
         assert.ok(labels.includes("Ask again"), row.textContent!);
         assert.match(row.textContent!, /Your agents in this space keep running\. The request to approve this computer's background service expired\./);
-        assert.ok(row.querySelector(".dot.connected"));
+        assert.equal(row.querySelector(".space-word")?.textContent, "Needs you", "the row asks for the person");
+        assert.ok(row.querySelector(".dot.error"));
+        assert.equal(a.node("sidebar-status-word").textContent, "Reconnecting", "the computer does not go red beside a working agent host");
       } else if (fault === "remove") {
         assert.ok(labels.includes("Remove"), row.textContent!);
         assert.deepEqual([...a.doc.querySelectorAll('#other-spaces-list button')].map(button => button.textContent), ["Add"]);
@@ -2909,7 +4267,7 @@ test("Ask again sends one fresh approval request and keeps the working space", a
     assert.equal(a.calls.filter(call => call.op === "register-again").length, 0);
     button.click(); await settle();
     assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "register-again"))), [{ op: "register-again", space: "cotal_cloud" }]);
-    assert.match(space().textContent!, /Approval requested\. Waiting for the space owner to approve this computer\./);
+    assert.match(space().textContent!, /Waiting for the space owner to approve this computer\./);
     assert.ok(space().querySelector(".dot.connected"));
     assert.deepEqual([...space().querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
     assert.equal(a.node("connection-title").textContent, "This computer is starting");
@@ -2933,12 +4291,12 @@ for (const [code, label] of [["not-signed-in", "Sign in"], ["local-state-error",
   });
 }
 
-test("a space whose agent host exited at start twice in a row says so on its row, with no Check again, and reads Starting after one exit", async () => {
+test("a space whose agent host exited at start twice in a row says so on its row, and a Reconnecting row keeps only its Remove", async () => {
   const account = { mode: "account", hostSupport: "supported", spaces: [
     { space: "team", desired: true, observed: "starting", machineService: "approval-pending", lastRefusal: "Manager is not answering" },
   ] };
   for (const [exitsInARow, text, buttons] of [
-    [1, "Starting this space. Cotal keeps trying by itself.", ["Check again", "Remove"]],
+    [1, "Starting this space. Cotal keeps trying by itself.", ["Remove"]],
     [2, "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.", ["Remove"]],
   ] as const) {
     const a = await app({ installed: true, account }, [{ space: "team", state: "restarting", restarts: 4, hostingIntent: true, exitsInARow, lastExit: "Manager exited (code 1)" }]);
@@ -2948,6 +4306,204 @@ test("a space whose agent host exited at start twice in a row says so on its row
       assert.equal(row.querySelector("small")?.textContent, text, `${exitsInARow} exits in a row`);
       assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), buttons);
       assert.doesNotMatch(row.textContent ?? "", /code 1|Manager|restarts/, "the service's own words stay off the row");
+    } finally { a.dom.window.close(); }
+  }
+});
+
+/** The in-window question a row's Remove opens, read by its parts. */
+function removeQuestion(a: Awaited<ReturnType<typeof app>>) {
+  const region = () => a.doc.querySelector<HTMLElement>(".remove-confirmation");
+  const part = (name: string) => region()?.querySelector<HTMLElement>(`[data-part="${name}"]`) ?? undefined;
+  return {
+    region, part,
+    text: () => region() ? [part("title")?.textContent, region()!.querySelector("p")?.textContent, [...region()!.querySelectorAll("button")].map(button => button.textContent)] : undefined,
+    space: () => region()?.closest<HTMLElement>("[data-space]")?.dataset.space,
+    // Requests are built in the page's realm, whose prototype a strict deep comparison rejects. A copy in this realm keeps
+    // every key, an undefined one included, so the count, the keys and the target are still compared exactly.
+    disconnects: () => a.calls.filter(call => call.op === "service-disconnect").map(call => ({ ...call })),
+  };
+}
+const ASKED = (space: string) => [`Remove ${space} from this computer?`, "Its agents on this computer will stop.", ["Cancel", "Remove"]];
+const pressEscape = (a: Awaited<ReturnType<typeof app>>, target: Element) => target.dispatchEvent(new a.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+test("Remove on a Reconnecting row asks first, and removes nothing until the person agrees", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "not-requested", lastRefusal: "Manager is not answering" },
+  ] };
+  for (const agree of [false, true]) {
+    const a = await app({ installed: true, account }, [{ space: "team", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 }]);
+    const ask = removeQuestion(a);
+    try {
+      const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]')!;
+      assert.deepEqual([...row.querySelectorAll(".space-actions button")].map(button => button.textContent), ["Remove"]);
+      row.querySelector<HTMLButtonElement>(".space-actions button")!.click(); await settle();
+      assert.deepEqual(ask.text(), ASKED("My team"), "the person is asked first, in the window");
+      assert.equal(ask.disconnects().length, 0, "the question alone removes nothing");
+      ask.part(agree ? "remove" : "cancel")!.click(); await settle();
+      assert.equal(ask.disconnects().length, agree ? 1 : 0, agree ? "agreeing removes the space" : "declining removes nothing");
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("every Remove asks the same question, and declining removes nothing", async () => {
+  const spawnScope = { state: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." };
+  const cases: [string, Parameters<typeof app>[0], Record<string, unknown>[] | undefined, number][] = [
+    ["a connected row with no fix", { installed: true, connected: true, count: 2 }, undefined, 0],
+    ["the Remove beside a fix", { installed: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "refused", lastRefusal: spawnScope.lastRefusal }] } }, [{ ...spawnScope, space: "team" }], 1],
+  ];
+  for (const [name, options, managers, index] of cases) {
+    for (const agree of [false, true]) {
+      const a = await app(options, managers);
+      const ask = removeQuestion(a);
+      try {
+        const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]')!;
+        const buttons = [...row.querySelectorAll<HTMLButtonElement>(".space-actions button")];
+        assert.equal(buttons.findIndex(button => button.textContent === "Remove"), index, `${name}: the row has a Remove at ${index}`);
+        buttons[index]!.click(); await settle();
+        assert.deepEqual(ask.text(), ASKED("My team"), `${name}: the person is asked first`);
+        ask.part(agree ? "remove" : "cancel")!.click(); await settle();
+        assert.equal(ask.disconnects().length, agree ? 1 : 0, `${name}: ${agree ? "agreeing removes the space" : "declining removes nothing"}`);
+      } finally { a.dom.window.close(); }
+    }
+  }
+});
+
+test("one press of Remove opens the question with Cancel focused and sends nothing, and the window never uses a script dialog", async () => {
+  const a = await app({ installed: true, connected: true, count: 2 });
+  const ask = removeQuestion(a);
+  const dialogs: string[] = [];
+  for (const name of ["confirm", "alert", "prompt"] as const) (a.dom.window as unknown as Record<string, (message: string) => unknown>)[name] = message => { dialogs.push(`${name}: ${message}`); return false; };
+  try {
+    const remove = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!;
+    assert.equal(remove.getAttribute("aria-label"), "Remove My team");
+    remove.click(); await settle();
+    assert.deepEqual(ask.text(), ASKED("My team"));
+    assert.equal(ask.space(), "team");
+    assert.equal(ask.region()?.getAttribute("role"), "region");
+    assert.equal(a.doc.activeElement, ask.part("cancel"), "Cancel has focus when the question opens");
+    assert.equal(ask.disconnects().length, 0);
+    assert.deepEqual(dialogs, []);
+  } finally { a.dom.window.close(); }
+});
+
+test("Cancel and Escape close the question, send nothing, keep the row, and return focus to that row's Remove", async () => {
+  for (const close of ["cancel", "escape"] as const) {
+    const a = await app({ installed: true, connected: true, count: 2 });
+    const ask = removeQuestion(a);
+    try {
+      const remove = () => a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!;
+      remove().click(); await settle();
+      if (close === "cancel") ask.part("cancel")!.click(); else pressEscape(a, ask.part("cancel")!);
+      await settle();
+      assert.equal(ask.region(), null, `${close} closes the question`);
+      assert.equal(ask.disconnects().length, 0, `${close} sends nothing`);
+      assert.ok(a.doc.querySelector('#connected-spaces [data-space="team"]'), `${close} keeps the row`);
+      assert.equal(a.doc.activeElement, remove(), `${close} returns focus to the row's Remove`);
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("Remove on the question sends one request for that space, shows its progress while it runs, and a second press sends nothing", async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let disconnects = 0;
+  const a = await app({ installed: true, connected: true, count: 2, serviceControl: request => {
+    if (request.op !== "service-disconnect") return undefined;
+    disconnects++;
+    return undefined;
+  } });
+  const ask = removeQuestion(a);
+  const invoke = (a.dom.window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: { request?: { op?: string } }) => Promise<unknown> } }).__TAURI_INTERNALS__;
+  const original = invoke.invoke.bind(invoke);
+  invoke.invoke = async (cmd, args) => { if (args?.request?.op === "service-disconnect") await held; return original(cmd, args); };
+  try {
+    a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!.click(); await settle();
+    const confirm = ask.part("remove")!;
+    confirm.click(); confirm.click(); await settle();
+    assert.equal(ask.region(), null, "the question closes when Remove is pressed");
+    assert.match(a.doc.querySelector('[role="status"][data-action-progress]')?.textContent ?? "", /^Removing My team from this computer…$/, "the progress shows while the request runs");
+    const rowRemove = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button[aria-label="Remove My team"]');
+    assert.ok(rowRemove, "the row keeps its Remove while the request runs");
+    assert.deepEqual([rowRemove.disabled, rowRemove.getAttribute("aria-busy"), rowRemove.hasAttribute("data-progress-control")], [true, "true", true],
+      "the progress is on the row's own Remove, which is disabled while the request runs");
+    rowRemove.click(); await settle();
+    assert.equal(ask.region(), null, "the busy row's Remove opens nothing");
+    release(); await settle();
+    assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }], "exactly one request, for exactly that space");
+    assert.equal(disconnects, 1);
+    assert.equal(a.doc.querySelector('#connected-spaces [data-space="team"]'), null, "the verified result shows the row gone");
+  } finally { a.dom.window.close(); }
+});
+
+test("a status push while the question is open keeps it on the same space, or closes it with nothing sent when that space can no longer be removed", async () => {
+  const two = (spaces: Record<string, unknown>[]) => ({ mode: "account", hostSupport: "supported", spaces });
+  const row = (space: string, extra: Record<string, unknown> = {}) => ({ space, desired: true, observed: "not-requested", lastRefusal: "Manager is not answering", ...extra });
+  const manager = (space: string) => ({ space, state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 });
+  for (const change of ["still-removable", "still-removable-title-change", "gone", "not-removable"] as const) {
+    const options: Parameters<typeof app>[0] = { installed: true, account: two([row("team"), row("other")]) };
+    const managers = [manager("team"), manager("other")];
+    const a = await app(options, managers);
+    const ask = removeQuestion(a);
+    try {
+      a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] .space-actions button')!.click(); await settle();
+      const before = a.doc.querySelector('#connected-spaces [data-space="team"]');
+      ask.part("remove")!.focus();
+      // Reordering repaints every row and leaves the card's title as it was. The title-change arm is the case that failed at
+      // the first fix head: the space's new state also changes the card's title, which moved focus off the question.
+      if (change === "still-removable") options.account = two([row("other"), row("team")]);
+      if (change === "still-removable-title-change") options.account = two([row("other"), row("team", { lastRefusal: "unreachable", observed: "unreachable" })]);
+      if (change === "gone") { options.account = two([row("other")]); managers.splice(0, 1); }
+      if (change === "not-removable") options.account = two([row("team", { removal: { state: "running" } }), row("other")]);
+      const title = a.node("connection-title").textContent;
+      await a.push();
+      assert.notEqual(a.doc.querySelector('#connected-spaces [data-space="team"]'), before, `${change}: the push replaced the rows`);
+      if (change === "still-removable") assert.equal(a.node("connection-title").textContent, title, "the push left the card title as it was");
+      if (change === "still-removable-title-change") assert.notEqual(a.node("connection-title").textContent, title, "the push changed the card title");
+      if (change.startsWith("still-removable")) {
+        assert.deepEqual(ask.text(), ASKED("My team"), `${change}: the question stays open`);
+        assert.equal(ask.space(), "team", `${change}: on the same space, not on the row now in its place`);
+        assert.equal(a.doc.activeElement, ask.part("remove"), `${change}: with the same focus`);
+        ask.part("remove")!.click(); await settle();
+        assert.deepEqual(ask.disconnects(), [{ op: "service-disconnect", space: "team" }]);
+      } else {
+        assert.equal(ask.region(), null, `${change}: the question closes`);
+        assert.equal(ask.disconnects().length, 0, `${change}: nothing is sent`);
+      }
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("a status push that changes the card's title keeps focus on the open question, so Escape still cancels it, and leaves focus the person moved elsewhere", async () => {
+  const account = (team: Record<string, unknown>) => ({ mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "not-requested", lastRefusal: "Manager is not answering", ...team },
+    { space: "other", desired: true, observed: "not-requested", lastRefusal: "Manager is not answering" },
+  ] });
+  const managers = [{ space: "team", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 }, { space: "other", state: "restarting", restarts: 1, hostingIntent: true, exitsInARow: 1 }];
+  for (const focus of ["question", "outside"] as const) {
+    const options: Parameters<typeof app>[0] = { installed: true, account: account({}) };
+    const a = await app(options, managers);
+    const ask = removeQuestion(a);
+    const rowRemove = (space: string) => a.doc.querySelector<HTMLButtonElement>(`#connected-spaces [data-space="${space}"] .space-actions button`)!;
+    try {
+      rowRemove("team").click(); await settle();
+      const outside = rowRemove("other");
+      if (focus === "outside") outside.focus();
+      options.account = account({ lastRefusal: "unreachable", observed: "unreachable" });
+      await a.push();
+      assert.equal(a.node("announcer").textContent, a.node("connection-title").textContent, `${focus}: the card's title is still announced`);
+      assert.equal(ask.space(), "team", `${focus}: the question stays open on its space`);
+      if (focus === "outside") {
+        // The control: with focus outside the question, the card's own rule moves it to the title, so this push does change the card.
+        assert.equal(a.doc.activeElement, a.node("connection-title"), "focus outside the question follows the card's title");
+        assert.notEqual(ask.region()?.contains(a.doc.activeElement), true, "focus the person moved away is not pulled back into the question");
+        assert.equal(ask.disconnects().length, 0);
+        continue;
+      }
+      assert.equal(a.doc.activeElement, ask.part("cancel"), "the question keeps focus through the title change");
+      pressEscape(a, a.doc.activeElement!); await settle();
+      assert.equal(ask.region(), null, "Escape closes the question");
+      assert.deepEqual(ask.disconnects(), [], "Escape sends nothing");
+      assert.equal(a.doc.activeElement, rowRemove("team"), "focus returns to that row's Remove");
     } finally { a.dom.window.close(); }
   }
 });
@@ -2964,7 +4520,7 @@ test("a space whose machine service is still registering does not ask the space 
     assert.ok(registering && waiting);
     assert.doesNotMatch(registering.textContent ?? "", /approv|space owner/i);
     assert.match(registering.textContent ?? "", /Starting/);
-    assert.match(waiting.textContent ?? "", /Approval requested\. Waiting for the space owner to approve this computer\./);
+    assert.match(waiting.textContent ?? "", /Waiting for the space owner to approve this computer\./);
   } finally { a.dom.window.close(); }
 });
 
@@ -2975,5 +4531,604 @@ test("the agent list says a starting space shows its agents once it has started 
   try {
     assert.equal(a.node("agents-heading").textContent, "Running on this computer (1 so far)");
     assert.equal(a.node("agents-unavailable").textContent, "Agents in slow show here once it has started.");
+  } finally { a.dom.window.close(); }
+});
+
+// The Restart or Remove question asked again after its list changed, and what Cancel and a later question then show and send.
+// The service answers a confirmed request with needs-confirm and a changed list, the person cancels, asks again and confirms. Every request is recorded, and the ids sent
+// must be the ids of the list the person was shown. Each ordinary case changes the list one way; the controls leave it as it was.
+const agentRow = (id: string, label = id, kind: "agent" | "host" = "agent") => ({ id, label, kind });
+const FIRST = agentRow("agent:team:one", "one in My team");
+const SECOND = agentRow("agent:team:two", "two in My team");
+const HOST_ROW = agentRow("host:team", "My team's agent host", "host");
+
+type Change = { name: string; before: ReturnType<typeof agentRow>[]; after: ReturnType<typeof agentRow>[] };
+const CHANGES: Change[] = [
+  { name: "none becomes one agent", before: [], after: [FIRST] },
+  { name: "one agent becomes none", before: [FIRST], after: [] },
+  { name: "an agent becomes another with another label and id", before: [FIRST], after: [SECOND] },
+  { name: "an agent is replaced under the same label with a new id", before: [FIRST], after: [agentRow("agent:team:one-replacement", FIRST.label)] },
+  { name: "a host becomes an agent", before: [HOST_ROW], after: [FIRST] },
+];
+const idsOf = (rows: readonly { id: string }[]): string[] => rows.map(row => row.id);
+
+/** A running service whose first confirmed request for `op` answers needs-confirm with `after`; later confirmed requests are refused, so that only a deliberate confirmation of what was shown is recorded. */
+function changingService(op: "restart" | "remove-service", before: readonly ReturnType<typeof agentRow>[], after: readonly ReturnType<typeof agentRow>[]) {
+  let answeredChanged = false;
+  let listed = before;
+  return (r: Request): Record<string, unknown> | undefined => {
+    if (r.op === "service") return { ...runningService, agents: listed.map(row => row.label), lines: listed };
+    if (r.op !== op) return undefined;
+    if (r.confirm !== true) return { state: "needs-confirm", agents: listed.map(row => row.label), lines: listed };
+    if (!answeredChanged) { answeredChanged = true; listed = after; return { state: "needs-confirm", agents: after.map(row => row.label), lines: after }; }
+    return { state: op === "restart" ? "restarted" : "kept" };
+  };
+}
+/** A running service whose list never changes. A confirmed request is answered with a final state, so the only thing the cell reads is which ids that request carried. */
+function steadyService(op: "restart" | "remove-service", rows: readonly ReturnType<typeof agentRow>[]) {
+  return (r: Request): Record<string, unknown> | undefined => {
+    if (r.op === "service") return { ...runningService, agents: rows.map(row => row.label), lines: rows };
+    if (r.op !== op) return undefined;
+    if (r.confirm !== true) return { state: "needs-confirm", agents: rows.map(row => row.label), lines: rows };
+    return { state: op === "restart" ? "restarted" : "kept" };
+  };
+}
+const confirmed = (a: { calls: Request[] }, op: string): string[][] => JSON.parse(JSON.stringify(a.calls.filter(r => r.op === op && r.confirm === true).map(r => r.agents)));
+const reviewLabels = (a: { node: (id: string) => HTMLElement }): string[] => [...a.node("service-manage-agents").querySelectorAll("li")].map(li => li.textContent ?? "");
+
+for (const op of ["restart", "remove-service"] as const) {
+  const open = op === "restart" ? "restart-service" : "remove-service";
+  for (const change of CHANGES) {
+    test(`${op}: ${change.name}, the changed question is cancelled and asked again, and the ids sent are the ids shown`, async () => {
+      const a = await app({ installed: true, connected: true, serviceControl: changingService(op, change.before, change.after) });
+      try {
+        await a.click("view-settings");
+        await a.click(open);
+        await a.click("service-manage-confirm");
+        assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the changed question shows the changed list");
+        const calls = a.calls.length;
+        await a.click("service-manage-cancel");
+        assert.equal(a.calls.slice(calls).filter(r => r.op === op).length, 0, "Cancel sends no operation");
+        assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+        assert.equal(a.node("service-agent-names").textContent, change.after.map(row => row.label).join(""), "Settings behind the question lists the changed agents, not the earlier ones");
+        await a.click(open);
+        assert.deepEqual(reviewLabels(a), change.after.map(row => row.label), "the question asked again shows the changed list");
+        await a.click("service-manage-confirm");
+        assert.deepEqual(confirmed(a, op), [idsOf(change.before), idsOf(change.after)], "the first confirmation sent the ids it showed, and the one after the changed question sent the ids of the changed list");
+      } finally { a.dom.window.close(); }
+    });
+  }
+
+  test(`${op}: an unchanged list, cancelled before any confirmation and asked again, sends the same id once`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: steadyService(op, [FIRST]) });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      const calls = a.calls.length;
+      await a.click("service-manage-cancel");
+      assert.equal(a.calls.slice(calls).filter(r => r.op === op).length, 0, "Cancel of the first question sends no operation");
+      assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+      assert.equal(a.node("service-agent-names").textContent, FIRST.label, "Settings behind the question lists the same agent");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [FIRST.label]);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op), [idsOf([FIRST])], "one confirmation, with the unchanged id");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("restart: a list that grows from none to one asks again with the history warning, not the none-running sentence", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: changingService("restart", [], [FIRST]) });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    await a.click("service-manage-cancel");
+    await a.click("restart-service");
+    const panel = visibleText(a.node("service-manage-confirmation"));
+    assert.ok(!panel.includes(NONE), "an agent is running, so the question does not say none are");
+    assert.ok(panel.includes("Some agents may lose their conversation history."), "the history warning is shown");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "the warning is the heading's description");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: a list that shrinks to none, cancelled and asked again, says none are running and sends no id", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: changingService("restart", [FIRST], []) });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    await a.click("service-manage-cancel");
+    assert.equal(visibleText(a.node("service-manage-row")).includes(NONE), true, "Settings behind the question says none are running");
+    await a.click("restart-service");
+    assert.equal(occurrences(visibleText(a.node("service-manage-confirmation")), NONE), 1);
+    await a.click("service-manage-confirm");
+    assert.deepEqual(confirmed(a, "restart"), [idsOf([FIRST]), []], "the first confirmation sent the agent it showed, and the one after the question that shows none sends no id");
+  } finally { a.dom.window.close(); }
+});
+
+// The order a service read and a confirmed request answer in, around Cancel. The fixture holds replies by hand and tags each service read with its own version, so the cell can say which read
+// the Settings text came from. `service-manage.ts` serialises reads: `load` returns at once while one is outstanding (:283), and a status change that arrives meanwhile queues one more read
+// through `reloadInventory` (:370, run at :295). So a newer read C never overtakes an older A; C starts when A returns. B below is the changed question a confirmed request answers.
+interface Hold<T> { readonly promise: Promise<T>; release(value: T): void }
+const hold = <T,>(): Hold<T> => { let release!: (value: T) => void; const promise = new Promise<T>(resolve => { release = resolve; }); return { promise, release }; };
+const versioned = (rows: readonly ReturnType<typeof agentRow>[], version: string): Record<string, unknown> => ({ ...runningService, version, agents: rows.map(row => row.label), lines: rows });
+/** The status a push carries: its managers row differs per `tag`, which is what the portrait's inventory snapshot reads, so a push with a new tag asks for a fresh service read. */
+const inventoryStatus = (tag: string): Record<string, unknown> => ({
+  state: "ready", version: "test",
+  managers: [{ space: tag, state: "starting", reason: "a read for the order cells", observedAt: new Date(0).toISOString() }],
+  account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] },
+});
+const portraitText = (a: { node: (id: string) => HTMLElement }): string => `${a.node("service-portrait").textContent} ${a.node("service-agent-names").textContent}`;
+
+for (const op of ["restart", "remove-service"] as const) {
+  const open = op === "restart" ? "restart-service" : "remove-service";
+  // The service answers the first read with the earlier list, the held read A with a list tagged v2, and the confirmed request with a needs-confirm that carries the changed list B.
+  // `holdA` holds read A; `holdB` holds the confirmed request's reply.
+  // `counts` is the test's own counter of service reads started, so a cell can say that a read really started before a press; it is not read from the product.
+  // `holdC` holds the third read; `reask` is the list the service asks about when the changed question B is confirmed (the daemon re-asking C).
+  const scenario = (options: { holdA?: Hold<Record<string, unknown>>; holdB?: Hold<Record<string, unknown>>; holdC?: Hold<Record<string, unknown>>; newer?: Record<string, unknown>; reask?: readonly ReturnType<typeof agentRow>[]; counts?: { reads: number } }) => {
+    const before = [FIRST], changed = [SECOND];
+    let readNumber = 0, confirmations = 0;
+    return (r: Request): Record<string, unknown> | Promise<Record<string, unknown> | undefined> | undefined => {
+      if (r.op === "service") {
+        readNumber++;
+        if (options.counts) options.counts.reads = readNumber;
+        if (readNumber === 1) return versioned(before, "0.192.1");
+        if (readNumber === 2 && options.holdA) return options.holdA.promise;
+        if (readNumber === 3 && options.holdC) return options.holdC.promise;
+        return options.newer ?? versioned(before, `0.192.${readNumber}`);
+      }
+      if (r.op !== op) return undefined;
+      if (r.confirm !== true) return { state: "needs-confirm", agents: before.map(row => row.label), lines: before };
+      confirmations++;
+      if (confirmations >= 2 && options.reask) return needs(options.reask);
+      return options.holdB ? options.holdB.promise : { state: "needs-confirm", agents: changed.map(row => row.label), lines: changed };
+    };
+  };
+  const needs = (rows: readonly ReturnType<typeof agentRow>[]): Record<string, unknown> => ({ state: "needs-confirm", agents: rows.map(row => row.label), lines: rows });
+
+  // RED at main: read A is started before the changed question and answers after Cancel with the earlier list. The question showed the changed list; Cancel must not bring A's older list back.
+  test(`${op}: a service read started before the changed question and answered after Cancel does not restore the older list`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question shows the changed list");
+      await a.click("service-manage-cancel");
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "straight after Cancel, before A answers, Settings lists the changed agents");
+      holdA.release(versioned([FIRST], "0.192.9"));
+      await settle();
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "after the older read A answers, Settings keeps the changed agents");
+    } finally { a.dom.window.close(); }
+  });
+
+  // RED at main for the same reason, answered BEFORE Cancel while the changed question is open: the open question must keep B, and Cancel must then show B's list, not A's.
+  test(`${op}: a service read started before the changed question and answered while it is open leaves the question on its list, and Cancel shows the changed list`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      holdA.release(versioned([FIRST], "0.192.9"));
+      await settle();
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the open question keeps the changed list when an older read answers");
+      await a.click("service-manage-cancel");
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "Cancel shows the changed list and not the older read's");
+    } finally { a.dom.window.close(); }
+  });
+
+  // GUARD: a read C that starts after A returned reads a newer list, and it wins; the question open meanwhile is not changed under the person.
+  test(`${op}: a newer read answered while the changed question is open does not change the question, and shows after Cancel`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ newer: versioned([agentRow("agent:team:three", "three in My team")], "0.192.7") }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the newer read does not change the open question's names");
+      await a.click("service-manage-cancel");
+      assert.ok(portraitText(a).includes("three in My team"), "after Cancel, Settings shows the newer read's list");
+    } finally { a.dom.window.close(); }
+  });
+
+  // GUARD: the same newer read, answered after Cancel. Cancel showed the changed list; the newer read then replaces it, which is the newest list and so correct.
+  test(`${op}: a newer read answered after Cancel shows its own list`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ newer: versioned([agentRow("agent:team:three", "three in My team")], "0.192.7") }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      await a.click("service-manage-cancel");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.ok(portraitText(a).includes("three in My team"), "the newer read's list is shown once it answers");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), ["three in My team"], "the question asked again is about the newer list");
+    } finally { a.dom.window.close(); }
+  });
+
+  // CONTROL (predicted GREEN at main): the changed question B is open and a host-only read C is accepted meanwhile; confirming B WITHOUT Cancel sends B's ids and no others, never C's, and the service
+  // then asks about C, which carries no history warning. What would make it fail: a product that lets an accepted read replace the open question's names, its copy and description, or its ids;
+  // each of those assertions reads the open question before the press, and the sequence assertion reads what was sent.
+  test(`${op}: confirming the changed question while a host-only read was accepted sends only the changed ids, and the service asks about the host`, async () => {
+    const counts = { reads: 0 };
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ counts, newer: versioned([HOST_ROW], "0.192.7"), reask: [HOST_ROW] }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      const copyOfB = a.node("service-manage-copy").textContent;
+      const describedOfB = a.node("service-manage-title").getAttribute("aria-describedby");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question is open");
+      const readsBefore = counts.reads;
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.equal(counts.reads, readsBefore + 1, "the host-only read started while the question was open");
+      assert.match(a.node("service-portrait").textContent ?? "", /version 0\.192\.7/, "the host-only read was accepted");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the open question keeps the changed names");
+      assert.equal(a.node("service-manage-copy").textContent, copyOfB, "the open question keeps its copy");
+      assert.equal(a.node("service-manage-title").getAttribute("aria-describedby"), describedOfB, "the open question keeps its description");
+      const callsBefore = a.calls.length;
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op), [idsOf([FIRST]), idsOf([SECOND])], "the requests are the earlier ids and then the changed ids alone, never the host's");
+      assert.equal(a.calls.slice(callsBefore).filter(r => r.op === op && r.confirm === true).length, 1, "one request for the press");
+      assert.deepEqual(reviewLabels(a), [HOST_ROW.label], "the service then asks about the host");
+      assert.ok(!(a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "a host-only question carries no history warning");
+    } finally { a.dom.window.close(); }
+  });
+
+  // RED at main: the host-only read C starts while the changed question B is open and is HELD across Cancel. Cancel sends no operation and returns focus, and straight after it, while C is held,
+  // Settings must list B's changed agents; at main Cancel repaints the portrait from the older read A. Then C answers: its summary shows, and reopening asks about C.
+  test(`${op}: a read held across Cancel leaves Settings on the changed list until it answers, then shows it and is asked about`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const holdC = hold<Record<string, unknown>>();
+    const counts = { reads: 0 };
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ counts, holdA, holdC }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      assert.equal(counts.reads, 2, "read A started before the question was confirmed");
+      await a.click(open);
+      await a.click("service-manage-confirm");
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question is open");
+      holdA.release(versioned([FIRST], "0.192.5"));
+      await settle();
+      a.options.homeStatus = inventoryStatus("three");
+      await a.push();
+      assert.equal(counts.reads, 3, "read C started while the changed question was open");
+      const callsBefore = a.calls.length;
+      await a.click("service-manage-cancel");
+      assert.equal(a.calls.slice(callsBefore).filter(r => r.op === op).length, 0, "Cancel sends no operation");
+      assert.equal(a.doc.activeElement?.id, open, "Cancel returns focus to the button that asked");
+      assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(FIRST.label), "while C is held, Settings lists the changed agents");
+      holdC.release(versioned([HOST_ROW], "0.192.7"));
+      await settle();
+      assert.match(a.node("service-portrait").textContent ?? "", /version 0\.192\.7/, "C's summary is shown once it answers");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [HOST_ROW.label], "reopening asks about C");
+    } finally { a.dom.window.close(); }
+  });
+
+  // The full read A, answered around the changed question B, carries what only a full read carries: the recovery state (busy, identity unknown, absent, unreadable service, unreadable agents, an
+  // installation this app does not own or cannot name) and the held note of a stopped service. B carries managed lines and nothing else, so what A says about those must survive B. The
+  // two stopped cells (withB) are RED at main: B's managed agent must be listed beside the held note, and at main the portrait is the older empty list A gave. The rest are GREEN at main, where the portrait is whatever the last accepted read gave. What would make one fail: a product that drops or ignores a full reply when B has refreshed
+  // the portrait (the recovery button, the sentence or the held note goes missing), or that takes B's agents into a portrait that is not owned, known and readable (B's name then shows).
+  const recoveryCases: { name: string; reply: Record<string, unknown>; says: readonly string[]; action: string; notB: boolean; withB?: boolean }[] = [
+    { name: "a stopped service holding one agent", reply: { ...stoppedPortraitReply, version: "0.192.9", heldAgents: known(1) }, says: [heldSentence(1)], action: "", notB: false, withB: true },
+    { name: "a stopped service holding an unchecked number", reply: { ...stoppedPortraitReply, version: "0.192.9", heldAgents: { state: "unknown" } }, says: [UNCHECKED_OTHER], action: "", notB: false, withB: true },
+    { name: "unreadable agents", reply: { ...runningService, version: "0.192.9", agents: null, lines: null }, says: [UNREADABLE], action: "Check again", notB: true },
+    { name: "an installation this app does not own", reply: { ...runningService, version: "0.192.9", own: false, agents: [FIRST.label], lines: [FIRST] }, says: ["This app can't restart or remove it."], action: "Repair", notB: true },
+    { name: "an installation of unknown kind", reply: { ...runningService, version: "0.192.9", kind: null, agents: [FIRST.label], lines: [FIRST] }, says: ["This app can't restart or remove it."], action: "Repair", notB: true },
+    { name: "a service that is absent", reply: { availability: "absent" }, says: ["No background service is set up."], action: "Set up again", notB: true },
+    { name: "a service that could not be read", reply: { ...runningService, version: "0.192.9", availability: "unknown", agents: null, lines: null }, says: ["The background service could not be read."], action: "Repair", notB: true },
+    { name: "an installation whose identity is unknown", reply: { availability: "running", identityKnown: false }, says: ["We couldn't tell what set it up."], action: "Repair", notB: true },
+    { name: "a service that is busy", reply: { availability: "running", identityKnown: false, busy: true }, says: ["The background service is busy."], action: "Check again", notB: true },
+  ];
+  for (const state of recoveryCases) {
+    test(`${op}: ${state.name}, said by a read answered after the changed question, is kept after Cancel`, async () => {
+      const holdA = hold<Record<string, unknown>>();
+      const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA }), homeStatus: inventoryStatus("one") });
+      try {
+        await a.click("view-settings");
+        a.options.homeStatus = inventoryStatus("two");
+        await a.push();
+        await a.click(open);
+        await a.click("service-manage-confirm");
+        assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question is open");
+        holdA.release(state.reply);
+        await settle();
+        assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question remains open after the full read answers");
+        assert.equal(a.node("service-manage-confirmation").hidden, false, "the changed question is shown, not only filled in");
+        assert.equal(a.node("service-manage-cancel").closest("[hidden]"), null, "Cancel is offered before it is pressed");
+        await a.click("service-manage-cancel");
+        const row = visibleText(a.node("service-manage-row"));
+        for (const sentence of state.says) assert.equal(occurrences(row, sentence), 1, `Settings says ${JSON.stringify(sentence)} once`);
+        assert.equal(a.node<HTMLButtonElement>("service-manage-action").hidden, state.action === "", state.action ? "the recovery button is offered" : "no recovery button is offered");
+        if (state.action) assert.equal(a.node("service-manage-action").textContent, state.action, "the recovery button is the one the full read asked for");
+        if (state.withB) assert.ok(row.includes(SECOND.label), "the changed agents are listed in a stopped service that holds agents");
+        if (state.notB) assert.ok(!row.includes(SECOND.label), "the changed agents are not taken into a portrait that is not owned, known and readable");
+      } finally { a.dom.window.close(); }
+    });
+  }
+
+  // The middle order: read A started, confirm pressed, A answered between the press and B, then B released, Cancel, reopen. The reopened question must ask about B's list and send B's ids.
+  test(`${op}: a read answered between the confirm press and the changed question does not bring the older ids back`, async () => {
+    const holdA = hold<Record<string, unknown>>();
+    const holdB = hold<Record<string, unknown>>();
+    const a = await app({ installed: true, connected: true, serviceControl: scenario({ holdA, holdB }), homeStatus: inventoryStatus("one") });
+    try {
+      await a.click("view-settings");
+      a.options.homeStatus = inventoryStatus("two");
+      await a.push();
+      await a.click(open);
+      a.node<HTMLButtonElement>("service-manage-confirm").click();
+      await settle();
+      holdA.release(versioned([FIRST], "0.192.8"));
+      await settle();
+      assert.match(a.node("service-portrait").textContent ?? "", /version 0\.192\.8/, "A's reply is accepted, shown by its own version, while B is held");
+      holdB.release(needs([SECOND]));
+      await settle();
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the changed question shows the changed list");
+      await a.click("service-manage-cancel");
+      await a.click(open);
+      assert.deepEqual(reviewLabels(a), [SECOND.label], "the reopened question asks about the changed list, not A's");
+      await a.click("service-manage-confirm");
+      assert.deepEqual(confirmed(a, op).at(-1), idsOf([SECOND]), "the ids sent are the ids of the list shown");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// After a Restart that succeeds, what Settings holds about the service is the answer from before the Restart. Until a read that started after the success answers, Settings says it is checking and
+// offers no new Restart, Remove or Stop. A read that started before the success cannot be that answer, also when Settings is closed and opened again, and a read is not started while Settings is closed.
+// An ordinary background read, with no Restart, changes nothing. `counts` is the test's own counter of service reads started, not a product value.
+const CHECKING = "Checking the background service\u2026";
+const restartService = (options: { holdOlder?: Hold<Record<string, unknown>>; holdAfter?: Hold<Record<string, unknown>>; counts: { reads: number }; firstRows?: readonly ReturnType<typeof agentRow>[]; laterRows?: readonly ReturnType<typeof agentRow>[] }) => {
+  let reads = 0;
+  const after = options.holdOlder ? 3 : 2;
+  return (r: Request): Record<string, unknown> | Promise<Record<string, unknown> | undefined> | undefined => {
+    if (r.op === "service") {
+      reads++;
+      options.counts.reads = reads;
+      if (reads === 1) return versioned(options.firstRows ?? [FIRST], "0.192.1");
+      if (reads === 2 && options.holdOlder) return options.holdOlder.promise;
+      if (reads === after && options.holdAfter) return options.holdAfter.promise;
+      return versioned(options.laterRows ?? [FIRST], `0.193.${reads}`);
+    }
+    if (r.op !== "restart") return undefined;
+    return r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [FIRST.label], lines: [FIRST] };
+  };
+};
+/** A service reply the app cannot read: its availability is none of the four it knows, so the read ends in the Repair outcome the app already shows for a read that fails. */
+const UNREADABLE_REPLY = { availability: "unsupported" };
+const READ_FAILED = "The background service could not be read.";
+const restartAndRemoveOffered = (a: Awaited<ReturnType<typeof app>>): boolean[] => ["restart-service", "remove-service"].map(id => (a.node(id) as HTMLButtonElement).closest("[hidden]") === null && !(a.node(id) as HTMLButtonElement).disabled);
+type RestartApp = Awaited<ReturnType<typeof app>>;
+const mountRestart = (options: Parameters<typeof restartService>[0]): Promise<RestartApp> =>
+  app({ installed: true, connected: true, serviceControl: restartService(options), homeStatus: inventoryStatus("one") });
+const serviceLine = (a: RestartApp): string => a.node("service-portrait").textContent ?? "";
+const newControls = (a: RestartApp): boolean[] => ["restart-service", "remove-service", "stop-service"].map(id => {
+  const control = a.node(id) as HTMLButtonElement;
+  return control.closest("[hidden]") === null && !control.disabled;
+});
+/** Read A starts before the Restart is confirmed, and is held; the Restart then succeeds. */
+const restartWhileReadHeld = async (a: RestartApp): Promise<void> => {
+  await a.click("view-settings");
+  a.options.homeStatus = inventoryStatus("two");
+  await a.push();
+  await a.click("restart-service");
+  await a.click("service-manage-confirm");
+};
+
+test("restart: a read held after a success that had no read in flight leaves no old summary and no new Restart, Remove or Stop until it answers", async () => {
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdAfter, counts });
+  try {
+    await a.click("view-settings");
+    assert.match(serviceLine(a), /version 0\.192\.1/, "the first read is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "before the Restart, Restart, Remove and Stop are offered");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.equal(counts.reads, 2, "a read started after the success");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered while the check is held");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: a read that started before the success is held, and Settings says it is checking and offers no new Restart, Remove or Stop", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, counts });
+  try {
+    await restartWhileReadHeld(a);
+    assert.equal(counts.reads, 2, "the older read started before the confirm press and is held");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: the older read answering does not satisfy the check, and a read made after the success does", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.equal(counts.reads, 3, "a read started after the success, once the older read answered");
+    assert.ok(!serviceLine(a).includes("0.192.9"), "the older read's answer is not shown as the service's state");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered until the later read answers");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: Settings closed and opened again before the older read answers says it is checking, and the older answer does not end the check", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    await a.click("view-connection");
+    assert.equal(counts.reads, 2, "no read starts while Settings is closed");
+    await a.click("view-settings");
+    assert.ok(serviceLine(a).includes(CHECKING), "reopened, Settings says it is checking, and not the answer from before the Restart");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered after reopening");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.equal(counts.reads, 3, "a read started after the success once the older read answered");
+    assert.ok(!serviceLine(a).includes("0.192.9"), "the older read's answer is not shown as the service's state");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+test("restart: Settings closed while the older read answers, then opened, starts a read and says it is checking until that read answers", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    await a.click("view-connection");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.equal(counts.reads, 2, "no read starts while Settings is closed, and the older answer does not start one");
+    await a.click("view-settings");
+    assert.equal(counts.reads, 3, "opening Settings starts a read after the success");
+    assert.ok(serviceLine(a).includes(CHECKING), "reopened, Settings says it is checking, and not the older read's answer");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered after reopening");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+// GUARD, predicted GREEN at main: with no Restart, a background read that is held leaves the summary and the controls as they were, and its answer is shown when it arrives.
+// It turns red if a product retires the summary on any read and not only after a successful Restart.
+test("restart: an ordinary background read leaves the summary and the controls alone while it is held, and shows its answer", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, counts });
+  try {
+    await a.click("view-settings");
+    a.options.homeStatus = inventoryStatus("two");
+    await a.push();
+    assert.equal(counts.reads, 2, "a background read started and is held");
+    assert.match(serviceLine(a), /version 0\.192\.1/, "the summary is the one already shown");
+    assert.deepEqual(newControls(a), [true, true, true], "Restart, Remove and Stop are offered");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.192\.9/, "the background read's answer is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered");
+  } finally { a.dom.window.close(); }
+});
+
+// GUARD, predicted GREEN at main: a question that is open stays as it is while a background read is held and when it answers. It turns red if a product closes or rewrites an open question on a read.
+test("restart: an open question is unchanged while a background read is held and when it answers", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, counts });
+  try {
+    await a.click("view-settings");
+    a.options.homeStatus = inventoryStatus("two");
+    await a.push();
+    await a.click("restart-service");
+    assert.deepEqual(reviewLabels(a), [FIRST.label], "the question names the agent");
+    assert.equal((a.node("service-manage-confirm") as HTMLButtonElement).disabled, false, "Confirm is offered while the read is held");
+    holdOlder.release(versioned([FIRST], "0.192.9"));
+    await settle();
+    assert.deepEqual(reviewLabels(a), [FIRST.label], "the question is unchanged after the read answers");
+    assert.equal((a.node("service-manage-confirm") as HTMLButtonElement).disabled, false, "Confirm is offered after the read answers");
+  } finally { a.dom.window.close(); }
+});
+
+// A read made after the success that fails ends the check with the Repair outcome the app already shows, and that outcome offers Repair and no new Restart or Remove. Predicted RED at main at
+// its first assertion: Settings keeps the answer from before the Restart while the read is held. Its later lines pass at main when the read is not held, so they guard the fix and do not detect a defect.
+test("restart: a read made after the success that fails ends the check with Repair, and offers no new Restart or Remove", async () => {
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdAfter, counts });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.equal(counts.reads, 2, "a read started after the success");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    holdAfter.release(UNREADABLE_REPLY);
+    await settle();
+    assert.ok(!serviceLine(a).includes(CHECKING), "the failed read ends the check");
+    assert.ok(serviceLine(a).includes(READ_FAILED), "Settings says the service could not be read");
+    assert.equal(a.node("service-manage-action").textContent, "Repair", "the outcome offers Repair");
+    assert.equal((a.node("service-manage-action") as HTMLButtonElement).closest("[hidden]"), null, "Repair is offered");
+    assert.deepEqual(restartAndRemoveOffered(a), [false, false], "no new Restart or Remove is offered");
+  } finally { a.dom.window.close(); }
+});
+
+// A read that started before the success and fails cannot end the check. Settings keeps saying it is checking, shows no Repair outcome, a read starts after the success, and its answer ends the check.
+// Predicted RED at main at the read count: the older read's failure ends in the Repair outcome and no read is started after it.
+test("restart: a read that started before the success and fails does not end the check, and a read made after the success does", async () => {
+  const holdOlder = hold<Record<string, unknown>>();
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdOlder, holdAfter, counts });
+  try {
+    await restartWhileReadHeld(a);
+    holdOlder.release(UNREADABLE_REPLY);
+    await settle();
+    assert.equal(counts.reads, 3, "a read started after the success once the older read failed");
+    assert.ok(serviceLine(a).includes(CHECKING), "Settings says it is checking: the older failure does not end the check");
+    assert.ok(!serviceLine(a).includes(READ_FAILED), "the older failure is not shown as the service's state");
+    assert.notEqual(a.node("service-manage-action").textContent, "Repair", "no Repair outcome is offered for the older failure");
+    assert.deepEqual(newControls(a), [false, false, false], "no new Restart, Remove or Stop is offered while the later read is held");
+    holdAfter.release(versioned([FIRST], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.deepEqual(newControls(a), [true, true, true], "the controls are offered again");
+  } finally { a.dom.window.close(); }
+});
+
+// The read made after the success differs from the first in its agent, and so in the history warning of a new Restart. The summary shows the new agent and not the old host, and a Restart asked
+// after the check lists the new agent with the warning. Predicted RED at main at the first assertion, the same as the cells above; the lines after it are what the fixed product must satisfy.
+test("restart: after the check ends, Settings shows the changed agent and a new Restart asks about it with the history warning", async () => {
+  const holdAfter = hold<Record<string, unknown>>();
+  const counts = { reads: 0 };
+  const a = await mountRestart({ holdAfter, counts, firstRows: [HOST_ROW], laterRows: [SECOND] });
+  try {
+    await a.click("view-settings");
+    assert.ok(portraitText(a).includes(HOST_ROW.label), "before the Restart, Settings lists the agent host");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.ok(serviceLine(a).includes(CHECKING), "after the success Settings says it is checking, and not the answer from before the Restart");
+    assert.ok(!portraitText(a).includes(HOST_ROW.label), "the host from before the Restart is not listed while the check is held");
+    holdAfter.release(versioned([SECOND], "0.193.0"));
+    await settle();
+    assert.match(serviceLine(a), /version 0\.193\.0/, "the answer made after the success is shown");
+    assert.ok(portraitText(a).includes(SECOND.label) && !portraitText(a).includes(HOST_ROW.label), "Settings lists the changed agent and not the host");
+    await a.click("restart-service");
+    assert.deepEqual(reviewLabels(a), [SECOND.label], "a new Restart asks about the changed agent");
+    assert.ok((a.node("service-manage-copy").textContent ?? "").includes("Some agents may lose their conversation history"), "the question carries the history warning");
+    assert.ok((a.node("service-manage-title").getAttribute("aria-describedby") ?? "").split(/\s+/).includes("service-manage-copy"), "the heading points at the warning");
   } finally { a.dom.window.close(); }
 });

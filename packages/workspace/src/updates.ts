@@ -1,11 +1,10 @@
 import { clearWindowsUpdateAfterManualSuccess } from "./update-windows-state.js";
-import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { mkSecretDir, oneLine, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { hasDuplicateNames, mkSecretDir, oneLine, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 import { recoveryOwner, recoverySnapshotProblem } from "./update-recovery.js";
-import { shellPath } from "./local-record-source.js";
+import { readLocalRecordSource, shellPath } from "./local-record-source.js";
 import { readUpdateFallback, supersedesFallback, type UpdateFallback } from "./update-fallback.js";
 
 const workflowUpdatePrefix = "The new Cotal version is waiting for ";
@@ -17,13 +16,6 @@ export function workflowUpdateWait(space: string, runId?: string): string {
 
 export function isWorkflowUpdateWait(reason: string | undefined): reason is `${typeof workflowUpdatePrefix}${string}` {
   return reason?.startsWith(workflowUpdatePrefix) === true;
-}
-
-/** Shared CLI and daemon update preferences, independent of telemetry. */
-export interface UpdateSettings {
-  readonly v: 1;
-  readonly auto: boolean;
-  readonly notify: boolean;
 }
 
 /** Target-issued local update actions. Unknown work never grants restart or stop authority. */
@@ -87,44 +79,143 @@ function save(name: string, value: unknown): void {
   writeSecretFileAtomic(join(homeCotalDir(), name), `${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** Missing preferences use defaults. Explicit preference commands may preserve and reset damaged JSON. */
-export function readUpdateSettings(recovered?: (backup: string) => void): UpdateSettings {
-  const defaults: UpdateSettings = { v: 1, auto: true, notify: true };
-  const path = join(homeCotalDir(), "update-settings.json");
-  let contents: Buffer;
-  try { contents = readFileSync(path); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return defaults;
-    throw error;
-  }
-  let value: unknown;
-  try { value = JSON.parse(contents.toString("utf8")); }
-  catch (error) { if (!recovered) throw error; }
-  const record = value as UpdateSettings;
-  if (record && record.v === 1 && typeof record.auto === "boolean" && typeof record.notify === "boolean") return record;
-  if (!recovered) throw new Error("invalid update settings in update-settings.json");
-  const backup = `${path}.corrupt.${randomBytes(8).toString("hex")}`;
-  mkSecretDir(homeCotalDir());
-  writeSecretFileCreateOnly(backup, contents);
-  save("update-settings.json", defaults);
-  recovered(backup);
-  return defaults;
+/** The largest recovery record any reader accepts: a compatibility ceiling shared by every reader of the file, so that a record an earlier
+ *  release wrote, with a child's whole output in its reason, still reads. It is not a proven maximum for such files. The writer keeps records far
+ *  smaller (see {@link boundedUpdateReason}) and refuses to start a step whose record would pass this ({@link assertUpdateRecoveryFits}). */
+export const UPDATE_RECOVERY_LIMIT = 8 * 1024 * 1024;
+
+/** The sentence a person reads when a recovery record would be too large to save. */
+export const updateRecordTooLarge = "The recovery record for this step would be too large to save, so Cotal left everything as it was.";
+
+/** Thrown, before anything is changed, when the record a step needs would pass {@link UPDATE_RECOVERY_LIMIT}. The text carries no path and no command. */
+export class UpdateRecordTooLarge extends Error {
+  constructor() { super(updateRecordTooLarge); this.name = "UpdateRecordTooLarge"; }
 }
 
-export function setUpdateSetting(key: "auto" | "notify", enabled: boolean): UpdateSettings {
-  const settings = { ...readUpdateSettings(), [key]: enabled };
-  save("update-settings.json", settings);
-  return settings;
+/** The bytes a record occupies on disk once written: the whole record, as `save` serialises it, with every escape counted. */
+function serializedRecordBytes(record: Omit<UpdateRecovery, "v" | "recordedAt">): number {
+  return Buffer.byteLength(`${JSON.stringify({ ...record, reason: boundedUpdateReason(record.reason), v: 1, recordedAt: new Date(0).toISOString() }, null, 2)}\n`);
 }
 
-/** One atomic publication of the whole update-settings record, for a request that may change several fields. */
-export function saveUpdateSettings(settings: UpdateSettings): void {
-  save("update-settings.json", { v: 1, auto: settings.auto, notify: settings.notify });
+/** Refuses with {@link UpdateRecordTooLarge} when the record, as it will be written, passes the limit. A caller that is about to take an
+ *  irreversible step calls this with the largest record the step will write, so the step is not started when a later write could not be made.
+ *  Nothing is written and the last record on disk stays as it is. */
+export function assertUpdateRecoveryFits(record: Omit<UpdateRecovery, "v" | "recordedAt">): void {
+  if (serializedRecordBytes(record) > UPDATE_RECOVERY_LIMIT) throw new UpdateRecordTooLarge();
 }
 
-/** An unreadable recovery record is an error, never evidence that an install is healthy. */
+/** The one sentence a person reads for a recovery record Cotal cannot verify. */
+export const unverifiedUpdateRecord = "Cotal couldn't verify the last update. The update record is still saved.";
+
+/** What the recovery record is: absent or a null tombstone, valid, read securely but malformed, a version or
+ *  phase this release does not know, or not safely readable. */
+export type UpdateRecoveryState =
+  | { readonly kind: "none" }
+  | { readonly kind: "valid"; readonly record: UpdateRecovery }
+  | { readonly kind: "malformed" }
+  | { readonly kind: "unsupported" }
+  | { readonly kind: "unreadable" };
+
+export function isDamagedUpdateRecord(state: UpdateRecoveryState): state is { readonly kind: "malformed" | "unsupported" | "unreadable" } {
+  return state.kind === "malformed" || state.kind === "unsupported" || state.kind === "unreadable";
+}
+
+/** An unreadable recovery record is an error, never evidence that an install is healthy. The strict reader
+ *  and {@link readUpdateRecoveryState} classify the same bytes the same way; this one refuses every class but
+ *  absent and valid, with the one sentence. */
 export function readUpdateRecovery(): UpdateRecovery | undefined {
-  const value = readRecord("update-recovery.json");
+  const state = readUpdateRecoveryState();
+  if (state.kind === "valid") return state.record;
+  if (state.kind === "none") return undefined;
+  throw new Error(unverifiedUpdateRecord);
+}
+
+/** Classifies the record without throwing and without changing it. A caller that must not stop on a damaged
+ *  record uses this; it never treats damage as the absence of a record.
+ *
+ *  On POSIX the file is read as a regular file, owned by this account, with no group or other access, bounded by
+ *  {@link UPDATE_RECOVERY_LIMIT}, without following a link: anything else is unreadable. The Windows model
+ *  checks neither owner nor mode and does not refuse a link (see `readLocalRecordSource`), so a record there
+ *  is classified by its bytes alone. */
+export function readUpdateRecoveryState(): UpdateRecoveryState {
+  let bytes: Buffer | undefined;
+  try { bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), UPDATE_RECOVERY_LIMIT, true); }
+  catch { return { kind: "unreadable" }; }
+  if (bytes === undefined) return { kind: "none" };
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { return { kind: "malformed" }; }
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value === null) return { kind: "none" };
+    if (hasDuplicateNames(text).duplicate) return { kind: "malformed" };
+    if (unsupportedRecord(value)) return { kind: "unsupported" };
+    const record = checkedUpdateRecovery(value);
+    return record === undefined ? { kind: "none" } : { kind: "valid", record };
+  } catch { return { kind: "malformed" }; }
+}
+
+const KNOWN_PHASES: readonly string[] = ["replacing", "restoring", "verified-ready", "paused"];
+
+/** A record of another version, or of a phase this release does not know. It is not repaired by a release that cannot read it. */
+function unsupportedRecord(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as { v?: unknown; phase?: unknown };
+  if (typeof row.v === "number" && row.v !== 1) return true;
+  return row.v === 1 && typeof row.phase === "string" && !KNOWN_PHASES.includes(row.phase);
+}
+
+const REASON_LIMIT_BYTES = 8192;
+const REASON_GAP = "\n[...]\n";
+
+/** The bytes a text occupies inside a JSON string, quotes excluded: its UTF-8 length with every escape counted. */
+const serializedBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text)) - 2;
+
+/** What each kept end may take once serialized: half of what the limit leaves after the gap line. */
+const REASON_END_BYTES = (REASON_LIMIT_BYTES - serializedBytes(REASON_GAP)) >> 1;
+/** The most bytes one UTF-16 unit takes in a JSON string: a control character or a lone surrogate is written as six. */
+const MOST_BYTES_PER_UNIT = 6;
+
+const splitsPair = (text: string, at: number): boolean => at > 0 && at < text.length && (text.charCodeAt(at - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(at) & 0xfc00) === 0xdc00;
+
+/** The largest cut `end` of the text's start such that text.slice(0, end) serializes within REASON_END_BYTES, never inside a surrogate pair. Every unit
+ *  takes at least one byte, so the cut is at most REASON_END_BYTES units in, and the search reads slices of at most that many units. */
+function headEnd(text: string): number {
+  const snap = (end: number): number => (splitsPair(text, end) ? end - 1 : end);
+  let low = 0, high = Math.min(text.length, REASON_END_BYTES);
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (serializedBytes(text.slice(0, snap(middle))) <= REASON_END_BYTES) low = middle; else high = middle - 1;
+  }
+  return snap(low);
+}
+
+/** The smallest cut `start` such that text.slice(start) serializes within REASON_END_BYTES, never inside a surrogate pair. */
+function tailStart(text: string): number {
+  const snap = (start: number): number => (splitsPair(text, start) ? start + 1 : start);
+  let low = 0, high = Math.min(text.length, REASON_END_BYTES);
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (serializedBytes(text.slice(snap(text.length - middle))) <= REASON_END_BYTES) low = middle; else high = middle - 1;
+  }
+  return snap(text.length - low);
+}
+
+/** The reason a record stores, at most 8 KiB as it is written: a longer text keeps its first and its last part, cut on code-point boundaries, with
+ *  one line holding [...] between them. The measure is the serialized one, so a text of quotes, backslashes and control characters, which JSON
+ *  writes as two to six bytes each, is cut sooner than a plain one. A child's whole output can be many times larger than the reader bound, and it
+ *  is printed to the person at the time, so the stored copy is the only one bounded. A text at or under the limit is returned as it is.
+ *
+ *  The cost does not grow with the text. A text of more than 8192 units serializes past the limit whatever it holds, so it is cut without being
+ *  measured, and the two ends are found by a binary search over at most 4091 units each. */
+export function boundedUpdateReason(text: string): string {
+  if (text.length * MOST_BYTES_PER_UNIT <= REASON_LIMIT_BYTES) return text;
+  if (text.length <= REASON_LIMIT_BYTES && serializedBytes(text) <= REASON_LIMIT_BYTES) return text;
+  const head = headEnd(text);
+  return `${text.slice(0, head)}${REASON_GAP}${text.slice(Math.max(head, tailStart(text)))}`;
+}
+
+function checkedUpdateRecovery(value: unknown): UpdateRecovery | undefined {
   if (value === undefined || value === null) return undefined;
   const record = value as UpdateRecovery;
   if (!record || record.v !== 1 || !["replacing", "restoring", "verified-ready", "paused"].includes(record.phase) ||
@@ -139,8 +230,10 @@ export function readUpdateRecovery(): UpdateRecovery | undefined {
   return record;
 }
 
+/** Writes the record, which must fit {@link UPDATE_RECOVERY_LIMIT}: the check comes before the write, so a record that does not fit leaves the one on disk. */
 export function writeUpdateRecovery(record: Omit<UpdateRecovery, "v" | "recordedAt">): void {
-  save("update-recovery.json", { ...record, v: 1, recordedAt: new Date().toISOString() });
+  assertUpdateRecoveryFits(record);
+  save("update-recovery.json", { ...record, reason: boundedUpdateReason(record.reason), v: 1, recordedAt: new Date().toISOString() });
 }
 
 export const waitingRestore = "The restore is waiting for the Manager to become idle. It will finish on the next automatic update or daemon start.";
@@ -196,17 +289,57 @@ export function recordUpdateDeferral(version: string, reason: string, registry =
   saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
+export const updaterEndedBeforeCompleting = "Automatic updater ended before completing";
+
+type AttemptFields = { version?: string; failures?: number; result?: string; next?: number; deferred?: string };
+const readAttempt = (): AttemptFields | undefined => {
+  try { return readRecord("update-attempt.json") as AttemptFields | undefined; } catch { return undefined; }
+};
+const outcomeOf = ({ version, failures, result, next, deferred }: AttemptFields) => JSON.stringify({ version, failures, result, next, deferred });
+let startWait: string | undefined;
+
+/** The deferral an automatic update writes when its checks begin. It is the sixty second wait a stop that records nothing
+ *  keeps, and the update remembers it so its boundary can tell this record from one a stop wrote. */
+export function recordUpdateStartWait(version: string): void {
+  if (process.env.COTAL_AUTO_UPDATE !== "1") return;
+  recordUpdateDeferral(version, "waiting for update preflight");
+  const written = readAttempt();
+  startWait = written && outcomeOf(written);
+}
+
+/** Start an automatic attempt's accounting. The returned function counts an attempt that ended with a failure, stood
+ *  until a person acts and left the record as the scheduler wrote it or as the update's start wrote it. It is counted
+ *  once, under the release the scheduler targeted. Any other end changes nothing. An attempt that recorded a deferral,
+ *  a failure or a result is left as it recorded it. */
+export function countUnrecordedFailure(): (failed: boolean, standing: boolean) => void {
+  if (process.env.COTAL_AUTO_UPDATE !== "1") return () => {};
+  const before = readAttempt();
+  startWait = undefined;
+  return (failed, standing) => {
+    const after = readAttempt();
+    if (!failed || !standing || !before || !after) return;
+    const now = outcomeOf(after);
+    if (now !== outcomeOf(before) && now !== startWait) return;
+    // This runs in an update's failure path and never throws. A count that is not a safe integer at or above 0 is left as it is, with nothing written.
+    const earlier = before.failures ?? 0;
+    if (!Number.isSafeInteger(earlier) || earlier < 0) return;
+    const failures = earlier + 1;
+    if (!Number.isSafeInteger(failures)) return;
+    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
+  };
+}
+
 /** Schedule the release that was actually observed, with no failures carried over from another release. */
 export function recordUpdateReleaseHold(version: string, next: number): void {
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
   saveAttempt({ version, failures: previous?.version === version ? previous.failures ?? 0 : 0, result: "waiting for release hold", next });
 }
 
-/** Record an automatic attempt this account cannot make. No retry is scheduled until a successful manual update records a new result. */
+/** Record an automatic attempt this account cannot make. It counts no failure and is tried again in an hour, so a refusal the person has since cleared does not stay. */
 export function recordUpdateRefusal(version: string, reason: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  saveAttempt({ version, failures: previous?.failures ?? 0, result: reason, next: Number.MAX_SAFE_INTEGER });
+  saveAttempt({ version, failures: previous?.failures ?? 0, deferred: reason, result: reason, next: Date.now() + 3600_000 });
 }
 
 /** Keep a tombstone so completion is an atomic write, rather than an unlink race. */

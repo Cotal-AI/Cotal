@@ -274,9 +274,11 @@ it does not query a launchd domain, load a job or enable autostart. An existing
 plist remains unattributed. With no instance it reports a possible stopped-ID
 allocation, not a plist. macOS install apply refuses, because it has no native
 controller or custody records.
-Linux bare install allocates that stopped full ID only after its source validation;
-it does not start a process. If later installation fails, the allocation is
-reported as a changed resource rather than hidden or retried.
+Linux bare install checks the PATH, working folder, controller home and CLI
+entry the unit would record, and that it can look inside the user unit folder,
+before it allocates that stopped full ID; it does not start a process. If later
+installation fails, the allocation is reported as a changed resource rather
+than hidden or retried.
 The unit environment pins an absolute-entry `PATH` from this invocation;
 relative or empty entries refuse rather than acquiring another working
 directory at boot. It requires a settled stopped instance, its current
@@ -322,8 +324,17 @@ A retained native start, stop or reseed action is reported as partial by
 `service status`; it does not authorize another request. Native start and stop
 require the exact owned receipt and current native unit observation. An older
 private store is reseeded while the unit is stopped, with a separate retained
-action and refreshed generation/tree digest before start. An unconfirmed seed
-is never retried. An attributed systemd invocation can be stopped even when
+action and refreshed generation/tree digest before start. Each connector set in
+the store, and the rest of it, is bounded on its own, and the whole store again,
+so the set an update leaves beside the new one fits. A reseed is refused before
+its action exists when the store has no room for another set as large as its
+largest. An unconfirmed seed is not retried, except one case: a reseed left
+unknown for the generation the running CLI has, with no live seed writer in its
+store, is finished on the next start, and its settled stamp is read again before
+the receipt changes. A reseed also points the unit at the stable `cotal` entry its
+new seed was made for, replacing the unit file only while it holds the recorded
+bytes, so a unit installed from an earlier release runs the program its receipt
+names. An attributed systemd invocation can be stopped even when
 systemd started it outside Cotal. `service status` shows a confirmed main-process
 exit without updating the instance record. A control command records a
 confirmed exit before acting on the stopped or failed unit. If the process
@@ -701,6 +712,10 @@ On Windows, `cotal daemon stop --json` reports four scheduled-task failures unde
 
 The app's Background service row in Settings shows the state, version, verified runtime location and agent names. It reads them through `{"op":"service"}` on `cotal daemon desktop`. When the installation cannot be verified, `identityKnown` is false and the runtime location is omitted.
 
+On `cotal daemon desktop`, a plain `{"op":"install"}` reports a conflict if the installed service answers with a different version. An app that handles pending results can send `{"op":"install","acceptsPending":true}` to move its own service to the app's version without selecting a space. The bridge accepts only `true` or an omitted field. It refuses to restart if the service omits its Manager inventory or a running Manager cannot prepare for restart.
+
+A successful reply includes `installed` and the last `status` read. If the versions already matched, `serviceRefresh` is absent. Otherwise its `state` is `refreshed` once the service answers with the app's version, or `pending` with a `reason` of `agents-running`, `generation-pending`, `unconfirmed` or `another-installation`. `unconfirmed` means a restart was requested but the new version was not confirmed. For `another-installation`, the bridge leaves the service alone and reports `serviceOwner.kind` as `app` or `cli`.
+
 **Stop** and **Restart** ask for confirmation even when no agents are running. A bare `stop` or `restart` request reports `needs-confirm` and includes `lines` with stable ids and display names. A confirmation sends `confirm: true` and `agents` with the same ids in the same order, or an empty array. If the list changes, the app asks again. The daemon holds admission for new hosted agents through the native operation. **Start** and a confirmed **Restart** of a stopped service turn automatic start back on. **Stop** leaves the service installed.
 
 **Remove** shows which agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no agents are running. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.
@@ -753,7 +768,9 @@ From a terminal, run `cotal daemon repair` to check a damaged record.
 When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
-installation reports a conflict and leaves the running daemon alone.
+installation reports a conflict and leaves the running daemon alone. That holds with or without
+`acceptsPending`. `cotal daemon install` is not changed by any of this: on a service that is already
+installed it leaves the service as it is.
 
 ### Repair
 
@@ -868,6 +885,8 @@ disconnect's own path. When the removal succeeded but that start or disconnect d
 reply's `repair.state` is `removed-unfinished` and the step fails with cause `CLEANUP_UNFINISHED`,
 saying the old registration was removed and what is left. Any other answer keeps the record. Repair's own request never names the
 current instance. The daemon request is `manager-repair-cleanup {space}`.
+
+A cleanup record can name no instance when its Manager never reached its first request. Disconnect then takes the instance from the Manager identity file, or from the instance the background service holds for that Manager, and asks the space to remove that registration under the same guard.
 
 The desktop app offers Repair as the one button on the error screens whose cause it handles, and in
 the tray menu. One approval names every change it approves. After a step fails, opening the same
@@ -1143,7 +1162,7 @@ or the owner refused it, the daemon stops replaying it on account polls during t
 keeps `machineService: refused` and reports `proposal-expired` or `proposal-refused` in `lastRefusal`.
 The Manager can still accept agent launches.
 A host without the route reports account computers unsupported and keeps per-space behavior.
-A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud refused this computer." A rate limit says "Cotal Cloud asked this computer to wait." Each adds " Running agents keep running." while a space on this computer is connected, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
+A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud refused this computer." A rate limit says "Cotal Cloud asked this computer to wait." Each adds " Running agents keep running." while a space on this computer is connected, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
 Status names the holding account's sign-in address when the retained identity is known.
 The app's space row does not show that address. It says "This space is set up under another

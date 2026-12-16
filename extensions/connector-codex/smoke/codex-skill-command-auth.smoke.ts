@@ -9,15 +9,19 @@
  * no path on the wire. A listed skill runs as a turn of its own that starts the skill: `turn/start`
  * carries `{ type: "skill", name, path }` with the listed path and the args as text, and live Codex
  * puts the SKILL.md body into the model request. An unknown or disabled skill ends `refused` with
- * `not-found` and starts no turn. A skill queued behind a turn that never ends stays queued until the
+ * `not-found` and starts no turn. The list leads with Codex's `compact` command. Compact (fake only)
+ * sends `thread/compact/start`, which answers `{}` with no turn id, and reads started once Codex
+ * marks a turn as the compaction with its `contextCompaction` item; the agent is idle after that
+ * turn. Compact with arguments and an unknown command end `refused` and send nothing. A skill queued behind a turn that never ends stays queued until the
  * owner's `interrupt`, which answers `interrupted`; the stopped turn frees the thread and the skill
  * runs. With no turn running, `interrupt` answers `idle`, and so does one Codex refuses because the
- * turn ended while it was on its way (fake only). The owner's `turn` runs their words, and a PNG
+ * turn ended while it was on its way (fake only). `turn-now` (fake only) stops the running turn by
+ * its id, and the owner's words are the next turn, ahead of a queued skill and a waiting message. The owner's `turn` runs their words, and a PNG
  * they attach, as a turn of its own on the same thread: `turn/start` carries the text and the image as
  * a data URL, and live Codex puts both into the model request. `usage` answers no context until
  * Codex reports token usage, then the last call's total tokens in the model's window. Presence says
  * the agent serves interrupt, turn, images, usage and set-model, and reads native controls: the
- * catalog names Codex's native kinds, only sessions writable. The skills and the seat's Cotal MCP server read
+ * catalog names Codex's native kinds, mcp, extensions, sessions, tasks and settings writable. The skills and the seat's Cotal MCP server read
  * with no path or URL, `checkpoints` and an action Codex does not carry out are `unimplemented`, and
  * presence carries the native controls counter.
  *
@@ -257,16 +261,16 @@ try {
   const presence = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
   if (presence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: presence.runtime.id };
   check(`the host came online${live ? " on the installed codex" : ""}`, served && cody !== undefined, served ? undefined : hostOut.join("").slice(-3000));
-  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option, native controls and native actions",
-    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: true }), presence?.agentEndpoint);
+  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option, native controls, native actions and turn-now",
+    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: true, turnNow: true }), presence?.agentEndpoint);
   const fresh = await call("usage");
   // Revision 11 over the shipped principal route: the catalog, one kind's rows, an unserved kind, and
   // an action the seat does not carry out.
   const runtimeId = cody?.runtimeId;
   const nativeCatalog = await call("native-controls", { runtimeId, kind: "catalog" });
   const catalogKinds = nativeCatalog.ok && nativeCatalog.value.ok ? (nativeCatalog.value.data as { items: { kind: string; writable: boolean }[] }).items : undefined;
-  check("native-controls lists Codex's nine kinds, only sessions writable",
-    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]) && same(catalogKinds?.filter((r) => r.writable).map((r) => r.kind), ["sessions"]), nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
+  check("native-controls lists Codex's nine kinds, mcp, extensions, sessions, tasks and settings writable",
+    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]) && same(catalogKinds?.filter((r) => r.writable).map((r) => r.kind), ["mcp", "extensions", "sessions", "tasks", "settings"]), nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
   const skillRows = await call("native-controls", { runtimeId, kind: "extensions" });
   const skillTitles = skillRows.ok && skillRows.value.ok ? (skillRows.value.data as { items: { title: string; category: string; enabled?: boolean }[] }).items : undefined;
   // Every entry `skills/list` names is a row, a disabled and a shadowed skill included.
@@ -288,10 +292,11 @@ try {
   const catalog = listed.ok && listed.value.ok ? (listed.value.data as { supported: boolean; commands?: CommandEntry[] }) : undefined;
   const echo = catalog?.commands?.find((e) => e.name === "smoke-echo");
   const names = catalog?.commands?.map((e) => e.name) ?? [];
-  check("commands lists Codex's enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
+  check("commands lists Codex's compact command first, then its enabled skills as skills, once each, the repo skill first under its name and description, and leaves out the disabled one",
     catalog?.supported === true && same(echo, { name: "smoke-echo", target: "skill", description: "Reply with the word PINEAPPLE." })
     && names.filter((n) => n === "smoke-echo").length === 1 && !names.includes("smoke-off") && names.includes("imagegen")
-    && catalog.commands!.every((e) => e.target === "skill"), catalog ?? verdict(listed));
+    && catalog.commands![0]?.target === "command" && catalog.commands![0]?.name === "compact"
+    && catalog.commands!.slice(1).every((e) => e.target === "skill"), catalog ?? verdict(listed));
   check("the reply carries no skill path", !JSON.stringify(catalog ?? {}).includes("SKILL.md"), catalog);
   check("listing ran nothing", turnCount() === 0, turnCount());
 
@@ -310,11 +315,22 @@ try {
   const before = turnCount();
   const unknown = await run({ target: "skill", name: "nope" });
   const off = await run({ target: "skill", name: "smoke-off" });
-  const command = await call("command", { target: "command", name: "review" });
-  check("an unknown and a disabled skill are accepted and end refused, not-found, and a command target is unimplemented",
-    unknown.label === "refused/not-found" && off.label === "refused/not-found" && verdict(command) === "unimplemented/not-executed", [unknown, off, verdict(command)]);
+  const command = await run({ target: "command", name: "review" });
+  const compactArgs = await run({ target: "command", name: "compact", args: "now" });
+  check("an unknown and a disabled skill, a command Codex's app-server does not run, and compact with arguments are accepted and end refused",
+    unknown.label === "refused/not-found" && off.label === "refused/not-found" && command.label === "refused/not-found" && compactArgs.label === "refused/failed-precondition",
+    [unknown, off, command, compactArgs]);
   await sleep(500);
   check("none of them started a turn", turnCount() === before, turnCount() - before);
+  if (!live) {
+    check("none of them sent a compaction", fakeEntries().every((e) => e.method !== "thread/compact/start"));
+    const compacted = await run({ target: "command", name: "compact" });
+    const sent = fakeEntries().filter((e) => e.method === "thread/compact/start");
+    check("compact reads started once Codex marked the compaction's turn, after one thread/compact/start for the seat's thread",
+      compacted.label === "started" && sent.length === 1 && same(sent[0]?.params, { threadId: "t_skills" }), [compacted, sent]);
+    check("after the compaction's turn the agent is idle, and it started no turn/start",
+      await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle")) && turnCount() === before, turnCount() - before);
+  }
 
   const said = await call("turn", { text: "OWNER-WORDS" });
   const saidId = said.ok && said.value.ok ? (said.value.data as { id?: string }).id : undefined;
@@ -363,6 +379,26 @@ try {
     const late = await call("interrupt");
     check("an interrupt that reaches Codex after the turn ended answers idle",
       late.ok && late.value.ok && same(late.value.data, { state: "idle" }), late.ok ? late.value : verdict(late));
+
+    // turn-now: the stop names the running turn's id, and the owner's words start next, ahead of a
+    // queued skill and of a waiting message.
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const heldAt = turnCount();
+    await webEp.unicast(`${A}.cody`, "HOLD-OPEN for turn-now");
+    await until(() => turnCount() > heldAt);
+    const heldId = `turn_${turnCount()}`;
+    const waitingSkill = await queue({ target: "skill", name: "smoke-echo" });
+    await webEp.unicast(`${A}.cody`, "PEER-WAITING");
+    const nowReply = await call("turn-now", { text: "NOW-WORDS", key: "codex-turn-now-key-1" });
+    const nowData = nowReply.ok && nowReply.value.ok ? nowReply.value.data as { id: string; stopped: string; as: string } : undefined;
+    check("turn-now stops the running turn and answers interrupted, as user", nowData?.stopped === "interrupted" && nowData.as === "user", nowReply.ok ? nowReply.value : verdict(nowReply));
+    const stopsSent = fakeEntries().filter((e) => e.method === "turn/interrupt").map((e) => e.params?.turnId);
+    check("the stop names the running turn's id", stopsSent.at(-1) === heldId, stopsSent);
+    await settle(nowData?.id);
+    await until(() => turnCount() > heldAt + 1);
+    check("the owner's words are the next turn, before the queued skill and the waiting message",
+      JSON.stringify(fakeTurns()[heldAt + 1]?.input ?? []).includes("NOW-WORDS"), fakeTurns().slice(heldAt).map((t) => t.input));
+    await settle(waitingSkill.id);
 
     // set-model: checked against model/list, then thread/settings/update, from the next turn on.
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));

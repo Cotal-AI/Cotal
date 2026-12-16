@@ -18,7 +18,7 @@ import {
   type McpServerSpec,
   type SignedInSpace,
 } from "@cotal-ai/core";
-import { ENV_REFERENCE, isConfigProtected, isDirectoryProtected } from "@cotal-ai/connector-core";
+import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected } from "@cotal-ai/connector-core";
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
@@ -31,7 +31,7 @@ type PluginEntry = Record<string, unknown>;
 
 /** What the `cotal` plugin carries from this package. */
 const COTAL_ASSETS = [
-  join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs",
+  join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "types", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs",
   ...(process.platform === "win32" ? [win32CreationAsset] : []),
 ] as const;
 
@@ -194,13 +194,22 @@ function desktop(cotal: readonly string[], add: boolean, signedIn?: SignedInSpac
 const DOCS_URL = "https://github.com/Cotal-AI/Cotal/blob/main/docs/connect-claude.mdx";
 const MARKETPLACE = "cotal-mesh";
 
+/** The environment a Claude run of the machine Manager's wake setup gets: this process's, with the PATH the Manager found
+ *  Claude on when it named one, so what Claude starts by name is found there too. Other runs keep this process's own. */
+function claudeRunEnv(): NodeJS.ProcessEnv | undefined {
+  const path: unknown = workerData?.resolvedPath;
+  if (typeof path !== "string") return undefined;
+  const key = Object.keys(process.env).find((name) => name.toLowerCase() === "path") ?? "PATH";
+  return { ...process.env, [key]: path };
+}
+
 /** Desktop includes a Code executable even when the person has not installed the terminal CLI. */
 function findClaudeCommand(): string | undefined {
   // The wake worker gets the exact harness found by the retained Manager, even when it
   // is outside the service's inherited PATH. Never fall back if that selected copy fails.
   const pinned: string | undefined = workerData?.machineWakeClaude;
   if (pinned !== undefined && !isAbsolute(pinned)) throw new Error("The machine Manager did not provide an absolute Claude Code executable path.");
-  const terminal = spawnSync(pinned ?? "claude", ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
+  const terminal = spawnSync(pinned ?? "claude", ["--version"], { env: claudeRunEnv(), stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
   if (terminal.status === 0) return pinned ?? "claude";
   if (pinned !== undefined || (terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
     throw new Error("The installed Claude Code command could not run. Repair it before running `cotal setup`.");
@@ -400,7 +409,7 @@ function command(...args: string[]): { status: number | null; output: string } {
 /** A spawn error (output past the limit, a directory that cannot be entered) is a failure whatever the
  *  exit status says, and its message is the output. */
 function commandIn(cwd: string, ...args: string[]): { status: number | null; output: string } {
-  const result = spawnSync(claudeCommand(), args, { cwd, encoding: "utf8", maxBuffer: CLAUDE_OUTPUT_LIMIT, timeout: 120_000, killSignal: "SIGKILL", windowsHide: true });
+  const result = spawnSync(claudeCommand(), args, { cwd, env: claudeRunEnv(), encoding: "utf8", maxBuffer: CLAUDE_OUTPUT_LIMIT, timeout: 120_000, killSignal: "SIGKILL", windowsHide: true });
   if (result.error) return { status: null, output: result.error.message };
   return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}`.trim() };
 }
@@ -483,7 +492,7 @@ function installedPluginForRefresh(): string | undefined {
   return undefined;
 }
 
-function installedForRefresh(): PluginEntry[] | string {
+function installedForRefresh(): PluginEntry[] {
   const name = installedPluginForRefresh();
   if (!name) return [];
   let executable: string | undefined;
@@ -492,8 +501,17 @@ function installedForRefresh(): PluginEntry[] | string {
   } catch {
     throw new Error(`${name}@${MARKETPLACE} is installed, but Claude Code is unavailable. Restore Claude Code or open Desktop's Code tab, then retry the Cotal update.`);
   }
-  if (!executable) return `Claude plugin refresh deferred: \`claude\` was not found on PATH. The installed Cotal plugins are unchanged. Run \`cotal update\` from a shell that has \`claude\`, then reopen Claude Code.`;
+  if (!executable) throw executableMissing();
   return listPlugins();
+}
+
+function executableMissing(): ConnectorRefreshDeferredError {
+  return new ConnectorRefreshDeferredError("executable-missing", "Claude plugin refresh deferred: Cotal couldn’t find Claude Code. The installed Cotal plugins are unchanged.");
+}
+
+/** Whether Claude Code is plainly absent; a lookup that fails is left to the check under the locks. */
+function claudeMissing(): boolean {
+  try { return findClaudeCommand() === undefined; } catch { return false; }
 }
 
 /** Every installed plugin, as `claude plugin list --json` reports it from `cwd`. It lists local-scope
@@ -593,6 +611,53 @@ function resolvedPluginCurrent(entry: PluginEntry, version: string, name = "cota
   } catch {
     return false;
   }
+}
+
+const unreadable = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT";
+
+/** The version a current `cotal` copy carries for `release`: the materialized marketplace manifest's, when it is for this
+ *  release. Undefined when there is no copy for this release, which the refresh then writes; null when it cannot be read. */
+function expectedCotalVersion(release: string): string | undefined | null {
+  try {
+    const { version } = JSON.parse(readFileSync(join(marketplaceDir(), "cotal", ".claude-plugin", "plugin.json"), "utf8")) as { version?: unknown };
+    return typeof version === "string" && version.startsWith(`${release}+`) ? version : undefined;
+  } catch (error) { return unreadable(error) ? null : undefined; }
+}
+
+/** One recorded install: true when stale or its files are missing, false when current or for a deleted project, undefined
+ *  when its project or copy cannot be read. */
+function entryOwed(name: string, entry: PluginEntry, release: string): boolean | undefined {
+  if (entry.scope !== "user") {
+    if (typeof entry.projectPath !== "string") return undefined;
+    try { if (!statSync(entry.projectPath, { throwIfNoEntry: false })?.isDirectory()) return false; } catch { return undefined; }
+  }
+  const root = entry.readFromFolder ?? entry.installPath;
+  if (typeof root !== "string") return true;
+  try { readdirSync(root); } catch (error) { return unreadable(error) ? undefined : true; }
+  const version = name === "cotal" ? expectedCotalVersion(release) : release;
+  if (version === null) return undefined;
+  return version === undefined || !resolvedPluginCurrent(entry, version, name);
+}
+
+/** Whether the plugin refresh has work to do, from Claude's records and the installed bytes alone: it starts no process,
+ *  writes nothing and takes no lock. Any install it cannot read makes the answer undefined, so nothing is rewritten blind. */
+function pluginRefreshOwed({ version }: ConnectorStatusInput): boolean | undefined {
+  try {
+    const records = installedPluginRecords();
+    let owed = false;
+    for (const name of ["cotal", "cotal-skills"]) {
+      const entries = records[`${name}@${MARKETPLACE}`];
+      if (entries === undefined) continue;
+      if (!Array.isArray(entries)) return undefined;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object") return undefined;
+        const answer = entryOwed(name, entry as PluginEntry, version);
+        if (answer === undefined) return undefined;
+        owed ||= answer;
+      }
+    }
+    return owed;
+  } catch { return undefined; }
 }
 
 /** Removes the per-project installs of the `cotal` plugin that earlier releases made, once the user-scope
@@ -707,7 +772,7 @@ function pluginRow(entries: PluginEntry[] | undefined, { version }: ConnectorSta
   const stale = (installed: unknown, remedy = update, recorded = false) => {
     const release = releaseOf(installed);
     const drift = release && release !== version ? `${recorded ? "recorded " : ""}v${release} ≠ v${version} · ` : "";
-    return row("warn", `${drift}stale · ${remedy}`);
+    return row("warn", `${drift}stale${remedy ? ` · ${remedy}` : ""}`);
   };
   const installs = entries?.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
   let blocked: ReturnType<typeof protectedMarketplaceCause>;
@@ -720,10 +785,11 @@ function pluginRow(entries: PluginEntry[] | undefined, { version }: ConnectorSta
     try { recorded = installedPluginRecords()[`cotal@${MARKETPLACE}`]; } catch { return absent(); }
     if (!Array.isArray(recorded) || !recorded.length) return absent();
     if (fileRemedy) return stale((recorded[0] as PluginEntry | undefined)?.version, fileRemedy, true);
-    const remedy = "run `cotal update` from a shell that has `claude`, then reopen Claude Code";
+    // No listing: a stale release is shown with no remedy, since a later automatic pass retries the refresh, and a
+    // failed listing alone does not prove Claude is missing; anything short of a proven stale release is unknown.
     const materialized = releaseOf(cotalPluginManifestVersion());
     const release = materialized ?? releaseOf((recorded[0] as PluginEntry | undefined)?.version);
-    return release && release !== version ? stale(release, remedy, !materialized) : row("off", "unknown");
+    return release && release !== version ? stale(release, "", !materialized) : row("off", "unknown");
   }
   if (fileRemedy) return stale(installs[0]?.version, fileRemedy);
   if (installs.some((entry) => (Array.isArray(entry.errors) ? entry.errors.length > 0 : Boolean(entry.errors ?? entry.error))))
@@ -808,7 +874,7 @@ function materializeSkills({ skillsDir, version, stateDir }: ConnectorSkillsSetu
 }
 
 /** Late discovery uses the boot installer without blocking the Manager's other requests. */
-function installMachineWake(cotal: readonly string[], machineWakeClaude?: string): Promise<string> {
+function installMachineWake(cotal: readonly string[], machineWakeClaude?: string, resolvedPath?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
@@ -816,7 +882,7 @@ function installMachineWake(cotal: readonly string[], machineWakeClaude?: string
         const result = await claudeSetupProvider.connector.run({ cotal: workerData.cotal, machineHost: true });
         parentPort.postMessage({ result });
       }).catch(error => parentPort.postMessage({ error: error instanceof Error ? error.message : String(error) }));
-    `, { eval: true, workerData: { module: import.meta.url, cotal, machineWakeClaude } });
+    `, { eval: true, workerData: { module: import.meta.url, cotal, machineWakeClaude, ...(resolvedPath !== undefined ? { resolvedPath } : {}) } });
     worker.once("message", (reply: { result: string } | { error: string }) => {
       if ("error" in reply) reject(new Error(reply.error));
       else resolve(reply.result);
@@ -836,9 +902,9 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
     title: "Install the Claude Code plugin",
     explain: "Installs Cotal messaging for Claude Code, including supported local sessions in Desktop's Code tab. Reopen Claude after setup.",
     context: [DOCS_URL],
-    run({ cotal, signedIn, machineHost, resolvedBinaries }) {
+    run({ cotal, signedIn, machineHost, resolvedBinaries, resolvedPath }) {
       if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
-      if (machineHost && isMainThread) return installMachineWake(cotal, resolvedBinaries?.claude);
+      if (machineHost && isMainThread) return installMachineWake(cotal, resolvedBinaries?.claude, resolvedPath);
       return withPluginLock(() => {
         if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
         assertRegistrationHome();
@@ -867,18 +933,19 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
       const blocked = protectedMarketplaceCause("cotal update");
       if (blocked) {
         const integration = installed === "cotal-skills" ? "Claude skills refresh" : "Claude integration refresh";
-        return `${integration} deferred because ${blocked.message}`;
+        throw new ConnectorRefreshDeferredError("marketplace-protected", `${integration} deferred because ${blocked.message}`);
       }
       const protectedDir = [dirname(claudeUserMcpPath()), pluginCacheDir()]
         .find((dir) => isConfigProtected(join(dir, ".cotal-setup.lock")));
       if (protectedDir) {
         const integration = installed === "cotal-skills" ? "Claude skills refresh" : "Claude integration refresh";
-        return `${integration} deferred because ${protectedDir} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`;
+        throw new ConnectorRefreshDeferredError("config-protected", `${integration} deferred because ${protectedDir} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`);
       }
+      // A deferral changes nothing, so it is decided before the locks create their directories.
+      if (installed && claudeMissing()) throw executableMissing();
       // Re-read installed state under the mutation locks before changing any integration.
       return withPluginLock(() => {
         const entries = installedForRefresh();
-        if (typeof entries === "string") return entries;
         const installs = entries.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
         const skillInstalls = entries.filter((entry) => entry.id === `cotal-skills@${MARKETPLACE}`);
         const path = desktopConfigPath();
@@ -955,6 +1022,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
       });
     },
   },
+  refreshOwed: pluginRefreshOwed,
   status(input) {
     const plugins = pluginList();
     const app = desktopRow(input.signedIn);

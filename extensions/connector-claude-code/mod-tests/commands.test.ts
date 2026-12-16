@@ -46,12 +46,20 @@ interface Options {
   promptId?: () => string
   /** Claude refuses the mod's rows with this reason. */
   appendDenied?: string
+  /** What `$.settings.read` answers: `merged` with no source, else that source's settings. */
+  settings?: { merged?: Record<string, unknown>; sources?: Record<string, Record<string, unknown>> }
+  /** The Claude Code version the session reports. */
+  version?: string
+  /** The engine's own values `$.state.get({ plugin: 'engine', key })` answers. */
+  engine?: Record<string, unknown>
+  /** A hook keeps the conversation on a rewind, with this reason. */
+  loadSkip?: string
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
 function seat(on: On, options: Options = {}) {
   const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][],
-    rows: [] as unknown[], ends: 0, logs: [] as string[] }
+    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[], loads: [] as unknown[] }
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
@@ -69,7 +77,11 @@ function seat(on: On, options: Options = {}) {
     if (options.appendDenied !== undefined) return { deny: options.appendDenied }
     const { name, data, content } = e.message as { name?: string; data?: unknown; content?: unknown }
     record.rows.push({ name, data, content })
-    return next(e)
+    // The id Claude Code stores the row under, which a settle names.
+    return next(e).then((stored) => {
+      record.uuids.push((stored as { uuid?: unknown } | undefined)?.uuid)
+      return stored
+    })
   })
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' as const }] }))
   // The settings hooks beneath the mod: where a turn's end is reported.
@@ -78,7 +90,8 @@ function seat(on: On, options: Options = {}) {
     return {}
   })
   on('session.start', () => ({ cwd: '/work' }))
-  on('session.version', () => ({ value: { version: '2.1.330' } }))
+  on('session.version', () => ({ value: { version: options.version ?? '2.1.330' } }))
+  on('state.get', { plugin: 'engine' }, ($, e) => ({ value: { value: options.engine?.[e.key], version: options.engine ? 1 : 0 } }))
   on('process.spawn', async function* ($, e) {
     if (e.argv.includes('--native')) await new Promise<void>(() => {})
     record.reader.push([...e.argv])
@@ -96,6 +109,7 @@ function seat(on: On, options: Options = {}) {
     return { value: { exitCode: 0, stdout: 'ok\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('command.list', () => ({ value: options.list ?? LIST }))
+  on('settings.read', ($, e) => ({ value: e.source === undefined ? options.settings?.merged ?? {} : options.settings?.sources?.[e.source] ?? {} }))
   on('command.describe', ($, e) => ({ description: e.description, argumentHint: e.argumentHint, isHidden: e.isHidden }))
   on('command.run', ($, e) => {
     record.runs.push([e.command, e.args])
@@ -124,6 +138,16 @@ function seat(on: On, options: Options = {}) {
   on('turn.abort', ($, e) => {
     record.aborts.push(e.turnId)
     return options.abort?.(e.turnId) ?? { value: undefined }
+  })
+  // The test kit cannot complete a load: its test hooks sit beneath every plugin and beneath them the
+  // bottom hook throws, so next() reaches nothing, and "{ id } is core's alone: hand up what next
+  // gave" (claude-code.d.ts 2.1.348, :25552-25556 and :7259). The stand-in records each load and
+  // vetoes it, with the cell's reason or its own. A successful restore is checked on the dispatcher
+  // side by smoke:claude-interactive-native, with a stand-in command reader; a restore on a real seat
+  // is not checked here.
+  on('session.load', ($, e) => {
+    record.loads.push(e)
+    return { skip: options.loadSkip ?? 'the test kit binds no session' }
   })
   on('session.messages', () => {
     if (typeof options.messages === 'function') return { value: [...options.messages()] }
@@ -398,6 +422,29 @@ describe('interrupt', () => {
     expect(await ask({ op: 'interrupt' })).toEqual({ id: 'r2', op: 'interrupt', outcome: 'interrupted' })
     expect(record.stops).toEqual(['b1', 'b2'])
   })
+  test('an interrupt naming the running turn\'s prompt aborts it', async ($, on) => {
+    mock.clock(on)
+    const { ask, record } = seat(on, { abort: completes($) })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'interrupted' })
+    expect(record.aborts).toEqual(['t1'])
+  })
+  test('an interrupt naming another prompt is idle and aborts nothing', async ($, on) => {
+    const { ask, record } = seat(on, { promptId: () => 'p2' })
+    await start($)
+    await $.turn.start({ text: 'the next turn', turnId: 't2' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'idle' })
+    expect(record.aborts).toHaveLength(0)
+  })
+  test('an interrupt naming a prompt once the turn ended is idle', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await ask({ op: 'interrupt', prompt: 'p1' })).toEqual({ id: 'r1', op: 'interrupt', outcome: 'idle' })
+    expect(record.aborts).toHaveLength(0)
+  })
   test('a turn that ends normally clears the mark before a later interrupt', async ($, on) => {
     mock.clock(on)
     const history: SessionMessage[] = []
@@ -613,6 +660,97 @@ describe('steer', () => {
   })
 })
 
+// The settle request: the seat asks, after a steer answered `queued`, what became of its words. The mod
+// parks the request and answers once the row is stored or the turn ended without storing it.
+describe('steer settle', () => {
+  const STOP = { session_id: 'sdk-session', transcript_path: '/work/session.jsonl', cwd: '/work', hook_event_name: 'Stop' as const, stop_hook_active: false }
+  const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 20))
+  const watch = (answer: Promise<Frame>) => {
+    const seen = { done: false }
+    void answer.then(() => { seen.done = true })
+    return seen
+  }
+  test('words not yet stored: the settle parks, and answers appended once the row is stored', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })).toEqual({ id: 'r1', op: 'steer', outcome: 'queued' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    const seen = watch(parked)
+    await pause()
+    expect(seen.done).toBe(false)
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.uuids).toHaveLength(1)
+    expect(typeof record.uuids[0]).toBe('string')
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'appended', row: record.uuids[0] })
+  })
+  test('words stored already: the settle answers appended at once, naming the stored row', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await ask({ op: 'settle', steer: 'r1' })).toEqual({ id: 'r2', op: 'settle', outcome: 'appended', row: record.uuids[0] })
+  })
+  test('words held at the turn\'s end: the settle answers appended when the end stores them', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    expect(await $.classic.Stop(STOP)).toEqual({ block: STEER_AT_END })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'appended', row: record.uuids[0] })
+  })
+  test('the turn is stopped before the words are stored: the parked settle answers dropped', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+    expect(record.rows).toHaveLength(0)
+  })
+  test('a settle asked after the turn was stopped answers dropped at once', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: true, reason: 'aborted' })
+    expect(await ask({ op: 'settle', steer: 'r1' })).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+  })
+  test('a row Claude refuses: the words are dropped, not stored, and the settle says so', async ($, on) => {
+    const { ask } = seat(on, { appendDenied: 'a policy refuses plugin rows' })
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    const parked = ask({ op: 'settle', steer: 'r1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(await $.classic.Stop(STOP)).toEqual({})
+    await $.turn.complete({ turnId: 't1', answer: 'done', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await parked).toEqual({ id: 'r2', op: 'settle', outcome: 'dropped' })
+  })
+  test('two steers parked at once settle each under its own id, in the order they came', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    await ask({ op: 'steer', text: 'use tabs', prompt: 'p1' })
+    await ask({ op: 'steer', text: 'no semicolons', prompt: 'p1' })
+    const second = ask({ op: 'settle', steer: 'r2' })
+    const first = ask({ op: 'settle', steer: 'r1' })
+    await $.tool.call({ tool: 'Read', file_path: '/work/a' })
+    expect(record.rows.map((r) => (r as { data: { text: string } }).data.text)).toEqual(['use tabs', 'no semicolons'])
+    expect(record.uuids[0]).not.toBe(record.uuids[1])
+    expect(await first).toMatchObject({ op: 'settle', outcome: 'appended', row: record.uuids[0] })
+    expect(await second).toMatchObject({ op: 'settle', outcome: 'appended', row: record.uuids[1] })
+  })
+  test('a steer the mod does not hold answers unknown, never appended', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    expect(await ask({ op: 'settle', steer: 'zzzzzzzzzzzzzzzzzzzzzzzzzz' })).toEqual({ id: 'r1', op: 'settle', outcome: 'unknown' })
+  })
+})
+
 describe('usage', () => {
   test('reports the window, the tokens over it and the cost', async ($, on) => {
     const { ask } = seat(on, { usage: { context: { tokens: 1234, window: 200000 }, cost: { usd: 0.5 } } })
@@ -648,6 +786,127 @@ describe('state', () => {
     const before = Number((await ask({ op: 'state' })).turns)
     await $.turn.start({ text: 'sub', turnId: 's1', agentId: 'agent-1' })
     expect(await ask({ op: 'state' })).toEqual({ id: 'r2', op: 'state', running: false, turns: before, session: 'sdk-session' })
+  })
+})
+
+describe('policy', () => {
+  test('reports the selected preferences, each source\'s rules and hook events, and nothing else', async ($, on) => {
+    const { ask } = seat(on, { list: [...LIST, { name: 'rename', description: 'Rename the conversation', source: 'builtin' }], settings: {
+      merged: { autoMemoryEnabled: false, showTurnDuration: true, autoUpdatesChannel: 'stable', env: { SECRET: 'private-value' }, apiKeyHelper: '/private/helper' },
+      sources: {
+        user: { permissions: { allow: ['Bash(sleep 8)'], deny: ['Read(./private)'] }, hooks: { PreCompact: [{ hooks: [{ type: 'command', command: 'printf private' }] }] } },
+        local: { permissions: { ask: ['WebFetch'] } },
+        policy: { permissions: { deny: ['Bash(managed)'] } },
+      },
+    } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({
+      id: 'r1', op: 'policy', session: 'sdk-session', renamable: true,
+      effective: { autoMemoryEnabled: false, showTurnDuration: true, autoUpdatesChannel: 'stable' },
+      rules: [
+        { behavior: 'allow', rule: 'Bash(sleep 8)', source: 'userSettings' },
+        { behavior: 'deny', rule: 'Read(./private)', source: 'userSettings' },
+        { behavior: 'ask', rule: 'WebFetch', source: 'localSettings' },
+      ],
+      hooks: [{ event: 'PreCompact', source: 'userSettings' }],
+    })
+  })
+  test('a session with no settings answers empty lists', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session' })
+  })
+  test('on 2.1.333 or later it adds the engine\'s mode, MCP servers and plugins, each cut to name, scope and state', async ($, on) => {
+    const { ask } = seat(on, { version: '2.1.346', engine: {
+      mode: 'plan',
+      servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected', config: { command: '/private/bin' } }, { name: 'docs', scope: 'user', state: 'needs-auth' }, { name: 'odd', scope: 'user', state: 'weird' }],
+      plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
+    } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({
+      id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session', rewind: true, mode: 'plan',
+      servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected' }, { name: 'docs', scope: 'user', state: 'needs-auth' }],
+      plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
+    })
+  })
+  test('an engine that serves no lists leaves them out', async ($, on) => {
+    const { ask } = seat(on, { version: '2.1.346', engine: { mode: 'default' } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session', rewind: true, mode: 'default' })
+  })
+  test('more rules than an answer carries is an error, never a cut list', async ($, on) => {
+    const many = Array.from({ length: 513 }, (_, i) => `Bash(x${i})`)
+    const { ask } = seat(on, { settings: { sources: { user: { permissions: { allow: many } } } } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' })
+  })
+})
+
+describe('rename', () => {
+  const RENAME: Entry = { name: 'rename', description: 'Rename the conversation', source: 'builtin' }
+  test('runs Claude Code\'s own /rename with the title and answers the session it ran in', async ($, on) => {
+    const { ask, record } = seat(on, { list: [...LIST, RENAME] })
+    await start($)
+    expect(await ask({ op: 'rename', title: 'Release notes' })).toEqual({ id: 'r1', op: 'rename', outcome: 'started', session: 'sdk-session' })
+    expect(record.runs).toEqual([['rename', 'Release notes']])
+  })
+  test('a title that is a command or a URL is refused unrun', async ($, on) => {
+    const { ask, record } = seat(on, { list: [...LIST, RENAME] })
+    await start($)
+    for (const title of ['/clear', 'see https://example.com']) {
+      expect(await ask({ op: 'rename', title })).toMatchObject({ op: 'rename', outcome: 'refused', reason: 'a session title is plain words, not a command or a URL' })
+    }
+    expect(record.runs).toHaveLength(0)
+  })
+  test('a session whose command list has no /rename refuses it, and its policy is not renamable', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await ask({ op: 'rename', title: 'Release notes' })).toEqual({ id: 'r1', op: 'rename', outcome: 'refused', reason: 'Claude Code offers no /rename in this session' })
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r2', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session' })
+    expect(record.runs).toHaveLength(0)
+  })
+})
+
+describe('rewind', () => {
+  // A read by id carries each row's `handle`, and `$.session.load` binds only rows that carry theirs
+  // (SessionMessage.handle, SessionLoadInput): rows without one are refused before any hook runs.
+  const user = (text: string, handle: string): SessionMessage => ({ role: 'user', text, toolUses: [], handle })
+  const reply = (text: string, handle: string): SessionMessage => ({ role: 'assistant', text, toolUses: [], handle })
+  const convo = [user('first', 'h0'), reply('one', 'h1'), user('second', 'h2'), reply('two', 'h3'), user('third', 'h4'), reply('three', 'h5')]
+  test('lists every prompt after the first as a point, with a digest and no text', async ($, on) => {
+    const { ask } = seat(on, { messages: () => convo })
+    await start($)
+    const answer = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    expect(answer.points.map((p) => p.index)).toEqual([2, 4])
+    expect(JSON.stringify(answer).includes('second')).toBe(false)
+  })
+  test('a preview checks the point and loads nothing; a restore asks to load the rows before it', async ($, on) => {
+    const { ask, record } = seat(on, { messages: () => convo })
+    await start($)
+    const { points } = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    const point = points[1]!
+    expect(await ask({ op: 'rewind', ...point, preview: true })).toEqual({ id: 'r2', op: 'rewind', outcome: 'restorable' })
+    expect(record.loads).toHaveLength(0)
+    // The kit cannot bind a session (see the session.load stand-in), so the mod answers the refusal it
+    // got; what it asked to load is checked below.
+    expect(await ask({ op: 'rewind', ...point, preview: false })).toEqual({ id: 'r3', op: 'rewind', outcome: 'refused', reason: 'the test kit binds no session' })
+    // The engine pins `e` and shows a kept row's `role` and `handle` alone (SessionLoadInput).
+    const loads = record.loads as { id?: string; messages?: { role: string; handle?: string }[] }[]
+    expect(loads.map((l) => [l.id, l.messages?.map((m) => [m.role, m.handle])])).toEqual([
+      ['sdk-session', [['user', 'h0'], ['assistant', 'h1'], ['user', 'h2'], ['assistant', 'h3']]],
+    ])
+  })
+  test('a point whose prompt changed is refused unloaded', async ($, on) => {
+    const { ask, record } = seat(on, { messages: () => convo })
+    await start($)
+    expect(await ask({ op: 'rewind', index: 2, digest: '00000000', preview: false })).toEqual({ id: 'r1', op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' })
+    expect(record.loads).toHaveLength(0)
+  })
+  test('a hook that keeps the conversation is refused with its reason', async ($, on) => {
+    const { ask } = seat(on, { messages: () => convo, loadSkip: 'on hold' })
+    await start($)
+    const { points } = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    expect(await ask({ op: 'rewind', ...points[0]!, preview: false })).toEqual({ id: 'r2', op: 'rewind', outcome: 'refused', reason: 'on hold' })
   })
 })
 

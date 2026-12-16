@@ -3,7 +3,8 @@
  * check that the user manager answers must say what is true. The first part runs against the real user
  * manager: it adds variables until `show-environment` is well past 16 KiB, asks the Linux Manager host
  * whether hosted Managers are available, and removes exactly the variables it added. The second part
- * puts stand-in `systemctl` tools on PATH to reach each refusal.
+ * puts stand-in `systemctl` tools on PATH to reach each refusal, and checks that the service unit directory
+ * read accepts an environment larger than 64 KiB.
  *
  * Run: pnpm exec tsx bin/smoke/daemon-user-environment-size.smoke.ts
  */
@@ -12,6 +13,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 
 if (process.platform !== "linux") skipSuite("the systemd user environment exists on Linux only");
@@ -63,6 +65,30 @@ try {
   const started = Date.now();
   const hung = await refusal();
   check("a systemctl that never answers is the same silent-manager refusal after its deadline", lastCode === "service-manager-silent" && Date.now() - started < 15_000, { lastCode, hung });
+
+  // The unit directory read needs HOME and XDG_CONFIG_HOME from the output, so it reads the whole environment.
+  const config = join(tools, "cfg");
+  const unitDirectory = (): { dir?: string; code?: string; silent?: boolean } => {
+    try { return { dir: systemdUserUnitDirectory() }; }
+    catch (error) {
+      const { code, message } = error as { code?: string; message?: string };
+      return { code, silent: typeof message === "string" && message.startsWith("the systemd user manager did not answer") };
+    }
+  };
+  const environment = (padding: number) => standIn(`printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' '${tools}' '${config}'${padding ? `\nprintf 'LARGE_ENV='; printf '%${padding}s' '' | tr ' ' A; printf '\\n'` : ""}\nexit 0`);
+  const outputBytes = () => Buffer.byteLength(execFileSync(join(tools, "systemctl"), ["--user", "show-environment"], { encoding: "utf8", maxBuffer: 1024 * 1024 }));
+  environment(0);
+  const small = unitDirectory();
+  check("a small user environment names the manager's unit directory", small.dir === join(config, "systemd", "user"), { code: small.code });
+  environment(70_000);
+  if (outputBytes() <= 64 * 1024) console.log("  NOT REACHED: the stand-in environment is not larger than 64 KiB");
+  else {
+    const large = unitDirectory();
+    check("a user environment larger than 64 KiB names the manager's unit directory", large.dir === join(config, "systemd", "user"), { code: large.code, silent: large.silent });
+  }
+  standIn("exit 1");
+  const failed = unitDirectory();
+  check("a user manager that fails still says it did not answer", failed.code === "DEPENDENCY_UNAVAILABLE" && failed.silent === true, { code: failed.code });
 } finally {
   process.env.PATH = pathEnv;
   rmSync(tools, { recursive: true, force: true });

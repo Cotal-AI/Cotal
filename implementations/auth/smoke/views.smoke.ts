@@ -392,16 +392,17 @@ console.log("E. connect-boundary lifecycle equality for views (real ledger dir)"
   const { tmpdir } = await import("node:os");
   const { join: pathJoin } = await import("node:path");
   const { grantActor, ledgerAuthorizeConnect } = await import("../src/ledger.js");
+  const { NO_AGENT_LINKS } = await import("../src/agent-link-reader.js");
   const dir = mkdtempSync(pathJoin(tmpdir(), "views-lc-"));
   try {
-    const authorize = ledgerAuthorizeConnect(dir);
+    const authorize = ledgerAuthorizeConnect(dir, NO_AGENT_LINKS);
     // Incarnation A: grant the interactive row, mint an ADMIN VIEW bearer stamped with A's uid
     // (exactly what the bridge mints), and validate it — the connect gate must PASS it.
     const rowA = grantActor(dir, { owner: OWNER, actor: "cli", scope: ["spawn", "admin"], allowSubscribe: ["general"], allowPublish: ["general"] });
     const bearerA = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", scope: ["spawn", "admin"], view: "admin", lifecycleUid: rowA.lifecycleUid });
     const vA = await validateUserToken(bearerA, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
     let okA = true;
-    try { authorize(vA); } catch { okA = false; }
+    try { await authorize(vA); } catch { okA = false; }
     check("incarnation A's admin-view bearer connects while A IS the current row", okA);
     // Re-grant (upsert) rotates the row's lifecycle uid to incarnation B. A's STILL-UNEXPIRED
     // view bearer must now be DENIED at connect — the elevated stale-lifecycle crossover: row
@@ -426,7 +427,7 @@ console.log("E. connect-boundary lifecycle equality for views (real ledger dir)"
     const bearerB = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", scope: ["spawn", "admin"], view: "admin", lifecycleUid: rowB.lifecycleUid });
     const vB = await validateUserToken(bearerB, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
     let okB = true;
-    try { authorize(vB); } catch { okB = false; }
+    try { await authorize(vB); } catch { okB = false; }
     check("incarnation B's own admin-view bearer connects (the gate denies STALENESS, not views)", okB);
 
     // Revocation of the actor record denies subsequent connect authorization at the ledger:

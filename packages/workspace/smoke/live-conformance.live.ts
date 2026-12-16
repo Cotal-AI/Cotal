@@ -12,7 +12,9 @@
  * credentials; `real` uses the operator's own credentials and routes (harnesses.ts).
  *
  * Writes `results.json` and `results.md` to `COTAL_LIVE_OUT` (default `./live-conformance-results`).
- * `COTAL_LIVE_HARNESSES=codex,pi` picks harnesses; `COTAL_LIVE_CELLS=1,3,15` picks cells.
+ * `COTAL_LIVE_HARNESSES=codex,pi` picks harnesses; `COTAL_LIVE_CELLS=1,3,15` picks cells. Arguments do the
+ * same where env vars cannot be set: `pnpm smoke:live-conformance:live codex pi --cells=1,3,15`,
+ * or with the cell numbers as plain arguments: `pnpm smoke:live-conformance:live codex pi 1 3 15`.
  *
  * Run: pnpm smoke:live-conformance:live, or packages/workspace/smoke/live-conformance/run.sh from a
  * plain checkout. It is listed only where a machine has the harnesses and a provider, never in CI.
@@ -22,15 +24,16 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { AGENT_ENDPOINT, DEV_OWNER, epPrincipalRequestSubject, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, DEV_OWNER, epPrincipalRequestSubject, mintCreds, mintLifecycleUid, newIdentity, registry } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { connect, credsAuthenticator, PermissionViolationError } from "@nats-io/transport-node";
 import { runCells, type CellResult, type RunCtx, type SeatProbe } from "./live-conformance/cells.js";
 import { HARNESSES, route, type Harness } from "./live-conformance/harnesses.js";
 import { startMockProvider, type MockProvider } from "./live-conformance/mock-provider.js";
 import type { SeatRow } from "../src/owner-session/index.js";
-import { resolveTargetOrThrow } from "../src/connect.js";
+import { connectTargetOrThrow, resolveTargetOrThrow, userSignInAuth } from "../src/connect.js";
 import { renderResults } from "./live-conformance/report.js";
+import { startUserAuthFixture, type UserAuthFixture } from "./live-conformance/user-auth-mesh.js";
 
 const REPO = resolve(import.meta.dirname, "..", "..", "..");
 const CLI = join(REPO, "bin", "dist", "cotal.js");
@@ -42,8 +45,26 @@ const OUT = resolve(process.env.COTAL_LIVE_OUT ?? "live-conformance-results");
 const TURN_MS = Number(process.env.COTAL_LIVE_TURN_MS ?? (route() === "real" ? 180_000 : 60_000));
 /** How long a seat may take to join past the Manager's own wait. */
 const JOIN_MS = Number(process.env.COTAL_LIVE_JOIN_MS ?? 300_000);
-const wanted = (process.env.COTAL_LIVE_HARNESSES ?? Object.keys(HARNESSES).filter((name) => name !== "claude-structured").join(",")).split(",").map((s) => s.trim()).filter(Boolean);
-const onlyCells = process.env.COTAL_LIVE_CELLS ? new Set(process.env.COTAL_LIVE_CELLS.split(",").map(Number)) : undefined;
+const args = process.argv.slice(2);
+const isCellNumber = (arg: string) => /^\d+$/.test(arg);
+const argvCells = [args.find((arg) => arg.startsWith("--cells="))?.slice("--cells=".length), ...args.filter(isCellNumber)].filter(Boolean).join(",") || undefined;
+const argvHarnesses = args.filter((arg) => arg !== "--" && !arg.startsWith("--cells=") && !isCellNumber(arg));
+const unknown = argvHarnesses.filter((name) => !HARNESSES[name]);
+if (unknown.length) {
+  console.error(`unknown harness: ${unknown.join(", ")} (known: ${Object.keys(HARNESSES).join(", ")})`);
+  process.exit(1);
+}
+const wanted = (argvHarnesses.join(",") || process.env.COTAL_LIVE_HARNESSES || Object.keys(HARNESSES).filter((name) => name !== "claude-structured").join(",")).split(",").map((s) => s.trim()).filter(Boolean);
+const cellList = argvCells ?? process.env.COTAL_LIVE_CELLS;
+const onlyCells = cellList ? new Set(cellList.split(",").map(Number)) : undefined;
+const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
+const openMesh = process.env.COTAL_LIVE_OPEN_MESH === "1";
+const userAuth = process.env.COTAL_LIVE_USER_AUTH === "1";
+const meshSwitches = [["COTAL_LIVE_STATIC_AUTH", staticAuth], ["COTAL_LIVE_OPEN_MESH", openMesh], ["COTAL_LIVE_USER_AUTH", userAuth]].filter(([, on]) => on).map(([name]) => name);
+if (meshSwitches.length > 1) {
+  console.error(`one mesh kind per run: ${meshSwitches.join(" and ")} are both set`);
+  process.exit(1);
+}
 
 const scratch = mkdtempSync(join(tmpdir(), "cotal-live-"));
 const HOME = route() === "real" ? process.env.HOME! : join(scratch, "home");
@@ -106,19 +127,31 @@ writeFileSync(join(sandbox.XDG_CONFIG_HOME, "cotal", "config.json"), JSON.string
 const env = cliEnv(forwarded);
 const anchor = recordSmokeSandbox({ root: sandbox.ROOT, cotalHome: sandbox.COTAL_HOME, xdgConfigHome: sandbox.XDG_CONFIG_HOME });
 
-const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
-const brokerAuth = staticAuth ? ", auth: static" : process.env.COTAL_LIVE_OPEN_MESH === "1" ? ", auth: false" : "";
-writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
+const brokerAuth = staticAuth ? ", auth: static" : openMesh ? ", auth: false" : "";
+if (!userAuth) writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
 
+if (userAuth && !registry.all("auth-provider").length) {
+  console.error("COTAL_LIVE_USER_AUTH=1 needs the auth package loaded in this process, and none is: run packages/workspace/smoke/live-conformance/run.sh with COTAL_LIVE_USER_AUTH=1, which preloads it, instead of starting the suite directly");
+  process.exit(1);
+}
+
 let up = false;
+let fixture: UserAuthFixture | undefined;
 try {
-  const u = cotal(["up", "-f", join(sandbox.ROOT, "mesh.yaml"), "--server", server, "--detach"], env);
+  fixture = userAuth ? await startUserAuthFixture(REPO, env) : undefined;
+  const u = cotal(fixture ? ["up", "--user-auth", "--idp", fixture.idp, "--detach", "--server", server, "--space", space] : ["up", "-f", join(sandbox.ROOT, "mesh.yaml"), "--server", server, "--detach"], env);
   if (u.status !== 0) throw new Error(`cotal up failed (${u.status})\n${u.stdout}\n${u.stderr}`);
   up = true;
+  if (fixture) {
+    const sub = await fixture.login();
+    const grant = cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--scope", "spawn,role:default,admin", "--label", "live conformance"], env);
+    if (grant.status !== 0) throw new Error(`cotal actor grant failed (${grant.status})\n${grant.stdout}\n${grant.stderr}`);
+  }
   process.chdir(sandbox.ROOT);
   Object.assign(process.env, { HOME, XDG_CONFIG_HOME: sandbox.XDG_CONFIG_HOME, COTAL_HOME: sandbox.COTAL_HOME });
+  const userOwner = fixture ? userSignInAuth(await connectTargetOrThrow(await resolveTargetOrThrow({ space, server }), "admin")).owner : undefined;
   const { openLiveMesh } = await import("../src/owner-session/index.js");
   const connectOwner = () => openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
   const mesh = await connectOwner();
@@ -170,7 +203,7 @@ try {
           ...(provider ? {
             discoveryQuiet: provider.requests().length === providerCount,
             providerSaw: (since: number) => provider.requests().filter((r) => r.at >= since).map((r) => r.text),
-            nativeInput: (token: string) => provider.requests().filter((r) => !r.toolResult && r.last.includes(token) && !r.last.startsWith("User: ")).map((r) => ({ images: r.lastImages, last: r.last })),
+            nativeInput: (token: string) => provider.requests().filter((r) => !r.toolResult && r.last.includes(token) && !r.last.startsWith("User: ")).map((r) => ({ images: r.lastImages, historyImages: r.images, last: r.last })),
           } : {}),
           attachRefused: () => {
             const r = cotal(["attach", "--name", seat.name, "--space", space, "--server", server], env);
@@ -179,7 +212,7 @@ try {
         };
       };
       try {
-        const probe = await launch(`${h.name}-live`);
+        const probe = await launch(`${h.name.replaceAll("-", "_")}_live`);
         // A second model for set-model: the harness's own, or on a real route another its catalog lists.
         const listed = h.otherModel || (route() === "mock" && !h.catalogSecondModel) ? undefined : (await mesh.catalogs().catch(() => [])).find((c) => c.agent === (h.connector ?? h.name))?.models.map((m) => m.id);
         const otherModel = h.otherModel ?? listed?.find((id) => id !== h.model && !id.endsWith(`/${h.model}`));
@@ -197,6 +230,7 @@ try {
           seatTmp: sandbox.TMPDIR,
           space,
           ...(staticAuth ? { nativeObserverRefused } : {}),
+          ...(userOwner ? { userAuth: { owner: userOwner } } : {}),
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
           } : {}),
@@ -230,6 +264,7 @@ try {
     assertSmokeSandboxDown(anchor, down, { cwd: sandbox.ROOT, env });
     cotal(down, env);
   }
+  await fixture?.stop();
   await provider?.close();
   mkdirSync(OUT, { recursive: true });
   // What the scripted provider saw, one line per request, to diagnose a harness that never replied.
@@ -239,11 +274,14 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode" || r.harness === "hermes")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || ((staticAuth || userAuth) && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode" || r.harness === "hermes")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
 
 /** Use the sandbox's ordinary observer grant, which is not the owner caller. */
-async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string, command: "native-controls" | "model-choices" = "native-controls"): Promise<boolean> {
+async function nativeObserverRefused(
+  seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string,
+  command: "native-controls" | "model-choices" = "native-controls", privateText?: string,
+): Promise<boolean> {
   const target = await resolveTargetOrThrow({ space, server });
   if (!target.auth) return false;
   const identity = newIdentity();
@@ -259,7 +297,10 @@ async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "li
   const watch = (async () => {
     for await (const status of nc.status()) {
       if (status.type === "error" && status.error instanceof PermissionViolationError &&
-          status.error.operation === "publish" && status.error.subject === subject) { denied = true; break; }
+          status.error.operation === "publish" && status.error.subject === subject) {
+        denied = privateText === undefined || !status.error.message.includes(privateText);
+        break;
+      }
     }
   })();
   try {

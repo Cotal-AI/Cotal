@@ -5,7 +5,7 @@ import { cancelledWatchRecovery, reportReadFailure, requireResult } from "../src
 for (const timing of ["in flight", "after admission closed"]) {
   for (const kind of ["plain listing", "status watch"]) {
     test(`${kind} cancelled ${timing} preserves the window state and shows no error`, async () => {
-      const previous = { apps: ["installed"], status: "ready", tray: "Connected", presence: true, refusal: undefined };
+      const previous = { apps: ["installed"], status: "ready", tray: "Working", presence: true, refusal: undefined };
       const state = { ...previous };
       const frame = { v: 1, event: "result", ok: false, error: { code: "APP_READ_CANCELLED" } } as const;
       const reply = timing === "in flight" ? Promise.resolve().then(() => frame) : Promise.resolve(frame);

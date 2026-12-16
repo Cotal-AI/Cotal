@@ -39,7 +39,9 @@ An agent with a read grant but no active subscription can still read retained hi
 
 On a user-auth mesh, [display labels](cli-messaging-reference.mdx#tags) help group and find channels.
 No access rule reads a display label. A person can edit or list labels from their own signed-in web
-or terminal session with the `tags` permission and channel read access. Started agents and connected
+or terminal session with the `tags` permission and channel read access. A started agent can add, set and remove one
+channel's labels with its own credential when every start in its chain is an issued spawn up to a person's own signed-in
+session and each link holds `tags` and covers that channel. Started agents cannot list labels, and connected
 chats cannot use these commands in this release. Display label records do not expire. Recreating an unpurged channel under the
 same name shows its saved labels. `cotal channel remove --purge` clears its display labels.
 On a user-auth mesh, the Auth service checks the caller's live `admin` grant and clears the labels

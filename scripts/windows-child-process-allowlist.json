@@ -25,8 +25,8 @@
     "execFileSync(tool, [\"--user\", tool === \"busctl\" ? \"--no-pager\" : \"--no-ask-password\", ...args])": "Linux systemd update job and bus control.",
     "execFileSync(\"systemctl\", [\"--user\", \"--no-ask-password\", \"show-environment\"])": "Linux systemd user manager availability probe."
   },
-  "bin/daemon/update-launchd-runner.ts": {
-    "spawn(process.execPath, [process.argv[3] ?? fileURLToPath(new URL(\"../cotal.js\", import.meta.url)), \"update\", \"--self\"])": "macOS launchd update job."
+  "bin/daemon/update-launchd-child.ts": {
+    "spawn(command, [...args])": "macOS launchd update job."
   },
   "bin/daemon/update-launchd.ts": {
     "execFileSync(\"/bin/launchctl\", args)": "macOS launchd control."

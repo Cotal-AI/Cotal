@@ -18,7 +18,8 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
-import { endedSeatAssertion, hostedConsentSeatRetained, retainedSeatAssertion, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
+import { readAdmission, readJournal, startTransitionWorkflow, transitionCase, transitionReceipt, workflowState } from './transition-0206-cell.mjs';
+import { askSeat, endedSeatAssertion, hostedConsentSeatRetained, hostedTargetReadMs, hostedTurnPassed, hostedTurnReceipt, readUntilTarget, retainedSeatAssertion, retainsHostedConsentSeat, turnAnswer } from './hosted-consent-seat.mjs';
 import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed, manualNpmStaleTmuxPassed, manualNpmCurrentPayloads, manualNpmWorkerReconciled } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
@@ -474,6 +475,7 @@ export async function matrixCell(options) {
   }
   const nextHopMode = candidateNextOptions(options);
   const daemonHostedManager = daemonHostedManagerOptions(options);
+  const transition = transitionCase(options, daemonHostedManager);
   if (options['other-home-auth'] !== undefined) {
     assert.equal(options['other-home-auth'], 'true');
     assert(hosted && process.platform === 'linux' && nextHopMode === 'candidate' && state === 'daemon' && layout === 'npm' && method === 'self', 'other-home-auth requires hosted Linux npm candidate-next manual native service');
@@ -576,6 +578,8 @@ export async function matrixCell(options) {
   let bootstrapEnvironment;
   let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup, compositionCleanupReturned = false;
   let removeClaudeFixture, rollbackSampler;
+  let hostedPeer, hostedSeat, hostedTurnBefore, transitionRun, transitionStart, workflowBefore;
+  const cellStartedAt = new Date().toISOString();
   const transcript = [];
   async function captureServiceEvidence(stage) {
     if (!installedService) return;
@@ -650,6 +654,15 @@ export async function matrixCell(options) {
   };
   function ok(result, label) { assert.equal(result.exit, 0, `${label}: ${result.stdout}${result.stderr}`); return result; }
   function check(name, passed, observed) { report.assertions.push({ name, passed, observed }); }
+  async function hostedVersions(label) {
+    const observed = await daemon(label, ['daemon', 'status', '--space', report.managerHost.space, '--json']);
+    if (observed.exit !== 0) return undefined;
+    try {
+      const result = JSON.parse(observed.stdout).result;
+      const manager = result.managers?.find(row => row.space === report.managerHost.space);
+      return { answering: manager?.state === 'answering', service: result.version, manager: manager?.managerVersion };
+    } catch { return undefined; }
+  }
   async function captureHostedManager(stage, target) {
     const space = report.managerHost.space;
     const observations = [];
@@ -787,7 +800,8 @@ export async function matrixCell(options) {
       compositionCleanup = await prepareAgedUpgrade({ env, project, pkg, root, config, cotalHome, cli, call, cotal, check, report, output, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } });
     } else if (options.prepare !== undefined) {
       assert.equal(typeof options.prepare, 'function', 'composition prepare must be an in-process callback, never a CLI string');
-      compositionCleanup = await options.prepare({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, options });
+      compositionCleanup = await options.prepare({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, options,
+        ...(daemonHostedManager ? { observeHostedManager: (_reader, peer) => { hostedPeer = peer; } } : {}) });
       assert(compositionCleanup === undefined || typeof compositionCleanup === 'function', 'composition prepare returns an optional owned cleanup callback');
     } else if (projectTrustMigration) {
       compositionCleanup = await prepareProjectTrustMigration({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, launcher, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } });
@@ -863,7 +877,7 @@ export async function matrixCell(options) {
       save(join(fixture, 'package.json'), { name: 'cotal-upgrade-native-fixture', version: report.target, type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } });
       const seat = join(fixture, 'seat.mjs');
       writeFileSync(seat, daemonHostedManager
-        ? `import {CotalEndpoint} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';import {execFile} from 'node:child_process';const e=process.env;const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:false,registerPresence:true});ep.on('error',console.error);await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`
+        ? `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';import {execFile} from 'node:child_process';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true});ep.on('error',console.error);ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')){delivery.ack();return;}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>delivery.ack());});await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`
         : `import {CotalEndpoint} from ${JSON.stringify(core)};import {readFileSync} from 'node:fs';const e=process.env;const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,...(e.COTAL_CREDS?{creds:readFileSync(e.COTAL_CREDS,'utf8')}:{}),card:{id:e.COTAL_ID,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:false,registerPresence:true});ep.on('error',console.error);await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`);
       const recorder = daemonHostedManager ? writeHostedSeatRecorder(fixture, seat) : undefined;
       const launchedSeat = recorder?.launcher ?? seat;
@@ -925,6 +939,18 @@ export async function matrixCell(options) {
         const beforeSeats = JSON.parse(report.agentBefore).result;
         assert(beforeSeats.kind === 'seats' && beforeSeats.items?.length === 1 && beforeSeats.items[0].name === 'upgrade_proof_worker'
           && beforeSeats.managers?.length === 1 && beforeSeats.managers[0].instanceId === setup.manager.instanceId && beforeSeats.managers[0].state === 'answered', 'hosted consent requires one real answering seat before the update');
+        if (retainsHostedConsentSeat(report.source)) {
+          assert(hostedPeer, 'daemon-hosted consent requires the participant messaging peer');
+          hostedSeat = { id: beforeSeats.items[0].id, lifecycleUid: beforeSeats.items[0].lifecycleUid };
+          const answer = turnAnswer(await askSeat(hostedPeer, hostedSeat.id, 'upgrade-proof:before'), 'upgrade-proof:before', hostedSeat.lifecycleUid);
+          hostedTurnBefore = { answer, observed: await hostedVersions('read hosted versions before update') };
+          assert.equal(answer.word, 'answered', 'the daemon-hosted stand-in must answer one turn before the update');
+        }
+        if (transition === 'workflow') {
+          const started = await startTransitionWorkflow({ root, space, cotal: argv => cotal('start the 0.206.0 workflow', argv) });
+          ({ workflowStart: transitionStart, runId: transitionRun } = started);
+          workflowBefore = await workflowState({ runId: transitionRun, space, cotal: argv => cotal('read the 0.206.0 workflow', argv) });
+        } else if (transition === 'control') transitionStart = 'not-asked';
       } else if (state === 'agent') {
         report.managerHost = { mode: 'standalone', space: 'upgrade-proof' };
         ok(await cotal('register native stand-in connector', ['ext', 'add', fixture]), 'stand-in registration');
@@ -1509,6 +1535,27 @@ export async function matrixCell(options) {
         check('hosted Manager restored after both update hops', true, {intermediate: report.nextHop.intermediate.hostedManager, final: report.nextHop.secondHop.hostedManager});
       }
       check(retained ? retainedSeatAssertion : endedSeatAssertion, retained ? hostedConsentSeatRetained(report) : seats.exit === 0 && !seats.stdout.includes('upgrade_proof_worker'), seats);
+      if (retained) {
+        let observedAfter;
+        const read = await readUntilTarget({ target: report.target, timeoutMs: hostedTargetReadMs, read: async () => (observedAfter = await hostedVersions('read hosted versions after update')) });
+        const request = 'upgrade-proof:after-manager-target';
+        const after = read.outcome === 'reached' ? turnAnswer(await askSeat(hostedPeer, hostedSeat.id, request), request, hostedSeat.lifecycleUid) : { word: 'not-asked' };
+        report.managerHost.turn = hostedTurnReceipt({ versions: { source: report.source, target: report.target }, before: hostedTurnBefore.answer, read, after,
+          observedBefore: hostedTurnBefore.observed, observedAfter, extensionsBefore: report.extensionsBefore, extensionsAfter: extensionsAfter.extensions });
+        // A read that ends without the target is NOT REACHED, never a failed turn.
+        if (read.outcome === 'reached') check('daemon-hosted stand-in answers once after the Manager reached the target', hostedTurnPassed(report.managerHost.turn), report.managerHost.turn);
+        else check('daemon-hosted Manager reached the target within the read budget (NOT REACHED)', false, report.managerHost.turn);
+        if (transition) {
+          const space = report.managerHost.space;
+          report.transition = transitionReceipt({ kase: transition, start: transitionStart, versions: { source: report.source, target: report.target },
+            admission: readAdmission({ cotalHome, target: report.target, updateStdout: update.stdout, space, seatName: 'upgrade_proof_worker' }),
+            journal: await readJournal({ since: cellStartedAt, space, env, cwd: project }),
+            before: hostedTurnBefore.observed, after: observedAfter, seatBefore: report.agentBefore, seatAfter: seats.stdout, seatName: 'upgrade_proof_worker',
+            workflow: { before: transition === 'workflow' ? workflowBefore : 'none',
+              after: transition === 'workflow' ? await workflowState({ runId: transitionRun, space, cotal: argv => cotal('read the 0.206.0 workflow', argv) }) : 'none' },
+            turnAfter: report.managerHost.turn.afterManagerTarget });
+        }
+      }
     }
     if (installedService) {
       if (desktopRuntime && options['stopped-daemon-before-update'] === 'true') {

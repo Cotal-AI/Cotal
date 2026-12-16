@@ -371,7 +371,7 @@ process.stdin.on("end", () => {
  *  arguments of its MCP server, the same as the launch's `--mcp-config` entry so Claude runs one. */
 function pluginCopy(name: string, seatArgs: string[]): string {
   const root = dir("plugins", name);
-  for (const part of [".claude-plugin", "hooks", "monitors", "skills-plugin"]) cpSync(join(PLUGIN_ROOT, part), join(root, part), { recursive: true });
+  for (const part of [".claude-plugin", "hooks", "types", "monitors", "skills-plugin"]) cpSync(join(PLUGIN_ROOT, part), join(root, part), { recursive: true });
   symlinkSync(join(PLUGIN_ROOT, "dist"), join(root, "dist"));
   const shipped = 'node "${CLAUDE_PLUGIN_ROOT}/dist/hook.cjs"';
   const hooks = JSON.parse(readFileSync(join(PLUGIN_ROOT, "hooks", "hooks.json"), "utf8")) as { hooks: Record<string, { hooks: { command: string }[] }[]> };

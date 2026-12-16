@@ -9,12 +9,14 @@ import type { FixedOptions } from "./fixed-options.js";
 
 /** User-mode launch identity shared by the manager, connector and launch-material carrier. The
  *  sentinel is a file path, and the bearer command is argv. The material reader checks its rebuilt
- *  value against `Required<UserAuthLaunch>` so added optional fields also need explicit validation. */
+ *  value against `UserAuthLaunch` with the identity fields required. */
 export interface UserAuthLaunch {
   owner: string;
   actor: string;
   sentinelCredsPath: string;
   bearerCmd: string[];
+  /** Private Manager attestation that this seat and its hosted Manager have the same owner. */
+  managerOwnerMatch?: boolean;
 }
 
 /** Identity + mesh coordinates the manager hands a connector to launch an agent. */
@@ -197,6 +199,9 @@ export interface LaunchOpts {
    * declared `requires` names. Managed launches use these exact files rather than resolving PATH
    * again later. Absent for standalone/foreground launches that have no manager boot inventory. */
   resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  resolvedPath?: string;
   /** The manager's workspace root. Connectors that keep per-agent local state (e.g. the OpenCode
    *  connector's SQLite DB + serve pidfile) pin it here so a per-agent working directory ({@link cwd})
    *  — which can point at any repo — doesn't scatter that state into the target tree. */
@@ -340,6 +345,9 @@ export interface ModelCatalogOpts {
    *  these files rather than resolving the bare name again, so it runs the binary a spawn will run.
    *  Absent when no manager boot inventory exists, as for a standalone call. */
   resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  resolvedPath?: string;
   /** The extra environment names the operator declared in `spawn.env`, read from the config a spawn
    *  would read now: what a managed launch receives as {@link LaunchOpts.envAllow}. A catalog that
    *  runs its harness passes them on as the launch does, so it lists the models a seat reaches.
@@ -363,6 +371,9 @@ export interface CommandListOpts {
   cwd: string;
   /** As {@link ModelCatalogOpts.resolvedBinaries}. */
   resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  resolvedPath?: string;
   /** The operator's spawn env allowlist, as {@link LaunchOpts.envAllow}, so the harness reads the
    *  configuration a seat's would. */
   envAllow?: readonly string[];
@@ -383,6 +394,9 @@ export const SEAT_MODE_OPTION = "seat-mode";
 export interface SeatModeOpts {
   /** As {@link ModelCatalogOpts.resolvedBinaries}. */
   resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  resolvedPath?: string;
 }
 
 /** One saved harness session a launcher may fork from. `id` is the harness's own session id, which
@@ -431,6 +445,9 @@ export interface SavedSessionListOpts {
   cwd: string;
   /** As {@link ModelCatalogOpts.resolvedBinaries}. */
   resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  resolvedPath?: string;
   /** As {@link LaunchOpts.envAllow}, so the harness reads the store a seat would. */
   envAllow?: readonly string[];
 }
@@ -450,6 +467,10 @@ export interface ConnectorSessions {
    *  the store or the session changed since the listing, or the harness did not answer; the text
    *  stays in the Manager's host log. */
   capture?(opts: SavedSessionCaptureOpts): Promise<Uint8Array>;
+  /** Read an explicitly named local source for an owner-authorized Manager `--resume` launch.
+   *  No launch or source write is allowed here. The Manager passes the captured source to the
+   *  connector as one-shot launch input, with the same custody as a saved-session handle. */
+  captureResume?(opts: SavedSessionListOpts & { id: string }): Promise<SavedSessionSource>;
 }
 
 /** The listed session {@link ConnectorSessions.capture} reads. */

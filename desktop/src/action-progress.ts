@@ -35,7 +35,7 @@ export const progressCopy = {
   moveApp: "Moving Cotal to Applications…",
   openApp: "Opening Cotal…",
   readApps: "Checking your agent apps…",
-  installAgentApp: (maker: string) => `Installing from ${maker}…`,
+  installAgentApp: (title: string, maker: string) => `Installing ${title} from ${maker}…`,
   replaceCodex: "Checking Codex…",
   signInAgentApp: (title: string) => `Sign in to ${title} in your browser.`,
   openCodexFolder: "Opening Windows…",
@@ -149,6 +149,9 @@ export async function showActionProgress<T>(message: string, run: () => Promise<
 }
 
 export function hasPressedControl(): boolean { return pressed !== undefined; }
+
+/** Credit the next progress to `control` in place of the control that was pressed, when the pressed one is about to go. */
+export function creditPress(control: HTMLElement): void { pressed = control; }
 
 export function trackActionControls(): void {
   for (const event of ["click", "submit", "change", "keydown"]) document.addEventListener(event, rememberPress, true);

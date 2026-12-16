@@ -19,6 +19,11 @@ const enabledActions = page => page.evaluate(() => {
   if (!panel || panel.hidden) return [];
   return [...panel.querySelectorAll("button, a")].filter(el => !el.hidden && !el.disabled).map(el => el.textContent?.trim() ?? "");
 });
+const settingsServiceActions = page => page.evaluate(() => {
+  const row = document.getElementById("settings-service-row");
+  if (!row || row.hidden) return [];
+  return [...row.querySelectorAll("button, a")].filter(el => !el.hidden && !el.disabled).map(el => el.textContent?.trim() ?? "");
+});
 const noTerminalOrAddress = (name, text) => {
   for (const [part, value] of Object.entries(text)) {
     if (part === "pill") continue;
@@ -46,9 +51,11 @@ const refusalCases = Object.entries(REFUSAL_CODES).map(([code, action]) => ({
     }
     const text = await visibleText(page);
     assert.ok(text.title.trim(), `${code}: the screen has a title`);
-    const actions = await enabledActions(page);
+    // The card for a service older than the app is in Settings only, and it keeps its one enabled action there.
+    if (code === "VERSION_MISMATCH") await page.click("#view-settings");
+    const actions = code === "VERSION_MISMATCH" ? await settingsServiceActions(page) : await enabledActions(page);
     if (code === "SETUP_RUNNING") {
-      assert.equal(text.title, "Cotal is being updated");
+      assert.equal(text.title, "Cotal is updating");
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), [], `${code}: setup finishes without a button`);
     } else if (code === "ANOTHER_INSTALLATION") assert.deepEqual(actions, ["Repair"], `${code}: the one action`);
     else if (action === "none") assert.deepEqual(actions, [], `${code}: no button is offered`);

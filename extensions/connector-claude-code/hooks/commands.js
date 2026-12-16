@@ -91,6 +91,13 @@ const completions = new Map();
 // the turn it was admitted for. They join after that turn's next tool call, or at its end, which
 // they hold open.
 const steers = [];
+// What became of each steer's words, by the request that queued them (`steer`'s id): `outcome` is
+// 'appended' once Claude Code accepted the row for the turn's next request (it does not say a request
+// carried it), 'dropped' once the turn ended without Claude Code accepting it, and the
+// resolvers of the `settle` requests parked on it wait until then. The oldest settled ones go past the
+// bound; one with a settle parked never does.
+const settles = new Map();
+const SETTLES_MAX = 256;
 let handing = false;
 // The main turn whose end went to the hooks beneath with no words waiting. It takes no more.
 let ending;
@@ -202,8 +209,11 @@ function completion($, id) {
   });
 }
 
-async function interrupt($) {
-  if (turnId === undefined) return { op: 'interrupt', outcome: 'idle' };
+// With `prompt`, the id of the prompt the caller's turn began with, only that turn is stopped: another
+// turn, or none, is `idle`. The check and the abort run in one step after the session answers.
+async function interrupt($, { prompt } = {}) {
+  const promptId = prompt === undefined ? undefined : (await $.session.info()).promptId;
+  if (turnId === undefined || (prompt !== undefined && promptId !== prompt)) return { op: 'interrupt', outcome: 'idle' };
   const stopping = turnId;
   const from = since;
   // Claude records the tool results an abort moved to the background after the abort resolves, so
@@ -236,14 +246,42 @@ async function prompt($, { text }) {
 // waits for the turn to end), so they join as this plugin's note: after the turn's next tool call,
 // or at the turn's end, which they hold open (see `classic.Stop` below). `prompt` is the id of the
 // prompt the caller's run began with: the turn guard.
-async function steer($, { text, prompt }) {
+async function steer($, { id, text, prompt }) {
   const { promptId } = await $.session.info();
   // Read after the await: the turn may have ended while the session answered.
   if (turnId === undefined) return { op: 'steer', outcome: 'refused', reason: 'no turn is running' };
   if (promptId !== prompt) return { op: 'steer', outcome: 'refused', reason: 'the turn running now began with another prompt' };
   if (ending === turnId) return { op: 'steer', outcome: 'refused', reason: 'the turn is ending' };
-  steers.push({ text, turn: turnId });
+  steers.push({ text, turn: turnId, id });
+  settles.set(id, { outcome: undefined, waiters: [] });
+  for (const [key, record] of settles) {
+    if (settles.size <= SETTLES_MAX) break;
+    if (record.outcome !== undefined && record.waiters.length === 0) settles.delete(key);
+  }
   return { op: 'steer', outcome: 'queued' };
+}
+
+// Record what became of the words queued under `id`, and answer each settle parked on them. Words
+// that were appended carry `row`, the id Claude Code stored their row under.
+function settled(id, outcome, row) {
+  const record = settles.get(id);
+  if (!record || record.outcome !== undefined) return;
+  record.outcome = outcome;
+  if (row !== undefined) record.row = row;
+  for (const resolve of record.waiters.splice(0)) resolve(settleAnswer(record));
+}
+
+function settleAnswer({ outcome, row }) {
+  return { op: 'settle', outcome, ...(outcome === 'appended' ? { row } : {}) };
+}
+
+// What became of the words a `steer` request queued: at once when that is known, else when it is.
+// A steer this mod does not hold, one a restarted mod forgot included, is `unknown`, never `appended`.
+function settle(_$, { steer: id }) {
+  const record = settles.get(id);
+  if (!record) return { op: 'settle', outcome: 'unknown' };
+  if (record.outcome !== undefined) return settleAnswer(record);
+  return new Promise((resolve) => record.waiters.push(resolve));
 }
 
 // Hands the running turn its waiting words and answers how many it stored. A row that is not stored
@@ -254,12 +292,13 @@ async function handOver($) {
   let stored = 0;
   try {
     while (steers.length > 0 && steers[0].turn === turnId) {
-      const { text } = steers[0];
+      const { text, id } = steers[0];
       const row = await $.session.append({
         message: { type: 'user', name: 'cotal.steer', data: { text }, content: [{ type: 'text', text: `${STEER_NOTE}\n\n${text}` }] },
       }).catch(() => undefined);
       if (!row?.uuid) break;
       steers.shift();
+      settled(id, 'appended', row.uuid);
       stored += 1;
     }
   } finally {
@@ -292,13 +331,144 @@ async function state($) {
   return { op: 'state', running: turnId !== undefined, turns, session: await $.session.id() };
 }
 
+// The settings sources an interactive session reads, as Claude Code's own control reply names them.
+// Managed policy is left out: its keys can hold an organization's private values.
+const POLICY_SOURCES = [['user', 'userSettings'], ['project', 'projectSettings'], ['local', 'localSettings'], ['flag', 'flagSettings']];
+const PREFERENCES = ['autoMemoryEnabled', 'showTurnDuration', 'spinnerTipsEnabled', 'autoUpdatesChannel'];
+const POLICY_MAX = 512;
+const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// The session's effective preferences, its permission rules and its hook events, each rule and hook
+// with the source it came from. The connector shows rule subjects and hook events only.
+async function policy($) {
+  const merged = await $.settings.read();
+  const effective = {};
+  for (const key of PREFERENCES) if (typeof merged[key] === 'boolean' || typeof merged[key] === 'string') effective[key] = merged[key];
+  const rules = [];
+  const hooks = [];
+  for (const [source, name] of POLICY_SOURCES) {
+    const settings = await $.settings.read({ source });
+    const permissions = isObject(settings.permissions) ? settings.permissions : {};
+    for (const behavior of ['allow', 'ask', 'deny']) {
+      for (const rule of Array.isArray(permissions[behavior]) ? permissions[behavior] : []) {
+        if (typeof rule === 'string' && rule) rules.push({ behavior, rule: clip(rule, 1024), source: name });
+      }
+    }
+    for (const [event, groups] of Object.entries(isObject(settings.hooks) ? settings.hooks : {})) {
+      const count = Array.isArray(groups) ? groups.length : 0;
+      for (let i = 0; i < count; i++) hooks.push({ event, source: name });
+    }
+  }
+  if (rules.length > POLICY_MAX || hooks.length > POLICY_MAX) return { op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' };
+  const session = await $.session.id();
+  return { op: 'policy', effective, rules, hooks, session, ...((await renamable($)) ? { renamable: true } : {}), ...(await engine($)) };
+}
+
+const ENGINE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._:@-]{0,119}$/u;
+const ENGINE_SCOPE = /^[a-z]{1,32}$/;
+// The first Claude Code whose mods API serves the engine's own values.
+const ENGINE_FLOOR = 333;
+
+// One engine list as the policy answer carries it: names Claude Code's own validation would show,
+// with where each came from and its state. Undefined where the engine serves none.
+function engineList(value, states) {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((row) => isObject(row) && typeof row.name === 'string' && ENGINE_NAME.test(row.name) &&
+    typeof row.scope === 'string' && ENGINE_SCOPE.test(row.scope) && states.includes(row.state))
+    .slice(0, POLICY_MAX).map(({ name, scope, state }) => ({ name, scope, state }))
+}
+
+// The engine's own values (`{ plugin: 'engine' }`, Claude Code 2.1.333 and later): the permission
+// mode, the MCP servers and the plugins as the session last loaded them. The keys are literals, as
+// Claude Code requires of a state read.
+async function engine($) {
+  const { version } = await $.session.version();
+  const [major, minor, patch] = String(version).split('.').map(Number);
+  if (!(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= ENGINE_FLOOR))))) return {};
+  const mode = (await $.state.get({ plugin: 'engine', key: 'mode' })).value;
+  const servers = engineList((await $.state.get({ plugin: 'engine', key: 'servers' })).value, ['connected', 'pending', 'failed', 'needs-auth', 'disabled']);
+  const plugins = engineList((await $.state.get({ plugin: 'engine', key: 'plugins' })).value, ['enabled', 'disabled', 'failed']);
+  return {
+    // `$.session.load` comes with the same release, so a rewind is offered from here on.
+    rewind: true,
+    ...(typeof mode === 'string' && /^[A-Za-z]{1,32}$/.test(mode) ? { mode } : {}),
+    ...(servers ? { servers } : {}),
+    ...(plugins ? { plugins } : {}),
+  };
+}
+
+const POINTS_MAX = 256;
+
+// A short digest of a prompt's text, so a rewind can check that the point it was offered still holds
+// the same prompt. It is a staleness check, not a secret.
+function digest(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return h.toString(16).padStart(8, '0');
+}
+
+// The main conversation's rows since its last compaction, with the handles a rewind needs.
+async function conversation($) {
+  const read = await $.session.messages({ id: await $.session.id() });
+  if (!Array.isArray(read)) throw new Error(read?.deny ?? 'Claude Code did not return the conversation');
+  return read;
+}
+
+// The prompts a rewind can return to: each by its place in the conversation and its digest.
+async function checkpoints($) {
+  // Claude Code keeps at least one row on a plugin's rewind, so the first prompt is no point.
+  const points = (await conversation($)).flatMap((m, index) => index > 0 && isPrompt(m) ? [{ index, digest: digest(m.text) }] : []);
+  return { op: 'checkpoints', points: points.slice(-POINTS_MAX) };
+}
+
+// Rewind the conversation to just before the prompt at `index`, as Claude Code's own rewind does,
+// keeping the permission mode. With `preview` it only says whether that rewind can run now.
+async function rewind($, { index, digest: expected, preview }) {
+  if (turnId !== undefined) return { op: 'rewind', outcome: 'refused', reason: 'a turn is running' };
+  const messages = await conversation($);
+  const point = messages[index];
+  if (index < 1 || !point || !isPrompt(point) || digest(point.text) !== expected) return { op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' };
+  if (preview) return { op: 'rewind', outcome: 'restorable' };
+  const loaded = await $.session.load({ id: await $.session.id(), messages: messages.slice(0, index) });
+  if (loaded.skip !== undefined) return { op: 'rewind', outcome: 'refused', reason: loaded.skip || 'a hook kept the conversation' };
+  return { op: 'rewind', outcome: 'loaded' };
+}
+
+// Whether Claude Code offers its own /rename in this session, as its command list says.
+// A function declaration: Claude Code's loader follows `$` only into declared functions.
+async function renamable($) {
+  return (await $.command.list()).some((entry) => entry.name === 'rename' && entry.source === 'builtin');
+}
+const TITLE = /^[^\p{C}\u2028\u2029]{1,120}$/u;
+
+// Renames this session with Claude Code's own /rename, between turns. The title is checked again
+// here: plain words, not a command or a URL. Answers the session it ran in, so the caller can confirm
+// the name in that session's transcript.
+async function rename($, { title }) {
+  if (typeof title !== 'string' || !TITLE.test(title) || title.trim() !== title || title.startsWith('/') || /[a-z][a-z0-9+.-]*:\/\//i.test(title))
+    return { op: 'rename', outcome: 'refused', reason: 'a session title is plain words, not a command or a URL' };
+  if (turnId !== undefined) return { op: 'rename', outcome: 'refused', reason: 'a turn is running' };
+  if (!(await renamable($))) return { op: 'rename', outcome: 'refused', reason: 'Claude Code offers no /rename in this session' };
+  try {
+    await $.command.run({ command: 'rename', args: title });
+  } catch (error) {
+    return { op: 'rename', outcome: 'refused', reason: clip(messageOf(error), MAX_REASON) };
+  }
+  return { op: 'rename', outcome: 'started', session: await $.session.id() };
+}
+
 async function answerFor($, request) {
   try {
+    if (request.op === 'rename') return await rename($, request);
+    if (request.op === 'policy') return await policy($);
+    if (request.op === 'checkpoints') return await checkpoints($);
+    if (request.op === 'rewind') return await rewind($, request);
     if (request.op === 'list') return await list($);
     if (request.op === 'run') return await run($, request);
-    if (request.op === 'interrupt') return await interrupt($);
+    if (request.op === 'interrupt') return await interrupt($, request);
     if (request.op === 'prompt') return await prompt($, request);
     if (request.op === 'steer') return await steer($, request);
+    if (request.op === 'settle') return await settle($, request);
     if (request.op === 'usage') return await usage($);
     if (request.op === 'model') return await switchModel($, request);
     if (request.op === 'state') return await state($);
@@ -412,9 +582,11 @@ export function register(on) {
       completions.get(e.turnId)?.();
       // An interrupt or an error ended the turn before it took these. A steer never starts a turn
       // (SPEC 13.22), so they go no further, and the seat says so.
-      const left = steers.filter((s) => s.turn === e.turnId).length;
+      const dropped = steers.filter((s) => s.turn === e.turnId);
+      const left = dropped.length;
       if (left > 0) {
         steers.splice(0, steers.length, ...steers.filter((s) => s.turn !== e.turnId));
+        for (const { id } of dropped) settled(id, 'dropped');
         $.ui.log(`Cotal: this turn ended before it took ${left} message${left === 1 ? '' : 's'} its owner sent into it`);
       }
     }

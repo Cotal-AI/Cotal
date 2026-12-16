@@ -5,7 +5,8 @@
  * (instanceId,epoch) seen-set for duplicate reporting, non-terminal invalid frames, and the
  * adversarial probes the review round required (wrong-endpoint/same-id scatter, invalid-then-valid,
  * invalid-last-pending, repeated churn/late => duplicate, stale-epoch / wrong-instance / no-responder
- * calls, all-rail cast deadline, timer-bound deadline).
+ * calls, all-rail cast deadline, timer-bound deadline), and a `one` reply that arrives after the wall
+ * clock jumped, as when the computer slept while the call waited.
  *
  * Responders read the caller triple + nonce off the request SUBJECT (never the body), like a real
  * serve responder, and reply via epReplySubject. One subscriber on the `all` rail emits the crafted
@@ -431,6 +432,61 @@ try {
     const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 300, currentEpoch: () => new Promise<number>(() => { /* never settles */ }) }));
     c("a currency-read deadline after a valid reply is `deadline-exceeded` WITHOUT EP_UNANSWERED (the reply arrived)", e instanceof EpEnvelopeError && e.code === "deadline-exceeded" && !unansweredRequest(e), e);
     await sub.drain();
+  }
+
+  // epCall `one` across a computer that slept while the call waited. The wall clock jumps when the
+  // request reaches the responder (the jump starts there, so the publish ran before it), while the
+  // exchange's own timer does not move. A valid reply that won the race against that timer must be
+  // verified and returned, not discarded as "no budget left"; and its currency must still be checked.
+  {
+    const realNow = Date.now;
+    let shift = 0;
+    const clock = () => { Date.now = () => realNow.call(Date) + shift; };
+    const restore = () => { Date.now = realNow; shift = 0; };
+    const jumpOnRequest = (ms: number, delayMs: number) => respond(nc, oneFilter, () => {
+      shift = ms;
+      clock();
+      return [{ instanceId: OID, epoch: 4, ok: true, data: { which: "after-wake" }, delayMs }];
+    });
+    try {
+      const sub = jumpOnRequest(900_000, 50);
+      const e = await caught(async () => {
+        const r = await epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 2_000, currentEpoch: () => 4 });
+        if (!(r.reply.ok === true && r.responder.epoch === 4)) throw new Error(`unexpected reply ${JSON.stringify(r.reply)}`);
+      });
+      restore();
+      await sub.drain();
+      c("epCall `one` verifies and returns a valid reply that arrives after the wall clock jumped forward",
+        e === undefined, e instanceof Error ? e.message.slice(0, 200) : e);
+    } finally { restore(); }
+    try {
+      const sub = jumpOnRequest(-900_000, 50);
+      const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 2_000, currentEpoch: () => 4 }));
+      restore();
+      await sub.drain();
+      c("epCall `one` returns a valid reply that arrives after the wall clock stepped back",
+        e === undefined, e instanceof Error ? e.message.slice(0, 200) : e);
+    } finally { restore(); }
+    try {
+      const sub = jumpOnRequest(900_000, 50);
+      const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 2_000, currentEpoch: () => 5 }));
+      restore();
+      await sub.drain();
+      c("epCall `one` still checks currency after the wall clock jumped: a superseded reply is `expired`, not `deadline-exceeded`",
+        e instanceof EpEnvelopeError && e.code === "expired", e instanceof Error ? `${(e as EpEnvelopeError).code}: ${e.message.slice(0, 160)}` : e);
+    } finally { restore(); }
+  }
+  {
+    // Without any jump, the deadline still holds: a reply after it is `deadline-exceeded`, and a reply
+    // that leaves no time for the currency read is refused by that read's own bound.
+    const late = respond(nc, oneFilter, () => [{ instanceId: OID, epoch: 4, ok: true, data: { which: "late" }, delayMs: 300 }]);
+    await rejects("epCall `one` with no clock jump: a reply after the deadline is `deadline-exceeded`",
+      () => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 150, currentEpoch: () => 4 }), "deadline-exceeded");
+    await late.drain();
+    const prompt = respond(nc, oneFilter, () => [{ instanceId: OID, epoch: 4, ok: true, data: { which: "prompt" }, delayMs: 50 }]);
+    await rejects("epCall `one` with no clock jump: a currency read slower than the time left is `deadline-exceeded`",
+      () => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 300, currentEpoch: () => wait(600).then(() => 4) }), "deadline-exceeded");
+    await prompt.drain();
   }
 
   // ---- epCast: fire-and-forget; honors replyExpected=false; all-rail needs a deadline ------------

@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
 import { claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
+import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -364,8 +365,48 @@ if (process.platform === "linux") {
       const native = structuredChildEnv({ childEnvAllow: [], sharedServers: {} }, { ANTHROPIC_AUTH_TOKEN: "test-only", COTAL_LAUNCH_MATERIAL: "test-only" });
       check("Claude receives the provider route but not mesh launch material", native.ANTHROPIC_AUTH_TOKEN === "test-only" && native.COTAL_LAUNCH_MATERIAL === undefined);
     } finally { discardLaunchArtifacts(launch.artifacts); }
+    // A structured seat proves its session the way an interactive one does: the launch pins the id
+    // and names it in the session-state file before the host starts.
+    const proved = claudeConnector.buildLaunch({ ...structured, workspaceRoot: cwd, lifecycleUid: "b".repeat(32) });
+    try {
+      const plan = JSON.parse(readFileSync(proved.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };
+      const id = plan.args[plan.args.indexOf("--session-id") + 1];
+      const statePath = proved.env?.COTAL_CLAUDE_SESSION_STATE;
+      const state = statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) as { sessionId?: string; status?: string } : undefined;
+      check("a structured launch pins its session id and names it in the session-state file before the host starts",
+        plan.args.includes("--session-id") && state?.sessionId === id && state?.status === "running", { args: plan.args, state });
+    } finally { discardLaunchArtifacts(proved.artifacts); }
+    const modes = (): string => claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",");
+    for (const version of [STRUCTURED_FLOOR, "2.1.346", "2.1.348", "2.1.1000"]) {
+      writeFileSync(claude, `#!/bin/sh\necho '${version} (Claude Code)'\n`);
+      check(`Claude Code ${version} exposes structured mode`, modes() === "interactive,structured" && refusal({}) === "");
+    }
+    for (const version of ["2.1.331", "2.1.0", "2.0.999", "2.2.0", "3.0.0", "2.1.348-beta", "2.1.0348"]) {
+      writeFileSync(claude, `#!/bin/sh\necho '${version} (Claude Code)'\n`);
+      check(`Claude Code ${version} is refused with the reason, not started in the terminal`,
+        modes() === "interactive" && refusal({}).includes(`requires Claude Code ${STRUCTURED_FLOOR} or later`) && /below 2\.1\.332|did not report a 2\.1\.x version/.test(refusal({})), refusal({}));
+    }
     writeFileSync(claude, "#!/bin/sh\necho '2.1.331 (Claude Code)'\n");
-    check("an unqualified binary refuses structured mode instead of starting the terminal", /requires.*2\.1\.332/.test(refusal({})));
+    check("a version below the floor names the version and the floor", refusal({}).includes("Claude Code 2.1.331 is below 2.1.332"), refusal({}));
+    writeFileSync(claude, "#!/bin/sh\necho 'not a version'\nexit 0\n");
+    check("a binary that reports no version is refused", modes() === "interactive" && /did not report a 2\.1\.x version/.test(refusal({})), refusal({}));
+    writeFileSync(claude, "#!/bin/sh\necho '2.1.348 (Claude Code)'\nexit 1\n");
+    check("a binary whose --version fails is refused", modes() === "interactive" && /did not report its version/.test(refusal({})), refusal({}));
+
+    const reply = { claude_code_version: "2.1.348", current_permission_mode: "default", account: { tokenSource: "claude.ai" } };
+    check("a handshake at the floor and on 2.1.348 passes every check",
+      structuredHandshakeRefusal(reply, "default") === undefined && structuredHandshakeRefusal({ ...reply, claude_code_version: STRUCTURED_FLOOR }, "default") === undefined);
+    const failed = (patch: object, mode = "default"): string => structuredHandshakeRefusal({ ...reply, ...patch }, mode) ?? "";
+    check("a handshake from a version below the floor is refused naming the version check", /version check: Claude Code 2\.1\.331 is below/.test(failed({ claude_code_version: "2.1.331" })));
+    check("a handshake with no version is refused naming the version check", /version check/.test(failed({ claude_code_version: undefined })));
+    check("a handshake that does not confirm the starting permission mode is refused naming that check", /permission-mode check/.test(failed({ current_permission_mode: "acceptEdits" })) && /permission-mode check/.test(failed({}, "plan")));
+    check("a handshake with no provider credential is refused naming the credential check", /credential check/.test(failed({ account: { tokenSource: "none", apiKeySource: "none" } })));
+    const init = { type: "system", subtype: "init", session_id: "s", cwd: "/w", claude_code_version: "2.1.348" };
+    const session = { threadId: "s", cwd: "/w" };
+    check("an init frame of this session on 2.1.348 passes", structuredInitFrameRefusal(init, session) === undefined);
+    check("an init frame is refused for a version below the floor, another session, a subagent and another directory",
+      structuredInitFrameRefusal({ ...init, claude_code_version: "2.1.331" }, session) === "version" && structuredInitFrameRefusal({ ...init, session_id: "o" }, session) === "session id" &&
+      structuredInitFrameRefusal({ ...init, parent_tool_use_id: "t" }, session) === "parent tool use" && structuredInitFrameRefusal({ ...init, cwd: "/x" }, session) === "working directory");
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previous;

@@ -12,11 +12,12 @@ import {
   resolveService, invokeCommand, registry, type RuntimeProvider, type IssuedCaller,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, recordsBucket, recordStatusKey, RECORD_KINDS, admissionBucket, revocationKey, type RunHost,
   type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
-  type RemoteRunCancelResult, type RunCancelResult, type RunStatusView, type EndpointReply,
+  type RunCancelResult, type RunStatusView, type EndpointReply,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { homeCotalDir } from "@cotal-ai/workspace";
 import {
-  deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, loadOwnerSecret, startAuthService,
+  cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, loadOwnerSecret, saveAuthServiceInfo, saveIdpSession, startAuthService,
   type AuthServiceHandle,
 } from "../src/index.js";
 import { remoteManagerRegistrationProof } from "../src/authority-client.js";
@@ -103,11 +104,15 @@ async function cell(name: string, check: () => Promise<void>) {
 }
 const fx = await startHostedAuthFixture("cancel", 1);
 const account = fx.accounts[0]!;
+const previousHome = process.env.COTAL_HOME;
+const cliHome = join(fx.dir, "cli-home");
+mkdirSync(cliHome);
+process.env.COTAL_HOME = cliHome;
 const { publicKey, privateKey } = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(publicKey), kid: "cancel-idp", alg: "EdDSA" };
-const idp = createServer((_req, res) => {
+const idp = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
-  res.end(JSON.stringify({ keys: [jwk] }));
+  res.end(JSON.stringify(req.url === "/api/auth/token" ? { token: idpToken } : { keys: [jwk] }));
 });
 await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}`;
@@ -196,6 +201,9 @@ try {
   await setupSpaceStreams({ servers: fx.servers, space: account.space, creds: await mintCreds(account.auth, newIdentity(), "provisioner") });
   service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: account.space,
     servers: fx.servers, stateDir: account.stateDir, store: account.store, storeIdentity: account.store.identity, publicFace: { port: 0, trustedProxy: false } });
+  // What the provider reads to reach the local service: its discovery file and this machine's IdP session.
+  saveAuthServiceInfo(account.stateDir, { url: service.url, pid: process.pid, cap: service.cap });
+  saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "cancel-human" });
   const prepared = await authority(remote.remoteManagerAuthorityRequest(state, "cli", "prepare"));
   const registered = await registerRemoteManagerAuthority({ space: account.space, server: fx.servers, owner, instanceId: state.instanceId,
     serveActor: prepared.actors.serve, prepareCreds: remote.materialCredential(prepared, "executor", state.identities.executor), tlsRequired: false, evict: async () => [] });
@@ -248,7 +256,7 @@ try {
       },
       requestRunCancel: async request => {
         stages.push({ stage: request.stage, runId: request.cancel.runId });
-        const result = await post<RemoteRunCancelResult>("/manager-service-authority", { idpToken, request });
+        const result = await cotalAuthProvider.requestRemoteRunCancel!({ store: account.store, dir: account.stateDir, request });
         if (result.stage === "commit" && result.result.kind === "committed" && postMarkerHold) {
           nextOperatorHold = postMarkerHold;
           postMarkerHold = undefined;
@@ -528,6 +536,21 @@ try {
       }
     });
   }
+  await cell("an issuer refusal at inspect reaches the caller as permission-denied with nothing executed", async () => {
+    const runId = await start(original, 'await checkpoint("refused", "Await input");');
+    const stranger = await channelClient();
+    const before = stages.length;
+    const reply = await call(stranger, "run-cancel", { runId, reason: "caller without authority over the run" });
+    const seen = stages.slice(before).map(s => s.stage);
+    console.log(`inspect refusal observation: ${JSON.stringify({ ok: reply.ok, code: reply.error?.code ?? null, outcome: reply.error?.outcome ?? null, message: reply.error?.message ?? null, stages: seen })}`);
+    assert.deepEqual(seen, ["inspect"], "the issuer was asked once, at inspect, and never at commit");
+    assert.equal(reply.ok, false);
+    assert.equal(reply.error?.code, "permission-denied");
+    assert.equal(reply.error?.outcome, "not-executed");
+    assert.equal(reply.error?.message, "run-cancel request is not authorized");
+    const pending = await status(original, runId, "pending");
+    assert.equal(pending.revoked, undefined, "a refused inspect leaves no marker");
+  });
   await cell("issuer quota refusal names its local budget without caller data", async () => {
     const warnings: string[] = [];
     const warn = console.warn;
@@ -555,6 +578,8 @@ try {
   await service?.close();
   await new Promise<void>((resolve, reject) => idp.close(error => error ? reject(error) : resolve()));
   await fx.stopBroker();
+  if (previousHome === undefined) delete process.env.COTAL_HOME;
+  else process.env.COTAL_HOME = previousHome;
   registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
   registry.register(realHost);
   // Keep the private fixture root as evidence until the lane's cleanup barrier is established.

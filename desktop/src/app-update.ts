@@ -1,5 +1,6 @@
+import { progressCopy } from "./action-progress";
 import { agentInventory } from "./agents";
-import { launchReady, TEMPORARY_COPY, type ComputerAccount } from "./model";
+import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
 export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "download-failed" | "ready" | "preparing" | "failed" | "installing";
 export interface AppUpdate {
@@ -154,13 +155,20 @@ const RESTARTING_KEPT = "Restarting the background service… Your agents keep r
 const RESTARTING_SLOWLY = "Restarting the background service is taking longer than usual.";
 const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking longer than usual. Your agents keep running.";
 
-export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
+/** Whether a space whose agents were read has one running. Other spaces may be unreadable; the idle restart reads its own count. */
+function knownRunningAgents(status: Record<string, unknown>): boolean {
+  try { return agentInventory(status).agents.some(agent => agent.state === "running"); } catch { return false; }
+}
+
+export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true; agentsKeepRunning?: true } | undefined {
   if (receipt?.phase !== "installed") return;
   if (continuityLoss(receipt)) return;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
   if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
-  if (generation?.waiting && /workflow run/.test(generation.waiting)) return { text: "Waiting for a workflow to finish before restarting the background service." };
-  if (generation?.waiting && /running agents|seat\(s\)/.test(generation.waiting)) return { text: "Waiting for running agents to finish before restarting the background service." };
+  // A restart held back by running agents or a workflow is the plain restart step; the agents keep running, and the window says so.
+  if (generation?.waiting && /workflow run|running agents|seat\(s\)/.test(generation.waiting)) return { text: RESTARTING, agentsKeepRunning: true };
+  // A service that has not moved to the update while agents run keeps them running; a running agent read from any space shows it.
+  if ((generation?.waiting || status?.version !== receipt.target) && status && knownRunningAgents(status)) return { text: RESTARTING, agentsKeepRunning: true };
   if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? RESTARTING_KEPT : RESTARTING };
   if (receipt.continuity && receipt.continuity.state !== "preserved") return;
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
@@ -172,31 +180,36 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
     return manager?.state !== "starting" && manager?.state !== "restarting" && (manager?.state === "refused" || rows.some(row => row.space === space && ["refused", "unavailable", "stopped"].includes(row.observed)));
   });
   if (failed) return { text: `Couldn't start ${failed}.`, failed: true };
-  const ready = (space: string) => managers.some(manager => manager.space === space && launchReady(manager));
+  const unreachable = (space: string) => rows.some(row => row.space === space && networkState(row.observed));
+  const ready = (space: string) => unreachable(space) || managers.some(manager => manager.space === space && launchReady(manager));
   const next = names.find(space => !ready(space));
   if (next) {
-    const position = names.length > 1 ? ` (${names.filter(ready).length + 1} of ${names.length})` : "";
+    const steps = names.filter(space => !unreachable(space));
+    const position = steps.length > 1 ? ` (${steps.filter(ready).length + 1} of ${steps.length})` : "";
     return { text: `Starting ${next}${position}…` };
   }
   const inventory = agentInventory(status);
   const inUse = (space: string) => names.length === 0 || names.includes(space);
-  if (!inventory.available || inventory.unreadable.some(inUse) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
+  const outageExplains = (space: string) => unreachable(space) && inventory.starting.includes(space);
+  if (!inventory.available || inventory.unreadable.some(space => inUse(space) && !outageExplains(space)) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
 }
 
 /** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests
  *  have failed as the service not running, or undefined when none has. The wait alone never makes the restart failed:
  *  only a fact from the updater does (a recorded activation failure, a generation reason). After 30 s the ordinary
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
-export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true } | undefined {
-  const progress = appliedUpdateProgress(receipt, status);
+export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true; agentsKeepRunning?: true } | undefined {
   if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) {
     // No verdict from the record until one status read has completed, answered or ended by its own limit: the service may already be
     // answering on the target, and Repair needed must not be painted for a moment first.
     if (!statusRead) return { text: RESTARTING };
     return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
   }
+  // Before the service has answered once there is nothing to say it is restarting: it is being checked.
+  if (receipt?.phase === "installed" && !statusRead && status === undefined && !continuityLoss(receipt)) return { text: progressCopy.readService };
+  const progress = appliedUpdateProgress(receipt, status);
   if (progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
-    if (progress.text === RESTARTING) return { text: RESTARTING_SLOWLY };
+    if (progress.text === RESTARTING) return { ...progress, text: RESTARTING_SLOWLY };
     // The agents sentence stays only where the ordinary line already says it, from the same fact.
     if (progress.text === RESTARTING_KEPT) return { text: RESTARTING_KEPT_SLOWLY };
   }
@@ -243,7 +256,11 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
     case "unconfigured": return state.reason ?? "This build cannot update itself. Use the installer to update Cotal.";
     case "idle": return "Updates have not been checked yet.";
     case "checking": return "Checking for desktop updates…";
-    case "current": return automatic === false ? "Automatic updates are off. You are up to date." : "You are up to date.";
+    case "current": {
+      // Up to date is a claim about a check. Without a check time there is none to name.
+      const claim = state.checkedAt === undefined ? "Latest version unknown." : "You are up to date.";
+      return automatic === false ? `Automatic updates are off. ${claim}` : claim;
+    }
     case "installing": return `Installing Cotal ${state.version} and restarting…`;
     case "available": return `Version ${state.version} is available.${state.reason ? "" : automatic === true ? " Download update, or close the window to update automatically." : `${automatic === false ? " Automatic updates are off." : ""} Choose Download update.`}`;
     case "downloading": return `Downloading Cotal ${state.version}${state.total ? ` (${Math.min(100, Math.floor((state.downloaded ?? 0) / state.total * 100))}%)` : ""}…`;

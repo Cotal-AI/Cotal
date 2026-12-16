@@ -2,6 +2,7 @@
 export * from "./config.js";
 export { controlFromEnv, hasIdentity } from "./session-env.js";
 export * from "./agent.js";
+export type { EventPlanePort } from "./agent-owner-events.js";
 export { SPAWN_TIMEOUT_MS } from "./agent-supervision.js";
 export { isLocalServer } from "./agent-channels.js";
 export { closeChannelNames, presenceReadCondition } from "./agent-messaging.js";
@@ -32,6 +33,8 @@ export * from "./docs.js";
 export * from "./connector-version.js";
 export * from "./tools.js";
 export * from "./gateway.js";
+export { inProcessGatewayTools, type InProcessGatewayTool } from "./gateway-inproc.js";
+export { createCodexPersonalHost, type ApprovalNotice, type CodexPersonalEvents, type CodexPersonalHost, type CodexPersonalHostOptions, type CodexThreadFacts } from "./personal-host.js";
 export * from "./control.js";
 export * from "./relay.js";
 export { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
@@ -41,8 +44,9 @@ export {
   type AgentCommand, type AgentTurn, type AgentUsage, type CommandDispatch, type CommandDispatcher, type CommandQueue,
 } from "./agent-commands.js";
 export { firstCommandEnv } from "./first-command.js";
+export { TURN_NOW_DEFAULT_DEADLINE_MS, TURN_NOW_KEY_TAIL_MS, TURN_NOW_MIN_BUDGET_MS, TURN_NOW_RECORDS_MAX, TURN_NOW_STOP_MS } from "./turn-now-keys.js";
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
-export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, SteerRefused, type DisplayedRun, type SteerDispatcher } from "./steer-lane.js";
+export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, STEER_PENDING_MAX, SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerObserver, type SteerPending, type SteerSettled } from "./steer-lane.js";
 export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, type OptionDispatcher, type OptionRead, type OptionValue, type SessionOption } from "./option-lane.js";
 export {
   NATIVE_HARNESS_MS, NativeLane, NativeRefused, nativeFlags,
@@ -55,3 +59,4 @@ export {
 } from "./prompt-desk.js";
 export { registerOnceExit } from "./once.js";
 export { isConfigPermissionError, isConfigProtected, isDirectoryProtected } from "./setup-permissions.js";
+export { ConnectorRefreshDeferredError, type RefreshDeferralReason } from "./refresh-deferral.js";

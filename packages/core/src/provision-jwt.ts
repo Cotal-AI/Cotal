@@ -40,6 +40,7 @@ export interface CredentialLifetimePolicy {
 }
 
 const FIVE_MINUTES = 5 * 60;
+const MAX_BOUNDARY_PAUSER_TTL_SEC = 10 * 60;
 
 /** The broker's pre-auth control-line cap, in bytes (`max_control_line` in the generated config —
  *  `openServerConfig` and `serverConfig` below both render this literal, so the cap and the
@@ -95,6 +96,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   "membership-rw": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "membership feed writer; seed-less - the manager re-signs the membership-rw.creds store key for the SAME nkey, the feed adopts it on a 75% preflight-proven renewal timer (its active self-heal), and delivery-admin reloadCreds is the explicit adoption on top" },
   provisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "setup/spawn provisioning window only" },
   deprovisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned teardown window only" },
+  "boundary-pauser": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned legacy boundary-hold pause window only; five-minute default, hard-capped at 600 seconds at mint" },
   "retirement-requester": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one despawn's retirement request window; request+reply only" },
   "presence-keeper": { class: "one-shot", defaultTtlSeconds: 60 * 60, note: "one sleeping agent's presence-key heartbeat window; confined by JWT to one <owner>.<actor> key while the holding manager/authority checks lifecycle ownership, writes `asleep`, re-mints before expiry, and closes/revokes before wake or handoff" },
   "lifecycle-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one static lifecycle operation's 13.1 state-write window (activation / terminal / renewal ledger append)" },
@@ -500,6 +502,10 @@ export interface MintOpts {
    *  never a peer's, never the role-shared `svc_<role>`, and structurally never a same-alias
    *  successor's (its names carry a different uid). Ignored by every other profile. */
   deprovisionTarget?: DeprovisionTarget;
+  /** `boundary-pauser` profile only: the live lifecycle (`{principal, lifecycleUid}`) whose
+   *  `dm_<o>-<a>-<uid>` and `dlv_<o>-<a>-<uid>` durables this one-shot pause credential may pause,
+   *  resume, and inspect. REQUIRED for that profile (it throws without one); ignored by every other. */
+  boundaryTarget?: DeprovisionTarget;
   /** `retirement-requester` profile only: the REQUESTING CALLER TRIPLE (the current space-manager's
    *  own `owner`/`actor`/`uid`) whose auth-endpoint request subject the credential may publish, and
    *  whose reply rail it may read. The subject IS the attribution: the auth plane's rail derives
@@ -672,11 +678,15 @@ function userValidDates(kind: CredentialKind, opts: MintOpts): { exp?: number } 
   if (opts.expiresAt !== undefined) {
     if (!Number.isInteger(opts.expiresAt) || opts.expiresAt < 0)
       throw new Error("mintCreds: expiresAt must be a non-negative integer timestamp (seconds)");
+    if (kind === "boundary-pauser" && opts.expiresAt > Math.floor(Date.now() / 1000) + MAX_BOUNDARY_PAUSER_TTL_SEC)
+      throw new Error("mintCreds: boundary-pauser expiresAt cannot exceed 600 seconds");
     return { exp: opts.expiresAt };
   }
   const ttl = opts.expiresInSeconds ?? LIFETIME_TTL_SNAP.get(kind);
   if (ttl === undefined) return {};
   if (!Number.isInteger(ttl) || ttl <= 0) throw new Error("mintCreds: expiresInSeconds must be a positive integer");
+  if (kind === "boundary-pauser" && ttl > MAX_BOUNDARY_PAUSER_TTL_SEC)
+    throw new Error("mintCreds: boundary-pauser expiresInSeconds cannot exceed 600");
   return { exp: Math.floor(Date.now() / 1000) + ttl };
 }
 

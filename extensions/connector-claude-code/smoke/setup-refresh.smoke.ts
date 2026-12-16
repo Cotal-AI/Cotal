@@ -6,8 +6,17 @@ import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const suite = createSuite();
+/** Each check prints one PASS or FAIL line the receipt keeps; a failed check stops the suite, as before. */
 async function check(name: string, run: () => Promise<void>): Promise<void> {
-  await run();
+  try { await run(); } catch (error) {
+    // The receipt keeps one line, so an assertion's two values go on it, with fixed labels and no paths.
+    const e = error as { message?: unknown; actual?: unknown; expected?: unknown; code?: unknown };
+    const shown = (value: unknown) => JSON.stringify(value)?.replaceAll(root, "<root>") ?? String(value);
+    const values = e.code === "ERR_ASSERTION" && ("actual" in e || "expected" in e) ? ` actual=${shown(e.actual)} expected=${shown(e.expected)}` : "";
+    console.log(`FAIL ${name}: ${String(e.message ?? error).split("\n")[0]}${values}`);
+    throw error;
+  }
+  console.log(`PASS ${name}`);
   suite.check(name, true);
 }
 const root = mkdtempSync(join(tmpdir(), "cotal-claude-refresh-"));
@@ -16,8 +25,20 @@ const before = Object.fromEntries(keys.map(key => [key, process.env[key]]));
 const emptyBin = join(root, "empty-bin");
 mkdirSync(emptyBin);
 process.env.PATH = emptyBin;
-const { claudeSetupProvider } = await import("../src/setup.js");
+const { claudeSetupProvider } = await import("../src/setup.js").catch((error: unknown) => {
+  console.log(`FAIL loading the Claude setup provider: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
+  throw error;
+});
 const refresh = () => claudeSetupProvider.refresh!.run({ cotal: [process.execPath, join(root, "cotal.js")] });
+/** Every deferral is the typed refusal with its closed cause; `message` is the sentence the person reads. */
+const deferred = (reason: "executable-missing" | "marketplace-protected" | "config-protected", message?: string) => (error: unknown) => {
+  const e = error as { name?: unknown; reason?: unknown; message?: unknown };
+  assert.equal(e.name, "ConnectorRefreshDeferredError");
+  assert.equal(e.reason, reason);
+  if (message !== undefined) assert.equal(e.message, message);
+  else assert.ok(typeof e.message === "string" && e.message.length > 0);
+  return true;
+};
 function fixture(name: string, custom = false) {
   const home = join(root, name);
   mkdirSync(home);
@@ -99,9 +120,64 @@ try {
       mkdirSync(f.plugins, { recursive: true });
       const bytes = JSON.stringify({ plugins: { [`${name}@cotal-mesh`]: [{ scope: "user", enabled: false }] } });
       writeFileSync(f.records, bytes);
-      assert.match(await refresh(), /Claude plugin refresh deferred: `claude` was not found on PATH/);
+      // The executable is removed only to create the case; the cause is the missing program, whatever PATH holds.
+      await assert.rejects(async () => refresh(), (error: unknown) => {
+        deferred("executable-missing", "Claude plugin refresh deferred: Cotal couldn’t find Claude Code. The installed Cotal plugins are unchanged.")(error);
+        // The executable was absent; the sentence names no PATH cause and no person's shell, since a later run retries it.
+        assert.doesNotMatch((error as Error).message, /PATH|from a shell that has/);
+        return true;
+      });
       assert.equal(readFileSync(f.records, "utf8"), bytes);
+      assert.equal(existsSync(join(process.env.COTAL_HOME!, "claude-plugin")), false);
     }
+  });
+  // With no listing, a proven stale release keeps its version difference and the word stale, with no remedy and no
+  // dangling separator; anything less than that proof is unknown, since a failed listing does not prove Claude is missing.
+  await check("with no plugin listing, a proven stale release reads stale with its versions, and an unproven one reads unknown", async () => {
+    const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
+    const pluginRow = () => claudeSetupProvider.status!({ version, skillsRemedy: "" }).find((row) => row.label === "Claude plugin")!;
+    const f = fixture("status-no-listing");
+    mkdirSync(f.plugins, { recursive: true });
+    writeFileSync(f.records, JSON.stringify({ plugins: { "cotal@cotal-mesh": [{ scope: "user", version: "0.1.0" }] } }));
+    const stale = pluginRow();
+    assert.equal(stale.state, "warn");
+    assert.equal(stale.text, `recorded v0.1.0 ≠ v${version} · stale`);
+    writeFileSync(f.records, JSON.stringify({ plugins: { "cotal@cotal-mesh": [{ scope: "user" }] } }));
+    assert.deepEqual([pluginRow().state, pluginRow().text], ["off", "unknown"]);
+  });
+  if (process.platform !== "win32") await check("control: a Claude executable that cannot run fails the refresh and is not a deferral", async () => {
+    const f = fixture("broken-claude");
+    mkdirSync(f.plugins, { recursive: true });
+    const bytes = JSON.stringify({ plugins: { "cotal@cotal-mesh": [{ scope: "user" }] } });
+    writeFileSync(f.records, bytes);
+    const executable = join(emptyBin, "claude");
+    writeFileSync(executable, `#!${process.execPath}\nprocess.exit(3);\n`, { mode: 0o700 });
+    try {
+      await assert.rejects(async () => refresh(), (error: unknown) => {
+        assert.notEqual((error as { name?: unknown }).name, "ConnectorRefreshDeferredError");
+        assert.match((error as Error).message, /is installed, but Claude Code is unavailable/);
+        return true;
+      });
+      assert.equal(readFileSync(f.records, "utf8"), bytes);
+    } finally { rmSync(executable, { force: true }); }
+  });
+  if (process.platform === "linux") await check("control: Desktop's bundled Code executable reaches the plugin listing when PATH has no claude", async () => {
+    const f = fixture("bundled-claude");
+    mkdirSync(f.plugins, { recursive: true });
+    writeFileSync(f.records, JSON.stringify({ plugins: { "cotal@cotal-mesh": [{ scope: "user" }] } }));
+    const bundled = join(process.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.0", "fixture");
+    const listed = join(f.home, "listed");
+    mkdirSync(bundled, { recursive: true });
+    writeFileSync(join(bundled, "claude"), `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+const args = process.argv.slice(2).join(" ");
+if (args === "--version") console.log("2.1.0");
+else if (args.startsWith("plugin list")) { writeFileSync(${JSON.stringify(listed)}, "1"); console.log("[]"); }
+else process.exit(1);
+`, { mode: 0o700 });
+    const detail = await refresh();
+    assert.equal(existsSync(listed), true, "the bundled executable listed the plugins");
+    assert.doesNotMatch(detail, /deferred/);
   });
   if (process.platform !== "win32") await check("a protected Claude MCP entry warns while the local plugin refreshes", async () => {
     const f = fixture("protected-mcp", true);
@@ -160,8 +236,7 @@ switch (args.slice(0, 3).join(" ")) {
       for (const mode of [0o500, 0o600] as const) {
         chmodSync(market, mode);
         try {
-          const detail = await refresh();
-          assert.equal(detail, `${expected} deferred because ${market} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`);
+          await assert.rejects(async () => refresh(), deferred("marketplace-protected", `${expected} deferred because ${market} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`));
           await assert.rejects(
             async () => claudeSetupProvider.connector!.run({ cotal: [process.execPath, join(root, "cotal.js")] }),
             new Error(`${market} is read-only. Make that directory writable and searchable, then run \`cotal setup\`.`),
@@ -218,10 +293,7 @@ switch (args.slice(0, 3).join(" ")) {
       for (const dir of [f.config, f.plugins]) {
         const otherLock = join(dir, ".cotal-setup.lock");
         writeFileSync(otherLock, "{}", { mode: 0o400 });
-        assert.equal(
-          await refresh(),
-          `Claude integration refresh deferred because ${dir} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`,
-        );
+        await assert.rejects(async () => refresh(), deferred("config-protected", `Claude integration refresh deferred because ${dir} is read-only. Make that directory writable and searchable, then run \`cotal update\`.`));
         const recoveredSetup = await claudeSetupProvider.connector!.run({ cotal: [process.execPath, join(root, "cotal.js")] });
         assert.match(recoveredSetup, /^cotal@cotal-mesh \(user scope\)/);
         assert.equal(existsSync(otherLock), false);
@@ -233,10 +305,7 @@ switch (args.slice(0, 3).join(" ")) {
     const missingTarget = join(f.home, "missing-claude-marketplace");
     symlinkSync(missingTarget, market);
     try {
-      assert.equal(
-        await refresh(),
-        `Claude integration refresh deferred because ${market} is a symbolic link to a missing target (${missingTarget}). Restore the link's target or replace the broken link, then run \`cotal update\`.`,
-      );
+      await assert.rejects(async () => refresh(), deferred("marketplace-protected", `Claude integration refresh deferred because ${market} is a symbolic link to a missing target (${missingTarget}). Restore the link's target or replace the broken link, then run \`cotal update\`.`));
       await assert.rejects(
         async () => claudeSetupProvider.connector!.run({ cotal: [process.execPath, join(root, "cotal.js")] }),
         new Error(`${market} is a symbolic link to a missing target (${missingTarget}). Restore the link's target or replace the broken link, then run \`cotal setup\`.`),
@@ -246,10 +315,7 @@ switch (args.slice(0, 3).join(" ")) {
     }
     symlinkSync(market, market);
     try {
-      assert.equal(
-        await refresh(),
-        `Claude integration refresh deferred because ${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`cotal update\`.`,
-      );
+      await assert.rejects(async () => refresh(), deferred("marketplace-protected", `Claude integration refresh deferred because ${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`cotal update\`.`));
       await assert.rejects(
         async () => claudeSetupProvider.connector!.run({ cotal: [process.execPath, join(root, "cotal.js")] }),
         new Error(`${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`cotal setup\`.`),
@@ -259,7 +325,7 @@ switch (args.slice(0, 3).join(" ")) {
     }
     writeFileSync(market, "not a directory\n", { mode: 0o644 });
     try {
-      assert.equal(await refresh(), `Claude integration refresh deferred because ${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`);
+      await assert.rejects(async () => refresh(), deferred("marketplace-protected", `Claude integration refresh deferred because ${market} is not a directory. Move that entry aside to an unused path, then run \`cotal update\` again.`));
       await assert.rejects(
         async () => claudeSetupProvider.connector!.run({ cotal: [process.execPath, join(root, "cotal.js")] }),
         new Error(`${market} is not a directory. Move that entry aside to an unused path, then run \`cotal setup\` again.`),

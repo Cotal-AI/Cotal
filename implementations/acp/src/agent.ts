@@ -36,6 +36,7 @@ import { agent, methods, PROTOCOL_VERSION, RequestError, type AgentApp, type Age
 import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
 import { switchSeat } from "./model-switch.js";
+import { awaitServed } from "./seat-card.js";
 import { answer, permissionRequest, plainOptions, PromptFollower } from "./prompts.js";
 import { neutralise as shown } from "@cotal-ai/owner-session";
 import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "@cotal-ai/workspace/owner-session";
@@ -79,9 +80,6 @@ export const START_MS = 30_000;
 /** How long a seat must stay stopped, with no run open, before a later prompt answers. Presence and
  *  the last frames travel separately, so this lets the last frames arrive first. */
 export const SETTLE_MS = 2_000;
-/** How long a seat spawned for a prompt with images may take to serve its agent endpoint, which
- *  carries the images. */
-const SERVE_MS = 20_000;
 /** How long a prompt's answer waits for the seat's usage after its turn. A client such as T3 Code
  *  files a turn's usage only when it arrives before the prompt answers; a later one still goes. */
 const USAGE_MS = 3_000;
@@ -202,6 +200,12 @@ export interface Session {
   clientTitle?: ClientTitle;
   /** The last sync of the thread's title with its agent's name, which the next one waits for. */
   titled?: Promise<void>;
+  /** The ACP prompt request is still open, including slash commands and initial seat binding. */
+  prompting?: boolean;
+  /** The latest title waiting to be written through the client's thread server. */
+  pendingTitle?: string;
+  /** The writer draining pending titles before the ACP prompt replies. */
+  writingTitle?: Promise<void>;
   /** A line the thread's next prompt turn shows first, such as that the thread started this machine's
    *  manager. A client may drop a line sent outside a turn, as T3 Code keeps one only in a loaded
    *  thread's history. */
@@ -425,7 +429,7 @@ function bridge(options: CotalAgentOptions): Bridge {
       session.turn.stop("cancelled");
     }
     if (session.seat) byPrincipal.delete(principal(session.seat));
-    session.seat = session.title = undefined;
+    session.seat = session.title = session.pendingTitle = undefined;
     session.mapper = new FrameMapper();
     session.open = new Map();
     session.prompts?.stop();
@@ -922,6 +926,15 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
     await send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${line}\n\n` } }).catch((e: Error) => options.log(`session ${session.id}: update not sent: ${e.message}`));
   };
   const noteFor = (session: Session) => (line: string): void => { session.notice = line; };
+  const duringPrompt = async (session: Session, run: (session: Session) => Promise<{ stopReason: StopReason }>) => {
+    if (session.prompting) throw RequestError.invalidRequest(undefined, "a prompt is already running in this session");
+    session.prompting = true;
+    try {
+      return await run(session);
+    } finally {
+      await b.titles.finishPrompt(session);
+    }
+  };
   return {
     newSession: async (params: NewSessionRequest, client: AgentContext) => {
       const m = await mesh();
@@ -977,9 +990,7 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
       session.selection = next;
       return { configOptions: shownOptions(session, b.client) };
     },
-    prompt: async (params: PromptRequest) => {
-      const session = sessionOf(params.sessionId);
-      if (session.turn) throw RequestError.invalidRequest(undefined, "a prompt is already running in this session");
+    prompt: (params: PromptRequest) => duringPrompt(sessionOf(params.sessionId), async (session) => {
       const { text, images } = promptParts(params.prompt);
       const m = await mesh();
       if (session.seat) {
@@ -1039,15 +1050,15 @@ function threadHandlers(b: Bridge, offers: Offers, runTurn: ReturnType<typeof tu
         if (!images.length) return;
         // A seat can serve its endpoint before its harness takes turns, as a Claude Code seat does
         // until its command mod connects, so wait for `turn` before the one read that picks the path.
-        for (const until = Date.now() + SERVE_MS; !m.served(seat)?.turn; await new Promise((r) => setTimeout(r, WATCH_MS)))
-          if (Date.now() > until) throw new Error(`${seat.name} started but does not take a turn on its agent endpoint, so it cannot take the prompt's images`);
+        if (!(await awaitServed(m, seat, (card) => card?.turn === true))?.turn)
+          throw new Error(`${seat.name} started but does not take a turn on its agent endpoint, so it cannot take the prompt's images`);
         return takeTurn(m, seat, text, images, signal);
       });
       // The seat's own commands can be read once it runs.
       if (session.seat) void announce(session).catch(() => {});
       await reportUsage(session, m);
       return { stopReason };
-    },
+    }),
   };
 }
 

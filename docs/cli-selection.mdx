@@ -1025,7 +1025,7 @@ lists prepared spaces.
 An IdP may advertise a same-origin space catalog during login. Cotal reads the complete snapshot and
 adds every valid registration without a separate `meshes add`. A snapshot younger than five seconds
 is used without a request. After that, commands that resolve a mesh target conditionally refresh the
-saved catalogs. An operation targeting a discovered space refreshes only that space's account and
+saved catalogs, except as described below for a local mesh. An operation targeting a discovered space refreshes only that space's account and
 refuses if that account fails. With `--server` alone, preparation follows the broker's resolved
 registration rather than the saved default space. An explicitly rejected cached session reports `AUTH_REQUIRED` and
 asks you to sign in again. Other refresh failures report `DEPENDENCY_UNAVAILABLE` and point to
@@ -1034,8 +1034,13 @@ When a refresh removes the saved default space, Cotal clears the selection. An o
 that selection refuses with `TARGET_NOT_FOUND`. An operation that uses `--space` as its only target
 option can still use a different registered space that was not removed. It reports that the default
 was cleared.
-Operations targeting local or manually registered meshes refresh every account and continue. They warn once when an account's catalog starts failing and stay quiet while
-it keeps failing; the next failure after a successful refresh warns again. `cotal status` refreshes every account,
+An operation whose target is a local or manually registered mesh does not refresh any catalog and
+sends no request to the sign-in service. That holds when `--space` names the mesh, when it is the
+selected space, and when it is the space registered for the current folder. A catalog cannot change
+that target. Operations that resolve their target some other way, such as `--server` alone or the
+running meshes when nothing is selected, refresh every account and continue. They warn once when an account's catalog starts failing and stay quiet while
+it keeps failing; the next failure after a successful refresh warns again. `cotal use`, `cotal meshes`
+and `cotal sync` refresh as before. `cotal status` refreshes every account,
 never refuses on a refresh failure, and lists each account as `fresh`, `updated`, `not-modified`,
 `no-catalog`, or `failed` with its error. With no cached sign-in, catalog preparation reads without
 creating a control directory or lock. An explicit IdP without a cached login refuses with
@@ -1059,7 +1064,9 @@ rejections and outages, report `DEPENDENCY_UNAVAILABLE`.
 When every refresh fails, the printed retry keeps your account selection and any `--json` or `--plain` flag. It works without a global CLI.
 
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
-a discovered space set that another command is still writing. The cache records a fetched snapshot
+a discovered space set that another command is still writing. A command that finds another process
+refreshing waits up to 30 seconds and prints
+`waiting for another cotal command (pid <id>) to finish refreshing the space catalog` once, on stderr. The cache records a fetched snapshot
 as not yet applied before the first registry write and as applied after the last. If a command dies
 or is stopped in between, the next command applies that snapshot again before it can use it, with
 no request inside the freshness window.

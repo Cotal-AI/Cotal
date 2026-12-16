@@ -154,6 +154,7 @@ function observeConnection(nc: NatsConnection, duty: string) {
     }
   })());
 }
+let normalRenewal: Promise<void> | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
@@ -336,14 +337,19 @@ try {
   const normalDiagnostics: string[] = [];
   const originalError = console.error;
   console.error = (...args: unknown[]) => { normalDiagnostics.push(args.map(String).join(" ")); originalError(...args); };
-  const normalRenewal = renew();
-  await wait(300);
+  let normalRenewalSettled = false;
+  normalRenewal = renew();
+  normalRenewal.then(() => { normalRenewalSettled = true; }, () => { normalRenewalSettled = true; });
+  for (const deadline = Date.now() + 10_000; !normalRenewalSettled && m.servePlane.serviceServe!.nc === normalOldNc && Date.now() < deadline; ) {
+    await wait(25);
+  }
   assert.notEqual(m.servePlane.serviceServe!.nc, normalOldNc, "replacement adopted while original public ps is pending");
   assert.equal(normalOldNc.isClosed(), false, "old transport retains pending native public ps");
   resume();
   assert.equal((await slowCall).ok, true, "slow public ps retains original reply through renewal");
   slowRead = undefined;
   await normalRenewal;
+  normalRenewal = undefined;
   console.error = originalError;
   assert.equal(normalDiagnostics.some((line) => line.includes("retired serve drainage")), false, "successful drain reports no unfinished work");
   const old = m.servePlane.serviceServe! as NonNullable<Internals["servePlane"]["serviceServe"]> & { handle: { stop(): Promise<void> } };
@@ -384,6 +390,7 @@ try {
   record("cleanup", { setupComplete, renewals });
   for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   await manager?.stop({ withAgents: true }).catch(() => {});
+  await normalRenewal?.catch(() => {});
   await Promise.all(clients.map((nc) => nc.close()));
   await Promise.allSettled(watchers);
   for (const socket of sockets) socket.destroy();

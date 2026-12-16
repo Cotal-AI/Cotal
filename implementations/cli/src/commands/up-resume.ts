@@ -28,6 +28,7 @@ import {
   markOrdinaryResumeDegraded,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
   recordOrdinaryResumeManagerCommit,
@@ -416,7 +417,7 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
   const cut = cutController(journal.cut)!;
   const space = journal.space;
   const inventory = readMaintenanceResumeDocument(root, journal.resume).inventory;
-  const agents = (inventory as { agents?: Array<{ launch?: { runtime?: unknown } }> }).agents ?? [];
+  const agents = parseResumeInventory(journal.cut.attemptId, inventory).agents;
   // A restore's inputs were checked and journaled by `prepareRestore`; a resume takes them from the cut.
   if (!("restore" in journal)) {
     if (values.server !== undefined && values.server !== journal.cut.launch.server) throw new CommandFailure("refused", "USAGE_INVALID", "a controller resume takes its broker address from the cut; --server is refused", { target: { root, space } });

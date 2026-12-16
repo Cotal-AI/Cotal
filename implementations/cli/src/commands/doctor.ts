@@ -72,6 +72,8 @@ import {
   grantMintFlags,
   type AgentGrants,
 } from "@cotal-ai/workspace";
+import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
+import { heldSeatLines, readHeldSeats } from "../lib/held-seats.js";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
@@ -341,7 +343,10 @@ export async function doctor(args: ParsedArgs): Promise<void> {
   const refused = renewal.state === "present" && renewal.brokerAcceptance === "recorded-refusal";
   const incomplete = renewal.state === "unreadable";
   if (incomplete) recordTelemetryError("the credential renewal record could not be read");
-  const result = { kind: "credential-health", update: cachedUpdateSummary(cliVersion()), root, space: auth.space, mode: userMode ? "user" : "static", scope: "local credential claims and recorded renewal only", items, exported, findings, renewal, repair, brokerAuthorization: "not-checked", liveAgentHealth: "not-checked", systemAccountRotated: false, agentCredentialsReminted: false };
+  // Each seat a local Manager's next stop ends, and each seat a custodian holds for its Manager's next start. Read only.
+  const [outsideCustody, heldRead] = await Promise.all([readLocalManagerStatuses().then(seatsOutsideCustodyLines), readHeldSeats()]);
+  const heldSeats = heldRead.seats, heldLines = heldSeatLines(heldRead);
+  const result = { kind: "credential-health", outsideCustody, heldSeats, heldLines, update: cachedUpdateSummary(cliVersion()), root, space: auth.space, mode: userMode ? "user" : "static", scope: "local credential claims and recorded renewal only", items, exported, findings, renewal, repair, brokerAuthorization: "not-checked", liveAgentHealth: "not-checked", systemAccountRotated: false, agentCredentialsReminted: false };
   // A recorded refusal names the renewal owner to repair, so the finding keeps its next step.
   const failure = incomplete ? new CommandFailure("partial", "OPERATION_PARTIAL", "credential observations were collected but the renewal record is unreadable; a complete healthy verdict was not inferred", { target, remedy: readRemedy ?? `restore ${renewalRecordPath(root, auth.space)} from backup, then start or repair this space's manager to record its next renewal; do not replace it with an inferred acceptance` }) : findings || refused ? new CommandFailure(repair.results.some((row) => row.ok) || repair.migrations.length ? "partial" : "failed", repair.results.some((row) => row.ok) || repair.migrations.length ? "OPERATION_PARTIAL" : "OPERATION_FAILED", refused ? "the recorded renewal was not broker-accepted; local re-signing alone cannot clear that finding" : "local credential findings remain; per-file native repair guidance is retained", { target, ...(refused ? { remedy: "start or repair this space's manager, the renewal owner, so it re-signs the daemon credentials and the broker accepts them; do not respawn agents for this finding" } : {}) }) : undefined;
   writeResult(presentationOf(values), { command: "doctor auth", target, result, completeness: incomplete ? "partial" : "complete", warnings, failure, noOp: failure === undefined && values.fix === true && !repair.attempted && !repair.migrations.length }, (data): Report => ({ sections: [
@@ -363,6 +368,7 @@ export async function doctor(args: ParsedArgs): Promise<void> {
       // The leftover root-scoped record is named, never read as this space's verdict.
       ...("legacyRecordPresent" in data.renewal && data.renewal.legacyRecordPresent ? [{ kind: "lines" as const, lines: [`This root also holds .cotal/renewal.json, a pre-per-space renewal record. It names no space, so it is not read as this space's verdict. \`${displayCmd()} clean all --force\` removes it when this root is reset.`] }] : [])] },
     ...(data.items.some((row) => row.problem !== null || row.warning !== null || row.superseded) ? [{ title: "Inspect before changing identities", blocks: [{ kind: "table" as const, columns: [{ key: "name", label: "Credential" }, { key: "finding", label: "Finding" }, { key: "next", label: "Native guidance" }], rows: data.items.filter((row) => row.problem !== null || row.warning !== null || row.superseded).slice(0, 200).map((row) => ({ name: row.label, finding: row.problem ?? (row.warning !== null ? `warning: ${row.warning}` : "superseded in local credential family; not a broken-agent verdict"), next: row.repair ?? "inspect the original file and authority" })) }] }] : []),
+    ...(data.outsideCustody.length || data.heldLines.length ? [{ title: "Seats", blocks: [{ kind: "lines" as const, lines: [...data.outsideCustody, ...data.heldLines] }] }] : []),
   ] }));
 }
 

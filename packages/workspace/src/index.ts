@@ -1,5 +1,6 @@
 /** @module index */
 export * from "./advisory-lock.js";
+export * from "./boundary-hold.js";
 export * from "./extension-mutation.js";
 export * from "./auth-paths.js";
 export * from "./agent-secrets.js";
@@ -20,6 +21,7 @@ export * from "./extensions.js";
 export * from "./extension-core-peer.js";
 export * from "./harness-install.js";
 export * from "./connector-retention.js";
+export { connectorSetKey } from "./connector-set-key.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
 export * from "./seat-record-path.js";
@@ -40,6 +42,7 @@ export * from "./output.js";
 export * from "./local-write.js";
 export * from "./preferences.js";
 export * from "./updates.js";
+export * from "./update-settings.js";
 export * from "./update-fallback.js";
 export * from "./update-timing.js";
 export * from "./update-windows-state.js";
@@ -85,7 +88,7 @@ export * from "./telemetry.js";
 export * from "./win-cmd.js";
 export * from "./pid.js";
 export { darwinProcessBinding, type DarwinProcess, type DarwinProcessBinding } from "./darwin-process.js";
-export { win32ProcessBinding, win32ProcessBindingFromCopy, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
+export { endProcessTreeWith, endWindowsProcessTree, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_END_HELPER_MS, win32ProcessBinding, win32ProcessBindingFromCopy, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
 export { managerMachineId, osMachineId, SYSTEM_ID_SOURCES, type OsMachineId, type Win32SystemIdSource } from "./machine-identity.js";
 export { custodyRequest, custodyStatus, isCustodyPipe, startWin32Custodian, type CustodyRequest, type CustodyStatus, type Win32Custody } from "./win32-custody.js";
 export * from "./progress.js";
@@ -103,6 +106,19 @@ export * from "./service-target.js";
 export * from "./service-extension-metadata.js";
 export * from "./endpoint-contract.js";
 export * from "./mesh-manifest-schema.js";
+export {
+  MAX_RESUME_COMMIT_BYTES,
+  MAX_RESUME_CONTROL_BYTES,
+  parseResumeCommitArgs,
+  parseResumeControlArgs,
+  parseResumeFinalizeArgs,
+  parseResumeInventory,
+  resumeAgentSchema,
+  resumeAgentUidSchema,
+  resumeDigestSchema,
+  resumeLabelSchema,
+  type ResumeInventory,
+} from "./resume-inventory.js";
 export * from "./launch-persona.js";
 
 export {

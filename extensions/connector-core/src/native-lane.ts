@@ -88,7 +88,8 @@ export interface NativeDispatcher {
   /** The actions the connector can carry out. Absent or empty: `native-action` is `unimplemented`. A
    *  row may offer only an action of its own kind that is listed here. */
   readonly actions?: ReadonlySet<NativeActionName>;
-  /** Why the connector serves no native controls now, or undefined while it does. */
+  /** Why the connector serves no native controls now, or undefined while it does. The reason stays
+   *  with the connector: the caller gets a fixed refusal (SPEC 13.22). */
   unsupported?(): string | undefined;
   /** Called once when the lane attaches the dispatcher: the connector calls `changed` after each native
    *  change it can detect. Every earlier revision is then stale and every cursor is forgotten. */

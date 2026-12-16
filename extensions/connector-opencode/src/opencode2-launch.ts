@@ -1,13 +1,24 @@
 import { briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial } from "@cotal-ai/connector-core";
-import { LAUNCH_MATERIAL_ENV } from "@cotal-ai/core";
+import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { isAbsolute } from "node:path";
 import { nativeHeaders } from "./native-rows2.js";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
+import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import { forkApprovedOpenCodeSession, takeApprovedForkSource } from "./approved-fork2.js";
 import { continuationTargetFromEnv, lookupSession, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
+import { SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV } from "./seat-own-env.js";
+import { readCredentialCustodyRefusal } from "./credential-eligibility.js";
 
-interface RootSession { id?: string | undefined; directory?: string | undefined }
+export interface ModelRef { providerID: string; id: string; variant?: string }
+
+/** Whether `stored`, the model a session answers, is `ref`: the same provider and model, and the same variant with none read as `default`. */
+export function storesModel(stored: { providerID?: unknown; id?: unknown; variant?: unknown } | undefined, ref: ModelRef): boolean {
+  return stored?.providerID === ref.providerID && stored.id === ref.id && (stored.variant ?? "default") === (ref.variant ?? "default");
+}
+
+/** `model` is the model the session stores, as the server answered it. */
+interface RootSession { id?: string | undefined; directory?: string | undefined; model?: ModelRef }
 type Launch = ReturnType<typeof readLaunch> & { root?: Promise<RootSession>; bootSent?: true };
 // An edited local plugin gets a new module instance in the same server process.
 const custodyKey = Symbol.for("cotal.opencode2.launch");
@@ -19,6 +30,14 @@ export function clearOpencode2Launch(): void {
 
 function readLaunch() {
   const config = configFromEnv();
+  const path = process.env[LAUNCH_MATERIAL_ENV];
+  const proof = process.env[SEAT_CREDENTIAL_PROOF_ENV];
+  delete process.env[SEAT_CREDENTIAL_PROOF_ENV];
+  const credentialCustody = Boolean(config.userAuth && path && proof && proof === config.lifecycleUid &&
+    readLaunchMaterial(path).userAuth?.managerOwnerMatch === true);
+  const credentialRefusal = config.userAuth && !credentialCustody
+    ? readCredentialCustodyRefusal(path ? process.env[SEAT_CREDENTIAL_REFUSAL_ENV] : undefined) ?? "owner" : undefined;
+  delete process.env[SEAT_CREDENTIAL_REFUSAL_ENV];
   const eventsArmed = eventPlaneArmed(config);
   const control = controlFromEnv();
   const tuiEndpoint = tuiEndpointFromEnv();
@@ -29,14 +48,14 @@ function readLaunch() {
   scrubTuiEndpoint();
   scrubLaunchMaterial();
   config.connector = "opencode";
-  return { config, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
+  return { config, credentialCustody, credentialRefusal, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
 }
 
 /** A host reload can run setup again in the same process. It reuses the already parsed launch,
  *  without restoring the material file or passing its secrets back through the environment. */
 export function opencode2Launch(serverUrl: string): Launch {
   const uid = process.env.COTAL_LIFECYCLE_UID?.trim();
-  if (!uid || !/^(?:opencode\s+)?v?2\.4\.3$/i.test(process.env.COTAL_OPENCODE_VERSION?.trim() ?? "")) return readLaunch();
+  if (!uid || !qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION)) return readLaunch();
   const key = JSON.stringify([serverUrl, uid, process.env.COTAL_SPACE, process.env.COTAL_NAME,
     process.env.COTAL_ID, process.env.COTAL_AGENT_FILE]);
   const retained = custody[custodyKey];
@@ -47,9 +66,13 @@ export function opencode2Launch(serverUrl: string): Launch {
   return launch;
 }
 
-function rootInfo({ data }: { data?: { id?: string; location?: { directory?: unknown } } }): RootSession {
+function rootInfo({ data }: { data?: { id?: string; location?: { directory?: unknown }; model?: { providerID?: unknown; id?: unknown; variant?: unknown } } }): RootSession {
   const directory = data?.location?.directory;
-  return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
+  const stored = data?.model;
+  const model = typeof stored?.providerID === "string" && typeof stored.id === "string"
+    ? { providerID: stored.providerID, id: stored.id, ...(typeof stored.variant === "string" ? { variant: stored.variant } : {}) }
+    : undefined;
+  return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined, ...(model ? { model } : {}) };
 }
 
 async function lookupRoot(api: OpenCodeApi, id: string): Promise<RootSession | undefined> {
@@ -58,15 +81,55 @@ async function lookupRoot(api: OpenCodeApi, id: string): Promise<RootSession | u
   return found && rootInfo(found);
 }
 
+/** The launch's pinned model as OpenCode names a model, split at the first slash, or undefined when the launch pins none. */
+export function pinnedModelRef(config: { model?: string | undefined; variant?: string | undefined }): ModelRef | undefined {
+  if (!config.model) return undefined;
+  const slash = config.model.indexOf("/");
+  if (slash < 1 || slash === config.model.length - 1) throw new Error(`opencode connector: the pinned model "${config.model}" is not provider/model`);
+  return { providerID: config.model.slice(0, slash), id: config.model.slice(slash + 1), ...(config.variant ? { variant: config.variant } : {}) };
+}
+
+function withoutPin(ref: ModelRef, code?: string): Error {
+  return new Error(`opencode connector: OpenCode returned a session without the pinned model ${ref.providerID}/${ref.id}${code ? ` (${code})` : ""}`);
+}
+
+/** One call made for the pin. A failure ends as the fixed sentence with its status or `no answer`: the server's own words stay out of the error, which reaches the seat's log. */
+async function pinCall<T>(ref: ModelRef, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (e) {
+    throw withoutPin(ref, e instanceof OpenCodeHttpError ? `HTTP ${e.status}` : "no answer");
+  }
+}
+
+/** The session as the server stores it, or the fixed sentence when it does not store the pin. */
+function requireStored(ref: ModelRef, root: RootSession | undefined): RootSession {
+  if (!root || !storesModel(root.model, ref)) throw withoutPin(ref);
+  return root;
+}
+
+/** A session that stores no model gets the pin once and is read back; one that stores a model keeps it. */
+async function pinSession(api: OpenCodeApi, ref: ModelRef | undefined, root: RootSession): Promise<RootSession> {
+  const id = root.id;
+  if (!ref || root.model || !id) return root;
+  await pinCall(ref, () => api(`/api/session/${encodeURIComponent(id)}/model`, { method: "POST", body: JSON.stringify({ model: ref }) }, 10_000));
+  return requireStored(ref, await pinCall(ref, () => lookupRoot(api, id)));
+}
+
 /** Start a root once. A reload checks the exact original ID at the same native location. A missing
- *  root or ambiguous create result does not authorize another create. */
+ *  root or ambiguous create result does not authorize another create. A launch that pins a model
+ *  stores it on the session, and a session the server answers without it ends the launch. */
 export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, title: string): Promise<RootSession> {
   if (!launch.root) {
     const source = launch.forkSource;
     launch.forkSource = undefined;
-    if (source) launch.root = forkApprovedOpenCodeSession(api, source);
-    else if (launch.target) launch.root = resolveContinuation(launch.target, (id) => lookupRoot(api, id));
-    else launch.root = api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title }) }, 10_000).then(rootInfo);
+    const ref = pinnedModelRef(launch.config);
+    if (source) launch.root = forkApprovedOpenCodeSession(api, source).then(async (fork) => ref ? pinSession(api, ref, (await pinCall(ref, () => lookupRoot(api, fork.id))) ?? fork) : fork);
+    else if (launch.target) launch.root = resolveContinuation(launch.target, (id) => lookupRoot(api, id)).then((root) => pinSession(api, ref, root));
+    else {
+      const create = () => api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title, ...(ref ? { model: ref } : {}) }) }, 10_000).then(rootInfo);
+      launch.root = ref ? pinCall(ref, create).then((root) => requireStored(ref, root)) : create();
+    }
     return launch.root;
   }
   const root = await launch.root;

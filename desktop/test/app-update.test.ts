@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, appUpdateSummary, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { STUCK_SERVICE_REASON } from "./render/stuck-service-reason.mjs";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
   [{ phase: "unconfigured" }, true, "This build cannot update itself. Use the installer to update Cotal."],
   [{ phase: "idle" }, true, "Updates have not been checked yet."],
   [{ phase: "checking" }, true, "Checking for desktop updates…"],
-  [{ phase: "current" }, true, "You are up to date."],
+  [{ phase: "current", checkedAt: 1 }, true, "You are up to date."],
+  [{ phase: "current" }, true, "Latest version unknown."],
+  [{ phase: "current" }, false, "Automatic updates are off. Latest version unknown."],
+  [{ phase: "current", checkedAt: 1 }, false, "Automatic updates are off. You are up to date."],
   [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Download update."],
   [{ phase: "downloading", version: "0.165.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.165.0 (25%)…"],
   [{ phase: "ready", version: "0.165.0" }, true, "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
@@ -31,6 +35,13 @@ for (const [state, automatic, expected] of [
     } finally { dom.window.close(); }
   });
 }
+test("a current phase without a check time claims no latest version, whatever the preference, and keeps the unreadable guidance", () => {
+  assert.equal(appUpdateSummary({ phase: "current" }, true), "Latest version unknown.");
+  assert.equal(appUpdateSummary({ phase: "current" }, false), "Automatic updates are off. Latest version unknown.");
+  assert.equal(appUpdateSummary({ phase: "current" }, "unreadable"), "Latest version unknown. Could not read the automatic update preference.");
+  assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, "unreadable"), "You are up to date. Could not read the automatic update preference.");
+  assert.equal(appUpdateSummary({ phase: "current", checkedAt: 1 }, true), "You are up to date.", "a dated check keeps its claim");
+});
 test("publication gaps cannot turn a registry-only version into a main-view notice", () => {
   assert.equal(appUpdateNotice({ phase: "preparing" }), undefined);
   assert.equal(appUpdateNotice({ phase: "preparing", version: "0.165.0" }), "0.165.0");
@@ -44,12 +55,70 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", ready), "Updated to Cotal 0.164.9.");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", undefined), "Restarting the background service…");
   assert.match(appliedUpdateSummary(receipt, "0.164.8", ready)!, /has not been confirmed/);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /Waiting for running agents/);
+  assert.doesNotMatch(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /Waiting for/);
+  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /^Restarting the background service…/);
   const workflow = "The new Cotal version is waiting for workflow run run-11111111111111111111111111111111 in space team to finish, which can take days if the run is paused.";
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, /Waiting for a workflow/);
+  assert.doesNotMatch(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, /Waiting for/);
+  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, /^Restarting the background service…/);
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
+});
+
+test("a space whose broker cannot be reached is offline after an update, not a step the update waits on", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const answering = (space: string, connection?: { state: string; reason: string }) => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ state: "available" }], ...(connection ? { connection } : {}) });
+  const status = (observed: string, connection: { state: string; reason: string }) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [answering("done"), answering("team", connection)],
+    account: { mode: "account", spaces: [{ space: "done", desired: true, observed: "connected" }, { space: "team", desired: true, observed }] },
+  });
+  for (const [observed, reason] of [["offline", "this computer cannot look up cotal.cloud (ENOTFOUND)"], ["unreachable", "cotal.cloud is not answering"]]) {
+    const frame = status(observed!, { state: observed!, reason: reason! });
+    assert.equal(appliedUpdateProgress(receipt, frame), undefined, `${observed}: no step is left to wait on`);
+    assert.equal(appliedUpdateSummary(receipt, "0.164.9", frame), "Updated to Cotal 0.164.9.");
+  }
+  const frame = status("unreachable", { state: "unreachable", reason: "cotal.cloud is not answering" });
+  const later = { ...frame, managers: [...frame.managers, { space: "later", state: "starting", hostingIntent: true }], account: { mode: "account", spaces: [...frame.account.spaces, { space: "later", desired: true, observed: "starting" }] } };
+  assert.equal(appliedUpdateProgress(receipt, later)?.text, "Starting later (2 of 2)…", "another space still starting stays a step; the unreachable one is skipped and not counted");
+  const back = { ...frame, managers: [answering("done"), answering("team")], account: { mode: "account", spaces: frame.account.spaces.map(row => ({ ...row, observed: "connected" })) } };
+  assert.equal(appliedUpdateProgress(receipt, back), undefined, "the space comes back and nothing of the update returns");
+  assert.notEqual(appliedUpdateProgress(receipt, frame)?.failed, true, "an unreachable space is not Couldn't start");
+  const alone = { ...status("offline", { state: "offline", reason: "this computer cannot look up cotal.cloud (ENOTFOUND)" }), managers: [answering("team", { state: "offline", reason: "this computer cannot look up cotal.cloud (ENOTFOUND)" })], account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "offline" }] } };
+  assert.equal(appliedUpdateProgress(receipt, alone), undefined, "a single offline space is the whole account");
+});
+
+test("after an update only the unreadable inventory the outage explains is skipped", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const connection = { state: "unreachable", reason: "cotal.cloud is not answering" };
+  const frame = (manager: Record<string, unknown>, agents: unknown[]) => ({
+    state: "ready", version: "0.164.9", agents,
+    managers: [{ space: "team", hostingIntent: true, connection, ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "unreachable" }] },
+  });
+  const cold = frame({ state: "starting" }, [{ space: "team", state: "unreadable", starting: true }]);
+  assert.equal(appliedUpdateProgress(receipt, cold), undefined, "a start that never ran has no inventory, and the outage says why");
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", cold), "Updated to Cotal 0.164.9.");
+  const live = { state: "answering", instanceId: "team-1", connectors: [{ state: "available" }] };
+  for (const message of ["Could not read agents for this space.", "Could not verify the retained Manager for this space."]) {
+    assert.equal(appliedUpdateProgress(receipt, frame(live, [{ space: "team", state: "unreadable", message }]))?.text, "Checking agent apps…", `a running Manager's failed read is not the outage: ${message}`);
+  }
+  const running = [{ space: "team", state: "read", agents: [{ name: "writer", application: "claude", cwd: "/work", startedAt: "2026-12-13T09:00:00Z", state: "running" }] }];
+  assert.equal(appliedUpdateProgress(receipt, frame(live, running)), undefined, "an inventory that was read does not hold the update");
+});
+
+test("a space that was unreachable and then starts again is a step again until it answers", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const frame = (observed: string, manager: Record<string, unknown>) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [{ space: "team", hostingIntent: true, ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed }] },
+  });
+  const answering = { state: "answering", instanceId: "team-1", connectors: [{ state: "available" }] };
+  const outage = frame("unreachable", { ...answering, connection: { state: "unreachable", reason: "cotal.cloud is not answering" } });
+  const restarting = frame("starting", { state: "starting" });
+  const back = frame("connected", answering);
+  assert.deepEqual([outage, restarting, back].map(status => appliedUpdateProgress(receipt, status)?.text), [undefined, "Starting team…", undefined]);
 });
 
 test("a legacy occupied receipt describes the cause without instructing an agent stop", () => {
@@ -160,4 +229,43 @@ test("connector repair progress ignores a phase without a readable start", () =>
   const phase = (startedAt: unknown) => ({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } }] });
   for (const startedAt of [undefined, "", "yesterday", 1733382000000, null]) assert.equal(connectorRepairProgress(phase(startedAt)), undefined, String(startedAt));
   assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "other", startedAt: "2026-12-05T07:00:00.000Z" } }] }), undefined);
+});
+
+// A released background service that never activates the installed version, after the app updated: its status names the
+// version it runs and its marker sentence, as a 0.203.1 service sends them to a 0.205.1 app.
+const stuckAfterUpdate = (agents: unknown) => ({ state: "ready", version: "0.203.1", ...(agents === undefined ? {} : { agents }),
+  generation: { installed: "0.205.1", running: "0.203.1", waiting: STUCK_SERVICE_REASON } });
+const updatedTo205: AppUpdateReceipt = { schema: 1, from: "0.205.0", target: "0.205.1", phase: "installed", reopen: true };
+const runningAgent = (name: string) => ({ name, application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" });
+
+test("after an update, a service on another version with running agents shows that the agents keep running", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([{ space: "acme-team", state: "read", agents: [runningAgent("writer"), runningAgent("reviewer")] }]));
+  assert.deepEqual(progress, { text: "Restarting the background service…", agentsKeepRunning: true });
+});
+
+test("after an update, a service on another version with no running agent shows the restart line", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([{ space: "acme-team", state: "read", agents: [] }]));
+  assert.deepEqual(progress, { text: "Restarting the background service…" });
+});
+
+test("guard, green before the change: after an update, an unknown agent count shows the restart line", () => {
+  for (const [label, agents] of [["agents missing", undefined], ["one space unreadable", [{ space: "acme-team", state: "unreadable" }]]] as const) {
+    assert.deepEqual(appliedUpdateProgress(updatedTo205, stuckAfterUpdate(agents)), { text: "Restarting the background service…" }, label);
+  }
+});
+
+test("after an update, running agents the window can read count even when another space's agents cannot be read", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([
+    { space: "acme-team", state: "read", agents: [runningAgent("writer"), runningAgent("reviewer")] },
+    { space: "other-team", state: "unreadable" },
+  ]));
+  assert.deepEqual(progress, { text: "Restarting the background service…", agentsKeepRunning: true });
+});
+
+test("guard, green before the change: no running agent read and another space unreadable keeps the restart line", () => {
+  const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([
+    { space: "acme-team", state: "read", agents: [] },
+    { space: "other-team", state: "unreadable" },
+  ]));
+  assert.deepEqual(progress, { text: "Restarting the background service…" });
 });
