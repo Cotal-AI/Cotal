@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
+import { claudeInteractiveCompactProof, claudeInteractiveModelChoicesProof, claudeInteractiveNativeProof, claudeInteractiveRenameProof } from "./claude-interactive-native.js";
 import { claudeReloadProof } from "./claude-reload-proof.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
@@ -385,6 +386,10 @@ export function claude(provider: MockProvider | undefined): Harness {
     otherModel: b.mock ? undefined : b.otherModel,
     catalogSecondModel: true,
     supports: { askPermissions: true, reasoningEvents: true },
+    nativeCells: {
+      16: ["Claude interactive native reads", claudeInteractiveNativeProof], 21: ["Claude interactive Compact", claudeInteractiveCompactProof],
+      22: ["Claude interactive model choices", claudeInteractiveModelChoicesProof], 24: ["Claude interactive rename", claudeInteractiveRenameProof],
+    },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) return { env: {} };
       // The user-scope `cotal` entry `cotal setup` registers, which the seat's wake channel binds to;
@@ -392,7 +397,7 @@ export function claude(provider: MockProvider | undefined): Harness {
       writeJson(join(home, ".claude.json"), { hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true, mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } });
       // The one-time acceptance of Bypass Permissions mode an operator gives in a terminal; Cotal never
       // gives it, so the sandbox records it as Claude does once the operator has.
-      writeJson(join(home, ".claude", "settings.json"), { skipDangerousModePermissionPrompt: true });
+      writeJson(join(home, ".claude", "settings.json"), CLAUDE_SETTINGS_FIXTURE);
       return { env: { ANTHROPIC_BASE_URL: p!.url.replace(/\/v1$/, ""), ANTHROPIC_AUTH_TOKEN: "mock" } };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your Bash tool, then say finished.`, `TOOL:Bash:{"command":"echo done > ${file}","description":"write the file"}`),
@@ -481,14 +486,18 @@ function claudePluginFixture(home: string): void {
   writeFileSync(join(skill, "SKILL.md"), "---\nname: proof\ndescription: Check the passive session init view\n---\nFixture only.\n");
   writeJson(join(plugins, "installed_plugins.json"), { version: 2, plugins: { [id]: records, [offId]: [{ ...records[0], installPath: offPath }] } });
   writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
-  writeJson(join(config, "settings.json"), {
-    skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
-    autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
-    env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
-    permissions: { allow: ["Bash(sleep 8)"], deny: ["Read(./private-claude-policy-fixture)"] },
-    hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
-  });
+  writeJson(join(config, "settings.json"), { ...CLAUDE_SETTINGS_FIXTURE, enabledPlugins: { [id]: true, [offId]: false } });
 }
+
+/** The operator settings both Claude seat modes read natively on the mock route: preferences, a rule
+ *  and a hook whose private values must never reach the owner. */
+const CLAUDE_SETTINGS_FIXTURE = {
+  skipDangerousModePermissionPrompt: true,
+  autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+  env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
+  permissions: { allow: ["Bash(sleep 8)"], deny: ["Read(./private-claude-policy-fixture)"] },
+  hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
+};
 
 /** Every harness the suite knows, by connector name. */
 export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode, "claude-structured": claudeStructured };

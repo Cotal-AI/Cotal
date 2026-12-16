@@ -501,6 +501,7 @@
     "smoke:claude-command-seat": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-seat.smoke.ts",
     "smoke:claude-command-awaiting": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-awaiting.smoke.ts",
     "smoke:claude-command-dispatcher": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/command-dispatcher.smoke.ts",
+    "smoke:claude-interactive-native": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/interactive-native.smoke.ts",
     "smoke:claude-structured-turn-now": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/structured-turn-now.smoke.ts",
     "smoke:claude-stream": "tsx extensions/connector-claude-code/smoke/claude-stream.smoke.ts",
     "smoke:materialize-claude-plugin": "node scripts/materialize-claude-plugin.smoke.mjs",
