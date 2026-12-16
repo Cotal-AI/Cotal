@@ -121,7 +121,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     event(ev) {
       stop?.event(ev);
       const session = deps.session();
-    const sessionChanged = session && ev.durable?.aggregateID === session &&
+      const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
           (version !== undefined && ev.data?.sessionID === session &&
             (ev.type === "session.renamed" || ev.type === "session.permissions" || REVERT_EVENT.test(ev.type) ||
