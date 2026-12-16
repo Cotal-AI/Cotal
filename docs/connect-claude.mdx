@@ -331,7 +331,7 @@ See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) 
 
 ### Open a structured session
 
-Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332 or 2.1.346, set `seat-mode=structured` to use the session controls instead:
+Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332 or later, when the session protocol matches, set `seat-mode=structured` to use the session controls instead:
 
 ```bash
 cotal spawn --harness claude --detach --opt seat-mode=structured
