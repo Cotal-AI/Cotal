@@ -1,7 +1,8 @@
 /**
  * Reproducer probe for @cotal-ai/connector-jcode on Node 22.12.0 vs current Node:
- * 1. Downloads one Node v22.12.0 tarball from nodejs.org, verifies its sha256 against SHASUMS256.txt,
- *    and unpacks it into a disposable temp directory.
+ * 1. Downloads one Node v22.12.0 tarball from nodejs.org at run time (if the runner has no outbound
+ *    HTTPS access to nodejs.org, the download step fails loud with that cause), verifies its sha256
+ *    against SHASUMS256.txt, and unpacks it into a disposable temp directory.
  * 2. Runs `node -e "import('@cotal-ai/connector-jcode')"` (dist/index.js) and the spawned launch bundle
  *    (`dist/host.js`, returned by `jcodeConnector.buildLaunch`) under both current Node (control) and
  *    Node v22.12.0, recording `'ok'` or the exact error for each.
@@ -31,8 +32,18 @@ const archiveBase = `node-${NODE_VERSION}-linux-${process.arch}`;
 const archiveName = `${archiveBase}.tar.gz`;
 
 async function fetchBytes(url: string): Promise<Buffer> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`GET ${url} failed: HTTP ${res.status}`);
+  let res: Response;
+  try {
+    res = await fetch(url);
+  } catch (error) {
+    const reason = (error as Error).message;
+    console.log(`FAIL outbound fetch ${url} => ${reason}`);
+    throw error;
+  }
+  if (!res.ok) {
+    console.log(`FAIL outbound fetch ${url} => HTTP ${res.status}`);
+    throw new Error(`GET ${url} failed: HTTP ${res.status}`);
+  }
   return Buffer.from(await res.arrayBuffer());
 }
 
@@ -111,12 +122,12 @@ try {
   const ctrlPkg = runNodeProbe(process.execPath, tempHome, ["-e", importPkgExpr]);
   const n2212Pkg = runNodeProbe(node2212, tempHome, ["-e", importPkgExpr]);
   record(`control (${controlVer}) import('@cotal-ai/connector-jcode')`, ctrlPkg.ok, ctrlPkg.summary);
-  record(`target (${targetVer}) import('@cotal-ai/connector-jcode')`, true, n2212Pkg.summary);
+  record(`target (${targetVer}) import('@cotal-ai/connector-jcode') (reported)`, true, n2212Pkg.summary);
 
   const ctrlLaunch = runNodeProbe(process.execPath, tempHome, ["-e", buildLaunchExpr]);
   const n2212Launch = runNodeProbe(node2212, tempHome, ["-e", buildLaunchExpr]);
   record(`control (${controlVer}) jcodeConnector.buildLaunch(validateOnly)`, ctrlLaunch.ok, ctrlLaunch.summary);
-  record(`target (${targetVer}) jcodeConnector.buildLaunch(validateOnly)`, true, n2212Launch.summary);
+  record(`target (${targetVer}) jcodeConnector.buildLaunch(validateOnly) (reported)`, true, n2212Launch.summary);
 
   const ctrlSqlite = runNodeProbe(process.execPath, tempHome, ["-e", importSqliteExpr]);
   const n2212Sqlite = runNodeProbe(node2212, tempHome, ["-e", importSqliteExpr]);
