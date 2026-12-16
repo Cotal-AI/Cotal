@@ -16,7 +16,8 @@ const row = { id: "f".repeat(16), title: "Fixture server", scope: "profile", ori
 const page = (actions: unknown[]) => ({ runtime: { id: principal.runtimeId, startedAt: 1 }, kind: "mcp", revision: "x".repeat(16), items: [{ ...row, actions }] });
 const plain = { action: "mcp-remove", availability: "enabled" };
 const annotated = { ...plain, persistence: "session" };
-const saved = { action: "mcp-enable", availability: "locked", reason: "Managed server", persistence: "saved" };
+const plainEnable = { action: "mcp-enable", availability: "locked", reason: "Managed server" };
+const saved = { ...plainEnable, persistence: "saved" };
 check("the old closed schema rejects persistence and the new one accepts both values or omission",
   legacy.output.closureDigest !== current.output.closureDigest && legacy.output.validate(page([plain])) &&
   !legacy.output.validate(page([annotated])) && current.output.validate(page([plain])) &&
@@ -50,8 +51,8 @@ async function call(contract: typeof legacy, outputDigest?: string): Promise<End
   });
 }
 const oldReply = await call(legacy);
-check("a legacy pin receives a success validated by the old reader with no persistence",
-  oldReply.ok && legacy.output.validate(oldReply.data) && !JSON.stringify(oldReply.data).includes("persistence"));
+check("a legacy pin receives the same output bytes as the unannotated page on the old contract",
+  oldReply.ok && legacy.output.validate(oldReply.data) && JSON.stringify(oldReply.data) === JSON.stringify(page([plain, plainEnable])));
 const newReply = await call(current);
 check("the current pin receives the annotated offers",
   newReply.ok && current.output.validate(newReply.data) && JSON.stringify(newReply.data).includes('"persistence":"saved"'));
