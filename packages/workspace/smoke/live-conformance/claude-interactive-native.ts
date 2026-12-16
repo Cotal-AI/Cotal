@@ -40,10 +40,12 @@ export async function claudeInteractiveNativeProof(p: SeatProbe, ctx: RunCtx): P
     agrees = Boolean(again && again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items));
   } finally { await second.close(); }
   const quiet = !fixture || p.providerSaw!(started).length === 0;
+  // Cloud offers a Manager live fork only on a seat whose presence publishes native controls with a counter.
+  const forkVisible = serves?.nativeControls === true && p.mesh.nativeCounter?.(p.seat)?.runtime === runtimeId;
   const ok = kinds === "mcp,extensions,checkpoints+,rules,hooks,settings" && serves?.nativeControls === true && serves.nativeActions === true &&
-    notServed && engine && closed && pointsOk && prefs && policy && !leaked && writeRefused && agrees && quiet;
+    forkVisible && notServed && engine && closed && pointsOk && prefs && policy && !leaked && writeRefused && agrees && quiet;
   return cell(16, "native discovery", ok ? "pass" : "fail",
-    `catalog ${kinds}; presence ${serves?.nativeControls}/${serves?.nativeActions}; sessions, tasks unimplemented ${notServed}; Cotal server, plugin and mode ${engine}; checkpoints read ${pointsOk}; ` +
+    `catalog ${kinds}; presence ${serves?.nativeControls}/${serves?.nativeActions}, counter under this runtime (live fork shown) ${forkVisible}; sessions, tasks unimplemented ${notServed}; Cotal server, plugin and mode ${engine}; checkpoints read ${pointsOk}; ` +
     `rows closed ${closed}; preferences ${fixture ? prefs : "not observed"}; policy ${fixture ? policy : "not observed"}; private values hidden ${!leaked}; ` +
     `write refused ${writeRefused}; second owner ${agrees}; no model request ${fixture ? quiet : "not observed"}`);
 }
