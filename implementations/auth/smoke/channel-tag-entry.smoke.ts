@@ -136,7 +136,12 @@ async function fixture(capacity: number | null = 20, maxValueSize?: number) {
     await assertPolicy();
     return result;
   };
-  return { read, edit, call, authority, entry, store, storage, projections, visibility, abandoned,
+  const raw = async () => {
+    const row = await manager.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.entry.v1` });
+    assert(row, "fixture head must exist in the broker");
+    return { revision: row.seq, bytes: Buffer.from(row.data).toString("utf8") };
+  };
+  return { read, raw, edit, call, authority, entry, store, storage, projections, visibility, abandoned,
     beforeWrite: (fn: typeof beforeWrite) => { beforeWrite = fn; },
     beforeHandoff: (fn: typeof beforeHandoff) => { beforeHandoff = fn; },
     recoverOnRelinquish: () => { recoverOnRelinquish = true; },
@@ -494,6 +499,22 @@ async function recoveryCells() {
     await store.recoverChannelTagEntries(authority.store, { owner: "owner-1" });
     await call(observe(), "A", 1, person, 1);
   });
+  await cell("OldReaderStop: recovery over a terminal reason it cannot read is owed and writes nothing", async ({ call, edit, read, raw, store, authority, abandoned }) => {
+    const original = await call(args(), "registered", 1);
+    assert.equal(original.kind, "registered");
+    const [coordinate, row] = Object.entries((await read()).head.registrations)[0]!;
+    // The older reader lists no "R"; its reading of a stored R is its reading of any reason outside its list.
+    const { revision } = await read();
+    const terminal = { kind: "stop", phase: "projected", reason: "Y", at: 1000, predecessor: revision, revision: null, ceiling: "cap-1" };
+    await edit({ registrations: { [coordinate]: { ...row, terminal: terminal as never } } });
+    const before = await raw();
+    assert.equal(before.revision, (await read()).revision);
+    assert.equal(await store.recoverChannelTagEntries(authority.store, { owner: row.owner }), "owed");
+    assert.equal(await store.recoverChannelTagEntries(authority.store, { key: coordinate, attempt: row.attempt, basis: before.revision }), "owed");
+    assert.deepEqual(await raw(), before, "recovery over an unreadable terminal leaves the encoded head and its revision as they were");
+    await assertPolicy();
+    assert.deepEqual(abandoned, []);
+  });
 }
 
 async function rulingRegistrationCells() {
@@ -715,7 +736,7 @@ try {
   await rulingAppendCells();
   await rulingProofCells();
   await rulingClockCells();
-  check("cell count: 43 behavior cells", passed() + failed() === 43, passed() + failed());
+  check("cell count: 44 behavior cells", passed() + failed() === 44, passed() + failed());
 } finally {
   await writer.close();
   await inspector.close();
