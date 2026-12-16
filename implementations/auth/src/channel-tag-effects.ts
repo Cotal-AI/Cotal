@@ -47,8 +47,10 @@ function readEffectAssignments(policy: ChannelTagPolicy, domain: ProvedTagDomain
     const writer = domain.principals.get(actorKey(actor));
     if (!writer || !isDeepStrictEqual(writer.owner, row.owner)) return undefined;
     const { object } = row;
-    if (object.kind === "channel" ? !domain.channels.includes(object.id)
-      : object.kind === "agent" && !domain.principals.has(actorKey({ kind: "agent", id: object.id }))) return undefined;
+    const evaluated = object.kind === "channel" ? domain.channels.includes(object.id)
+      : object.kind === "agent" ? domain.principals.has(actorKey({ kind: "agent", id: object.id }))
+      : object.kind === "person" && domain.principals.has(actorKey({ kind: "person", id: object.id }));
+    if (!evaluated) return undefined;
     rows.push({ object, owner: row.owner, tag: row.tag, writer: actor });
   }
   return rows;

@@ -28,7 +28,7 @@ function witnesses(rule: TagRule, channel: string, subject: TagActor, assignment
   for (const row of assignments) {
     if (!trustsTagOwner(rule, row.owner)) continue;
     if (row.object.kind === "channel" && row.object.id === channel) object.push(row);
-    if (row.object.kind === "agent" && subject.kind === "agent" && row.object.id === subject.id) peer.push(row);
+    if (row.object.kind === subject.kind && (row.object.kind === "agent" || row.object.kind === "person") && row.object.id === subject.id) peer.push(row);
   }
   return { object, peer };
 }
