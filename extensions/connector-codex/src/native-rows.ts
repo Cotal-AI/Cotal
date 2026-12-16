@@ -247,9 +247,9 @@ function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting:
 const SKILL_SCOPE: Record<string, NativeScope> = { user: "profile", repo: "project", system: "profile", admin: "managed" };
 
 /** The installed plugins (`plugin/installed`) and the skills Codex finds for the seat's working
- *  directory (`skills/list`). A catalog plugin that is not installed is not listed. */
-/** The installed plugins and skills as extension rows, with each skill row's listed path and state
- *  by row id, for the skill switch (native-skills.ts). A skill an administrator manages is not listed there, so it offers no switch. */
+ *  directory (`skills/list`), as extension rows, with each skill row's listed path and state by row
+ *  id, for the skill switch (native-skills.ts). A catalog plugin that is not installed is not listed.
+ *  A skill an administrator manages is not listed there, so it offers no switch. */
 export function extensionInventory(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): { rows: NativeExtensionRow[]; skills: Map<string, { path: string; enabled: boolean }> } {
   const listedSkills = new Map<string, { path: string; enabled: boolean }>();
   const inventory = record(plugins);
