@@ -27,8 +27,8 @@ export function launchFixedOptions(launch: { fixedOptions?: FixedOptions }): { f
 
 /** The harness files and spawn.env names a catalog was read with, so a kept catalog serves only a
  *  launch that would read the same one. */
-const catalogKey = (binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined): string =>
-  JSON.stringify([binaries ?? {}, envAllow ?? []]);
+const catalogKey = (binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, path: string | undefined): string =>
+  JSON.stringify([binaries ?? {}, envAllow ?? [], path ?? null]);
 
 function recordedOnPath(bin: string, recorded: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!recorded || (!recorded.includes("/") && !recorded.includes("\\")) || resolveOnPath(recorded, env) !== recorded)
@@ -126,12 +126,13 @@ export class HarnessResolution {
    *  command listing and the model catalog refresh the named connector row first and read its outcome
    *  here, so each path checks once. A connector registered after boot has no inventory row and is
    *  checked on PATH now. */
-  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>> } | { refusal: string; notInstalled?: true } {
+  launchHarness(connector: ExecutionConnector): { binaries?: Readonly<Record<string, string>>; path?: string } | { refusal: string; notInstalled?: true } {
     const inventory = this.parts.connectorInventory;
     const row = inventory.connectorStatuses.find((status) => status.agent === connector.name);
     if (row?.state === "unavailable")
       return { refusal: row.reason ?? `${connector.name} harness is unavailable`, ...(inventory.isNotInstalled(connector.name) ? { notInstalled: true as const } : {}) };
-    if (row) return { binaries: row.binaries };
+    // The PATH the row's programs were found on travels with them, from the same inventory read.
+    if (row) return { binaries: row.binaries, ...(inventory.launchPath !== undefined ? { path: inventory.launchPath } : {}) };
     const { reason, notInstalled } = resolveHarness(connector.name, connector.requires ?? []);
     return reason ? { refusal: reason, ...(notInstalled ? { notInstalled } : {}) } : {};
   }
@@ -149,8 +150,8 @@ export class HarnessResolution {
     cotalConfig: CotalConfig,
     agent: string,
     shareTools: readonly string[] | undefined,
-    harness: { binaries?: Readonly<Record<string, string>> },
-  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
+    harness: { binaries?: Readonly<Record<string, string>>; path?: string },
+  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
     return {
       space: this.config.space,
       servers: this.config.servers,
@@ -163,6 +164,7 @@ export class HarnessResolution {
       // A connector never reads the config itself.
       envAllow: spawnEnvAllow(cotalConfig),
       resolvedBinaries: harness.binaries,
+      ...(harness.path !== undefined ? { resolvedPath: harness.path } : {}),
       eventsRequired: this.config.eventsRequired,
       ...(this.config.eventPayloadsWithheld ? { eventPayloads: false } : {}),
       // So a connector that keeps per-agent local state can root it at the workspace, not the
@@ -202,8 +204,8 @@ export class HarnessResolution {
   /** Read the connector's catalog from its harness now and keep it for spawn checks. A read that fails,
    *  is malformed or reports no catalog is not kept, so the next spawn reads again. `envAllow` is the
    *  spawn.env names a launch would receive, so the catalog lists the models a seat reaches. */
-  readCatalog(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false, join = false): Promise<ModelCatalog> {
-    const harness = catalogKey(binaries, envAllow);
+  readCatalog(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, refresh = false, join = false, path?: string): Promise<ModelCatalog> {
+    const harness = catalogKey(binaries, envAllow, path);
     // With `join`, a read shares one in flight for the same files and names: models reads held for the
     // Manager's start wake together and each is bounded by its own budget. A held read also shares a
     // refresh in flight. Any other models read, and a refresh, runs its own. A probe that never settles
@@ -211,7 +213,7 @@ export class HarnessResolution {
     // share it and are refused when their budget is spent, and `catalogRefusal` waits on it too.
     const kept = this.catalogs.get(connector.name);
     if (join && !refresh && kept?.pending && kept.harness === harness) return kept.read;
-    const read = readModelCatalog(connector, { refresh, resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}) });
+    const read = readModelCatalog(connector, { refresh, resolvedBinaries: binaries, ...(path !== undefined ? { resolvedPath: path } : {}), ...(envAllow ? { envAllow } : {}) });
     const entry = { harness, read, pending: true };
     this.catalogs.set(connector.name, entry);
     const forget = () => { if (this.catalogs.get(connector.name)?.read === read) this.catalogs.delete(connector.name); };
@@ -222,11 +224,11 @@ export class HarnessResolution {
   /** The refusal for a model the connector's catalog does not list, or a variant or modes it does not
    *  list for the launched model. It reads the kept catalog, and the harness only when none is kept
    *  for these files and names, or to resolve a model the catalog does not list as named. */
-  catalogRefusal(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, choice: LaunchChoice): Promise<string | undefined> {
+  catalogRefusal(connector: ExecutionConnector, binaries: Readonly<Record<string, string>> | undefined, envAllow: readonly string[] | undefined, choice: LaunchChoice, path?: string): Promise<string | undefined> {
     return catalogChoiceRefusal(connector, choice, () => {
       const kept = this.catalogs.get(connector.name);
-      return kept?.harness === catalogKey(binaries, envAllow) ? kept.read : this.readCatalog(connector, binaries, envAllow);
-    }, { resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}) });
+      return kept?.harness === catalogKey(binaries, envAllow, path) ? kept.read : this.readCatalog(connector, binaries, envAllow, false, false, path);
+    }, { resolvedBinaries: binaries, ...(envAllow ? { envAllow } : {}), ...(path ? { resolvedPath: path } : {}) });
   }
 
   /** The refusal for an event-plane choice the registration policy or the connector cannot meet.

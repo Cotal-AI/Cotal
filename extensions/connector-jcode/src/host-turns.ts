@@ -82,6 +82,10 @@ export interface HostTurnState {
   /** Set by the native controls: told of each client the host starts watching, so they follow its
    *  events from the first one. */
   nativeWatch?: () => void;
+  /** The seat's private Jcode home directory, whose `mcp.json` holds its configured MCP servers. */
+  jcodeHome?: string;
+  /** Tool count of the seat's proven `cotal` MCP server, for Jcode bridges that predate `mcp_ready`. */
+  cotalMcpTools?: number;
 }
 
 /** One prompt a host-owned turn hands to Jcode. */

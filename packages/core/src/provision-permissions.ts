@@ -16,7 +16,7 @@ import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { channelHistoryRows, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
-import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
+import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
 
 /** Cred profiles. Each profile has an explicit permission arm and a lifetime classification. */
@@ -28,6 +28,7 @@ export type Profile =
   | "supervisor"
   | "provisioner"
   | "deprovisioner" // ephemeral, TARGET-PINNED teardown of ONE departed agent's id-keyed footprint
+  | "boundary-pauser" // ephemeral, TARGET-PINNED CONSUMER.PAUSE + CONSUMER.INFO on ONE lifecycle's dm_ and dlv_ durables
   | "retirement-requester" // ephemeral request+reply on the auth-admin rail: asks the AUTH plane to retire a lifecycle; holds NO executing right
   | "presence-keeper" // ephemeral, TARGET-PINNED presence heartbeat for ONE sleeping agent's key: publish row is exactly that key; no messaging, read, consume or reply
   | "lifecycle-executor" // ephemeral, LIFECYCLE-PINNED §13.1 state writes for the STATIC manager: exactly ONE incarnation's head/uid/gate/cred-row/slot keys
@@ -272,6 +273,11 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     if (!opts.deprovisionTarget)
       throw new Error("permissionsFor: deprovisioner requires opts.deprovisionTarget ({principal, lifecycleUid} of the departed incarnation)");
     return deprovisionerPermissions(space, pr, opts.deprovisionTarget, opts.dmAddressFence);
+  }
+  if (profile === "boundary-pauser") {
+    if (!opts.boundaryTarget)
+      throw new Error("permissionsFor: boundary-pauser requires opts.boundaryTarget ({principal, lifecycleUid} of the target incarnation)");
+    return boundaryPauserPermissions(space, pr, opts.boundaryTarget);
   }
   if (profile === "retirement-requester") {
     // Ephemeral request+reply on the AUTH ENDPOINT rail:

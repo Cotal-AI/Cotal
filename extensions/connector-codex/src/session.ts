@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstatSync, rmSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
-import { writeSecretFileAtomic, type LaunchOpts } from "@cotal-ai/core";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { namedSeatHomeDir, writeSecretFileAtomic, type LaunchOpts } from "@cotal-ai/core";
 
 const CONTINUE = "COTAL_CODEX_CONTINUE_SESSION";
 const REOPEN = "COTAL_CODEX_REOPEN_SESSION";
@@ -31,20 +31,7 @@ export function codexSessionTarget(env: NodeJS.ProcessEnv) {
 
 /** Derive the same private home for the same seat; refuse links before touching managed paths. */
 export function codexSeatHome(dataRoot: string, space: string, name: string): string {
-  const slug = `${space}-${name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
-  const cotal = resolve(dataRoot, ".cotal");
-  const root = join(cotal, "codex");
-  const agentHome = join(root, `${slug || "agent"}-${key}`);
-  if (!agentHome.startsWith(root + sep)) throw new Error(`Codex home ${agentHome} escapes ${root}`);
-  for (const path of [cotal, root, agentHome]) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new Error(`refusing symlinked managed path: ${path}`);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  return agentHome;
+  return namedSeatHomeDir(dataRoot, "codex", space, name);
 }
 
 function statePath(codexHome: string, lifecycleUid: string): string {

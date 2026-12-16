@@ -167,6 +167,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
 
 /** Resuming a preserved manager: the bound inventory, validating each retained seat's authority, relaunching or adopting it, and the commit and finalize doors. */
 export class PreservedResume {
+  private preservationExitProved = false;
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PreservedResumeDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "harnessResolution" | "namesCapacity" | "preservation">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
@@ -644,6 +645,9 @@ export class PreservedResume {
         const refusal = await this.reapOrphanedResumeSeat(principal, reference);
         if (refusal) return { ok: false, agents: [], error: refusal };
       }
+      // Exit proof for pre-continuation store copies derives only from the preservation cut
+      // (`commitPreservation`'s `awaitHandleExit`, gated by `--resume-attempt` + post-orphan-reap).
+      this.preservationExitProved = Boolean(this.config.resumeAttemptId);
       const agents: ManagerResumeResult["agents"] = [...heldReplies];
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
@@ -659,6 +663,7 @@ export class PreservedResume {
       const byName = new Map(agents.map((row) => [row.name, row]));
       return { ok: true, agents: original.map(({ name }) => byName.get(name)!) };
     } finally {
+      this.preservationExitProved = false;
       for (const name of batchReservations) {
         this.namesCapacity.release(name);
       }
@@ -915,7 +920,7 @@ export class PreservedResume {
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
     try {
-      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries) ?? connector;
+      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path) ?? connector;
     } catch (e) {
       return rejectionText(e);
     }
@@ -994,12 +999,9 @@ export class PreservedResume {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if ("refusal" in harness) return { ok: false, error: harness.refusal };
-      let retainedSession: string | undefined;
-      try {
-        retainedSession = this.retainedSessionId(entry, connector);
-      } catch (error) {
-        return { ok: false, error: rejectionText(error) };
-      }
+      const session = await this.resolveRetainedSession(entry, connector, preflightOnly, harness.binaries?.[connector.name]);
+      if ("error" in session) return { ok: false, error: session.error };
+      const retainedSession = session.sessionId;
       if (entry.launch.forkSource && !retainedSession && !connector.supportsResume)
         return { ok: false, error: `${connector.name} connector does not support session fork (resume)` };
       if (retainedSession && !connector.supportsSessionContinuation)
@@ -1038,7 +1040,7 @@ export class PreservedResume {
       // Asked once `exact` is known: an exact seat reopens its retained session or fails, like its
       // manifest launch, so the connector must honor reopenSession before the batch starts any child.
       const unsupported = this.capabilityRefusal(connector, { ...entry.launch, exact })
-        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries);
+        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries, harness.path);
       if (unsupported) return { ok: false, error: unsupported };
       const eventsRefused = this.eventsRefusal(connector, entry.launch.events);
       if (eventsRefused) return { ok: false, error: eventsRefused };
@@ -1053,7 +1055,6 @@ export class PreservedResume {
       try {
         const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
         const launchOpts: LaunchOpts = {
-          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
           name: entry.name,
           displayName: entry.displayName,
           role: entry.role,
@@ -1086,6 +1087,8 @@ export class PreservedResume {
           ...optInLaunchFields(entry.launch),
           ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
+          // The host fields come last, so nothing a request, persona or record carries can stand in for them.
+          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
         };
         const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
         if (preflightOnly) {
@@ -1102,6 +1105,32 @@ export class PreservedResume {
       }
     } finally {
       release();
+    }
+  }
+
+  private async resolveRetainedSession(
+    entry: ManagerResumeAgent,
+    connector: ExecutionConnector,
+    preflightOnly: boolean,
+    resolvedBinary?: string,
+  ): Promise<{ sessionId?: string } | { error: string }> {
+    if (preflightOnly && connector.name === "opencode" && !entry.launch.sessionId && !entry.launch.sessionStatePath) {
+      return {};
+    }
+    try {
+      const resolved = await this.retainedSessionId(entry, connector, {
+        exitProved: this.preservationExitProved,
+        ...(resolvedBinary !== undefined ? { resolvedBinary } : {}),
+      });
+      if (resolved.kind === "bound") return { sessionId: resolved.sessionId };
+      if (resolved.kind === "no-binding") {
+        return {
+          error: `the earlier conversation of retained ${connector.name} agent ${entry.name} could not be identified (${resolved.cause}); the agent was not resumed`,
+        };
+      }
+      return {};
+    } catch (error) {
+      return { error: rejectionText(error) };
     }
   }
 

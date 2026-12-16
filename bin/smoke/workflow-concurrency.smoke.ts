@@ -101,7 +101,11 @@ const { check, finish, passed, failed } = createSuite();
 // deb-over-running-service.yml starts on a dispatch only and declares no group, so only the total
 // counts it.
 // linux-cell.yml starts on a dispatch only, so only the total counts it.
-const EXPECTED_WORKFLOWS = 24;
+// macos-service-pickup.yml starts on a dispatch only and declares no group, so only the total counts it.
+// claude-load.yml starts only when a Changesets run completes, and declares no group, so only the
+// total counts it.
+// first-hop-0.206.0.yml starts on a dispatch only and declares no group, so only the total counts it.
+const EXPECTED_WORKFLOWS = 27;
 const EXPECTED_PUSH_TO_MAIN = 9;
 /** Of those, the ones that declare a concurrency group and therefore CAN evict. Every push-to-main
  *  workflow but `windows-identity.yml` and `remotion.yml` carries one: `docs.yml` and `mutation-reproof.yml` were groupless until 2026-09-10,

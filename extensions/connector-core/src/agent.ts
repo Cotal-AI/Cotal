@@ -42,9 +42,9 @@ import { takeFirstCommand } from "./first-command.js";
 import type { CommandDispatch } from "./agent-commands.js";
 import type { PromptDesk } from "./prompt-desk.js";
 import { AgentInbox, deliveryNoticeOf, type InboxItem, type InboxSnapshot, type InboxScope, type ExactDrainResult, type RecallMark } from "./agent-inbox.js";
-import { parseAgentHandoff, restoreActiveTurns, restoreMap, type AgentHandoffState } from "./agent-handoff.js";
+import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
-import { AgentChannels, isLocalServer } from "./agent-channels.js";
+import { AgentChannels } from "./agent-channels.js";
 import { AgentMessaging } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
@@ -60,6 +60,7 @@ import {
   ENDPOINT_ERROR_LOG_WINDOW_MS,
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
+  notConnectedText,
   pauseAnswerCandidate,
   sleep,
   waitForStop,
@@ -183,8 +184,7 @@ export class MeshAgent extends EventEmitter {
     // Seed per-channel attention from the operator's file default (one-way: the runtime never writes
     // back — the persona file is a shared template). muted/quiet are validated disjoint at file load.
     this.inboxState.seedChannelModes(config);
-    const restored = options.handoff !== undefined ? parseAgentHandoff(options.handoff) : undefined;
-    if (restored) { this.inboxState.importHandoffState(restored.inbox); restoreMap(this.unanswered, restored.unanswered); restoreActiveTurns(this.activeTurns, restored.activeTurns); restoreMap(this.settledTurns, restored.settledTurns); if (restored.contextId) this.messaging.setContextId(restored.contextId); this.presence.restoreSwitchedModel(restored.switchedModel); }
+    if (options.handoff !== undefined) applyAgentHandoff(options.handoff, { inbox: this.inboxState, unanswered: this.unanswered, activeTurns: this.activeTurns, settledTurns: this.settledTurns, messaging: this.messaging, presence: this.presence });
     const userAuth = config.userAuth;
     this.ep = new CotalEndpoint({
       space: config.space,
@@ -684,7 +684,7 @@ export class MeshAgent extends EventEmitter {
   stop(): Promise<void> { return this.stopFlight ??= this.stopOnce(true); }
   /** Suspend this MeshAgent for an in-process worker swap without publishing `offline`, returning opaque handoff state. */
   async suspendForHandoff(surfacedIds: readonly string[] = []): Promise<unknown> {
-    const handoff: AgentHandoffState = { v: 1, inbox: this.inboxState.exportHandoffState(surfacedIds), unanswered: [...this.unanswered.entries()].map(([k, v]) => [k, { ...v }]), activeTurns: [...this.activeTurns.values()].map((t) => ({ ...t })), settledTurns: [...this.settledTurns.entries()].map(([k, v]) => [k, { ...v }]), contextId: this.messaging.contextId, switchedModel: this.presence.exportSwitchedModel() };
+    const handoff = exportAgentHandoff({ inbox: this.inboxState, unanswered: this.unanswered, activeTurns: this.activeTurns, settledTurns: this.settledTurns, messaging: this.messaging, presence: this.presence }, surfacedIds);
     await (this.stopFlight ??= this.stopOnce(false)); return handoff;
   }
 
@@ -1290,14 +1290,7 @@ export class MeshAgent extends EventEmitter {
   /** `cotal up` starts a broker on THIS machine, so it is only advice when the configured one is
    *  local. Someone whose agent joins a hosted mesh cannot fix it by starting their own, and being
    *  told to try sends them to repair the wrong thing entirely. */
-  private notConnectedMessage(): string {
-    const issue = this.connectionIssue;
-    if (issue) return `not connected to the mesh at ${this.config.servers}: ${issue}`;
-    const remedy = isLocalServer(this.config.servers)
-      ? "is it running? (`cotal up`)"
-      : "it did not become reachable — check that the mesh is up and that this machine can reach it.";
-    return `not connected to the mesh at ${this.config.servers} — ${remedy}`;
-  }
+  private notConnectedMessage(): string { return notConnectedText(this.config.servers, this.connectionIssue); }
 
   /** Keep an ordered-consumer reset storm from painting hundreds of status lines through an
    * attached Codex TUI. Consumer names are generated per reset, so normalize them before

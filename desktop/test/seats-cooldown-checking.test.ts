@@ -35,8 +35,9 @@ const DEFERRED_UNTIL = 601_000;
 /** How long the agent that won the race keeps running in the active-then-idle case. */
 const ACTIVE_FOR = 300_000;
 
-/** `holdStatusFromMs`: from that many ms after the refusal, every status read waits until the cell releases it. */
-async function app(after: After, stuck = false, refuseFirst = true, holdStatusFromMs?: number) {
+/** `holdSetup`: the window's setup waits until the cell releases it. `holdStatusFromMs`: from that many ms after the
+ *  refusal, every status read waits until the cell releases it. */
+async function app(after: After, stuck = false, refuseFirst = true, holdSetup = false, holdStatusFromMs?: number) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -76,6 +77,10 @@ async function app(after: After, stuck = false, refuseFirst = true, holdStatusFr
   /** A setup that goes through restarts the service onto the app's version, as the daemon's idle restart does, unless the
    *  cell asks for a service that answers the setup but stays on its older version. */
   let restarted = false;
+  /** Set while a held setup waits for its answer. */
+  let setupHeld: (() => void) | undefined;
+  /** The last status reply the window was given, for the failure line. */
+  let lastSent: { atMs: number; version: string; agents: number } | undefined;
   const setupsAt: number[] = [];
   let statusReleased = false, statusHeld = 0;
   const statusWaiters: (() => void)[] = [];
@@ -115,8 +120,7 @@ async function app(after: After, stuck = false, refuseFirst = true, holdStatusFr
         if (holdStatusFromMs !== undefined && refusedAt !== undefined && now - refusedAt >= holdStatusFromMs && !statusReleased) {
           statusHeld++; await new Promise<void>(resolve => statusWaiters.push(resolve));
         }
-        statusAt.push(now); return ok(status());
-      }
+        statusAt.push(now); const sent = status(); lastSent = { atMs: now - (refusedAt ?? 0), version: sent.version, agents: sent.agents.length }; return ok(sent); }
       if (r.op === "status-watch") {
         const native = { code: "VERSION_MISMATCH", detail: { watchMode: "version-mismatch", appVersion: APP, daemonVersion: OLDER } };
         return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes.", native }, result: { status: status() } } satisfies Frame;
@@ -126,6 +130,7 @@ async function app(after: After, stuck = false, refuseFirst = true, holdStatusFr
         // The first attempt races an agent that started; the agent has stopped again by the next read.
         if (refusedAt === undefined && !refuseFirst) refusedAt = now;
         else if (refusedAt === undefined) { refusedAt = now; return { v: 1, event: "result", ok: false, error: { code: "LIFECYCLE_BLOCKED", message: "An agent started on this computer.", native: { code: "SEATS_ACTIVE" } } } satisfies Frame; }
+        if (holdSetup) await new Promise<void>(resolve => { setupHeld = resolve; });
         restarted = !stuck;
         return ok({ launchReady: true, manager });
       }
@@ -133,6 +138,11 @@ async function app(after: After, stuck = false, refuseFirst = true, holdStatusFr
     },
   };
   win.eval(await bundle); await settle();
+  // Every click that reaches Connect, captured before the window's own handler, with the setups counted at that moment.
+  const connectClicks: { atMs: number; setups: number }[] = [];
+  doc.addEventListener("click", event => {
+    if ((event.target as HTMLElement | null)?.id === "connect") connectClicks.push({ atMs: now - (refusedAt ?? 0), setups: setupsAt.length });
+  }, true);
   const text = (id: string) => doc.getElementById(id)?.textContent ?? "";
   const panes = () => ({ home: text("connection-description"), settings: text("settings-update-summary") });
   const count = (op: string) => calls.filter(call => call.op === op).length;
@@ -149,10 +159,17 @@ async function app(after: After, stuck = false, refuseFirst = true, holdStatusFr
     return now;
   };
   /** What decides whether the window's own setup can go: Connect's disabled state, Home's title, and the selected tab. */
-  const gate = () => ({ connectDisabled: (doc.getElementById("connect") as HTMLButtonElement | null)?.disabled, title: text("connection-title"),
-    home: doc.getElementById("view-connection")?.getAttribute("aria-selected") });
+  // What the window shows of each condition that disables Connect (main.ts:1336-1337): busy disables Sign in too, the
+  // selected space is the select's value, Connect's label names a pending check, and a connected space opens its panel.
+  const gate = () => ({ connectClicks: connectClicks.slice(-5), lastStatus: lastSent,
+    notice: { text: text("notice"), error: doc.getElementById("notice")?.classList.contains("error") ?? false }, detail: text("refusal-detail").slice(0, 200),
+    connectDisabled: (doc.getElementById("connect") as HTMLButtonElement | null)?.disabled, title: text("connection-title"),
+    home: doc.getElementById("view-connection")?.getAttribute("aria-selected"), busy: (doc.getElementById("login") as HTMLButtonElement | null)?.disabled,
+    space: (doc.getElementById("space") as HTMLSelectElement | null)?.value, connectLabel: text("connect"),
+    connectedPanel: !(doc.getElementById("connected-panel")?.hidden ?? true), spaceRows: [...doc.querySelectorAll("#connected-spaces [data-space]")].map(row => (row as HTMLElement).dataset.space) });
+  const releaseSetup = async () => { setupHeld?.(); setupHeld = undefined; await settle(); };
   const releaseStatus = async () => { statusReleased = true; for (const resolve of statusWaiters.splice(0)) resolve(); await settle(); };
-  return { dom, panes, gate, runTo, readAfter, refused: () => refusedAt, setupsAt, statusAt, now: () => now, count, releaseStatus, statusHeld: () => statusHeld };
+  return { dom, panes, gate, runTo, readAfter, refused: () => refusedAt, setupsAt, statusAt, now: () => now, count, releaseSetup, releaseStatus, statusHeld: () => statusHeld };
 }
 
 /** Prints what a cell compares, so a run shows it whether the cell passes or fails. */
@@ -165,7 +182,7 @@ function shown<T>(label: string, value: T): T {
 function failed(a: Awaited<ReturnType<typeof app>>, error: unknown): never {
   const at = a.refused();
   // One line: the run's receipt keeps a line that starts with FAILED and drops the ones after it.
-  console.log(`  FAILED: ${error instanceof Error ? error.message.split("\n")[0] : String(error)} ${JSON.stringify({ setups: a.count("setup"), statusReads: a.count("status"), setupsAtMs: a.setupsAt.map(time => time - (at ?? 0)), clockMs: a.now() - (at ?? 0), gate: a.gate(), panes: a.panes() }).slice(0, 600)}`);
+  console.log(`  FAILED: ${error instanceof Error ? error.message.split("\n")[0] : String(error)} ${JSON.stringify({ setups: a.count("setup"), statusReads: a.count("status"), setupsAtMs: a.setupsAt.map(time => time - (at ?? 0)), clockMs: a.now() - (at ?? 0), gate: a.gate(), panes: a.panes() }).slice(0, 1200)}`);
   throw error;
 }
 
@@ -176,6 +193,20 @@ async function refusedOnce(a: Awaited<ReturnType<typeof app>>): Promise<number> 
   assert.ok(at !== undefined, `the window's own setup was refused once; setups at ${JSON.stringify(a.setupsAt)}`);
   return at;
 }
+
+test("during the idle cooldown after a SEATS_ACTIVE refusal, both panes say the service is being checked, not restarted", async () => {
+  const a = await app("idle");
+  try {
+    const at = await refusedOnce(a);
+    await a.runTo(at + COOLDOWN - 61_000);
+    shown("status read sampled at, ms after the refusal", (await a.readAfter(a.now())) - at);
+    await a.runTo(at + COOLDOWN - 1);
+    const panes = shown("panes at 599999 ms", a.panes());
+    assert.equal(shown("setups before the cooldown ends", a.count("setup")), 1, "no retry before the cooldown ends, though idle");
+    assert.equal(panes.home, CHECKING, "Home");
+    assert.equal(panes.settings, CHECKING, "Settings");
+  } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
+});
 
 test("control: the retry waits the whole cooldown and then goes once, for a confirmed idle service", async () => {
   const a = await app("idle");
@@ -211,6 +242,34 @@ test("control: a failed restart during the cooldown keeps its failure text", asy
     const panes = shown("panes after a failed restart", a.panes());
     assert.equal(panes.home, "Couldn't restart the background service.");
     assert.notEqual(panes.settings, CHECKING);
+  } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
+});
+
+// The boundary as measured in the app: the race, an agent active for a while, then idle until the cooldown ends.
+test("an agent that runs and then stops during the cooldown: at 599999 ms both panes say the service is being checked and no retry has gone", async () => {
+  const a = await app("active-then-idle");
+  try {
+    const at = await refusedOnce(a);
+    await a.runTo(at + ACTIVE_FOR - 61_000);
+    shown("panes while the agent runs (sample near 300000 ms)", { readAtMs: (await a.readAfter(a.now())) - at, ...a.panes() });
+    await a.runTo(at + COOLDOWN - 61_000);
+    shown("status read sampled at, ms after the refusal", (await a.readAfter(a.now())) - at);
+    await a.runTo(at + COOLDOWN - 1);
+    const panes = shown("panes at 599999 ms after the agent stopped", a.panes());
+    assert.equal(shown("setups at 599999 ms", a.count("setup")), 1, "one refused setup and no retry");
+    assert.equal(panes.home, CHECKING, "Home");
+    assert.equal(panes.settings, CHECKING, "Settings");
+  } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
+});
+
+test("control: an agent that runs and then stops during the cooldown: the retry goes once, at or after 600000 ms", async () => {
+  const a = await app("active-then-idle");
+  try {
+    const at = await refusedOnce(a);
+    shown("status read at or after 600000 ms, ms after the refusal", (await a.readAfter(at + COOLDOWN)) - at);
+    const retries = shown("retries after the refusal, in ms", a.setupsAt.slice(1).map(time => time - at));
+    assert.equal(retries.length, 1, "one retry");
+    assert.ok(retries[0]! >= COOLDOWN, "not before 600000 ms");
   } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
 });
 
@@ -299,10 +358,58 @@ test("control: an idle older service whose first setup advances it gets exactly 
   } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
 });
 
+// The second wait: the window's own setup was accepted, but a later check still finds the older, idle service. The gate
+// holds the next attempt for the interval, so the panes say the service is being checked. The count comes first, so a
+// repeat request fails as a count, not as wording.
+for (const refuseFirst of [false, true]) {
+  test(`after an accepted setup ${refuseFirst ? "that followed a SEATS_ACTIVE refusal" : "with no refusal"}, a service still older and idle: both panes say it is being checked, with one attempt`, async () => {
+    const a = await app("idle", true, refuseFirst);
+    try {
+      let accepted: number;
+      if (refuseFirst) {
+        const at = await refusedOnce(a);
+        await a.readAfter(at + COOLDOWN);
+        accepted = a.setupsAt[1]!;
+        assert.ok(accepted !== undefined, "the retry went and was accepted");
+      } else {
+        await a.runTo(a.now() + 130_000);
+        accepted = a.refused()!;
+        assert.ok(accepted !== undefined, "the window's first setup went and was accepted");
+      }
+      const before = a.count("setup");
+      // Each sample is a settled status read strictly inside the interval. The clock never runs backwards, so the first offset
+      // must lie past where the setup left it (the no-refusal path is already 130000 ms on), and the last leaves room for the
+      // read that follows it to land before the boundary, where the next attempt is due.
+      for (const offset of [140_000, 300_000, COOLDOWN - 5_000]) {
+        assert.ok(accepted + offset > a.now(), `the sample at ${offset} ms is still ahead of the clock (${a.now() - accepted} ms)`);
+        await a.runTo(accepted + offset);
+        const read = (await a.readAfter(a.now())) - accepted;
+        assert.ok(read >= offset && read < COOLDOWN, `the read at ${read} ms lies inside the interval, from ${offset} ms and before ${COOLDOWN} ms`);
+        assert.equal(shown(`setups at ${read} ms after the accepted setup`, a.count("setup")), before, "no further attempt within the interval");
+        const panes = shown(`panes at ${read} ms after the accepted setup`, a.panes());
+        assert.equal(panes.home, CHECKING, "Home");
+        assert.equal(panes.settings, CHECKING, "Settings");
+      }
+    } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
+  });
+}
+
+test("control: while the window's own setup is still in progress, neither pane says the service is being checked", async () => {
+  const a = await app("idle", true, false, true);
+  try {
+    await a.runTo(a.now() + 130_000);
+    assert.equal(a.count("setup"), 1, "the setup went and is held");
+    await a.runTo(a.now() + 61_000);
+    const panes = shown("panes while the setup is held", a.panes());
+    assert.notEqual(panes.home, CHECKING, "the checking line is for the waits, not for a setup in progress");
+    assert.notEqual(panes.settings, CHECKING);
+  } catch (error) { failed(a, error); } finally { await a.releaseSetup(); a.dom.window.close(); }
+});
+
 // The interval opens on the clock, but the attempt still waits for a settled status read: with every status reply held from
 // the boundary on, nothing goes until the held reply is answered, and then one attempt goes.
 test("control: with the status reply held past the boundary, no attempt goes until that reply is answered", async () => {
-  const a = await app("idle", true, true, COOLDOWN);
+  const a = await app("idle", true, true, false, COOLDOWN);
   try {
     const at = await refusedOnce(a);
     await a.runTo(at + COOLDOWN + 30_000);

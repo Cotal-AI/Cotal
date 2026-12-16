@@ -230,10 +230,45 @@ launch contract. The participant stack includes the real delivery-admin endpoint
 It must complete the update. Its test-only launcher retains the child's full stdout, stderr and
 exit result, plus the Manager's launch request and owned log, before cleanup. Missing or unreadable
 diagnostics are recorded explicitly. Console bearer tokens and JWTs are redacted in uploaded logs.
+Before any cell uploads its evidence, a step counts whole nkey seeds, PEM blocks and JWTs in it and
+prints only the counts. It recognises gzip, zip, xz and zstd files by their first bytes and counts
+them without reading them. The evidence is uploaded only when all three counts are 0. A seed cut
+short in a log is not counted. `-----BEGIN` counts a whole creds file.
 Launch failure remains a failed cell, not a consent result.
 For Linux sources that support hosted Manager retention, stop consent does not stop the owned seat.
 The cell checks that the same principal and lifecycle remain running on an answering Manager after
-the update. The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
+the update. The stand-in answers one request before the update. After the service and the Manager
+both report the target, a second request must be answered once by the same seat and lifecycle. The
+receipt records each step and the four versions before and after as fixed words. The stand-in is
+not a connector the live mover moves, so the receipt states that no live worker move was reached.
+The cell reads for up to 300 seconds, a budget for the background service to replace a retained
+Manager. A read that ends without the target fails the cell as not reached, and the second request
+is not sent.
+The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
+
+A separate dispatch-only workflow, `0.206.0 transition reading`, runs the same cell from source
+0.206.0 to a dispatched candidate twice: once with a sleeping workflow run on the hosted Manager and
+once without. It takes the commit and the Upgrade matrix run that packed its candidate, and checks
+that the downloaded candidate names that commit. Each run records fixed words: how the update was
+admitted, what the background service did to the Manager as read from its own log lines, the
+Manager version and the workflow and seat state before and after. The control passes when the
+Manager moved and the seat answered once. The workflow run is a measurement of what main does and is
+never graded as an update pass. It is not part of the release matrix.
+
+A second dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
+0.175.3, against a loopback stand-in model, and updates it to the published release by one route
+per job: the update left waiting for the seat, a stop and start of the user service, and an update
+that stops the seat and starts it again. Each job writes one receipt of fixed words and counts: the
+daemon, Manager and connector versions before and after, how many times a message sent during the
+route reached the model, how long the seat could not be reached and what happened to a turn in
+flight. The chat is read two ways. The primary reading is the Manager asking the seat for its
+session, the only source a run on a real machine may use. A 0.175.3 OpenCode seat does not answer
+that question, so the primary reading is `unread` and the run stops there. A cross-check opens the
+stand-in seat's own disposable session store through a second OpenCode server, and the receipt
+states that this reading licenses nothing. Chat and seat ids stay on the runner. The secret
+count runs over every captured output before the job reads it and again before the receipt is
+uploaded. The receipt names the source and connector it read, and licenses nothing for another
+version or connector. It is a measurement and is never graded as an update pass.
 
 Every cell that installs a native daemon collects evidence before updating and again before any
 cleanup, including when the update fails or times out. It retains the service's own log, and on

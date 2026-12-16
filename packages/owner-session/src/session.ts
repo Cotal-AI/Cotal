@@ -16,7 +16,7 @@
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
   AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
-  AGENT_PROMPT_STATE_DETAIL,
+  AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
@@ -370,12 +370,41 @@ export class OwnerSession {
         // and one from another runtime than presence shows now is dropped by the list.
         if (!servesOf(this.observePresence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
         if (list.take(out, ticket) !== undefined) return;
-        // The seat's list is what changes an item's status: items it shows as ended end here too.
-        this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
+        // The seat's list is what changes an item's status: items it shows as ended end here too. The
+        // list holds no message, so each refusal it ended is owed one read of the seat's own reason.
+        const ended = this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
+        if (ended.length === 0) return;
+        // Subscribers see `pending` before any read can answer.
+        this.changed();
+        for (const id of ended) void this.readReason(id);
       },
       failed: (e) => list.failed(messageOf(e)),
       conflict: () => list.conflict,
     });
+  }
+
+  /** The one read of the seat's own reason for an item the list ended (`detail: "pending"`). It is
+   *  bounded by the session's read deadline, made once for the item and never repeated: a failure, a
+   *  deadline, an answer from a process that has stopped being the agent's or one that is not well
+   *  formed all end it as `unavailable`, and an answer after that changes nothing. It never changes the
+   *  item's id, kind, code or outcome. */
+  private async readReason(id: string): Promise<void> {
+    let seen: CommandState | undefined;
+    try {
+      const pin = this.pins.get(id) ?? pinOf(this.observePresence());
+      if (!pin) throw new Error("no process to ask");
+      const out = await within(this.call<SentItemOutput>(AGENT_CMD_SENT_ITEM, { id }, pin), this.readDeadlineMs, `the agent's reason for ${id}`);
+      this.observePresence();
+      if (!this.sentList.holds(pin.runtimeId)) throw new Error("the reply came from a process that is no longer the agent's");
+      const row = this.sentList.row(id);
+      const preview = row && row.kind !== "command" ? row.preview : undefined;
+      if (sentItemDefect(out, id, preview) === undefined) seen = out.state;
+    } catch {
+      seen = undefined;
+    }
+    if (this.closed) return;
+    this.tracker.settleDetail(id, seen);
+    this.changed();
   }
 
   /** Read one item's words, answer and state message (SPEC 13.22). A detail that disagrees with the

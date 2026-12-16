@@ -43,29 +43,17 @@ import { drainAndClose } from "@cotal-ai/core";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { describeOutcome, stopRunScanOnAbort, withoutFrame } from "./run-hosting-support.js";
-import {
-  readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery,
-  type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
-} from "./interrupted-run-recovery.js";
+import { WorkflowHandoverGate, type WorkflowReleaseOutcome } from "./run-hosting-gate.js";
+import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery, type InterruptedRunRecoveryRead } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
+import type { HostedRun } from "./hosted-run.js";
+import { startedBy } from "./run-resume-caller.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  COTAL_LANG_RUN_HOST,
-  DEFAULT_SERVER,
-  EpEnvelopeError,
-  LANG_PROBLEM_DETAIL_KIND,
-  RUN_ACTIVATION_WAIT_MS,
-  RUN_HOST_KIND,
-  dialerFor,
-  inspectCredHealth,
-  mintCreds,
-  newIdentity,
-  newTakeoverId,
-  admissionBucket,
-  createRunAdmission,
-  issuedSpawnerStanding,
+  COTAL_LANG_RUN_HOST, DEFAULT_SERVER, EpEnvelopeError, LANG_PROBLEM_DETAIL_KIND, RUN_ACTIVATION_WAIT_MS, RUN_HOST_KIND,
+  dialerFor, inspectCredHealth, mintCreds, newIdentity, newTakeoverId, admissionBucket, createRunAdmission, issuedSpawnerStanding,
   bindAndAdmitRunSubmission, readRunSubmission, submissionFingerprint, newSubmissionRunId, KEYED_SUBMISSION_MAX_DEADLINE_MS,
   canonicalJson,
   type RunSubmissionView, type RemoteRunSubmissionResult,
@@ -169,34 +157,6 @@ export interface RunHostingContext {
  *  set refuses construction, and nothing falls back to a local signer or a bare connection. */
 const REMOTE_CALLBACKS = ["admitRun", "issueAttempt", "issueOperator", "renewRun"] as const;
 
-interface HostedRun {
-  readonly runId: string;
-  readonly takeoverId: string;
-  readonly epoch: number;
-  /** The attempt's journal fencing token, set with the epoch at launch. */
-  readonly fencingToken?: number;
-  readonly identity: Identity;
-  readonly mediatorIdentity: Identity;
-  placements: readonly { endpoint: string; instanceId: string }[];
-  /** The caller the run was admitted for, set at launch: whose grant the run's own caller is
-   *  checked against ({@link RunHosting.admittedCaller}). */
-  caller?: EpCaller;
-  /** The run's admission, set at launch: what bounds the run's spawns ({@link RunHosting.runAdmission}). */
-  admission?: RunAdmission;
-  /** Set once the connection is up; a slot reserved before that holds neither. */
-  nc?: NatsConnection;
-  mediatorNc?: NatsConnection;
-  drive?: RunHostDrive;
-  activated?: boolean;
-  outcome?: RunHostOutcome;
-  /** The current credential, re-minted in place by the renewal loop; the authenticator reads it
-   *  on every (re)connect. Undefined on an open mesh. */
-  creds?: string;
-  mediatorCreds?: string;
-  /** Signerless renewal refused or unadoptable: last-good stays in place, nothing is minted. */
-  renewalDebt?: { at: number; reason: string };
-}
-
 const DEFAULT_CHECKPOINT_TIMEOUT = "1h";
 const TAKE_BACK_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 // Keep trying through a 30-minute outage, with a full minute between attempts after the initial backoff.
@@ -208,7 +168,6 @@ const INTERRUPTED_RUN_RETRY_WINDOW_MS = 30 * 60 * 1000;
  *  before anything is written, rather than letting a burst of starts pin unbounded connections for
  *  the wait's length. */
 const MAX_LAUNCHING = 8;
-
 
 /** The request subject this host served, rebuilt from the parsed context: what a signerless host
  *  forwards to the issuing host, which re-parses it. */
@@ -233,6 +192,7 @@ export class RunHosting {
   private readonly stopSignal: AbortSignal;
   private get stopping(): boolean { return this.stopSignal.aborted; }
   private workflowStartsHeld = false;
+  private readonly handover = new WorkflowHandoverGate();
   private takeBackRetry: ReturnType<typeof setTimeout> | undefined;
 
   private readonly remote: boolean;
@@ -743,11 +703,13 @@ export class RunHosting {
    *  arriving during it is a conflict rather than a second attempt. */
   async resume(args: { runId: string; timeout?: string }, ctx?: EpServeContext): Promise<{ runId: string }> {
     this.assertReconciled();
-    return await this.resumeRun(args, this.served(ctx, "run-resume"));
+    return await this.resumeRun(args, this.served(ctx, "run-resume"), undefined, ctx?.subject.caller);
   }
 
+  /** `caller` is the resuming caller of a served request, and is absent for the Manager's own recovery and boot take-back, which
+   *  continue a run on nobody's request. A signerless host leaves the comparison to the issuing host, which resolves the evidence. */
   private async resumeRun(args: { runId: string; timeout?: string }, served?: string,
-    previous?: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">): Promise<{ runId: string }> {
+    previous?: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">, caller?: EpCaller): Promise<{ runId: string }> {
     const host = this.host();
     const slot = this.claim(args.runId, [], previous !== undefined);
     let found: { status: RunStatusValue | undefined; activation: RunJournalActivation | undefined; program: RunProgramValue | undefined; admission: RunAdmissionView } | undefined;
@@ -766,6 +728,8 @@ export class RunHosting {
       });
       if (found === undefined)
         throw new EpEnvelopeError("not-found", `run ${args.runId}: no record on endpoint ${this.ctx.endpoint}; a run that was never started cannot be resumed`);
+      if (caller !== undefined && !this.remote && !await startedBy(this.ctx, found.admission.admission.caller, caller))
+        throw new EpEnvelopeError("permission-denied", `run ${args.runId} was started by another caller. Resume it from the caller that started it, or start the run again.`, undefined, "not-executed");
       if (previous !== undefined && (found.status?.state !== "released" || [found.status, found.activation].some(record =>
         record?.holder !== previous.holder || record.epoch !== previous.epoch || record.fencingToken !== previous.fencingToken)))
         throw new EpEnvelopeError("conflict", `run ${args.runId}: its released attempt no longer holds the journal`);
@@ -976,6 +940,12 @@ export class RunHosting {
             this.ctx.log(`! run ${runId} stays parked: revoked by ${admission.revoked.by} (${admission.revoked.reason})`);
             continue;
           }
+          // A run started with --local was admitted by its starter's own terminal, not by an issued caller of this host. Its starter
+          // resumes it from a terminal, so a restart leaves it alone. Only an operator admission is skipped: an issued one is taken back.
+          if (admission.admission.provenance.kind === "operator") {
+            this.ctx.log(`! run ${runId} stays parked: it was started with --local; resume it from a terminal with \`cotal run resume ${runId} --local\``);
+            continue;
+          }
           const activation = await this.withOperator({ runId }, async (reader, _kv, takeoverId) =>
             lastActivation((await replayRunJournal(reader.js, reader.jsm, this.ctx.space, runId, takeoverId)).records), this.stopSignal);
           out.push({ runId, revision: note.revision, epoch: Math.max(status.epoch, activation?.epoch ?? 0) + 1, fencingToken: Math.max(status.fencingToken, activation?.fencingToken ?? 0) + 1, source: program.source, ...(program.file !== undefined ? { file: program.file } : {}), admission });
@@ -1105,7 +1075,7 @@ export class RunHosting {
    *  launch sees `stopping` and closes its own connection. */
   async stop(): Promise<void> {
     this.stopController.abort();
-    clearTimeout(this.takeBackRetry);
+    clearTimeout(this.takeBackRetry); this.handover.stop();
     const live = [...this.runs.values()].filter((r): r is HostedRun & { nc: NatsConnection; drive: RunHostDrive } => r.nc !== undefined && r.drive !== undefined);
     this.runs.clear();
     for (const run of live) run.drive.release("the hosting manager is stopping");
@@ -1141,9 +1111,16 @@ export class RunHosting {
 
   get liveRunId(): string | undefined { return this.runs.keys().next().value ?? this.recovering.values().next().value ?? [...this.launching.values()].find(id => id !== undefined); }
   get liveCount(): number { return this.runs.size; }
-  holdWorkflowStarts(held: boolean): boolean {
-    if (held && (this.liveRunId || this.launching.size)) return false;
+  get hasEffectInFlight(): boolean { return this.handover.hasEffectInFlight(this.launching.size, this.runs.values()); }
+  armWorkflowGate(attemptId: string, boundMs: number, onParked?: () => void): boolean { return this.handover.arm(attemptId, boundMs, () => this.launching.size, () => this.runs.values(), h => { this.workflowStartsHeld = h; }, onParked); }
+  disarmWorkflowGate(attemptId?: string): boolean { return this.handover.disarm(attemptId, this.runs.values(), h => { this.workflowStartsHeld = h; }); }
+  releaseForCustodiedMove(attemptId: string): WorkflowReleaseOutcome { return this.handover.releaseAll(attemptId, this.launching.size, this.runs.values()); }
+  holdWorkflowStarts(held: boolean, opts?: { allowLive?: boolean; attemptId?: string }): boolean {
+    if (held && (this.hasEffectInFlight || (!opts?.allowLive && this.liveRunId))) return false;
+    if (held && opts?.allowLive && opts.attemptId !== undefined && !this.handover.canHold(opts.attemptId, this.runs.values())) return false;
     this.workflowStartsHeld = held;
+    if (held && opts?.allowLive) for (const run of this.runs.values()) run.drive?.gateEffects?.(true, opts.attemptId);
+    else if (!held) for (const run of this.runs.values()) run.drive?.gateEffects?.(false);
     return true;
   }
 

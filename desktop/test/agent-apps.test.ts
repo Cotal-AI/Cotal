@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installedMessage, orderedApps, parseApps, refusalDetail, refusalMessage, rowView, signInUrl, suggestedApp, type AgentApp } from "../src/agent-apps-model.ts";
 import { DaemonRefusal } from "../src/model.ts";
+import { PANEL, panelParts } from "./agent-apps-panel.ts";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
@@ -11,7 +12,7 @@ const app = (name: string, state: AgentApp["state"], extra: Partial<AgentApp> = 
 
 test("rows say where each application stands and offer the one next step", () => {
   assert.deepEqual(rowView(app("claude", "signed-in", { version: "2.1.3" }), undefined, "darwin"), { tone: "ready", status: "Signed in · version 2.1.3" });
-  assert.deepEqual(rowView(app("pi", "installed"), undefined, "linux"), { tone: "ready", status: "Installed" });
+  assert.deepEqual(rowView(app("pi", "installed"), undefined, "linux"), { tone: "installed", status: "Installed" });
   assert.deepEqual(rowView(app("claude", "auth-unknown"), undefined, "linux"), {
     tone: "warn", status: "Cotal couldn't check whether you're signed in.", action: { kind: "check-again", label: "Check again" },
   });
@@ -80,6 +81,39 @@ test("a finished install says it is installed, also when the background service 
   assert.equal(installedMessage("Claude Code", { serviceRefresh: { state: "pending", reason: "unconfirmed" } }, true), "Claude Code is signed in. Cotal couldn't confirm that the background service can use it. Choose Check again.");
 });
 
+test("an installed program with no sign-in check reads Installed, not Ready", () => {
+  const view = rowView(app("pi", "installed", { version: "0.9.1" }), undefined, "linux");
+  assert.notEqual(view.tone, "ready");
+  assert.equal(view.status, "Installed · version 0.9.1");
+  assert.equal(view.action, undefined);
+});
+
+test("guard, green before the change: rows with a sign-in check keep their actions", () => {
+  assert.deepEqual(rowView(app("codex", "signed-out"), undefined, "darwin").action, { kind: "sign-in", label: "Sign in", primary: true });
+  assert.deepEqual(rowView(app("claude", "auth-unknown"), undefined, "darwin").action, { kind: "check-again", label: "Check again" });
+  assert.equal(rowView(app("claude", "signed-in"), undefined, "darwin").tone, "ready");
+});
+
+// The official Hermes connector requires uv and the service checks and versions uv; only Cotal's own connector has no
+// package field, so a connector that is merely named or titled Hermes is read as any other row.
+const officialHermes = (state: AgentApp["state"], extra: Partial<AgentApp> = {}): AgentApp =>
+  ({ name: "hermes", title: "Hermes", maker: "Nous Research", state, install: { source: "astral.sh" }, ...extra });
+
+test("the official Hermes row says uv is installed and gives uv's version", () => {
+  const status = rowView(officialHermes("installed", { version: "0.8.4" }), undefined, "linux").status;
+  assert.match(status, /^uv installed/);
+  assert.match(status, /0\.8\.4/);
+});
+
+test("guard, green before the change: the official Hermes row, missing, keeps its source and Install", () => {
+  assert.deepEqual(rowView(officialHermes("missing", { missing: ["uv"] }), undefined, "linux"),
+    { tone: "missing", status: "Not installed · installs uv from astral.sh", action: { kind: "install", label: "Install" } });
+});
+
+test("guard, green before the change: a third-party connector named Hermes reads as any row", () => {
+  assert.equal(rowView(officialHermes("installed", { version: "2.0.0", package: "cotal-connector-hermes-fork" }), undefined, "linux").status, "Installed · version 2.0.0");
+});
+
 // An action leaves one notice about one app. A later successful list can say that what the notice claims is no longer so. These cases
 // drive the real panel class, bundled for a jsdom window, against a stand-in service that answers each request and records it.
 let bundled: Promise<string> | undefined;
@@ -96,7 +130,7 @@ function panelBundle(): Promise<string> {
 
 interface World { listed: AgentApp[]; requests: string[]; service?: { state: "pending"; reason: "unconfirmed" }; release: (() => void)[] }
 /** Requests a case holds until it calls `world.release`, and requests the service refuses. */
-interface Control { hold?: string[]; fail?: string[] }
+interface Control { hold?: string[]; fail?: string[]; installAs?: AgentApp["state"] }
 
 /** The panel over a service that lists `initial` until a case changes `world.listed`. An install of Claude Code ends signed out, as the service reports it. */
 async function openPanel(initial: AgentApp[], service?: World["service"], control: Control = {}) {
@@ -114,17 +148,17 @@ async function openPanel(initial: AgentApp[], service?: World["service"], contro
       if (control.fail?.includes(request.op)) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } };
       const found = world.listed.find(item => item.name === request.name)!;
       const installing = request.op === "agent-app-install";
-      const state = installing ? (request.name === "claude" ? "signed-out" : "installed") : "signed-in";
+      const state = installing ? (control.installAs ?? (request.name === "claude" ? "signed-out" : "installed")) : "signed-in";
       return reply({ app: { ...found, state }, ...(installing && world.service ? { serviceRefresh: world.service } : {}) });
     },
   };
-  const dom = new JSDOM('<main><section id="apps-panel" role="tabpanel"><p id="apps-message"></p><ul id="app-list"></ul></section></main>', { runScripts: "outside-only", url: "http://localhost" });
+  const dom = new JSDOM(PANEL, { runScripts: "outside-only", url: "http://localhost" });
   dom.window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {}, async invoke() { throw new Error("no native call is expected"); } };
   dom.window.eval(`${await panelBundle()};globalThis.agentApps = agentApps;`);
   const panel = new dom.window.agentApps.AgentApps(host);
   const doc = dom.window.document as Document;
-  const list = doc.getElementById("app-list")!, message = doc.getElementById("apps-message")!, refresh = doc.createElement("button");
-  const shown = (): string => { panel.renderPanel(list, message, refresh); return message.textContent ?? ""; };
+  const { list, message, refresh, detail, listParts } = panelParts(doc);
+  const shown = (): string => { panel.renderPanel(list, message, refresh, detail, listParts); return message.textContent ?? ""; };
   await panel.load();
   /** Every progress line the pane shows, in order. */
   const progress = () => [...doc.querySelectorAll("[data-action-progress]")].map(line => line.textContent);
@@ -210,7 +244,8 @@ for (const listed of ["missing", "absent"] as const) {
   }
 }
 
-// The service-pending notice has its own rule: only a refresh that ran clears it. A list that no longer says signed in does not.
+// The service's wait has its own rule: only a refresh that ran clears it. The signed-in claim beside it needs the app to read signed in,
+// so a list that says signed out keeps the wait and drops the claim.
 test("a service-pending notice is kept when the next list says the app is signed out, because a read that ran no pickup cannot clear it", async () => {
   const { dom, panel, world, shown } = await openPanel(apps(["claude", "missing", "Claude Code"]), { state: "pending", reason: "unconfirmed" });
   try {
@@ -219,7 +254,7 @@ test("a service-pending notice is kept when the next list says the app is signed
     assert.equal(shown(), pending);
     world.listed = becomes(world.listed, "claude", "signed-out");
     await panel.load(true);
-    assert.equal(shown(), pending);
+    assert.equal(shown(), "Claude Code is installed. Cotal couldn't confirm that the background service can use it. Choose Check again.");
     assert.deepEqual(world.requests, ["agent-apps", "agent-app-install:claude", "agent-app-sign-in:claude", "agent-apps"]);
   } finally { dom.window.close(); }
 });
@@ -251,7 +286,7 @@ for (const outcome of ["signed-in", "failed"] as const) {
 }
 
 for (const [action, label, op, line] of [
-  ["install", "Install: pi", "agent-app-install", "Installing from pi.example…"],
+  ["install", "Install: pi", "agent-app-install", "Installing pi from pi.example…"],
   ["sign-in", "Sign in: Codex", "agent-app-sign-in", "Sign in to Codex in your browser."],
 ] as const) {
   for (const outcome of ["finished", "failed"] as const) {
@@ -266,4 +301,50 @@ for (const [action, label, op, line] of [
       } finally { await closeAfterRelease(dom, world); }
     });
   }
+}
+
+// Hermes's progress line says what is being installed: uv on the official path, Hermes itself when a package is listed.
+const hermesTargets: [string, Partial<AgentApp>, string][] = [
+  ["the official uv path", { install: { source: "astral.sh" }, missing: ["uv"] }, "Installing uv for Hermes from astral.sh…"],
+  ["a listed package with its own executable", { install: { source: "astral.sh" }, package: "hermes-agent", missing: ["hermes"] }, "Installing Hermes from astral.sh…"],
+];
+for (const [kind, extra, line] of hermesTargets) {
+  test(`Hermes on ${kind}: Install shows the line naming what it installs, once, and sends one install`, async () => {
+    const { dom, world, progress, press } = await openPanel([app("hermes", "missing", { title: "Hermes", ...extra })], undefined, { hold: ["agent-app-install"] });
+    try {
+      press("Install: Hermes"); await settle();
+      assert.deepEqual(progress(), [line], "the progress line names what is being installed");
+      world.release.forEach(release => release()); await settle();
+      assert.equal(world.requests.filter(request => request.startsWith("agent-app-install")).length, 1);
+    } finally { await closeAfterRelease(dom, world); }
+  });
+}
+
+// Guards, green before any Jcode status read exists: the daemon declares no sign-in check for Jcode, so a Jcode row never reads signed out, and nothing offers or
+// starts a sign-in for it. They name the behaviour to keep until a status read and a sign-in flow are both ready.
+const jcodeRow = (state: AgentApp["state"]) => app("jcode", state, { title: "Jcode" });
+
+test("guard, green before the change: a Jcode row with no sign-in check reads Installed and offers no action", () => {
+  const view = rowView(jcodeRow("installed"), undefined, "linux");
+  assert.equal(view.tone, "installed");
+  assert.equal(view.status, "Installed");
+  assert.equal(view.action, undefined);
+});
+
+test("guard, green before the change: a Jcode row that could not be checked offers Check again and never Sign in", () => {
+  const view = rowView(jcodeRow("auth-unknown"), undefined, "linux");
+  assert.deepEqual(view.action, { kind: "check-again", label: "Check again" });
+  assert.notEqual(view.action?.kind, "sign-in");
+});
+
+for (const installedAs of ["installed", "auth-unknown"] as const) {
+  test(`guard, green before the change: Install on Jcode answered ${installedAs} starts no sign-in and shows no Sign in button`, async () => {
+    const { dom, world, shown, press } = await openPanel(apps(["claude", "signed-in", "Claude Code"], ["jcode", "missing", "Jcode"]), undefined, { installAs: installedAs });
+    try {
+      press("Install: Jcode"); await settle();
+      assert.deepEqual(world.requests, ["agent-apps", "agent-app-install:jcode"]);
+      shown();
+      assert.equal(dom.window.document.querySelector('#app-list button[aria-label="Sign in: Jcode"]'), null);
+    } finally { await closeAfterRelease(dom, world); }
+  });
 }

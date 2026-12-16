@@ -53,6 +53,7 @@ import {
   type RunPins,
 } from "@cotal-ai/lang";
 import { assertPlanningVersion, inspectCompiled } from "./inspect-compiled.js";
+import type { SeatEnd } from "./mesh-handler-support.js";
 import { pauseTokens } from "./pause-tokens.js";
 
 /** What the caller decided to override, and therefore what the record has to say they decided. */
@@ -297,7 +298,7 @@ export async function commitMigration(
   seats?: {
     entries: readonly JournalEntry[];
     handler: {
-      discharge(entries: readonly JournalEntry[]): Promise<unknown>;
+      discharge(entries: readonly JournalEntry[], by: SeatEnd): Promise<unknown>;
       endPause(entry: JournalEntry): Promise<unknown>;
     };
   },
@@ -322,7 +323,7 @@ export async function commitMigration(
   const pauses = seats === undefined ? [] : orphanedPauses(seats.entries, report);
   if (seats === undefined && report.orphans.some((o) => o.verdict === "ignored" && o.state === "pending" && PAUSE_KINDS.has(o.kind)))
     throw new Error(`migration of run ${report.run} ignores a pending step that may still hold a pause, and a commit with no journal and no handler cannot end one; nothing was written`);
-  if (release.length > 0) await seats!.handler.discharge(release);
+  if (release.length > 0) await seats!.handler.discharge(release, "migration");
   for (const entry of pauses) await seats!.handler.endPause(entry);
   const content: Omit<RunMigrationSpecValue, "at"> = {
     v: 1,

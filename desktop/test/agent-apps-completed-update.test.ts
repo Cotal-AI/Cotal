@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import type { AgentApp } from "../src/agent-apps-model.ts";
+import { PANEL, panelParts } from "./agent-apps-panel.ts";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 // A finished Codex update shows its result until the next list Cotal accepts; after that the row reads what the list says.
@@ -55,24 +56,24 @@ async function openPanel(initial: AgentApp, updated: AgentApp = codex("signed-ou
       throw new Error(`unexpected request ${request.op}`);
     },
   };
-  const dom = new JSDOM("<main></main>", { runScripts: "outside-only", url: "http://localhost" });
+  const dom = new JSDOM(PANEL, { runScripts: "outside-only", url: "http://localhost" });
   dom.window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {}, async invoke() { throw new Error("no native call is expected"); } };
   dom.window.eval(`${await panelBundle()};globalThis.agentApps = agentApps;`);
   const panel = new dom.window.agentApps.AgentApps(host);
   const doc = dom.window.document as Document;
-  const list = doc.createElement("ul"), message = doc.createElement("p"), refresh = doc.createElement("button");
+  const { list, message, refresh, detail, listParts } = panelParts(doc);
   await panel.load();
   /** The Codex row as a person sees it: its status sentence and the enabled buttons beside it. */
   const view = () => {
-    panel.renderPanel(list, message, refresh);
+    panel.renderPanel(list, message, refresh, detail, listParts);
     const li = list.querySelector('[data-app="codex"]')!;
-    const buttons = [...li.querySelectorAll<HTMLButtonElement>("button")].filter(button => !button.disabled);
+    const buttons = [...li.querySelectorAll<HTMLButtonElement>(".app-action button")].filter(button => !button.disabled);
     return { status: li.querySelector(".app-status")?.textContent ?? "", actions: buttons.map(button => button.textContent) };
   };
   /** Press the row's button with this text, as a person does, and let what it starts finish. */
   const press = async (label: string) => {
     view();
-    const button = [...list.querySelectorAll<HTMLButtonElement>('[data-app="codex"] button')].find(item => item.textContent === label);
+    const button = [...list.querySelectorAll<HTMLButtonElement>('[data-app="codex"] .app-action button')].find(item => item.textContent === label);
     assert.ok(button && !button.disabled, `${label} is offered`);
     button.click();
     for (let i = 0; i < 25; i++) await later();

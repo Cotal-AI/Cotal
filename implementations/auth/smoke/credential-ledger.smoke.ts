@@ -52,8 +52,11 @@ import { checkAgentLinkAdmission } from "./agent-link-admission.cells.js";
 import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
 import { checkManagedParentEdge } from "./managed-parent-edge.cells.js";
 
-let ok = 0, fail = 0;
+// A cell whose subject is not built yet is NOT REACHED: counted apart from passed and failed, and the
+// suite still exits 1 while any remain.
+let ok = 0, fail = 0, unreached = 0;
 const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); } };
+const notReached = (n: string, why: string) => { unreached++; console.log(`  - NOT REACHED: ${n} (${why})`); };
 const rejects = async (n: string, fn: () => Promise<unknown> | unknown, code?: string) => {
   try { await fn(); c(n, false, "no throw"); } catch (e) {
     c(n, code === undefined || (e instanceof EpEnvelopeError && e.code === code), `code ${(e as EpEnvelopeError).code ?? (e as Error).message}`);
@@ -118,7 +121,7 @@ try {
   const reg = await openLifecycleRegistry(nc, SPACE, makeLedgerScannerOverConnection(nc, SPACE));
   const authKv = await new Kvm(nc).open(epAuthBucket(SPACE));
   await checkAgentLinkAuthority(nc, reg, c, rejects);
-  await checkAgentLinkAdmission(nc, c);
+  await checkAgentLinkAdmission(nc, c, notReached);
   await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
 
   console.log("A. activation + the mint protocol (observe → rows → pinned touch → release)");
@@ -554,5 +557,6 @@ try {
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
 
-console.log(fail === 0 ? `\nCREDENTIAL LEDGER SMOKE OK ✅  (${ok} passed, ${fail} failed)` : `\nCREDENTIAL LEDGER SMOKE FAILED ❌  (${ok} passed, ${fail} failed)`);
-process.exit(fail > 0 ? 1 : 0);
+const counts = `${ok} passed, ${fail} failed, ${unreached} not reached`;
+console.log(fail === 0 && unreached === 0 ? `\nCREDENTIAL LEDGER SMOKE OK ✅  (${counts})` : `\nCREDENTIAL LEDGER SMOKE FAILED ❌  (${counts})`);
+process.exit(fail > 0 || unreached > 0 ? 1 : 0);

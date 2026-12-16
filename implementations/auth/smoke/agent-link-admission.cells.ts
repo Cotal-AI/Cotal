@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { Kvm } from "@nats-io/kv";
+import { Kvm, type KV } from "@nats-io/kv";
 import {
-  agentIdentityKey, contractDigest, createEndpointStreams, epAuthBucket, EpEnvelopeError, mintAgentUid, mintLifecycleUid,
+  agentIdentityKey, canonicalJson, contractDigest, createEndpointStreams, epAuthBucket, EpEnvelopeError, mintAgentUid, mintLifecycleUid,
   parseAgentIdentityRecord,
 } from "@cotal-ai/core";
+import { linkCustody } from "../src/agent-link-rows.js";
 import { finalizeAgentMint, stageAgentMint } from "../src/credential-ledger.js";
 import {
   activateLifecycle, beginHeadRetirementWithinBarrier, completeHeadRetirementWithinBarrier, freezeGate, observeGate,
@@ -20,14 +21,16 @@ type Built = {
   commitAgentLinkAtRootMint?: (reg: LifecycleRegistry, run: Run, now: number) => Promise<unknown>;
   readAgentLinkSwitch?: (reg: LifecycleRegistry) => Promise<{ enabled: boolean; revision: number }>;
 };
+/** A subject this build does not have yet: its cell is NOT REACHED, never a counted failure. */
+class NotBuilt extends Error {}
 // Resolved by name so each cell reports its own result before the admission writer exists.
 const built = linkAuthority as unknown as Built;
 const commit = (reg: LifecycleRegistry, run: Run, now: number) => {
-  if (!built.commitAgentLinkAtRootMint) throw new Error("commitAgentLinkAtRootMint is not built");
+  if (!built.commitAgentLinkAtRootMint) throw new NotBuilt("commitAgentLinkAtRootMint");
   return built.commitAgentLinkAtRootMint(reg, run, now);
 };
 const readSwitch = (reg: LifecycleRegistry) => {
-  if (!built.readAgentLinkSwitch) throw new Error("readAgentLinkSwitch is not built");
+  if (!built.readAgentLinkSwitch) throw new NotBuilt("readAgentLinkSwitch");
   return built.readAgentLinkSwitch(reg);
 };
 
@@ -37,6 +40,7 @@ const enc = new TextEncoder();
 export async function checkAgentLinkAdmission(
   nc: NatsConnection,
   check: (name: string, value: boolean, extra?: unknown) => void,
+  notReached: (name: string, why: string) => void,
 ): Promise<void> {
   // Its own space: these cells retire and damage lifecycles that other suites must not scan.
   await createEndpointStreams(await jetstreamManager(nc), new Kvm(nc), "link-admission");
@@ -48,7 +52,10 @@ export async function checkAgentLinkAdmission(
   // An authority refusal prints its code only: its sentence can name credential identifiers.
   const describe = (e: unknown) => e instanceof EpEnvelopeError ? `code ${e.code}` : e instanceof Error ? e.message : String(e);
   const cell = async (name: string, fn: () => Promise<void>) => {
-    try { await fn(); } catch (e) { check(name, false, `threw: ${describe(e)}`); }
+    try { await fn(); } catch (e) {
+      if (e instanceof NotBuilt) notReached(name, "producer not built");
+      else check(name, false, `threw: ${describe(e)}`);
+    }
   };
   // A refusal counts only as an authority envelope with an expected code.
   const refuses = async (name: string, fn: () => Promise<unknown>, codes: string[]) => {
@@ -57,40 +64,41 @@ export async function checkAgentLinkAdmission(
       // Report only that something came back: a returned value can be credential material.
       check(name, false, { returned: value !== undefined });
     } catch (e) {
+      if (e instanceof NotBuilt) throw e;
       check(name, e instanceof EpEnvelopeError && codes.includes(e.code), describe(e));
     }
   };
-  const json = async (key: string) => {
-    const found = await authKv.get(key);
+  const json = async (key: string, kv: KV = authKv) => {
+    const found = await kv.get(key);
     return found?.operation === "PUT" ? { value: JSON.parse(dec.decode(found.value)) as Record<string, unknown>, revision: found.revision } : undefined;
   };
-  const identity = async (agentUid: string) => {
-    const found = await json(agentIdentityKey(agentUid));
+  const identity = async (agentUid: string, kv: KV = authKv) => {
+    const found = await json(agentIdentityKey(agentUid), kv);
     return found && { record: parseAgentIdentityRecord(agentIdentityKey(agentUid), found.value), revision: found.revision };
   };
 
   /** A lifecycle whose exact link journal is reserved and bound, as an admission producer leaves it. */
-  const bound = async (actor: string, agentUid: string, expectedIdentityRevision: number, linkSeq: number) => {
-    const { mapping: { lifecycleUid } } = await activateLifecycle(reg, { owner, actor, managerInstance });
+  const bound = async (actor: string, agentUid: string, expectedIdentityRevision: number, linkSeq: number, at: LifecycleRegistry = reg) => {
+    const { mapping: { lifecycleUid } } = await activateLifecycle(at, { owner, actor, managerInstance });
     const operationId = randomBytes(16).toString("hex");
-    const target = { space: reg.space, agentUid, operationId, owner, actor, lifecycleUid };
+    const target = { space: at.space, agentUid, operationId, owner, actor, lifecycleUid };
     const authorization = {
       kind: "owner" as const, principalRef: "fixture-installation", requestDigest: contractDigest(target),
       proofDigest: contractDigest(["fixture-proof", operationId]),
     };
     const custody = { incarnation: mintLifecycleUid(), custodianId: "fixture-custodian", managerInstance,
       originalDelegation: { kind: "independent" as const } };
-    await linkAuthority.reserveAgentLinkJournal(reg, { ...target, authorization, custody, expectedIdentityRevision, linkSeq });
-    await linkAuthority.bindAgentLinkIncarnation(reg, target, authorization.proofDigest, custody);
+    await linkAuthority.reserveAgentLinkJournal(at, { ...target, authorization, custody, expectedIdentityRevision, linkSeq });
+    await linkAuthority.bindAgentLinkIncarnation(at, target, authorization.proofDigest, custody);
     return { target, run: { owner, actor, lifecycleUid } };
   };
   /** The durable state a crash right after the head stamp leaves: no bearer was signed yet. */
-  const stamped = async (run: Run) => {
+  const stamped = async (run: Run, at: LifecycleRegistry = reg) => {
     const credentialId = mintLifecycleUid();
-    const staged = await stageAgentMint(reg, { lifecycleUid: run.lifecycleUid, credentialId,
+    const staged = await stageAgentMint(at, { lifecycleUid: run.lifecycleUid, credentialId,
       holderPrincipal: `${run.owner}.${run.actor}`, sourceChain: ["root"], exp: now() + 60_000 });
-    await finalizeAgentMint(reg, staged);
-    await setCurrentRootCredential(reg, { ...run, credentialId });
+    await finalizeAgentMint(at, staged);
+    await setCurrentRootCredential(at, { ...run, credentialId });
     return credentialId;
   };
   /** Drive the retirement barrier's own head and gate transitions; `complete` reaches terminal. */
@@ -264,5 +272,46 @@ export async function checkAgentLinkAdmission(
   await cell("an unknown agent link switch shape refuses", async () => {
     await putSwitch({ v: 2, enabled: false });
     await refuses("an unknown agent link switch shape refuses", () => readSwitch(own), ["failed-precondition"]);
+  });
+
+  // Switch on: its own space, so the cells above keep reading a space where it is absent.
+  await createEndpointStreams(await jetstreamManager(nc), new Kvm(nc), "link-enabled");
+  const on = await openLifecycleRegistry(nc, "link-enabled");
+  const onKv = registryStores(on).authKv;
+  await onKv.put("agentlink.enable", enc.encode(JSON.stringify({ v: 1, enabled: true })));
+  const linkRows = async () => {
+    const keys: string[] = [];
+    for await (const key of await onKv.keys()) if ((key.startsWith("agentlink") && key !== "agentlink.enable") || key.startsWith("agentid.")) keys.push(key);
+    return keys.sort();
+  };
+
+  // The custody's managerInstance accepts the opaque reference and "auth-service:<space>" (the access
+  // reviewer's ruling); custodianId and launcherRegistrationId stay opaque references.
+  const custodyOf = (fields: Record<string, unknown>) => ({ incarnation: mintLifecycleUid(), custodianId: "fixture-custodian",
+    managerInstance, originalDelegation: { kind: "independent" }, ...fields });
+  const parses = (fields: Record<string, unknown>) => { try { linkCustody(custodyOf(fields)); return true; } catch { return false; } };
+  await cell("custody parse: auth-service:<space> is accepted as a managerInstance", async () => {
+    check("custody parse: auth-service:<space> is accepted as a managerInstance", parses({ managerInstance: `auth-service:${on.space}` }));
+  });
+  await cell("custody parse: an empty space, a doubled colon and trailing whitespace are refused", async () => {
+    const shapes = { empty: "auth-service:", doubled: `auth-service::${on.space}`, trailing: `auth-service:${on.space} ` };
+    const accepted = Object.entries(shapes).filter(([, value]) => parses({ managerInstance: value })).map(([shape]) => shape);
+    check("custody parse: an empty space, a doubled colon and trailing whitespace are refused", accepted.length === 0, { accepted: accepted.join(",") });
+  });
+  await cell("custody parse: a colon in custodianId or launcherRegistrationId is still refused", async () => {
+    const accepted = [parses({ custodianId: `auth-service:${on.space}` }), parses({ launcherRegistrationId: `auth-service:${on.space}` })];
+    check("custody parse: a colon in custodianId or launcherRegistrationId is still refused", !accepted.includes(true),
+      { custodianId: accepted[0]!, launcherRegistrationId: accepted[1]! });
+  });
+
+  await cell("switch on: an unbound lifecycle mints as before and writes no link rows", async () => {
+    const before = await linkRows();
+    const { mapping: { lifecycleUid } } = await activateLifecycle(on, { owner, actor: "enabledb", managerInstance });
+    const credentialId = await ensureRootCredential(on, { owner, actor: "enabledb", lifecycleUid, managerInstance });
+    const head = await readLifecycleHeadForOperation(on, owner, "enabledb");
+    const after = await linkRows();
+    check("switch on: an unbound lifecycle mints as before and writes no link rows",
+      head?.mapping.currentCredentialId === credentialId && canonicalJson(after) === canonicalJson(before),
+      { stamped: head?.mapping.currentCredentialId === credentialId, linkRows: after.length - before.length });
   });
 }

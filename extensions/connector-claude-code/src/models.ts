@@ -180,7 +180,7 @@ async function askClaude<T>(opts: ModelCatalogOpts, what: string, read: (ask: As
   try {
     const bin = opts.resolvedBinaries?.claude ?? "claude";
     // The spawn.env names a launch gets, so claude answers for the provider a seat reaches.
-    const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow });
+    const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath });
     const answer = await claudeControl({ bin, cwd, env, boundMs: 8_000, what, settings: PROBE_SETTINGS }, read);
     if ("failed" in answer) throw new Error(answer.failed);
     return answer.value;

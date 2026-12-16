@@ -87,7 +87,15 @@ export function assertAccountWritable(name: string): void {
   existingAccount(name);
 }
 
+/** Validate before constructing a header. A header error can include the rejected value. */
+export function checkedToken(value: unknown, refusal: string): string {
+  const token = typeof value === "string" ? value.trim() : "";
+  if (!/^[\x21-\x7e]+$/.test(token)) throw new Error(refusal);
+  return token;
+}
+
 export function saveAccount(account: LinearAccount, token?: string): LinearAccount {
+  if (account.auth !== "token" && account.auth !== "oauth") throw new Error("only file and OAuth accounts can be saved");
   const existing = existingAccount(account.name);
   const tools = allowedTools(account.allowedTools) ?? existing?.allowedTools;
   const saved = { ...account, ...(tools === undefined ? {} : { allowedTools: tools }) };
@@ -95,8 +103,7 @@ export function saveAccount(account: LinearAccount, token?: string): LinearAccou
   mkSecretDir(linearDir());
   if (account.auth === "token") {
     if (token !== undefined) {
-      const trimmed = token.trim();
-      if (!trimmed || /\s/.test(trimmed)) throw new Error("the token must be one non-empty line");
+      const trimmed = checkedToken(token, "the token must be one non-empty line");
       writeSecretFileAtomic(account.tokenFile, `${trimmed}\n`);
     }
     assertPrivateFile(account.tokenFile);
@@ -142,7 +149,5 @@ export function accountMissing(error: unknown): boolean {
 /** Read the bearer fresh each time, so a rotated token file is picked up without a restart. */
 export function readAccountToken(account: Extract<LinearAccount, { auth: "token" }>): string {
   assertPrivateFile(account.tokenFile);
-  const token = readFileSync(account.tokenFile, "utf8").trim();
-  if (!token || /\s/.test(token)) throw new Error(`${account.tokenFile} must hold one non-empty token line`);
-  return token;
+  return checkedToken(readFileSync(account.tokenFile, "utf8"), `${account.tokenFile} must hold one non-empty token line`);
 }

@@ -42,6 +42,7 @@ import {
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { parentGenerationHandler } from "./parent-generation.js";
+import { preservationOf } from "./preservation.js";
 import { managerSetCommand } from "./manager-set-command.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
@@ -53,6 +54,7 @@ import { endpointDeregisterAction } from "./operator-deregister.js";
 import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./launch.js";
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
+import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
 import { drainSeats } from "@cotal-ai/seat";
 import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
 import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
@@ -866,6 +868,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       withAgents = decision.withAgents;
     }
     shuttingDown = true;
+    preservationOf(mgr)?.stopReleasedAdoptionRetry();
     disposeObserver?.();
     let local = false;
     try { local = control?.localWithdrawal?.() === true; }
@@ -1010,7 +1013,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
 function validateMaintenanceArguments(args: ParsedArgs, mode: "reconcile" | "seats"): void {
   presentationOf(args.values);
   if (args.positionals.length) throw new CommandFailure("refused", "USAGE_INVALID", `manager ${mode} takes named options, not additional positional targets`);
-  if (mode === "seats" && !args.values.drain && (args.values.yes !== undefined || args.values["dry-run"] !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "manager seats --yes and --dry-run require --drain");
+  if (mode === "seats") validateSeatsFlags(args);
   for (const key of mode === "reconcile" ? ["endpoint", "instance"] : []) {
     const value = args.values[key];
     if (value !== undefined && (typeof value !== "string" || !value || value.length > 200 || token(value) !== value)) throw new CommandFailure("refused", "USAGE_INVALID", `--${key} needs one full native token; prefixes and normalized replacements are not used`);
@@ -1099,14 +1102,15 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
 /** List local custodian records; drain only through the native creation-identity guards. */
 async function runSeats(args: ParsedArgs): Promise<void> {
   validateMaintenanceArguments(args, "seats");
+  if (args.values["stop-held"] !== undefined) return runStopHeld(args, custodyRoot(), confirmMaintenance);
   const root = custodyRoot(), presentation = presentationOf(args.values), drain = args.values.drain === true;
   const target = { scope: "local-custody-store", root };
-  const view = (result: { entries: Array<{ id: string; name: string | null; state: string; custodianPid: number | null; childPid: number | null }>; preview: boolean; outsideCustody?: readonly string[] }): Report => ({ sections: [
-    { title: result.preview ? "Review local seat drain" : "Retained local seats", blocks: result.entries.length ? [{ kind: "table", columns: [{ key: "name", label: "Agent" }, { key: "state", label: "Observed state" }, { key: "id", label: "Full seat identity" }, { key: "custodian", label: "Custodian PID" }, { key: "child", label: "Child PID" }], rows: result.entries.map((entry) => ({ name: entry.name ?? "not reported", state: { text: entry.state, tone: entry.state === "refused" ? "failed" : entry.state === "childless" ? "waiting" : "label" }, id: entry.id, custodian: entry.custodianPid === null ? "not reported" : String(entry.custodianPid), child: entry.childPid === null ? "not reported" : String(entry.childPid) })) }] : [{ kind: "lines", lines: ["No retained seat records were found in this local store."] }] },
+  const view = (result: { entries: Array<{ id: string; name: string | null; state: string; custodianPid: number | null; childPid: number | null; detail?: string }>; preview: boolean; outsideCustody?: readonly string[] }): Report => ({ sections: [
+    { title: result.preview ? "Review local seat drain" : "Retained local seats", blocks: result.entries.length ? [{ kind: "table", columns: [{ key: "name", label: "Agent" }, { key: "state", label: "Observed state" }, { key: "id", label: "Full seat identity" }, { key: "custodian", label: "Custodian PID" }, { key: "child", label: "Child PID" }, ...(result.entries.some((entry) => entry.detail) ? [{ key: "detail", label: "Held or ended" }] : [])], rows: result.entries.map((entry) => ({ ...(entry.detail ? { detail: entry.detail } : {}), name: entry.name ?? "not reported", state: { text: entry.state, tone: entry.state === "refused" ? "failed" : entry.state === "childless" ? "waiting" : "label" }, id: entry.id, custodian: entry.custodianPid === null ? "not reported" : String(entry.custodianPid), child: entry.childPid === null ? "not reported" : String(entry.childPid) })) }] : [{ kind: "lines", lines: ["No retained seat records were found in this local store."] }] },
     ...(result.outsideCustody?.length ? [{ title: "Seats outside custody", blocks: [{ kind: "lines" as const, lines: [...result.outsideCustody] }] }] : []),
     { blocks: [{ kind: "fields", rows: [["Store", root], ["Scope", "all safely childless records in this store when the native drain runs"], ["Live children", "kept"], ["Native diagnostic bodies", "omitted"]] }, { kind: "lines", lines: ["A custody record is not agent progress or mesh membership. The native drain re-reads creation identities; the review is not a reservation. A refused drain can include an unconfirmed custodian effect."] }] },
   ] });
-  const project = (entries: Awaited<ReturnType<typeof drainSeats>>) => entries.map((entry) => ({ id: entry.id, name: entry.name ?? null, state: entry.state, custodianPid: entry.custodianPid ?? null, childPid: entry.childPid ?? null }));
+  const project = (entries: Awaited<ReturnType<typeof drainSeats>>) => entries.map((entry) => ({ id: entry.id, name: entry.name ?? null, state: entry.state, custodianPid: entry.custodianPid ?? null, childPid: entry.childPid ?? null, ...(entry.state === "held" || entry.state === "ended" ? { instanceId: entry.instanceId, lifecycleUid: entry.lifecycleUid, releasedAt: entry.releasedAt, detail: drain && entry.state === "held" ? `${entry.detail}; --drain skips it` : entry.detail } : {}) }));
   let before: ReturnType<typeof project>;
   try { before = project(await drainSeats(root)); }
   catch (error) {
@@ -1286,6 +1290,7 @@ const managerCommands: Command[] = [
     prepareMeshTarget: false,
     flags: [...maintenanceOutputFlags,
       { name: "drain", type: "boolean", description: "retire safely childless records in this local store; live children stay" },
+      { name: "stop-held", type: "string", description: "end one held seat by its full seat identity; anything that is not a held seat is refused" },
     ],
     validate: (args) => validateMaintenanceArguments(args, "seats"),
     run: runSeats,

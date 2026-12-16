@@ -68,6 +68,7 @@ import {
   replaceDeadOrdinaryResumeListener,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
   releaseMaintenanceLock,
@@ -109,8 +110,9 @@ import {
   stackUpInterrupted,
 } from "./stack-up.js";
 import { handOverStartupNotice, noticeOnInterrupt, releaseStartupNotice } from "../lib/interrupt-notice.js";
-import { claimForegroundHold, foregroundHolder, foregroundStackEnd, foregroundStopLauncher, hangupForegroundStack, releaseForegroundHold } from "../lib/foreground-hold.js";
+import { claimForegroundHold, foregroundHolder, foregroundStopLauncher, hangupForegroundStack, releaseForegroundHold } from "../lib/foreground-hold.js";
 import { settleInterruptedLaunches } from "../lib/service-process.js";
+import { holdAfterStart } from "./up-hold.js";
 import { assertUserStackTransport, preflightUserStack } from "./stack-user-auth.js";
 import { stopForegroundStack } from "./stack-down.js";
 import { acquireStackOperationLock, admittedStackRestore, readStackJournal, type StackJournal } from "../lib/stack-journal.js";
@@ -378,34 +380,7 @@ async function holdStack(root: string, space: string, start?: () => Promise<void
     if (failure) throw failure.error;
     if (requested) return;
   }
-  return new Promise<void>((resolveHold) => {
-    const observed = held ?? (() => { try { return readStackJournal(root)?.journal; } catch { return undefined; } })();
-    let stopping = false;
-    const checkLifetime = () => {
-      if (stopping) return;
-      const code = foregroundStackEnd(root, observed);
-      if (code === undefined) return;
-      stopping = true;
-      process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup);
-      clearInterval(lifetime);
-      process.exitCode = code;
-      resolveHold();
-    }, lifetime = setInterval(checkLifetime, 1000);
-    const stop = (signal: "SIGINT" | "SIGTERM") => {
-      if (stopping) return;
-      stopping = true;
-      process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup);
-      clearInterval(lifetime);
-      void stopForegroundStack(root, signal, false, observed?.space).finally(resolveHold);
-    };
-    const interrupt = () => stop("SIGINT");
-    const terminate = () => stop("SIGTERM");
-    const hangup = () => { checkLifetime(); if (!stopping) hangupForegroundStack(root, space, outsideCmd); };
-    process.on("SIGINT", interrupt); process.on("SIGTERM", terminate); process.on("SIGHUP", hangup);
-    releaseStart();
-    handOverStartupNotice();
-    releaseRestoreNotice?.();
-  });
+  return holdAfterStart(root, space, outsideCmd, held, releaseStart, releaseRestoreNotice);
 }
 
 /** The registered `up` command. When a background run is the main process of a systemd unit, it
@@ -731,6 +706,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
         recoveredRestore = resumeInterruptedRestore(root, journal);
+        parseResumeInventory(journal.cut.attemptId, recoveredRestore.inventory);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))
@@ -750,7 +726,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         const resume = readMaintenanceResumeDocument(root, journal.resume);
         const attemptId = `resume-${randomUUID()}`;
         const launch = resume.launch as { server?: unknown; storeDir?: unknown; maxFileStore?: unknown };
-        const agents = (resume.inventory as { agents?: Array<{ launch?: { runtime?: unknown } }> }).agents ?? [];
+        const agents = parseResumeInventory(journal.cut.attemptId, resume.inventory).agents;
         const runtimes = [...new Set(agents.map((agent) => agent.launch?.runtime).filter((value): value is string => typeof value === "string"))];
         if (runtimes.length > 1) throw new Error(`resume inventory requires multiple runtimes: ${runtimes.join(", ")}`);
         const resumeServer = typeof launch.server === "string" ? launch.server : DEFAULT_SERVER;
@@ -847,6 +823,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         pendingOrdinaryResumes.set(attemptId, pending);
       } else if (journal && (journal.state === "resume-intent" || journal.state === "resume-active" || journal.state === "resume-committed" || journal.state === "resume-degraded")) {
         const resume = readMaintenanceResumeDocument(root, journal.resume);
+        parseResumeInventory(journal.cut.attemptId, resume.inventory);
         const launch = journal.ordinaryResume.launch as {
           server?: unknown; storeDir?: unknown; maxFileStore?: unknown; runtime?: unknown; detached?: unknown;
           serverName?: unknown; serverNonce?: unknown;

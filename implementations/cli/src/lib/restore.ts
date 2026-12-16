@@ -52,6 +52,7 @@ import {
   restoreReplacedNewerCut,
   restoreRolledBackRuns,
   storeAccounts,
+  parseResumeInventory,
   readMaintenanceResumeDocument,
   recordEarlierReleaseDegradedLabelSeal,
   recordLabelSealOwed,
@@ -136,7 +137,8 @@ export interface PreparedRestore {
   selection: "full" | "registry";
   /** The streams this attempt restored from the artifact. */
   restoredStreams: readonly string[];
-  inventory: JsonValue;
+  /** The resume document's inventory as read, handed to the Manager, which parses it again. */
+  inventory: unknown;
   serverName: string;
   serverNonce: string;
   /** True only when reconstructed from durable commit/repair state after coordinator loss. */
@@ -986,7 +988,7 @@ export function restoreLaunch(root: string, flags: RestoreFlags, journal: Mainte
   const source = preservedSourceState(root, journal.source);
   const targetPath = resolve(flags["store-dir"] ?? (controller || source.state === "missing" || linksTo(defaultStore, journal.source.path) ? journal.source.path : defaultStore));
   const resume = readMaintenanceResumeDocument(root, journal.resume);
-  const agents = (resume.inventory as { agents?: Array<{ launch?: { runtime?: unknown } }> }).agents ?? [];
+  const agents = parseResumeInventory(journal.cut.attemptId, resume.inventory).agents;
   const runtimes = [...new Set(agents.map((agent) => agent.launch?.runtime).filter((value): value is string => typeof value === "string"))];
   if (runtimes.length > 1) throw new Error(`resume inventory requires multiple runtimes: ${runtimes.join(", ")}`);
   const launch = resume.launch as { server?: unknown; maxFileStore?: unknown } | undefined;

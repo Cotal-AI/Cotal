@@ -251,6 +251,8 @@ cleanup already ran.
 
 ## Restore receipts
 
+![Terminal output of cotal backup restore and cotal backup cleanup-fallback --dry-run showing the restored stack summary and the preview plan for retiring the old store](../assets/backup-restore-dry-run.webp)
+
 On the retained launcher, `up --restore <dir> --json` refuses before staging a restore. Its `target` names the project root and the preserved space, even when you omit `--space`. If `up --restore` refuses `--json` or `--plain`, repeat the restore from the same working directory without that output flag. Keep the artifact, store and other options unchanged. A fresh project has no preserved cut to restore.
 
 `backup restore <dir>` is the canonical restore. It runs the same guarded restore as

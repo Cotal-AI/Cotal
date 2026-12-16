@@ -29,8 +29,10 @@ export async function disposeInProcess(hooks: { dispose?: () => Promise<void> } 
  *  and no real HTTP server behind it — only the fake server the smoke itself runs. `session.hook`,
  *  `tool.hook` and `permission.hook` each just record `(name, cb)`; `tool.transform` calls the
  *  handler with an editor whose `add` records every tool definition; `event.subscribe` returns an
- *  async generator the test feeds one event at a time with `feed()`, ended with `end()`. */
+ *  async generator the test feeds one event at a time with `feed()`, ended with `end()`. The real
+ *  context also carries the location it was made for; a smoke that needs it passes one. */
 export interface FakeOpenCode2Context extends OpenCode2Context {
+  location?: { directory: string; workspaceID?: string };
   sessionHooks: Map<string, (e: never) => void | Promise<void>>;
   toolHooks: Map<string, (e: never) => void | Promise<void>>;
   permissionHooks: Map<string, (e: never) => void | Promise<void>>;
@@ -39,7 +41,7 @@ export interface FakeOpenCode2Context extends OpenCode2Context {
   end(): void;
 }
 
-export function fakeOpenCode2Context(): FakeOpenCode2Context {
+export function fakeOpenCode2Context(location?: { directory: string; workspaceID?: string }): FakeOpenCode2Context {
   const sessionHooks = new Map<string, (e: never) => void | Promise<void>>();
   const toolHooks = new Map<string, (e: never) => void | Promise<void>>();
   const permissionHooks = new Map<string, (e: never) => void | Promise<void>>();
@@ -61,6 +63,7 @@ export function fakeOpenCode2Context(): FakeOpenCode2Context {
   }
 
   return {
+    ...(location ? { location } : {}),
     sessionHooks,
     toolHooks,
     permissionHooks,

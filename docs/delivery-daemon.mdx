@@ -20,6 +20,37 @@ Other deployments can provide the same guarantee with a different backstop, subj
 
 The daemon separates the work of retaining messages, checking access, and recording membership.
 
+```mermaid
+flowchart LR
+  accTitle: Delivery daemon Plane-3 durable backstop pipeline
+  accDescr: A channel post travels over live NATS and CHAT JetStream into the delivery daemon fan-out writer, the agent-unreadable INBOX store, ACL and cursor re-checks in the trusted reader, and the recipient's bind-only DLV durable.
+
+  Pub["Sender<br/>(chat.&lt;owner&gt;.&lt;actor&gt;.&lt;ch&gt;)"]
+  Live["Plane 1: Live NATS<br/>(at-most-once if online)"]
+  Chat["Plane 2: CHAT_&lt;space&gt;<br/>(JetStream log)"]
+
+  subgraph daemon["Delivery Daemon (single-flight lease: cotal_delivery_&lt;space&gt;)"]
+    direction LR
+    Fan["1. Fan-out writer<br/>(durable members and<br/>authorized @mentions)"]
+    Inbox["INBOX_&lt;space&gt; (dinbox.&gt;)<br/>mixed store, agent unreadable"]
+    Reader["2. Trusted reader<br/>(re-checks current read ACL<br/>and join/leave cursor interval)"]
+    AuthKV["3. Membership and ACL registry"]
+    Fan --> Inbox
+    Inbox --> Reader
+    AuthKV -. "current ACL and<br/>membership cursors" .-> Reader
+  end
+
+  Dlv["DLV_&lt;space&gt;<br/>(dlv.&lt;owner&gt;.&lt;actor&gt;.&lt;uid&gt;<br/>2h Nats-Msg-Id dedup)"]
+  Recv["Recipient agent<br/>(bind-only dlv_* consumer<br/>and native JetStream ack)"]
+
+  Pub --> Live
+  Live -. "fast path" .-> Recv
+  Pub --> Chat
+  Chat --> Fan
+  Reader -- "re-authorized copy" --> Dlv
+  Dlv -- "at-least-once backstop" --> Recv
+```
+
 - The fan-out writer copies each `durable` channel post into the private store of each eligible
   member. On a `live` channel, it also retains a copy for each mentioned peer whose read ACL covers
   the channel. That peer need not be joined when the mention arrives. Routing a copy does not

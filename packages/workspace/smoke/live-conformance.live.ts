@@ -243,7 +243,10 @@ const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harn
 process.exit(failed ? 1 : 0);
 
 /** Use the sandbox's ordinary observer grant, which is not the owner caller. */
-async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string, command: "native-controls" | "model-choices" = "native-controls"): Promise<boolean> {
+async function nativeObserverRefused(
+  seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string,
+  command: "native-controls" | "model-choices" = "native-controls", privateText?: string,
+): Promise<boolean> {
   const target = await resolveTargetOrThrow({ space, server });
   if (!target.auth) return false;
   const identity = newIdentity();
@@ -259,7 +262,10 @@ async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "li
   const watch = (async () => {
     for await (const status of nc.status()) {
       if (status.type === "error" && status.error instanceof PermissionViolationError &&
-          status.error.operation === "publish" && status.error.subject === subject) { denied = true; break; }
+          status.error.operation === "publish" && status.error.subject === subject) {
+        denied = privateText === undefined || !status.error.message.includes(privateText);
+        break;
+      }
     }
   })();
   try {

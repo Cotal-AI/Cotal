@@ -66,6 +66,9 @@
  * Approved machine service still registering: --hosting-only --account-only --account-registering.
  * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
  * optionally with --manager-identity-repair or --manager-identity-first-crash.
+ * Hosted record without an instance beside a surviving identity: --hosting-only --account-only
+ * --account-hosted --unbound-cleanup. A red reproduction; a setup that does not hold is NOT REACHED and exits 1.
+ * The same record through one local sign-out: --unbound-signout=<local-only-no-id|local-no-id|local-only-with-id|local-with-id>.
  * Service identity loss after registration: --status-only --service-identity-recovery.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
@@ -109,7 +112,7 @@ import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
-import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, cpSync, mkdtempSync, chmodSync, mkdirSync, openSync, rmSync, existsSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -118,7 +121,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
-import { peerCredentials } from "@cotal-ai/seat";
+import { lockExclusiveNb, peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { readSvcRecordLeader } from "../../packages/core/src/endpoint-service.js";
@@ -145,7 +148,7 @@ import { holdUpdateRequests, observeAcrossActivation, probeVerifiedClient, readM
 import { cachedDaemonStatus } from "../daemon/client.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { processBirth } from "../daemon/lifetime.js";
-import { managerCleanupFile, writeManagerCleanup } from "../daemon/manager-cleanup.js";
+import { managerCleanupFile, STALE_MANAGER_CLEANUP, writeManagerCleanup } from "../daemon/manager-cleanup.js";
 import { recordedManagerInvocation } from "../daemon/manager-unit.js";
 import { writeManagerWithdrawal } from "../daemon/manager-withdrawal.js";
 import { daemonManagerRoot } from "../daemon/manager-root.js";
@@ -296,7 +299,7 @@ await assert.rejects(assertHostedGenerationEmpty(175, "test-space", "test-manage
   });
   console.log("  ✓ an exited hosted child does not refuse generation preparation");
 }
-let pass = 0, fail = 0;
+let pass = 0, fail = 0, unreached = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }
 };
@@ -716,7 +719,15 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   }
   res.writeHead(401); res.end("{}");
 };
-const idp = privateTls ? createHttpsServer(privateTls, idpRequest) : createHttpServer(idpRequest);
+/** A request whose client went away while the handler waited, as when a held deregistration's caller is killed, ends quietly.
+ *  Any other failure is rethrown and still stops the suite. */
+const abortedQuietly = (handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => (req: IncomingMessage, res: ServerResponse): void => {
+  handler(req, res).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ECONNRESET" && req.destroyed) return;
+    throw error;
+  });
+};
+const idp = privateTls ? createHttpsServer(privateTls, abortedQuietly(idpRequest)) : createHttpServer(abortedQuietly(idpRequest));
 if (privateTls) idp.on("connection", (socket: Socket) => {
   if (!hostedEdgeUp) { socket.destroy(); return; }
   hostedSockets.add(socket);
@@ -3937,6 +3948,291 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--unbound-cleanup") || process.argv.some(arg => arg.startsWith("--unbound-signout="))) {
+            // A hosted record written without an instance beside an identity of an earlier life. Each chain: a
+            // bound Manager, a first Remove, a start that ends before the Manager binds, then the second Remove or
+            // Repair. Words and counts only; no id, path or token is printed.
+            const cleanupPath = managerCleanupFile(home, ON);
+            const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
+            const identityFile = () => { const name = readdirSync(identityDir).find(file => /^remote-manager\..+\.json$/.test(file)); return name === undefined ? undefined : join(identityDir, name); };
+            const identityAside = join(root, "unbound-identity-aside");
+            const personaFolder = join(daemonManagerRoot(ON, home), ".cotal", "agents");
+            const managerRow = async () => (await observed()).managers?.find((row: any) => row.space === ON);
+            const recordWord = () => !existsSync(cleanupPath) ? "absent" : JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId === undefined ? "unbound" : "bound";
+            const recordPhase = () => existsSync(cleanupPath) ? JSON.parse(readFileSync(cleanupPath, "utf8")).phase : "absent";
+            const word = (present: boolean) => present ? "present" : "absent";
+            const refusalFileWord = () => word(existsSync(join(home, "daemon", spaceSegment(ON), "manager-refusal.json")));
+            const notReached = (cells: string[], why: string) => { for (const cell of cells) { unreached++; console.log(`  - NOT REACHED: ${cell} (setup: ${why})`); } };
+            const removeSpace = async () => resultOf(await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON }));
+            const startSpace = async () => ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
+            const bridge = async (request: object) => {
+              const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
+              let stdout = "";
+              proc.stdout.on("data", bytes => { stdout += String(bytes); });
+              proc.stderr.resume();
+              proc.stdin.end(JSON.stringify(request) + "\n");
+              await new Promise(resolve => proc.once("close", resolve));
+              return JSON.parse(stdout.trim().split("\n").at(-1)!);
+            };
+            // The three inputs a start can end on after its record is written and before a Manager binds it.
+            const holdAdmission = () => { const fd = openSync(join(paths.state, "service-admission.lock"), fsConstants.O_RDWR | fsConstants.O_CREAT, 0o600); if (!lockExclusiveNb(fd)) { closeSync(fd); return undefined; } return () => closeSync(fd); };
+            const holdRoot = () => { rmSync(personaFolder, { recursive: true, force: true }); writeFileSync(personaFolder, "not a folder", { mode: 0o600 }); return () => rmSync(personaFolder, { force: true }); };
+            let routeSaved: MeshEntry | undefined;
+            const holdRoute = () => {
+              const entry = findMesh(ON);
+              if (!entry?.userAuth?.endpoints?.url) return undefined;
+              routeSaved = entry;
+              recordMesh({ ...entry, userAuth: { ...entry.userAuth, endpoints: { ...entry.userAuth.endpoints, url: `${entry.userAuth.endpoints.url.replace(/\/$/, "")}/moved` } } });
+              return () => { recordMesh(routeSaved!); };
+            };
+            type Input = "admission" | "root" | "route";
+            const holders: Record<Input, () => (() => void) | undefined> = { admission: holdAdmission, root: holdRoot, route: holdRoute };
+            const bind = async () => {
+              // A start with no input held: the Manager binds the record and answers. The unbound record is left as it is by this start.
+              await startSpace();
+              for (let i = 0; i < 120; i++) { const row = await managerRow(); if (row?.state === "answering" && recordWord() === "bound") return true; await sleep(500); }
+              return false;
+            };
+            const restartDaemon = async () => { await killAndAwaitExit(child, "SIGTERM"); child = await startDaemon(); };
+            /** One chain up to the gated start. `aside` sets the identity file apart for the second life; `restart` restarts the daemon after the first Remove. */
+            const chain = async (label: string, input: Input, opts: { aside: boolean; restart: boolean }): Promise<{ release: () => void } | undefined> => {
+              const cells = [label];
+              if (recordWord() !== "bound" || (await managerRow())?.state !== "answering") { notReached(cells, "bound before"); return undefined; }
+              const first = await removeSpace();
+              if (first.state !== "disconnected" || existsSync(cleanupPath)) { notReached(cells, "first Remove disconnected"); return undefined; }
+              let aside: string | undefined;
+              if (opts.aside) { aside = identityFile(); if (aside === undefined) { notReached(cells, "identity present"); return undefined; } renameSync(aside, identityAside); }
+              if (opts.restart) await restartDaemon();
+              const release = holders[input]();
+              if (release === undefined) { notReached(cells, "input held"); return undefined; }
+              await startSpace();
+              const row = await managerRow();
+              // The route input holds only while the registration still names the changed address.
+              if (input === "route" && findMesh(ON)?.userAuth?.endpoints?.url === routeSaved?.userAuth?.endpoints?.url) { release(); notReached(cells, "input still held"); return undefined; }
+              if (recordWord() !== "unbound" || row?.state === "answering") { release(); notReached(cells, recordWord() !== "unbound" ? "record unbound after start" : "no Manager answering"); return undefined; }
+              console.log(`  setup: input ${input}; identity ${opts.aside ? "set aside" : "present"}; daemon ${opts.restart ? "restarted" : "kept"}; record unbound; no Manager answering; refusal file ${refusalFileWord()}`);
+              return { release: () => { release(); if (aside !== undefined && existsSync(identityAside)) renameSync(identityAside, aside); } };
+            };
+            /** Return to a bound, answering Manager after a chain. A miss is printed and fails the suite. */
+            const reset = async (release: () => void) => {
+              release();
+              if (!(await bind())) { unreached++; console.log("  - NOT REACHED: every later chain (setup: reset restored no bound Manager)"); return false; }
+              return true;
+            };
+            const secondRemove = async (label: string, input: Input, opts: { aside: boolean; restart: boolean }) => {
+              const held = await chain(label, input, opts);
+              if (held === undefined) return false;
+              const startedAt = Date.now();
+              const requestsBefore = deregisterRequests;
+              const reply = await removeSpace();
+              const requests = deregisterRequests - requestsBefore;
+              const seconds = Math.round((Date.now() - startedAt) / 1000);
+              const row = await managerRow();
+              const refused = reply.state === "unavailable" && reply.message === STALE_MANAGER_CLEANUP;
+              console.log(`  ${label}: state ${reply.state}; message equals the sentence: ${refused ? "yes" : "no"}; code ${reply.code === undefined ? "absent" : "present"}; remedy ${reply.remedy === undefined ? "absent" : "present"}; record ${recordWord()}; record phase ${recordPhase()}; row hostingIntent ${row?.hostingIntent}; row registrationCleanup ${row?.registrationCleanup ?? "absent"}; deregistrations ${requests}; seconds ${seconds}`);
+              // With no identity to consult, a Remove has nothing to ask the space about.
+              const control = opts.aside && opts.restart;
+              // A registration whose address changed after the route was pinned is refused before any request:
+              // the original authority is kept and no other is used. The record keeps its instance, pending.
+              const routeKept = input === "route" && !control;
+              const passed = routeKept
+                ? reply.state === "unavailable" && !refused && recordWord() === "bound" && recordPhase() === "pending" && requests === 0
+                : reply.state === "disconnected" && row?.registrationCleanup === undefined && (!control || requests === 0);
+              check(label, passed, { state: reply.state, messageEqualsSentence: refused, record: recordWord(), phase: recordPhase(), requests });
+              return reset(held.release);
+            };
+            const repairCell = async (label: string, input: Input) => {
+              const held = await chain(label, input, { aside: false, restart: false });
+              if (held === undefined) return false;
+              const removalBefore = deregisterRequests;
+              const removal = await removeSpace();
+              const removalRequests = deregisterRequests - removalBefore;
+              const plan = await bridge({ op: "repair-plan", space: ON });
+              const steps = plan.result?.steps ?? [];
+              const offered = steps.some((item: { step: string }) => item.step === "stale-registration");
+              let applied = "not applied";
+              let repairRequests = 0;
+              if (offered) {
+                const repairBefore = deregisterRequests;
+                const result = (await bridge({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["remove-old-registration"] })).result ?? {};
+                const done = (result.steps ?? []).find((item: { step: string }) => item.step === "stale-registration");
+                repairRequests = deregisterRequests - repairBefore;
+                applied = `changed equals "Nothing needed to change.": ${done?.changed === "Nothing needed to change." ? "yes" : "no"}; failed ${done?.failed === undefined ? "absent" : "present"}; repaired ${result.repaired === true}; remaining ${(result.remaining ?? []).length}; waiting ${result.waiting === true}`;
+              }
+              console.log(`  ${label}: Remove state ${removal.state}; message equals the sentence: ${removal.message === STALE_MANAGER_CLEANUP ? "yes" : "no"}; Remove deregistrations ${removalRequests}; step offered: ${offered ? "yes" : "no"}; ${applied}; Repair deregistrations ${repairRequests}; record ${recordWord()}; record phase ${recordPhase()}`);
+              // On the route exit the Remove is refused before any request, so this cell grades safety only:
+              // the record keeps its instance, pending, and neither the Remove nor the Repair sent a request.
+              const passed = input === "route"
+                ? recordWord() === "bound" && recordPhase() === "pending" && removalRequests === 0 && repairRequests === 0
+                : removal.state === "disconnected" && !offered;
+              check(label, passed, { state: removal.state, offered, record: recordWord(), phase: recordPhase(), removalRequests, repairRequests });
+              return reset(held.release);
+            };
+            const refusalFilePath = join(home, "daemon", spaceSegment(ON), "manager-refusal.json");
+            /** An unbound record, the identity file set aside, no live entry and a saved refusal that names a minted instance.
+             *  `carryOn` when a setup word did not hold, with whether the suite may go on. */
+            const savedRefusalState = async (label: string): Promise<{ held: { release: () => void } } | { carryOn: boolean }> => {
+              const held = await chain(label, "admission", { aside: true, restart: true });
+              if (held === undefined) return { carryOn: false };
+              const saved = { space: ON, state: "refused", restarts: 0, instanceId: mintLifecycleUid(), reason: "fixture saved refusal", lastRefusal: "fixture saved refusal" };
+              writeFileSync(refusalFilePath, JSON.stringify(saved), { mode: 0o600 });
+              await restartDaemon();
+              const row = await managerRow();
+              if (row?.instanceId !== saved.instanceId || recordWord() !== "unbound" || identityFile() !== undefined) {
+                notReached([label], row?.instanceId !== saved.instanceId ? "saved refusal names an instance" : recordWord() !== "unbound" ? "record unbound after start" : "identity set aside");
+                return { carryOn: await reset(held.release) };
+              }
+              return { held };
+            };
+            const signoutMode = process.argv.find(arg => arg.startsWith("--unbound-signout="))?.slice("--unbound-signout=".length);
+            if (signoutMode !== undefined) {
+              // One sign-out per process: a completed sign-out clears the session, the catalog and the registrations.
+              const modes: Record<string, { local: boolean; withId: boolean }> = {
+                "local-only-no-id": { local: false, withId: false }, "local-no-id": { local: true, withId: false },
+                "local-only-with-id": { local: false, withId: true }, "local-with-id": { local: true, withId: true },
+              };
+              const mode = modes[signoutMode];
+              const label = `S ${signoutMode}`;
+              if (mode === undefined) { notReached([label], "known mode"); return; }
+              if (!await bind()) { notReached([label], "bound before"); return; }
+              if (!mode.withId) {
+                // The input stays held: the record must still be unbound when the sign-out runs. The process ends after it.
+                const state = await savedRefusalState(label);
+                if ("carryOn" in state) return;
+              }
+              if (loadIdpSession(home, idpUrl) === undefined) { notReached([label], "sign-in held"); return; }
+              // The instance a notice must not name (no id: the saved refusal's) or may name (with an id: the Manager's own).
+              const instance: string | undefined = mode.withId ? (await managerRow())?.instanceId : JSON.parse(readFileSync(refusalFilePath, "utf8")).instanceId;
+              // The local-only request is refused while the local files read cleanly, so a damaged file is placed first.
+              const damage = join(home, "meshes", "unbound-signout-damaged.json");
+              if (!mode.local) writeFileSync(damage, "{damaged", { mode: 0o600 });
+              const requestsBefore = deregisterRequests;
+              let reply: Frame;
+              try { reply = await ask(paths.socket, { op: "logout", idp: idpUrl, stopAgents: true, ...(mode.local ? { local: true } : { localOnly: true }) }, 100_000); }
+              finally { if (!mode.local) rmSync(damage, { force: true }); }
+              const result = resultOf(reply);
+              const skipped: string[] = Array.isArray(result.skippedServices) ? result.skippedServices : [];
+              const entries = skipped.filter(line => line.startsWith(`${ON}:`));
+              console.log(`  ${label}: sign-out ok ${reply.ok === true}; space disconnected ${Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.includes(ON) ? "yes" : "no"}; entries for the space ${entries.length}; an entry says the registration may stay ${entries.some(line => /registration[^.]*(may stay|stays)/.test(line)) ? "yes" : "no"}; an entry names an instance ${instance !== undefined && entries.some(line => line.includes(instance)) ? "yes" : "no"}; deregistrations ${deregisterRequests - requestsBefore}`);
+              if (reply.ok !== true) { notReached([label], "logout accepted"); return; }
+              if (!(Array.isArray(result.disconnectedSpaces) && result.disconnectedSpaces.includes(ON))) { notReached([label], "space selected"); return; }
+              const says = entries.some(line => /registration[^.]*(may stay|stays)/.test(line));
+              const names = instance !== undefined && entries.some(line => line.includes(instance));
+              // With no id: one entry that says the registration may stay and names no instance. With an id: the local path's entry names
+              // the Manager's instance; the local-only path's sentence names none, so it is pinned by its existence.
+              const passed = !mode.withId ? says && !names : mode.local ? says && names : true;
+              check(label, entries.length === 1 && passed, { entries: entries.length, says, names });
+              return;
+            }
+            // UB0: the lifecycle of a clean Remove, as words. The record is graded; the identity and the row are printed.
+            const before = { record: recordWord(), identity: word(identityFile() !== undefined), row: word((await managerRow())?.instanceId !== undefined), refusal: refusalFileWord() };
+            const managerPid = (await managerRow())?.pid;
+            const firstRequestsBefore = deregisterRequests;
+            const firstRemove = await removeSpace();
+            const firstRequests = deregisterRequests - firstRequestsBefore;
+            const managerGone = typeof managerPid === "number" && (() => { try { process.kill(managerPid, 0); return false; } catch { return true; } })();
+            const after = { record: recordWord(), identity: word(identityFile() !== undefined), row: word((await managerRow())?.instanceId !== undefined), refusal: refusalFileWord() };
+            console.log(`  UB0 before: record ${before.record}, identity ${before.identity}, row instance ${before.row}, refusal file ${before.refusal}; after: record ${after.record}, identity ${after.identity}, row instance ${after.row}, refusal file ${after.refusal}`);
+            console.log(`  UB0 first Remove: deregistrations ${firstRequests}; Manager process gone after the reply: ${managerGone ? "yes" : "no"}`);
+            check("UB0 a clean Remove deletes the cleanup record, sends one request and ends the Manager process", firstRemove.state === "disconnected" && after.record === "absent" && firstRequests === 1 && managerGone, { state: firstRemove.state, record: after.record, requests: firstRequests, gone: managerGone });
+            let ok = (await bind());
+            if (!ok) { unreached++; console.log("  - NOT REACHED: every chain (setup: reset restored no bound Manager)"); }
+            const run = async (step: () => Promise<boolean>) => { if (ok) ok = await step(); };
+            await run(() => secondRemove("UB1 admission, identity present, daemon kept: second Remove", "admission", { aside: false, restart: false }));
+            await run(() => repairCell("UB5 admission, identity present, daemon kept: Repair", "admission"));
+            await run(() => secondRemove("UB2 admission, identity present, daemon restarted: second Remove", "admission", { aside: false, restart: true }));
+            await run(() => secondRemove("UB3 admission, identity set aside, daemon kept: second Remove", "admission", { aside: true, restart: false }));
+            await run(() => secondRemove("UB4 admission, identity set aside, daemon restarted: second Remove (control)", "admission", { aside: true, restart: true }));
+            await run(() => secondRemove("UB6 root, identity present, daemon kept: second Remove", "root", { aside: false, restart: false }));
+            await run(() => secondRemove("UB7 root, identity set aside, daemon restarted: second Remove (control)", "root", { aside: true, restart: true }));
+            await run(() => repairCell("UB8 root, identity present, daemon kept: Repair", "root"));
+            await run(() => secondRemove("UB9 route, identity present, daemon kept: second Remove", "route", { aside: false, restart: false }));
+            await run(() => secondRemove("UB10 route, identity set aside, daemon restarted: second Remove (control)", "route", { aside: true, restart: true }));
+            await run(() => repairCell("UB11 route, identity present, daemon kept: Repair", "route"));
+            // UB12: a record that carries a claim different from the identity still refuses, and sends nothing.
+            const differingClaim = async (label: string) => {
+              const file = identityFile();
+              if (recordWord() !== "bound" || (await managerRow())?.state !== "answering") { notReached([label], "bound before"); return false; }
+              if (file === undefined) { notReached([label], "identity present"); return false; }
+              const original = readFileSync(file), recordBytes = readFileSync(cleanupPath);
+              writeFileSync(file, JSON.stringify({ ...JSON.parse(original.toString("utf8")), instanceId: mintLifecycleUid() }), { mode: 0o600 });
+              const requestsBefore = deregisterRequests;
+              let reply: Record<string, any>;
+              try { reply = await removeSpace(); } finally { writeFileSync(file, original, { mode: 0o600 }); }
+              const requests = deregisterRequests - requestsBefore;
+              const unchanged = readFileSync(cleanupPath).equals(recordBytes);
+              console.log(`  ${label}: state ${reply.state}; message equals the sentence: ${reply.message === STALE_MANAGER_CLEANUP ? "yes" : "no"}; deregistrations ${requests}; record unchanged: ${unchanged ? "yes" : "no"}`);
+              check(label, reply.state === "unavailable" && reply.message === STALE_MANAGER_CLEANUP && requests === 0 && unchanged, { state: reply.state, requests, unchanged });
+              return reset(() => {});
+            };
+            await run(() => differingClaim("UB12 a record with a different claim: Remove"));
+            // UB15 to UB17: the saved refusal is not a source of an instance. The record has no instance, the identity file is
+            // set aside and no live entry exists, so the only instance left to read is the one the refusal file names.
+            const savedRefusalOnly = async (label: string, removes = 1, statusBetween = false) => {
+              const state = await savedRefusalState(label);
+              if ("carryOn" in state) return state.carryOn;
+              const { held } = state;
+              const requestsBefore = deregisterRequests;
+              const replies: Record<string, any>[] = [];
+              for (let i = 1; i <= removes; i++) {
+                if (i > 1 && statusBetween) {
+                  const between = await managerRow();
+                  console.log(`  ${label}: status read: state ${between?.state}; row instance ${word(between?.instanceId !== undefined)}; record ${recordWord()}`);
+                }
+                const reply = await removeSpace();
+                replies.push(reply);
+                console.log(`  ${label}: Remove ${i}: state ${reply.state}; message equals the sentence: ${reply.message === STALE_MANAGER_CLEANUP ? "yes" : "no"}; says the remote record may remain: ${/remote record may remain/.test(String(reply.message)) ? "yes" : "no"}; says a registration was removed: ${/registration[^.]*removed/i.test(String(reply.message)) ? "yes" : "no"}; record ${recordWord()}; record phase ${recordPhase()}; deregistrations so far ${deregisterRequests - requestsBefore}`);
+              }
+              const requests = deregisterRequests - requestsBefore;
+              // One answer for one stored state: every Remove disconnects without asking the space, as the controls do,
+              // and does not claim a registration was removed. The record stays unbound and nothing is sent.
+              const answered = replies.every(reply => reply.state === "disconnected" && /remote record may remain/.test(String(reply.message)) && !/registration[^.]*removed/i.test(String(reply.message)));
+              check(label, answered && recordWord() === "unbound" && requests === 0, { states: replies.map(reply => reply.state), record: recordWord(), requests });
+              rmSync(refusalFilePath, { force: true });
+              return reset(held.release);
+            };
+            await run(() => savedRefusalOnly("UB15 a saved refusal that names an instance, identity set aside, no live entry: Remove"));
+            await run(() => savedRefusalOnly("UB16 the same state, a second Remove in a row: Remove, Remove", 2));
+            await run(() => savedRefusalOnly("UB17 the same state with a status read between: Remove, status, Remove", 2, true));
+            // UB13 and UB14 end on an unknown record, which a later start refuses, so nothing follows them.
+            const UNCONFIRMED = "Manager registration removal is unconfirmed; no automatic request was repeated";
+            /** Undefined when the chain's setup did not hold; otherwise whether the held request reached the space. */
+            const killAfterSave = async (label: string): Promise<boolean | undefined> => {
+              const held = await chain(label, "admission", { aside: false, restart: false });
+              if (held === undefined) return undefined;
+              let release!: () => void;
+              holdRemoval = new Promise<void>(resolve => { release = resolve; });
+              const requestsBefore = deregisterRequests;
+              let settled = false;
+              const removal = removeSpace().catch(() => undefined).finally(() => { settled = true; });
+              for (let i = 0; i < 80 && deregisterRequests === requestsBefore && !settled; i++) await sleep(250);
+              const reached = deregisterRequests > requestsBefore;
+              const duringHold = { record: recordWord(), phase: recordPhase() };
+              if (reached) await killAndAwaitExit(child, "SIGKILL");
+              holdRemoval = undefined; release();
+              await removal;
+              held.release();
+              const afterRelease = deregisterRequests;
+              if (reached) { child = await startDaemon(); await sleep(3000); }
+              let row = await managerRow();
+              for (let i = 0; i < 20 && reached && row?.registrationCleanup !== "unknown"; i++) { await sleep(250); row = await managerRow(); }
+              const after = { record: recordWord(), phase: recordPhase() };
+              const repeated = deregisterRequests - afterRelease;
+              const shown = `${row?.state}${row?.registrationCleanup === undefined ? "" : `, ${row.registrationCleanup}`}`;
+              console.log(`  ${label}: request reached the space: ${reached ? "yes" : "no"}; while held: record ${duringHold.record}, phase ${duringHold.phase}; after restart: record ${after.record}, phase ${after.phase}; row ${shown}; deregistrations after the restart ${repeated}`);
+              check(label, reached && duringHold.record === "bound" && after.record === "bound" && after.phase === "unknown" && row?.state === "refused" && row?.registrationCleanup === "unknown" && repeated === 0, { reached, duringHold, after, repeated });
+              return reached;
+            };
+            const afterKill = ok ? await killAfterSave("UB13 kill after the save, request held: the record and the row after a restart") : undefined;
+            if (afterKill !== undefined) {
+              const requestsBefore = deregisterRequests;
+              const reply: Record<string, any> = await removeSpace().catch(() => ({ state: "threw" }));
+              const requests = deregisterRequests - requestsBefore;
+              console.log(`  UB14 second Remove after an unknown outcome: state ${reply.state}; message equals the unconfirmed sentence: ${reply.message === UNCONFIRMED ? "yes" : "no"}; message equals the stale sentence: ${reply.message === STALE_MANAGER_CLEANUP ? "yes" : "no"}; record phase ${recordPhase()}; deregistrations ${requests}`);
+              check("UB14 a second Remove after an unknown outcome is refused as unconfirmed and sends nothing", reply.state === "unavailable" && reply.message === UNCONFIRMED && requests === 0 && recordPhase() === "unknown", { state: reply.state, requests, phase: recordPhase() });
+            }
+            return;
+          }
           if (process.argv.includes("--manager-identity-recovery")) {
             const cleanupPath = managerCleanupFile(home, ON);
             const cleanupBytes = readFileSync(cleanupPath);
@@ -8752,5 +9048,5 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
   }
 }
 
-console.log(`\nDAEMON SERVICE CONNECT SMOKE ${fail === 0 ? "OK" : "FAILED"}  (${pass} passed, ${fail} failed)`);
-process.exit(fail === 0 ? 0 : 1);
+console.log(`\nDAEMON SERVICE CONNECT SMOKE ${fail === 0 && unreached === 0 ? "OK" : "FAILED"}  (${pass} passed, ${fail} failed${unreached ? `, ${unreached} not reached` : ""})`);
+process.exit(fail === 0 && unreached === 0 ? 0 : 1);

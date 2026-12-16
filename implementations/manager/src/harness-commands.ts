@@ -38,7 +38,7 @@ export async function listHarnessCommands(
   }
   let catalog;
   try {
-    catalog = await connector.commands.list({ cwd, resolvedBinaries: harness.binaries, envAllow });
+    catalog = await connector.commands.list({ cwd, resolvedBinaries: harness.binaries, resolvedPath: harness.path, envAllow });
   } catch (e) {
     throw new EpEnvelopeError("unavailable", `${agent} did not list its commands: ${rejectionText(e)}`, undefined, "not-executed");
   }

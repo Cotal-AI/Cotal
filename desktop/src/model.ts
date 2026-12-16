@@ -638,7 +638,7 @@ export function refusalView(code: string, applications: readonly string[] = []):
     // Repair was refused because an update is handing the service over: nothing is broken and nothing was changed.
     case "HANDOVER_PENDING": return { title: "Cotal is being updated", description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.", action: "refresh", label: "Check again" };
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
-    case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
+    case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "Start it to manage agents on this computer.", action: "start", label: "Start service" };
     case "TASK_REGISTRATION_REFUSED": return { title: "The background service couldn't be set up again", description: "Its scheduled task is missing and Windows refused to add it back, so the service can't start. Nothing else was changed. If this keeps happening, something on this PC is stopping Cotal from adding scheduled tasks.", action: "start", label: "Try again" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
     case "TRANSIENT_LOCATION": return { title: "Move Cotal to Applications", description: `${TEMPORARY_COPY} Move it to Applications to set it up. Its background service was not registered.`, action: "move", label: "Move to Applications" };
@@ -662,6 +662,9 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SOCKET_IN_USE": return repair("The background service could not start", SERVICE_START_SOCKET_IN_USE);
     case "SERVICE_RECORD_UNREADABLE": return repair("The background service record couldn't be read", "Repair checks the existing service and restores its record if Cotal can verify it.");
     case "ANOTHER_INSTALLATION": return repair("Another copy of Cotal runs the background service", "Repair can move it to this app. Your spaces and sign-in stay as they are.");
+    case "AGENT_APPS_OLDER_SERVICE": return repair("Cotal can’t manage agent apps with this background service", "Repair checks the service and shows you what you can change.");
+    case "AGENT_APPS_VERSION_CONFLICT": return repair("The app and background service are different versions", "Repair checks the service and shows you what you can change.");
+    case "APP_OWNER_UNCONFIRMED": return repair("Cotal couldn’t check which copy runs the background service", "Repair checks the service and shows you what you can change.");
     // A service started by hand or by a container has no unit Cotal can stop, so no button here can fix it.
     case "RUNNING_WITHOUT_UNIT": return { title: "A background service is already running", description: "Cotal did not set it up, so this app can't use it or stop it. Restarting this computer stops it.", action: "none", label: "" };
     case "MANAGER_UNAVAILABLE": return repair("The agent host for this space stopped", "Repair checks it and starts it again if it can.");

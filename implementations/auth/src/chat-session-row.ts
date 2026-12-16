@@ -30,6 +30,7 @@ import {
   writeSecretFile,
   writeSecretFileCreateOnly,
 } from "@cotal-ai/core";
+import { grantReadFailure } from "./grant-unreadable.js";
 
 const CHAT_SESSIONS_DIR = "chat-sessions";
 const CHAT_ROW_VER = 1;
@@ -282,7 +283,7 @@ export function chatSessionAliasPresent(dir: string, owner: string, actor: strin
     return true;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw e;
+    throw grantReadFailure(e);
   }
 }
 

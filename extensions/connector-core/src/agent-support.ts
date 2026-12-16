@@ -2,6 +2,7 @@ import { hostname } from "node:os";
 import {
   AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type Presence,
 } from "@cotal-ai/core";
+import { isLocalServer } from "./agent-channels.js";
 import { eventPlaneArmed, type AgentConfig } from "./config.js";
 import type { CommandDispatcher } from "./agent-commands.js";
 import type { AgentNaming } from "./agent-naming.js";
@@ -112,6 +113,16 @@ export const ENDPOINT_ERROR_LOG_WINDOW_MS = 30_000;
  *  cannot grow the map. */
 export const MAX_ENDPOINT_NOTICES = 16;
 
+
+/** What a mesh call says when the link is down: the concrete connection failure when there is one,
+ *  otherwise the one remedy that fits where the broker is. */
+export function notConnectedText(servers: string, issue: string | undefined): string {
+  if (issue) return `not connected to the mesh at ${servers}: ${issue}`;
+  const remedy = isLocalServer(servers)
+    ? "is it running? (`cotal up`)"
+    : "it did not become reachable — check that the mesh is up and that this machine can reach it.";
+  return `not connected to the mesh at ${servers} — ${remedy}`;
+}
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));

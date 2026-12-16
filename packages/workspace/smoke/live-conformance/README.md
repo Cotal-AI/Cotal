@@ -55,7 +55,7 @@ cannot show it, with the reason).
 11. With `reasoningEvents`, reasoning is published.
 12. Tool arguments and results arrive on the payload rail.
 13. `sent` reads back the turn and the command from a second connection (revision 8).
-14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
+14. `steer` joins the running turn, and stale and idle steers are refused (revision 9). When a seat answers `unavailable` with a pending `steer-state` detail, the cell watches `sent` and `sent-item` without sending a second steer and reports `no-evidence` with `NOT REACHED` if it does not settle in time.
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
 16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and MCP writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
 17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
@@ -67,14 +67,15 @@ cannot show it, with the reason).
 23. Stock pi refuses native task reads. A structured Claude Code owner sees two numbered background commands with opaque IDs and Stop offers. The selected run stops and its same-key read-back confirms it. The sibling remains live, and a stale stop is refused. No command text appears in the view.
 24. pi refuses a native read pinned to another runtime. A fresh saved session offers no write, a rename request does not bind an action key, and the journals stay unchanged.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
+29. Replaying a `steer` with the same key returns the same id and current state with no second delivery.
 
 OpenCode uses the same native cell numbers:
 
-16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. On 2.4.3 only Tasks advertises an action. An open mesh or an unqualified binary refuses discovery.
-17. The owner's native session read redacts the native title, and the restricted observer cannot call the read. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
-18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
+16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. MCP and Sessions are writable on qualified builds; Tasks is writable on 2.4.3. An open mesh or an unqualified binary refuses discovery.
+17. The owner reads one current session row with a single-line native title of up to 120 code points. A restricted observer is denied without seeing the title. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
+18. OpenCode reads the connection state of connected and failed MCP servers. The owner disconnects the failed fixture and reads back its disabled state.
 19. OpenCode pages its plugins and skills with stable, distinct row IDs.
-20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
+20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. The owner renames the disposable seat and a write on the old revision is refused.
 21. On 2.4.3 the owner can run Compact with no arguments. The empty session reports no change, the seeded session confirms the delayed native summary in `sent-item`, and the next turn replies. The stock 2.0.20 command list omits Compact.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
 23. OpenCode 2.4.3 offers Stop for a real background command. The action confirms the exact process exit on its original key, retires the offer, and refuses a stale stop. A direct subagent stays read-only and settles or disappears. The goal keeps its ID when paused and advances the owner counter when cleared. Tasks returns no command text, prompts or output. OpenCode 2.0.20 refuses Tasks.
@@ -105,9 +106,9 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
-16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
+16. The catalog lists `mcp`, `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
 17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
-18. Jcode refuses native MCP reads.
+18. The seat's own Cotal MCP server reads connected over stdio with its tools, no path or relay token, and MCP writes are refused.
 19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
 20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
 21. On a qualified Jcode release, the managed seat can have a point from its readiness turn. Two fixture turns add two paged points and preserve earlier ids. The view carries no text, file data or actions, and the reads start no inference. Other releases refuse the view.

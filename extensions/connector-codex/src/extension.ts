@@ -37,9 +37,12 @@ const CODEX_ENV_KEYS = ["OPENAI_API_KEY", "CODEX_HOME"] as const;
 
 /** Discovery env for `listModels`: the operator's own codex (their CODEX_HOME/auth), with the
  *  mesh identity scrubbed so a catalog probe can never look like a managed session. */
-function discoveryEnv(): NodeJS.ProcessEnv {
+function discoveryEnv(path?: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
+  // The PATH Codex was found on, under the name this process already uses for it, when the Manager names one.
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path");
+  if (path !== undefined && pathKey !== undefined) env[pathKey] = path;
   return env;
 }
 
@@ -77,7 +80,7 @@ function codexBin(resolved: Readonly<Record<string, string>> | undefined): strin
  *  `codex models` subcommand). Times out rather than hanging the manager's selector UI. */
 async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   const bin = codexBin(opts.resolvedBinaries);
-  const result = ((await askAppServer({ bin, env: discoveryEnv(), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
+  const result = ((await askAppServer({ bin, env: discoveryEnv(opts.resolvedPath), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
   const models = (result.data ?? []).filter((m) => !m.hidden && (m.model || m.id)).map(codexModelInfo);
   return { source: "codex app-server model/list", models };
 }
@@ -132,7 +135,7 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   const home = mkdtempSync(join(tmpdir(), "cotal-codex-skills-"));
   try {
     const params = { cwds: [opts.cwd], forceReload: true };
-    const env = { ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow }), CODEX_HOME: home };
+    const env = { ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath }), CODEX_HOME: home };
     const r = (await askAppServer({ bin: codexBin(opts.resolvedBinaries), env, cwd: opts.cwd, method: "skills/list", params, boundMs: 10_000 })) as { data?: { skills?: CodexSkill[] }[] } | undefined;
     if (!Array.isArray(r?.data)) throw new Error("skills/list answered with no data list");
     return { supported: true, commands: codexSkillEntries(r.data.flatMap((entry) => entry.skills ?? [])) };

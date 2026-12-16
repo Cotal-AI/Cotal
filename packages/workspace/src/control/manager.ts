@@ -201,7 +201,7 @@ async function askManagerEp(
     // multi-manager space addresses the intended manager, never whichever wins the class anycast.
     const followsGoal = (GOAL_BEARING_COMMANDS as readonly string[]).includes(mapped.command);
     const resolveCommands = [...new Set([mapped.command, ...(mapped.targeted ? ["inspect"] : []), ...(followsGoal ? ["goal-result"] : [])])];
-    const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
+    const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.minEpoch !== undefined ? { minEpoch: pin.minEpoch } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
     if (mapped.command === "prepare-preservation" && args) {
@@ -258,7 +258,7 @@ async function askManagerEp(
     const id = randomUUID();
     intent = { requestId: id, ...(followsGoal ? { requestedGoalId: id } : {}) };
     if (pin?.journal) await pin.journal.beforeSubmit(intent);
-    const invokeOpts = { ...(target ? { target } : {}), deadlineMs: timeoutMs ?? 10_000, id, ...(pin?.signal ? { signal: pin.signal } : {}) };
+    const invokeOpts = { ...(target ? { target } : {}), deadlineMs: timeoutMs ?? 10_000, id, ...(pin?.minEpoch !== undefined ? { minEpoch: pin.minEpoch } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) };
     const submit = async (signal?: AbortSignal) => {
       const answer = await invokeRepairingSplit(nc, space, service, mapped.command, sendArgs, { ...invokeOpts, ...(signal ? { signal } : {}) });
       const data = answer.reply.data as { goalId?: unknown; fingerprint?: unknown; name?: unknown; owner?: unknown; actor?: unknown; uid?: unknown } | undefined;
@@ -377,6 +377,8 @@ export function describeUnanswered(reply: ManagerReply): boolean {
  *  to type a flag it does not have. Absence of a pin therefore never means "not passed". */
 export interface ManagerPin {
   instanceId?: string;
+  /** Minimum manager epoch accepted for describe and invoke replies on this pinned instance. */
+  minEpoch?: number;
   /** The seat row that selected this manager before minting its caller instrument: a live presence
    *  row, or the row the pinned manager listed. It skips the presence lookup by name. The manager's
    *  own `inspect` still finds the seat by `name`, which must be the manager's exact name for it, and

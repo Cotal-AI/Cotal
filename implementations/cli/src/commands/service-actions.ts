@@ -13,13 +13,14 @@ import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
 import { installSystemdService } from "../lib/service-systemd-install.js";
 import { uninstallSystemdService } from "../lib/service-systemd-uninstall.js";
 import { controlSystemdService } from "../lib/service-systemd-control.js";
+import { recoverableReseed } from "../lib/service-systemd-reseed.js";
 import { reserveStoppedServiceInstance } from "../lib/service-stopped-allocation.js";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { seedWriterKind } from "../seed/paths.js";
-import { serviceInstallIntentFor, serviceInstallIntentProjection } from "../lib/service-install-intent.js";
-import { serviceUninstallIntentFor, serviceUninstallIntentProjection } from "../lib/service-uninstall-intent.js";
-import { serviceUnitActionFor } from "../lib/service-unit-action.js";
+import { serviceInstallIntentFor, serviceInstallIntentProjection, serviceInstallIntents } from "../lib/service-install-intent.js";
+import { serviceUninstallIntentFor, serviceUninstallIntentProjection, serviceUninstallIntents } from "../lib/service-uninstall-intent.js";
+import { serviceUnitActionFor, serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { followServiceJournal, readServiceJournal } from "../lib/service-journal.js";
 import { followServiceLog } from "./service-log-follow.js";
 import { canPrompt } from "./meshes-wizard.js";
@@ -257,7 +258,12 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   const scope = { space, name, ...(resolved && resolved.requested !== name ? { requested: resolved.requested } : {}) };
   const selected = values["new-instance"] ? undefined : selectServiceInstance(rows, scope, id, mode === "start" || mode === "stop" || mode === "install" || mode === "status" || mode === "logs");
   const target = { ...scope, instanceId: selected?.name ?? null };
-  if (["start", "stop", "restart"].includes(mode)) assertNoServiceUnitAttempts(space, name);
+  // A reseed this CLI may finish is the start's own work. It passes this gate only when it is the one retained attempt
+  // naming the definition; any other attempt still refuses here.
+  const recovering = mode === "start" && selected !== undefined && recoverableReseed(space, selected.name, definition) !== undefined &&
+    ![...serviceInstallIntents(space), ...serviceUninstallIntents(space)].some(row => row.record.value.definition === name) &&
+    serviceUnitActionStore(space).list().every(row => row.record.value.definition !== name || row.name === selected.name);
+  if (["start", "stop", "restart"].includes(mode) && !recovering) assertNoServiceUnitAttempts(space, name);
   // The owned unit entry runs only a direct process, so an adapter definition's install refuses
   // before anything is allocated.
   if (mode === "install" && definition.record.value.launch.type === "adapter") {

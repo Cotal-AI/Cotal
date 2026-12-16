@@ -1,4 +1,3 @@
-import type { ExecutionConnector } from "./execution-connector.js";
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
 import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type OnceStopper, type TurnAcceptance } from "./turn-relay.js";
 import { createHash } from "node:crypto";
@@ -7,16 +6,7 @@ import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
 import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
-import {
-  createRuntime,
-  isCustodialRuntime,
-  materializeSeatRuntime,
-  requireRuntimeAdopt,
-  type AgentHandle,
-  type ExecutionRuntime,
-  type Runtime,
-  type RuntimeMode,
-} from "./runtime/index.js";
+import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 export type { ManagedAgent, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
@@ -1296,7 +1286,7 @@ export class Manager {
           // An in-process seat cannot be detached from the process that is exiting, and a released
           // seat that already exited cannot come back, so the default stop stops and deprovisions
           // both as `withAgents` does instead of orphaning their footprints.
-          const detached = this.preservationComponent.releaseManagedAgents();
+          const detached = await this.preservationComponent.releaseManagedAgents();
           releaseFailures = detached.failures;
           await this.teardownManagedAgents(detached.stop);
         }
@@ -1722,9 +1712,7 @@ export class Manager {
     return this.sessionRecovery.readManagedSessionState(a);
   }
 
-  protected retainedSessionId(entry: ManagerResumeAgent, connector: ExecutionConnector): string | undefined {
-    return this.sessionRecovery.retainedSessionId(entry, connector);
-  }
+  protected retainedSessionId(...args: Parameters<SessionRecovery["retainedSessionId"]>): ReturnType<SessionRecovery["retainedSessionId"]> { return this.sessionRecovery.retainedSessionId(...args); }
 
   protected forkProvenance(a: ManagedAgent): ForkProvenance | undefined {
     return this.sessionRecovery.forkProvenance(a);
@@ -1917,10 +1905,16 @@ export class Manager {
 
   hostedSeatCount(): number { return this.statusAndModelsComponent.hostedSeatCount(); }
   hostedRunId(): string | undefined { return this.runHosting?.liveRunId; }
-  holdWorkflowStarts(held: boolean): boolean { return this.runHosting?.holdWorkflowStarts(held) ?? true; }
+  hostedWorkflowEffectInFlight(): boolean { return this.runHosting?.hasEffectInFlight ?? false; }
+  armWorkflowGate(attemptId: string, boundMs: number, onParked?: () => void): boolean { return this.runHosting?.armWorkflowGate(attemptId, boundMs, onParked) ?? true; }
+  disarmWorkflowGate(attemptId?: string): boolean { return this.runHosting?.disarmWorkflowGate(attemptId) ?? true; }
+  releaseWorkflowsForMove(attemptId: string) { return this.runHosting?.releaseForCustodiedMove(attemptId) ?? ("ok" as const); }
+  releaseCustodiedSeats() { return this.preservationComponent.releaseCustodiedSeats(); }
+  reclaimReleasedSeats() { return this.preservationComponent.adoptReleasedSeats(); }
+  holdWorkflowStarts(held: boolean, opts?: { allowLive?: boolean; attemptId?: string }): boolean { return this.runHosting?.holdWorkflowStarts(held, opts) ?? true; }
 
-  async holdServiceAdmission(held: boolean): Promise<boolean> {
-    if (held && (this.leaseStopping || this.maintenanceState !== "active" || this.resumeRequired || !this.holdWorkflowStarts(true))) return false;
+  async holdServiceAdmission(held: boolean, attemptId?: string): Promise<boolean> {
+    if (held && (this.leaseStopping || this.maintenanceState !== "active" || this.resumeRequired || !this.holdWorkflowStarts(true, { allowLive: true, attemptId }))) return false;
     this.serviceAdmissionHeld = held;
     if (held) await this.awaitLifecycleDrain();
     else this.holdWorkflowStarts(false);

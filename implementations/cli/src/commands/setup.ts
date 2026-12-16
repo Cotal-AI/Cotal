@@ -77,6 +77,7 @@ import { onInstanceId } from "../lib/control.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, projectRootKind, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
 import { mkdirPrivate } from "../lib/private-directory.js";
+import { refreshDeferral, type RefreshDeferral } from "./refresh-deferral.js";
 
 const ONBOARD_VERSION = "2";
 
@@ -1283,10 +1284,9 @@ async function reconcileOtherConnectorSkills(
   }
 }
 
-/** Explicit update reports completed refreshes and throws after the pass. Migration stops at the first failure. */
-export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<string[]> {
-  const lines: string[] = [];
-  const failures: string[] = [];
+/** Update reports refreshes and throws after the pass; migration stops at the first failure; a deferral is returned. */
+export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
+  const lines: string[] = [], failures: string[] = [], deferred: RefreshDeferral[] = [];
   const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
   for (const name of names) {
     const connectorSkew = nonReleaseCoreSkew({ kind: "connector", name });
@@ -1305,6 +1305,8 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     try {
       detail = await refresh.run(input);
     } catch (error) {
+      const deferral = refreshDeferral(error);
+      if (deferral) { deferred.push({ connector: connector.name, ...deferral }); continue; }
       if (selfUpdate && error instanceof Error && error.name === "ForeignConnectorRegistrationError") {
         // The explicit refresh reports the skip once, even when seed migration also runs this pass.
         if (report) console.error(`Skipped ${connector.name} integration refresh: ${error.message}`);
@@ -1320,7 +1322,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     else lines.push(line);
   }
   if (failures.length > 0) throw new Error(failures.join("\n"));
-  return lines;
+  return { lines, deferred };
 }
 
 /**

@@ -17,7 +17,7 @@ import { isManagerCommitResult, isManagerFinalizeResult, movedFolderRefusal, pre
 import { authorityFingerprint } from "../src/lib/maintenance-files.js";
 import { assertEndpointUnreachable } from "../src/lib/endpoint-cut.js";
 import { consumerConfigFromCheckpoint, createSpaceAuth, dmStream, eventPayloadStream, rotateSystemAccount, spaceBackupInventory, taskStream } from "@cotal-ai/core";
-import { acquireMaintenanceLock, authDir, beginMaintenanceCut, claimMaintenanceReady, completeMaintenanceCut, ensureStoreIdentity, isCommandFailure, readMaintenanceJournal, recordMaintenanceClaimResources, recordPreparedSpace, recordPreservationManagerCommit, releaseMaintenanceLock, saveSpaceAuth, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, beginMaintenanceCut, claimMaintenanceReady, completeMaintenanceCut, ensureStoreIdentity, isCommandFailure, readMaintenanceJournal, recordMaintenanceClaimResources, recordPreparedSpace, recordPreservationManagerCommit, releaseMaintenanceLock, saveSpaceAuth, writeMaintenanceResumeDocument, type JsonValue } from "@cotal-ai/workspace";
 import { DeliverPolicy, type ConsumerInfo } from "@nats-io/jetstream";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -289,6 +289,53 @@ async function checkUnreadableRestore(root: string, directory: string, file: str
   } finally {
     chmodSync(path, 0o600);
   }
+}
+
+/** A restore of a cut whose resume document the CLI refuses is refused before it stages, claims or starts anything.
+ *  Brokers are counted where the restore itself records them: every isolated broker writes its run files under the
+ *  root's attempts directory, and a claim lists its broker owners in the journal. The artifact here would be refused
+ *  later on its own manifest, so only the refusal's identity tells this check from that one. */
+async function checkRefusedRestore(base: string, directory: string, cut: { name: string; inventory: JsonValue }, message: string): Promise<void> {
+  const root = join(base, `${cut.name}-root`), store = join(root, ".cotal", "nats"), attemptId = `preserve-${cut.name}`;
+  mkdirSync(store, { recursive: true });
+  const lock = acquireMaintenanceLock(root);
+  try {
+    const resume = writeMaintenanceResumeDocument(lock, { version: 1, inventory: cut.inventory, launch: { runtime: "pty" } });
+    beginMaintenanceCut(lock, { attemptId, space: "demo", mode: "open", sourcePath: store, resume, launch: { server: "nats://127.0.0.1:43248" } });
+    const managerCommit = { operation: "commitPreservation" as const, attemptId, state: "preserved" as const };
+    recordPreservationManagerCommit(lock, managerCommit);
+    completeMaintenanceCut(lock, { attemptId, observedAt: new Date().toISOString(), managerCommit, stopped: { manager: true, broker: true, localProcesses: true }, listener: { endpoint: "nats://127.0.0.1:43248", unreachable: true } });
+  } finally { releaseMaintenanceLock(lock); }
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const attempts = join(root, ".cotal", "maintenance", "attempts");
+  const before = readFileSync(journalPath);
+  let refusal: unknown;
+  try { await prepareRestore(realpathSync(root), { restore: realpathSync(directory) }); } catch (error) { refusal = error; }
+  const journal = readMaintenanceJournal(root);
+  const claimOwners = journal && "claim" in journal ? (journal.claim as { owners?: readonly unknown[] }).owners?.length ?? 0 : 0;
+  const runFiles = existsSync(attempts) ? readdirSync(attempts).length : 0;
+  assert.ok(isCommandFailure(refusal) && refusal.code === "LIFECYCLE_BLOCKED" && refusal.message === message
+    && refusal.remedy === "Restore the exact resume document before using this maintenance cut.",
+    `a restore of the ${cut.name} cut is refused by name: ${isCommandFailure(refusal) ? `${refusal.code} ${refusal.message}` : String(refusal)}`);
+  assert.deepEqual(readFileSync(journalPath), before, `the refused ${cut.name} restore leaves the journal unchanged`);
+  assert.equal(journal?.state, "ready", `the refused ${cut.name} restore leaves the cut ready`);
+  assert.equal(runFiles, 0, `the refused ${cut.name} restore staged nothing and started no isolated broker`);
+  assert.equal(claimOwners, 0, `the refused ${cut.name} restore recorded no broker owner`);
+  assert.ok(existsSync(store) && statSync(store).isDirectory(), `the refused ${cut.name} restore left the preserved store at its path`);
+}
+
+/** A retained agent with no lifecycle uid, in an inventory shaped as the Manager writes it. */
+async function checkUnidentifiedRestore(base: string, directory: string): Promise<void> {
+  const root = join(base, "unidentified-root");
+  const entry = { space: "demo", name: "seat-a", identity: { mode: "open", id: "seat_a" }, launch: { connector: "none", runtime: "pty", cwd: join(root, "seat"), source: { kind: "persona", ref: "seat-ref", configPath: join(root, "seat.json"), configSha256: "a".repeat(64) }, allowSubscribe: [] }, dependencies: [], spawner: "smoke", startedAt: new Date().toISOString() };
+  await checkRefusedRestore(base, directory, { name: "unidentified", inventory: { version: "cotal-manager-resume/v2", space: "demo", createdAt: new Date().toISOString(), agents: [entry] } },
+    `Retained agent "seat-a" has no recorded identity, so it cannot be resumed. No retained agent was started.`);
+}
+
+/** An inventory no Manager writes: it names no version. */
+async function checkUnreadableInventoryRestore(base: string, directory: string): Promise<void> {
+  await checkRefusedRestore(base, directory, { name: "unversioned", inventory: { agents: [] } },
+    "The resume document kept with this maintenance cut does not hold a readable agent inventory, so its retained agents cannot be resumed. No retained agent was started.");
 }
 
 async function checkDeniedRestoreFolder(root: string, directory: string): Promise<void> {
@@ -912,7 +959,8 @@ try {
     mkdirSync(cleanStore, { recursive: true });
     const lock = acquireMaintenanceLock(cleanRoot);
     try {
-      const resume = writeMaintenanceResumeDocument(lock, { version: 1, inventory: { agents: [] }, launch: { runtime: "pty" } });
+      const inventory = { version: "cotal-manager-resume/v2", space: "clean", createdAt: new Date().toISOString(), agents: [] };
+      const resume = writeMaintenanceResumeDocument(lock, { version: 1, inventory, launch: { runtime: "pty" } });
       beginMaintenanceCut(lock, { attemptId: "preserve-clean", space: "clean", mode: "open", sourcePath: cleanStore, resume, launch: { server } });
       const managerCommit = { operation: "commitPreservation" as const, attemptId: "preserve-clean", state: "preserved" as const };
       recordPreservationManagerCommit(lock, managerCommit);
@@ -926,11 +974,13 @@ try {
             && / or resume with bare .*up`; once the root holds no maintenance state and its mesh is stopped, run .*clean (store|all) --force` again$/.test(error.remedy ?? ""),
         `clean ${target} on a preserved cut names the step status shows for it`);
       assert.ok(existsSync(cleanStore) && readMaintenanceJournal(cleanRoot)?.state === "ready", "the refused clean removed nothing and kept the cut");
+      await checkUnidentifiedRestore(root, destination);
       if (process.geteuid && process.geteuid() !== 0) {
         await checkUnreadableRestore(realpathSync(cleanRoot), realpathSync(destination), snapshot.path);
         await checkUnreadableManifest(realpathSync(cleanRoot), realpathSync(destination));
         await checkDeniedRestoreFolder(realpathSync(cleanRoot), realpathSync(destination));
       }
+      await checkUnreadableInventoryRestore(root, destination);
       checkLinkedInterruptedBackup(cleanRoot);
     } finally { process.chdir(previousCwd); }
   }

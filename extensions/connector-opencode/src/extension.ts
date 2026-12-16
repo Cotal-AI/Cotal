@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
 import { approvedForkLaunch } from "./approved-fork2.js";
-import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
+import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
@@ -30,9 +30,9 @@ const CATALOG_MODELS_TIMEOUT_MS = 10_000;
 
 /** The environment OpenCode runs with: a launch, the command catalog and the model listing all take this
  *  one, so a model is listed only when a seat would hold the key it needs. It carries none of the names a
- *  launch sets for the seat itself. */
-function seatProviderEnv(envAllow: readonly string[] | undefined): Record<string, string> {
-  return withoutSeatOwnEnv(launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow }));
+ *  launch sets for the seat itself. A read runs with the PATH OpenCode was found on when the Manager names it. */
+function seatProviderEnv(envAllow: readonly string[] | undefined, path?: string): Record<string, string> {
+  return withoutSeatOwnEnv(launchEnv({ providerKeys: MODEL_PROVIDER_KEYS, envAllow, path }));
 }
 
 function execErrorMessage(e: unknown): string {
@@ -87,7 +87,7 @@ function parseModels(stdout: string): ModelInfo[] {
 }
 
 async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
-  const env = seatProviderEnv(opts.envAllow);
+  const env = seatProviderEnv(opts.envAllow, opts.resolvedPath);
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
   // PATH change cannot pick a different file.
   const bin = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode";
@@ -125,6 +125,7 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
 export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
+  setup: { kind: "connector-setup", name: "opencode" },
   supportsFreshStart: true,
   // Exact-session sleep continuation: the plugin reopens the recorded session
   // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
@@ -151,7 +152,7 @@ export const opencodeConnector: Connector = {
   supportsTurnRelay: true,
   listModels: listOpenCodeModels,
   // Seats of both lines run both, and both lines list them before launch (command-catalog.ts).
-  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow)) },
+  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow, o.resolvedPath)) },
   // DECLARING THIS IS WHAT MAKES `--events` REACHABLE. Both the CLI and the manager refuse an armed
   // launch whose connector does not implement it, before anything is provisioned, rather than mint a
   // grant nothing will ever publish to. A connector that emits and does not say so here is refused
@@ -169,10 +170,12 @@ export const opencodeConnector: Connector = {
   // The mappers publish reasoning as REASONING_* when the launch material asks (agui-map.ts, agui-map2.ts).
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
-  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
-  // The operator's saved sessions, read through their running OpenCode service and forked through
-  // the same approved path as a live source (saved-sessions2.ts). A raw session id is still refused.
-  sessions: { list: listOpenCodeSavedSessions, capture: captureOpenCodeSavedSession },
+  ...(process.platform === "linux" && { supportsResume: true, supportsSnapshotFork: true as const }),
+  // The operator's saved sessions are read through their running OpenCode service and forked
+  // through the same snapshot path as a live source.
+  sessions: { list: listOpenCodeSavedSessions, capture: captureOpenCodeSavedSession,
+    ...(process.platform === "linux" && { captureResume: captureOpenCodeResume }) },
+  launchUnavailable: (opts) => opts?.resume && !opts.cwd ? "OpenCode --resume requires an owner-managed launch" : undefined,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.

@@ -198,7 +198,15 @@ export const cotalAuthProvider: AuthProvider = {
   },
   async requestRemoteRunCancel({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "cancelling a hosted run");
-    return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run cancel") as Promise<import("@cotal-ai/core").RemoteRunCancelResult>;
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run cancel") as import("@cotal-ai/core").RemoteRunCancelResult;
+    } catch (error) {
+      // Inspect grants nothing, so a host refusal there executed nothing. The sentence is fixed: the host's
+      // own words differ by cause and would tell an unknown run from an unauthorized caller.
+      if (request.stage === "inspect" && error instanceof ManagerAuthorityRefusal && error.status < 500 && error.status !== 429)
+        throw new EpEnvelopeError("permission-denied", "run-cancel request is not authorized", undefined, "not-executed");
+      throw error;
+    }
   },
   async requestRemoteRunRevoke({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "revoking a hosted run");

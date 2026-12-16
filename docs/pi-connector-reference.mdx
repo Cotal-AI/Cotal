@@ -323,8 +323,9 @@ A launch whose `fixedOptions` does not allow its own `askPermissions` value is r
 - Pi MCP sharing and raw launch options fail loudly until implemented.
 - A model variant is a Pi thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh` or
   `max`), passed as `--thinking`, and any other value fails the launch. Pi clamps a level to what
-  the model supports. `cotal models` lists the levels Pi offers for each model, as Pi's
-  `get_available_thinking_levels` answers once that model is selected (Pi 0.81.0 or later).
+  the model supports. `cotal models` lists the levels Pi offers for each model. It asks Pi only for
+  its models and applies the thinking level function of that Pi install to each description, so it
+  selects no model and leaves Pi's saved default alone.
 
 ### Run turns
 

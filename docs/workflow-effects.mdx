@@ -48,9 +48,9 @@ allocated it says so. A seat release gets at most three unanswered attempts, alw
 lifecycle. Completion attempts every owned seat even if an earlier release fails. A release that
 still cannot be confirmed is named in the host log for inspection with `cotal ps` and manual
 cleanup with `cotal stop`; the finished program keeps its `completed` outcome. Cancellation
-cleanup still stays owed when its discharge fails. A run that
-fails or is released keeps its seats until a resume completes it or you stop them with
-`cotal stop`. Start a seat with `cotal spawn` when it should outlive any run.
+cleanup still stays owed when its discharge fails. A run that is released keeps its seats until a
+resume completes it or you stop them with `cotal stop`; a run that fails ends the seats it spawned.
+Start a seat with `cotal spawn` when it should outlive any run.
 
 ## Seat budgets [#seat-budgets]
 

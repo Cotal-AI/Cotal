@@ -1,8 +1,9 @@
 /**
- * The Jcode seat's native controls (SPEC 13.22, revision 11): the saved sessions of the seat's own
- * private instance, the history, conversation points, Overnight status and settings of the running session,
- * the skills Jcode has loaded, and a rename of the seat's session. The seat uses its existing Harness API connection
- * and returns closed typed rows that carry no native id, path or working dir.
+ * The Jcode seat's native controls (SPEC 13.22, revision 11): the seat's configured MCP servers,
+ * the saved sessions of the seat's own private instance, the history, conversation points,
+ * Overnight status and settings of the running session, the skills Jcode has loaded, and a rename
+ * of the seat's session. The seat uses its existing Harness API connection and returns closed typed
+ * rows that carry no native id, command, token, path or working dir.
  *
  * What Jcode 0.99.0 lets one connection see bounds what is served. A connection reads and renames
  * only the session it is attached to, so history and rename exist for the seat's own session alone;
@@ -10,8 +11,8 @@
  * `restore_session` reach every session of the instance, but archiving is not offered: an archived
  * session is one a restarting seat does not come back to. Skills, settings, and Overnight status
  * use `runtime_commands`. Settings and Overnight pass explicit `status` arguments.
- * Conversation points use the live history's explicit final-assistant markers. No live MCP read,
- * seat account, rate limit, rule or hook view is served.
+ * Conversation points use the live history's explicit final-assistant markers. No seat account,
+ * rate limit, rule or hook view is served.
  *
  * Jcode announces none of these changes to another connection. The connector reports the changes
  * its own session commands make (`rename`, `rewind`, `compact`); for any other change the owner
@@ -26,9 +27,13 @@ import {
   type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement,
 } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
+import { noteMcpSessionServers, readJcodeMcpPage, recordMcpReadyEvents } from "./native-mcp.js";
 
-type Client = Pick<JcodeClient, "listSessions" | "getHistory" | "renameSession" | "supports" | "request"> & { on?: JcodeClient["on"] };
-type Host = Pick<HostTurnState, "sessionId" | "turnActive" | "driving" | "reconnecting" | "nativeWatch" | "historyPoints"> & { client?: Client };
+type Client = Pick<JcodeClient, "listSessions" | "getHistory" | "renameSession" | "supports" | "request"> & { on?: JcodeClient["on"]; instanceHome?: string };
+type Host = Pick<HostTurnState, "sessionId" | "turnActive" | "driving" | "reconnecting" | "nativeWatch" | "historyPoints" | "jcodeHome" | "cotalMcpTools"> & {
+  client?: Client;
+  instance?: { readonly jcodeHome?: string };
+};
 
 /** A title is one line of at most 120 code points, as the row schema takes it. */
 const TITLE_MAX = 120;
@@ -140,24 +145,73 @@ export function titleFault(title: unknown): string | undefined {
   return undefined;
 }
 
+function mcpHomeOf(host: Host): string | undefined {
+  return host.jcodeHome ?? host.instance?.jcodeHome ?? host.client?.instanceHome;
+}
+
+type PendingRename = { sessionId: string; title: string; settle: (o: NativeSettlement) => void };
+
+async function runSessionRename(opts: {
+  request: NativeActRequest;
+  settle: (o: NativeSettlement) => void;
+  host: Host;
+  ready: () => Attached;
+  owned: (client: Client, current: string) => Promise<SessionInfo[]>;
+  idOf: (...parts: string[]) => string;
+  notify: () => void;
+  setPending: (p: PendingRename) => void;
+  idle: () => void;
+}): Promise<NativeActResult> {
+  const { request, settle, host, ready, owned, idOf, notify, setPending, idle } = opts;
+  const { client, sessionId } = ready();
+  if (request.resourceId !== idOf("session", sessionId)) throw new NativeRefused("not the running session");
+  if (titleFault(request.args.title)) throw new NativeRefused("not a title", "bad-request");
+  const title = request.args.title as string;
+  if (host.turnActive || host.driving) throw new NativeRefused("a turn runs");
+  host.driving = true;
+  try {
+    if (!(await owned(client, sessionId)).some((s) => s.session_id === sessionId)) throw new NativeRefused("session not listed");
+    try {
+      await client.renameSession(sessionId, title);
+    } catch (e) {
+      if (e instanceof HarnessError && (e.code === "invalid_request" || e.code === "unknown_session")) throw new NativeRefused("Jcode refused");
+      notify();
+      throw new Error("the rename did not answer");
+    }
+    notify();
+    const after = (await owned(client, sessionId)).find((s) => s.session_id === sessionId);
+    if (after?.title !== title) {
+      setPending({ sessionId, title, settle });
+      throw new Error("the title read back differs");
+    }
+    return { status: "applied" };
+  } finally {
+    if (host.client === client && !host.reconnecting) {
+      host.driving = false;
+      idle();
+    }
+  }
+}
+
 /** The native dispatcher of one Jcode seat, over the host's live state: a bridge recovery replaces its
  *  client, and the dispatcher reads `host.client` at each call. `cwd` is the seat's working folder; a
  *  saved session of another folder is not shown. `idle` is called when a rename releases the session,
  *  so the host drives what waited for it. */
-export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = () => {}): NativeDispatcher & { changed(): void } {
+export function jcodeNativeControls(
+  host: Host,
+  cwd: string,
+  idle: () => void = () => {},
+): NativeDispatcher & { changed(): void } {
   const salt = randomBytes(32);
   let notify: (() => void) | undefined;
   const follow = followSeat(host, () => notify?.());
   host.nativeWatch = follow;
-  /** An opaque row id: a keyed hash of the row's kind and native identity, never the native id. */
   const idOf = (...parts: string[]): string => createHmac("sha256", salt).update(JSON.stringify(parts)).digest("base64url").slice(0, 43);
-  const ready = (): { client: Client; sessionId: string } => {
+  const ready = (): Attached => {
     const { client, sessionId } = host;
     if (!client || !sessionId || host.reconnecting) throw new Error("Jcode's session is not ready");
     return { client, sessionId };
   };
-  /** The sessions of the seat's private instance in its folder, archived ones included, and the
-   *  session the seat runs wherever Jcode records its folder. */
   const owned = async (client: Client, current: string): Promise<SessionInfo[]> =>
     (await client.listSessions({ includeArchived: true }))
       .filter((s) => typeof s.session_id === "string" && s.session_id !== "" && (s.working_dir === cwd || s.session_id === current));
@@ -173,47 +227,7 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
     };
   };
 
-  const readSessions = async (query: NativeReadQuery): Promise<NativeReadPage> => {
-    const { client, sessionId } = ready();
-    const listed = await owned(client, sessionId);
-    settlePending(listed, sessionId);
-    const rows = listed.map((s) => sessionRow(s, sessionId));
-    // The seat's own session first, then by title and id, so a page order does not move between reads.
-    rows.sort((a, b) => Number(b.current === true) - Number(a.current === true) || compare(a.title, b.title) || compare(a.id, b.id));
-    return page(query, digest(rows), rows);
-  };
-
-  const readHistory = async (query: NativeReadQuery): Promise<NativeReadPage> => {
-    const { client, sessionId } = ready();
-    if (query.resourceId !== idOf("session", sessionId))
-      throw new Error("Jcode reads the history of the session the seat runs only");
-    const messages = await client.getHistory(sessionId);
-    // The snapshot names the whole transcript as read, so a page after a new message or a rewind
-    // belongs to another view.
-    return page(query, digest(messages.map((m) => [m.role, m.content])), historyRows(messages, (index) => idOf("history", sessionId, String(index))));
-  };
-
-  const readSkills = async (query: NativeReadQuery): Promise<NativeReadPage> => {
-    const { client, sessionId } = ready();
-    const response = await runtimeRead(client, sessionId, "skills");
-    const list = skillRows(response?.skills, cwd, (scope, name) => idOf("skill", scope, name));
-    return page(query, digest(list), list);
-  };
-
-  const readers: Partial<Record<NativeKind, (query: NativeReadQuery) => Promise<NativeReadPage>>> = {
-    sessions: readSessions,
-    history: readHistory,
-    checkpoints: (query) => checkpointsPage(query, host, ready(), idOf),
-    extensions: readSkills,
-    settings: (query) => settingsPage(query, host, ready(), idOf),
-    tasks: (query) => overnightPage(query, host, ready(), idOf),
-  };
-
-  /** A rename whose outcome Jcode left unknown: Jcode answered the rename, but the title read back was
-   *  not the one asked for. The next `sessions` read settles it from Jcode's own listing, while the
-   *  seat still runs the same session: `applied` when the asked title is listed, refused when
-   *  another is, since Jcode had already answered that rename. The settlement moves the counter. */
-  let pending: { sessionId: string; title: string; settle: (o: NativeSettlement) => void } | undefined;
+  let pending: PendingRename | undefined;
   const settlePending = (listed: SessionInfo[], current: string): void => {
     const p = pending;
     if (!p) return;
@@ -223,48 +237,44 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
     p.settle(title === p.title ? { status: "applied" } : { status: "refused", code: "failed-precondition", reason: "Jcode lists another title" });
   };
 
-  /** Rename the seat's own session, between turns: the row must still name it, and the rename holds
-   *  `driving` until Jcode answered it, so no turn starts in between. The hold spans at most three
-   *  Jcode requests: the listing that checks the session, the rename, and the listing that reads the
-   *  title back. The rename counts as applied only once that read shows the new title. */
-  const rename = async (request: NativeActRequest, settle: (o: NativeSettlement) => void): Promise<NativeActResult> => {
-    const { client, sessionId } = ready();
-    if (request.resourceId !== idOf("session", sessionId)) throw new NativeRefused("not the running session");
-    if (titleFault(request.args.title)) throw new NativeRefused("not a title", "bad-request");
-    const title = request.args.title as string;
-    if (host.turnActive || host.driving) throw new NativeRefused("a turn runs");
-    host.driving = true;
-    try {
-      if (!(await owned(client, sessionId)).some((s) => s.session_id === sessionId)) throw new NativeRefused("session not listed");
-      try {
-        await client.renameSession(sessionId, title);
-      } catch (e) {
-        // `invalid_request` and `unknown_session` are Jcode refusing the rename before it changed anything.
-        if (e instanceof HarnessError && (e.code === "invalid_request" || e.code === "unknown_session")) throw new NativeRefused("Jcode refused");
-        notify?.();
-        throw new Error("the rename did not answer");
-      }
-      // The sessions view changed: an offer from before the rename is stale from here on.
-      notify?.();
-      const after = (await owned(client, sessionId)).find((s) => s.session_id === sessionId);
-      if (after?.title !== title) {
-        pending = { sessionId, title, settle };
-        throw new Error("the title read back differs");
-      }
-      return { status: "applied" };
-    } finally {
-      // A bridge recovery meanwhile owns `driving` and its own redrive, so a stale rename leaves both.
-      if (host.client === client && !host.reconnecting) {
-        host.driving = false;
-        idle();
-      }
-    }
+  const readers: Partial<Record<NativeKind, (query: NativeReadQuery) => Promise<NativeReadPage>>> = {
+    mcp: async (query) => {
+      const { client, sessionId } = ready();
+      const home = mcpHomeOf(host);
+      if (!home) throw new Error("Jcode has no private home configured for MCP reads");
+      return readJcodeMcpPage({ query, client, sessionId, home, cotalMcpTools: host.cotalMcpTools, idOf, oneLine, compare, digest, page });
+    },
+    sessions: async (query) => {
+      const { client, sessionId } = ready();
+      const listed = await owned(client, sessionId);
+      settlePending(listed, sessionId);
+      const rows = listed.map((s) => sessionRow(s, sessionId));
+      rows.sort((a, b) => Number(b.current === true) - Number(a.current === true) || compare(a.title, b.title) || compare(a.id, b.id));
+      return page(query, digest(rows), rows);
+    },
+    history: async (query) => {
+      const { client, sessionId } = ready();
+      if (query.resourceId !== idOf("session", sessionId)) throw new Error("Jcode reads the history of the session the seat runs only");
+      const messages = await client.getHistory(sessionId);
+      return page(query, digest(messages.map((m) => [m.role, m.content])), historyRows(messages, (index) => idOf("history", sessionId, String(index))));
+    },
+    checkpoints: (query) => checkpointsPage(query, host, ready(), idOf),
+    extensions: async (query) => {
+      const { client, sessionId } = ready();
+      const response = await runtimeRead(client, sessionId, "skills");
+      const list = skillRows(response?.skills, cwd, (scope, name) => idOf("skill", scope, name));
+      return page(query, digest(list), list);
+    },
+    settings: (query) => settingsPage(query, host, ready(), idOf),
+    tasks: (query) => overnightPage(query, host, ready(), idOf),
   };
 
   return {
-    /** `extensions`, `settings`, and `tasks` depend on negotiated runtime commands. */
+    /** `mcp` requires a private Jcode home; `extensions`, `settings`, and `tasks` depend on negotiated runtime commands. */
     get kinds(): ReadonlySet<NativeKind> {
-      const kinds = new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history", "settings", "tasks"] : ["sessions", "history"]);
+      const hasRuntime = typeof host.client?.supports === "function" && host.client.supports("runtime_commands");
+      const kinds = new Set<NativeKind>(hasRuntime ? ["extensions", "sessions", "history", "settings", "tasks"] : ["sessions", "history"]);
+      if (mcpHomeOf(host)) kinds.add("mcp");
       if (host.client && host.historyPoints) kinds.add("checkpoints");
       return kinds;
     },
@@ -285,26 +295,30 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
     async act(request, settle) {
       follow();
       if (request.action !== "session-rename") throw new NativeRefused("not served", "unimplemented");
-      return rename(request, settle);
+      return runSessionRename({ request, settle, host, ready, owned, idOf, notify: () => notify?.(), setPending: (p) => { pending = p; }, idle });
     },
   };
 }
 
 /** The changes a seat sees on its own connection: a turn's end changes `history`, a rename or a
- *  compaction `sessions`. A new client after a bridge recovery may have missed events, and a new
- *  session id makes every earlier view stale, so either counts as a change. The host calls the
- *  returned check for each client it watches, and each read and act checks again. */
+ *  compaction `sessions`, and `mcp_ready` settles `mcp`. A new client after a bridge recovery may
+ *  have missed events, and a new session id makes every earlier view stale, so either counts as a
+ *  change. The host calls the returned check for each client it watches, and each read and act checks again. */
 function followSeat(host: Host, changed: () => void): () => void {
   const watched = new WeakSet<object>();
   let lastSession = host.sessionId;
   let lastClient: object | undefined = host.client;
   return () => {
     const client = host.client;
+    const home = mcpHomeOf(host);
+    if (client && host.sessionId && home) noteMcpSessionServers(client, host.sessionId, home, oneLine);
     if (host.sessionId !== lastSession || (client && lastClient && client !== lastClient)) changed();
     lastSession = host.sessionId;
     lastClient = client ?? lastClient;
-    if (!client || watched.has(client) || typeof client.on !== "function") return;
+    if (!client || watched.has(client)) return;
     watched.add(client);
+    recordMcpReadyEvents(client, (sid) => { if (sid === host.sessionId) changed(); });
+    if (typeof client.on !== "function") return;
     const mine = (event: unknown): boolean => (event as { session_id?: unknown })?.session_id === host.sessionId;
     for (const kind of ["turn_done", "session_renamed", "compacted"] as const) client.on(kind, (event: unknown) => { if (mine(event)) changed(); });
   };

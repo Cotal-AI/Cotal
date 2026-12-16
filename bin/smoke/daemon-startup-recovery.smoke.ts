@@ -2253,10 +2253,10 @@ process.exit(0);
       writeFileSync(
         interruptStageScript,
         `const { journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } = await import(${JSON.stringify(execTxHref)});
-const { snapshotUpdateClosure } = await import(${JSON.stringify(snapshotHref)});
+const { claimSnapshotLocks, snapshotUpdateClosure } = await import(${JSON.stringify(snapshotHref)});
 const { claimUpdateClosureAccess, updateClosureOwner, writeUpdateRecovery } = await import(${JSON.stringify(workspaceHref)});
 const release = claimUpdateClosureAccess();
-const snapshot = snapshotUpdateClosure();
+const snapshot = snapshotUpdateClosure(claimSnapshotLocks());
 const generation = retainExecutionGeneration(${JSON.stringify(installedRoot)}, ${JSON.stringify(headTree)});
 const journal = journalExecutionTransaction(${JSON.stringify(installedRoot)}, generation, ${JSON.stringify(installedEntry)});
 writeUpdateRecovery({

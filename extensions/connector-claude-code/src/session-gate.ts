@@ -14,14 +14,19 @@ export interface SessionGate {
    *  wrote is not an observation of the host. */
   session(): string | undefined;
   quiesce(): QuiesceReply;
+  exportState(): { session: { id: string; transcript: string } | undefined; turnOpen: boolean };
 }
 
 const OPENS_TURN = new Set(["UserPromptSubmit", "PreToolUse"]);
 const ENDS_TURN = new Set(["Stop", "StopFailure", "SessionEnd"]);
 
-export function createSessionGate(agent: MeshAgent, next: HookHandle): SessionGate {
-  let current: { id: string; transcript: string } | undefined;
-  let turnOpen = false;
+export function createSessionGate(
+  agent: MeshAgent,
+  next: HookHandle,
+  initial?: { session?: { id: string; transcript: string }; turnOpen?: boolean },
+): SessionGate {
+  let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
+  let turnOpen = initial?.turnOpen ?? false;
   const handle: HookHandle = async (seat, ev, ctx) => {
     const main = ev.agent_id === undefined;
     const event = ev.hook_event_name ?? "";
@@ -46,7 +51,12 @@ export function createSessionGate(agent: MeshAgent, next: HookHandle): SessionGa
     const file = lstatSync(held.transcript, { throwIfNoEntry: false });
     return { ok: true, sessionId: held.id, ...(file !== undefined && file.isFile() && file.size > 0 ? { sessionFile: held.transcript } : {}) };
   };
-  return { handle, session: () => current?.id, quiesce };
+  return {
+    handle,
+    session: () => current?.id,
+    quiesce,
+    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen }),
+  };
 }
 
 /** The main session a SessionStart names, when its transcript path is that session's own file. */

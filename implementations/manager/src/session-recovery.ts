@@ -10,6 +10,7 @@ import { isTrustedProject } from "@cotal-ai/workspace";
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
+import { formatRecoveryOutcome, recoverPreContinuationSession, type LegacyRecoveryContext, type RetainedSessionResult } from "./legacy-session-recovery.js";
 import { controlSession, controlSessionBy } from "./control-session.js";
 import { launchPinOf, pinsSession } from "./launch-pin.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -110,22 +111,23 @@ export class SessionRecovery {
     return this.readSessionStatePath(path);
   }
 
-  /** Upgrade bridge: inventories written before sessionId existed can still resume exactly after
-   *  the old Pi seat has loaded the new extension once and written its lifecycle-keyed state file.
-   *  It is Pi's bridge, keyed on the connector's own name: a continuation-capable connector that
-   *  keeps no pointer of its own has no session to prove, so it refuses rather than resume fresh.
-   *  A connector's recorded pointer file is consulted first, because it is the seat's own proof
-   *  of the session it ran. */
-  retainedSessionId(entry: ManagerResumeAgent, connector: ExecutionConnector): string | undefined {
-    if (entry.launch.sessionId) return entry.launch.sessionId;
-    if (!connector.supportsSessionContinuation) return undefined;
+  /** Resolve a retained seat's session binding from the inventory, pointer file, registered
+   *  pre-continuation recoverer, or Pi upgrade bridge. Returns a closed typed result so callers
+   *  distinguish a provable binding from a no-binding outcome without inspecting a session id. */
+  async retainedSessionId(
+    entry: ManagerResumeAgent,
+    connector: ExecutionConnector,
+    context: LegacyRecoveryContext,
+  ): Promise<RetainedSessionResult> {
+    if (entry.launch.sessionId) return { kind: "bound", sessionId: entry.launch.sessionId };
+    if (!connector.supportsSessionContinuation) return { kind: "not-applicable" };
     const statePath = entry.launch.sessionStatePath;
     if (statePath) {
       try {
         const state = this.readSessionStatePath(statePath);
         if (state.status === "prompt")
           throw new Error(`${state.connector} is waiting at prompt ${JSON.stringify(state.prompt)} for directory ${JSON.stringify(state.cwd)}`);
-        return state.sessionId;
+        return { kind: "bound", sessionId: state.sessionId };
       } catch (error) {
         throw new Error(
           `retained ${connector.name} agent ${entry.name} recorded session state ${statePath} that cannot be read ` +
@@ -133,9 +135,15 @@ export class SessionRecovery {
         );
       }
     }
-    // Claude Code seats were preserved with no session pointer before its connector recorded one, and
-    // resumed in a new conversation; they still do.
-    if (connector.name === "claude") return undefined;
+    const recovered = recoverPreContinuationSession({ workspaceRoot: this.config.workspaceRoot, entry, connector, context });
+    if (recovered !== undefined) {
+      const result = await recovered;
+      if (connector.name === "claude" && result.kind === "no-binding") {
+        console.error(`legacy claude recovery: ${formatRecoveryOutcome(result)}; resuming in a new conversation`);
+        return { kind: "not-applicable" };
+      }
+      return result;
+    }
     if (connector.name !== "pi" && connector.name !== "smoke-pi-recovery")
       throw new Error(
         `retained ${connector.name} agent ${entry.name} has no sessionId in its older inventory; refusing to resume fresh and lose its context`,
@@ -145,7 +153,7 @@ export class SessionRecovery {
       const state = this.readSessionStatePath(path);
       if (state.status === "prompt")
         throw new Error(`${state.connector} is waiting at prompt ${JSON.stringify(state.prompt)} for directory ${JSON.stringify(state.cwd)}`);
-      return state.sessionId;
+      return { kind: "bound", sessionId: state.sessionId };
     } catch (error) {
       throw new Error(
         `retained ${connector.name} agent ${entry.name} has no sessionId in its older inventory and no usable upgrade state at ${path} ` +
@@ -394,7 +402,8 @@ export class SessionRecovery {
         // The seat starts again under the name it last showed, which `set-name` may have changed since
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
-        const named = { ...restart.opts, ...(harness.binaries ? { resolvedBinaries: harness.binaries } : {}), displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+        // The host fields are this read's, never the ones the record kept: a read that has none removes them.
+        const named = { ...restart.opts, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = continueSession !== undefined ? { ...named, continueSession } : named;
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
         const spec = await connector.buildLaunch(opts);

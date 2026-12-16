@@ -155,7 +155,7 @@ export function watchLockHolder({ timeoutMs, platform = process.platform, diagno
       else {
         let clock;
         // The real timer, never the injected one: the bound must hold even when a test's timer does not fire.
-        await Promise.race([everything, new Promise(resolve => { clock = setTimeout(resolve, limitMs); clock.unref?.(); })]);
+        await Promise.race([everything, new Promise(resolve => { clock = setTimeout(resolve, limitMs); })]);
         clearTimeout(clock);
         gaveUp = unfinished(limitMs);
       }

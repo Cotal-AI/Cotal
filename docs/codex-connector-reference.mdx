@@ -71,9 +71,10 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   per space+name under `.cotal/codex/`, rooted at the manager's workspace): your `~/.codex`
   config.toml, hooks, and MCP servers never load into a managed agent, and Codex's per-project
   trust records never touch your real config. Your `auth.json` is symlinked in (re-linked each
-  launch), so ChatGPT-plan token refreshes never fork. Without an `auth.json` (or an
-  `OPENAI_API_KEY`) the launch fails loud at thread start. Keyring-stored credentials are not
-  wired through the isolated home; use the file store or the env key for managed agents. That
+  launch), so ChatGPT-plan token refreshes never fork. Without an `auth.json` the launch fails
+  loud at thread start; `OPENAI_API_KEY` in the environment does not count, because Codex's
+  app-server does not read it. Keyring-stored credentials are not wired through the isolated
+  home; use the file store (a saved API key is one) for managed agents. That
   symlink is why managed Codex agents are **POSIX-only** today: on Windows without Developer
   Mode the link fails, and the launch fails loud rather than copying `auth.json` (a copy would
   fork the token and break plan refreshes).

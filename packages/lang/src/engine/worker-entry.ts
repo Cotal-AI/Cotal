@@ -222,7 +222,7 @@ async function run(): Promise<WorkerRunResult> {
 /** The class a run failed as, by `instanceof`: a value the program threw is never a host class by its shape. */
 function failureOf(e: unknown): WorkerFailure {
   if (e instanceof Cancelled) return { class: "cancelled", reason: e.reason };
-  if (e instanceof RunReleased) return { class: "released", reason: e.reason };
+  if (e instanceof RunReleased) return { class: "released", reason: e.reason, ...(e.pending ? { pending: true } : {}), ...(e.handover ? { handover: true } : {}) };
   if (e instanceof RunHeld) return { class: "held", step: e.step, reason: e.reason, pending: e.pending };
   if (e instanceof EffectError) return { class: "effect", code: e.code, kind: e.kind, ...(e.detail !== undefined ? { detail: e.detail } : {}) };
   // Ahead of `JournalAppendRejected`, which it extends.

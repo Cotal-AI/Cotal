@@ -37,6 +37,7 @@ import { withProvisioner } from "../lib/provisioner.js";
 import { CatalogLockRefusal, prepareCatalogCommand } from "./sync.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
+import { cliVersion } from "../seed/paths.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
 import { liveMeshNames } from "../lib/live-names.js";
 import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, releaseUserApp, retireDeadUserApps, retireUserApp, retireUserAppSession, savedUserAppApproval } from "../lib/app-user-identity.js";
@@ -73,7 +74,17 @@ export const appIdentityFlags = [
   // passes it so that an earlier CLI, which opened signed-in identities without approval, refuses
   // the unknown flag first.
   { name: "require-approval", type: "boolean", description: "provision: on a signed-in mesh, the caller accepts only an identity a person approved" },
+  { name: "plugin-release", type: "string", value: "<version>", description: "the release of the plugin calling, which must be this CLI's own" },
 ] as const satisfies readonly FlagSpec[];
+
+/** A plugin a harness keeps loaded across a Cotal update runs the CLI it was set up with, which an
+ *  update may have replaced. A plugin that names its release is refused unless it is this CLI's own,
+ *  so the two never run as a mismatched pair. */
+export function pluginSkew(pluginRelease: string | undefined, cli: string): string | undefined {
+  if (pluginRelease === undefined || pluginRelease === cli) return undefined;
+  return `This chat's Cotal plugin is ${pluginRelease} and the Cotal CLI is now ${cli}. Restart OpenCode to finish the Cotal update. ` +
+    "Restarting OpenCode restarts every OpenCode chat you have open, so finish or pause them first. Nothing was changed.";
+}
 
 /** What the record in a credential directory says. `owner` is the process that ran provision and
  *  `session` the native conversation it serves. `alias` reserves its name before presence starts;
@@ -112,6 +123,8 @@ function errorText(e: unknown): string {
 export async function appIdentity(args: ParsedArgs): Promise<void> {
   const values = args.values as FlagValues<typeof appIdentityFlags>;
   const verb = args.positionals[0];
+  const skew = pluginSkew(values["plugin-release"], cliVersion());
+  if (skew) return reply({ ok: false, error: skew, retryable: false });
   try {
     if (verb === "provision" && args.positionals.length === 1) return reply(await provision(values));
     if (verb === "retire" && args.positionals.length === 1) return reply(await retire(values));

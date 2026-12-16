@@ -5,7 +5,7 @@ export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2];
 export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2];
 export const MANAGER_START_ADMISSION_PROTOCOL = 2;
 
-export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" }>;
+export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" | "daemon-handoff" | "ack" }>;
 
 export interface WorkerConnection {
   readonly write: (frame: DaemonResponse) => Promise<void>;

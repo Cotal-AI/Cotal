@@ -1,5 +1,6 @@
 /** @module index */
 export * from "./advisory-lock.js";
+export * from "./boundary-hold.js";
 export * from "./extension-mutation.js";
 export * from "./auth-paths.js";
 export * from "./agent-secrets.js";
@@ -20,6 +21,7 @@ export * from "./extensions.js";
 export * from "./extension-core-peer.js";
 export * from "./harness-install.js";
 export * from "./connector-retention.js";
+export { connectorSetKey } from "./connector-set-key.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
 export * from "./seat-record-path.js";
@@ -104,6 +106,19 @@ export * from "./service-target.js";
 export * from "./service-extension-metadata.js";
 export * from "./endpoint-contract.js";
 export * from "./mesh-manifest-schema.js";
+export {
+  MAX_RESUME_COMMIT_BYTES,
+  MAX_RESUME_CONTROL_BYTES,
+  parseResumeCommitArgs,
+  parseResumeControlArgs,
+  parseResumeFinalizeArgs,
+  parseResumeInventory,
+  resumeAgentSchema,
+  resumeAgentUidSchema,
+  resumeDigestSchema,
+  resumeLabelSchema,
+  type ResumeInventory,
+} from "./resume-inventory.js";
 export * from "./launch-persona.js";
 
 export {

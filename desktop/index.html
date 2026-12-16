@@ -61,14 +61,14 @@
             <div class="settings-row"><div><h3>About</h3><p id="settings-versions"></p></div><button id="release-notes" class="button secondary" type="button">Release notes</button></div>
             <div class="settings-row"><div><h3>Disconnect this computer</h3><p class="muted">Your spaces stop using this computer. It stays in your account.</p></div><button id="settings-disconnect" class="button secondary" type="button">Disconnect</button></div>
             <div class="settings-row"><div><h3>Repair this computer</h3><p id="settings-repair-copy" class="muted">Check the background service, your sign-in and your spaces, and fix what Repair can.</p></div><button id="settings-repair" class="button secondary" type="button">Repair</button></div>
-            <div class="settings-row" id="service-manage-row"><div><h3>Background service</h3><p id="service-portrait" role="status"></p><p id="service-location" hidden></p><p id="service-agents"></p><ul id="service-agent-names"></ul><div id="service-manage-confirmation" class="account-confirmation" role="region" aria-labelledby="service-manage-title" hidden><h3 id="service-manage-title" tabindex="-1">Restart the background service?</h3><p id="service-manage-copy">These agents stop, and you'll need to start them again:</p><ul id="service-manage-agents"></ul><div class="account-actions"><button id="service-manage-confirm" class="text-button" type="button">Restart</button><button id="service-manage-cancel" class="text-button" type="button">Cancel</button></div></div></div><div class="account-actions"><button id="stop-service" class="button secondary" type="button">Stop</button><button id="start-service" class="button secondary" type="button" hidden>Start</button><button id="restart-service" class="button secondary" type="button">Restart</button><button id="remove-service" class="button secondary" type="button">Remove</button><button id="service-manage-action" class="button secondary" type="button" hidden>Check again</button></div></div>
+            <div class="settings-row" id="service-manage-row"><div><h3>Background service</h3><p id="service-portrait" role="status"></p><p id="service-location" hidden></p><p id="service-agents"></p><ul id="service-agent-names"></ul><p id="service-held-note" hidden></p><div id="service-manage-confirmation" class="account-confirmation" role="region" aria-labelledby="service-manage-title" hidden><h3 id="service-manage-title" tabindex="-1">Restart the background service?</h3><p id="service-manage-copy">Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:</p><ul id="service-manage-agents"></ul><p id="service-manage-held" hidden></p><div class="account-actions"><button id="service-manage-confirm" class="text-button" type="button">Restart</button><button id="service-manage-cancel" class="text-button" type="button">Cancel</button></div></div></div><div class="account-actions"><button id="stop-service" class="button secondary" type="button">Stop</button><button id="start-service" class="button secondary" type="button" hidden>Start</button><button id="restart-service" class="button secondary" type="button">Restart</button><button id="remove-service" class="button secondary" type="button">Remove</button><button id="service-manage-action" class="button secondary" type="button" hidden>Check again</button></div></div>
             <div id="settings-service-tools">
               <details id="service-log"><summary>Background service log</summary><p class="muted">Recent output from this computer. Review it before sharing.</p><button id="refresh-log" class="text-button" type="button">Refresh log</button><p id="service-log-status" class="muted" role="status"></p><pre id="service-log-text" role="region" tabindex="0" aria-label="Recent background service log"></pre></details>
               <div id="service-controls" hidden>
                 <div id="service-stop-refusal" hidden><p id="service-stop-refusal-copy" role="status"></p><button id="stop-service-retry" class="text-button" type="button"></button></div>
                 <div id="service-confirmation" class="account-confirmation" role="region" aria-labelledby="service-confirm-title" hidden>
                   <h3 id="service-confirm-title" tabindex="-1">Stop the background service?</h3>
-                  <p id="service-confirm-copy">Stopping the background service stops these agents:</p>
+                  <p id="service-confirm-copy">Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:</p>
                   <ul id="service-confirm-agents" aria-labelledby="service-confirm-title"></ul>
                   <div class="account-actions"><button id="service-confirm" class="text-button" type="button">Stop</button><button id="service-cancel" class="text-button" type="button">Cancel</button></div>
                 </div>
@@ -80,7 +80,12 @@
       </section>
       <section id="apps-panel" class="settings-card apps-card" role="tabpanel" aria-labelledby="view-apps" hidden>
         <h1 id="apps-title" class="pane-title" tabindex="-1">Agent apps</h1>
-        <p class="pane-description">Manage the apps you use to run agents.</p>
+        <p id="apps-description" class="pane-description">Choose an app to see its status and available actions.</p>
+        <div id="app-detail" class="app-detail" hidden>
+          <button id="app-detail-back" class="text-button" type="button" aria-label="Back to Agent apps"><span aria-hidden="true">‹</span> Agent apps</button>
+          <div class="app-detail-head"><span id="app-detail-logo"></span><h1 id="app-detail-title" class="pane-title" tabindex="-1"></h1></div>
+          <div id="app-detail-body" class="app-detail-body"></div>
+        </div>
         <div id="apps-actions" class="actions"><button id="apps-refresh" class="button secondary" type="button">Check again</button></div>
         <h2 id="apps-group-heading" class="group-heading">Apps on this computer</h2>
         <p id="apps-local" class="muted" hidden>You can manage apps on this computer now. Connect it when you’re ready to use them from your spaces.</p>
@@ -88,7 +93,7 @@
         <button id="apps-fix-connection" class="text-button" type="button" hidden>Fix in Connection</button>
         <p id="apps-message" class="apps-message" role="status"></p>
         <ul id="app-list" class="app-list row-group" data-testid="app-list" aria-labelledby="apps-group-heading"></ul>
-        <p class="apps-footer footnote">Each app installs for your user only, from its maker’s own installer.</p>
+        <p id="apps-footer" class="apps-footer footnote">Each app installs for your user only, from its maker’s own installer.</p>
       </section>
       <section id="connection-view" class="connection-card" role="tabpanel" aria-labelledby="view-connection">
         <h1 id="loading-title" class="pane-title" data-testid="loading-title"><span id="loading-icon" aria-hidden="true"></span>Checking this computer…</h1>

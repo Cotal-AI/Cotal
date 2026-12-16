@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
+import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
@@ -351,6 +352,20 @@ async function preflightHostedDisconnect(input: {
   }
 }
 
+/** The view a disconnect holds for a space with no live entry. The instance a saved refusal names is not a source of one: only the
+ *  identity file, a Manager that reported ready, or the cleanup record's own instance may name the registration to remove. */
+function withoutInstance({ instanceId: _, ...view }: HostedManager): HostedManager {
+  return view;
+}
+
+/** What a local disconnect left at the space: the instance when it is known, or only that a registration may exist. */
+type SkippedRegistration = { skippedRemoteInstanceId?: string; registrationMayStay?: true };
+
+function skippedRegistration(instanceId: string | undefined, recorded: boolean): SkippedRegistration | undefined {
+  if (instanceId) return { skippedRemoteInstanceId: instanceId };
+  return recorded ? { registrationMayStay: true } : undefined;
+}
+
 async function deregisterHostedManagerInstance(input: {
   home: string;
   space: string;
@@ -373,6 +388,7 @@ async function deregisterHostedManagerInstance(input: {
     if (storeIdentity.kind !== "fs") return incomplete("Manager cleanup requires its original filesystem store identity");
     cleanup = { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, instanceId, phase: "pending" };
   }
+  if (cleanup.instanceId === undefined) cleanup = { ...cleanup, instanceId };
   if (cleanup.instanceId !== instanceId) return incomplete(STALE_MANAGER_CLEANUP);
   if (cleanup.phase === "unknown") return incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
   cleanup = { ...cleanup, phase: "pending" };
@@ -529,7 +545,7 @@ function connectorMismatchRepair(version: string, writer: ConnectorWriter) {
 
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, independentUnits?: DaemonPaths, control?: ManagerControl) {
   const notify = () => { try { onChange?.(); } catch {} };
-  const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
+  const { generationCall, isRateLimited, closeProbeSession, stopChild, stopChildCooperative, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
   const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect|repair)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
   // One connector writer at a time: a repair waits for a running reconcile, and a start waits for the repair.
@@ -790,8 +806,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     })().finally(() => { l.refreshing = undefined; });
   };
   const idleMover = createIdleMover({ version, enabled: independentUnits !== undefined, closed: () => closed, held: () => generationPending, probe, generationCall, attempts: generationAttempts, retries, resume: resumeGenerationActivity,
-    stop: stopChild, launch: l => launch(l), failed: (l, error) => launchFailed(l, error), schedule: l => schedule(l), refresh, notify, root: space => daemonManagerRoot(space, home), intent: space => daemonManagerIntentFile(space, home),
-    mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space),
+    stop: stopChild, stopCooperative: stopChildCooperative, launch: l => launch(l), failed: (l, error) => launchFailed(l, error), schedule: l => schedule(l), refresh, notify, root: space => daemonManagerRoot(space, home), intent: space => daemonManagerIntentFile(space, home),
+    mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space), probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
     reason: error => plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the replacement could not be prepared").slice(0, 1500) });
   const observe = (l: Live) => {
     if (l.healthTimer) clearTimeout(l.healthTimer);
@@ -1312,7 +1328,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return repairHostedManagerCleanup({ home, space, options, attachingUnits, blockedUnits, live, status,
         disconnect: target => this.disconnect(target), refusalFile, start, notify, schedule });
     },
-    async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<{ skippedRemoteInstanceId?: string } | undefined> {
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<SkippedRegistration | undefined> {
       await attachingUnits;
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
@@ -1332,7 +1348,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await l.healthTask;
         await l.starting;
       }
-      const held = l ?? { view: status(space), stopping: true, failures: 0 };
+      const held = l ?? { view: withoutInstance(status(space)), stopping: true, failures: 0 };
       let instanceId = held.view.instanceId ?? (!options?.local ? readManagerCleanup(home, space)?.instanceId : undefined);
       if (options?.local && !instanceId) {
         try { instanceId = readManagerCleanup(home, space)?.instanceId; } catch {}
@@ -1363,11 +1379,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         return undefined;
       }
       live.set(space, held);
-      let skippedRemoteInstanceId: string | undefined;
+      let skipped: SkippedRegistration | undefined;
       if (options?.local) {
+        skipped = skippedRegistration(instanceId, existsSync(cleanupFile) || existsSync(refusalFile(space)));
         remove(cleanupFile);
         held.view = { ...held.view, registrationCleanup: undefined };
-        skippedRemoteInstanceId = instanceId;
       } else if (instanceId) {
         await deregisterHostedManagerInstance({
           home, space, instanceId, held, incomplete, refuse, remedy,
@@ -1382,7 +1398,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       else if (!options?.local) remove(withdrawalFile(intent));
       remove(refusalFile(space));
       notify();
-      return skippedRemoteInstanceId ? { skippedRemoteInstanceId } : undefined;
+      return skipped;
     },
     async resume(remoteWithdrawals: string[] = [], attemptedRemoval = (_space: string) => false) {
       const recordRefusal = (space: string, error: unknown, code = managerStartupCode(error)) => {

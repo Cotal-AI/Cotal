@@ -183,7 +183,7 @@ export class StatusAndModels {
       if ("refusal" in harness && all && harness.notInstalled) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
-        const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh, held);
+        const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh, held, harness.path);
         return { agent: connector.name, supported: catalog.unavailable === undefined, ...catalog };
       } catch (e) {
         return { readError: rejectionText(e) };
@@ -276,9 +276,6 @@ export class StatusAndModels {
     return servedConnectorStatuses(connectorInventory.connectorStatuses);
   }
 
-  /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
-   *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
-   *  learn how many seats other owners hold on it. */
   /** `custodied` says every seat a stop would leave running is held outside this process. A hosted
    *  Manager holds only some of its seats, so it says so only while every live seat has a custody
    *  reference; with any seat in its process it reads `legacy`, which understates and never overstates. */
@@ -290,6 +287,9 @@ export class StatusAndModels {
     return runtime.kind === "pty" && runtime.supportsRelease === true ? "custodied" : "legacy";
   }
 
+  /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
+   *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
+   *  learn how many seats other owners hold on it. */
   managerStatusData(ownerFilter: string | undefined, setupClaude = false): ManagerStatus {
     this.parts.connectorInventory.refreshConnectors(undefined, setupClaude, false);
     const machine = hostMachine();

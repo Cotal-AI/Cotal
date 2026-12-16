@@ -20,7 +20,7 @@
  * A store that could return to the interpreter after a barrier failure would be worse than one that
  * throws: the interpreter would carry on driving a run this process no longer speaks for.
  */
-import type { JournalEntry, JournalStore } from "@cotal-ai/lang";
+import { journalEntryKeyString, type JournalEntry, type JournalStore } from "@cotal-ai/lang";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
 import {
   RunJournalAppender,
@@ -93,6 +93,16 @@ export class RunJournalUnavailable extends Error {
 
 export class RunJournalStore implements JournalStore {
   private anchoring: Promise<void> = Promise.resolve();
+  private readonly written = new Map<string, JournalEntry>();
+
+  /**
+   * The latest entry this attempt appended for each step, by step key. It lives in memory for this
+   * attempt only and is never written or read from disk. It exists for the failed-run sweep: a
+   * program that throws leaves the driver no journal, and this is the part of it the driver wrote.
+   */
+  appended(): readonly JournalEntry[] {
+    return [...this.written.values()];
+  }
 
   /**
    * `anchor`, when given, is called with the journal's head after every append and awaited before
@@ -131,6 +141,7 @@ export class RunJournalStore implements JournalStore {
       }
       throw e;
     }
+    this.written.set(journalEntryKeyString(entry), entry);
     const anchor = this.anchor;
     if (anchor !== undefined) {
       this.anchoring = this.anchoring.then(() => anchor(this.appender.journalHigh));

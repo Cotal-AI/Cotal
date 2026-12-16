@@ -72,10 +72,11 @@ test("unreadable agents offer check again once, then repair", () => {
   assert.equal(nextAgentFix("repair", true), "repair");
 });
 
-test("restart says what is true for agents and for agent hosts", () => {
-  assert.equal(restartAsk([{ kind: "agent" }]), "These agents stop, and you'll need to start them again:");
+test("restart says what is true for agents and for agent hosts, and that conversation history can be lost", () => {
+  assert.equal(restartAsk([{ kind: "agent" }]), "Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:");
   assert.equal(restartAsk([{ kind: "host" }]), "These agent hosts stop, and they start again with the background service:");
-  assert.equal(restartAsk([{ kind: "agent" }, { kind: "host" }]), "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:");
+  assert.equal(restartAsk([{ kind: "agent" }, { kind: "host" }]), "Restarting can interrupt work in progress. Some agents may lose their conversation history. Agent hosts restart with the service. Affected agents and hosts:");
+  assert.equal(restartAsk([]), "No agents are running.");
 });
 
 test("one failure code maps to one fixing button", () => {

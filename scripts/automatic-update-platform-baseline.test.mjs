@@ -5,6 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import * as baseline from './automatic-update-platform-baseline.mjs';
 import { ServerResponse } from 'node:http';
 import { hostedConsentSeatRetained, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
+import * as consentSeat from './hosted-consent-seat.mjs';
 
 test('hosted stop consent preserves the lifecycle for retaining Linux releases', () => {
   assert.equal(retainsHostedConsentSeat('0.164.10'), false);
@@ -21,6 +22,55 @@ test('hosted stop consent preserves the lifecycle for retaining Linux releases',
   }
   report.managerHost.after.stdout = inventory('wrong-manager', seat);
   assert.equal(hostedConsentSeatRetained(report), false);
+});
+
+const turnVersions = { source: '0.197.1', target: '0.197.2' };
+const answeredTurn = () => ({
+  before: 'answered', versionRead: 'reached', versionReads: 3, afterManagerTarget: 'answered-once', replyFrom: 'stand-in', nativeSession: 'not exercised',
+  liveWorkerMove: 'not reached', liveWorkerMoveReason: 'the seat is a stand-in the live mover does not move',
+  versions: {
+    before: { serviceGeneration: 'source', managerVersion: 'source', standInCore: 'source', extensionSetOnDisk: 'source' },
+    after: { serviceGeneration: 'target', managerVersion: 'target', standInCore: 'source', extensionSetOnDisk: 'target' },
+  },
+});
+
+test('hosted consent turn versions are fixed words', () => {
+  assert.equal(consentSeat.versionWord('0.197.1', turnVersions), 'source');
+  assert.equal(consentSeat.versionWord('0.197.2', turnVersions), 'target');
+  assert.equal(consentSeat.versionWord('0.197.3', turnVersions), 'other');
+  for (const unread of [undefined, null, '', 7]) assert.equal(consentSeat.versionWord(unread, turnVersions), 'unread');
+});
+
+test('hosted consent turn passes only with two answered turns around a reached target', () => {
+  assert.equal(consentSeat.hostedTurnPassed(answeredTurn()), true);
+  assert.equal(consentSeat.hostedTurnPassed(undefined), false);
+  for (const change of [
+    t => { t.before = 'no-answer'; }, t => { t.versionRead = 'timeout'; }, t => { t.versionRead = 'unreadable'; }, t => { t.versionReads = 0; },
+    t => { t.afterManagerTarget = 'answered-twice-or-more'; }, t => { t.afterManagerTarget = 'no-answer'; }, t => { t.afterManagerTarget = 'other-lifecycle'; }, t => { t.afterManagerTarget = 'not-asked'; },
+    t => { delete t.afterManagerTarget; t.after = 'answered-once'; },
+    t => { t.liveWorkerMove = 'moved'; }, t => { delete t.liveWorkerMove; }, t => { t.liveWorkerMoveReason = 'moved on the same seat'; }, t => { delete t.liveWorkerMoveReason; },
+    t => { t.replyFrom = 'native'; }, t => { delete t.nativeSession; }, t => { t.seatId = 'owner.worker'; },
+    t => { t.versions.after.managerVersion = 'source'; }, t => { t.versions.after.serviceGeneration = 'source'; },
+    t => { t.versions.after.standInCore = 'unread'; }, t => { t.versions.before.extensionSetOnDisk = 'other'; },
+    t => { delete t.versions.before.managerVersion; }, t => { t.versions.after.runningConnector = 'target'; }, t => { t.versions.after.seatConnector = 'source'; },
+  ]) {
+    const turn = answeredTurn();
+    change(turn);
+    assert.equal(consentSeat.hostedTurnPassed(turn), false, JSON.stringify(turn));
+  }
+});
+
+test('hosted consent version read is bounded and ends in one fixed word', async () => {
+  const run = async (reads, timeoutMs = 3000) => {
+    let now = 0, index = 0;
+    return consentSeat.readUntilTarget({ target: '0.197.2', timeoutMs, now: () => now, sleep: async ms => { now += ms; },
+      read: async () => reads[Math.min(index++, reads.length - 1)] });
+  };
+  const at = version => ({ answering: true, service: version, manager: version });
+  assert.deepEqual(await run([undefined, at('0.197.1'), at('0.197.2')]), { outcome: 'reached', reads: 3 });
+  assert.deepEqual(await run([{ answering: true, service: '0.197.2', manager: '0.197.1' }], 2500), { outcome: 'timeout', reads: 3 });
+  assert.deepEqual(await run([{ answering: false, service: '0.197.2', manager: '0.197.2' }], 1500), { outcome: 'timeout', reads: 2 });
+  assert.deepEqual(await run([at('0.197.1'), undefined], 1500), { outcome: 'unreadable', reads: 2 });
 });
 
 test('historical source bootstrap cutoff is isolated from the upgrade environment', () => {
@@ -292,7 +342,7 @@ test('daemon hosted consent admission is separate from standalone and refuses un
   for (const environment of [{ hosted: false, platform: 'linux' }, { hosted: true, platform: 'darwin' }, { hosted: true, platform: 'win32' }]) {
     assert.throws(() => baseline.daemonHostedManagerOptions(options, environment));
   }
-  await assert.rejects(baseline.matrixCell(options), /requires hosted Linux/);
+  await assert.rejects(baseline.matrixCell({ ...options, 'stop-agents': 'false' }), /requires hosted Linux/);
 });
 
 test('documented hosted Manager command and container cleanup are extracted without execution', () => {

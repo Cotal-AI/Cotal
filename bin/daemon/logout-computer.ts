@@ -848,6 +848,8 @@ async function disconnectSpacesForLogout(
     if (afterManager.state === "stopped" && spaceAgents.length) stoppedAgents.push(...spaceAgents);
     if (mgrOut?.skippedRemoteInstanceId) {
       skippedManagerServices.push(`${space}: local Manager stopped; remote registration ${mgrOut.skippedRemoteInstanceId} stays at the space authority (--local)`);
+    } else if (mgrOut?.registrationMayStay) {
+      skippedManagerServices.push(`${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)`);
     }
     if (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined) {
       const raw = afterManager.reason ?? `Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}`;
@@ -934,6 +936,7 @@ async function disconnectLocalLogoutSpaces(opts: {
       if (child || present.some(name => name.startsWith("manager-"))) {
         const out = await managers.disconnect(space, { account: true, local: true });
         if (out?.skippedRemoteInstanceId) skipped.push(`${space}: local Manager stopped; its remote registration was not removed`);
+        else if (out?.registrationMayStay) skipped.push(`${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)`);
       }
       if (service && (await services.disconnect(space)).state !== "disconnected") throw new Error("local service records were not fully removed");
     } catch (error) {

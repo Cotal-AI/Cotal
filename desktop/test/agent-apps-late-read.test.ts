@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { installedMessage, type AgentApp } from "../src/agent-apps-model.ts";
+import { PANEL, panelParts } from "./agent-apps-panel.ts";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 // A plain list read can be in flight while an action on one app finishes. These cases drive the real panel class, bundled for a
@@ -72,18 +73,21 @@ async function openPanel(profile: Profile, initial: AgentApp[], install: Install
       return reply({ app });
     },
   };
-  const dom = new JSDOM("<main></main>", { runScripts: "outside-only", url: "http://localhost" });
+  const dom = new JSDOM(PANEL, { runScripts: "outside-only", url: "http://localhost" });
   dom.window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {}, async invoke() { throw new Error("no native call is expected"); } };
   dom.window.eval(`${await panelBundle()};globalThis.agentApps = agentApps;`);
   const panel = new dom.window.agentApps.AgentApps(host);
   const doc = dom.window.document as Document;
-  const list = doc.createElement("ul"), message = doc.createElement("p"), refresh = doc.createElement("button");
+  const { list, message, refresh, detail, listParts } = panelParts(doc);
+  const render = () => panel.renderPanel(list, message, refresh, detail, listParts);
   await panel.load();
-  /** What a person sees of one row and of the panel: the row's tone, every enabled button, and whether the panel refuses changes. */
+  /** What a person sees of one row and of the panel: the row's tone, every enabled action button, and whether the panel refuses changes.
+   *  The row's own navigation button is not an action, and it stays enabled in every state. */
   const view = (name: string) => {
-    panel.renderPanel(list, message, refresh);
+    render();
     const li = list.querySelector(`[data-app="${name}"]`)!;
-    const enabled = [...li.querySelectorAll<HTMLButtonElement>("button")].filter(button => !button.disabled).map(button => button.getAttribute("aria-label"));
+    assert.equal(li.querySelector<HTMLButtonElement>(".app-open")?.disabled, false, "the row can still be opened");
+    const enabled = [...li.querySelectorAll<HTMLButtonElement>(".app-action button")].filter(button => !button.disabled).map(button => button.getAttribute("aria-label"));
     return { tone: li.getAttribute("data-state"), enabled, readOnly: panel.readOnly as boolean };
   };
   const startHeldRead = async (): Promise<{ read: Promise<void> }> => {
@@ -96,7 +100,7 @@ async function openPanel(profile: Profile, initial: AgentApp[], install: Install
   };
   const count = (request: string) => requests.filter(item => item === request).length;
   /** The sentence the panel shows above the list: its error when it has one, else the notice an action left. */
-  const notice = (): string => { panel.renderPanel(list, message, refresh); return message.textContent ?? ""; };
+  const notice = (): string => { render(); return message.textContent ?? ""; };
   return {
     dom, panel, view, notice, startHeldRead, count,
     deliverRead: (failed = false) => heldReads.shift()!(failed),
@@ -153,6 +157,7 @@ test("a read that starts after a sign-in and says signed out changes Codex to si
 });
 
 // The same ordering for an install, which also sets what the service owner allows. One install each, on darwin local.
+// An installed program whose connector declares no sign-in check reads as installed, not ready.
 const missing = () => [row("jcode", "missing"), row("pi", "missing")];
 
 test("a read that started before an install and arrives after it leaves Jcode installed", async () => {
@@ -160,11 +165,11 @@ test("a read that started before an install and arrives after it leaves Jcode in
   try {
     const { read } = await startHeldRead();
     await panel.install("jcode");
-    assert.equal(view("jcode").tone, "ready");
+    assert.equal(view("jcode").tone, "installed");
     deliverRead();
     await read;
     assert.equal(count("agent-app-install:jcode"), 1);
-    assert.equal(view("jcode").tone, "ready");
+    assert.equal(view("jcode").tone, "installed");
     assert.deepEqual(view("jcode").enabled, []);
     assert.deepEqual(view("pi"), { tone: "missing", enabled: ["Install: pi"], readOnly: false }, "the other app keeps its own row");
   } finally { dom.window.close(); }
@@ -209,7 +214,7 @@ test("a read that arrives before an install starts leaves Jcode installed after 
     await read;
     await panel.install("jcode");
     assert.equal(count("agent-app-install:jcode"), 1);
-    assert.deepEqual(view("jcode").tone, "ready");
+    assert.deepEqual(view("jcode").tone, "installed");
     assert.deepEqual(view("pi"), { tone: "missing", enabled: ["Install: pi"], readOnly: false });
   } finally { dom.window.close(); }
 });
@@ -240,11 +245,11 @@ test("a held read that carries a change to pi is dropped while a Jcode install r
     await panel.install("jcode");
     deliverRead();
     await read;
-    assert.equal(view("jcode").tone, "ready");
+    assert.equal(view("jcode").tone, "installed");
     assert.deepEqual(view("pi"), { tone: "missing", enabled: ["Install: pi"], readOnly: false });
     assert.deepEqual([count("agent-apps"), count("agent-app-install:jcode"), refreshes()], [2, 1, 0], "no read, install or pickup started by itself");
     await panel.load();
-    assert.deepEqual([view("jcode").tone, view("pi").tone, count("agent-apps")], ["ready", "ready", 3]);
+    assert.deepEqual([view("jcode").tone, view("pi").tone, count("agent-apps")], ["installed", "installed", 3]);
   } finally { dom.window.close(); }
 });
 
@@ -260,7 +265,7 @@ test("a held read that carries a change to pi is dropped while a Codex sign-in r
     assert.deepEqual(view("pi"), { tone: "missing", enabled: ["Install: pi"], readOnly: false });
     assert.deepEqual([count("agent-apps"), count("agent-app-sign-in:codex"), refreshes()], [2, 1, 0]);
     await panel.load();
-    assert.deepEqual([view("codex"), view("pi").tone, count("agent-apps")], [SIGNED_IN, "ready", 3]);
+    assert.deepEqual([view("codex"), view("pi").tone, count("agent-apps")], [SIGNED_IN, "installed", 3]);
   } finally { dom.window.close(); }
 });
 
@@ -319,6 +324,18 @@ test("a stale read that fails leaves the other copy warning in place after an in
   } finally { dom.window.close(); }
 });
 
+test("a read that starts after an install and says Jcode is missing changes Jcode back to missing", async () => {
+  const { dom, panel, view, count, setListed } = await openPanel(profiles[0]!, missing());
+  try {
+    await panel.install("jcode");
+    assert.equal(view("jcode").tone, "installed", "the install's result first");
+    setListed(missing());
+    await panel.load();
+    assert.equal(count("agent-app-install:jcode"), 1);
+    assert.deepEqual(view("jcode"), { tone: "missing", enabled: ["Install: Jcode"], readOnly: false }, "the newer list wins over the install's result");
+  } finally { dom.window.close(); }
+});
+
 // Guard, never red on the fix: no bookkeeping is left behind by an action that had no read in flight.
 test("a read after an install, with no stale read before it, shows what the service now says", async () => {
   const { dom, panel, view, count, setListed } = await openPanel(profiles[0]!, missing());
@@ -326,7 +343,7 @@ test("a read after an install, with no stale read before it, shows what the serv
     await panel.install("jcode");
     setListed([row("jcode", "installed"), row("pi", "installed")]);
     await panel.load();
-    assert.deepEqual([view("jcode").tone, view("pi").tone, count("agent-apps")], ["ready", "ready", 2]);
+    assert.deepEqual([view("jcode").tone, view("pi").tone, count("agent-apps")], ["installed", "installed", 2]);
   } finally { dom.window.close(); }
 });
 
@@ -341,7 +358,7 @@ test("Check again after a dropped stale read still reads with a pickup and shows
     setListed([row("codex", "signed-in"), row("pi", "installed")]);
     await panel.load(true);
     assert.deepEqual([refreshes(), count("agent-apps"), count("agent-app-sign-in:codex")], [1, 3, 1]);
-    assert.deepEqual([view("codex"), view("pi").tone], [SIGNED_IN, "ready"]);
+    assert.deepEqual([view("codex"), view("pi").tone], [SIGNED_IN, "installed"]);
   } finally { dom.window.close(); }
 });
 

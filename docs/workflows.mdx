@@ -60,11 +60,18 @@ Replace `<runId>` in the examples with the ID from start. In `cotal run show`, l
 cotal run answer <runId> '/checkpoint:approve#0' --value true
 ```
 
-<ScreenshotPlaceholder title="An open workflow checkpoint" description="Terminal output from cotal run show with a run ID, the Needs an answer section, and the full step key." screen="Terminal: cotal run show" />
+![The review.js run paused at the approval checkpoint, with the full step key under Needs an answer and the journal below](../assets/workflow-checkpoint.webp)
 
 *Copy the step key next to the question under **Needs an answer**.*
 
 Only answer if you're authorized to make the decision. Use the type of value the question asks for: `true` is a JSON boolean, while `'"true"'` passes a string. Inspect the run again to see the recorded answer and wait for `completed`. In this example, a `false` answer can also complete the run, but it doesn't run the `approved` step.
+
+<Video
+  src="../assets/workflow-walkthrough.webm"
+  poster="../assets/workflow-checkpoint.webp"
+  title="Walkthrough of the review.js workflow"
+  caption="Start review.js, inspect the paused run, answer the checkpoint, and check the completed run's journal."
+/>
 
 ## Resume an interrupted run
 
@@ -164,6 +171,7 @@ The manager's broader permissions do not replace that ceiling.
 A revocation marker prevents the next channel effect and prevents a later resume or takeover.
 
 The [operations reference](workflow-operations.mdx#operating-a-run) covers commands, local execution, user-auth hosting, admission, revocation, and refused steps.
+The [workflow runtime](workflow-runtime.mdx#continuing-a-run) covers replay, checkpoint takeover, migration, fork, and restore.
 
 ## Wire authority [#what-is-on-the-wire]
 

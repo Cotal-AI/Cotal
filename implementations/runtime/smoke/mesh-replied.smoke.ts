@@ -692,7 +692,7 @@ const adoptedPending = (runId: string, d: { agent: string; persona: string }, sp
     external: { goalId: T, name, owner: "local", actor: "seatY", uid, deadlineAt: Date.now() + 600_000, noticeIds: [] },
   };
   await fresh.adopted([spawnEntry, turnEntry] as unknown as JournalEntry[]);
-  await fresh.discharge([turnEntry] as unknown as JournalEntry[]);
+  await fresh.discharge([turnEntry] as unknown as JournalEntry[], "discharge");
   const W = token("y");
   const w = safe(fresh.wait({ event: { event: "replied", agent: d!.agent }, timeout: "2s" } as never, stepCtx(W).ctx));
   await armPending(12);
