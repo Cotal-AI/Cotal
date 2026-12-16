@@ -1,0 +1,74 @@
+import { createInterface } from "node:readline";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import { createCodexPersonalHost, inProcessGatewayTools, type CommandDispatcher } from "@cotal-ai/connector-core";
+import { connectedStore } from "./connected-store.js";
+import { hermesNative } from "./native.js";
+
+const configuration = z.object({ home: z.string().refine(isAbsolute), argv: z.array(z.string().min(1)).min(2), release: z.string().min(1) });
+const sessionId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const call = z.object({ session: sessionId, tool: z.string(), args: z.unknown() });
+
+/** Private stdio inherited by the plugin's child; mesh callers never see native coordinates. */
+export async function serveConnected(input: unknown): Promise<void> {
+  const config = configuration.parse(input);
+  const store = connectedStore(config.home);
+  const revoked = new Set<string>();
+  const pinned = new Map<string, unknown>();
+  function current(id: string) {
+    if (revoked.has(id)) throw new Error("This Hermes connection lost its native session. Disconnect and reconnect the chat.");
+    try {
+      const row = store.current(id);
+      if (pinned.has(id) && pinned.get(id) !== row.session_key) throw new Error("the native Hermes route changed");
+      return row;
+    } catch (error) {
+      if (pinned.has(id)) revoked.add(id);
+      throw error;
+    }
+  }
+  const host = createCodexPersonalHost({
+    cotal: () => config.argv, env: process.env, pluginRelease: config.release,
+    harness: { connector: "hermes", label: "Hermes" },
+    account(meta) {
+      return sessionId.parse(meta?.session);
+    },
+    async thread(id) {
+      const row = current(id);
+      if (typeof row.cwd !== "string" || !isAbsolute(row.cwd)) throw new Error("Hermes did not report this chat's directory");
+      return { id, cwd: row.cwd };
+    },
+    commands(thread): CommandDispatcher {
+      pinned.set(thread, current(thread).session_key);
+      return {
+        targets: new Set(), async list() { return []; }, async dispatch() { throw new Error("connected Hermes serves no typed commands"); },
+        native: hermesNative(() => ({ ask: async (request, args) => {
+          current(thread);
+          try { return await store.ask(thread, request, args, pinned.get(thread)); }
+          catch (error) { current(thread); throw error; }
+        } }), { connected: true }),
+      };
+    },
+    released(thread) { pinned.delete(thread); revoked.delete(thread); },
+    events() { throw new Error("connected Hermes does not publish an event plane"); },
+  });
+  const tools = inProcessGatewayTools(host, "hermes-local", { space: true, selection: true, approvalResume: true });
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  const send = (body: unknown) => process.stdout.write(`${JSON.stringify(body)}\n`);
+  send({ tools: tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: z.toJSONSchema(tool.input) })) });
+  try {
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      try {
+        if (Buffer.byteLength(line) > 256 * 1024) throw new Error("Hermes tool request is too large");
+        const request = call.parse(JSON.parse(line));
+        const tool = byName.get(request.tool);
+        if (!tool) throw new Error("unknown Hermes tool");
+        if (request.tool !== "cotal_disconnect") current(request.session);
+        send(await tool.call(request.args, { session: request.session }));
+      } catch (error) {
+        send({ text: error instanceof Error ? error.message : "Hermes tool request failed", isError: true });
+      }
+    }
+  } finally {
+    try { await host.closeAll(); } finally { store.close(); }
+  }
+}

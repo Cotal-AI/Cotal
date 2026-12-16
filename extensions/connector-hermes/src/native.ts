@@ -168,7 +168,9 @@ function tasksPage(query: NativeReadQuery, data: Raw, id: Id): NativeReadPage {
 
 /** The seat's native dispatcher. `bridge` is read at each call. `managedProfile` says the gateway runs
  *  the profile the launch wrote, the only one whose sessions the owner may rename or archive. */
-export function hermesNative(bridge: () => BridgeServer | undefined, opts: { managedProfile?: boolean } = {}): NativeDispatcher {
+type NativeBridge = Pick<BridgeServer, "ask"> & Partial<Pick<BridgeServer, "idle" | "nativeCheckpoints" | "nativeTasks" | "watchCheckpoints">>;
+
+export function hermesNative(bridge: () => NativeBridge | undefined, opts: { managedProfile?: boolean; connected?: boolean } = {}): NativeDispatcher {
   const salt = randomBytes(32);
   const id: Id = (...parts) => createHmac("sha256", salt).update(JSON.stringify(parts)).digest("base64url");
   const scope: NativeScope = opts.managedProfile ? "managed" : "profile";
@@ -238,10 +240,10 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
     },
     async checkpoints(query) {
       const live = bridge();
-      if (!opts.managedProfile || !live?.nativeCheckpoints || !live.idle())
+      if (!opts.managedProfile || !live?.nativeCheckpoints || !live.idle?.())
         throw new Error("the Hermes adapter has no idle session for checkpoints");
       const data = await live.ask("native", { kind: "checkpoints" });
-      if (bridge() !== live || !live.nativeCheckpoints || !live.idle())
+      if (bridge() !== live || !live.nativeCheckpoints || !live.idle?.())
         throw new Error("the Hermes adapter changed during the checkpoint read");
       return checkpointsPage(query, data, id);
     },
@@ -263,7 +265,7 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
     if (!opts.managedProfile || !WRITES.has(request.action)) throw new NativeRefused("this seat does not carry out that action", "unimplemented");
     const held = sessions.get(request.resourceId);
     if (!held) throw new NativeRefused("the latest sessions view has no such session; read sessions again", "not-found");
-    if (!live?.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
+    if (!live?.idle?.()) throw new NativeRefused("wait for the gateway to finish its turn");
     let title: string | undefined;
     if (request.action === "session-rename") {
       title = request.args.title as string;
@@ -292,6 +294,7 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
 
   return {
     get kinds() {
+      if (opts.connected) return new Set<NativeKind>(["sessions", "history"]);
       const live = opts.managedProfile ? bridge() : undefined;
       if (!live) return KINDS;
       const kinds = new Set(KINDS);
@@ -302,9 +305,11 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
     ...(opts.managedProfile ? { actions: WRITES, act } : {}),
     watchNative(changed) {
       notify = changed;
-      if (opts.managedProfile) bridge()?.watchCheckpoints(changed);
+      if (opts.managedProfile) bridge()?.watchCheckpoints?.(changed);
     },
     read(query) {
+      if (opts.connected && query.kind !== "sessions" && query.kind !== "history")
+        return Promise.reject(new Error("the connected Hermes chat does not serve this kind"));
       const reader = readers[query.kind];
       if (!reader) return Promise.reject(new Error(`Hermes does not serve ${query.kind}`));
       return reader(query);
