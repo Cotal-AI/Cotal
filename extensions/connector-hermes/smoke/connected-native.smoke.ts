@@ -19,6 +19,13 @@ check("completed connected turns publish paired user and assistant messages", us
   user.events.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "user") &&
   reply?.events.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "assistant") === true &&
   end?.events.some((event) => event.type === "RUN_FINISHED") === true);
+const withheld = createHermesMapper({ threadId: "fixture", mintRunId: () => "run", withholdText: true });
+withheld({ harness: { k: "start", rid: "1", key: "turn", ts: 1 } });
+const privateUser = withheld({ harness: { k: "user", rid: "2", key: "turn", ts: 1, content: "withheld-user" } });
+const privateReply = withheld({ harness: { k: "assistant", rid: "3", key: "turn", ts: 2, content: "withheld-reply" } });
+const privateEnd = withheld({ harness: { k: "done", rid: "4", key: "turn", ts: 2, outcome: "success" } });
+check("withheld policy retains run status without message text", privateUser?.events.some((event) => event.type === "RUN_STARTED") === true &&
+  privateEnd?.events.some((event) => event.type === "RUN_FINISHED") === true && !JSON.stringify([privateUser, privateReply, privateEnd]).includes("withheld-"));
 const original = "# Keep this setting\nmodel: example # Keep inline\nplugins:\n  enabled:\n    - existing # Keep plugin\n  entries: {}\n";
 const home = mkdtempSync(join(tmpdir(), "hermes-connected-"));
 const fixture = new DatabaseSync(join(home, "state.db"));

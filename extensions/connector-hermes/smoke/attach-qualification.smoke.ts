@@ -69,7 +69,7 @@ try {
   const probe = await new Promise<{ stdout: string; ok: boolean }>((resolve) => {
     execFile("uv", uvArgs("python", [script]), { cwd: root, env, encoding: "utf8", timeout: 180_000 }, (error, stdout) => resolve({ stdout, ok: !error }));
   });
-  const labels = ["plugin registration", "native tool context", "resumed tool context"];
+  const labels = ["plugin registration", "native tool context", "resumed tool context", "preapproval events excluded", "bound native turn events", "sibling events excluded", "withheld native text excluded"];
   const outcomes = labels.map((label) => probe.stdout.split("\n").includes(`${label}: passed`));
   for (const [i, label] of labels.entries()) console.log(`${label}: ${outcomes[i] ? "passed" : "not proven"}`);
   console.log(`tool context session id: ${probe.stdout.split("\n").includes("tool context session id: present") ? "present" : "not proven"}`);
@@ -106,8 +106,9 @@ try {
     console.log(`config changes shared with stock: ${shared.length}; fixture only: ${fixtureOnly.length}`);
   } else console.log("stock config comparison: not proven");
   const passed = Number(classified) + outcomes.filter(Boolean).length + Number(comparable);
-  console.log(`COTAL_SMOKE_SENTINEL cells=5 passed=${passed} failed=${5 - passed}`);
-  if (passed !== 5 || !probe.ok) process.exitCode = 1;
+  const cells = labels.length + 2;
+  console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${passed} failed=${cells - passed}`);
+  if (passed !== cells || !probe.ok) process.exitCode = 1;
 } finally {
   await mock.close();
   rmSync(root, { recursive: true, force: true });

@@ -11,12 +11,15 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
 
 
 def register(ctx):
+    if version("hermes-agent") != "0.19.0":
+        raise RuntimeError("Connected Hermes requires Hermes 0.19.0")
     here = Path(__file__).parent
     setup = json.loads((here / "setup.json").read_text())
     argv = setup["argv"]
@@ -67,9 +70,9 @@ def register(ctx):
                 return json.loads(answer)["text"]
         return call
 
+    register_events(ctx, home, journals)
     for tool in json.loads(line)["tools"]:
         ctx.register_tool(name=tool["name"], toolset="cotal-connected", schema=tool, handler=handler(tool["name"]))
-    register_events(ctx, home, journals)
 
 
 def bound_journal(home, journals, session):
@@ -85,7 +88,7 @@ def bound_journal(home, journals, session):
     with closing(sqlite3.connect((home / "state.db").as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
         rows = db.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ? LIMIT 2", (binding["route"],)).fetchall()
     if len(rows) == 1 and json.loads(rows[0][0]).get("session_id") == session:
-        return path
+        return path, binding.get("withholdText") is True
     return None
 
 
@@ -100,14 +103,14 @@ def register_events(ctx, home, journals):
         if not isinstance(turn_id, str) or not turn_id:
             return
         try:
-            path = bound_journal(home, journals, session_id)
+            binding = bound_journal(home, journals, session_id)
         except (OSError, sqlite3.Error, ValueError, KeyError):
             return
-        if path is not None:
+        if binding is not None:
             with lock:
                 if len(pending) >= 128:
                     pending.pop(next(iter(pending)))
-                pending[(session_id, turn_id)] = (path, user_message, None)
+                pending[(session_id, turn_id)] = (binding, user_message, None)
 
     def answer(session_id=None, turn_id=None, assistant_response=None, **_):
         key = (session_id, turn_id)
@@ -121,7 +124,8 @@ def register_events(ctx, home, journals):
             held = pending.pop((session_id, turn_id), None)
             if held is None:
                 return
-            path, user, assistant = held
+            binding, user, assistant = held
+            path, withheld = binding
             turn = uuid.uuid4().hex
             ts = time.time_ns() // 1_000_000
 
@@ -130,12 +134,12 @@ def register_events(ctx, home, journals):
 
             text = record("start")
             if isinstance(user, str) and user:
-                text += record("user", content=user[:16384])
+                text += record("user", content="" if withheld else user[:16384], withheld=withheld)
             if isinstance(assistant, str) and assistant:
-                text += record("assistant", content=assistant[:16384])
+                text += record("assistant", content="" if withheld else assistant[:16384], withheld=withheld)
             text += record("done", outcome="cancelled" if interrupted else "success" if completed else "failure")
             try:
-                if bound_journal(home, journals, session_id) == path:
+                if bound_journal(home, journals, session_id) == binding:
                     with path.open("a", encoding="utf-8") as journal:
                         journal.write(text)
             except (OSError, sqlite3.Error, ValueError, KeyError):

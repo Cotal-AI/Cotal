@@ -1,5 +1,7 @@
 """Exercise the stock gateway with only a local fixture platform and tool."""
 import asyncio
+import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -69,9 +71,17 @@ def register(ctx):
     from __main__ import config
     from gateway.config import PlatformConfig
     config.platforms[Platform("qualification")] = PlatformConfig(enabled=True)
+    from __main__ import home, event_hooks, journals
+    event_hooks.register_events(ctx, home, journals)
 ''')
 
 config = GatewayConfig()
+module = Path(__file__).parent.parent / "plugin" / "cotal" / "connected_plugin.py"
+spec = importlib.util.spec_from_file_location("qualification_connected_hooks", module)
+event_hooks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(event_hooks)
+journals = home / "qualification-journals"
+journals.mkdir(mode=0o700)
 
 async def main():
     os.environ["QUALIFICATION_ALLOW_ALL_USERS"] = "true"
@@ -110,6 +120,35 @@ async def main():
             return False
         first = current()
         print("native tool context: passed", flush=True)
+        if any(journals.iterdir()):
+            return False
+        print("preapproval events excluded: passed", flush=True)
+        journal = journals / "fixture.jsonl"
+        journal.touch(mode=0o600)
+        marker = journals / (hashlib.sha256(first.encode()).hexdigest() + ".json")
+        marker.write_text(json.dumps({"journal": str(journal), "route": key}))
+        await message("ECHO:qualification-bound-reply")
+        records = [json.loads(line) for line in journal.read_text().splitlines()]
+        if ([row["k"] for row in records] != ["start", "user", "assistant", "done"]
+                or "qualification-bound-reply" not in records[2].get("content", "")
+                or len({row["key"] for row in records}) != 1):
+            return False
+        print("bound native turn events: passed", flush=True)
+        before_sibling = journal.read_bytes()
+        sibling = adapter.build_source(chat_id="fixture-sibling", user_id="fixture-person")
+        await runner._handle_message(MessageEvent(text="ECHO:qualification-sibling", message_type=MessageType.TEXT, source=sibling))
+        if journal.read_bytes() != before_sibling:
+            return False
+        print("sibling events excluded: passed", flush=True)
+        marker.write_text(json.dumps({"journal": str(journal), "route": key, "withholdText": True}))
+        await message("ECHO:qualification-withheld-canary")
+        appended = journal.read_bytes()[len(before_sibling):]
+        withheld = [json.loads(line) for line in appended.splitlines()]
+        if (b"qualification-withheld-canary" in appended
+                or [row["k"] for row in withheld] != ["start", "user", "assistant", "done"]
+                or any(row.get("content") or row.get("withheld") is not True for row in withheld[1:3])):
+            return False
+        print("withheld native text excluded: passed", flush=True)
         await message("/new")
         second = current()
         if not second or second == first:

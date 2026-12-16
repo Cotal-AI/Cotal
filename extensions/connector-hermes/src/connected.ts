@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
-import { rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { createCodexPersonalHost, inProcessGatewayTools, type CommandDispatcher } from "@cotal-ai/connector-core";
 import { connectedStore } from "./connected-store.js";
@@ -15,6 +15,7 @@ const call = z.object({ session: sessionId, tool: z.string(), args: z.unknown() 
 /** Private stdio inherited by the plugin's child; mesh callers never see native coordinates. */
 export async function serveConnected(input: unknown): Promise<void> {
   const config = configuration.parse(input);
+  accessSync(config.journalDir, constants.W_OK | constants.X_OK);
   const store = connectedStore(config.home);
   const revoked = new Set<string>();
   const pinned = new Map<string, unknown>();
@@ -58,9 +59,9 @@ export async function serveConnected(input: unknown): Promise<void> {
       const binding = createHash("sha256").update(thread).digest("hex");
       const marker = join(config.journalDir, `${binding}.json`);
       writeFileSync(journal, "", { flag: "wx", mode: 0o600 });
-      try { writeFileSync(marker, JSON.stringify({ journal, route: pinned.get(thread) }), { flag: "wx", mode: 0o600 }); }
+      try { writeFileSync(marker, JSON.stringify({ journal, route: pinned.get(thread), withholdText: agentConfig.eventPayloadsWithheld === true }), { flag: "wx", mode: 0o600 }); }
       catch (error) { unlinkSync(journal); throw error; }
-      const events = startHermesEvents(agent, agentConfig, journal, env);
+      const events = startHermesEvents(agent, agentConfig, journal, env, agentConfig.eventPayloadsWithheld === true);
       const wake = setInterval(() => events.holder.flush(journal), 250);
       wake.unref();
       return { async stop() {

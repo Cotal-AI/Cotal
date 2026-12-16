@@ -53,7 +53,7 @@ export interface HermesEvents {
  * end, and the plane reads the two merged. A wake (any hook event, any delta line) flushes the
  * holder; the files are the data path.
  */
-export function startHermesEvents(agent: MeshAgent, config: AgentConfig, journal: string, env: NodeJS.ProcessEnv = process.env): HermesEvents {
+export function startHermesEvents(agent: MeshAgent, config: AgentConfig, journal: string, env: NodeJS.ProcessEnv = process.env, withholdText = false): HermesEvents {
   const threadId = basename(journal, ".jsonl");
   const harness = new JsonlFileSource<HermesJournalRecord>(journal);
   let lock: PrincipalLock | undefined;
@@ -93,6 +93,7 @@ export function startHermesEvents(agent: MeshAgent, config: AgentConfig, journal
         resumeRunId: resume.brackets?.run,
         seed: await streamSeed(location.deltaJournalPath, resume.sourceCursor, resume.brackets ?? null),
         reasoning: config.reasoningEvents,
+        withholdText,
       });
       return AguiEmitter.start({
         endpoint: agent.eventPlane.events(),
