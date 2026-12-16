@@ -144,6 +144,7 @@ async def switch_session(runner: Any, source: Any, model: Optional[str], variant
     """Use Hermes's session-scoped model and reasoning overrides on an adopted profile."""
     from gateway.platforms.base import MessageEvent, MessageType
     from hermes_constants import VALID_REASONING_EFFORTS, parse_reasoning_effort
+    from tools import slash_confirm
     from .commands import operator_commands
 
     if variant is not None and variant not in ("none", *VALID_REASONING_EFFORTS):
@@ -160,9 +161,15 @@ async def switch_session(runner: Any, source: Any, model: Optional[str], variant
 
     if model is not None:
         # Explicit --session keeps the operator's profile defaults and other chats intact.
+        slash_confirm.clear_if_stale(key)
+        if slash_confirm.get_pending(key):
+            raise SwitchRefused("failed-precondition", "finish the operator chat's pending Hermes confirmation first")
         before = runner._session_model_overrides.get(key)
         event = MessageEvent(text=f"/model {model} --session", message_type=MessageType.TEXT, source=source)
         await runner._handle_model_command(event)
+        if slash_confirm.get_pending(key):
+            slash_confirm.clear(key)
+            raise SwitchRefused("failed-precondition", "Hermes requires its native confirmation; use the operator chat's /model command")
         after = runner._session_model_overrides.get(key)
         if after is before:
             raise SwitchRefused("failed-precondition", "Hermes declined the operator model switch")
