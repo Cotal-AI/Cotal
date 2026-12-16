@@ -346,7 +346,10 @@ mod tests {
     /// does not name crosses as request-unconfirmed.
     #[test]
     fn every_request_error_crosses_as_a_closed_word() {
-        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        // RequestError carries static words, so the fixture they come from lives for the whole run.
+        static DOC: std::sync::LazyLock<serde_json::Value> =
+            std::sync::LazyLock::new(|| serde_json::from_str(RESULT_CASES).expect("result-cases.json parses"));
+        let doc = &*DOC;
         let words: Vec<&str> = doc["requestWords"].as_array().expect("requestWords").iter().map(|word| word.as_str().expect("a word")).collect();
         let reasons: Vec<&str> = doc["unsupportedReasons"].as_array().expect("unsupportedReasons").iter().map(|word| word.as_str().expect("a word")).collect();
         let mut cases: Vec<(RequestError, String)> = vec![
