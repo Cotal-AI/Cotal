@@ -48,6 +48,7 @@ interface HeldSteer {
   readonly runId: string;
   dispatched: boolean;
   readonly settle: (outcome: SteerSettled) => void;
+  readonly reject: (error: Error) => void;
 }
 
 function steerDetailsOf(message: unknown): PiSteerDetails | undefined {
@@ -67,11 +68,15 @@ function matchesOpen(open: PiOpenRun | undefined, turn: object, threadId: string
 /** Build the owner steer controller and its `SteerDispatcher` for one pi runtime. */
 export function createPiSteer(host: PiSteerHost): PiSteer {
   const held: HeldSteer[] = [];
-  const dropWhere = (match: (entry: HeldSteer) => boolean): void => {
+  const endEntry = (entry: HeldSteer): void => {
+    if (entry.dispatched) entry.reject(new Error("pi did not confirm the dispatched steer in its active turn"));
+    else entry.settle({ outcome: "dropped" });
+  };
+  const endWhere = (match: (entry: HeldSteer) => boolean): void => {
     for (let i = held.length - 1; i >= 0; i--) {
       if (!match(held[i]!)) continue;
       const [entry] = held.splice(i, 1);
-      entry!.settle({ outcome: "dropped" });
+      endEntry(entry!);
     }
   };
   const dispatcher: SteerDispatcher<PiSteerTarget> = {
@@ -89,8 +94,11 @@ export function createPiSteer(host: PiSteerHost): PiSteer {
     async steer(target, { id, text }): Promise<SteerPending> {
       if (host.activeTurn() !== target.turn || !matchesOpen(host.openRun(), target.turn, target.threadId, target.runId))
         throw new SteerRefused("that run is not the active turn");
-      const pending = new Promise<SteerSettled>((resolve) => {
-        held.push({ id, text, turn: target.turn, threadId: target.threadId, runId: target.runId, dispatched: false, settle: resolve });
+      const pending = new Promise<SteerSettled>((resolve, reject) => {
+        held.push({
+          id, text, turn: target.turn, threadId: target.threadId, runId: target.runId,
+          dispatched: false, settle: resolve, reject,
+        });
       });
       pending.catch(() => {});
       return { pending };
@@ -104,7 +112,7 @@ export function createPiSteer(host: PiSteerHost): PiSteer {
     },
     onTurnBoundary(turn, stopReason, aborted) {
       const open = host.openRun();
-      dropWhere((entry) => !turn || entry.turn !== turn || !matchesOpen(open, entry.turn, entry.threadId, entry.runId));
+      endWhere((entry) => !turn || entry.turn !== turn || !matchesOpen(open, entry.turn, entry.threadId, entry.runId));
       if (!turn || aborted || stopReason === "error" || stopReason === "aborted") return;
       for (const entry of [...held]) {
         if (entry.dispatched) continue;
@@ -117,7 +125,7 @@ export function createPiSteer(host: PiSteerHost): PiSteer {
             details: { version: 1, steerId: entry.id, runId: entry.runId },
           });
         } catch {
-          dropWhere((candidate) => candidate.id === entry.id);
+          endWhere((candidate) => candidate.id === entry.id);
         }
       }
     },
@@ -129,13 +137,13 @@ export function createPiSteer(host: PiSteerHost): PiSteer {
       const [entry] = held.splice(index, 1);
       const open = host.openRun();
       if (!turn || entry!.turn !== turn || entry!.runId !== details.runId || !matchesOpen(open, entry!.turn, entry!.threadId, entry!.runId)) {
-        entry!.settle({ outcome: "dropped" });
+        entry!.reject(new Error("pi dequeued a steer outside its expected active turn"));
         return;
       }
       entry!.settle({ outcome: "appended" });
     },
     onAgentEnd() {
-      for (const entry of held.splice(0)) entry.settle({ outcome: "dropped" });
+      for (const entry of held.splice(0)) endEntry(entry);
     },
   };
 }

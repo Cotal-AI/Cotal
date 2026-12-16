@@ -178,9 +178,10 @@ reports `Pi did not compact this conversation.` with no provider request.
 While the event plane is armed and displays an open run, `steer` accepts the owner's words for that
 run (`steerReach` `tool-boundary`, `steerAs` `note`). The connector holds the words as `pending` until
 Pi finishes the current assistant step, then queues them into that active turn before Pi starts its
-next request. Once Pi dequeues the steered message, the steer settles as `delivered` (`started` in
-`sent`) and the continuation stays on the same open run. If the turn ends or aborts first, nothing is
-queued into Pi and the steer settles as `refused`.
+next request. Once Pi dequeues the steered message in that active turn, the steer settles as `delivered`
+(`started` in `sent`) and the continuation stays on the same open run. If the turn ends or aborts before
+the words are queued into Pi, nothing is sent and the steer settles as `refused`. If the turn aborts or
+ends after Pi queued the words, the steer settles as `unknown` because Pi can retain queued messages.
 
 `turn` sends the owner's words to Pi as the user's own message, with `sendUserMessage` and without
 `expandPromptTemplates`, so Pi takes the text as typed, a leading `/` included. Each image follows
