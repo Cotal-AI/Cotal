@@ -110,10 +110,17 @@ const SETTINGS = [
 ] as const;
 
 /** Codex's config layers by precedence, a higher one overriding a lower one (codex-cli 0.173.0,
- *  config `config_layer_source.rs:80-98` `ConfigLayerSource::precedence`). A `setting-set` writes
- *  the user layer (rank 20), so it takes effect only where the value comes from a layer below it.
- *  `config/read` reports no origin for a key only Codex's packaged defaults set, as it drops that
- *  layer's origins (app-server `config_manager_service.rs:179-181`). */
+ *  config `config_layer_source.rs:80-98` `ConfigLayerSource::precedence`), keyed by the layer type
+ *  `config/read` reports: the serde tag of app-server-protocol `v2/config.rs:31-111`
+ *  `ConfigLayerSource`, camelCase. A `setting-set` writes the user layer (rank 20), so it takes
+ *  effect only where the value comes from that layer or one below it. OpenAI's managed
+ *  configuration page (developers.openai.com/codex/enterprise/managed-configuration) splits admin
+ *  control the same way: requirements are "admin-enforced constraints that users can't override",
+ *  while configuration defaults are "system or cloud-managed config.toml settings that users can
+ *  override". A requirement reaches `config/read` with no origin, so its row is left out. The 0.173
+ *  loader pushes macOS managed config as `legacyManagedConfigTomlFromMdm` (config `loader/mod.rs:506-507`),
+ *  above user. `config/read` reports no origin for a key only Codex's packaged defaults set, as it
+ *  drops that layer's origins (app-server `config_manager_service.rs:179-181`). */
 const LAYER_RANK: Record<string, number> = {
   packagedDefaults: -10, mdm: 0, system: 10, enterpriseManaged: 15, user: 20,
   project: 25, sessionFlags: 30, legacyManagedConfigTomlFromFile: 40, legacyManagedConfigTomlFromMdm: 50,
