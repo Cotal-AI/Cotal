@@ -26,6 +26,6 @@
 
 ## Presence and acceptance
 
-The serving endpoint advertises `prompts: {open: 0, seq}` when it has no prompts, including a host that cannot offer them. That is the existing §6 signal (`packages/core/src/endpoint-principal-serve.ts:98`). The field is absent if the agent endpoint is unavailable. Distinguishing an empty desk from an unsupported local hook path in presence would require a separate protocol decision.
+The serving endpoint advertises `prompts: {open: 0, seq}` when it has no prompts. That is the existing §6 signal (`SPEC.md:515`, `packages/core/src/endpoint-principal-serve.ts:98`). The field is absent if the agent endpoint is unavailable. Presence cannot distinguish a host that never feeds its desk from one whose desk is idle. This prototype adds no such signal.
 
 The connected smoke drives the built `hook.cjs` through an explicitly bound fixture and answers through the real broker and owner endpoint. It covers the local handoff and receipt. The real Claude dialog race and owner-session UI still need acceptance. The adapter reports a receipt as `delivered`; socket close, scope end and matching batch evidence retain their existing weaker meanings (`extensions/connector-claude-code/src/prompts.ts:177`).
