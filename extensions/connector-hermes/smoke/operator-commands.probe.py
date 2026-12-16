@@ -176,7 +176,10 @@ out["open"] = asyncio.run(adapter._commands())["commands"]
 POLICY["enabled"] = True
 out["gated"] = asyncio.run(adapter._commands())["commands"]
 out["extensions"] = asyncio.run(adapter._native({"t": "native", "kind": "extensions"}))["rows"]
-out["skillPlatforms"] = SKILL_PLATFORMS
+out["skillPlatforms"] = list(SKILL_PLATFORMS)
+out["seen"] = list(SEEN)
+
+
 async def handler(event):
     return event.text
 
@@ -188,7 +191,6 @@ adapter.gateway_runner._is_user_authorized = lambda _: True
 adapter.gateway_runner._session_key_for_source = lambda _: "operator"
 adapter.gateway_runner._running_agents = {}
 adapter._active_sessions = {}
-out["seen"] = list(SEEN)
 
 
 async def execute(name, args=""):
