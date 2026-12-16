@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
 import { webcrypto } from "node:crypto";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CLUSTER, AGENT_COMMANDS, agentBrowserContractSource, agentClusterArtifacts, agentPromptDigest, agentPromptDigestAsync, type PromptContent } from "../src/agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_COMMANDS, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, agentBrowserContractSource, agentClusterArtifacts, agentPromptDigest, agentPromptDigestAsync, type PromptContent } from "../src/agent-endpoint.js";
 import { generateBrowserContracts } from "../src/browser-validators-build.js";
 import { buildClusterArtifacts, buildClusterDocument } from "../src/endpoint-cluster.js";
 
@@ -136,10 +136,13 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, AGENT_COMMANDS.filter(c => c.name !== "model-choices" && c.name !== "turn-now")));
-check("removing the two additive commands reproduces the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
+const previousCommands = AGENT_COMMANDS.filter(c => c.name !== "model-choices" && c.name !== "turn-now")
+  .map(c => c.name === "native-controls" ? { ...c, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : c);
+const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, previousCommands));
+check("the legacy native-controls output and original command set reproduce the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
 check("the source names the current cluster's closure digest", source.clusterDigest === agentClusterArtifacts().closureDigest, source.clusterDigest);
-check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@13");
+check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER));
+check("the source label names revision 14", source.label === "ai.cotal.agent@14", source.label);
 const generated = generateBrowserContracts([source]);
 const pinned = new Set(source.document.commands.flatMap((c) => [c.inputDigest, c.outputDigest]));
 check("the generator accepts the source: one cluster, one validator per distinct schema", generated.clusters === 1 && generated.closures === pinned.size, { clusters: generated.clusters, closures: generated.closures, distinct: pinned.size });

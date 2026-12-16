@@ -6,15 +6,18 @@ import { buildClusterDocument } from "../src/endpoint-cluster.js";
 import { EpEnvelopeError, parseEndpointReply, type EndpointReply } from "../src/endpoint-envelope.js";
 import { EndpointPrincipalServe } from "../src/endpoint-principal-serve.js";
 import { servePrincipalRoute } from "../src/endpoint-serve.js";
-import { compileContract } from "../src/schema-profile.js";
 
 const { check, finish } = createSuite();
 const command = "native-controls";
 const current = AGENT_CONTRACTS[command]!;
-const legacy = { input: current.input, output: compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA }) };
+const legacy = nativeControlsContractFor();
+const registered = AGENT_CLUSTER.commands.find(row => row.name === command)!;
+const shippedInput = "sha256:db5901640d135e751eeae5123cac98a69d2873e5a7be7eae4d82f41fc329c0da";
 check("the stock and revision 14 native-controls output pins match their published digests",
-  legacy.output.closureDigest === "sha256:de6c7069c250e1da303745da0d9570a8d806aad42479cf9ccc14b1cc82e3fbc6" &&
-  current.output.closureDigest === "sha256:2f709614477b25e14f0295581bbd707be5aabd61a74883058dc2b972bdc86ec2");
+  legacy.input.closureDigest === shippedInput && current.input.closureDigest === shippedInput && registered.inputDigest === shippedInput &&
+  legacy.output.closureDigest === "sha256:cc06f5d1402d1f39cff87f4ce35fc5f568f6afb150c53b2f2ed582906b95b1d8" &&
+  current.output.closureDigest === "sha256:b64e98099f5a01757da64291a9395bb678d77e361369d6af2b093d52f402d42a" &&
+  registered.outputDigest === current.output.closureDigest);
 const principal = { owner: "u_alice", actor: "coder", uid: "a".repeat(26), runtimeId: "runtime-fixture" };
 const caller = { owner: principal.owner, actor: "web", uid: "b".repeat(26) };
 const row = { id: "f".repeat(16), title: "Fixture server", scope: "profile", origin: "configured", transport: "http", connection: "disabled" };
