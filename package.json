@@ -398,6 +398,7 @@
     "smoke:manager-reads-path": "tsx implementations/manager/smoke/manager-reads-path.smoke.ts",
     "smoke:manager-harness-sessions": "tsx implementations/manager/smoke/harness-sessions.smoke.ts",
     "smoke:manager-spawn-catalog-choice": "tsx implementations/manager/smoke/spawn-catalog-choice.smoke.ts",
+    "smoke:manager-models-launch-unavailable": "tsx implementations/manager/smoke/models-launch-unavailable.smoke.ts",
     "smoke:manager-sleep-wake": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/sleep-wake.smoke.ts",
     "smoke:manager-seat-record-overwrite": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/seat-record-overwrite.smoke.ts",
     "smoke:manager-adopt-typed-refusal": "pnpm --filter cotal-ai... build && tsx implementations/manager/smoke/adopt-typed-refusal.smoke.ts",
