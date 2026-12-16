@@ -306,4 +306,62 @@ mod tests {
         assert_eq!((offer, version.as_deref() == Some("0.207.0"), proven), (None, false, Proven::Absent),
             "an unresolved install is neither offered over nor claimed");
     }
+
+    // Design tests: a proposal for how an install without proof is presented, not an approved phase or a changed
+    // contract. They name the existing phase word 'unconfirmed' and the existing reason 'unreadable-result', and read
+    // through the existing readers only. The receipt's JSON is serde_json's serialization of what read_applied returns.
+
+    fn applied_json(state: &State) -> Option<serde_json::Value> {
+        read_applied(&state.0).ok().map(|receipt| serde_json::to_value(receipt).unwrap())
+    }
+
+    #[test]
+    fn design_an_install_without_its_last_installed_pointer_reads_unconfirmed() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("unconfirmed", None, None, None, Proven::Absent));
+        assert_eq!(applied_json(&state), Some(serde_json::Value::Null), "the receipt crosses as JSON null");
+    }
+
+    #[test]
+    fn design_an_unconfirmed_install_keeps_only_the_earlier_proven_receipt() {
+        let state = state();
+        put(&state, &format!("runs/{B}.json"), &installed_run(B, 1000, "0.205.0", WINDOW));
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 2000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("unconfirmed", None, None, None, installed("0.205.0", WINDOW)));
+    }
+
+    #[test]
+    fn design_a_later_newer_check_does_not_bypass_an_unconfirmed_install() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 3000, "0.207.0", "0.208.0"));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_check_after_install(&state);
+        assert_eq!(seen(&state), ("unconfirmed", None, None, None, Proven::Absent));
+    }
+
+    #[test]
+    fn design_a_last_installed_pointer_to_a_missing_run_is_unreadable() {
+        let state = state();
+        put(&state, "last-install.json", &pointer(B));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
+    }
+
+    #[test]
+    fn design_a_last_installed_pointer_to_an_invalid_run_is_unreadable() {
+        let state = state();
+        put(&state, &format!("runs/{B}.json"), "{");
+        put(&state, "last-install.json", &pointer(B));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
+    }
 }
