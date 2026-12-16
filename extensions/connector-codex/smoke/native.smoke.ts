@@ -723,8 +723,11 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
         { itemId: "cmd-done", processId: "4101", command: "npm run dev", cwd: CWD, osPid: 9001, cpuPercent: null, rssKb: null },
         { itemId: "cmd-live", processId: "4102", command: "make test", cwd: CWD, osPid: 9002, cpuPercent: null, rssKb: null },
       ], nextCursor: null }) });
+    // The dispatcher hears Codex's notifications from when the lane attaches it, so the command
+    // completes after that, as it does on a live seat.
+    const lane = laneFor(host);
     host.emit("native", "item/completed", { threadId: THREAD, turnId: "t1", item: { type: "commandExecution", id: "cmd-done" } });
-    return { host, lane: laneFor(host) };
+    return { host, lane };
   };
   const act = (lane: NativeLane, view: Page<"tasks">, resourceId: string) =>
     lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "task-stop", resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
@@ -753,8 +756,11 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     view = await page(lane, "tasks");
     const refused = await act(lane, view, terminalsOf(view)[0]!.id);
     check("task-stop: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+  }
+  {
+    const { host, lane } = setup();
     host.writeAnswer = "lost";
-    view = await page(lane, "tasks");
+    const view = await page(lane, "tasks");
     const lost = await act(lane, view, terminalsOf(view)[0]!.id);
     check("task-stop: a lost answer is unknown", lost.ok && lost.data.state.status === "unknown", lost);
   }
@@ -823,8 +829,13 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     stopApplying();
     const unread = await act(lane, view, updates.id, false);
     check("setting-set: a write Codex answers but does not read back is unknown", unread.ok && unread.data.state.status === "unknown", unread);
+  }
+  {
+    // A fresh seat: an unknown action keeps the lane's one slot until it settles.
+    const { host, lane } = setup();
     host.writeAnswer = "rpc-error";
-    const refused = await act(lane, await page(lane, "settings"), updates.id, false);
+    const view = await page(lane, "settings");
+    const refused = await act(lane, view, by(view, "check-updates-on-startup").id, false);
     check("setting-set: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
   }
   {
