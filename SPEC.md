@@ -7291,8 +7291,7 @@ gets the closed reply without persistence. A caller uses the revision 14 output 
 inline cluster returned by principal `describe` on the addressed runtime declares that digest and the
 downstream reader accepts it. Otherwise it pins the legacy output; a reader that declares no support
 gets the legacy shape on every page, including pages returned from a cache. A caller can cache the
-description by runtime. An unavailable or invalid description also selects the legacy pin. The caller
-never retries a refused native read to negotiate a pin. The other command digests are unchanged, so a caller pinned
+description by runtime; it never retries a refused native read to negotiate a pin. The other command digests are unchanged, so a caller pinned
 to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
