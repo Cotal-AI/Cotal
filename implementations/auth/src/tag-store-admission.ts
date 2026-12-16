@@ -33,12 +33,12 @@ const isRefusal = (value: object): value is TagRefusal => "clause" in value;
 function deriveWriter(caller: TagCaller, world: TagWorld): { writer: VerifiedTagWriter; owner: string } | TagRefusal {
   if (caller.kind === "person") {
     if (world.members[caller.key] !== "active") return refusal("15.2", "permission-denied", "the caller is not an active member");
-    return { writer: { kind: "person", id: caller.key } as VerifiedTagWriter, owner: caller.key };
+    return { writer: { kind: "person", id: caller.key } as TagAssignment["addedBy"] as VerifiedTagWriter, owner: caller.key };
   }
   const identity = world.agents[caller.agentUid];
   if (!identity || identity.state !== "active" || !identity.linked)
     return refusal("15.1", "permission-denied", "the writing agent has no linked active identity record");
-  return { writer: { kind: "agent", agentUid: caller.agentUid } as VerifiedTagWriter, owner: identity.owner };
+  return { writer: { kind: "agent", agentUid: caller.agentUid } as TagAssignment["addedBy"] as VerifiedTagWriter, owner: identity.owner };
 }
 
 function missingObject(object: TagObjectKey, world: TagWorld): string | undefined {
