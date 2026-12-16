@@ -45,6 +45,8 @@ const fake = {
       data: [{ ...archivedTemplate, id: SAVED, name: "Saved one", status: { type: "notLoaded" } }, { ...archivedTemplate, id: RUNNING, name: "Running one", status: { type: "active", activeFlags: [] } }],
       nextCursor: null,
     };
+    // Settings from the person's own config.toml: on a Manager-started agent these would be editable.
+    if (method === "config/read") return { config: { model_verbosity: "low", check_for_update_on_startup: true }, origins: { model_verbosity: { name: { type: "user" } }, check_for_update_on_startup: { name: { type: "user" } } } };
     const a = fixtures[method];
     if (a === undefined) throw new Error(`unexpected ${method}`);
     return structuredClone(a);
@@ -118,6 +120,17 @@ type Sessions = Extract<NativeControlsOutput, { kind: "sessions" }>;
 for (const kind of ["accounts", "settings"]) {
   const r = await read(kind);
   check(`${kind}: served, and no row offers an action`, r.ok && (r.data as { items: { actions: unknown[] }[] }).items.every((x) => x.actions.length === 0), r);
+}
+{
+  // Settings from the person's own config.toml read as values only: never editable, never written.
+  const r = await read("settings");
+  const rows = r.ok ? (r.data as { items: { setting: string; editable: boolean; actions: unknown[]; choices?: unknown }[] }).items : [];
+  check("settings from the person's own config.toml are shown, never editable, and offer no setting-set",
+    rows.length === 2 && rows.every((x) => !x.editable && x.actions.length === 0 && x.choices === undefined), rows);
+  const revision = r.ok ? (r.data as { revision: string }).revision : "";
+  const firstId = r.ok ? (r.data as { items: { id: string }[] }).items[0]?.id ?? "" : "";
+  const set = await act(revision, "setting-set", firstId, { value: "high" });
+  check("setting-set is unimplemented for a connected conversation", !set.ok && set.code === "unimplemented", set);
 }
 check("plugin/installed and skills/list were never sent", calls.every((c) => c.method !== "plugin/installed" && c.method !== "skills/list"));
 check("only the allowed reads and writes reached Codex", calls.every((c) => CONNECTED_READS.has(c.method) || CONNECTED_WRITES.has(c.method)), [...new Set(calls.map((c) => c.method))]);

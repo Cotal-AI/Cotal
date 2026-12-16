@@ -86,6 +86,12 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       return codex.request(method, params);
     },
     nameThread: () => Promise.reject(new Error("a connected conversation is not renamed from Cotal")),
+    // The shared dispatcher's writes (skills, settings, MCP sign-in, terminal stops) never run here:
+    // they would change the person's own Codex config or need the loaded thread. Archive and
+    // unarchive go through `codex.request` below, under CONNECTED_WRITES.
+    nativeWrite: (method) => Promise.reject(new Error(`${method} is not served for a connected conversation`)),
+    // The person's MCP sign-ins are theirs; this conversation starts none.
+    mcpSignIn: false,
     // The second app-server reports no change of the person's thread; every read is fresh.
     on: () => undefined,
   };
@@ -100,7 +106,13 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       // History names a session by the row id the sessions read issued.
       if (q.kind === "history") return sessions.history(q);
       const page = await inner.read(q);
-      return { ...page, items: page.items.map((row) => ({ ...row, actions: [] })) };
+      // Nothing here writes the person's own config: a setting is shown, never editable.
+      return { ...page, items: page.items.map((row) => {
+        if (q.kind !== "settings") return { ...row, actions: [] };
+        const shown: Record<string, unknown> = { ...row, actions: [], editable: false };
+        delete shown.choices;
+        return shown as typeof row;
+      }) };
     },
     async act(req: NativeActRequest) {
       const row = sessions.row(req.resourceId);
