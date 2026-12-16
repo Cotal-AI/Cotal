@@ -38,7 +38,8 @@ export function settingWrites(host: () => SettingHost, idOf: (setting: string) =
       throw e;
     }
     const after = (await read()).find((r) => r.id === req.resourceId);
-    if (after?.value !== value || !after.editable) throw new Error("Codex wrote the setting but reads another value");
+    // Codex took the write, so a row that is gone or reads another value leaves the outcome unknown.
+    if (!after || after.value !== value || !after.editable) throw new Error("Codex wrote the setting but reads another value");
     return { status: "applied" };
   }
   return { act };

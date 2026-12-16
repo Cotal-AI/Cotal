@@ -828,6 +828,20 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     check("setting-set: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
   }
   {
+    // Codex takes the write, then the setting is gone from its read (another layer now hides it).
+    const { host, lane, origins } = setup();
+    const view = await page(lane, "settings");
+    const updates = by(view, "check-updates-on-startup");
+    const write = host.nativeWrite.bind(host);
+    host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      if (method === "config/batchWrite") delete origins.check_for_update_on_startup;
+      return out;
+    };
+    const gone = await act(lane, view, updates.id, false);
+    check("setting-set: a write whose row is gone on re-read is unknown, never applied", gone.ok && gone.data.state.status === "unknown", gone);
+  }
+  {
     const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
     const other = await driver.nativeWrite("config/batchWrite", { key: "approval_policy", value: "never" }).then(() => "sent", (e: Error) => e.message);
     check("the driver writes only its listed config keys", other === "a setting names one listed config key and a scalar", other);
