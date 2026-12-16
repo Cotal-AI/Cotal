@@ -376,7 +376,11 @@ if (process.platform === "linux") {
         plan.args.includes("--session-id") && state?.sessionId === id && state?.status === "running", { args: plan.args, state });
     } finally { discardLaunchArtifacts(proved.artifacts); }
     writeFileSync(claude, "#!/bin/sh\necho '2.1.331 (Claude Code)'\n");
-    check("an unqualified binary refuses structured mode instead of starting the terminal", /requires.*2\.1\.332/.test(refusal({})));
+    check("an unqualified binary refuses structured mode instead of starting the terminal", /requires.*2\.1\.332 or 2\.1\.346/.test(refusal({})));
+    writeFileSync(claude, "#!/bin/sh\necho '2.1.346 (Claude Code)'\n");
+    check("the other qualified version exposes structured mode", claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",") === "interactive,structured" && refusal({}) === "");
+    writeFileSync(claude, "#!/bin/sh\necho '2.1.347 (Claude Code)'\n");
+    check("a version newer than the qualified set is refused", claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",") === "interactive" && /requires.*2\.1\.346/.test(refusal({})));
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previous;

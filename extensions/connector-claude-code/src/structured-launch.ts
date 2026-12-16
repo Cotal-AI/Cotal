@@ -7,7 +7,7 @@ import { aclEnv, controlEndpoint, launchArmsEvents, launchEnv, materialEnv, mcpS
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
-import { STRUCTURED_VERSION, record, structuredArgs } from "./structured-transport.js";
+import { STRUCTURED_VERSIONS, record, structuredArgs } from "./structured-transport.js";
 import { pinSession } from "./session-state.js";
 
 export const PERMISSION_MODE_ID = "permission-mode";
@@ -34,7 +34,7 @@ function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record
   if (!bin) return undefined;
   const version = spawnSync(bin, ["--version"], { env, encoding: "utf8", timeout: 2_000, maxBuffer: 8192, windowsHide: true });
   const named = version.stdout?.trim().split(/\s/, 1)[0];
-  return version.status === 0 && named === STRUCTURED_VERSION ? bin : undefined;
+  return version.status === 0 && named !== undefined && STRUCTURED_VERSIONS.includes(named) ? bin : undefined;
 }
 
 export function claudeSeatModes(opts: SeatModeOpts = {}): readonly SeatModeInfo[] {
@@ -81,7 +81,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant)) throw new Error("Claude Code does not support that effort level.");
   if (opts.model?.startsWith("-")) throw new Error("Claude Code model ids cannot begin with a hyphen.");
   const bin = qualifiedBinary(opts, nativeEnv);
-  if (!bin) throw new Error(`Structured Claude Code requires the direct Linux runtime and Claude Code ${STRUCTURED_VERSION}.`);
+  if (!bin) throw new Error(`Structured Claude Code requires the direct Linux runtime and Claude Code ${STRUCTURED_VERSIONS.join(" or ")}.`);
   if (!trusted(opts.cwd, nativeEnv)) throw new Error("Trust this working directory in Claude Code before launching a structured seat.");
   const permissionMode = permission(opts);
   const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",

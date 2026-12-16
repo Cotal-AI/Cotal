@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { claudeControlReply, claudeControlRequest, type AskClaude } from "./claude-initialize.js";
 
-export const STRUCTURED_VERSION = "2.1.332";
+export const STRUCTURED_VERSIONS: readonly string[] = ["2.1.332", "2.1.346"];
 export const STRUCTURED_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_REQUESTS = 16;
 const CONTROL_MS = 8_000;
