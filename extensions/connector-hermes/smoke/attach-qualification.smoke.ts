@@ -86,6 +86,25 @@ try {
   console.log(`other settings touched: ${untouched ? "none" : actual ? changedLabels.join(",") : "not proven"}`);
   const comparable = snapshot.status === 0 && !!actual;
   console.log(`Hermes rewrote fixture config bytes: ${before.equals(readFileSync(configPath)) ? "no" : "yes"}`);
+  const stockHome = join(root, "hermes-stock");
+  mkdirSync(stockHome);
+  const stockConfig = join(stockHome, "config.yaml");
+  const stockBefore = JSON.stringify(baseline);
+  writeFileSync(stockConfig, stockBefore);
+  const stockEnv = { ...env, HERMES_HOME: stockHome };
+  const stock = await new Promise<boolean>((resolve) => {
+    execFile("uv", uvArgs("python", [script, "--stock-startup"]), { cwd: root, env: stockEnv, timeout: 120_000 }, (error) => resolve(!error));
+  });
+  const stockSnapshot = stock ? spawnSync("uv", uvArgs("python", [script, "--config-snapshot"]), { cwd: root, env: stockEnv, encoding: "utf8", timeout: 30_000 }) : undefined;
+  let stockActual: Record<string, unknown> | undefined;
+  try { stockActual = JSON.parse(stockSnapshot?.stdout.split("\n").find((line) => line.startsWith("config snapshot: "))?.slice(17) ?? ""); } catch { /* No serialized snapshot. */ }
+  if (stockActual && actual) {
+    const stockChanged = [...new Set([...Object.keys(baseline), ...Object.keys(stockActual)])].filter((key) => !isDeepStrictEqual(Reflect.get(baseline, key), stockActual?.[key]));
+    const shared = changed.filter((key) => stockChanged.includes(key));
+    const fixtureOnly = changed.filter((key) => !stockChanged.includes(key));
+    console.log(`stock config rewrote bytes: ${readFileSync(stockConfig, "utf8") !== stockBefore}; changed key count: ${stockChanged.length}`);
+    console.log(`config changes shared with stock: ${shared.length}; fixture only: ${fixtureOnly.length}`);
+  } else console.log("stock config comparison: not proven");
   const passed = Number(classified) + outcomes.filter(Boolean).length + Number(comparable);
   console.log(`COTAL_SMOKE_SENTINEL cells=5 passed=${passed} failed=${5 - passed}`);
   if (passed !== 5 || !probe.ok) process.exitCode = 1;

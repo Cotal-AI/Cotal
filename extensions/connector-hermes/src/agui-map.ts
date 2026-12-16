@@ -24,7 +24,7 @@ import { hermesViewMeta } from "./tool-views.js";
 
 /** One line of the turn journal the plugin writes (plugin/cotal/journal.py). */
 export interface HermesJournalRecord {
-  k: "start" | "done" | "assistant" | "reply" | "tool";
+  k: "start" | "done" | "user" | "assistant" | "reply" | "tool";
   /** Unique per record, so each observation gets its own message id. */
   rid: string;
   /** Epoch milliseconds, stamped when the plugin wrote the record. */
@@ -163,6 +163,18 @@ export function createHermesMapper(opts: {
         if (open === null && pending.size === 0) return null;
         const events = assistant(rec);
         if (events.length === 0) return null;
+        if (open !== null) return { runId: open, events };
+        open = mint();
+        return { runId: open, events: [started(open, rec.ts), ...events] };
+      }
+      case "user": {
+        if (pending.size === 0 || !rec.content) return null;
+        const messageId = `${rec.rid}:text`;
+        const events = [
+          textMessageStart({ messageId, role: "user", timestamp: rec.ts }),
+          textMessageContent({ messageId, delta: rec.content, timestamp: rec.ts }),
+          textMessageEnd({ messageId, timestamp: rec.ts }),
+        ];
         if (open !== null) return { runId: open, events };
         open = mint();
         return { runId: open, events: [started(open, rec.ts), ...events] };

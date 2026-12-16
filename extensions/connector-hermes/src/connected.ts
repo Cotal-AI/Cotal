@@ -1,11 +1,14 @@
 import { createInterface } from "node:readline";
-import { isAbsolute } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute, join } from "node:path";
+import { rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { createCodexPersonalHost, inProcessGatewayTools, type CommandDispatcher } from "@cotal-ai/connector-core";
 import { connectedStore } from "./connected-store.js";
 import { hermesNative } from "./native.js";
+import { startHermesEvents } from "./events.js";
 
-const configuration = z.object({ home: z.string().refine(isAbsolute), argv: z.array(z.string().min(1)).min(2), release: z.string().min(1) });
+const configuration = z.object({ home: z.string().refine(isAbsolute), journalDir: z.string().refine(isAbsolute), argv: z.array(z.string().min(1)).min(2), release: z.string().min(1) });
 const sessionId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const call = z.object({ session: sessionId, tool: z.string(), args: z.unknown() });
 
@@ -35,8 +38,9 @@ export async function serveConnected(input: unknown): Promise<void> {
     async thread(id) {
       const row = current(id);
       if (typeof row.cwd !== "string" || !isAbsolute(row.cwd)) throw new Error("Hermes did not report this chat's directory");
-      return { id, cwd: row.cwd };
+      return { id, cwd: row.cwd, path: id };
     },
+    transcriptEnd: async () => "",
     commands(thread): CommandDispatcher {
       pinned.set(thread, current(thread).session_key);
       return {
@@ -49,7 +53,22 @@ export async function serveConnected(input: unknown): Promise<void> {
       };
     },
     released(thread) { pinned.delete(thread); revoked.delete(thread); },
-    events() { throw new Error("connected Hermes does not publish an event plane"); },
+    events(agent, agentConfig, env, thread) {
+      const journal = join(config.journalDir, `${randomUUID()}.jsonl`);
+      const binding = createHash("sha256").update(thread).digest("hex");
+      const marker = join(config.journalDir, `${binding}.json`);
+      writeFileSync(journal, "", { flag: "wx", mode: 0o600 });
+      try { writeFileSync(marker, JSON.stringify({ journal, route: pinned.get(thread) }), { flag: "wx", mode: 0o600 }); }
+      catch (error) { unlinkSync(journal); throw error; }
+      const events = startHermesEvents(agent, agentConfig, journal, env);
+      const wake = setInterval(() => events.holder.flush(journal), 250);
+      wake.unref();
+      return { async stop() {
+        clearInterval(wake);
+        rmSync(marker, { force: true });
+        try { await events.close(); } finally { rmSync(journal, { force: true }); }
+      } };
+    },
   });
   const tools = inProcessGatewayTools(host, "hermes-local", { space: true, selection: true, approvalResume: true });
   const byName = new Map(tools.map((tool) => [tool.name, tool]));

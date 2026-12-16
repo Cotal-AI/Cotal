@@ -7,8 +7,18 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { enableConnectedPlugin, writeConnectedOptIn } from "../src/connected-setup.js";
 import { connectedStore } from "../src/connected-store.js";
 import { hermesNative } from "../src/native.js";
+import { createHermesMapper } from "../src/agui-map.js";
 
 const { check, finish } = createSuite();
+const mapper = createHermesMapper({ threadId: "fixture", mintRunId: () => "run" });
+mapper({ harness: { k: "start", rid: "1", key: "turn", ts: 1 } });
+const user = mapper({ harness: { k: "user", rid: "2", key: "turn", ts: 1, content: "person message" } });
+const reply = mapper({ harness: { k: "assistant", rid: "3", key: "turn", ts: 2, content: "Hermes reply" } });
+const end = mapper({ harness: { k: "done", rid: "4", key: "turn", ts: 2, outcome: "success" } });
+check("completed connected turns publish paired user and assistant messages", user?.events.some((event) => event.type === "RUN_STARTED") === true &&
+  user.events.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "user") &&
+  reply?.events.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "assistant") === true &&
+  end?.events.some((event) => event.type === "RUN_FINISHED") === true);
 const original = "# Keep this setting\nmodel: example # Keep inline\nplugins:\n  enabled:\n    - existing # Keep plugin\n  entries: {}\n";
 const home = mkdtempSync(join(tmpdir(), "hermes-connected-"));
 const fixture = new DatabaseSync(join(home, "state.db"));

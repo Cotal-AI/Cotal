@@ -19,6 +19,17 @@ from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 
+if sys.argv[1:] == ["--stock-startup"]:
+    async def stock():
+        runner = GatewayRunner(GatewayConfig())
+        try:
+            await runner.start()
+        finally:
+            await runner.stop()
+
+    asyncio.run(stock())
+    raise SystemExit(0)
+
 home = Path(os.environ["HERMES_HOME"])
 plugin = home / "plugins" / "qualification"
 plugin.mkdir(parents=True)
