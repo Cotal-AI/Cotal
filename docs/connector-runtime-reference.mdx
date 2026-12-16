@@ -336,7 +336,7 @@ Stopping the agent moves every queued command to `refused` with `unavailable`. A
 The agent remembers the last 32 commands to end, and an older id is `not-found`.
 
 `turn-now` takes `{ text, images?, key }` for a new turn or `{ id, key }` to promote an existing queued turn. Both forms answer `{ id, stopped, where, ahead?, as }`.
-The queued turn keeps its id and read-back entry. Use `describe` to check for agent endpoint revision 14 before sending the id form. Revision 14 still accepts the revision 13 text form and its original input digest.
+The queued turn keeps its id and read-back entry. Use `describe` to check for agent endpoint revision 14 or later before sending the id form. These agents also accept the revision 13 text form and its original input digest.
 In one step the agent puts the turn at the front of the queue, behind earlier `turn-now` items, takes the connector's handle of the running turn, and asks the harness to stop that turn only.
 Until the stop answers, the agent starts nothing, these words included. A stop that names no turn can therefore at worst find the turn already ended and stop nothing, and it never reaches the owner's new words.
 `stopped` is `interrupted`, `idle` when no turn ran, `refused` when the harness did not accept the stop, or `unknown` when it failed.
@@ -348,6 +348,14 @@ The agent waits at most 10 seconds for the stop and then answers, so a caller se
 An unknown id is `not-found`. A known item that has left the queue returns `conflict` with its state. A queued command returns `failed-precondition`, and combining an id with text or images returns `bad-request`. These refusals leave the queue and the running turn alone.
 [Claude Code](claude-connector-reference.mdx#agent-commands) structured seats and plugin seats with an event plane serve it, and so does [Codex](codex-connector-reference.mdx#agent-commands).
 The states, codes and outcomes are in [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
+
+`queue` lists the order in which the command lane hands queued work to the harness. It names a held
+launch command separately and marks the launch command when it is listed. `queue-move` moves a
+queued turn before another turn, or to the front or back of its part. A `turn-now` item keeps its
+priority and ordinary turns stay behind the launch command. A move does not start or stop a turn.
+The read-back sequence advances when the order changes, while `sent` keeps its acceptance order.
+Both commands require a mesh that authenticates the owner. A reader uses `sent` presence to decide
+when to probe for queue support and `turn` to tell when the harness takes turns from the owner.
 
 ## Native controls [#native-controls]
 

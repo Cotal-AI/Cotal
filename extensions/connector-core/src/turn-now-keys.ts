@@ -47,9 +47,10 @@ function askStop(stop: () => Promise<"interrupted" | "idle">, isRefusal: (e: unk
     .then((s) => { clearTimeout(timer); settle(s); });
 }
 
-interface Held {
-  readonly answer: Promise<TurnNowOutput>;
+interface Held<T> {
+  readonly answer: T;
   readonly id: string;
+  readonly key: string;
   readonly fingerprint: string;
   heldUntil: number;
   settledAt?: number;
@@ -61,28 +62,32 @@ function fingerprint(input: TurnNowInput): string {
 }
 
 /** The key table of one command lane. */
-class TurnNowKeys {
-  private readonly keys = new Map<string, Held>();
-  private readonly envelopes = new Map<string, Held>();
+export class KeyTable<T> {
+  private readonly keys = new Map<string, Held<T>>();
+  private readonly envelopes = new Map<string, Held<T>>();
 
   constructor(private readonly now: () => number = () => performance.now()) {}
 
   /** The first answer a repeat gets: by its envelope, then by its key. Throws `bad-request` with one
    *  conflict detail when the key names another input. Undefined when neither is held. */
-  repeat(envelopeId: string, key: string, input: string, deadlineAt: number): Promise<TurnNowOutput> | undefined {
+  repeat(envelopeId: string, key: string, input: string, deadlineAt: number, caller?: string): T | undefined {
     this.expire();
-    const byEnvelope = this.envelopes.get(envelopeId);
+    const alias = this.alias(envelopeId, caller);
+    const byEnvelope = this.envelopes.get(alias);
     if (byEnvelope) {
+      if (caller !== undefined && (byEnvelope.key !== key || byEnvelope.fingerprint !== input)) {
+        throw new EpEnvelopeError("bad-request", "this envelope already names another request", undefined, "not-executed");
+      }
       byEnvelope.heldUntil = Math.max(byEnvelope.heldUntil, deadlineAt);
       return byEnvelope.answer;
     }
     const held = this.keys.get(key);
     if (!held) return undefined;
     if (held.fingerprint !== input)
-      throw new EpEnvelopeError("bad-request", "this key already names another turn-now input; make a new key for every turn-now",
+      throw new EpEnvelopeError("bad-request", caller === undefined ? "this key already names another turn-now input; make a new key for every turn-now" : "this key already names another queue move",
         [{ kind: AGENT_TURN_NOW_KEY_CONFLICT_DETAIL, heldId: held.id }], "not-executed");
     held.heldUntil = Math.max(held.heldUntil, deadlineAt);
-    if (!this.full()) this.envelopes.set(envelopeId, held);
+    if (!this.full()) this.envelopes.set(alias, held);
     return held.answer;
   }
 
@@ -93,11 +98,20 @@ class TurnNowKeys {
   }
 
   /** Bind `key` and `envelopeId` to the queued item and its answer. */
-  bind(envelopeId: string, key: string, input: string, id: string, answer: Promise<TurnNowOutput>, deadlineAt: number): void {
-    const held: Held = { answer, id, fingerprint: input, heldUntil: deadlineAt };
-    void answer.finally(() => { held.settledAt = this.now(); }).catch(() => {});
+  bind(envelopeId: string, key: string, input: string, id: string, answer: T, deadlineAt: number, caller?: string): void {
+    const alias = this.alias(envelopeId, caller);
+    if (caller !== undefined && this.envelopes.has(alias)) {
+      throw new EpEnvelopeError("internal", "a request envelope is already bound");
+    }
+    const held: Held<T> = { answer, id, key, fingerprint: input, heldUntil: deadlineAt };
+    if (answer instanceof Promise) void answer.finally(() => { held.settledAt = this.now(); }).catch(() => {});
+    else held.settledAt = this.now();
     this.keys.set(key, held);
-    this.envelopes.set(envelopeId, held);
+    this.envelopes.set(alias, held);
+  }
+
+  private alias(envelopeId: string, caller?: string): string {
+    return caller === undefined ? envelopeId : JSON.stringify([caller, envelopeId]);
   }
 
   private size(): number {
@@ -123,7 +137,7 @@ export interface TurnNowLane {
   /** Queue the words ahead of everything but earlier `turn-now` items, and answer their id. */
   enqueue(text: string, images: TurnImage[]): string;
   /** Move an existing queued turn into the same priority order, or refuse with its state. */
-  promote(id: string): void;
+  promote(id: string): (() => void) | undefined;
   /** Where the item stands now, and how many `turn-now` items start before it while it is queued. */
   place(id: string): { where: TurnNowOutput["where"]; ahead: number };
   /** The admission and any stop are settled, so the connector may take the next item. */
@@ -140,14 +154,28 @@ export interface TurnNowRequest {
 
 /** The step `turn-now` takes, and the stops in flight that hold every take. */
 export class TurnNowStep {
-  private readonly keys = new TurnNowKeys();
+  private readonly keys = new KeyTable<Promise<TurnNowOutput>>();
   private readonly stops = new Set<Promise<TurnNowStopped>>();
+  private readonly pendingAnswers = new Map<string, number>();
 
   constructor(private readonly lane: TurnNowLane) {}
 
   /** Settles when every stop in flight has answered; undefined when none is. */
   stopping(): Promise<void> | undefined {
     return this.stops.size ? Promise.all(this.stops).then(() => {}) : undefined;
+  }
+
+  pending(id: string): boolean {
+    return this.pendingAnswers.has(id);
+  }
+
+  private count(id: string, answer: Promise<TurnNowOutput>): void {
+    this.pendingAnswers.set(id, (this.pendingAnswers.get(id) ?? 0) + 1);
+    void answer.finally(() => {
+      const left = this.pendingAnswers.get(id)! - 1;
+      if (left === 0) this.pendingAnswers.delete(id);
+      else this.pendingAnswers.set(id, left);
+    }).catch(() => {});
   }
 
   take(req: TurnNowRequest): Promise<TurnNowOutput> {
@@ -161,10 +189,11 @@ export class TurnNowStep {
     // One step, with no await: the running turn's handle, the front of the queue, and the stop.
     const handle = this.lane.running();
     let id: string;
+    let publish: (() => void) | undefined;
     if (input.id === undefined) id = this.lane.enqueue(input.text, input.images ?? []);
     else {
       id = input.id;
-      this.lane.promote(id);
+      publish = this.lane.promote(id);
     }
     let settle!: (stopped: TurnNowStopped) => void;
     const stop = handle === undefined ? Promise.resolve<TurnNowStopped>("idle")
@@ -180,7 +209,9 @@ export class TurnNowStep {
       return { id, stopped, where, ...(where === "queued" ? { ahead: behind } : {}), as: "user" };
     });
     this.keys.bind(envelopeId, input.key, requestFingerprint, id, answer, deadlineAt);
+    this.count(id, answer);
     // Both the stop gate and the replay record must exist before calling back into the connector.
+    publish?.();
     if (handle === undefined) this.lane.answered();
     else askStop(() => this.lane.stop(handle), (e) => this.lane.isRefusal(e), settle);
     return answer;

@@ -38,6 +38,7 @@ export interface SeatPresence {
 export interface CallAnswer {
   readonly data: unknown;
   readonly process: ProcessPin;
+  readonly generation?: number;
 }
 
 /** How far a refused call got: `not-executed` did not run, `executed` ran and its reply failed, and
@@ -54,6 +55,7 @@ export class CallRefused extends Error {
     readonly outcome: CallOutcome,
     readonly process?: ProcessPin,
     readonly details?: readonly { readonly kind: string; readonly [key: string]: unknown }[],
+    readonly generation?: number,
   ) {
     super(message);
   }
@@ -79,6 +81,10 @@ export interface SessionTransport {
    *  reads again what it may have missed (SPEC 13.22). A host that never reconnects leaves it out.
    *  Returns a function that stops. */
   watchReconnect?(onReconnect: () => void): () => void;
+  /** The current credential generation, starting at zero and rising on each replacement. */
+  credentialGeneration?(): number;
+  /** Notify the session after replacing the credential, with its new generation. */
+  watchCredential?(onChange: (generation: number) => void): () => void;
   /** Follow the seat's live frames on both rails. Returns a function that stops. A frame of another
    *  seat is refused and counted in `SessionState.framesRefused`. */
   frames(onFrame: (frame: SessionFrame) => void): () => void;
