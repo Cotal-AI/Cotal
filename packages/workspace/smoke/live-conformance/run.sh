@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # The live conformance suite (plan 8.2) from a plain checkout, in one command:
 #
-#   packages/workspace/smoke/live-conformance/run.sh
+#   packages/workspace/smoke/live-conformance/run.sh [harness...] [--cells=1,3,15]
 #
 # It builds the tree, then runs every harness found on PATH through the checklist and writes
-# results.json and results.md to $COTAL_LIVE_OUT (default ./live-conformance-results).
+# results.json and results.md to $COTAL_LIVE_OUT (default ./live-conformance-results). Arguments go
+# to the suite unchanged.
 #
-#   COTAL_LIVE_INSTALL=1      first install the pinned harnesses into a private prefix
-#                             ($COTAL_LIVE_PREFIX, default ~/.cache/cotal-live), never system-wide.
+#   COTAL_LIVE_INSTALL=1      first install the pinned harnesses (only the ones picked, when any are)
+#                             into a private prefix ($COTAL_LIVE_PREFIX, default ~/.cache/cotal-live),
+#                             never system-wide. An install that fails stops the run.
 #   COTAL_LIVE_PROVIDER=real  use the operator's own logins and routes instead of the scripted
 #                             provider; name the models with COTAL_LIVE_MODEL_<HARNESS> (and _2).
 #   COTAL_LIVE_HARNESSES=codex,pi   COTAL_LIVE_CELLS=1,3,15   pick harnesses and cells.
@@ -18,26 +20,85 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 
 PREFIX="${COTAL_LIVE_PREFIX:-$HOME/.cache/cotal-live}"
-CODEX_VERSION="${COTAL_LIVE_CODEX_VERSION:-0.170.0}"
+CHECKSUMS=packages/workspace/smoke/live-conformance/checksums.sha256
+CODEX_VERSION="${COTAL_LIVE_CODEX_VERSION:-0.173.0}"
 OPENCODE_VERSION="${COTAL_LIVE_OPENCODE_VERSION:-2.4.3}"
 CLAUDE_VERSION="${COTAL_LIVE_CLAUDE_VERSION:-2.1.332}"
-PI_VERSION="${COTAL_LIVE_PI_VERSION:-0.79.10}"
+PI_VERSION="${COTAL_LIVE_PI_VERSION:-1.7.0}"
 JCODE_VERSION="${COTAL_LIVE_JCODE_VERSION:-v0.99.0}"
+UV_VERSION="${COTAL_LIVE_UV_VERSION:-0.13.15}"
+
+picked=()
+for arg in "$@"; do [[ "$arg" == -* ]] || picked+=("$arg"); done
+if ((${#picked[@]} == 0)) && [[ -n "${COTAL_LIVE_HARNESSES:-}" ]]; then IFS=, read -ra picked <<< "$COTAL_LIVE_HARNESSES"; fi
+
+want() {
+  ((${#picked[@]} == 0)) && return 0
+  local name
+  for name in "${picked[@]}"; do [[ "$name" == "$1" || ("$1" == claude && "$name" == claude-structured) ]] && return 0; done
+  return 1
+}
+
+# Download $1 as $3 and keep it only if its SHA-256 is the one committed in $CHECKSUMS under $2.
+fetch_pinned() {
+  local url="$1" key="$2" out="$3" sum
+  sum="$(awk -v key="$key" '$2 == key { print $1 }' "$CHECKSUMS")"
+  [[ -n "$sum" ]] || { echo "no SHA-256 committed for $key in $CHECKSUMS"; return 1; }
+  curl -fsSL --retry 2 "$url" -o "$out" || return 1
+  printf '%s  %s\n' "$sum" "$out" | sha256sum -c --quiet -
+}
+
+linux_arch() {
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) echo x86_64 ;;
+    Linux-aarch64 | Linux-arm64) echo aarch64 ;;
+    *) echo "no pinned asset for $(uname -s) $(uname -m)" >&2; return 1 ;;
+  esac
+}
+
+install_jcode() {
+  local arch asset dir tmp
+  arch="$(linux_arch)" || return 1
+  asset="jcode-linux-$arch"; dir="$PREFIX/jcode/$JCODE_VERSION"; tmp="$(mktemp -d)"
+  fetch_pinned "https://github.com/1jehuang/jcode/releases/download/$JCODE_VERSION/$asset.tar.gz" "jcode/$JCODE_VERSION/$asset.tar.gz" "$tmp/jcode.tar.gz" \
+    && mkdir -p "$dir" \
+    && tar xzf "$tmp/jcode.tar.gz" -C "$dir" \
+    && mv "$dir/$asset" "$dir/jcode" \
+    && ln -sfn "$dir/jcode" "$PREFIX/bin/jcode"
+  local status=$?
+  rm -rf "$tmp"
+  return $status
+}
+
+install_uv() {
+  local arch asset tmp
+  arch="$(linux_arch)" || return 1
+  asset="uv-$arch-unknown-linux-gnu"; tmp="$(mktemp -d)"
+  fetch_pinned "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$asset.tar.gz" "uv/$UV_VERSION/$asset.tar.gz" "$tmp/uv.tar.gz" \
+    && tar xzf "$tmp/uv.tar.gz" -C "$PREFIX/bin" --strip-components=1
+  local status=$?
+  rm -rf "$tmp"
+  return $status
+}
 
 install_harnesses() {
   mkdir -p "$PREFIX/bin"
   local log="$PREFIX/install.log"
   : > "$log"
-  step() { printf '  %-10s ' "$1"; shift; if "$@" >> "$log" 2>&1; then echo ok; else echo "failed (see $log)"; fi; }
+  step() {
+    local name="$1"
+    shift
+    printf '  %-10s ' "$name"
+    if "$@" >> "$log" 2>&1; then echo ok; else echo failed; echo "install failed: $name (see $log)" >&2; exit 1; fi
+  }
   echo "installing harnesses into $PREFIX"
-  step codex npm install -g --prefix "$PREFIX" "@openai/codex@$CODEX_VERSION"
-  step opencode npm install -g --prefix "$PREFIX" "@opencode/cli@$OPENCODE_VERSION"
-  step claude npm install -g --prefix "$PREFIX" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
-  step pi npm install -g --prefix "$PREFIX" "@earendil-works/pi-coding-agent@$PI_VERSION"
-  # Jcode's own installer verifies the release's SHA-256; it writes only under JCODE_INSTALL_DIR and HOME/.jcode.
-  step jcode sh -c "curl -fsSL https://jcode.sh/install | JCODE_INSTALL_DIR='$PREFIX/bin' JCODE_VERSION='$JCODE_VERSION' bash"
+  ! want codex || step codex npm install -g --prefix "$PREFIX" "@openai/codex@$CODEX_VERSION"
+  ! want opencode || step opencode npm install -g --prefix "$PREFIX" "@opencode/cli@$OPENCODE_VERSION"
+  ! want claude || step claude npm install -g --prefix "$PREFIX" "@anthropic-ai/claude-code@$CLAUDE_VERSION"
+  ! want pi || step pi npm install -g --prefix "$PREFIX" "@earendil-works/pi-coding-agent@$PI_VERSION"
+  ! want jcode || step jcode install_jcode
   # Hermes runs through `uv run --project extensions/connector-hermes`, which pins Hermes itself.
-  command -v uv > /dev/null || step uv sh -c "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='$PREFIX/bin' INSTALLER_NO_MODIFY_PATH=1 sh"
+  ! want hermes || command -v uv > /dev/null || step uv install_uv
 }
 
 [[ "${COTAL_LIVE_INSTALL:-}" == 1 ]] && install_harnesses
@@ -56,4 +117,4 @@ if command -v uv > /dev/null; then
   (cd extensions/connector-hermes && uv sync --quiet > /dev/null 2>&1 && uv run --quiet hermes --version 2>/dev/null | head -1) || echo "hermes: uv could not prepare the connector's Hermes"
 fi
 
-exec pnpm --silent smoke:live-conformance:live
+exec pnpm --silent smoke:live-conformance:live "$@"

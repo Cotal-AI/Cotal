@@ -1031,6 +1031,7 @@
     "smoke:instance-lease": "tsx implementations/manager/smoke/instance-lease.smoke.ts",
     "smoke:serve-stop-outage": "tsx implementations/manager/smoke/serve-stop-outage.smoke.ts",
     "smoke:live-conformance:live": "tsx packages/workspace/smoke/live-conformance.live.ts",
+    "smoke:live-conformance:harness": "COTAL_LIVE_INSTALL=1 COTAL_LIVE_SKIP_BUILD=1 packages/workspace/smoke/live-conformance/run.sh",
     "smoke:live-conformance-steer-pending": "tsx packages/workspace/smoke/live-conformance-steer-pending.smoke.ts",
     "smoke:preserve-state": "tsx implementations/manager/smoke/preserve-state.smoke.ts",
     "smoke:manager-console-label": "tsx implementations/manager/smoke/console-blank-label.smoke.ts",

@@ -14,7 +14,8 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 
 | Variable | Effect |
 | --- | --- |
-| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`). Nothing is installed system-wide. |
+| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`), only the picked ones when any are. Nothing is installed system-wide. A failed install exits 1 and names the harness. Jcode and uv come from their release assets, checked against the SHA-256 in `checksums.sha256`; a mismatch fails the install. |
+| `pnpm smoke:live-conformance:harness opencode` | `run.sh` with install on and the build skipped, for a runner that builds first and cannot set environment variables. Its arguments are the harness names and `--cells=`. |
 | `COTAL_LIVE_PROVIDER=real` | Use the operator's own logins and routes. The default, `mock`, is the suite's scripted provider and needs no credentials. |
 | `COTAL_LIVE_MODEL_<HARNESS>`, `..._2` | On the real route, the model each harness runs, and a second one for `set-model`. |
 | `COTAL_LIVE_CODEX_BASE_URL` | On the real route, the OpenAI-compatible base URL Codex's seat uses (`openai_base_url`). Needed when your Codex reaches a proxy through `~/.codex/config.toml`, which a seat's own `CODEX_HOME` does not read. The key stays in your `auth.json`. |
