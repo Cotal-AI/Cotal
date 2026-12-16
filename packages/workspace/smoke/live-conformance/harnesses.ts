@@ -373,6 +373,16 @@ export function hermes(provider: MockProvider | undefined): Harness {
       return say(`Run exactly this with your terminal tool, then say finished: ${command}`, `TOOL:terminal:${JSON.stringify({ command })}`);
     },
     command: (listed) => runnable(listed, ["help", "status", "usage"]),
+    optionEffect: {
+      "busy-input-mode": async (p, _ctx, set) => {
+        const change = await set("queue");
+        const current = await p.mesh.agentCall(p.seat, "options", {}) as { options?: { id: string; value: unknown }[] };
+        const queued = change.ok && current.options?.some((row) => row.id === "busy-input-mode" && row.value === "queue");
+        const invalid = await set("off");
+        const restored = await set("interrupt");
+        return queued && !invalid.ok && restored.ok ? "ok: queue read back, off refused, interrupt restored" : "busy mode did not settle as requested";
+      },
+    },
   };
 }
 

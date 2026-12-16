@@ -7,7 +7,7 @@
  * The adapter answers native coordinates. This side turns them into closed rows and mints every id
  * the mesh sees as a keyed hash, so a session id, a server's configuration or a path never leaves the
  * seat. A kind Hermes holds no confirmable state for is not served: accounts, rate limits, rules,
- * and hooks. No write is offered on an adopted profile, which is the operator's own.
+ * and hooks. Native actions do not edit an adopted profile.
  */
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
@@ -19,6 +19,8 @@ import { GatewayRefused, type BridgeServer } from "./bridge.js";
 const KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "settings"]);
 const TASK_STATES = ["running", "completed", "failed", "stopped", "unknown"] as const;
 const WRITES: ReadonlySet<NativeActionName> = new Set(["session-rename", "session-archive", "session-unarchive"]);
+const MCP_WRITES: ReadonlySet<NativeActionName> = new Set(["mcp-enable", "mcp-disable", "mcp-remove", "mcp-reconnect"]);
+const MANAGED_WRITES = new Set([...WRITES, ...MCP_WRITES]);
 /** A page stops short of the reply ceiling, so a page of long history rows still fits one reply. */
 const PAGE_BYTES = 160 * 1024;
 /** Hermes keeps a session title to this many characters. */
@@ -76,18 +78,47 @@ const digest = (value: unknown): string => createHash("sha256").update(JSON.stri
 
 type Id = (...parts: string[]) => string;
 
-function mcpRows(data: Raw, id: Id, scope: NativeScope): NativeRows["mcp"][] {
+function mcpRows(data: Raw, id: Id, scope: NativeScope, writable: boolean): NativeRows["mcp"][] {
   const client = data.client === true;
   return list(data, "MCP server").map((s): NativeRows["mcp"] => {
     const connection = (typeof s.status === "string" && CONNECTIONS[s.status]) || "unknown";
     const tools = connection === "connected" && Number.isInteger(s.tools) && (s.tools as number) >= 0 ? (s.tools as number) : undefined;
     return {
-      id: id("mcp", String(s.key)), title: label(s.key, "MCP server"), scope, actions: [],
+      id: id("mcp", String(s.key)), title: label(s.key, "MCP server"), scope,
+      actions: client && writable ? mcpOffers(s.disabled !== true, connection) : [],
       ...(client ? {} : { description: "This Hermes has no MCP client installed, so it does not connect the server" }),
       origin: "configured", transport: typeof s.transport === "string" && TRANSPORTS.has(s.transport) ? (s.transport as "stdio" | "http" | "sse") : "other",
       connection, enabled: s.disabled !== true, ...(tools !== undefined ? { tools } : {}),
     };
   }).sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+}
+
+function mcpOffers(enabled: boolean, connection: NativeRows["mcp"]["connection"]): NativeRows["mcp"]["actions"] {
+  if (connection === "connecting") return [];
+  return [
+    { action: enabled ? "mcp-disable" : "mcp-enable", availability: "enabled" },
+    { action: "mcp-remove", availability: "enabled" },
+    ...(connection === "connected" ? [{ action: "mcp-reconnect", availability: "enabled" } as const] : []),
+  ];
+}
+
+async function writeMcp(live: BridgeServer, request: NativeActRequest, id: Id, held: NativeRows["mcp"] | undefined): Promise<void> {
+  if (!held) throw new NativeRefused("the latest MCP view has no such server; read MCP again", "not-found");
+  const data = await live.ask("native", { kind: "mcp" });
+  const row = mcpRows(data, id, "managed", true).find((row) => row.id === request.resourceId);
+  const raw = list(data, "MCP server").find((server) => id("mcp", String(server.key)) === request.resourceId);
+  if (!raw || typeof raw.key !== "string" || !row || digest(row) !== digest(held) || !row.actions.some((o) => o.action === request.action))
+    throw new NativeRefused("the MCP server changed; read it again");
+  if (!live.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
+  let answer: Raw;
+  try {
+    answer = await live.ask("native_act", { action: request.action, key: raw.key, enabled: row.enabled });
+  } catch (e) {
+    if (e instanceof GatewayRefused) throw new NativeRefused(e.message, e.code);
+    throw e;
+  }
+  const confirmed = request.action === "mcp-remove" ? answer.removed === true : request.action === "mcp-reconnect" ? answer.reconnected === true : answer.enabled === (request.action === "mcp-enable");
+  if (!confirmed) throw new Error("Hermes did not confirm the MCP action");
 }
 
 function extensionRows(data: Raw, id: Id, scope: NativeScope): NativeRows["extensions"][] {
@@ -176,6 +207,7 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
   const scope: NativeScope = opts.managedProfile ? "managed" : "profile";
   /** The native session behind each session id the latest sessions read issued, and its row. */
   let sessions = new Map<string, { key: string; row: SessionRow }>();
+  let mcp = new Map<string, NativeRows["mcp"]>();
   let notify: (() => void) | undefined;
 
   const ask = async (request: "native" | "native_act", args: Raw): Promise<Raw> => {
@@ -211,7 +243,9 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
 
   const readers: Record<string, (query: NativeReadQuery) => Promise<NativeReadPage>> = {
     async mcp(query) {
-      const rows = mcpRows(await ask("native", { kind: "mcp" }), id, scope);
+      const live = bridge();
+      const rows = mcpRows(await ask("native", { kind: "mcp" }), id, scope, opts.managedProfile === true && live?.nativeMcpWrites === true);
+      mcp = new Map(rows.map((row) => [row.id, row]));
       return page(query, digest(["mcp", rows]), rows);
     },
     async extensions(query) {
@@ -262,6 +296,12 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
 
   async function act(request: NativeActRequest): Promise<{ status: "applied" }> {
     const live = bridge();
+    if (opts.managedProfile && live?.nativeMcpWrites && MCP_WRITES.has(request.action)) {
+      if (!live.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
+      await writeMcp(live, request, id, mcp.get(request.resourceId));
+      notify?.();
+      return { status: "applied" };
+    }
     if (!opts.managedProfile || !WRITES.has(request.action)) throw new NativeRefused("this seat does not carry out that action", "unimplemented");
     const held = sessions.get(request.resourceId);
     if (!held) throw new NativeRefused("the latest sessions view has no such session; read sessions again", "not-found");
@@ -302,7 +342,8 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
       if (live.nativeCheckpoints) kinds.add("checkpoints");
       return kinds;
     },
-    ...(opts.managedProfile ? { actions: WRITES, act } : {}),
+    get actions() { return opts.managedProfile ? (bridge()?.nativeMcpWrites ? MANAGED_WRITES : WRITES) : undefined; },
+    ...(opts.managedProfile ? { act } : {}),
     watchNative(changed) {
       notify = changed;
       if (opts.managedProfile) bridge()?.watchCheckpoints?.(changed);
