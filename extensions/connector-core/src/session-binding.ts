@@ -77,13 +77,13 @@ export class SessionBinding {
   }
 
   /** The connector observed which session the harness holds after `swap`. A swap settled twice,
-   *  or one no longer open, is stale: it moves nothing and is refused. Otherwise the binding follows
+   *  or one that is not the open swap, is stale: it moves nothing and is refused. Otherwise the binding follows
    *  what the harness holds: `applied` when that is the target, `refused` when the harness kept the
    *  earlier session or another resume bound a third one meanwhile. */
   settle(swap: SessionSwap, held: string): SwapOutcome {
     sessionIdOf(held, "the session the harness holds");
     if (swap !== this.open)
-      return { status: "refused", code: "failed-precondition", reason: "this swap is no longer open", binding: this.state };
+      return { status: "refused", code: "failed-precondition", reason: "this swap is not the open one", binding: this.state };
     this.open = undefined;
     this.observe(held);
     if (held === swap.target) return { status: "applied", binding: this.state };
