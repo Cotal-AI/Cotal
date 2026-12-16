@@ -1535,7 +1535,8 @@ DM and TASK confidentiality, and the CHAT read boundary, close the leak paths:
    principal's current effective read access under committed policy (§15.3), not the request
    credential's issued list, and a denial by that check or by the reader's other checks wins. It
    enforces a narrowing from commit, even while the old broker credential is still being evicted,
-   and a widening reaches it at commit. Direct broker access changes through revocation and verified
+   and a widening reaches it at commit. The broker credential widens when the client connects the
+   replacement (§15.5). Direct broker access changes through revocation and verified
    eviction, or for a pure widening through the replacement credential, not through a trusted-reader
    check.
 
@@ -1651,12 +1652,12 @@ every connect. The callout then mints the connection as that closed profile inst
 `cred.<lifecycleUid>.<newId>` row and moves the lifecycle head's `currentCredentialId` to
 `<newId>` by CAS before the replacement is released. Head equality is checked at connect only, so a connection already admitted under the
 superseded id is not checked again; it ends only by eviction. A pure widening leaves the superseded
-`cred.` row active, and it still fails the head check at connect. Any other reissue revokes the superseded `cred.` row alone before the replacement is
+`cred.` row active, and it still fails the head check at connect. Any other reissue revokes every superseded `cred.` row of the lifecycle, and only those, before the replacement is
 released. That revocation is deny-new: it refuses new
 connects under the superseded id and drops no connection. The §13.1 barrier step that revokes every
 root under the lifecycle does not run for this transition, and this transition is the one named
 exception to the rule that the head's current-root stamp moves only from absent to a value
-(Appendix D, 2026-07-16). A crash re-export exports the head's current id. Wake rotates the same
+(Appendix D, 2026-07-16). A crash re-export exports the head's current id. Wake or reconnect rotates the same
 way once the §15.5 boundary is confirmed, so a head that names a revoked row never blocks
 `/exchange`.
 
@@ -9838,7 +9839,7 @@ same budget and order. The issuer places literal `deny` rows first, then literal
 literal `read` rows, after every row that is not a literal channel row. The `deny` and `post`
 groups are each in lexical order of channel name. The `read` group is in three runs, each in
 lexical order of channel name: the still-authorized names the previous credential of the same
-lifecycle compiled as `read` rows, then the newly eligible names that have a channel, then the
+lifecycle compiled as `read` rows, or none at the lifecycle's first mint, then the newly eligible names that have a channel, then the
 names that have none. A new `read` grant or a channel appearance therefore never displaces a
 compiled `read` row, and a reissue with no policy change compiles the same set. It places a name
 whole, its live row, history-create row and payload rows together, or not at all. The **literal row budget** is reached when placing the next name would
@@ -9876,7 +9877,8 @@ The §13.9 policy gate of 65,024 bytes applies to every JWT on every mint path. 
 the smaller of that gate and its own transport bound: the CONNECT control line
 (`MAX_MINTED_JWT_BYTES`) for a credential presented on CONNECT, and the smaller of the
 cluster-asserted and connection `max_payload` bounds for the full sealed callout response. The
-issuer MUST check them before recording an issuance under this section. The signed denial
+issuer MUST check them before it writes any record of the issuance (the `natkey.` row of §13.1 on
+the callout path, or the `cred.` row and head CAS of §10 on a reissue). The signed denial
 requirements of §13.9 still apply. The issuer MUST NOT truncate a list, drop a deny, or issue a
 broader credential. Equivalent compression is permitted only if it preserves all access bounds.
 Recording an issuance does not prove that the broker received or accepted the response.
@@ -9911,7 +9913,7 @@ confirmed. Trusted readers and operation handlers MUST enforce its denials from 
 reader decides channel coverage by committed policy (§9 item 6), so a widening also reaches it at
 commit; the broker credential changes only as below. Except for a pure widening, before releasing
 any credential for an affected principal under the new policy, the authority MUST revoke the
-superseded credentials, including one a pure widening left active, verify eviction of their live
+superseded credentials, including any that a pure widening left active, verify eviction of their live
 connections (§13.1, §13.9), and then complete both of these steps for affected reads, so that no
 superseded connection is live when the `chathist_` consumers are deleted and checked:
 
