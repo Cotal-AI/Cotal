@@ -40,6 +40,12 @@ case $mode in
   disable) touch -- "$state/automatic-off"; exit 0 ;;
 esac
 at_stage check
+# Automatic installs are off: the plain install unit refuses under the lock, before anything is read or fetched. The administrator
+# unit, the timer's run and a check do not stop here.
+if [[ $mode == install && -e $state/automatic-off ]]; then
+  record ended refused opted-out no
+  exit 0
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 chmod 755 "$work"
