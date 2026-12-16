@@ -212,7 +212,7 @@ try {
         };
       };
       try {
-        const probe = await launch(`${h.name}-live`);
+        const probe = await launch(`${h.name.replaceAll("-", "_")}_live`);
         // A second model for set-model: the harness's own, or on a real route another its catalog lists.
         const listed = h.otherModel || (route() === "mock" && !h.catalogSecondModel) ? undefined : (await mesh.catalogs().catch(() => [])).find((c) => c.agent === (h.connector ?? h.name))?.models.map((m) => m.id);
         const otherModel = h.otherModel ?? listed?.find((id) => id !== h.model && !id.endsWith(`/${h.model}`));

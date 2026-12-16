@@ -357,7 +357,7 @@ export const CELLS: [number, string, Cell][] = [
 
   [10, "askPermissions: a tool call asks; approve runs it, deny does not", async (p, ctx) => {
     if (!p.harness.supports.askPermissions) return notServed(10, "approvals", "the connector declares no askPermissions");
-    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}-ask` });
+    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}_ask` });
     const run = async (verdict: "allow" | "deny"): Promise<string> => {
       const file = `cotal-live-${verdict}-${randomBytes(3).toString("hex")}.txt`;
       const at = asking.frames().length;
@@ -406,7 +406,7 @@ export const CELLS: [number, string, Cell][] = [
   [11, "reasoningEvents: reasoning is published", async (p, ctx) => {
     if (!p.harness.supports.reasoningEvents) return notServed(11, "reasoning", "the connector declares no reasoningEvents");
     if (!p.harness.reasoningRoute) return cell(11, "reasoning", "no-evidence", "no model and route known to return reasoning on this run");
-    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}-think` });
+    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}_think` });
     // A fresh seat may serve turn before its harness is idle and ready for one.
     await until(() => idle(seat), 60_000);
     const at = seat.frames().length;
@@ -567,7 +567,7 @@ export const CELLS: [number, string, Cell][] = [
   }],
   [25, "Claude Code structured launch, native images and terminal refusal", async (parent, ctx) => {
     if (!parent.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
-    const p = await ctx.respawn({ name: "claude-structured-proof" });
+    const p = await ctx.respawn({ name: "claude_structured_proof" });
     try { return await structuredLaunchProof(p, ctx); }
     finally { await p.mesh.despawn(p.seat).catch(() => {}); }
   }],
@@ -671,7 +671,7 @@ export async function settledItem(p: SeatProbe, id: string): Promise<SentItemOut
 export async function claudeCompactProof(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "Claude native Compact";
   if (!parent.providerSaw || !ctx.delayNextMockReply) return cell(21, name, "no-evidence", "the compact fixture requires the scripted provider");
-  const p = await ctx.respawn({ name: "claude-native-compact-proof" });
+  const p = await ctx.respawn({ name: "claude_native_compact_proof" });
   try { return await compactFixture(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
@@ -778,7 +778,7 @@ export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
 async function piRenameProof(ctx: RunCtx): Promise<CellResult> {
   const name = "native session rename";
   if (!ctx.piJournals) return cell(24, name, "no-evidence", "the real provider route does not inspect the operator's session store");
-  const p = await ctx.respawn({ name: "pi-native-rename" });
+  const p = await ctx.respawn({ name: "pi_native_rename" });
   try {
     const t = token("PI-RENAME");
     const turn = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
@@ -889,7 +889,7 @@ async function piCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult>
 }
 
 async function piOptionProof(ctx: RunCtx): Promise<CellResult> {
-  const p = await ctx.respawn({ name: "pi-native-ask-locked", askPermissions: true });
+  const p = await ctx.respawn({ name: "pi_native_ask_locked", askPermissions: true });
   try {
     const started = Date.now();
     const settings = await nativeRead(p, "settings");
@@ -958,7 +958,7 @@ async function claudeNativeDiscovery(parent: SeatProbe, ctx: RunCtx): Promise<Ce
     return cell(16, "native discovery", refused && hidden ? "pass" : "fail",
       `interactive native controls ${read.ok ? "answered" : read.code}; presence did not advertise reads: ${hidden}`);
   }
-  const p = await ctx.respawn({ name: "claude-native-read-proof" });
+  const p = await ctx.respawn({ name: "claude_native_read_proof" });
   try { return await structuredNativeReadProof(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }

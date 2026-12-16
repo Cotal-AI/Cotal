@@ -195,7 +195,7 @@ async function jcodeCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResu
   const supported = await k.read(p, "checkpoints");
   if (!supported.ok) return k.unavailable(21, name, supported);
   if (!p.providerSaw) return k.cell(21, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
-  const fresh = await ctx.respawn({ name: "jcode-checkpoint-proof" });
+  const fresh = await ctx.respawn({ name: "jcode_checkpoint_proof" });
   try { return await jcodePointFixture(fresh, ctx, name); }
   finally { await fresh.mesh.despawn(fresh.seat); }
 }
