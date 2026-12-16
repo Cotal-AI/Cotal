@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
+import { settledItem } from "./cells.js";
 import type { CellResult, RunCtx, SeatProbe } from "./cells.js";
 
 type Cell = readonly [n: number, name: string, run: (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>];
@@ -131,6 +132,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const kinds = catalog.data.items.map((i) => `${i.kind}${(i as { writable?: boolean }).writable ? "+w" : ""}`).join(",");
   const hasTasks = catalog.data.items.some((i) => i.kind === "tasks");
   const hasPoints = catalog.data.items.some((i) => i.kind === "checkpoints" && !(i as { writable?: boolean }).writable);
+  const mcpWritable = catalog.data.items.some((i) => i.kind === "mcp" && (i as { writable?: boolean }).writable);
   const reads = await Promise.all(["mcp", "extensions", "sessions", "settings", ...(hasTasks ? ["tasks"] : []), ...(hasPoints ? ["checkpoints"] : [])].map((k) => read(p, k)));
   const declined = await Promise.all(["accounts", "limits", "rules", "hooks", ...(hasPoints ? [] : ["checkpoints"]), ...(hasTasks ? [] : ["tasks"])].map((k) => read(p, k)));
   const other = await ctx.connectOwner();
@@ -139,7 +141,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     const again = await read({ ...p, mesh: other }, "catalog");
     agrees = again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
   } finally { await other.close(); }
-  const expected = `mcp,extensions,sessions+w,history,${hasPoints ? "checkpoints," : ""}${hasTasks ? "tasks," : ""}settings`;
+  const expected = `mcp${mcpWritable ? "+w" : ""},extensions,sessions+w,history,${hasPoints ? "checkpoints," : ""}${hasTasks ? "tasks," : ""}settings`;
   const refusedAll = declined.every((r) => !r.ok && r.code === "unimplemented");
   const ok = kinds === expected && reads.every((r) => r.ok) && refusedAll && agrees && flags?.nativeControls === true && flags?.nativeActions === true;
   return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; reads ${reads.map((r) => (r.ok ? r.data.items.length : refusal(r))).join("/")}; other kinds unimplemented ${refusedAll}; second owner ${agrees}; presence ${flags?.nativeControls}/${flags?.nativeActions}`);
@@ -168,8 +170,47 @@ async function mcp(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const by = Object.fromEntries(r.data.items.map((row) => [row.title, row]));
   const live = by["live-fixture"], off = by["off-fixture"];
   const ok = empty.data.items.length === 0 && r.data.revision !== empty.data.revision && live?.connection === "unknown" && live.enabled === true && !("tools" in live)
-    && off?.connection === "disabled" && off.enabled === false && r.data.items.every((row) => row.actions.length === 0 && !JSON.stringify(row).includes("/bin/true"));
-  return result(18, "native mcp", ok ? "pass" : "fail", `launch profile ${empty.data.items.length} servers (a real empty list); after the fixture: started-later ${live?.connection}, disabled ${off?.connection}; no command in rows; no action offered (add, remove, reconnect, sign-in not served: /reload-mcp reloads every server)`);
+    && off?.connection === "disabled" && off.enabled === false && r.data.items.every((row) => !JSON.stringify(row).includes("/bin/true"));
+  return result(18, "native mcp", ok ? "pass" : "fail", `launch profile ${empty.data.items.length} servers (a real empty list); after the fixture: started-later ${live?.connection}, disabled ${off?.connection}; no command in rows`);
+}
+
+async function mcpDisable(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "Hermes disables a configured MCP server";
+  const home = seatHome(p, ctx);
+  if (!home) return result(30, name, "no-evidence", "the seat's managed profile was not found");
+  const path = join(home, "config.yaml");
+  const tokenName = token("disable-fixture");
+  const before = await read(p, "mcp");
+  if (!before.ok) return result(30, name, "fail", before.error);
+  const existing = before.data.items.some((row) => row.title === "live-fixture");
+  const fixture = existing ? "live-fixture" : tokenName;
+  if (!existing) appendFileSync(path, `\nmcp_servers:\n  ${fixture}:\n    command: /bin/true\n`);
+  const view = await read(p, "mcp");
+  const row = view.ok && view.data.items.find((entry) => entry.title === fixture);
+  if (!view.ok || !row) return result(30, name, "fail", "Hermes did not report the configured fixture");
+  if (!row.actions.length) return result(30, name, "not-served", "the installed Hermes offers no MCP writes");
+  if (!await until(() => idle(p), 10_000)) return result(30, name, "fail", "the gateway did not become idle");
+  const changed = await act(p, view.data, row, "mcp-disable");
+  const stale = await act(p, view.data, row, "mcp-remove");
+  const after = await read(p, "mcp");
+  const disabled = after.ok && after.data.items.find((entry) => entry.id === row.id)?.enabled === false;
+  const ok = stateOf(changed) === "applied" && !stale.ok && stale.code === "failed-precondition" && disabled;
+  return result(30, name, ok ? "pass" : "fail", `disable ${stateOf(changed)}; stale removal ${stateOf(stale)}; registry disabled ${disabled}`);
+}
+
+async function operatorCommands(p: SeatProbe): Promise<CellResult> {
+  const name = "Hermes typed Compact and Resume";
+  const run = async (command: string, args?: string) => {
+    const sent = await call<{ id: string }>(p, "command", { target: "command", name: command, ...(args ? { args } : {}) });
+    return sent.ok ? settledItem(p, sent.data.id) : undefined;
+  };
+  const unsafe = await run("resume", "--all");
+  const invalid = await run("compact", "--preview");
+  const compact = await run("compact");
+  const resume = await run("resume");
+  const refused = unsafe?.state.kind === "refused" && invalid?.state.kind === "refused";
+  const nativeReplies = compact?.state.kind === "started" && !!compact.output && resume?.state.kind === "started" && !!resume.output;
+  return result(31, name, refused && nativeReplies ? "pass" : "fail", `unsafe resume and invalid compact refused ${refused}; native command replies ${nativeReplies}`);
 }
 
 async function extensions(p: SeatProbe): Promise<CellResult> {
@@ -453,4 +494,6 @@ export const HERMES_NATIVE_CELLS: readonly Cell[] = [
   [23, "Hermes lists the current session’s background delegations", tasks],
   [24, "Hermes session writes land in state.db once; stale and foreign refused", writes],
   [28, "Hermes live model choices", modelChoices],
+  [30, "Hermes disables a configured MCP server", mcpDisable],
+  [31, "Hermes typed Compact and Resume", operatorCommands],
 ];

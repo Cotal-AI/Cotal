@@ -6,7 +6,7 @@
  * managed profile, the model and reasoning effort the whole gateway runs.
  */
 import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type CommandEntry, type CommandTarget, type InterruptOutput, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
-import { CommandRefused, type AgentUsage, type CommandDispatcher, type MeshAgent } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionRefused, type AgentUsage, type CommandDispatcher, type MeshAgent } from "@cotal-ai/connector-core";
 import { GatewayRefused, type BridgeServer } from "./bridge.js";
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
@@ -43,11 +43,9 @@ function entriesOf(data: Record<string, unknown>): CommandEntry[] {
   });
 }
 
-/** The Hermes seat's dispatcher. `bridge` is read at each call: the sidecar starts the bridge after
- *  the agent that serves this. `managedProfile` says the gateway runs the profile the launch wrote,
- *  whose model and reasoning effort `set-model` rewrites; an operator's own profile is not edited, so
- *  there `set-model` is not served. */
-export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { managedProfile?: boolean } = {}): CommandDispatcher {
+/** The bridge starts after the agent. A launched adopted profile switches only the operator chat;
+ *  a managed profile can change defaults for the entire gateway. */
+export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { managedProfile?: boolean; adoptedProfile?: boolean } = {}): CommandDispatcher {
   const live = (): BridgeServer => {
     const b = bridge();
     if (!b) throw new Error("the Hermes bridge is not started");
@@ -63,6 +61,9 @@ export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { m
       const listed = entriesOf(await live().ask("commands"));
       if (!listed.some((c) => c.target === target && c.name === name))
         throw new CommandRefused("not-found", `Hermes lists no ${target} named "${name}" for its operator chat`);
+      if (target === "command" && (name === "compact" || name === "resume")) {
+        return runSessionCommand(live(), name, args);
+      }
       await live().submitTurn(args ? `/${name} ${args}` : `/${name}`);
     },
     images: true,
@@ -75,10 +76,50 @@ export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { m
     async usage() {
       return usageOf(await live().ask("usage"));
     },
-    ...(opts.managedProfile ? {
+    ...(opts.managedProfile || opts.adoptedProfile ? {
       setModel: (model: string | undefined, variant: string | undefined) => switchModel(live(), model, variant),
-      listModelChoices: async (signal: AbortSignal) => modelChoices(await live().ask("model_choices", undefined, signal)),
     } : {}),
+    ...(opts.managedProfile ? {
+      listModelChoices: async (signal: AbortSignal) => modelChoices(await live().ask("model_choices", undefined, signal)),
+      options: busyOptions(live),
+    } : {}),
+  };
+}
+
+async function runSessionCommand(bridge: BridgeServer, name: string, args: string): Promise<{ output: string }> {
+  try {
+    const { output } = await bridge.ask("session_command", { name, args });
+    if (typeof output !== "string") throw new Error("Hermes did not confirm the command");
+    return { output };
+  } catch (e) {
+    if (e instanceof GatewayRefused) throw new CommandRefused(e.code === "not-found" ? "not-found" : "failed-precondition", e.message);
+    throw e;
+  }
+}
+
+const BUSY_CHOICES = [{ value: "queue", name: "Queue" }, { value: "steer", name: "Steer" }, { value: "interrupt", name: "Interrupt" }] as const;
+
+function busyOptions(live: () => BridgeServer): NonNullable<CommandDispatcher["options"]> {
+  let notify: (() => void) | undefined;
+  const valid = (value: unknown): value is string => BUSY_CHOICES.some((choice) => choice.value === value);
+  return {
+    async options() {
+      const { mode } = await live().ask("busy_mode");
+      if (!valid(mode)) throw new Error("Hermes did not report its busy input mode");
+      return { supported: true, options: [{ id: "busy-input-mode", name: "Busy input mode", type: "select", value: mode, applies: "now", choices: BUSY_CHOICES }] };
+    },
+    async setOption(id, value) {
+      if (id !== "busy-input-mode") throw new OptionRefused("Hermes has no such option", "not-found");
+      if (!valid(value)) throw new OptionRefused("Use queue, steer or interrupt", "bad-request");
+      try {
+        if ((await live().ask("busy_mode", { mode: value })).mode !== value) throw new Error("Hermes did not confirm the busy input mode");
+      } catch (e) {
+        if (e instanceof GatewayRefused) throw new OptionRefused(e.message, e.code);
+        throw e;
+      }
+      notify?.();
+    },
+    watchOptions(changed) { notify = changed; },
   };
 }
 
@@ -95,8 +136,7 @@ function modelChoices({ models, efforts }: Record<string, unknown>): ModelChoice
   });
 }
 
-/** The owner's switch, written by the adapter to the profile for the whole gateway, from its next
- *  turn (plugin/cotal/model_switch.py). It answers the model and effort Hermes resolves afterwards. */
+/** Switch the managed gateway or the adopted operator chat and return what Hermes resolves. */
 async function switchModel(bridge: BridgeServer, model: string | undefined, variant: string | undefined): Promise<SetModelOutput> {
   let ran: Record<string, unknown>;
   try {

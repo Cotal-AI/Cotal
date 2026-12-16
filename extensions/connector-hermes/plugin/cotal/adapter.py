@@ -29,7 +29,7 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, model_switch, models, native, replies, streams
+from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, streams
 from .bridge_client import get_client
 from .commands import operator_commands
 from .permissions import widening_turn
@@ -99,6 +99,7 @@ class CotalAdapter(BasePlatformAdapter):
         # started and finished while it read.
         self._operator_turns = 0
         self._listing_models = False
+        self._session_control = asyncio.Lock()
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect the bridge and start receiving.
@@ -342,6 +343,8 @@ class CotalAdapter(BasePlatformAdapter):
         # the seat busy for good.
         if not self._message_handler:
             raise RuntimeError("the gateway has not finished starting")
+        if self._session_control.locked():
+            raise RuntimeError("wait for the Hermes session control to finish")
         # The launch fixed how this seat asks before a command; the owner's turn does not widen it.
         widening = widening_turn(text)
         if widening:
@@ -385,6 +388,8 @@ class CotalAdapter(BasePlatformAdapter):
             work = lambda: self._native(frame)  # noqa: E731
         elif frame.get("t") == "fork_source":
             work = lambda: self._fork_source(frame)  # noqa: E731
+        elif frame.get("t") in ("session_command", "busy_mode"):
+            work = lambda: self._session_request(frame)  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
@@ -454,9 +459,36 @@ class CotalAdapter(BasePlatformAdapter):
             raise RuntimeError("the gateway gave the cotal adapter no runner, so its model cannot be switched")
         model = frame.get("model") if isinstance(frame.get("model"), str) else None
         variant = frame.get("variant") if isinstance(frame.get("variant"), str) else None
+        if os.environ.get("COTAL_HERMES_ADOPTED") == "1":
+            async with self._session_control:
+                self._require_operator_idle()
+                source = self._operator_source()
+                if not runner._is_user_authorized(source):
+                    raise native.NativeRefused("failed-precondition", "Hermes does not authorize the operator chat")
+                return await model_switch.switch_session(runner, source, model, variant)
         # The provider's model list is a network read, so it runs off the loop. The write runs on it.
         listed = await asyncio.to_thread(models.catalog) if model is not None else {}
         return model_switch.switch(runner, model, variant, catalog=lambda: listed)
+
+    def _require_operator_idle(self) -> None:
+        if self._operator_busy() or self._session_key(self._operator_source()) in self._active_sessions:
+            raise native.NativeRefused("failed-precondition", "wait for the operator chat to finish its turn")
+
+    async def _session_request(self, frame: dict) -> dict:
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner")
+        if frame.get("t") == "busy_mode":
+            return session_controls.busy_mode(runner, self, frame)
+        async with self._session_control:
+            self._require_operator_idle()
+            source = self._operator_source()
+            if not runner._is_user_authorized(source):
+                raise native.NativeRefused("failed-precondition", "Hermes does not authorize the operator chat")
+            fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
+            if fork:
+                seed_chat(getattr(self, "_session_store", None), source, fork)
+            return await session_controls.run(runner, source, frame)
 
     async def _native(self, frame: dict) -> dict:
         """A native read or session write (native.py). The database calls block, so they run off the
@@ -464,6 +496,17 @@ class CotalAdapter(BasePlatformAdapter):
         runner = self.gateway_runner
         if runner is None:
             raise RuntimeError("the gateway gave the cotal adapter no runner, so its native controls cannot be read")
+        if frame.get("t") == "native_act" and frame.get("action") in mcp_control.ACTIONS:
+            async with self._session_control:
+                if self._busy or self._active_sessions or runner._running_agents:
+                    raise native.NativeRefused("failed-precondition", "wait for the Hermes gateway to finish its turns")
+                result = await asyncio.to_thread(mcp_control.act, frame)
+                # The next turn must build its tools from the updated registry.
+                with runner._agent_cache_lock:
+                    keys = list(runner._agent_cache)
+                for key in keys:
+                    runner._evict_cached_agent(key)
+                return result
         call = native.act if frame.get("t") == "native_act" else native.read
         return await asyncio.to_thread(call, runner, self._operator_source(), frame)
 
@@ -508,6 +551,9 @@ class CotalAdapter(BasePlatformAdapter):
             self._client.deferred(recv_key)
 
     async def _inject(self, msg: dict) -> None:
+        # A profile-level MCP write stays exclusive until its registry read-back finishes.
+        if self._session_control.locked():
+            raise InjectionRefused("the gateway is applying an owner control")
         kind = msg.get("kind")
         sender = shown_sender(msg)
 
