@@ -5,7 +5,7 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: mcp, extensions and sessions are writable. The measured build adds read-only conversation points;
+ * Covered: mcp, extensions, sessions and settings are writable. The measured build adds read-only conversation points;
  * otherwise `checkpoints` is unimplemented. Rules are never served. Pages use the wire row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
@@ -117,8 +117,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the nine kinds Codex reads, in schema order, mcp, extensions and sessions writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" || kind === "extensions" }))),
+  check("the catalog lists the nine kinds Codex reads, in schema order, mcp, extensions, sessions and settings writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" || kind === "extensions" || kind === "settings" }))),
     cat.ok ? cat.data : cat);
   check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
   for (const kind of ["checkpoints", "rules"]) {
@@ -289,8 +289,9 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost({ ...base(), "config/read": () => ({ config, origins }) });
   const lane = laneFor(host);
   const out = await page(lane, "settings");
-  check("settings: only reported and placed scalars are returned, including false; no edits or private details",
-    valid(out) && out.items.every((r) => !nativeRowDefect("settings", r) && !r.editable && !r.actions.length) && !leaks(out).length &&
+  const editableOnly = (r: { setting: string; editable: boolean; actions: unknown[] }) => r.setting === "check-updates-on-startup" ? r.editable && r.actions.length === 1 : !r.editable && !r.actions.length;
+  check("settings: only reported and placed scalars are returned, including false; only the one from the seat's own config.toml is editable; no private details",
+    valid(out) && out.items.every((r) => !nativeRowDefect("settings", r) && editableOnly(r)) && !leaks(out).length &&
     JSON.stringify(out.items.map((row) => [row.setting, row.scope, row.value])) === JSON.stringify([
       ["response-verbosity", "project", "low"], ["check-updates-on-startup", "profile", false], ["web-search", "session", "cached"],
     ]), out.items);
@@ -707,6 +708,67 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   }
 }
 
+// ---- setting-set ------------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-setting-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-set-${++n}`; })();
+  const setup = () => {
+    const config: Record<string, unknown> = { model_verbosity: "low", check_for_update_on_startup: true, web_search: "cached" };
+    const origins: Record<string, { name: { type: string } }> = {
+      model_verbosity: { name: { type: "user" } }, check_for_update_on_startup: { name: { type: "user" } }, web_search: { name: { type: "user" } },
+    };
+    const host = new FakeHost({ ...base(), "config/read": () => ({ config: structuredClone(config), origins: structuredClone(origins) }) });
+    const write = host.nativeWrite.bind(host);
+    let applies = true;
+    host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      if (method === "config/batchWrite" && applies) config[params.key as string] = params.value;
+      return out;
+    };
+    return { host, lane: laneFor(host), config, origins, stopApplying: () => { applies = false; } };
+  };
+  const act = (lane: NativeLane, view: Page<"settings">, resourceId: string, value: unknown) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "setting-set", resourceId, args: { value } as never }, budget(), { ...caller, envelopeId: env() });
+  const writes = (h: FakeHost) => h.calls.filter((c) => c.method === "config/batchWrite");
+  const by = (v: Page<"settings">, id: string) => v.items.find((r) => r.setting === id)!;
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "settings");
+    const verbosity = by(view, "response-verbosity"), updates = by(view, "check-updates-on-startup"), web = by(view, "web-search");
+    check("setting-set: verbosity and update checks from the seat's config.toml offer it with Codex's values; web search mode offers nothing",
+      verbosity.editable && JSON.stringify((verbosity as { choices?: unknown }).choices) === JSON.stringify(["low", "medium", "high"]) && verbosity.actions[0]?.action === "setting-set"
+      && updates.editable && JSON.stringify((updates as { choices?: unknown }).choices) === JSON.stringify([false, true]) && !web.editable && web.actions.length === 0
+      && view.items.every((r) => !nativeRowDefect("settings", r)), view.items);
+    const r = await act(lane, view, verbosity.id, "high");
+    check("setting-set: config/batchWrite of that key, reloaded into the thread, reads applied once config/read shows it",
+      r.ok && r.data.state.status === "applied" && writes(host).length === 1 && JSON.stringify(writes(host)[0]!.params) === JSON.stringify({ key: "model_verbosity", value: "high" }), { r, w: writes(host) });
+    const bad = await act(lane, await page(lane, "settings"), verbosity.id, "loud");
+    const same = await act(lane, await page(lane, "settings"), verbosity.id, "high");
+    const webSet = await act(lane, await page(lane, "settings"), web.id, "live");
+    check("setting-set: a value Codex does not take, the value it has, and web search mode are refused before Codex is asked",
+      [bad, same, webSet].every((x) => !x.ok || x.data.state.status === "refused") && writes(host).length === 1, { bad, same, webSet });
+  }
+  {
+    const { host, lane, origins, stopApplying } = setup();
+    origins.model_verbosity = { name: { type: "project" } };
+    const view = await page(lane, "settings");
+    const verbosity = by(view, "response-verbosity");
+    check("setting-set: a setting a project layer sets offers nothing, since Codex writes only the seat's config.toml", !verbosity.editable && verbosity.actions.length === 0, verbosity);
+    const updates = by(view, "check-updates-on-startup");
+    stopApplying();
+    const unread = await act(lane, view, updates.id, false);
+    check("setting-set: a write Codex answers but does not read back is unknown", unread.ok && unread.data.state.status === "unknown", unread);
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, await page(lane, "settings"), updates.id, false);
+    check("setting-set: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nativeWrite("config/batchWrite", { key: "approval_policy", value: "never" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver writes only its listed config keys", other === "a setting names one listed config key and a scalar", other);
+  }
+}
+
 // ---- extension-enable and extension-disable of a skill --------------------------------------------
 {
   const key = (() => { let n = 0; return () => `codex-skill-key-${String(++n).padStart(4, "0")}`; })();
@@ -860,7 +922,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
       && !own.actions.some((a) => a.action === "session-archive" || a.action === "session-unarchive"), view.items);
     const cat = await read(lane, "catalog");
     const writable = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items.filter((r) => r.writable).map((r) => r.kind) : undefined;
-    check("the catalog says mcp, extensions and sessions are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "extensions", "sessions"]), cat);
+    check("the catalog says mcp, extensions, sessions and settings are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "extensions", "sessions", "settings"]), cat);
     const r = await act(lane, view, "session-archive", saved.id);
     check("archive: thread/archive for that thread only, and Codex's answer reads applied",
       r.ok && r.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/archive" && writes(host)[0]!.params.threadId === SAVED, { r, w: writes(host) });

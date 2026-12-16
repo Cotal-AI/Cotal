@@ -104,7 +104,14 @@ const SETTINGS = [
   ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
 ] as const;
 
-/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump. */
+/** The settings an owner may change, by setting id, with the config key Codex writes. Web search
+ *  mode is not among them: `live` lets Codex fetch from the web, a reach the launch decides. */
+export const WRITABLE_SETTINGS: ReadonlyMap<string, string> = new Map([["response-verbosity", "model_verbosity"], ["check-updates-on-startup", "check_for_update_on_startup"]]);
+
+/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
+ *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
+ *  private CODEX_HOME) offers `setting-set` among its allowed values; one from any other layer
+ *  offers nothing, because Codex writes only that file and a higher layer would still win. */
 export function settingRows(answer: unknown, idOf: (setting: string) => string): NativeSettingRow[] {
   const config = record(record(answer)?.config);
   if (!config) throw new Error("config/read answered with no configuration");
@@ -114,7 +121,12 @@ export function settingRows(answer: unknown, idOf: (setting: string) => string):
     const layer = record(record(origins?.[field])?.name)?.type;
     if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
       (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
-    return [{ id: idOf(setting), title, scope: LAYER_SCOPE[layer]!, actions: [], setting, value, editable: false }];
+    const base = { id: idOf(setting), title, scope: LAYER_SCOPE[layer]! };
+    if (layer === "user" && WRITABLE_SETTINGS.has(setting)) {
+      const choices = [...allowed] as (typeof value)[];
+      return [{ ...base, actions: [{ action: "setting-set", availability: "enabled" }], setting, value, choices, editable: true } as NativeSettingRow];
+    }
+    return [{ ...base, actions: [], setting, value, editable: false }];
   });
 }
 
