@@ -14,6 +14,8 @@
  *  C1  control: with automatic installs on, a plain install of a newer candidate installs it once;
  *  C2  control of the stand-in itself: its dpkg selection query answers `cotal<TAB>install` unheld, `cotal<TAB>hold` when cotal is
  *      the named hold, `cotal<TAB>install` when another package is held, and lists that package as `hold` only when no name is asked;
+ *  C3  control of the stand-in itself: each selection form answers as labelled: six tabs held and unheld, exit 2 with nothing on
+ *      stdout, empty, another package only, cotal twice, cotal with no state;
  *  W1  RED: a check writes `runs/<INVOCATION_ID>.json`, ended, newer-available, changed no;
  *  W2  RED: without INVOCATION_ID the worker refuses, installs nothing and writes no run file;
  *  W3  RED: with automatic installs off, the plain install unit ends `refused opted-out` at stage check and fetches nothing;
@@ -42,6 +44,14 @@
  *  W24 control: the administrator unit installing while automatic installs are off leaves them off (the marker stays);
  *  W25 control: a dpkg hold on another package refuses nothing: the plain install installs once;
  *  W26 control: an rpm excludepkgs naming another package refuses nothing: the plain install installs once.
+ *  W27 RED: a hold printed with six tabs, as dpkg 1.21 prints it, refuses the plain install as held, fetching nothing;
+ *  W28 control: an unheld cotal printed with six tabs refuses nothing: the plain install installs once;
+ *  W29-W33 RED: a selection read that is not one exact, successful answer for cotal (exit 2 with nothing on stdout, empty, another
+ *      package only, cotal twice, cotal with no state) is unknown: the worker ends the run at stage check with changed no, fetches
+ *      and installs nothing, and does not record it as held or installed. Which failure word it records is not yet ruled;
+ *  W34 control: with automatic installs off, a plain install refuses opted-out before any selection read, even when that read
+ *      would fail;
+ *  W35 control: a check of a held package records newer-available at check and fetches nothing; a check never refuses as held.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -72,7 +82,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 39;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -104,13 +114,25 @@ case $name in
       *" --get-selections "*)
         # A labelled stand-in fact, not dpkg: the known packages are cotal and the one a cell names as held. Each line is the
         # package, a tab and exactly hold or install. Named packages restrict the answer to those names; none lists every known one.
+        # STANDIN_SELECTION_FORM shapes the answer, as inert labelled inputs: one (one tab, the default), six (six tabs, the
+        # separator dpkg 1.21 prints), fail (exit 2, nothing on stdout, a permission message), empty, wrong (another package only),
+        # duplicate (cotal twice, hold and install) or malformed (cotal with no state).
+        form=${"$"}{STANDIN_SELECTION_FORM:-one}
+        case $form in
+          fail) echo 'dpkg: error: cannot access the dpkg status area: Permission denied' >&2; exit 2 ;;
+          empty) exit 0 ;;
+          wrong) printf 'libother\t\t\t\t\t\tinstall\n'; exit 0 ;;
+          duplicate) printf 'cotal\t\t\t\t\t\thold\ncotal\t\t\t\t\t\tinstall\n'; exit 0 ;;
+          malformed) printf 'cotal\n'; exit 0 ;;
+        esac
+        sep='\t'; [[ $form == six ]] && sep='\t\t\t\t\t\t'
         held=${"$"}{STANDIN_HELD_PACKAGE:-}
         known=(cotal); [[ -n $held && $held != cotal ]] && known+=("$held")
         shift; [[ $# -gt 0 ]] && wanted=("$@") || wanted=("${"$"}{known[@]}")
         for pkg in "${"$"}{wanted[@]}"; do
           for each in "${"$"}{known[@]}"; do
             [[ $pkg == "$each" ]] || continue
-            if [[ $each == "$held" ]]; then printf '%s\thold\n' "$each"; else printf '%s\tinstall\n' "$each"; fi
+            if [[ $each == "$held" ]]; then printf "%s${"$"}{sep}hold\n" "$each"; else printf "%s${"$"}{sep}install\n" "$each"; fi
           done
         done
         exit 0 ;;
@@ -201,6 +223,7 @@ const names = {
   c0: "an unknown mode exits 2 and writes nothing in the state folder",
   c1: "with automatic installs on, a plain install of a newer candidate installs it once",
   c2: "the stand-in dpkg selection answers exactly hold or install, and a query for cotal never reports another package's hold",
+  c3: "each stand-in selection form answers exactly as labelled",
   w1: "a check writes its run file, ended, newer-available, changed no",
   w2: "without INVOCATION_ID the worker installs nothing and writes no run file",
   w3: "with automatic installs off, the plain install unit ends refused opted-out at check and fetches nothing",
@@ -227,6 +250,15 @@ const names = {
   w24: "the administrator unit installing while automatic installs are off leaves them off",
   w25: "a dpkg hold on another package refuses nothing: the plain install installs once",
   w26: "an rpm excludepkgs naming another package refuses nothing: the plain install installs once",
+  w27: "a hold printed with six tabs refuses the plain install as held, fetching nothing",
+  w28: "an unheld cotal printed with six tabs refuses nothing: the plain install installs once",
+  w29: "a selection read that fails with exit 2 and no output is unknown: nothing fetched or installed, not held",
+  w30: "an empty selection answer is unknown: nothing fetched or installed, not held",
+  w31: "a selection answer for another package only is unknown: nothing fetched or installed, not held",
+  w32: "a selection answer naming cotal twice is unknown: nothing fetched or installed, not held",
+  w33: "a selection answer for cotal with no state is unknown: nothing fetched or installed, not held",
+  w34: "with automatic installs off, a plain install refuses opted-out even when the selection read would fail",
+  w35: "a check of a held package records newer-available at check and fetches nothing",
 };
 
 /** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
@@ -256,6 +288,22 @@ try {
     ] as const;
     const exact = answers.filter(([got, want]) => got.status === 0 && got.stdout === want).length;
     console.log(`  COUNT stand_in_selection queries=${answers.length} exact=${exact}`);
+    return exact === answers.length;
+  });
+  inBox(names.c3, box => {
+    const ask = (form: string, held = "") => shell(box, `STANDIN_SELECTION_FORM=${form} ${held ? `STANDIN_HELD_PACKAGE=${held} ` : ""}dpkg --get-selections cotal`);
+    const six = "\t\t\t\t\t\t";
+    const answers = [
+      [ask("six", "cotal"), 0, `cotal${six}hold\n`],
+      [ask("six"), 0, `cotal${six}install\n`],
+      [ask("fail"), 2, ""],
+      [ask("empty"), 0, ""],
+      [ask("wrong"), 0, `libother${six}install\n`],
+      [ask("duplicate"), 0, `cotal${six}hold\ncotal${six}install\n`],
+      [ask("malformed"), 0, "cotal\n"],
+    ] as const;
+    const exact = answers.filter(([got, status, out]) => got.status === status && got.stdout === out).length;
+    console.log(`  COUNT stand_in_selection_forms forms=${answers.length} exact=${exact}`);
     return exact === answers.length;
   });
   inBox(names.c1, box => {
@@ -441,6 +489,56 @@ try {
     line("install_dpkg_hold_other", r);
     if (r.status === null) return "unreached";
     return installedOnce(box, id, r);
+  });
+  inBox(names.w27, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION_FORM: "six", ...STANDIN_HOLD("cotal") });
+    line("install_held_six_tabs", r);
+    if (r.status === null) return "unreached";
+    return refusedHeld(box, id, r);
+  });
+  inBox(names.w28, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION_FORM: "six" });
+    line("install_unheld_six_tabs", r);
+    if (r.status === null) return "unreached";
+    return installedOnce(box, id, r);
+  });
+  /** An unknown hold reading: the run ended at check with changed no, nothing fetched or installed, and neither held nor installed. */
+  const unknownHold = (box: Box, id: string, r: Run): boolean => {
+    const file = runFile(box, id);
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && file?.state === "ended" && file.stage === "check"
+      && file.changed === "no" && !(file.outcome === "refused" && file.code === "held") && file.outcome !== "installed";
+  };
+  for (const [name, form, label] of [
+    [names.w29, "fail", "install_selection_fails"],
+    [names.w30, "empty", "install_selection_empty"],
+    [names.w31, "wrong", "install_selection_other_only"],
+    [names.w32, "duplicate", "install_selection_twice"],
+    [names.w33, "malformed", "install_selection_no_state"],
+  ] as const) {
+    inBox(name, box => {
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_SELECTION_FORM: form });
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return unknownHold(box, id, r);
+    });
+  }
+  inBox(names.w34, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION_FORM: "fail" });
+    line("install_off_selection_fails", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "opted-out", "check", "no");
+  });
+  inBox(names.w35, box => {
+    const id = runId();
+    const r = work(box, "check", id, STANDIN_HOLD("cotal"));
+    line("check_held", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "newer-available", null, "check", "no");
   });
   inBox(names.w24, box => {
     shell(box, `touch ${STATE}/automatic-off`);
