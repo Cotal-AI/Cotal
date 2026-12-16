@@ -21,7 +21,10 @@
  *  W7  RED: an install writes `last-install.json` and `last-installed.json`, both naming its run;
  *  W8  RED: after a check that fails at the network, no file in the state folder holds the version 0.0.0;
  *  W9  RED: killed during the install command, the run file stays at stage install with changed maybe;
- *  W10 RED: with 40 ended runs already recorded, a check leaves at most 38 run files, its own among them.
+ *  W10 RED: with 40 ended runs already recorded, a check leaves at most 38 run files, its own among them;
+ *  W11 RED: a dependency simulation that would change another package ends `failed metadata` at stage verify with changed no:
+ *      nothing is installed, the installed version stays, and the run never reaches stage install;
+ *  W12 RED: the same on an rpm package, where the requirements check is `rpm -F --test`.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -41,8 +44,8 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 12;
-const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg"];
+const EXPECTED_CELLS = 14;
+const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -61,7 +64,10 @@ case $name in
     case " $* " in
       *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
       *" download cotal="*) : > "cotal_${"$"}{candidate}_amd64.deb"; printf 'download\n' >> /run/standin.events; exit 0 ;;
-      *" --simulate "*) printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"; exit 0 ;;
+      *" --simulate "*)
+        printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
+        [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
+        exit 0 ;;
     esac ;;
   dpkg-deb)
     case $3 in Package) echo cotal; exit 0 ;; Version) echo "$candidate"; exit 0 ;; Replaces*) exit 0 ;; esac ;;
@@ -72,6 +78,21 @@ case $name in
         printf 'install\n' >> /run/standin.events
         if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
         printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+    esac ;;
+  rpm)
+    case " $* " in
+      *" -E "*) echo x86_64; exit 0 ;;
+      *" -q --queryformat "*" cotal ") printf '%s' "$installed"; exit 0 ;;
+      *" -qp --obsoletes "*) exit 0 ;;
+      *" -qp --queryformat "*) printf 'cotal %s x86_64' "$candidate"; exit 0 ;;
+      *" -F --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
+      *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+    esac ;;
+  rpmkeys) exit 0 ;;
+  dnf)
+    case " $* " in
+      *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
+      *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
     esac ;;
 esac
 printf 'unrecognized\n' >> /run/standin.events
@@ -86,7 +107,7 @@ const docker = (args: readonly string[], timeout = 120_000) => spawnSync("docker
 
 interface Box { readonly id: string }
 /** A container with the worker at /usr/lib/Cotal, its state folder, a key file, and the stand-in under each tool's name. */
-function prepare(): Box | undefined {
+function prepare(format: "deb" | "rpm" = "deb"): Box | undefined {
   const created = docker(["run", "-d", "--network", "none", IMAGE, "sleep", "infinity"]);
   const id = created.stdout.trim();
   if (created.status !== 0 || !/^[0-9a-f]{64}$/.test(id)) return undefined;
@@ -97,7 +118,8 @@ function prepare(): Box | undefined {
     ["cp", WORKER, `${id}:/usr/lib/Cotal/package-update`],
     ["cp", standInFile, `${id}:/run/stand-in`],
     ["exec", id, "bash", "-c", [
-      "printf 'deb\\n' > /usr/lib/Cotal/package-format",
+      `printf '${format}\\n' > /usr/lib/Cotal/package-format`,
+      ": > /usr/lib/Cotal/cotal.repo",
       ": > /usr/lib/Cotal/cotal.sources",
       ": > /usr/share/keyrings/cotal-archive.asc",
       ": > /run/standin.events",
@@ -143,11 +165,13 @@ const names = {
   w8: "after a check that fails at the network, no state file holds the version 0.0.0",
   w9: "killed during the install command, the run file stays at stage install with changed maybe",
   w10: "with 40 ended runs recorded, a check leaves at most 38 run files, its own among them",
+  w11: "a simulation that would change another package ends failed metadata at verify, installs nothing and never reaches install",
+  w12: "on an rpm package, a failed requirements check ends failed metadata at verify and installs nothing",
 };
 
 /** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
-function inBox(name: string, body: (box: Box) => boolean | "unreached"): void {
-  const box = prepare();
+function inBox(name: string, body: (box: Box) => boolean | "unreached", format: "deb" | "rpm" = "deb"): void {
+  const box = prepare(format);
   if (!box) { notReached(name, "the container could not be prepared"); return; }
   const result = body(box);
   if (result === "unreached") notReached(name, "the worker run did not end");
@@ -250,6 +274,22 @@ try {
     console.log(`  COUNT retention run_files=${files}`);
     return Number(files) <= 38 && runFile(box, id) !== undefined;
   });
+  inBox(names.w11, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SIMULATE_EXTRA: "1" });
+    line("install_simulation_refused", r);
+    if (r.status === null) return "unreached";
+    const installed = shell(box, "dpkg-query -W cotal").stdout.trim();
+    return r.status === 1 && count(r.events, "install") === 0 && installed === "installed 0.206.0" && ended(runFile(box, id), "failed", "metadata", "verify", "no");
+  });
+  inBox(names.w12, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SIMULATE_EXTRA: "1" });
+    line("install_rpm_requirements_refused", r);
+    if (r.status === null) return "unreached";
+    const installed = shell(box, "rpm -q --queryformat '%{VERSION}' cotal").stdout.trim();
+    return r.status === 1 && count(r.events, "install") === 0 && installed === "0.206.0" && ended(runFile(box, id), "failed", "metadata", "verify", "no");
+  }, "rpm");
 } catch {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");

@@ -21,20 +21,27 @@
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
  *      refused opted-out or held 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal 2;
  *  R5  RED: the entry's sentences for the reading words it uses equal the shared cases' sentences, word for word;
- *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word.
+ *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word;
+ *  R10 the entry's unit pick (`update-linux-unit.ts`) equals the shared cases' `installMode` rows, and only the units listed in
+ *      `administratorUnits` may prompt. The desktop's Rust is graded against the same rows. NOT REACHED where the shared cases have no
+ *      `installMode` rows;
+ *  R11 the flag the pick reads, three ways: present picks the administrator unit; positively absent picks the plain install; a
+ *      missing state folder, or a flag in a folder the account cannot search, is unknown and picks no unit. NOT REACHED as root,
+ *      where no folder is closed to the account.
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
  * Run: tsx bin/smoke/update-linux-package-result.smoke.ts
  */
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 6;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 64, reconcile: 7, attribution: 10 };
+const EXPECTED_CELLS = 8;
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 66, reconcile: 7, attribution: 10 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -44,6 +51,13 @@ interface Fixture {
   readonly cases: readonly Case[];
   readonly sentences: Readonly<Record<string, string>>;
   readonly failureSentences: Readonly<Record<string, string | null>>;
+  readonly installMode?: readonly { readonly policy: string; readonly mode: string | null }[];
+  readonly administratorUnits?: readonly string[];
+}
+interface UnitModule {
+  installMode(policy: string): string | undefined;
+  installPolicy(stateDirectory: string): string;
+  mayPrompt(mode: string): boolean;
 }
 type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
@@ -62,6 +76,8 @@ const names = {
   r4: "each reading gives exactly its outcome, error code and exit",
   r5: "the entry's sentences for its reading words equal the shared cases' sentences",
   r6: "every well-formed run file with changed maybe is unknown, exit 3, whatever its outcome word",
+  r10: "the entry's unit pick equals the shared installMode rows, and only the administrator units may prompt",
+  r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -157,6 +173,44 @@ try {
     console.log(`  COUNT changed_maybe files=${maybes.length} wrong=${wrongMaybes}`);
     if (maybes.length === 0) notReached(names.r6, "the shared cases hold no well-formed file with changed maybe");
     else cell(names.r6, wrongMaybes === 0);
+  }
+
+  const unit = await load<UnitModule>("update-linux-unit.js");
+  const rows = fixture.installMode ?? [];
+  const administrator = fixture.administratorUnits ?? [];
+  if (rows.length === 0 || administrator.length === 0) notReached(names.r10, "the shared cases have no installMode rows or administratorUnits");
+  else {
+    const policies = ["on", "off", "unknown"];
+    const covered = policies.every(policy => rows.some(row => row.policy === policy));
+    const wrongRows = unit ? rows.filter(row => (unit.installMode(row.policy) ?? null) !== row.mode).length : rows.length;
+    const wrongPrompts = unit ? ["check", "install", "admin-install"].filter(mode => unit.mayPrompt(mode) !== administrator.includes(mode)).length : 3;
+    console.log(`  COUNT unit_pick rows=${rows.length} policies_covered=${covered ? 1 : 0} wrong=${wrongRows} prompt_rules_wrong=${wrongPrompts}`);
+    cell(names.r10, unit !== undefined && covered && wrongRows === 0 && wrongPrompts === 0);
+  }
+
+  if (process.getuid?.() === 0) notReached(names.r11, "as root no folder is closed to the account");
+  else {
+    const flags = mkdtempSync(join(tmpdir(), "update-linux-unit-"));
+    try {
+      const present = join(flags, "present"), absent = join(flags, "absent"), closed = join(flags, "closed"), missing = join(flags, "missing");
+      for (const dir of [present, absent, closed]) mkdirSync(dir);
+      writeFileSync(join(present, "automatic-off"), "");
+      writeFileSync(join(closed, "automatic-off"), "");
+      chmodSync(closed, 0o000);
+      const read = (dir: string) => unit?.installPolicy(dir);
+      const pick = (dir: string) => unit ? unit.installMode(unit.installPolicy(dir)) : "absent-module";
+      const ok = [
+        read(present) === "off" && pick(present) === "admin-install",
+        read(absent) === "on" && pick(absent) === "install",
+        read(closed) === "unknown" && pick(closed) === undefined,
+        read(missing) === "unknown" && pick(missing) === undefined,
+      ];
+      console.log(`  COUNT flag_reading present_off_admin=${ok[0] ? 1 : 0} absent_on_plain=${ok[1] ? 1 : 0} unsearchable_unknown_none=${ok[2] ? 1 : 0} missing_unknown_none=${ok[3] ? 1 : 0}`);
+      cell(names.r11, unit !== undefined && ok.every(Boolean));
+    } finally {
+      try { chmodSync(join(flags, "closed"), 0o700); } catch { /* never created */ }
+      rmSync(flags, { recursive: true, force: true });
+    }
   }
 } catch {
   failed++;

@@ -2198,6 +2198,33 @@
    }
   },
   {
+   "name": "rule install-code-at-verify: breach",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "verify",
+     "outcome": "failed",
+     "code": "install",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
    "name": "rule signature-at-verify: valid",
    "kind": "parse",
    "input": {
@@ -2333,7 +2360,34 @@
    }
   },
   {
-   "name": "rule metadata-at-check-or-download: breach",
+   "name": "rule metadata-at-verify: valid",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "check",
+     "started": 1000,
+     "state": "ended",
+     "stage": "verify",
+     "outcome": "failed",
+     "code": "metadata",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": null,
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "valid"
+   }
+  },
+  {
+   "name": "rule metadata-before-install: breach",
    "kind": "parse",
    "input": {
     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
