@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 
 from .control_exchange import ClientExchange, ExchangeRefused, bridge_token, control_key, socket_dir_problem
 from .native import managed_inventory_available
+from .mcp_control import available as mcp_writes_available
 from .transport import PipeStream, dial
 
 _BACKOFF_S = 2.0
@@ -129,7 +130,7 @@ class BridgeClient:
                     continue
                 if os.name != "nt":
                     native_inventory = managed_inventory_available()
-                    self._send({"t": "subscribe", "token": self._token, "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory})
+                    self._send({"t": "subscribe", "token": self._token, "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory, "nativeMcpWrites": mcp_writes_available()})
                 self._send({"t": "busy", "count": self._busy})
                 if os.name == "nt":
                     buf = b""
@@ -214,7 +215,7 @@ class BridgeClient:
             try:
                 exchange = ClientExchange(sock, self._token)
                 native_inventory = managed_inventory_available()
-                exchange.open({"t": "subscribe", "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory})
+                exchange.open({"t": "subscribe", "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory, "nativeMcpWrites": mcp_writes_available()})
                 exchange.reply(1.0)
                 exchange.continue_on_pipe()
                 sock.settimeout(None)
@@ -253,7 +254,7 @@ class BridgeClient:
             cb = self._on_turn
             if cb:
                 cb(frame)
-        elif t in ("interrupt", "usage", "commands", "model", "model_choices", "native", "native_act", "fork_source") or (os.name == "nt" and t == "shutdown"):
+        elif t in ("interrupt", "usage", "commands", "model", "model_choices", "native", "native_act", "fork_source", "session_command", "busy_mode") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)

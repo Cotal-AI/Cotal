@@ -81,8 +81,9 @@ const config = {
 const agent = new QueueAgent();
 let bridge: BridgeServer | undefined;
 const commands = hermesCommands(() => bridge, { managedProfile: true });
-// An adopted or standalone profile is the operator's own, which set-model does not edit.
+// Standalone keeps its own capability set; a launched adopted profile switches only its operator chat.
 const ownProfile = hermesCommands(() => bridge);
+const adoptedProfile = hermesCommands(() => bridge, { adoptedProfile: true });
 agent.turn = commands.turn;
 const drain = drainWhileIdle(agent as unknown as MeshAgent, () => bridge);
 agent.on("command", drain);
@@ -196,7 +197,9 @@ async function interrupt(a: Adapter): Promise<void> {
 }
 
 async function setModel(a: Adapter): Promise<void> {
-  check("an operator's own profile serves no set-model", ownProfile.setModel === undefined);
+  check("a standalone gateway serves no set-model", ownProfile.setModel === undefined);
+  const adopted = await answered(a, () => adoptedProfile.setModel!("m-two", "high"), { ok: true, data: { model: "m-two", variant: "high" } });
+  check("an adopted seat routes typed model and effort through its gateway", adopted.frame.t === "model" && adopted.out.ok && adopted.out.v.model === "m-two", adopted);
   const both = await answered(a, () => commands.setModel!("m-two", "high"), { ok: true, data: { model: "m-two", variant: "high" } });
   check("set-model asks the adapter with a model frame carrying the model and variant", both.frame.t === "model" && both.frame.model === "m-two" && both.frame.variant === "high", both.frame);
   check("it answers the model and variant the gateway resolved", both.out.ok && JSON.stringify(both.out.v) === JSON.stringify({ model: "m-two", variant: "high" }), both.out);
@@ -212,6 +215,24 @@ async function setModel(a: Adapter): Promise<void> {
   check("a failure with no refusal code leaves the model unknown, never a refusal", !broke.out.ok && !(broke.out.e instanceof CommandRefused) && broke.out.e.message === "disk full", broke.out);
   const odd = await answered(a, () => commands.setModel!("m-two", undefined), { ok: true, data: { variant: "high" } });
   check("an answer naming no model is an error", !odd.out.ok && odd.out.e.message.includes("invalid model"), odd.out);
+}
+
+async function sessionControls(a: Adapter): Promise<void> {
+  for (const [name, args, output] of [["compact", "", "Nothing to compact"], ["resume", "First chat", "Resumed First chat"]] as const) {
+    const result = settled(commands.dispatch({ target: "command", name, args }));
+    const listed = await a.next();
+    send(a.sock, { t: "answer", id: listed.id, ok: true, data: { commands: [{ target: "command", name }] } });
+    const frame = await a.next();
+    send(a.sock, { t: "answer", id: frame.id, ok: true, data: { output } });
+    const done = await result;
+    check(`${name} returns the native answer from a dedicated operator request`, listed.t === "commands" && frame.t === "session_command" && frame.name === name && frame.args === args && done.ok && done.v?.output === output, done);
+  }
+  const read = await answered(a, () => commands.options!.options!(), { ok: true, data: { mode: "interrupt" } });
+  check("busy mode shows the native state and choices", read.frame.t === "busy_mode" && read.out.ok && read.out.v.supported && read.out.v.options[0]?.value === "interrupt", read);
+  const changed = await answered(a, () => commands.options!.setOption!("busy-input-mode", "queue"), { ok: true, data: { mode: "queue" } });
+  check("mode changes settle after the gateway confirms the new value", changed.frame.mode === "queue" && changed.out.ok, changed);
+  const refused = await settled(commands.options!.setOption!("busy-input-mode", "off"));
+  check("an approval-mode value cannot be written through busy options", !refused.ok && a.pending() === 0, refused);
 }
 
 async function modelChoices(a: Adapter): Promise<void> {
@@ -411,6 +432,7 @@ try {
   await section("usage", () => usage(a));
   await section("interrupt", () => interrupt(a));
   await section("set-model", () => setModel(a));
+  await section("session controls", () => sessionControls(a));
   await section("model-choices", () => modelChoices(a));
   await section("the command list", () => commandList(a));
   await section("command dispatch", () => commandDispatch(a));

@@ -141,7 +141,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
 }
 
 /** A request the adapter answers. */
-export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source";
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source" | "session_command" | "busy_mode";
 
 /** The refusal codes an adapter answer may carry. */
 const REFUSALS = new Set(["bad-request", "not-found", "failed-precondition"]);
@@ -177,6 +177,7 @@ export interface BridgeServer {
   readonly nativeTasks?: boolean;
   /** The subscribed adapter confirmed it can read native Checkpoints. */
   readonly nativeCheckpoints?: boolean;
+  readonly nativeMcpWrites?: boolean;
   /** Watch the subscribed adapter for a completed operator turn once Checkpoints can be read. */
   watchCheckpoints(changed: () => void): void;
   /** Send the owner's answer to an approval or a question to the subscribed adapter. False when
@@ -348,6 +349,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   let adapter: Socket | undefined;
   let adapterNativeTasks = false;
   let adapterNativeCheckpoints = false;
+  let adapterNativeMcpWrites = false;
   let awaitingId: string | undefined;
   /** Counts pushes, so a take that answers after a fresh `subscribe` sends nothing. */
   let pushes = 0;
@@ -415,6 +417,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         adapter = sock;
         adapterNativeTasks = frame.nativeTasks === true;
         adapterNativeCheckpoints = frame.nativeCheckpoints === true;
+        adapterNativeMcpWrites = frame.nativeMcpWrites === true;
         checkpointPending = false;
         awaitingId = undefined;
         busy = 0;
@@ -526,6 +529,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     ask: desk.ask,
     get nativeTasks() { return adapter !== undefined && adapterNativeTasks; },
     get nativeCheckpoints() { return adapter !== undefined && adapterNativeCheckpoints; },
+    get nativeMcpWrites() { return adapter !== undefined && adapterNativeMcpWrites; },
     shutdownGateway() {
       if (adapter) sendFrame(adapter, { t: "shutdown" });
     },
