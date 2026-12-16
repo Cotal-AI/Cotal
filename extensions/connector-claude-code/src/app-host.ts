@@ -172,6 +172,12 @@ export function createAppHost(o: AppHostOptions): AppHost {
   const bindings = new Map<string, NativeBinding>();
   const pending = new Map<string, string>();
   const watches = new Map<string, Watch>();
+  let compactions: { connectionId: string; detach: () => void } | undefined;
+  const detachCompactions = (connectionId: string): void => {
+    if (compactions?.connectionId !== connectionId) return;
+    compactions.detach();
+    compactions = undefined;
+  };
   // A native refusal notice carries no server text. Reading its approval handle returns this
   // saved explanation without issuing another request or asking for another approval.
   const refusals = new Map<string, { name: string; id: string; error: string }>();
@@ -348,6 +354,15 @@ export function createAppHost(o: AppHostOptions): AppHost {
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);
+      const current = held.get(conn.id);
+      if (binding && current && !current.closing && !agent.stopping) {
+        // The feed belongs to the Claude process. Only the current binding may receive its edges.
+        compactions?.detach();
+        compactions = plane && o.commands ? {
+          connectionId: conn.id, detach: o.commands.streamCompactions(binding.session, plane.compaction, plane.feedLost),
+        } : undefined;
+        if (compactions) agent.once("stopping", () => detachCompactions(conn.id));
+      }
       if (config.userAuth) reap(config.space);
       return conn;
     } catch (error) {
@@ -365,6 +380,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (h.closing) return h.closing;
     h.closing = (async () => {
       if (!h.stopped) {
+        detachCompactions(id);
         await closePlane(h.plane);
         await h.conn.agent.stop();
         h.stopped = true;
