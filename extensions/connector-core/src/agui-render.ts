@@ -232,7 +232,7 @@ function renderEvents(events: readonly LooseEvent[]): string[] {
         // A marker whose event carries `rawEvent` fails the closed shape, as it does in the producer, and is drawn
         // as the plain custom line.
         const compaction = e.name === COMPACTION_EVENT && !("rawEvent" in e) ? compactionValue(e.value) : undefined;
-         if (marker !== undefined) emit(RESULT_PREFIX, CONT, marker.isError ? "failed" : "done");
+        if (marker !== undefined) emit(RESULT_PREFIX, CONT, marker.isError ? "failed" : "done");
         else if (started !== undefined) emit(RESULT_PREFIX, CONT, `started run ${started.runId}`);
         else if (compaction !== undefined) {
           const put = compactions.place(compaction, lines.length);
