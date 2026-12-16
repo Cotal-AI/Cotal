@@ -19,7 +19,11 @@ let last = -Infinity;
 
 // The seat asks once per reader it accepts; its latest ask names where the text goes.
 export function streamTo(request, node) {
-  target = { route: request.route, id: request.id, node };
+  target = { route: request.route, id: request.id, node, binding: request.binding };
+}
+
+export function stopStream(request) {
+  if (target?.route === request.route && target?.id === request.id) target = undefined;
 }
 
 export function keyOf(e) {
@@ -38,7 +42,7 @@ export function keyOf(e) {
 
 function collect($, e) {
   // A subagent's reply is not in the main transcript, and a flush before the first prompt names none.
-  if (target === undefined || e.agent_id !== undefined || typeof e.prompt_id !== 'string' || typeof e.message_id !== 'string') return;
+  if (target === undefined || target.binding !== undefined || e.agent_id !== undefined || typeof e.prompt_id !== 'string' || typeof e.message_id !== 'string') return;
   const key = keyOf(e);
   if (typeof e.delta !== 'string' || e.delta === '') return;
   const tail = pending.at(-1);
@@ -63,7 +67,7 @@ function schedule($) {
 async function send($) {
   const deltas = pending;
   pending = [];
-  if (target === undefined || deltas.length === 0) return;
+  if (target === undefined || target.binding !== undefined || deltas.length === 0) return;
   const stdin = JSON.stringify({ id: target.id, op: 'deltas', deltas });
   if (stdin.length > MAX_RELAY_BYTES) return;
   sending = true;
@@ -85,36 +89,41 @@ async function send($) {
 let attempts = 0;
 
 // Sends `frame` to the seat through the one-shot helper; whether the seat took it.
-async function relay($, frame) {
+async function relay($, stream, frame) {
   try {
-    const run = await $.process.run([target.node, $.plugin.root + '/dist/command-reader.cjs', 'answer', target.route], { stdin: JSON.stringify(frame) });
+    const run = await $.process.run([stream.node, $.plugin.root + '/dist/command-reader.cjs', 'answer', stream.route], { stdin: JSON.stringify(frame) });
     return run?.exitCode === 0;
   } catch {
     return false;
   }
 }
 
-async function edge($, attemptId, phase) {
+async function edge($, attemptId, phase, bindingId) {
   if (target === undefined) return;
-  const id = target.id;
-  if (await relay($, { id, op: 'compaction', attemptId, phase, reason: 'auto' })) return;
+  const stream = target;
+  // An edge begun under one personal connection must not follow the mod into another one.
+  if (stream.binding?.id !== bindingId) return;
+  const { id } = stream;
+  if (await relay($, stream, { id, op: 'compaction', attemptId, phase, reason: 'auto' })) return;
   // The seat did not hear this edge, so what it holds open for the compaction can no longer be ended from
   // here. It is told once; a notice that fails too leaves the seat knowing nothing more than before.
-  await relay($, { id, op: 'lost' });
+  await relay($, stream, { id, op: 'lost' });
 }
 
 async function compact($, e, next) {
   if (e.trigger !== 'auto' || e.agentId !== undefined || target === undefined) return next(e);
+  const binding = target.binding;
+  if (binding !== undefined && await $.session.id().catch(() => undefined) !== binding.session) return next(e);
   const attemptId = `compact-${Date.now().toString(36)}-${++attempts}`;
-  await edge($, attemptId, 'started');
+  await edge($, attemptId, 'started', binding?.id);
   let result;
   try {
     result = await next(e);
   } catch (error) {
-    await edge($, attemptId, 'failed');
+    await edge($, attemptId, 'failed', binding?.id);
     throw error;
   }
-  await edge($, attemptId, result?.skip === undefined ? 'completed' : 'skipped');
+  await edge($, attemptId, result?.skip === undefined ? 'completed' : 'skipped', binding?.id);
   return result;
 }
 

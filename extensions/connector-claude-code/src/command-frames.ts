@@ -38,9 +38,12 @@ export type CommandAsk =
 
 export type CommandRequest = CommandAsk & { id: RequestId };
 
-/** Asks the mod to relay the reply text the session streams, as `deltas` answers under this id. The
- *  server sends it once to each reader it accepts, and only a seat that journals the text does. */
-export interface StreamRequest { id: RequestId; op: "stream" }
+/** Without a binding, relay reply deltas and compaction edges for a launched seat. With a binding,
+ *  relay only compaction edges from that conversation. The binding id lives across reader reconnects
+ *  but changes on a new mesh connection. `unstream` releases the matching request. */
+export type StreamRequest =
+  | { id: RequestId; op: "stream"; binding?: { session: string; id: RequestId } }
+  | { id: RequestId; op: "unstream" };
 
 /** Lines of reply text Claude Code showed, under the journal key the mod numbered them with
  *  (`claude-stream.ts`). */
