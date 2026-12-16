@@ -500,16 +500,6 @@
           "$ref": "#/definitions/PresenceNativeControls",
           "description": "The agent's native controls counter (SPEC §6, §13.22): it moves on every change `native-controls` or `native-action-state` would show that the agent can detect, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `native-controls`. Advisory: it carries no row, no state and no authority."
         },
-        "nativeControlsOutputDigests": {
-          "description": "Exact native-controls output contract digests served by this runtime. Missing means use the legacy pin.",
-          "items": {
-            "type": "string",
-            "pattern": "^sha256:[0-9a-f]{64}$"
-          },
-          "type": "array",
-          "maxItems": 8,
-          "minItems": 1
-        },
         "options": {
           "$ref": "#/definitions/PresenceOptions",
           "description": "The agent's settings counter (SPEC §6, §13.22): it moves on every change `options` would show, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `options`. Advisory: it carries no setting and no authority."

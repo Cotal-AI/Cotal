@@ -181,8 +181,6 @@ export interface Presence {
    *  under the same gate as `prompts`, and only while the process serves `native-controls`. Advisory:
    *  it carries no row, no state and no authority. */
   nativeControls?: PresenceNativeControls;
-  /** Exact native-controls output contract digests served by this runtime. Missing means use the legacy pin. */
-  nativeControlsOutputDigests?: readonly string[];
   /** Epoch ms of the last heartbeat. */
   ts: number;
 }

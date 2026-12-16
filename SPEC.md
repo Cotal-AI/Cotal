@@ -517,7 +517,6 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
 | `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.options` is true: the process removes it when it stops serving `options` and shows it again when it serves `options` again. An offline record omits it. It carries no setting and no authority |
 | `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true: the process writes the flag and the counter in one record. An offline record omits it. It carries `seq` and nothing else: no row, no state, no URL and no authority. A reader keeps only `seq`, and drops the counter from a record whose `agentEndpoint.nativeControls` is not true. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
-| `nativeControlsOutputDigests` | string[] | MAY | Exact `native-controls` output contract digests served by the live runtime, published only while `agentEndpoint.nativeControls` is true. At most eight SHA-256 digest strings. Advisory; absent or unrecognized means use the legacy output pin. |
 | `ts` | number | MUST | epoch ms of last heartbeat |
 
 `AgentCard`:
@@ -541,7 +540,7 @@ is considered `offline`.
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
 that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
 `statusSince`, `activity`, `activitySince`, `activeAt`, `condition`, `environment`, `attention`,
-`channelModes`, `prompts`, `agentEndpoint`, `sent`, `options`, `nativeControls`, and `nativeControlsOutputDigests` from an `asleep` record it accepts. A reader MUST
+`channelModes`, `prompts`, `agentEndpoint`, `sent`, `options`, and `nativeControls` from an `asleep` record it accepts. A reader MUST
 treat an `asleep` agent as addressable: a direct message, a mention and a name lookup resolve
 to it. Its name remains occupied. A reader MUST NOT treat it as running: it does not prove
 readiness, take a turn, or hold an anycast role. An `asleep` record past the liveness window
@@ -7288,11 +7287,7 @@ Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, rev
 `native-action` and `native-action-state`, revision 12 adds `model-choices`, revision 13 adds `turn-now`,
 and revision 14 adds optional MCP action persistence to the `native-controls` output. The revision 11
 through 13 `native-controls` output digest remains accepted on the principal route; a call pinning it
-gets the closed reply without persistence. A caller that accepts persistence uses the revision 14
-output pin only if the presence row for the addressed runtime advertises that digest in
-`nativeControlsOutputDigests`; otherwise it uses the legacy pin. A caller acting for an older reader
-uses the legacy pin even when the seat advertises the newer one. No request is retried to negotiate a
-pin. The other command digests are unchanged, so a caller pinned
+gets the closed reply without persistence. The other command digests are unchanged, so a caller pinned
 to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
