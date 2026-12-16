@@ -7,7 +7,7 @@ import {
   type AgentCommand, type AgentTurn, type CommandDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
-import { ClaudeStructuredTransport, STRUCTURED_VERSIONS, record } from "./structured-transport.js";
+import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
 import { structuredNative } from "./structured-native.js";
@@ -43,12 +43,8 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
 }
 
 function checkInitialization(reply: Record<string, unknown>, plan: StructuredLaunchPlan): void {
-  if (typeof reply.claude_code_version !== "string" || !STRUCTURED_VERSIONS.includes(reply.claude_code_version)) throw new Error("Claude Code did not identify as the qualified version.");
-  if (reply.current_permission_mode !== plan.permissionMode) throw new Error("Claude Code did not confirm its starting permission mode.");
-  const account = record(reply.account);
-  if (account?.tokenSource === "none" && (!account.apiKeySource || account.apiKeySource === "none")) {
-    throw new Error("Claude Code has no configured provider credential for this seat.");
-  }
+  const refusal = structuredHandshakeRefusal(reply, plan.permissionMode);
+  if (refusal) throw new StructuredRefused(refusal);
 }
 
 async function waitForCotalTools(transport: ClaudeStructuredTransport): Promise<void> {
@@ -142,7 +138,7 @@ async function runStructuredHost(): Promise<void> {
     await agent.waitUntilConnected();
     await stopped;
   } catch (error) {
-    close(error instanceof Error && ["Claude Code did not identify as the qualified version.", "Claude Code did not confirm its starting permission mode.", "Claude Code has no configured provider credential for this seat.", "Claude Code did not connect its Cotal tool server."].includes(error.message)
+    close(error instanceof Error && (error instanceof StructuredRefused || error.message === "Claude Code did not connect its Cotal tool server.")
       ? error.message : "Could not start the structured Claude Code session.");
   } finally {
     await stopped;
