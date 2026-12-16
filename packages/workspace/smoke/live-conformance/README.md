@@ -62,10 +62,10 @@ cannot show it, with the reason).
 18. Stock pi refuses native MCP reads.
 19. pi lists the loaded skill fixture without a package or reload offer. Structured Claude Code reloads active plugins with no model request, refuses `--force`, and keeps its Cotal tool connection. The old inventory is withdrawn until the next turn reports the changed skill. A guarded reload that would add an MCP server leaves the existing inventory in place.
 20. pi pages the launched session's transcript and refuses an unrelated history handle.
-21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot. Structured Claude Code distinguishes an empty Compact from one with a manual boundary. The fixture delays a provider reply past the ordinary replay deadline. The owner still reads the confirmed result, the native view changes, and a later normal turn works.
+21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot, and serves typed Compact without arguments. Structured Claude Code distinguishes an empty Compact from one with a manual boundary. The fixture delays a provider reply past the ordinary replay deadline. The owner still reads the confirmed result, the native view changes, and a later normal turn works.
 22. pi reports the configured automatic compaction and retry flags without offering edits or starting a turn. An older embedded API without the getter refuses the read. The separate `ask-before-tools` option stays locked.
 23. Stock pi refuses native task reads. A structured Claude Code owner sees two numbered background commands with opaque IDs and Stop offers. The selected run stops and its same-key read-back confirms it. The sibling remains live, and a stale stop is refused. No command text appears in the view.
-24. pi refuses a native read pinned to another runtime. A fresh saved session offers no write, a rename request does not bind an action key, and the journals stay unchanged.
+24. pi refuses a native read pinned to another runtime, refuses a command-shaped rename without writing the journal, applies one racing `session-rename` to the active session journal, reads the title back on a second owner connection, and refuses the earlier revision.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
 29. Replaying a `steer` with the same key returns the same id and current state with no second delivery.
 
