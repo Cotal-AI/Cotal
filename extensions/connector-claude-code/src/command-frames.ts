@@ -85,8 +85,8 @@ export type ModAnswer =
   /** `turns` counts the main turns that started in the session, so two idle answers with the same
    *  count saw no turn between them. */
   | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
-  /** Each rule and hook names the settings source it came from, as Claude Code's control reply does. */
-  /** `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none. */
+  /** Each rule and hook names the settings source it came from, as Claude Code's control reply does.
+   *  `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none. */
   | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[];
       session: string; renamable?: true; mode?: string; servers?: EngineServer[]; plugins?: EnginePlugin[]; rewind?: true }
   /** Each prompt a rewind can return to, by its place in the conversation and a digest of its text. */
