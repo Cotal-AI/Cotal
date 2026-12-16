@@ -1007,6 +1007,16 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     check("tui settings: the next read shows the new value", by(again, "tui-copy-on-select").value === "never", by(again, "tui-copy-on-select"));
   }
   {
+    const { lane } = tuiSetup({ resume_cwd: "current", animations: false }, { resume_cwd: "user", animations: "project" });
+    const view = await page(lane, "settings");
+    const tuiRows = view.items.filter((row) => row.setting.startsWith("tui-"));
+    const otherRows = view.items.filter((row) => !row.setting.startsWith("tui-"));
+    const description = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts.";
+    check("tui settings: all thirteen TUI rows explain when saved values take effect, and other settings do not",
+      tuiRows.length === 13 && tuiRows.some((row) => !row.editable) && tuiRows.every((row) => row.description === description) &&
+      otherRows.length > 0 && otherRows.every((row) => row.description === undefined) && valid(view));
+  }
+  {
     const { host, lane } = tuiSetup({}, {});
     const view = await page(lane, "settings");
     const bad = await act(lane, view, by(view, "tui-copy-on-select").id, "sometimes");

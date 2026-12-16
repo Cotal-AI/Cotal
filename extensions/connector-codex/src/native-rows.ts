@@ -214,6 +214,10 @@ export function settingRowsWithLayer(answer: unknown, idOf: (setting: string) =>
  *  a write lands. Editable by the same layer rule as the other settings. */
 function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting: string) => string): { row: NativeSettingRow; layer: string | undefined }[] {
   const tui = record(config.tui) ?? {};
+  // Both codex-cli 0.172.0 and 0.173.0 take local TUI settings at startup (codex-rs/tui/src/app/startup.rs:338).
+  // Generic reloads keep live values such as Animations (local_settings.rs:226-239); applying the
+  // preference to the running TUI is part of its own panel's save path (app/config_panel.rs:11-20,68-70).
+  const description = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts.";
   return TUI_SETTINGS.flatMap(([field, setting, title, choices, fallback]): { row: NativeSettingRow; layer: string | undefined }[] => {
     const set = tui[field];
     const value: unknown = set === undefined || set === null ? fallback : set;
@@ -225,7 +229,7 @@ function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting:
     const layer = set === undefined || set === null || !Object.hasOwn(origins ?? {}, key) ? undefined : layerOf(origins, key);
     if (layer === null) return [];
     const writable = userWriteWins(layer);
-    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
+    const base = { id: idOf(setting), title, description, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
     const actions: NativeSettingRow["actions"] = writable ? [{ action: "setting-set", availability: "enabled" }] : [];
     if (typeof value === "boolean") {
       const options = choices.filter((c): c is boolean => typeof c === "boolean");
