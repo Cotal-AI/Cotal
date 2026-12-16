@@ -56,11 +56,13 @@ const LAYER_SCOPE: Record<string, NativeScope> = {
  *  server's transport and scope from `config/read`. A plugin's server, which the config does not
  *  name, is `profile`, as plugins install into the seat's own Codex home. A server the config names
  *  without a layer this seat can place is left out. `tools` is counted only for a connected server.
- *  An HTTP server Codex reports not signed in, or needing auth, offers `mcp-sign-in`. */
+ *  An HTTP server Codex reports not signed in, or needing auth, offers `mcp-sign-in`, but only when
+ *  the seat's Codex keeps MCP sign-ins in its file store (see {@link privateMcpCredentials}). */
 export function mcpRows(status: unknown, config: unknown, idOf: (name: string) => string): NativeMcpRow[] {
   const servers = list(record(status)?.data, "mcpServerStatus/list");
   const configured = record(record(record(config)?.config)?.mcp_servers) ?? {};
   const origins = record(record(config)?.origins) ?? {};
+  const privateStore = privateMcpCredentials(config);
   const rows: NativeMcpRow[] = [];
   for (const s of servers.map(record)) {
     const name = str(s?.name);
@@ -76,7 +78,7 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     // Codex's own `enabled` from the config wins; a server it reports disabled is not enabled.
     const enabled = typeof def?.enabled === "boolean" ? def.enabled : runtime === "disabled" ? false : undefined;
     // Codex signs in to a streamable HTTP server only, and this offers it where Codex reports none.
-    const signIn = transport === "http" && (s.authStatus === "notLoggedIn" || connection === "needs-auth");
+    const signIn = privateStore && transport === "http" && (s.authStatus === "notLoggedIn" || connection === "needs-auth");
     rows.push({
       id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, origin: "configured", transport, connection,
       actions: signIn ? [{ action: "mcp-sign-in", availability: "enabled" }] : [],
@@ -84,6 +86,16 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     });
   }
   return rows.sort(byTitle);
+}
+
+/** Whether the token an MCP sign-in gets stays with this seat. Codex 0.173.0 keeps it in the OS
+ *  keyring by default (`mcp_oauth_credentials_store` `auto`, keyring first), under a key made of the
+ *  server's name and URL only (rmcp-client `oauth.rs` `compute_store_key`). That keyring belongs to
+ *  the OS user, so every Codex of that user, the operator's own and other seats', would load the
+ *  token for a server of the same name and URL. Only the `file` store writes it inside the seat's
+ *  private CODEX_HOME (`.credentials.json`, mode 0600), where no other Codex home looks. */
+export function privateMcpCredentials(config: unknown): boolean {
+  return record(record(config)?.config)?.mcp_oauth_credentials_store === "file";
 }
 
 const SETTINGS = [

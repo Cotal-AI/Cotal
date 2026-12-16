@@ -7,15 +7,22 @@
  * `DEFAULT_OAUTH_TIMEOUT_SECS`), which is the longest a sign-in link may stay shown, so the link
  * expires when Codex stops waiting. The callback lands on the seat's host, so the owner signs in on
  * that machine.
+ *
+ * It is served only while the seat's Codex keeps MCP tokens in its file store, inside the seat's
+ * private CODEX_HOME. Codex's default store is the OS keyring, keyed by server name and URL alone,
+ * which every Codex home of the same OS user reads (see `privateMcpCredentials`).
  */
 import { NativeRefused, type NativeActRequest, type NativeActResult, type NativeSettlement } from "@cotal-ai/connector-core";
 import { AGENT_NATIVE_SIGN_IN_TTL_MS, type NativeMcpRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
 import type { NativeWriteMethod, NativeWriteParams } from "./native.js";
+import { privateMcpCredentials } from "./native-rows.js";
 
 /** What the sign-in needs from the seat's app-server client. */
 export interface McpSignInHost {
   readonly thread: string | undefined;
+  readonly cwd: string;
+  nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
   nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown>;
 }
 
@@ -36,6 +43,9 @@ export function mcpSignIn(host: () => McpSignInHost) {
     const threadId = host().thread;
     if (!threadId) throw new NativeRefused("the Codex thread has not started", "failed-precondition");
     if ([...waiting.values()].some((w) => w.name === server.name)) throw new NativeRefused("a sign-in to this MCP server is already open", "failed-precondition");
+    // The store is read again at use: a token in the OS keyring would reach every Codex of this OS user.
+    const config = await host().nativeRequest("config/read", { includeLayers: false, cwd: host().cwd });
+    if (!privateMcpCredentials(config)) throw new NativeRefused("this seat's Codex keeps MCP sign-ins in the OS keyring, which other Codex homes of the same OS user read", "failed-precondition");
     const timeoutSecs = AGENT_NATIVE_SIGN_IN_TTL_MS / 1000;
     let answer: unknown;
     try {

@@ -215,8 +215,16 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: needs-auth, connecting, and an unreported status reads unknown with no enabled flag",
     ab.oauth?.connection === "needs-auth" && ab.starting?.connection === "connecting" && ab.gone?.connection === "unknown" && ab.gone.origin === "configured" && !("enabled" in ab.gone) && !("tools" in ab.gone), a.items);
   check("mcp: a server the config does not name is profile scope, and no origin URL is shown", ab.oauth?.scope === "profile" && !JSON.stringify(a).includes("example.com"), ab.oauth);
-  check("mcp: only the HTTP server Codex reports not signed in offers mcp-sign-in",
-    JSON.stringify(ab.oauth?.actions) === JSON.stringify([{ action: "mcp-sign-in", availability: "enabled" }]) && a.items.filter((r) => r.actions.length > 0).length === 1, a.items);
+  check("mcp: with Codex's default credential store (the OS keyring, shared by the OS user), no server offers mcp-sign-in",
+    a.items.every((r) => r.actions.length === 0), a.items);
+  const fileStore = () => { const c = structuredClone(fixtures["config/read"]) as { config: Record<string, unknown> }; c.config.mcp_oauth_credentials_store = "file"; return c; };
+  const authFile = new FakeHost({ ...auth.answers, "config/read": fileStore });
+  const af = await page(laneFor(authFile), "mcp");
+  const afb = Object.fromEntries(af.items.map((r) => [r.title, r]));
+  check("mcp: with the seat's own file store, only the HTTP server Codex reports not signed in offers mcp-sign-in",
+    JSON.stringify(afb.oauth?.actions) === JSON.stringify([{ action: "mcp-sign-in", availability: "enabled" }]) && af.items.filter((r) => r.actions.length > 0).length === 1, af.items);
+  const keyring = new FakeHost({ ...auth.answers, "config/read": () => { const c = fileStore(); c.config.mcp_oauth_credentials_store = "keyring"; return c; } });
+  check("mcp: the keyring store offers no sign-in either", (await page(laneFor(keyring), "mcp")).items.every((r) => r.actions.length === 0));
   // A server the config names, from a layer Codex reports no origin for or one this seat cannot place, is left out, not guessed.
   const unplaced = new FakeHost({ ...base(), "config/read": () => {
     const c = structuredClone(fixtures["config/read"]) as { origins: Record<string, { name: { type: string } }> };
@@ -757,10 +765,20 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const env = (() => { let n = 0; return () => `env-sign-${++n}`; })();
   const STATUS = () => ({ data: [{ name: "oauth", runtimeStatus: "authenticationRequired", tools: {}, authStatus: "notLoggedIn", httpOrigin: "https://mcp.example.com" },
     { name: "stdio-one", runtimeStatus: "connected", tools: {}, authStatus: "unsupported" }], nextCursor: null });
+  const fileConfig = () => { const c = structuredClone(fixtures["config/read"]) as { config: Record<string, unknown> }; c.config.mcp_oauth_credentials_store = "file"; return c; };
   const setup = () => {
-    const host = new FakeHost({ ...base(), "mcpServerStatus/list": STATUS });
+    const host = new FakeHost({ ...base(), "mcpServerStatus/list": STATUS, "config/read": fileConfig });
     return { host, lane: laneFor(host) };
   };
+  {
+    // A row read while the file store was set is refused at use once Codex reports the shared keyring.
+    const { host, lane } = setup();
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!;
+    host.answers["config/read"] = fx("config/read");
+    const r = await lane.act({ runtimeId: "rt-codex", revision: view.revision, key: "codex-signin-keyring-0001", action: "mcp-sign-in", resourceId: oauth.id, args: {} }, budget(), { ...caller, envelopeId: "env-sign-keyring" });
+    check("sign-in: on the shared keyring store it is refused, and Codex is not asked", (!r.ok || r.data.state.status === "refused") && host.calls.every((c) => c.method !== "mcpServer/oauth/login"), r);
+  }
   const act = (lane: NativeLane, view: Page<"mcp">, resourceId: string) =>
     lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "mcp-sign-in", resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
   const logins = (h: FakeHost) => h.calls.filter((c) => c.method === "mcpServer/oauth/login");

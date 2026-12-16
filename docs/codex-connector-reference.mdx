@@ -327,7 +327,10 @@ Codex archives a session's spawned workers with it, and shuts a running session 
 So a session Codex reports running offers archive locked, and the agent's own session offers neither.
 An archive of an archived row, an unarchive of a saved row, and either action on the agent's own session are refused as `failed-precondition` before Codex is asked.
 When Codex refuses, the state is `refused` and nothing changed. When Codex does not answer within 10 seconds, the state is `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that session.
-An MCP server that Codex reports not signed in, or needing authentication, offers `mcp-sign-in` when it is a streamable HTTP server, the only kind Codex signs in to.
+An MCP server that Codex reports not signed in, or needing authentication, offers `mcp-sign-in` when it is a streamable HTTP server, the only kind Codex signs in to, and only when the agent keeps MCP sign-ins in its own Codex home.
+Codex keeps them in the OS keyring by default, under the server's name and URL alone, so every Codex of the same OS user, yours and other agents', would use the token.
+To offer sign-in, launch the agent with `--opt mcp_oauth_credentials_store=file`. Codex then writes the token to `.credentials.json` in the agent's private Codex home, readable by its owner only.
+With any other store, no server offers sign-in, and a sign-in asked from an earlier view is refused before Codex is asked.
 It sends `mcpServer/oauth/login` for that server and the agent's thread, as `codex mcp login` does, and answers `authorizing` with Codex's sign-in link.
 The link expires after 300 seconds, which is how long the agent asks Codex to wait.
 Open it on the agent's machine, because Codex receives the sign-in there.
