@@ -139,11 +139,14 @@ function seat(on: On, options: Options = {}) {
     record.aborts.push(e.turnId)
     return options.abort?.(e.turnId) ?? { value: undefined }
   })
-  // The test's hooks sit beneath every plugin and nothing answers beneath them, so the mod's
-  // $.session.load is answered here as a call on $, with { value }; { skip } is the veto.
+  // The test kit cannot complete a load: its test hooks sit beneath every plugin and beneath them the
+  // bottom hook throws, so next() reaches nothing, and "{ id } is core's alone: hand up what next
+  // gave" (claude-code.d.ts 2.1.348, :25552-25556 and :7259). The stand-in records each load and
+  // vetoes it, with the cell's reason or its own. A successful restore is covered by
+  // smoke:claude-interactive-native and the live checkpoints cell.
   on('session.load', ($, e) => {
     record.loads.push(e)
-    return options.loadSkip !== undefined ? { skip: options.loadSkip } : { value: { id: 'sdk-session' } }
+    return { skip: options.loadSkip ?? 'the test kit binds no session' }
   })
   on('session.messages', () => {
     if (typeof options.messages === 'function') return { value: [...options.messages()] }
@@ -876,14 +879,16 @@ describe('rewind', () => {
     expect(answer.points.map((p) => p.index)).toEqual([2, 4])
     expect(JSON.stringify(answer).includes('second')).toBe(false)
   })
-  test('a preview checks the point and loads nothing; a restore loads the rows before it', async ($, on) => {
+  test('a preview checks the point and loads nothing; a restore asks to load the rows before it', async ($, on) => {
     const { ask, record } = seat(on, { messages: () => convo })
     await start($)
     const { points } = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
     const point = points[1]!
     expect(await ask({ op: 'rewind', ...point, preview: true })).toEqual({ id: 'r2', op: 'rewind', outcome: 'restorable' })
     expect(record.loads).toHaveLength(0)
-    expect(await ask({ op: 'rewind', ...point, preview: false })).toEqual({ id: 'r3', op: 'rewind', outcome: 'loaded' })
+    // The kit cannot bind a session (see the session.load stand-in), so the mod answers the refusal it
+    // got; what it asked to load is checked below.
+    expect(await ask({ op: 'rewind', ...point, preview: false })).toEqual({ id: 'r3', op: 'rewind', outcome: 'refused', reason: 'the test kit binds no session' })
     // The engine pins `e` and shows a kept row's `role` and `handle` alone (SessionLoadInput).
     const loads = record.loads as { id?: string; messages?: { role: string; handle?: string }[] }[]
     expect(loads.map((l) => [l.id, l.messages?.map((m) => [m.role, m.handle])])).toEqual([
