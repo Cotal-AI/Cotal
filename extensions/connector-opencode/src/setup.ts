@@ -3,7 +3,7 @@
  * under the Cotal home, beside the record of the CLI that serves its identities, and tell the person
  * the one entry their own OpenCode config needs. The person's config is theirs: setup never writes it.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,22 +34,38 @@ function release(): string {
   return (JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")) as { version: string }).version;
 }
 
-/** Write the bundle, the CLI record and the release, replacing an earlier copy whole. */
-function materialize(cotal: readonly string[], wrote?: ConnectorSetupInput["wrote"]): string {
-  if (!existsSync(join(BUNDLE, "index.js"))) throw new Error(`plugin bundle missing: ${BUNDLE}; build the OpenCode connector`);
+/** What the folder holds from this package's build. */
+const ASSETS = ["index.js", "docs-index.bin", "docs-bundle.bin"] as const;
+
+/** Write `bytes` to `path` only when they differ, through a sibling temp file renamed over it. */
+function writeIfChanged(path: string, bytes: Buffer): boolean {
+  if (existsSync(path) && readFileSync(path).equals(bytes)) return false;
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, bytes);
+  renameSync(temp, path);
+  return true;
+}
+
+/**
+ * Bring the folder to this release in place, file by file, writing only what changed. OpenCode
+ * watches a configured local plugin folder (`config/plugin/source.ts` in its core) and reloads the
+ * plugin when a file its entry imports changes, so the folder is never swapped and an unchanged
+ * file is never rewritten. `cli.json` and `release` are not imported, so writing them reloads nothing.
+ * Returns the files that changed.
+ */
+function materialize(cotal: readonly string[], wrote?: ConnectorSetupInput["wrote"]): string[] {
+  for (const asset of ASSETS)
+    if (!existsSync(join(BUNDLE, asset))) throw new Error(`plugin bundle missing: ${join(BUNDLE, asset)}; build the OpenCode connector`);
   const dest = personalPluginDir();
-  const staging = `${dest}.staging.${process.pid}`;
-  const old = `${dest}.old.${process.pid}`;
-  rmSync(staging, { recursive: true, force: true });
-  mkdirSync(staging, { recursive: true });
-  cpSync(BUNDLE, staging, { recursive: true });
-  writeFileSync(join(staging, CLI_RECORD), `${JSON.stringify({ argv: cotal })}\n`);
-  writeFileSync(join(staging, "release"), `${release()}\n`);
-  if (existsSync(dest)) renameSync(dest, old);
-  renameSync(staging, dest);
-  rmSync(old, { recursive: true, force: true });
-  wrote?.("OpenCode plugin folder", dest);
-  return dest;
+  mkdirSync(dest, { recursive: true });
+  const files: Array<[string, Buffer]> = [
+    ...ASSETS.map((asset): [string, Buffer] => [asset, readFileSync(join(BUNDLE, asset))]),
+    [CLI_RECORD, Buffer.from(`${JSON.stringify({ argv: cotal })}\n`)],
+    ["release", Buffer.from(`${release()}\n`)],
+  ];
+  const changed = files.filter(([name, bytes]) => writeIfChanged(join(dest, name), bytes)).map(([name]) => name);
+  for (const name of changed) wrote?.("OpenCode plugin file", join(dest, name));
+  return changed;
 }
 
 /** The person's global OpenCode config: `opencode.jsonc` or `opencode.json`, whichever exists,
@@ -90,9 +106,9 @@ function applyText(dir: string): string {
   const file = openCodeConfigFile();
   const already = configHasEntry() === true;
   return `${release()} at ${dir}. ` + (already
-    ? `${file} already names it. OpenCode loads it on its next start (\`opencode service restart\`).`
+    ? `${file} already names it, so a running OpenCode loads any change to the plugin itself.`
     : `Setup did not edit your OpenCode config. To turn it on, add this entry to the "plugins" list in ${file}: ${configEntry(dir)}. ` +
-      "Then run `opencode service restart`. OpenCode loads the plugin, and every later `cotal update` copy of it, on its next start.");
+      "OpenCode loads it when it reads that change; if it does not, run `opencode service restart`.");
 }
 
 export const opencodeSetupProvider: ConnectorSetupProvider = {
@@ -106,8 +122,8 @@ export const opencodeSetupProvider: ConnectorSetupProvider = {
       "Setup does not edit your OpenCode config; it prints the one plugins entry to add.",
     context: [DOCS_URL],
     run({ cotal, wrote }: ConnectorSetupInput) {
-      const dir = materialize(cotal, wrote);
-      return applyText(dir);
+      materialize(cotal, wrote);
+      return applyText(personalPluginDir());
     },
   },
   refresh: {
@@ -117,8 +133,9 @@ export const opencodeSetupProvider: ConnectorSetupProvider = {
     context: [DOCS_URL],
     run({ cotal }: ConnectorSetupInput) {
       if (installed() === undefined) return "not installed";
-      const dir = materialize(cotal);
-      return `${release()} at ${dir}; OpenCode loads it on its next start (\`opencode service restart\`)`;
+      const changed = materialize(cotal);
+      if (!changed.includes("index.js")) return `${release()} at ${personalPluginDir()}; the plugin itself is unchanged, so OpenCode reloads nothing`;
+      return `${release()} at ${personalPluginDir()}. A running OpenCode reloads the changed plugin now: chats connected to Cotal are disconnected and connect again with cotal_connect`;
     },
   },
   status: (input) => [statusRow(input)],

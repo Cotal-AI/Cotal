@@ -75,7 +75,9 @@ interface PersonalDeps {
   env: NodeJS.ProcessEnv;
 }
 
-/** The session's whole message list as one page, newest first: message ids sort by creation. */
+/** The session's messages as one page, newest first: message ids sort by creation. The plugin
+ *  context offers no paged list, only `session.context` (the messages since the last compaction),
+ *  so a compaction while connected moves the read's start, which the source reports as a revert. */
 export function contextPage(session: OpenCode2SessionCalls, id: string): (next: string | undefined) => Promise<OpenCode2MessagePage> {
   return async () => {
     const messages = [...(await session.context({ sessionID: id }))] as OpenCode2MessagePage["data"];
@@ -124,23 +126,35 @@ function wakeOf(host: CodexPersonalHost, session: OpenCode2SessionCalls): Gatewa
   };
 }
 
-/** Register the personal tools on `ctx` and return the teardown that disconnects every session. */
-export async function setupPersonal(ctx: OpenCode2Context & { session: OpenCode2Context["session"] & OpenCode2SessionCalls }, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[] }): Promise<() => Promise<void>> {
+type PersonalContext = OpenCode2Context & { session: OpenCode2Context["session"] & OpenCode2SessionCalls };
+
+/** The host and its tools, built from the first context. Every location's context registers the
+ *  same tools, and the host outlives a location: OpenCode sets a plugin up once per location. */
+export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[] }) {
   const here = dirname(fileURLToPath(import.meta.url));
   const host = createOpenCodePersonalHost({ ...deps, session: ctx.session, cotal: deps.cotal ?? cliCommand(here) });
   const tools = inProcessGatewayTools(host, "opencode-local", {
     space: true, selection: true, approvalResume: true, tools: TOOLS, wake: wakeOf(host, ctx.session),
   });
-  await ctx.tool.transform((ed) => {
-    for (const t of tools) ed.add({
-      name: t.name,
-      description: t.name === "cotal_connect" ? `${t.description} ${GATEWAY_CONNECTING} ${LOCAL}` : t.description,
-      input: t.input.shape,
-      async execute(args: unknown, context?: OpenCode2ToolContext) {
-        const r = await t.call(args, { sessionID: context?.sessionID }, context?.signal);
-        return { content: r.isError ? `⚠ ${r.text}` : r.text };
-      },
-    });
-  });
-  return () => host.closeAll().catch(() => log("some personal identities have pending cleanup; their saved lifecycle records were retained"));
+  return {
+    register: (next: OpenCode2Context) => next.tool.transform((ed) => {
+      for (const t of tools) ed.add({
+        name: t.name,
+        description: t.name === "cotal_connect" ? `${t.description} ${GATEWAY_CONNECTING} ${LOCAL}` : t.description,
+        input: t.input.shape,
+        async execute(args: unknown, context?: OpenCode2ToolContext) {
+          const r = await t.call(args, { sessionID: context?.sessionID }, context?.signal);
+          return { content: r.isError ? `⚠ ${r.text}` : r.text };
+        },
+      });
+    }),
+    stop: () => host.closeAll().catch(() => log("some personal identities have pending cleanup; their saved lifecycle records were retained")),
+  };
+}
+
+/** Register the personal tools on `ctx` alone and return the teardown that disconnects every session. */
+export async function setupPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[] }): Promise<() => Promise<void>> {
+  const personal = createPersonal(ctx, deps);
+  await personal.register(ctx);
+  return personal.stop;
 }
