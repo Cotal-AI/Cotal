@@ -15,12 +15,14 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CommandDispatch, MeshAgent } from "@cotal-ai/connector-core";
-import { CommandRefused, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
+import { CommandRefused, NativeRefused, SteerRefused, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { servedCommands } from "../../connector-core/dist/agent-commands.js";
-import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost, type PiCommandInfo, type PiSessionView } from "../src/commands.js";
+import { piCommandDispatcher, piRunsCommands, piSwitchesModels, PI_COMPACT_COMMAND, type PiCommandHost, type PiCommandInfo, type PiSessionView } from "../src/commands.js";
 import { PiDriver, type CotalBatchDetails, type PiContextLike, type PiHost } from "../src/driver.js";
+import { listPiModelChoices, piModelCatalogVersion } from "../src/model-choices.js";
 import { piNativeControls } from "../src/native-controls.js";
+import { createPiSteer, PI_STEER_CUSTOM_TYPE, type PiSteerDetails } from "../src/steer.js";
 
 let passed = 0;
 let failed = 0;
@@ -136,6 +138,9 @@ function seat(commands: PiCommandInfo[] = PI_COMMANDS, runsCommands = true, swit
     entries: [] as unknown[],
     oauth: false,
     states: [] as string[],
+    outputs: [] as string[],
+    nativeChanges: 0,
+    compactResult: "ok" as "ok" | "empty" | "already" | "cancelled" | "provider-error",
     pendingTurn: undefined as { goalIds: string[]; text: string } | undefined,
     signal: new AbortController(),
   };
@@ -204,8 +209,24 @@ function seat(commands: PiCommandInfo[] = PI_COMMANDS, runsCommands = true, swit
     modelRegistry: { isUsingOAuth: () => s.oauth, find: registered },
     sessionManager: { getEntries: () => s.entries },
     getContextUsage: () => s.contextUsage,
+    isIdle: () => !s.turnOpen,
+    compact(options) {
+      queueMicrotask(() => {
+        if (s.compactResult === "ok") { options?.onComplete?.({ summary: "compacted" }); return; }
+        const message = s.compactResult === "empty" ? "Nothing to compact (session too small)"
+          : s.compactResult === "already" ? "Already compacted"
+          : s.compactResult === "cancelled" ? "Compaction cancelled"
+          : "502 upstream provider secret-path=/private/key";
+        options?.onError?.(new Error(message));
+      });
+    },
   };
-  const dispatcher = piCommandDispatcher({ host: () => pi, turns: (): PiDriver => driver, session: () => (s.sessionOpen ? session : undefined), commands: runsCommands, models: switchesModels });
+  const dispatcher = piCommandDispatcher({
+    host: () => pi, turns: (): PiDriver => driver,
+    session: () => (s.sessionOpen ? session : undefined),
+    commands: runsCommands, models: switchesModels,
+    onNativeChanged: () => { s.nativeChanges++; },
+  });
   const mesh = {
     id: "me",
     attention: "open",
@@ -215,7 +236,10 @@ function seat(commands: PiCommandInfo[] = PI_COMMANDS, runsCommands = true, swit
       if (!job) return "empty";
       try {
         if ("turn" in job) await dispatcher.turn!(job.turn);
-        else await dispatcher.dispatch(job);
+        else {
+          const out = await dispatcher.dispatch(job);
+          if (out?.output) s.outputs.push(out.output);
+        }
         s.states.push(`${label(job)}:started`);
         return "dispatched";
       } catch (e) {
@@ -266,11 +290,12 @@ console.log("\n2. the list names each command as `command` names it");
 {
   const { dispatcher } = seat();
   const list = await dispatcher.list();
-  check("extension commands and templates are commands, skills are skills without pi's prefix", JSON.stringify(list) === JSON.stringify([
+  check("extension commands, templates, skills and built-in compact are listed", JSON.stringify(list) === JSON.stringify([
     { name: "spike-cmd", target: "command", description: "an extension command" },
     { name: "review", target: "command", description: "the extension command named review" },
     { name: "greet", target: "command", description: "Greet someone by name" },
     { name: "demo", target: "skill", description: "A demo skill" },
+    PI_COMPACT_COMMAND,
   ]), list);
   let message = "";
   try { await seat([{ name: "demo", source: "skill" }]).dispatcher.list(); } catch (e) { message = (e as Error).message; }
@@ -599,6 +624,181 @@ check("pi 1.6.1 switches the session alone", piSwitchesModels("1.6.1"));
   s.sessionOpen = false;
   const got = await outcome(dispatcher.setModel!("prov/deep", "high"));
   check("with no session open the switch is refused failed-precondition", got === "refused/failed-precondition" && s.modelSwitches.length === 0, got);
+}
+
+console.log("\n12. typed compact runs pi's session compaction while idle and reports closed outcomes");
+{
+  const { s, queue } = seat();
+  queue("command", "compact", "unexpected arg");
+  s.compactResult = "empty";
+  queue("command", "compact");
+  await until(() => s.states.length === 2);
+  check("compact refuses arguments and reports an empty session without failing",
+    same(s.states, ["compact:refused/failed-precondition", "compact:started"]) && same(s.outputs, ["Pi did not compact this conversation."]),
+    { states: s.states, outputs: s.outputs });
+}
+{
+  const { s, queue } = seat();
+  s.compactResult = "already";
+  queue("command", "compact");
+  await until(() => s.states.length === 1);
+  check("an already-compacted session answers the no-op confirmation",
+    same(s.states, ["compact:started"]) && same(s.outputs, ["Pi did not compact this conversation."]) && s.nativeChanges === 0);
+}
+{
+  const { s, queue } = seat();
+  s.compactResult = "ok";
+  queue("command", "compact");
+  await until(() => s.states.length === 1);
+  check("a completed compaction confirms and bumps native controls",
+    same(s.states, ["compact:started"]) && same(s.outputs, ["Conversation compacted."]) && s.nativeChanges === 1);
+}
+{
+  const { s, dispatcher } = seat();
+  s.compactResult = "cancelled";
+  check("a cancelled compaction refuses failed-precondition", await outcome(dispatcher.dispatch({ target: "command", name: "compact", args: "" })) === "refused/failed-precondition");
+  s.compactResult = "provider-error";
+  const failedCompact = await outcome(dispatcher.dispatch({ target: "command", name: "compact", args: "" }));
+  check("a failed compaction leaves outcome unknown without leaking provider details",
+    failedCompact === "unknown/pi did not confirm the result of compact" && !failedCompact.includes("secret-path"), failedCompact);
+  s.model = undefined;
+  check("compact without a selected model refuses failed-precondition",
+    await outcome(dispatcher.dispatch({ target: "command", name: "compact", args: "" })) === "refused/failed-precondition");
+  s.sessionOpen = false;
+  check("compact without an open session refuses failed-precondition",
+    await outcome(dispatcher.dispatch({ target: "command", name: "compact", args: "" })) === "refused/failed-precondition");
+}
+
+console.log("\n13. owner steer guards the displayed run, dispatches at turn boundary and drops on abort");
+{
+  const sent: Array<{ content: string; details: PiSteerDetails }> = [];
+  let active: object | undefined;
+  let open: { threadId: string; runId: string } | undefined;
+  const unarmed = createPiSteer({ armed: false, openRun: () => open, activeTurn: () => active, send: () => {} });
+  check("unarmed event plane names steer unsupported", typeof unarmed.dispatcher.unsupported?.() === "string");
+  const steer = createPiSteer({
+    armed: true,
+    openRun: () => open,
+    activeTurn: () => active,
+    send: (msg) => { sent.push({ content: msg.content, details: msg.details }); },
+  });
+  check("armed seat advertises tool-boundary note steer", steer.dispatcher.unsupported?.() === undefined && steer.dispatcher.reach === "tool-boundary" && steer.dispatcher.as === "note");
+  let idleRefused = false;
+  try { steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" }); } catch (e) { idleRefused = e instanceof SteerRefused; }
+  check("idle steer is refused before handover", idleRefused);
+
+  active = {};
+  open = { threadId: "t1", runId: "r1" };
+  let wrongRun = false;
+  try { steer.dispatcher.steerTarget({ threadId: "t1", runId: "other" }); } catch (e) { wrongRun = e instanceof SteerRefused; }
+  check("stale or mismatched run id is refused", wrongRun);
+
+  const target = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
+  const held = await steer.dispatcher.steer(target, { id: "st-1", text: "include token" });
+  check("accepted steer is held pending before turn boundary", steer.pending && sent.length === 0);
+  steer.onTurnBoundary(active, "stop", false);
+  check("turn boundary dispatches the steered message once", sent.length === 1 && sent[0]?.content === "include token" && sent[0]?.details.steerId === "st-1");
+  steer.onMessageStart({ role: "custom", customType: PI_STEER_CUSTOM_TYPE, details: { version: 1, steerId: "st-1" } });
+  check("matching message_start settles the steer appended", same(await held.pending, { outcome: "appended" }) && !steer.pending);
+
+  const target2 = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
+  const aborted = await steer.dispatcher.steer(target2, { id: "st-2", text: "must not leak" });
+  steer.onTurnBoundary(active, "aborted", true);
+  check("aborted turn boundary does not enqueue into pi", sent.length === 1);
+  steer.onAgentEnd();
+  check("agent end drops unconsumed steer cleanly", same(await aborted.pending, { outcome: "dropped" }) && !steer.pending);
+}
+
+console.log("\n14. session-rename and connected placement (no custody) serve native controls and model choices");
+{
+  const cwd = "/private-pi-connected";
+  let sessionId = "sess-1", sessionName: string | undefined, leafId = "e1";
+  let leafEntry: { type: string; id: string; name?: string; timestamp: string } = { type: "message", id: "e1", timestamp: "2026-12-16T00:00:00.000Z" };
+  let idleNow = true, changes = 0;
+  const makeCtx = () => ({
+    cwd,
+    isIdle: () => idleNow,
+    hasPendingMessages: () => false,
+    scopedModels: [],
+    modelRegistry: { getAvailable: () => [{ provider: "prov", id: "deep", reasoning: true }] },
+    sessionManager: {
+      getCwd: () => cwd,
+      getSessionId: () => sessionId,
+      getSessionFile: () => undefined,
+      getSessionDir: () => "",
+      getLeafId: () => leafId,
+      getLeafEntry: () => leafEntry,
+      getHeader: () => ({ timestamp: "2026-12-16T00:00:00.000Z" }),
+      getSessionName: () => sessionName,
+      getBranch: () => [
+        { type: "message", id: "u1", timestamp: "2026-12-16T00:00:00.000Z", message: { role: "user", content: "hello connected" } },
+        { type: "message", id: "a1", timestamp: "2026-12-16T00:00:01.000Z", message: { role: "assistant", content: "connected reply" } },
+      ],
+    },
+  }) as unknown as ExtensionContext;
+  let ctx = makeCtx();
+  const host = {
+    getCommands: () => [{ name: "skill:connected-skill", source: "skill" as const, sourceInfo: { path: `${cwd}/SKILL.md`, scope: "project" as const, source: "local", origin: "top-level" as const } }],
+    getSettings: () => ({ compaction: { enabled: true }, retry: { enabled: false } }),
+    setSessionName(title: string) {
+      sessionName = title;
+      leafId = `info-${title}`;
+      leafEntry = { type: "session_info", id: leafId, name: title, timestamp: "2026-12-16T00:00:02.000Z" };
+    },
+  };
+  // Connected placement: no `custody` passed!
+  const native = piNativeControls({ host: () => host, context: () => ctx, idle: () => idleNow });
+  native.watchNative(() => { changes++; });
+  native.bind(ctx);
+  check("connected pi advertises settings and session-rename action without custody",
+    native.kinds.has("settings") && native.actions?.has("session-rename") === true);
+  const sessionsPage = await native.read({ kind: "sessions", limit: 10 });
+  const row = sessionsPage.items[0] as { id: string; title: string; current?: boolean; actions: { action: string; availability: string }[] };
+  check("connected pi lists its active session with session-rename enabled",
+    sessionsPage.items.length === 1 && row.current === true && row.title === "Pi session" &&
+    same(row.actions, [{ action: "session-rename", availability: "enabled" }]));
+  const historyPage = await native.read({ kind: "history", resourceId: row.id, limit: 10 });
+  check("connected pi reads its active session history", historyPage.items.length === 2);
+  const settingsPage = await native.read({ kind: "settings", limit: 10 });
+  check("connected pi reads its settings", settingsPage.items.length === 2);
+
+  const actCode = async (title: unknown, resourceId = row.id): Promise<string> => {
+    try {
+      const res = await native.act!({ action: "session-rename", kind: "sessions", resourceId, args: { title }, key: "k1" }, () => {});
+      return res.status;
+    } catch (e) {
+      return e instanceof NativeRefused ? `refused/${e.code}` : "unknown";
+    }
+  };
+  check("command-shaped title is refused bad-request", await actCode("/clear") === "refused/bad-request");
+  check("URL title is refused bad-request", await actCode("https://example.test") === "refused/bad-request");
+  check("unknown session row is refused not-found", await actCode("Valid title", "foreign_row_id_0000") === "refused/not-found");
+  idleNow = false;
+  check("rename while busy is refused failed-precondition", await actCode("Busy title") === "refused/failed-precondition");
+  idleNow = true;
+  const changesBefore = changes;
+  check("valid rename applies, updates title and notifies native lane",
+    await actCode("Connected session title") === "applied" && sessionName === "Connected session title" && changes > changesBefore);
+  check("stale snapshot after rename is refused failed-precondition until reread",
+    await actCode("Second title") === "refused/failed-precondition");
+  const reread = await native.read({ kind: "sessions", limit: 10 });
+  check("rereading sessions shows the new title", (reread.items[0] as { title: string }).title === "Connected session title");
+
+  // Rebind on in-process resume/fork on connected host:
+  sessionId = "sess-forked-2";
+  sessionName = "Forked session";
+  ctx = makeCtx();
+  native.bind(ctx);
+  const afterSwitch = await native.read({ kind: "sessions", limit: 10 });
+  const switchedRow = afterSwitch.items[0] as { id: string; title: string };
+  check("connected pi rebinds native controls across in-process resume or fork",
+    switchedRow.id !== row.id && switchedRow.title === "Forked session");
+
+  // Connected model search without custody:
+  check("model catalog version gate accepts 0.84.3 and 1.x", piModelCatalogVersion("0.84.3") && piModelCatalogVersion("1.7.0") && piModelCatalogVersion("1.8.0") && !piModelCatalogVersion("0.84.2"));
+  const choices = await listPiModelChoices(() => ctx, undefined, new AbortController().signal);
+  check("connected pi lists live model choices and thinking levels without custody",
+    choices.length === 1 && choices[0]?.model === "prov/deep" && choices[0].variants.includes("high"), choices);
 }
 
 console.log(`\n${failed === 0 ? "PI-COMMANDS SMOKE OK" : "PI-COMMANDS SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);

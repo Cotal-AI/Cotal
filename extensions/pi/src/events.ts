@@ -2,9 +2,10 @@ import { principalKey } from "@cotal-ai/core";
 import { existsSync } from "node:fs";
 import {
   AguiEmitter, AguiEmitterHolder, DeltaJournal, DeltaMergedSource, EventWal, FileSubjectFrontier,
-  ensureEventWalDir, resolveEventsStateRoot, streamSeed, type HeldEventWalLocation, type Merged, type MeshAgent, type PrincipalLock,
+  ensureEventWalDir, resolveEventsStateRoot, streamSeed,
+  type DisplayedRun, type HeldEventWalLocation, type Merged, type MeshAgent, type PrincipalLock,
 } from "@cotal-ai/connector-core";
-import { createPiMapper, piStreamKey, type PiSessionEntry } from "./agui-map.js";
+import { createTrackedPiMapper, piStreamKey, type PiSessionEntry, type TrackedPiMapper } from "./agui-map.js";
 import { PiSessionSource } from "./agui-source.js";
 
 const FIRST_FILE = "pi:first-file";
@@ -26,6 +27,8 @@ interface Adopted {
 /** One holder per native session. The file is the source, while hooks only wake its reader. */
 export class PiEvents {
   private holder?: AguiEmitterHolder<Merged<PiSessionEntry>>;
+  private mapper?: TrackedPiMapper;
+  private readonly continued = new Set<string>();
   private lock?: PrincipalLock;
   private deltas?: DeltaJournal;
   private sessionId?: string;
@@ -85,6 +88,34 @@ export class PiEvents {
     this.pending = step.catch((error: Error) => this.fail(error));
   }
 
+  /** The run the event plane currently displays as open on the active session. */
+  openRun(): DisplayedRun | undefined {
+    const runId = this.holder?.running ? this.mapper?.openRun() : undefined;
+    return this.sessionId && runId ? { threadId: this.sessionId, runId } : undefined;
+  }
+
+  /** Mark a saved assistant entry whose turn continues via a queued steer, keeping its run open. */
+  noteContinuedEntry(entryId: string): void {
+    if (!entryId) return;
+    this.continued.add(entryId);
+    if (this.continued.size > 64) this.continued.delete(this.continued.values().next().value!);
+  }
+
+  /** Flush at `agent_end` and close any run an aborted continuation left open without a final entry. */
+  finishTurn(sessionId: string, path: string | undefined): void {
+    if (this.closing || !path) return;
+    const step = this.pending.then(async () => {
+      if (this.sessionId !== sessionId || this.path !== path || !this.holder) return;
+      this.holder.flush(path);
+      await this.holder.settled();
+      if (this.mapper?.openRun() !== undefined) {
+        await this.holder.closeRun(Date.now());
+        await this.holder.settled();
+      }
+    });
+    this.pending = step.catch((error: Error) => this.fail(error));
+  }
+
   /** A piece of the reply Pi is streaming. Thinking is journaled only when reasoning is published,
    *  and never once its block is redacted: Pi then streams a placeholder, not the model's reasoning. */
   delta(update: PiStreamUpdate): void {
@@ -110,6 +141,8 @@ export class PiEvents {
   private async release(): Promise<void> {
     const holder = this.holder;
     this.holder = undefined;
+    this.mapper = undefined;
+    this.continued.clear();
     if (holder) await holder.close();
     this.deltas?.close();
     this.deltas = undefined;
@@ -194,14 +227,15 @@ export class PiEvents {
       // brackets are the run, tool calls and streamed parts the wire will have open once it has.
       const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
       const at = wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor;
-      const map = createPiMapper(sessionId, brackets?.run, brackets?.tools, this.reasoning, await streamSeed(journalPath, at, brackets));
+      const mapper = createTrackedPiMapper(sessionId, brackets?.run, brackets?.tools, this.reasoning, await streamSeed(journalPath, at, brackets), (id) => this.continued.delete(id));
+      this.mapper = mapper;
       return AguiEmitter.start({
         withholdPayloads: this.withholdPayloads,
-        endpoint: this.mesh.eventPlane.events(), wal, subjectFrontier, source, map,
+        endpoint: this.mesh.eventPlane.events(), wal, subjectFrontier, source, map: mapper.map,
         onUnreadable: (gap) =>
           console.error(`Pi AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
       });
-    }, { onError: (error, retryInMs) => this.stopped(error, retryInMs), sourceEnd: () => source.end() });
+    }, { onError: (error, retryInMs) => this.stopped(error, retryInMs), sourceEnd: () => source.end(), onRunClosed: (runId) => this.mapper?.forgetOpenRun(runId) });
   }
 
   private fail(error: Error): void {
