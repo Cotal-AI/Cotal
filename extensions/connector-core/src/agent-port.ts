@@ -75,6 +75,7 @@ export interface LogicPort {
 
   readonly publish: {
     multicast(text: string, opts?: MulticastOptions): Promise<CotalMessage>;
+    multicastWithAck(text: string, opts?: MulticastOptions): Promise<{ msg: CotalMessage; seq: number; duplicate: boolean }>;
     unicast(to: string, text: string, opts?: SendOpts & { addressFence?: { lifecycleUid: string; sequence: number } }): Promise<Attributed>;
     anycast(role: string, text: string, opts?: SendOpts): Promise<Attributed>;
     anycastStatus(seq: number, id?: string): Promise<AnycastStatus>;

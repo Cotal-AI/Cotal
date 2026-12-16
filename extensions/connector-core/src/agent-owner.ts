@@ -279,6 +279,7 @@ export class AgentOwner {
         <T>(use: string, started: Promise<T>) => this.calls.track(generation, use, started) as Promise<T>),
       publish: {
         multicast: (text, opts) => ep().multicast(text, opts),
+        multicastWithAck: (text, opts) => ep().multicastWithAck(text, opts),
         unicast: (to, text, opts) => ep().unicastAttributed(to, text, opts),
         anycast: (role, text, opts) => ep().anycastAttributed(role, text, opts),
         anycastStatus: (seq, id) => ep().anycastStatus(seq, id),
@@ -337,7 +338,7 @@ function holds(issued: Issued): boolean {
 /** The port members that return a promise, so a refusal of one rejects instead of throwing. */
 const ASYNC_MEMBERS = new Set([
   "take",
-  "publish.multicast", "publish.unicast", "publish.anycast", "publish.anycastStatus", "publish.cancelAnycast",
+  "publish.multicast", "publish.multicastWithAck", "publish.unicast", "publish.anycast", "publish.anycastStatus", "publish.cancelAnycast",
   "presence.setStatus", "presence.setActivity", "presence.setCondition", "presence.setCardModel", "presence.setCardCwd",
   "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes", "presence.republish",
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
