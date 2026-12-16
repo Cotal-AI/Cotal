@@ -10,10 +10,10 @@
  * Hermes 0.19.0 and 0.18.2; that run is recorded in the pull request.
  */
 import { AGENT_CONTRACTS, type NativeActionInput, type NativeControlsOutput } from "@cotal-ai/core";
-import { NativeLane } from "@cotal-ai/connector-core";
+import { NativeLane, NativeRefused } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { GatewayRefused, type BridgeServer } from "../src/bridge.js";
-import { hermesNative } from "../src/native.js";
+import { hermesNative, writeMcp } from "../src/native.js";
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
 const { check, finish } = createSuite();
@@ -133,6 +133,13 @@ store.nativeMcpWrites = true;
 const writableView = await read(writableMcp, "mcp");
 const files = writableView.items.find((row) => row.title === "files")!;
 const mcpInput = { action: "mcp-disable", revision: writableView.revision, resourceId: files.id as string, args: {} } as const;
+const catalogRefusal = await writeMcp(bridge, { ...mcpInput, kind: "mcp", key: keyOf() }, () => {
+  throw new Error("a catalog row must be refused before resolving native coordinates");
+}, {
+  id: mcpInput.resourceId, title: "Catalog entry", scope: "managed", origin: "catalog", transport: "stdio", connection: "unknown", actions: [],
+}).then(() => undefined, (error: unknown) => error);
+check("an MCP catalog row is refused before writing to Hermes", catalogRefusal instanceof NativeRefused &&
+  catalogRefusal.code === "failed-precondition" && catalogRefusal.message.includes("configured Hermes MCP server") && store.acts.length === 0, catalogRefusal);
 store.mcpEnabled = false;
 const staleMcp = await act(writableMcp, mcpInput);
 check("an unseen MCP change refuses the old action before the adapter writes", staleMcp.ok && staleMcp.data.state.status === "refused" && store.acts.length === 0, staleMcp);

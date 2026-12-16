@@ -102,12 +102,13 @@ function mcpOffers(enabled: boolean, connection: NativeRows["mcp"]["connection"]
   ];
 }
 
-async function writeMcp(live: BridgeServer, request: NativeActRequest, id: Id, held: NativeRows["mcp"] | undefined): Promise<void> {
+export async function writeMcp(live: BridgeServer, request: NativeActRequest, id: Id, held: NativeRows["mcp"] | undefined): Promise<void> {
   if (!held) throw new NativeRefused("the latest MCP view has no such server; read MCP again", "not-found");
+  if (held.origin !== "configured") throw new NativeRefused("only a configured Hermes MCP server can be changed");
   const data = await live.ask("native", { kind: "mcp" });
   const row = mcpRows(data, id, "managed", true).find((row) => row.id === request.resourceId);
   const raw = list(data, "MCP server").find((server) => id("mcp", String(server.key)) === request.resourceId);
-  if (!raw || typeof raw.key !== "string" || !row || digest(row) !== digest(held) || !row.actions.some((o) => o.action === request.action))
+  if (!raw || typeof raw.key !== "string" || !row || row.origin !== "configured" || digest(row) !== digest(held) || !row.actions.some((o) => o.action === request.action))
     throw new NativeRefused("the MCP server changed; read it again");
   if (!live.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
   let answer: Raw;
