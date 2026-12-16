@@ -1,0 +1,172 @@
+/*
+ * The interactive Claude Code seat's native reads (`interactive-native.ts`) from the shipped native
+ * lane down to the command socket, with this suite as the command mod. The feed is the real one,
+ * opened with this process's pid as the Claude pid, and the built `dist/command-reader.cjs` runs as
+ * this process's child, so its hello and the one-shot `answer` helper travel the real socket.
+ *
+ * Covered: with no feed or no reader the lane serves no native controls and refuses the catalog
+ * `unimplemented`. With a reader, presence shows native reads (never native actions), the catalog
+ * lists settings, rules and hooks only, and MCP, extensions, sessions and tasks are refused
+ * `unimplemented`. Each read asks the mod for `policy` and answers closed rows with no matcher, hook
+ * command or private setting. A mod that fails or answers late is `unavailable`, never an empty
+ * view. The reader leaving withdraws the flag.
+ *
+ * Run: pnpm smoke:claude-interactive-native
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { createSuite } from "@cotal-ai/smoke-kit";
+import { NativeLane } from "../../connector-core/dist/native-lane.js";
+import { openCommandFeed, type CommandFeed } from "../src/command-feed.js";
+import { interactiveNative } from "../src/interactive-native.js";
+
+const EXPECTED_CELLS = 15;
+const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
+const scratch = mkdtempSync(join(tmpdir(), "interactive-native-"));
+process.env.TMPDIR = scratch;
+const env = { PATH: process.env.PATH, HOME: scratch, TMPDIR: scratch, LANG: "C.UTF-8" };
+const { check, finish, passed, failed } = createSuite();
+const children = new Set<ChildProcess>();
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const PRIVATE = "private-interactive-fixture";
+
+type Request = Record<string, unknown> & { id: string; op: string; route: string };
+
+async function until(cond: () => boolean, ms = 5_000): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; await wait(20)) if (cond()) return true;
+  return cond();
+}
+
+function startReader(claude: string) {
+  const child = spawn(process.execPath, [READER, "read", "--claude", claude], { env, stdio: ["ignore", "pipe", "ignore"] });
+  children.add(child);
+  const lines: Request[] = [];
+  createInterface({ input: child.stdout! }).on("line", (l) => lines.push(JSON.parse(l) as Request));
+  const next = async (): Promise<Request | undefined> => ((await until(() => lines.length > 0)) ? lines.shift() : undefined);
+  return { child, next };
+}
+
+function answer(req: Request, frame: Record<string, unknown>): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [READER, "answer", req.route], { env, stdio: ["pipe", "ignore", "ignore"] });
+    children.add(child);
+    child.on("close", (code) => resolve(code));
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(JSON.stringify({ id: req.id, ...frame }));
+  });
+}
+
+const POLICY = {
+  op: "policy",
+  effective: { autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable" },
+  rules: [
+    { behavior: "allow", rule: "Bash(sleep 8)", source: "userSettings" },
+    { behavior: "deny", rule: `Read(./${PRIVATE})`, source: "projectSettings" },
+  ],
+  hooks: [{ event: "PreCompact", source: "userSettings" }],
+};
+
+const RUNTIME = "rt-interactive";
+const caller = { self: false, caller: "alice.web.1", envelopeId: "e1", runtimeId: RUNTIME };
+const budget = () => ({ deadlineMs: 30_000, receivedAt: performance.now() });
+
+let feed: CommandFeed | undefined;
+const lane = new NativeLane();
+lane.bindRuntime({ id: RUNTIME, startedAt: 1 });
+let seq = 0;
+lane.attach(interactiveNative(() => feed), true, (s) => { seq = s; });
+const read = (kind: string) => lane.read({ runtimeId: RUNTIME, kind } as never, budget(), caller);
+
+async function unserved(): Promise<void> {
+  const noFeed = new NativeLane();
+  noFeed.bindRuntime({ id: RUNTIME, startedAt: 1 });
+  noFeed.attach(interactiveNative(() => undefined), true);
+  const catalog = await noFeed.read({ runtimeId: RUNTIME, kind: "catalog" }, budget(), caller);
+  check("with no command socket, presence shows no native controls and the catalog is unimplemented",
+    !noFeed.flags().nativeControls && !catalog.ok && catalog.code === "unimplemented", catalog);
+  const none = await read("catalog");
+  check("with no reader, the catalog is unimplemented", !lane.flags().nativeControls && !none.ok && none.code === "unimplemented", none);
+}
+
+async function served(reader: ReturnType<typeof startReader>): Promise<void> {
+  const before = seq;
+  check("a reader saying hello moves the native counter and shows native reads, never native actions",
+    await until(() => seq > before && lane.flags().nativeControls) && !lane.flags().nativeActions, { seq, flags: lane.flags() });
+  const catalog = await read("catalog");
+  check("the catalog lists rules, hooks and settings, none writable",
+    catalog.ok && catalog.data.kind === "catalog" && JSON.stringify(catalog.data.items) === JSON.stringify([
+      { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
+  const refusals = await Promise.all(["mcp", "extensions", "sessions", "tasks"].map(read));
+  check("MCP, extensions, sessions and tasks are unimplemented",
+    refusals.every((r) => !r.ok && r.code === "unimplemented"), refusals);
+
+  const settingsRead = read("settings");
+  const req = await reader.next();
+  check("a settings read asks the mod for policy", req?.op === "policy", req);
+  await answer(req!, POLICY);
+  const settings = await settingsRead;
+  const rows = settings.ok && settings.data.kind === "settings" ? settings.data.items : [];
+  check("settings answers the four preferences, read-only with no offers",
+    JSON.stringify(rows.map((r) => [r.setting, r.value, r.editable, r.actions.length, r.scope]).sort()) ===
+      JSON.stringify([["auto-memory", false, false, 0, "session"], ["show-turn-duration", true, false, 0, "session"], ["spinner-tips", false, false, 0, "session"], ["update-channel", "stable", false, 0, "session"]]), rows);
+
+  const rulesRead = read("rules");
+  await answer((await reader.next())!, POLICY);
+  const rules = await rulesRead;
+  const ruleRows = rules.ok && rules.data.kind === "rules" ? rules.data.items : [];
+  check("rules carry each effect, tool label and scope, without the matcher",
+    ruleRows.some((r) => r.subject === "Bash" && r.effect === "allow" && r.scope === "profile") &&
+    ruleRows.some((r) => r.subject === "Read" && r.effect === "deny" && r.scope === "project" && r.description === "Rule details are hidden.") &&
+    !JSON.stringify(rules).includes(PRIVATE) && !JSON.stringify(rules).includes("sleep 8"), rules);
+
+  const hooksRead = read("hooks");
+  await answer((await reader.next())!, POLICY);
+  const hooks = await hooksRead;
+  check("hooks carry the event and its scope", hooks.ok && hooks.data.kind === "hooks" &&
+    hooks.data.items.length === 1 && hooks.data.items[0]!.event === "PreCompact" && hooks.data.items[0]!.scope === "profile", hooks);
+
+  const failing = read("rules");
+  await answer((await reader.next())!, { op: "error", reason: "$.settings.read threw" });
+  const failedRead = await failing;
+  check("a mod that cannot read settings is unavailable, never an empty view", !failedRead.ok && failedRead.code === "unavailable", failedRead);
+
+  const late = read("settings");
+  await reader.next();
+  const lateRead = await late;
+  check("a mod that does not answer is unavailable", !lateRead.ok && lateRead.code === "unavailable", lateRead);
+
+  const bad = read("hooks");
+  await answer((await reader.next())!, { ...POLICY, hooks: [{ event: "PreCompact", source: "policySettings" }] });
+  const badRead = await bad;
+  check("a policy answer naming a managed source is dropped by the parser, and the read is unavailable", !badRead.ok && badRead.code === "unavailable", badRead);
+}
+
+async function leaves(reader: ReturnType<typeof startReader>): Promise<void> {
+  const before = seq;
+  reader.child.kill("SIGTERM");
+  check("the reader leaving moves the counter and withdraws native reads", await until(() => seq > before && !lane.flags().nativeControls), lane.flags());
+  const after = await read("settings");
+  check("...and a read after it is unimplemented", !after.ok && after.code === "unimplemented", after);
+}
+
+try {
+  await unserved();
+  feed = await openCommandFeed(process.pid, { warn: () => {} });
+  lane.attach(interactiveNative(() => feed), true, (s) => { seq = s; });
+  const reader = startReader("2.1.332");
+  await served(reader);
+  await leaves(reader);
+  feed.close();
+} catch (e) {
+  check("the suite ran to its end", false, (e as Error).stack);
+} finally {
+  for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  rmSync(scratch, { recursive: true, force: true });
+  check(`the suite ran its ${EXPECTED_CELLS} cells`, passed() + failed() === EXPECTED_CELLS, passed() + failed());
+  finish();
+  process.exit();
+}

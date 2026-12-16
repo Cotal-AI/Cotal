@@ -518,7 +518,7 @@ export const CELLS: [number, string, Cell][] = [
     return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
   }],
   [16, "native discovery and second owner connection", async (p, ctx) => {
-    if (p.harness.name === "claude" || p.harness.structured) return claudeNativeDiscovery(p, ctx);
+    if (p.harness.structured) return claudeNativeDiscovery(p, ctx);
     const catalog = await nativeRead(p, "catalog");
     if (!catalog.ok) return nativeUnavailable(16, "native discovery", catalog);
     const kinds = catalog.data.items.map((row) => row.kind).join(",");
@@ -949,15 +949,6 @@ async function structuredModelReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: st
 }
 
 async function claudeNativeDiscovery(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
-  if (!parent.harness.structured) {
-    const sent = await call<SentOutput>(parent, "sent");
-    if (!sent.ok) return cell(16, "native discovery", "fail", "the interactive seat did not return a runtime pin");
-    const read = await call(parent, "native-controls", { runtimeId: sent.data.runtime.id, kind: "catalog" });
-    const hidden = parent.mesh.served(parent.seat)?.nativeControls !== true;
-    const refused = !read.ok && read.code === "unimplemented";
-    return cell(16, "native discovery", refused && hidden ? "pass" : "fail",
-      `interactive native controls ${read.ok ? "answered" : read.code}; presence did not advertise reads: ${hidden}`);
-  }
   const p = await ctx.respawn({ name: "claude_native_read_proof" });
   try { return await structuredNativeReadProof(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
@@ -1163,7 +1154,7 @@ export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<num
   for (const [n, listed, listedRun] of cells) {
     // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
     const own = n >= 16 && n <= 24 ? p.harness.nativeCells?.[n] : undefined;
-    if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && !p.harness.structured) continue;
     if (n >= 17 && n <= 24 && !own && !dedicated && p.harness.name !== "pi") continue;
     const [name, run] = own ?? [listed, listedRun];
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;

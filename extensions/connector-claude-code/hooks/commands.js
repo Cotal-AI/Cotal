@@ -331,8 +331,41 @@ async function state($) {
   return { op: 'state', running: turnId !== undefined, turns, session: await $.session.id() };
 }
 
+// The settings sources an interactive session reads, as Claude Code's own control reply names them.
+// Managed policy is left out: its keys can hold an organization's private values.
+const POLICY_SOURCES = [['user', 'userSettings'], ['project', 'projectSettings'], ['local', 'localSettings'], ['flag', 'flagSettings']];
+const PREFERENCES = ['autoMemoryEnabled', 'showTurnDuration', 'spinnerTipsEnabled', 'autoUpdatesChannel'];
+const POLICY_MAX = 512;
+const isObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// The session's effective preferences, its permission rules and its hook events, each rule and hook
+// with the source it came from. The connector shows rule subjects and hook events only.
+async function policy($) {
+  const merged = await $.settings.read();
+  const effective = {};
+  for (const key of PREFERENCES) if (typeof merged[key] === 'boolean' || typeof merged[key] === 'string') effective[key] = merged[key];
+  const rules = [];
+  const hooks = [];
+  for (const [source, name] of POLICY_SOURCES) {
+    const settings = await $.settings.read({ source });
+    const permissions = isObject(settings.permissions) ? settings.permissions : {};
+    for (const behavior of ['allow', 'ask', 'deny']) {
+      for (const rule of Array.isArray(permissions[behavior]) ? permissions[behavior] : []) {
+        if (typeof rule === 'string' && rule) rules.push({ behavior, rule: clip(rule, 1024), source: name });
+      }
+    }
+    for (const [event, groups] of Object.entries(isObject(settings.hooks) ? settings.hooks : {})) {
+      const count = Array.isArray(groups) ? groups.length : 0;
+      for (let i = 0; i < count; i++) hooks.push({ event, source: name });
+    }
+  }
+  if (rules.length > POLICY_MAX || hooks.length > POLICY_MAX) return { op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' };
+  return { op: 'policy', effective, rules, hooks };
+}
+
 async function answerFor($, request) {
   try {
+    if (request.op === 'policy') return await policy($);
     if (request.op === 'list') return await list($);
     if (request.op === 'run') return await run($, request);
     if (request.op === 'interrupt') return await interrupt($, request);

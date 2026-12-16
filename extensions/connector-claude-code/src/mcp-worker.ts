@@ -13,6 +13,7 @@ import {
 import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
 import { claudeCommands, commandTurns } from "./commands.js";
 import { openCommandFeed, type CommandFeed } from "./command-feed.js";
+import { interactiveNative } from "./interactive-native.js";
 import type { ModDelta } from "./command-frames.js";
 import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
 import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.js";
@@ -45,6 +46,7 @@ function buildWorkerCommands(opts: {
     steer: { armed: opts.publishes, openTurn: opts.openTurn },
     ...(opts.armed ? { openTurn: opts.openTurn } : {}),
     imageDir: opts.env[TURN_IMAGES_ENV] || undefined,
+    native: interactiveNative(opts.feed),
     onStop: (stop) => opts.agent().once("stopping", stop),
     models: {
       catalog: () => listClaudeModels({ resolvedBinaries: { claude: opts.env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),

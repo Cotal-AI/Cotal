@@ -91,6 +91,10 @@ accepts("a model answer with no effort and a 256-character id", { id: ID, op: "m
 const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 accepts("an idle state answer", { id: ID, op: "state", running: false, turns: 0, session: SESSION });
 accepts("a running state answer", { id: ID, op: "state", running: true, turns: 12, session: SESSION });
+const policy = { id: ID, op: "policy", effective: { autoMemoryEnabled: false, autoUpdatesChannel: "stable" },
+  rules: [{ behavior: "deny", rule: "Read(./x)", source: "userSettings" }], hooks: [{ event: "PreCompact", source: "localSettings" }] };
+accepts("a policy answer", policy);
+accepts("an empty policy answer", { id: ID, op: "policy", effective: {}, rules: [], hooks: [] });
 accepts("a line of exactly 1 MiB", listOfBytes(MAX_LINE_BYTES));
 
 console.log("refused frames");
@@ -158,7 +162,15 @@ refuses("a state answer whose running is not a boolean", { id: ID, op: "state", 
 refuses("a state answer whose turns are negative", { id: ID, op: "state", running: false, turns: -1, session: SESSION });
 refuses("a state answer whose session is not a session id", { id: ID, op: "state", running: false, turns: 0, session: "sdk-session" });
 refuses("a state answer with an unknown field", { id: ID, op: "state", running: false, turns: 0, session: SESSION, path: "/x" });
+refuses("a policy answer whose rule names a managed source", { ...policy, rules: [{ behavior: "deny", rule: "Read(./x)", source: "policySettings" }] });
+refuses("a policy answer whose rule behavior is unknown", { ...policy, rules: [{ behavior: "maybe", rule: "Read(./x)", source: "userSettings" }] });
+refuses("a policy answer whose rule carries a field beyond its three", { ...policy, rules: [{ behavior: "deny", rule: "Read(./x)", source: "userSettings", path: "/x" }] });
+refuses("a policy answer whose hook event is not an event name", { ...policy, hooks: [{ event: "printf secret", source: "userSettings" }] });
+refuses("a policy answer whose hook carries a command", { ...policy, hooks: [{ event: "PreCompact", source: "userSettings", command: "x" }] });
+refuses("a policy answer whose preference is an object", { ...policy, effective: { env: { SECRET: "x" } } });
+refuses("a policy answer with 513 rules", { ...policy, rules: Array(513).fill(policy.rules[0]) });
+refuses("a policy answer with an unknown field", { ...policy, settings: {} });
 
-check("ran 32 accepted and 64 refused frames", accepted === 32 && refused === 64, { accepted, refused });
+check("ran 34 accepted and 72 refused frames", accepted === 34 && refused === 72, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

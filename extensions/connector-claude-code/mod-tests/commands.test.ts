@@ -46,6 +46,8 @@ interface Options {
   promptId?: () => string
   /** Claude refuses the mod's rows with this reason. */
   appendDenied?: string
+  /** What `$.settings.read` answers: `merged` with no source, else that source's settings. */
+  settings?: { merged?: Record<string, unknown>; sources?: Record<string, Record<string, unknown>> }
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
@@ -100,6 +102,7 @@ function seat(on: On, options: Options = {}) {
     return { value: { exitCode: 0, stdout: 'ok\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('command.list', () => ({ value: options.list ?? LIST }))
+  on('settings.read', ($, e) => ({ value: e.source === undefined ? options.settings?.merged ?? {} : options.settings?.sources?.[e.source] ?? {} }))
   on('command.describe', ($, e) => ({ description: e.description, argumentHint: e.argumentHint, isHidden: e.isHidden }))
   on('command.run', ($, e) => {
     record.runs.push([e.command, e.args])
@@ -766,6 +769,41 @@ describe('state', () => {
     const before = Number((await ask({ op: 'state' })).turns)
     await $.turn.start({ text: 'sub', turnId: 's1', agentId: 'agent-1' })
     expect(await ask({ op: 'state' })).toEqual({ id: 'r2', op: 'state', running: false, turns: before, session: 'sdk-session' })
+  })
+})
+
+describe('policy', () => {
+  test('reports the selected preferences, each source\'s rules and hook events, and nothing else', async ($, on) => {
+    const { ask } = seat(on, { settings: {
+      merged: { autoMemoryEnabled: false, showTurnDuration: true, autoUpdatesChannel: 'stable', env: { SECRET: 'private-value' }, apiKeyHelper: '/private/helper' },
+      sources: {
+        user: { permissions: { allow: ['Bash(sleep 8)'], deny: ['Read(./private)'] }, hooks: { PreCompact: [{ hooks: [{ type: 'command', command: 'printf private' }] }] } },
+        local: { permissions: { ask: ['WebFetch'] } },
+        policy: { permissions: { deny: ['Bash(managed)'] } },
+      },
+    } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({
+      id: 'r1', op: 'policy',
+      effective: { autoMemoryEnabled: false, showTurnDuration: true, autoUpdatesChannel: 'stable' },
+      rules: [
+        { behavior: 'allow', rule: 'Bash(sleep 8)', source: 'userSettings' },
+        { behavior: 'deny', rule: 'Read(./private)', source: 'userSettings' },
+        { behavior: 'ask', rule: 'WebFetch', source: 'localSettings' },
+      ],
+      hooks: [{ event: 'PreCompact', source: 'userSettings' }],
+    })
+  })
+  test('a session with no settings answers empty lists', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [] })
+  })
+  test('more rules than an answer carries is an error, never a cut list', async ($, on) => {
+    const many = Array.from({ length: 513 }, (_, i) => `Bash(x${i})`)
+    const { ask } = seat(on, { settings: { sources: { user: { permissions: { allow: many } } } } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' })
   })
 })
 

@@ -6,7 +6,7 @@
  * lists only what may run remotely, and
  * Claude's list does not say which entries are skills, so every entry is a `command`.
  */
-import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent } from "@cotal-ai/connector-core";
+import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent, type NativeDispatcher } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
 import type { CommandFeed } from "./command-feed.js";
 import type { ModAnswer } from "./command-frames.js";
@@ -48,6 +48,8 @@ interface ClaudeCommandsOptions {
   /** The event plane's open run, given only on a seat whose plane is armed: the prompt it began with
    *  names the turn `turn-now` stops. Without it the seat serves no `turn-now`. */
   openTurn?: ClaudeSteerHost["openTurn"];
+  /** The seat's native reads (`interactive-native.ts`). Without it the seat serves no native controls. */
+  native?: NativeDispatcher;
   bounds?: typeof BOUNDS;
 }
 
@@ -98,6 +100,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       throw new CommandRefused(answer.outcome === "not-found" ? "not-found" : "failed-precondition", answer.reason);
     },
     ...(o.imageDir !== undefined ? { images: true } : {}),
+    ...(o.native ? { native: o.native } : {}),
     async turn({ text, images }: AgentTurn) {
       const feed = served();
       const late = `Claude Code did not take the prompt within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;

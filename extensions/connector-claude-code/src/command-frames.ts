@@ -26,7 +26,9 @@ export type CommandAsk =
    *  the session's own effort. */
   | { op: "model"; model?: string; effort?: string }
   /** Whether a main turn is running, for a live fork's read of the session's transcript. */
-  | { op: "state" };
+  | { op: "state" }
+  /** The session's effective preferences, permission rules and hook events, for native reads. */
+  | { op: "policy" };
 
 export type CommandRequest = CommandAsk & { id: RequestId };
 
@@ -43,6 +45,10 @@ export interface ModDelta { key: string; text: string }
 export interface ModHello { op: "hello"; mod: string; claude: string }
 
 export interface ModCommand { name: string; description?: string; argumentHint?: string }
+
+export type PolicySource = "userSettings" | "projectSettings" | "localSettings" | "flagSettings";
+export interface PolicyRule { behavior: "allow" | "ask" | "deny"; rule: string; source: PolicySource }
+export interface PolicyHook { event: string; source: PolicySource }
 
 export type ModAnswer =
   | { id: RequestId; op: "list"; commands: ModCommand[] }
@@ -69,6 +75,8 @@ export type ModAnswer =
   /** `turns` counts the main turns that started in the session, so two idle answers with the same
    *  count saw no turn between them. */
   | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
+  /** Each rule and hook names the settings source it came from, as Claude Code's control reply does. */
+  | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[] }
   /** Any number of these answer one {@link StreamRequest}. */
   | { id: RequestId; op: "deltas"; deltas: ModDelta[] }
   | { id: RequestId; op: "error"; reason: string };
@@ -140,6 +148,38 @@ function commands(v: unknown): void {
     if (Object.hasOwn(c, "description")) text(c.description, "description", 0, MAX_TEXT);
     if (Object.hasOwn(c, "argumentHint")) text(c.argumentHint, "argumentHint", 0, MAX_TEXT);
   }
+}
+
+const POLICY_SOURCES = ["userSettings", "projectSettings", "localSettings", "flagSettings"];
+const POLICY_MAX = 512;
+const PREFERENCE = /^[A-Za-z]{1,64}$/;
+const HOOK_EVENT = /^[A-Z][A-Za-z]{0,79}$/;
+
+function policyList(v: unknown, field: string, each: (f: Fields) => void): void {
+  if (!Array.isArray(v)) refuse(`${field} is not an array`);
+  if (v.length > POLICY_MAX) refuse(`${field} has more than ${POLICY_MAX} entries`);
+  for (const entry of v) {
+    if (!isFields(entry)) refuse(`a ${field} entry is not an object`);
+    each(entry);
+    oneOf(entry.source, POLICY_SOURCES, "source");
+  }
+}
+
+function policy(f: Fields): void {
+  if (!isFields(f.effective)) refuse("effective is not an object");
+  for (const [key, value] of Object.entries(f.effective)) {
+    matches(key, PREFERENCE, "an effective key");
+    if (typeof value !== "boolean" && !(typeof value === "string" && MODEL.test(value))) refuse(`effective ${key} is not a boolean or a word`);
+  }
+  policyList(f.rules, "rules", (r) => {
+    only(r, ["behavior", "rule", "source"]);
+    oneOf(r.behavior, ["allow", "ask", "deny"], "behavior");
+    text(r.rule, "rule", 1, 1024);
+  });
+  policyList(f.hooks, "hooks", (h) => {
+    only(h, ["event", "source"]);
+    matches(h.event, HOOK_EVENT, "event");
+  });
 }
 
 /** One check per `op`; each refuses a frame of that op that breaks a rule. */
@@ -216,6 +256,11 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     if (typeof f.running !== "boolean") refuse("running is not a boolean");
     if (!Number.isSafeInteger(f.turns) || (f.turns as number) < 0) refuse("turns is not a whole number");
     matches(f.session, SESSION, "session");
+  },
+  policy(f) {
+    only(f, ["id", "op", "effective", "rules", "hooks"]);
+    matches(f.id, ID, "id");
+    policy(f);
   },
   deltas(f) {
     only(f, ["id", "op", "deltas"]);
