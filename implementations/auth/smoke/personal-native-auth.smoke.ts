@@ -62,6 +62,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const authority = await startApprovalAuthority({ home, human });
   const childEnv = { ...process.env, COTAL_HOME: home, NODE_EXTRA_CA_CERTS: authority.caFile };
   let host: ReturnType<typeof createAppHost> | undefined;
+  let hermes: { close(): Promise<void> } | undefined;
   const notices = new Map<string, import("../../../extensions/connector-claude-code/src/app-host.js").ApprovalNotice>();
   let complete = false;
   const nativeAcceptance = process.argv.includes("--native-acceptance");
@@ -227,9 +228,58 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     check("disconnected actor has no remaining live grant", grant === undefined);
     await host.close("local", b.id);
     check("both personal connections can complete exact cleanup", !await host.find("local", b.id));
+    if (process.argv.includes("--hermes-connected")) {
+      const { DatabaseSync } = await import("node:sqlite");
+      const { connectedHermesHost } = await import("../../../extensions/connector-hermes/src/connected.js");
+      const { provisionUserApp } = await import("../../cli/src/lib/app-user-identity.js");
+      const { resolveTargetOrThrow } = await import("@cotal-ai/workspace");
+      const { cliVersion } = await import("../../cli/src/lib/version.js");
+      const profile = join(home, "hermes");
+      const journals = join(profile, "journals");
+      mkdirSync(journals, { recursive: true });
+      const db = new DatabaseSync(join(profile, "state.db"));
+      try {
+        db.exec(`CREATE TABLE sessions (id TEXT, source TEXT, session_key TEXT, cwd TEXT, title TEXT, started_at REAL, archived INTEGER, rewind_count INTEGER);
+          CREATE TABLE gateway_routing (session_key TEXT, entry_json TEXT);
+          CREATE TABLE messages (id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL, active INTEGER);`);
+        db.prepare("INSERT INTO sessions VALUES ('fixture-hermes', 'fixture', 'fixture-route', ?, 'Existing Hermes chat', 42, 0, 0)").run(root);
+        db.prepare("INSERT INTO gateway_routing VALUES ('fixture-route', ?)").run(JSON.stringify({ session_id: "fixture-hermes" }));
+      } finally { db.close(); }
+      const target = await resolveTargetOrThrow({ space });
+      const priorRequests = authority.counts.posts;
+      await assert.rejects(provisionUserApp(target, "hermes_fixture", "fixture-hermes", false), /real native conversation event source/);
+      check("an events-required user-auth mesh refuses an unarmed Hermes identity before approval", authority.counts.posts === priorRequests);
+      const connected = connectedHermesHost({ home: profile, journalDir: journals, argv: [process.execPath, ...process.execArgv, import.meta.filename],
+        release: cliVersion() }, childEnv);
+      hermes = connected;
+      const pending = await connected.host.open("fixture-hermes", "hermes_fixture", undefined, undefined, undefined, space)
+        .then(() => undefined, (e: unknown) => e) as { name?: string; pending?: import("@cotal-ai/core").ConversationPending } | undefined;
+      assert(pending?.name === "ApprovalRequired" && pending.pending, "Hermes must request human approval");
+      check("Hermes opens no event journal while approval is pending", readdirSync(journals).length === 0);
+      const { requestId } = pending.pending;
+      authority.decide(requestId, { approve: EMPTY });
+      await until(() => authority.requests.get(requestId)?.actor !== undefined, "Hermes approval did not issue the fixture identity");
+      const opened = await connected.host.open("fixture-hermes", "hermes_fixture", undefined, undefined, pending.pending.approval.id, space);
+      const journal = readdirSync(journals).find((file) => file.endsWith(".jsonl"));
+      assert(journal && opened.agent.connected && opened.config.eventsRequired, "Hermes must arm the required event source after approval");
+      check("approved Hermes joins the required-events mesh and arms its journal", true);
+      const channel = eventChannel(opened.config.userAuth!);
+      const eventObserver = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "observer"), channels: [channel],
+        consume: false, registerPresence: false, card: { name: "hermes-event-observer", kind: "endpoint" } });
+      eventObserver.on("error", () => {});
+      endpoints.push(eventObserver);
+      await eventObserver.start();
+      const rows = [{ k: "start" }, { k: "user", content: "fixture input" }, { k: "assistant", content: "HERMES_APPROVED_EVENT" }, { k: "done", outcome: "success" }];
+      appendFileSync(join(journals, journal), rows.map((row, i) => JSON.stringify({ ...row, key: "fixture-turn", rid: `fixture-${i}`, ts: i + 1 })).join("\n") + "\n");
+      await until(async () => JSON.stringify(await eventObserver.channelHistory(channel, { limit: 30 })).includes("HERMES_APPROVED_EVENT"), "Hermes did not publish the approved event");
+      check("Hermes publishes its armed transcript on the real user-auth event channel", true);
+      await connected.host.close("fixture-hermes", opened.id);
+    }
     complete = true;
     console.log(`personal-native-auth: ${checks} focused real-broker checks passed; ${nativeAcceptance ? "intended native CLI also exercised" : "fixture lifecycle only"}; no hosted acceptance claimed`);
+    if (process.argv.includes("--hermes-connected")) console.log(`COTAL_SMOKE_SENTINEL cells=${checks} passed=${checks} failed=0`);
   } finally {
+    await hermes?.close().catch(() => {});
     await host?.closeAll().catch(() => {});
     for (const endpoint of endpoints.reverse()) await endpoint.stop().catch(() => {});
     await stopped(authService);

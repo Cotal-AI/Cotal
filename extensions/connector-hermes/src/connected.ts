@@ -15,6 +15,28 @@ const call = z.object({ session: sessionId, tool: z.string(), args: z.unknown() 
 /** Private stdio inherited by the plugin's child; mesh callers never see native coordinates. */
 export async function serveConnected(input: unknown): Promise<void> {
   const config = configuration.parse(input);
+  const { host, current, close } = connectedHermesHost(config);
+  const tools = inProcessGatewayTools(host, "hermes-local", { space: true, selection: true, approvalResume: true });
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  const send = (body: unknown) => process.stdout.write(`${JSON.stringify(body)}\n`);
+  try {
+    send({ tools: tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: z.toJSONSchema(tool.input) })) });
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      try {
+        if (Buffer.byteLength(line) > 256 * 1024) throw new Error("Hermes tool request is too large");
+        const request = call.parse(JSON.parse(line));
+        const tool = byName.get(request.tool);
+        if (!tool) throw new Error("unknown Hermes tool");
+        if (request.tool !== "cotal_disconnect") current(request.session);
+        send(await tool.call(request.args, { session: request.session }));
+      } catch (error) {
+        send({ text: error instanceof Error ? error.message : "Hermes tool request failed", isError: true });
+      }
+    }
+  } finally { await close(); }
+}
+
+export function connectedHermesHost(config: z.infer<typeof configuration>, env: NodeJS.ProcessEnv = process.env) {
   accessSync(config.journalDir, constants.W_OK | constants.X_OK);
   const store = connectedStore(config.home);
   const revoked = new Set<string>();
@@ -31,12 +53,13 @@ export async function serveConnected(input: unknown): Promise<void> {
     }
   }
   const host = createCodexPersonalHost({
-    cotal: () => config.argv, env: process.env, pluginRelease: config.release,
+    cotal: () => config.argv, env, pluginRelease: config.release,
     harness: { connector: "hermes", label: "Hermes" },
     account(meta) {
       return sessionId.parse(meta?.session);
     },
     async thread(id) {
+      accessSync(config.journalDir, constants.W_OK | constants.X_OK);
       const row = current(id);
       if (typeof row.cwd !== "string" || !isAbsolute(row.cwd)) throw new Error("Hermes did not report this chat's directory");
       return { id, cwd: row.cwd, path: id };
@@ -71,24 +94,5 @@ export async function serveConnected(input: unknown): Promise<void> {
       } };
     },
   });
-  const tools = inProcessGatewayTools(host, "hermes-local", { space: true, selection: true, approvalResume: true });
-  const byName = new Map(tools.map((tool) => [tool.name, tool]));
-  const send = (body: unknown) => process.stdout.write(`${JSON.stringify(body)}\n`);
-  send({ tools: tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: z.toJSONSchema(tool.input) })) });
-  try {
-    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
-      try {
-        if (Buffer.byteLength(line) > 256 * 1024) throw new Error("Hermes tool request is too large");
-        const request = call.parse(JSON.parse(line));
-        const tool = byName.get(request.tool);
-        if (!tool) throw new Error("unknown Hermes tool");
-        if (request.tool !== "cotal_disconnect") current(request.session);
-        send(await tool.call(request.args, { session: request.session }));
-      } catch (error) {
-        send({ text: error instanceof Error ? error.message : "Hermes tool request failed", isError: true });
-      }
-    }
-  } finally {
-    try { await host.closeAll(); } finally { store.close(); }
-  }
+  return { host, current, async close() { try { await host.closeAll(); } finally { store.close(); } } };
 }

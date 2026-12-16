@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import type { BridgeRequest } from "./bridge.js";
 
 const requireSqlite = createRequire(import.meta.url);
