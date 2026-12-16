@@ -10,7 +10,9 @@
  *
  * It is served only while the seat's Codex keeps MCP tokens in its file store, inside the seat's
  * private CODEX_HOME. Codex's default store is the OS keyring, keyed by server name and URL alone,
- * which every Codex home of the same OS user reads (see `privateMcpCredentials`).
+ * which every Codex home of the same OS user reads (see `privateMcpCredentials`). A Manager-started
+ * seat sets the file store at launch and keeps the tokens for its own lifecycle only
+ * (mcp-credentials.ts); when it could not clear another lifecycle's tokens, it starts no sign-in.
  */
 import { NativeRefused, type NativeActRequest, type NativeActResult, type NativeSettlement } from "@cotal-ai/connector-core";
 import { AGENT_NATIVE_SIGN_IN_TTL_MS, type NativeMcpRow } from "@cotal-ai/core";
@@ -21,6 +23,8 @@ import { privateMcpCredentials } from "./native-rows.js";
 /** What the sign-in needs from the seat's app-server client. */
 export interface McpSignInHost {
   readonly thread: string | undefined;
+  /** The seat keeps MCP sign-ins in its own home for this lifecycle only. */
+  readonly mcpSignIn?: boolean;
   readonly cwd: string;
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
   nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown>;
@@ -40,6 +44,7 @@ export function mcpSignIn(host: () => McpSignInHost) {
     const server = servers.get(req.resourceId);
     if (!server) throw new NativeRefused("the MCP server is not one this seat listed", "not-found");
     if (!server.signIn) throw new NativeRefused("Codex does not report this MCP server needing a sign-in", "failed-precondition");
+    if (host().mcpSignIn !== true) throw new NativeRefused("this seat could not clear MCP sign-ins left by another seat, so it starts none", "failed-precondition");
     const threadId = host().thread;
     if (!threadId) throw new NativeRefused("the Codex thread has not started", "failed-precondition");
     if ([...waiting.values()].some((w) => w.name === server.name)) throw new NativeRefused("a sign-in to this MCP server is already open", "failed-precondition");
@@ -67,7 +72,9 @@ export function mcpSignIn(host: () => McpSignInHost) {
   return {
     act,
     /** Record what one MCP read listed: `listed` is Codex's own server list, `rows` what it read as. */
-    listed(listed: readonly unknown[], rows: readonly NativeMcpRow[], idOf: (name: string) => string): void {
+    listed(listed: readonly unknown[], rows: NativeMcpRow[], idOf: (name: string) => string): void {
+      // A seat that could not clear another lifecycle's sign-ins offers none.
+      if (host().mcpSignIn !== true) for (const r of rows) r.actions = r.actions.filter((a) => a.action !== "mcp-sign-in");
       for (const s of listed as ({ name?: unknown } | null)[]) {
         if (typeof s?.name !== "string") continue;
         const id = idOf(s.name);

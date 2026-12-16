@@ -50,6 +50,8 @@ class FakeHost extends EventEmitter implements NativeHost {
   busy = false;
   supportsCheckpoints = false;
   supportsSubagentTasks = false;
+  /** The seat cleared other lifecycles' MCP sign-ins at start (mcp-credentials.ts). */
+  mcpSignIn = true;
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
@@ -881,6 +883,16 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     host.loginAnswer = { authorizationUrl: "http://insecure.example.test/a", loginId: "login-3" };
     const bad = await act(lane, await page(lane, "mcp"), oauth.id);
     check("sign-in: a link that is not https is never shown, and reads unknown", bad.ok && bad.data.state.status === "unknown" && !JSON.stringify(bad).includes("insecure"), bad);
+  }
+  {
+    // The seat could not clear another lifecycle's sign-ins at start.
+    const { host, lane } = setup();
+    host.mcpSignIn = false;
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!;
+    const r = await act(lane, view, oauth.id);
+    check("sign-in: a seat that could not clear old sign-ins offers none and refuses one, without asking Codex",
+      oauth.actions.length === 0 && (!r.ok || r.data.state.status === "refused") && logins(host).length === 0, { oauth, r });
   }
   {
     const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });

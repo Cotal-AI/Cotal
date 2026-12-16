@@ -65,6 +65,8 @@ export interface NativeHost {
   readonly thread: string | undefined;
   /** Whether this app-server build has the qualified turn summary view. */
   readonly supportsCheckpoints?: boolean;
+  /** The seat keeps MCP sign-ins in its own home for this lifecycle only (mcp-credentials.ts). */
+  readonly mcpSignIn?: boolean;
   /** Whether this app-server build has the qualified direct-worker inventory. */
   readonly supportsSubagentTasks?: boolean;
   /** The seat's working directory, the thread's cwd. */

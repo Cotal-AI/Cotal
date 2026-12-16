@@ -243,6 +243,7 @@ try {
     argvStr.includes('mcp_servers.cotal.bearer_token_env_var="COTAL_MCP_TOKEN"'),
     argv,
   );
+  check("child argv: MCP sign-ins go to the seat's own Codex home, through a launch override", argvStr.includes('mcp_oauth_credentials_store="file"'), argv);
   check(
     "child argv: cotal's own tools are pre-approved (no unanswerable elicitation)",
     argvStr.includes('mcp_servers.cotal.default_tools_approval_mode="approve"'),

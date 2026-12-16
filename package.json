@@ -198,6 +198,7 @@
     "smoke:codex-steer": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer.smoke.ts",
     "smoke:codex-native": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native.smoke.ts",
     "smoke:codex-native-connected": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native-connected.smoke.ts",
+    "smoke:codex-mcp-credentials": "tsx extensions/connector-codex/smoke/mcp-credentials.smoke.ts",
     "smoke:codex-native-timeouts": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native-timeouts.smoke.ts",
     "smoke:codex-quiesce-continuation": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/quiesce-continuation.smoke.ts",
     "smoke:codex-steer-host": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer-host.smoke.ts",

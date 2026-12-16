@@ -297,6 +297,9 @@ interface DriverOpts {
   extraEnv?: Record<string, string>;
   /** Binary override (tests point this at a fake server). */
   bin?: string;
+  /** The seat keeps MCP sign-ins in its own home for this lifecycle only (mcp-credentials.ts).
+   *  Without it, the native controls offer no MCP sign-in. */
+  mcpSignIn?: boolean;
   log?: (m: string) => void;
   /** Takes a server request to answer later with {@link AppServerDriver.respond}, returning true,
    *  or returns false and the driver declines it at once. */
@@ -425,6 +428,11 @@ export class AppServerDriver extends EventEmitter {
 
   get thread(): string | undefined {
     return this.threadId;
+  }
+
+  /** The seat's MCP sign-ins are its own for this lifecycle, so the native controls may start one. */
+  get mcpSignIn(): boolean {
+    return this.opts.mcpSignIn === true;
   }
 
   /** The working directory the thread runs in. */
