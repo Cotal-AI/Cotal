@@ -36,7 +36,7 @@ Browser skill on 2.4.3 when it is listed. A project skill with the same name doe
 Skill descriptions appear on one line, up to 240 Unicode code points. The view omits descriptions
 with path or address syntax and does not show skill paths or bodies.
 
-This dispatcher does not serve limits or hooks. On 2.4.3 it also offers Stop for running background commands.
+This dispatcher does not serve limits or hooks. OpenCode reports usage limits through its own API, which the seat does not read. OpenCode runs plugin hooks, including the session, tool and command hooks this connector installs, but no route lists the configured hooks. On 2.4.3 it also offers Stop for running background commands.
 MCP sign-in uses OpenCode's [Integration API](https://opencode.ai/docs/build/api#tag-integration).
 Open the authorization link in a browser on the execution host. The owner endpoint reports
 completion only after OpenCode confirms that it stored the credentials. User-auth seats do not
@@ -52,6 +52,26 @@ advance the native controls counter. Changes to skills, MCP connection status or
 the launch directory also advance the counter.
 The counter tells the client to read again and carries no row data. Cotal does not offer archive
 or restore actions.
+
+### A chat the person connected [#connected-native]
+
+A chat connected with the [personal plugin](connect-opencode.mdx#personal) reads OpenCode through the
+plugin context OpenCode gives the plugin, never through the server's HTTP API. Its rows cover only the
+chat's own session and its directory.
+
+| Kind | What the chat returns |
+| --- | --- |
+| `sessions` | The chat's own session first, with Rename, then up to 50 saved and 50 archived root sessions of its directory, newest first. A saved session offers Archive, locked while OpenCode reports it running. An archived one offers Unarchive. The chat's own session is never archived. |
+| `history` | Text messages from the chat's own session, from OpenCode's session context. That context starts at the latest compaction, so a compacted session's history begins with a row saying earlier messages were compacted. Another session's history is not read. |
+| `mcp` | Configured servers and their connection state. A server that needs browser sign-in shows Sign in locked, because this placement has no private credential store. No other action is offered. |
+| `extensions` | Plugins and skills, as for a Manager seat, with no actions. |
+| `rules` | Rules on the chat's own session, with no actions. |
+
+Rename takes a non-empty single line, because OpenCode asks a model for a title when it gets an empty
+one. The plugin context offers no message paging, revert, job list, configuration read or credential
+read, so a connected chat does not serve `checkpoints`, `tasks`, `settings`, `accounts`, `limits` or
+`hooks`. It offers no MCP, extension, setting or rule change: each would change what every session of
+the person's OpenCode shares, or replace a ruleset the person may be editing.
 
 OpenCode 2.4.3 and 2.5.1 can reload a repaired local plugin without restarting the server. The Extensions view
 refreshes. A managed Cotal seat reattaches to its original native session and history without

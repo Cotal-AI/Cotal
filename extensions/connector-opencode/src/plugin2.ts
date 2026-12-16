@@ -60,6 +60,7 @@ import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { clearOpencode2Launch, opencode2Launch, pinnedModelRef, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js";
 import { createPersonal, personalModeOn } from "./personal2.js";
+import type { ConnectedOpenCode } from "./native-connected2.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -183,12 +184,21 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   }
 }
 
+/** The plugin context calls a connected chat's native controls make, when OpenCode offers them all;
+ *  otherwise the chat serves no native controls. */
+function connectedContext(ctx: OpenCode2Context): ConnectedOpenCode | undefined {
+  const c = ctx as unknown as { session?: Record<string, unknown>; mcp?: { list?: unknown }; plugin?: { list?: unknown }; skill?: { list?: unknown } };
+  const fns = [c.session?.get, c.session?.list, c.session?.context, c.session?.update, c.mcp?.list, c.plugin?.list, c.skill?.list];
+  return fns.every((f) => typeof f === "function") ? (ctx as unknown as ConnectedOpenCode) : undefined;
+}
+
 /** One personal host per server process. OpenCode sets the plugin up once per location, so each
  *  location's context registers the tools, and the host stops only when the last location unloads. */
 async function setupPersonalOnce(ctx: OpenCode2Context): Promise<() => Promise<void>> {
   if (typeof ctx.session.get !== "function" || typeof ctx.session.prompt !== "function" || typeof ctx.session.context !== "function")
     throw new Error("Cotal personal chats need OpenCode's plugin session API (get, prompt, context); update OpenCode");
-  const shared = guard.__cotalOpencodePersonal ??= { personal: createPersonal(ctx as Parameters<typeof createPersonal>[0], { env: process.env }), holders: 0 };
+  const native = connectedContext(ctx);
+  const shared = guard.__cotalOpencodePersonal ??= { personal: createPersonal(ctx as Parameters<typeof createPersonal>[0], { env: process.env, ...(native ? { native } : {}) }), holders: 0 };
   await shared.personal.register(ctx);
   shared.holders++;
   let left = false;

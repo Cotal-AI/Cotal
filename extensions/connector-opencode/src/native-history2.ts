@@ -5,7 +5,7 @@ type HistoryRow = NativeRows["history"];
 const SOURCE_PAGE = 128;
 const UNSAFE_HISTORY_CHAR = /\p{C}|\u{2028}|\u{2029}/u;
 
-function historyBody(message: Record<string, unknown>, role: HistoryRow["role"]): Pick<HistoryRow, "text" | "cut"> | undefined {
+export function historyBody(message: Record<string, unknown>, role: HistoryRow["role"]): Pick<HistoryRow, "text" | "cut"> | undefined {
   const blocks = role === "user" ? [{ type: "text", text: message.text }]
     : message.content === undefined ? [] : array(message.content).map(object);
   const points: string[] = [];
