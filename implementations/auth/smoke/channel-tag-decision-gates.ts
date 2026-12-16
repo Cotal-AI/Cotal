@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { agent, decide, fixture, memberKey, person, pin, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, fixture, memberKey, person, pin, refusedDetail, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
 const previousRevision = "9007199254740992";
 const owner = person.id;
@@ -15,7 +15,7 @@ const deniedDelegation = { recordedSideAuthority: false, entireReachAuthority: t
 
 type Seed = Parameters<typeof fixture>[2];
 type Phase = "before-target" | "failed-target" | "projected";
-type Stop = "A" | "P" | "K" | "F" | "Q" | "S" | "B";
+type Stop = "A" | "P" | "K" | "F" | "Q" | "R" | "S" | "B";
 type Expected = { phase?: Phase; application?: unknown; revision?: string | null } & (
   | { reason: Exclude<Stop, "B">; blocker?: never; unchanged?: never }
   | { reason: "B"; blocker: { id: string; incarnation: string }; unchanged?: never }
@@ -24,7 +24,7 @@ type Expected = { phase?: Phase; application?: unknown; revision?: string | null
 const gate4Unavailable = /ChannelTagGate4Unavailable/;
 const blocked = (id: string, transport = originalId) => ({ kind: "reply", reply: { v: 1, id: transport, ok: false,
   error: { code: "permission-denied", message: `tag edit blocked by rule ${id}`, outcome: "not-executed",
-    details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: id }] } } });
+    details: [refusedDetail("15.2"), { kind: "ai.cotal.access.tag-edit-rule", ruleId: id }] } } });
 const unchanged = (id = originalId, full = true) => ({ kind: "reply", reply: { v: 1, id, ok: true,
   data: full ? { mutation: "unchanged", enforcement: "not-required", replacement: "not-required" } : { mutation: "unchanged" } } });
 
@@ -122,6 +122,7 @@ async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAc
     await scenario(broker, account, { policy: { liveChannel: live },
       evidence: { projectTarget: () => ({ visibility: "visible", ceiling: decisionCap }) } }, reachesG4);
   }
+  await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "no-channel", ceiling: decisionCap }) } }, reachesG4);
   await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "absent" }) } },
     async (f) => { await terminal(f, { reason: "F", phase: "failed-target" }); assert.deepEqual(f.projections, []); });
   await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "unknown" }) } }, async (f) => {
@@ -232,6 +233,8 @@ async function blockerOrder(broker: HostedAuthFixture, account: HostedAuthAccoun
     await scenario(broker, account, { policy: { rules: items }, evidence: { ruleInventory: () => denied,
       delegationFacts: () => denied ? deniedDelegation : allowDelegation, readRule: () => null } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
   }
+  await scenario(broker, account, { policy: { rules: [rule("01"), rule("02")] }, evidence: { delegationFacts: () => deniedDelegation, readRule: () => false } },
+    async (f) => { await terminal(f, { reason: "R" }, person, previousRevision); });
   await scenario(broker, account, { policy: { rules: [rule("01")] }, evidence: { delegationFacts: () => deniedDelegation } }, async (f) => {
     await terminal(f, { reason: "B", revision: "9007199254740994", blocker: { id: "02", incarnation: "rule-02" } }, person, revision,
       async () => f.editPolicy({ revision: "9007199254740994", rules: [rule("02")] }));

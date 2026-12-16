@@ -3,7 +3,7 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import { transitionHeader } from "../src/channel-tag-log-records.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { agent, decide, decisionModule, memberKey, operationId, pin, policyModule, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, decisionModule, memberKey, operationId, pin, policyModule, refusedDetail, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assertReadRefused, observeUnsettled, refusedOutsideRecord } from "./_channel-tag-decision-legacy.js";
 import { alice, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
@@ -336,7 +336,7 @@ async function revisionMovement(broker: HostedAuthFixture, account: HostedAuthAc
         ...(variant === "blocker" ? { blocker: { id: "03", incarnation: "rule-03" } } : {}) };
       const application = reason === "B" ? { kind: "reply", reply: { v: 1, id: original.transportId, ok: false, error: {
         code: "permission-denied", message: "tag edit blocked by rule 03", outcome: "not-executed",
-        details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: "03" }],
+        details: [refusedDetail("15.2"), { kind: "ai.cotal.access.tag-edit-rule", ruleId: "03" }],
       } } } : reply(original.transportId, reason);
       assert.deepEqual(seen, { kind: "stopped", reason, terminal, application });
       assert.deepEqual(await f.read(), { position: moved.position + 2, head: { ...moved.head, fence: moved.head.fence + 1, registrations: {

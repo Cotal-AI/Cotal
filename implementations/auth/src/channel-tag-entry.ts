@@ -13,7 +13,8 @@ import {
 } from "./channel-tag-store.js";
 
 export type Requester = { readonly kind: "person"; readonly id: PersonId } | { readonly kind: "agent"; readonly lifecycle: string };
-type Visibility = "visible" | "absent" | "unknown";
+type Visibility = "visible" | "no-channel" | "absent" | "unknown";
+const seen = (result: Visibility) => result === "visible" || result === "no-channel";
 type Scope = { requester: Requester; transportId: string };
 type Request = Scope & { raw: Uint8Array };
 export type Registered = Scope & { kind: "registered"; attempt: string; key: string; writer: Standing };
@@ -49,14 +50,20 @@ const errors = {
   K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
   S: ["conflict", "policy write precondition changed; nothing stored"],
   Q: ["resource-exhausted", "channel tag assignment limit reached; nothing stored"],
+  R: ["permission-denied", "a rule you cannot see uses this tag; ask a space owner; nothing stored"],
   Zs: ["failed-precondition", "signed credential does not fit; nothing stored"],
   Zt: ["failed-precondition", "credential transport does not fit; nothing stored"],
 } as const;
 type Refusal = keyof typeof errors;
 const silent = { kind: "silent" } as const;
+/** The subsection whose requirement refused the write (SPEC 15.2); transport and lookup refusals name none. */
+const clauses: Partial<Record<Refusal, string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4" };
+const refusedDetail = (clause: string) => ({ kind: "ai.cotal.access.refused", clause });
 const reply = (id: string, refusal: Refusal): EntryResult => {
   const [code, message] = errors[refusal];
-  return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed" } } };
+  const clause = clauses[refusal];
+  return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed",
+    ...(clause === undefined ? {} : { details: [refusedDetail(clause)] }) } } };
 };
 
 export const isUnavailableReply = (result: EntryResult, id: string): boolean => isDeepStrictEqual(result, reply(id, "U"));
@@ -129,7 +136,7 @@ function projectTargets(authority: EntryAuthority, snapshot: RegistrationSnapsho
 ): "F" | "U" | undefined {
   for (const target of incoming === stored ? [incoming] : [incoming, stored]) {
     const result = authority.project(target, ceiling, cut, request.requester, snapshot);
-    if (result !== "visible") return result === "absent" ? "F" : "U";
+    if (!seen(result)) return result === "absent" ? "F" : "U";
   }
   return undefined;
 }
@@ -161,11 +168,11 @@ function reportTerminal(authority: EntryAuthority, snapshot: RegistrationSnapsho
   const [, channel, tag] = row.input;
   const cut: DecisionCut = { snapshot, writer, channel, tag, registrationCeiling: row.ceiling,
     key: registrationKey(writer, row.operationId), attempt: row.attempt };
-  if (invocation === "original" && authority.project(channel, row.ceiling, "entry", request.requester, snapshot) !== "visible") return silent;
+  if (invocation === "original" && !seen(authority.project(channel, row.ceiling, "entry", request.requester, snapshot))) return silent;
   const decision = evidence.decisionVisibility(cut, terminal.ceiling);
-  if (decision !== "visible") return invocation === "original" ? silent : decision === "absent" ? "F" : "U";
+  if (!seen(decision)) return invocation === "original" ? silent : decision === "absent" ? "F" : "U";
   const current = authority.project(channel, row.ceiling, "handoff", request.requester, snapshot);
-  if (current !== "visible") return invocation === "original" ? silent : current === "absent" ? "F" : "U";
+  if (!seen(current)) return invocation === "original" ? silent : current === "absent" ? "F" : "U";
   if (terminal.kind === "unchanged" || terminal.kind === "stored") {
     const scope = evidence.reportScope(cut, terminal.ceiling);
     const work = terminal.kind === "stored" ? terminal.work : undefined;
@@ -176,14 +183,14 @@ function reportTerminal(authority: EntryAuthority, snapshot: RegistrationSnapsho
   }
   if (terminal.reason === "W") return { kind: "reply", reply: { v: 1, id: request.transportId, ok: false,
     error: { code: "failed-precondition", message: `reissue budget, rate or share check failed; nothing stored; member write budget window ends at ${terminal.windowEnd}`,
-      outcome: "not-executed" } } };
+      outcome: "not-executed", details: [refusedDetail("15.5")] } } };
   if (terminal.reason !== "B") return terminal.reason;
   const { blocker } = terminal;
   if (!isFrozenRulePresent(readChannelTagPolicy(snapshot.head), blocker)
     || evidence.readRule(blocker, cut, terminal.ceiling) !== true) return "U";
   return { kind: "reply", reply: { v: 1, id: request.transportId, ok: false,
     error: { code: "permission-denied", message: `tag edit blocked by rule ${blocker.id}`, outcome: "not-executed",
-      details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: blocker.id }] } } };
+      details: [refusedDetail("15.2"), { kind: "ai.cotal.access.tag-edit-rule", ruleId: blocker.id }] } } };
 }
 
 function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, request: Scope, writer: Standing,

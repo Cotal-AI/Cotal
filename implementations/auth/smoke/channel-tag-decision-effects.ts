@@ -3,7 +3,7 @@ import type { TagProfile } from "../src/channel-tag-profiles.js";
 import type { TagEffectDomain, TagFact } from "../src/channel-tag-effect-domain.js";
 import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { agentLink, decide, fixture, person, pin, reply, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agentLink, decide, fixture, person, pin, refusedDetail, reply, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
 export const alice = person;
 export const bob = { kind: "person", id: "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" } as const;
@@ -139,7 +139,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       const blocking = scenario.stop === "B" ? { id: scenario.refuseRule!, incarnation: `rule-${scenario.refuseRule}` } : undefined;
       const application = blocking ? { kind: "reply", reply: { v: 1, id: original.transportId, ok: false, error: {
         code: "permission-denied", message: `tag edit blocked by rule ${blocking.id}`, outcome: "not-executed",
-        details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: blocking.id }],
+        details: [refusedDetail("15.2"), { kind: "ai.cotal.access.tag-edit-rule", ruleId: blocking.id }],
       } } } : reply(original.transportId, scenario.stop === "B" ? "K" : scenario.stop, scenario.windowEnd);
       const terminal = { kind: "stop", reason: scenario.stop, phase: "projected", revision: (before.head.policy as {revision: string}).revision, ceiling: "cap-2",
         at: before.head.now, predecessor: before.position + 1, ...(blocking ? { blocker: blocking } : {}),

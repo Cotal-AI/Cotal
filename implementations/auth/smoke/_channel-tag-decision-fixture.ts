@@ -37,6 +37,7 @@ const errors = {
   F: ["not-found", "policy target not found"],
   K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
   Q: ["resource-exhausted", "channel tag assignment limit reached; nothing stored"],
+  R: ["permission-denied", "a rule you cannot see uses this tag; ask a space owner; nothing stored"],
   S: ["conflict", "policy write precondition changed; nothing stored"],
   D: ["permission-denied", "operation result not available"],
   P: ["permission-denied", "write not authorized; nothing stored"],
@@ -46,11 +47,15 @@ const errors = {
   Zs: ["failed-precondition", "signed credential does not fit; nothing stored"],
   Zt: ["failed-precondition", "credential transport does not fit; nothing stored"],
 };
+const clauses: Partial<Record<keyof typeof errors | "W", string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
+export const refusedDetail = (clause: string) => ({ kind: "ai.cotal.access.refused", clause });
 export function reply(id: string, reason: keyof typeof errors | "W", windowEnd?: number) {
   const [code, message] = reason === "W"
     ? ["failed-precondition", `reissue budget, rate or share check failed; nothing stored; member write budget window ends at ${windowEnd}`]
     : errors[reason];
-  return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed" } } };
+  const clause = clauses[reason];
+  return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed",
+    ...(clause === undefined ? {} : { details: [refusedDetail(clause)] }) } } };
 }
 
 // STAND-IN: the fixture is the sole time, policy, admission and owner-order authority.

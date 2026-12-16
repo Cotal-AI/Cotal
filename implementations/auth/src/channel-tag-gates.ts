@@ -15,8 +15,9 @@ type BaseSupport = {
 };
 export type DecisionCut = { snapshot: RegistrationSnapshot; writer: Standing; channel: string; tag: string; registrationCeiling: string;
   key: string; attempt: string };
-type Visibility = "visible" | "absent" | "unknown";
-type Projection = { visibility: "visible"; ceiling: string } | { visibility: Exclude<Visibility, "visible"> };
+/** `no-channel` is a valid channel name that has no channel; its policy object is still taggable (SPEC 15.2). */
+type Visibility = "visible" | "no-channel" | "absent" | "unknown";
+type Projection = { visibility: "visible" | "no-channel"; ceiling: string } | { visibility: "absent" | "unknown" };
 
 /** STAND-IN producers attest facts at the supplied ordered head, under the bound initiating writer. */
 export interface ChannelTagDecisionEvidence {
@@ -66,6 +67,7 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
 ) {
   let complete = policy.rules !== null && evidence.ruleInventory(cut) === true;
   let blocker: RuleIdentity | undefined;
+  let hidden = false, undecided = false;
   let consultingRead = false;
   const parsed: TagRule[] = [];
   for (const row of policy.rules ?? []) {
@@ -79,11 +81,13 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
     const proofs = [facts.recordedSideAuthority, facts.entireReachAuthority, facts.eligibleFutureReachAuthority];
     if (proofs.every((proof) => proof === true)) continue;
     complete = false;
-    if (proofs.includes(false) && evidence.readRule(rule, cut, ceiling) === true && (!blocker || rule.id < blocker.id)) {
-      blocker = { id: rule.id, incarnation: rule.incarnation };
-    }
+    if (!proofs.includes(false)) continue;
+    const readable = evidence.readRule(rule, cut, ceiling);
+    if (readable === false) hidden = true;
+    else if (readable !== true) undecided = true;
+    else if (!blocker || rule.id < blocker.id) blocker = { id: rule.id, incarnation: rule.incarnation };
   }
-  return { blocker, complete, consultingRead, parsed };
+  return { blocker, unseenBlocker: !blocker && hidden && !undecided, complete, consultingRead, parsed };
 }
 
 export function isFrozenRulePresent(policy: ChannelTagPolicy, identity: RuleIdentity): boolean {
@@ -133,9 +137,9 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   }
   const projection = evidence.projectTarget(cut);
   if (projection.visibility === "absent") return { ...position, kind: "stop", reason: "F", phase: "failed-target" };
-  if (projection.visibility !== "visible" || !boundedTagReference(projection.ceiling)) return "unresolved";
+  if (projection.visibility === "absent" || projection.visibility === "unknown" || !boundedTagReference(projection.ceiling)) return "unresolved";
   const projected = { ...position, phase: "projected", ceiling: projection.ceiling } as const;
-  const stop = (reason: "P" | "K" | "S" | "Q") => ({ ...projected, kind: "stop", reason }) as const;
+  const stop = (reason: "P" | "K" | "S" | "Q" | "R") => ({ ...projected, kind: "stop", reason }) as const;
   const effective = evidence.effectiveTags(cut, projection.ceiling);
   if (effective !== true) return stop(effective === false ? "P" : "K");
   const owner = writer.kind === "person" ? writer.id : writer.member;
@@ -143,6 +147,7 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   if (edit === "unknown") return stop("K");
   const rules = edit === "unchanged" ? undefined : ruleConsultation(policy, cut, evidence, owner, projection.ceiling, true);
   if (rules?.blocker) return { ...projected, kind: "stop", reason: "B", blocker: rules.blocker };
+  if (rules?.unseenBlocker) return stop("R");
   if (rules && !rules.complete) return stop("K");
   if (policy.revision === null) return stop("K");
   if (expected !== policy.revision) return stop("S");

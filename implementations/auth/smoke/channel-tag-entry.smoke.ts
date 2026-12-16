@@ -44,10 +44,13 @@ const replies = {
   M: ["bad-request", "invalid channel tag request"], P: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
 } as const;
+const refusedClauses: Partial<Record<keyof typeof replies, string>> = { P: "15.2" };
 type Expected = keyof typeof replies | "silent" | "registered";
 function expectedReply(transportId: string, expected: keyof typeof replies) {
   const [code, message] = replies[expected];
-  return { kind: "reply", reply: { v: 1, id: transportId, ok: false, error: { code, message, outcome: "not-executed" } } };
+  const clause = refusedClauses[expected];
+  return { kind: "reply", reply: { v: 1, id: transportId, ok: false, error: { code, message, outcome: "not-executed",
+    ...(clause === undefined ? {} : { details: [{ kind: "ai.cotal.access.refused", clause }] }) } } };
 }
 const enc = new TextEncoder();
 const modules = await Promise.all([import("../src/channel-tag-entry.js"), import("../src/channel-tag-store.js")])
@@ -81,7 +84,7 @@ async function fixture(capacity: number | null = 20, maxValueSize?: number) {
   let reconciliation: Promise<unknown> | undefined;
   let recoverOnRelinquish = false;
   const projections: string[] = [];
-  const visibility = new Map<string, "visible" | "absent" | "unknown">();
+  const visibility = new Map<string, "visible" | "no-channel" | "absent" | "unknown">();
   let beforeWrite: ((issue: () => Promise<number>) => Promise<number>) | undefined;
   let beforeHandoff: (() => Promise<void>) | undefined;
   let safe = true, history = true, cap = "cap-1";
@@ -312,6 +315,13 @@ async function projectionCells() {
   await cell("RetainedTarget: policy target exists with no live channel", async ({ call, projections }) => {
     await call(args(), "registered", 1);
     assert.deepEqual(projections, []);
+    await call(observe(), "U", 1);
+    assert.deepEqual(projections, ["entry:build:cap-1", "handoff:build:cap-1"]);
+  });
+  await cell("NoChannel: a valid channel name with no channel is taggable, not a missing target", async ({ call, projections, visibility }) => {
+    visibility.set("entry:build", "no-channel");
+    visibility.set("handoff:build", "no-channel");
+    await call(args(), "registered", 1);
     await call(observe(), "U", 1);
     assert.deepEqual(projections, ["entry:build:cap-1", "handoff:build:cap-1"]);
   });
@@ -705,7 +715,7 @@ try {
   await rulingAppendCells();
   await rulingProofCells();
   await rulingClockCells();
-  check("cell count: 42 behavior cells", passed() + failed() === 42, passed() + failed());
+  check("cell count: 43 behavior cells", passed() + failed() === 43, passed() + failed());
 } finally {
   await writer.close();
   await inspector.close();
