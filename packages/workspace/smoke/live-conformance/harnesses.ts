@@ -229,7 +229,7 @@ export function opencode(provider: MockProvider | undefined): Harness {
     command: (listed) => runnable(listed, ["init", "review"]),
     optionEffect: {
       mode: async (p, ctx, set) => {
-        if (provider) await modeTurnTools(p, ctx, provider, "default");
+        const first = provider && await modeTurnTools(p, ctx, provider, "default");
         const r = await set("plan");
         if (!r.ok) return `set plan refused: ${r.error}`;
         const t = `PLAN-${Date.now().toString(36)}`;
@@ -239,8 +239,9 @@ export function opencode(provider: MockProvider | undefined): Harness {
         await set("default");
         if (!provider) return "ok: set and the next turn ran (real route: effect read from the reply only)";
         printModeTools("plan", request?.tools);
-        await modeTurnTools(p, ctx, provider, "default restored");
+        const restored = await modeTurnTools(p, ctx, provider, "default restored");
         if (!request) return "the next turn never reached the provider";
+        if (ctx.openCode243) return planToolsVerdict(first, request.tools, restored);
         // The plan agent denies edit and bash, so the model is offered neither.
         const offered = request.tools.filter((t) => /^(bash|edit|write)$/.test(t));
         return offered.length === 0 ? `ok: the next turn offered no edit, write or bash (${request.tools.length} tools)` : `the next turn still offered ${offered.join(", ")}`;
@@ -255,12 +256,33 @@ function printModeTools(label: string, tools: readonly string[] | undefined): vo
 }
 
 /** A turn in the seat's current mode, and the tool names its request offered. */
-async function modeTurnTools(p: SeatProbe, ctx: RunCtx, provider: MockProvider, label: string): Promise<void> {
+async function modeTurnTools(p: SeatProbe, ctx: RunCtx, provider: MockProvider, label: string): Promise<readonly string[] | undefined> {
   const t = `MODE-${Date.now().toString(36)}`;
   await p.mesh.agentCall(p.seat, "turn", { text: say("Reply with the token.", `ECHO:${t}`) });
   const request = await waitFor(() => provider.requests().find((q) => q.last.includes(t)), ctx.turnMs);
   await waitIdle(p, ctx.turnMs);
   printModeTools(label, request?.tools);
+  return request?.tools;
+}
+
+/** The tools OpenCode 2.4.3 offers in the default mode and withholds in plan mode: its shell tool and
+ *  its patch tool, the only edit tool it names. Measured on 2.4.3 with the scripted provider: the default
+ *  turn offered 11 tools, the plan turn 9 without these two, and the restored default the same 11. It
+ *  has no tool named `bash`, `edit` or `write`, so the filter this replaces matched nothing. */
+const PLAN_WITHHELD = ["shell", "patch"];
+
+/** The default turn must offer both tools, the plan turn neither, and the restored default both again;
+ *  the plan turn must also lose only those two. Names the failing step, never passes on a missing turn. */
+function planToolsVerdict(first: readonly string[] | undefined, plan: readonly string[], restored: readonly string[] | undefined): string {
+  if (!first || !restored) return `a default turn never reached the provider (default ${first ? "seen" : "not seen"}, restored ${restored ? "seen" : "not seen"})`;
+  const missing = (tools: readonly string[]) => PLAN_WITHHELD.filter((name) => !tools.includes(name));
+  if (missing(first).length) return `the default turn did not offer ${missing(first).join(", ")}, so the plan check has no positive control (offered ${first.join(", ")})`;
+  const kept = PLAN_WITHHELD.filter((name) => plan.includes(name));
+  if (kept.length) return `the plan turn still offered ${kept.join(", ")}`;
+  const lost = first.filter((name) => !plan.includes(name));
+  if (lost.length !== PLAN_WITHHELD.length || PLAN_WITHHELD.some((name) => !lost.includes(name))) return `the plan turn lost ${lost.join(", ")}, not exactly ${PLAN_WITHHELD.join(", ")}`;
+  if (missing(restored).length) return `the restored default turn did not offer ${missing(restored).join(", ")} again`;
+  return `ok: the default turn offered ${PLAN_WITHHELD.join(" and ")}, the plan turn withheld exactly those, and the restored default offered them again (${first.length}, ${plan.length}, ${restored.length} tools)`;
 }
 
 function opencodeNativeFixtures(cwd: string): void {
