@@ -51,7 +51,19 @@
  *      check with changed no, and fetches and installs nothing;
  *  W34 control: with automatic installs off, a plain install refuses opted-out before any selection read, even when that read
  *      would fail;
- *  W35 control: a check of a held package records newer-available at check and fetches nothing; a check never refuses as held.
+ *  W35 control: a check of a held package records newer-available at check and fetches nothing; a check never refuses as held;
+ * Pointer observations (v8 sections 2, 4 and 5), producer side only. They choose no pointer semantics, deletion rule or recovery.
+ * "P" is a genuine prior run: a plain install the worker ran to `ended installed` in the same container, whose two pointer files are
+ * then seeded naming P, in v8 section 2's shape. Each cell reads its counters before it judges, and prints them.
+ *  W36 RED: an install stopped inside the install command (the existing W9 stop) leaves last-install.json naming this run and no
+ *      last-installed.json, with the install command reached once and the run at running/install/maybe. No write order is claimed;
+ *  W37 RED: the same with P recorded: last-install.json names this run and last-installed.json is byte for byte as before;
+ *  W38-W47 control: a run that ends without a verified install creates or changes no pointer: opted-out, held, failed before
+ *      install (network), a check that finds a newer version, and an up-to-date run, each once with no history and once with P
+ *      recorded. Each requires its own terminal outcome at check with changed no, and no download or install;
+ *  W48 RED: under pressure (P plus 40 ended runs started after it, then a check) at least one eligible run is pruned. This is the
+ *      independent control: a worker that prunes nothing is not counted as keeping anything;
+ *  W49 the files the pointers name (P) and the current run survive that pressure. NOT REACHED when W48's pressure pruned nothing.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -82,7 +94,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 39;
+const EXPECTED_CELLS = 53;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -259,7 +271,52 @@ const names = {
   w33: "a selection answer for cotal with no state ends failed metadata at check: nothing fetched or installed, not held",
   w34: "with automatic installs off, a plain install refuses opted-out even when the selection read would fail",
   w35: "a check of a held package records newer-available at check and fetches nothing",
+  w36: "an install stopped in the install command leaves last-install naming it and no last-installed",
+  w37: "an install stopped in the install command after P leaves last-install naming it and last-installed unchanged",
+  w38: "an opted-out refusal with no history creates no pointer",
+  w39: "an opted-out refusal after P changes no pointer",
+  w40: "a held refusal with no history creates no pointer",
+  w41: "a held refusal after P changes no pointer",
+  w42: "a network failure before install with no history creates no pointer",
+  w43: "a network failure before install after P changes no pointer",
+  w44: "a check finding a newer version with no history creates no pointer",
+  w45: "a check finding a newer version after P changes no pointer",
+  w46: "an up-to-date run with no history creates no pointer",
+  w47: "an up-to-date run after P changes no pointer",
+  w48: "under pressure from 40 newer ended runs, at least one eligible run is pruned",
+  w49: "under that pressure, the run the pointers name and the current run survive",
 };
+
+const POINTERS = ["last-install.json", "last-installed.json"] as const;
+/** A file's exact text, or undefined when it cannot be read (absent included). */
+const raw = (box: Box, path: string): string | undefined => {
+  const read = docker(["exec", box.id, "cat", path]);
+  return read.status === 0 ? read.stdout : undefined;
+};
+const eventsNow = (box: Box): readonly string[] => docker(["exec", box.id, "cat", "/run/standin.events"]).stdout.split("\n").filter(event => event !== "");
+const pointerNames = (p: Record<string, unknown> | undefined, id: string): boolean =>
+  p?.kind === "cotal-linux-package-update-pointer" && p.schema === 1 && p.run === id;
+/**
+ * P: a genuine prior run the worker itself ends installed (0.206.0 to 0.207.0), then both pointers seeded naming it in v8 section 2's
+ * shape. Undefined when the install did not end verified.
+ */
+function provenP(box: Box): string | undefined {
+  const id = runId();
+  const r = work(box, "install", id);
+  if (r.status !== 0 || count(r.events, "install") !== 1 || !ended(runFile(box, id), "installed", null, "install", "yes")) return undefined;
+  const text = `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id}"}`;
+  const seeded = shell(box, POINTERS.map(file => `printf '%s\\n' '${text}' > ${STATE}/${file}`).join(" && "));
+  return seeded.status === 0 ? id : undefined;
+}
+/** One cell in its own container, with the reason it was not reached when it was not. */
+function inBoxWhy(name: string, body: (box: Box) => boolean | string, format: "deb" | "rpm" = "deb"): void {
+  const box = prepare(format);
+  if (!box) { notReached(name, "the container could not be prepared"); return; }
+  const result = body(box);
+  if (typeof result === "string") notReached(name, result);
+  else cell(name, result);
+}
+const NO_P = "the prior verified install P could not be set up, so there is no history to keep";
 
 /** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
 function inBox(name: string, body: (box: Box) => boolean | "unreached", format: "deb" | "rpm" = "deb"): void {
@@ -545,6 +602,86 @@ try {
     if (r.status === null) return "unreached";
     return installedOnce(box, id, r) && shell(box, `test -e ${STATE}/automatic-off`).status === 0;
   });
+  for (const [name, history, label] of [[names.w36, "fresh", "stopped_install_fresh"], [names.w37, "seeded", "stopped_install_after_p"]] as const) {
+    inBoxWhy(name, box => {
+      const p = history === "seeded" ? provenP(box) : undefined;
+      if (history === "seeded" && !p) return NO_P;
+      const installedBefore = raw(box, `${STATE}/last-installed.json`);
+      const pFileBefore = p ? raw(box, `${STATE}/runs/${p}.json`) : undefined;
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_KILL_WORKER: "1", ...(p ? { STANDIN_CANDIDATE: "0.208.0" } : {}) });
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const file = runFile(box, id);
+      const atInstall = file?.state === "running" && file.stage === "install" && file.changed === "maybe" && file.outcome === null;
+      const lastInstall = pointerNames(json(box, `${STATE}/last-install.json`), id);
+      const installedAfter = raw(box, `${STATE}/last-installed.json`);
+      const lastInstalledOk = p ? installedAfter !== undefined && installedAfter === installedBefore : installedAfter === undefined;
+      const pFileKept = p ? raw(box, `${STATE}/runs/${p}.json`) === pFileBefore : true;
+      console.log(`  COUNT ${label} exit=${r.status ?? "none"} downloads=${downloads} installs=${installs} at_install_maybe=${atInstall ? 1 : 0} last_install_names_run=${lastInstall ? 1 : 0} last_installed_${p ? "unchanged" : "absent"}=${lastInstalledOk ? 1 : 0} p_file_unchanged=${pFileKept ? 1 : 0}`);
+      return installs === 1 && downloads === 1 && atInstall && lastInstall && lastInstalledOk && pFileKept;
+    });
+  }
+
+  const noAdvance = (name: string, label: string, seeded: boolean, mode: string, env: Readonly<Record<string, string>>, outcome: string,
+    code: string | null, before?: (box: Box) => void): void => {
+    inBoxWhy(name, box => {
+      const p = seeded ? provenP(box) : undefined;
+      if (seeded && !p) return NO_P;
+      before?.(box);
+      const pointersBefore = POINTERS.map(file => raw(box, `${STATE}/${file}`));
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, mode, id, env);
+      if (r.status === null) return "the worker run did not end";
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const pointersAfter = POINTERS.map(file => raw(box, `${STATE}/${file}`));
+      const pointersOk = seeded
+        ? pointersAfter.every((text, i) => text !== undefined && text === pointersBefore[i])
+        : pointersAfter.every(text => text === undefined);
+      const terminal = ended(runFile(box, id), outcome, code, "check", "no");
+      console.log(`  COUNT ${label} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} pointers_${seeded ? "unchanged" : "absent"}=${pointersOk ? 1 : 0}`);
+      return terminal && installs === 0 && downloads === 0 && pointersOk;
+    });
+  };
+  const off = (box: Box) => { shell(box, `touch ${STATE}/automatic-off`); };
+  const newer = { STANDIN_CANDIDATE: "0.208.0" };
+  noAdvance(names.w38, "opted_out_fresh", false, "install", {}, "refused", "opted-out", off);
+  noAdvance(names.w39, "opted_out_after_p", true, "install", newer, "refused", "opted-out", off);
+  noAdvance(names.w40, "held_fresh", false, "install", STANDIN_HOLD("cotal"), "refused", "held");
+  noAdvance(names.w41, "held_after_p", true, "install", { ...newer, ...STANDIN_HOLD("cotal") }, "refused", "held");
+  noAdvance(names.w42, "network_fresh", false, "install", { STANDIN_UPDATE_EXIT: "100" }, "failed", "network");
+  noAdvance(names.w43, "network_after_p", true, "install", { ...newer, STANDIN_UPDATE_EXIT: "100" }, "failed", "network");
+  noAdvance(names.w44, "check_newer_fresh", false, "check", {}, "newer-available", null);
+  noAdvance(names.w45, "check_newer_after_p", true, "check", newer, "newer-available", null);
+  noAdvance(names.w46, "up_to_date_fresh", false, "install", { STANDIN_CANDIDATE: "0.206.0" }, "none", null);
+  noAdvance(names.w47, "up_to_date_after_p", true, "install", {}, "none", null);
+
+  {
+    const box = prepare("deb");
+    const p = box ? provenP(box) : undefined;
+    const pStarted = box && p ? runFile(box, p)?.started : undefined;
+    if (!box) { notReached(names.w48, "the container could not be prepared"); notReached(names.w49, "the container could not be prepared"); }
+    else if (!p || typeof pStarted !== "number") { notReached(names.w48, NO_P); notReached(names.w49, NO_P); }
+    else {
+      const seed = shell(box, `for i in $(seq 1 40); do id=$(printf 'f%031x' "$i"); s=$((${pStarted} + i)); printf '{"kind":"cotal-linux-package-update-run","schema":1,"run":"%s","mode":"check","started":%d,"state":"ended","stage":"check","outcome":"none","code":null,"changed":"no","installedBefore":"0.207.0","candidate":"0.207.0","installedAfter":"0.207.0","resolvedBy":null,"ended":%d}\\n' "$id" "$s" "$s" > ${STATE}/runs/$id.json; done`);
+      const pFile = raw(box, `${STATE}/runs/${p}.json`);
+      const id = runId();
+      const r = seed.status === 0 ? work(box, "check", id) : undefined;
+      if (!r || r.status === null) { notReached(names.w48, "the history could not be seeded or the check did not end"); notReached(names.w49, "the check did not end"); }
+      else {
+        const seedsLeft = Number(shell(box, `n=0; for i in $(seq 1 40); do [ -e ${STATE}/runs/$(printf 'f%031x' "$i").json ] && n=$((n + 1)); done; echo $n`).stdout.trim() || "0");
+        const pSurvived = pFile !== undefined && raw(box, `${STATE}/runs/${p}.json`) === pFile;
+        const currentSurvived = runFile(box, id) !== undefined;
+        console.log(`  COUNT retention_pointers seeded=40 seeds_left=${seedsLeft} pointer_named_survived=${pSurvived ? 1 : 0} current_survived=${currentSurvived ? 1 : 0}`);
+        cell(names.w48, seedsLeft < 40);
+        if (seedsLeft >= 40) notReached(names.w49, "no eligible run was pruned, so survival proves nothing about what is always kept");
+        else cell(names.w49, pSurvived && currentSurvived);
+      }
+    }
+  }
 } catch {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");
