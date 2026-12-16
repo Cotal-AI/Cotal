@@ -1,5 +1,47 @@
 # @cotal-ai/auth
 
+## 0.207.0
+
+### Minor Changes
+
+- 3ebb9b0: ledgerAuthorizeConnect and ledgerAclResolver in @cotal-ai/auth take a link reader as a required second argument and return promises, so callers await them, and the auth callout accepts an optional link reader that admits a linked agent's bearer only while its link holds.
+  
+  The reader reads the link from the space's authority store on every check, at the connect and again at the mint. A callout with no reader refuses every bearer that carries a permanent agent ID, as before. A link that cannot be read is refused, and the callout's reply to the broker then says only "agent link could not be read". `NO_AGENT_LINKS` is a reader for a composition with no permanent agent links.
+- 97c112d: A Manager-started agent can now add, set and remove one channel's display labels with its own credential under an existing `tags` grant, when every start in its chain is an issued spawn that traces back to a person's own signed-in session and each link holds `tags` and covers that channel. This widens who may edit under a grant that already exists: until now only a person's own signed-in session could.
+  
+  Started agents still cannot list display labels, and connected chats still cannot use these commands. Every other agent gets the same refusal as before.
+
+### Patch Changes
+
+- 85792b6: A connect that is refused because its actor grant could not be read answers "actor grant could not be read". The auth callout's own log line keeps the cause.
+- bdb42dd: A hosted run cancel that the issuing host refuses before it does anything reaches the caller as permission-denied with nothing executed.
+  
+  The refusal names no cause, so an unknown run and an unauthorized caller read the same.
+- ba24fcd: Periodic sign-in cleanup skips expired service receipts it has already checked. It keeps the receipts and checks live and newly written evidence on each walk.
+- 13b2d8f: A hosted workflow run is resumed by the caller that started it. A resume from another caller is refused with the words `run <id> was started by another caller. Resume it from the caller that started it, or start the run again.` A Manager that restarts leaves a run started with `--local` to its starter, who resumes it from a terminal with `cotal run resume <run> --local`. For a signed in user or an agent, the same caller means the same actor and the same lifecycle. For the operator of a static mesh, it means the same actor, because each operator command gets a new lifecycle.
+- Updated dependencies [f13a693]
+- Updated dependencies [54b1997]
+- Updated dependencies [5cd8aaf]
+- Updated dependencies [468a21c]
+- Updated dependencies [bcab779]
+- Updated dependencies [8f40ec2]
+- Updated dependencies [4d562ac]
+- Updated dependencies [7203267]
+- Updated dependencies [2eb83f3]
+- Updated dependencies [2e29a61]
+- Updated dependencies [d3239b7]
+- Updated dependencies [4545803]
+- Updated dependencies [0fd8187]
+- Updated dependencies [c41bdc4]
+- Updated dependencies [2f0ad18]
+- Updated dependencies [462f37c]
+- Updated dependencies [bb13bb7]
+- Updated dependencies [abfc6d7]
+- Updated dependencies [bd30212]
+  - @cotal-ai/core@0.207.0
+  - @cotal-ai/workspace@0.207.0
+  - @cotal-ai/lang@0.207.0
+
 ## 0.206.0
 
 ### Minor Changes
