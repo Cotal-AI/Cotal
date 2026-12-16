@@ -59,6 +59,7 @@ import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } fr
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { clearOpencode2Launch, opencode2Launch, pinnedModelRef, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js";
+import { createPersonal, personalModeOn } from "./personal2.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -80,6 +81,7 @@ interface SeatHandle {
 const guard = globalThis as {
   __cotalOpencodeSetup?: SetupState;
   __cotalOpencodeReload?: ReturnType<typeof setTimeout>;
+  __cotalOpencodePersonal?: { personal: ReturnType<typeof createPersonal>; holders: number };
 };
 
 /** 2.x model check: `GET /api/model` lists the configured model directly (no `/provider.all`
@@ -138,7 +140,8 @@ function exitUnlessOpenCodeSetsUp(message: string): void {
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
-  if (!hasIdentity()) return; // no COTAL_* env — a plain `opencode`, stay inert (same rule as 1.x)
+  // A plain `opencode` stays inert unless the person's config turned on personal chats.
+  if (!hasIdentity()) return personalModeOn(ctx.options) ? setupPersonalOnce(ctx) : undefined;
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? previous.adopt?.(ctx) : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
@@ -178,6 +181,24 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
     }
     throw error;
   }
+}
+
+/** One personal host per server process. OpenCode sets the plugin up once per location, so each
+ *  location's context registers the tools, and the host stops only when the last location unloads. */
+async function setupPersonalOnce(ctx: OpenCode2Context): Promise<() => Promise<void>> {
+  if (typeof ctx.session.get !== "function" || typeof ctx.session.prompt !== "function" || typeof ctx.session.context !== "function")
+    throw new Error("Cotal personal chats need OpenCode's plugin session API (get, prompt, context); update OpenCode");
+  const shared = guard.__cotalOpencodePersonal ??= { personal: createPersonal(ctx as Parameters<typeof createPersonal>[0], { env: process.env }), holders: 0 };
+  await shared.personal.register(ctx);
+  shared.holders++;
+  let left = false;
+  return async () => {
+    if (left) return;
+    left = true;
+    if (--shared.holders > 0) return;
+    if (guard.__cotalOpencodePersonal === shared) delete guard.__cotalOpencodePersonal;
+    await shared.personal.stop();
+  };
 }
 
 /** OpenCode answers a reply to an ask it does not hold with a 404, or for a form already

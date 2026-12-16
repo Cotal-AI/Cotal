@@ -19,6 +19,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { createInterface } from "node:readline";
+import type { CodexThreadFacts } from "@cotal-ai/connector-core";
 import { findRollout } from "./agui-rollout.js";
 
 const RPC_MS = 15_000;
@@ -27,12 +28,7 @@ const LIST_PAGE = 100;
 const META_BYTES = 256 * 1024;
 
 /** What Codex records about the thread a call came from. */
-export interface CodexThreadFacts {
-  id: string;
-  /** The thread's rollout file, or undefined for a thread Codex does not persist. */
-  path?: string;
-  cwd: string;
-}
+export type { CodexThreadFacts } from "@cotal-ai/connector-core";
 
 interface Queued { id: string; clientUserMessageId: string }
 

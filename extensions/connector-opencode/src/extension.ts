@@ -125,6 +125,7 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
 export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
+  setup: { kind: "connector-setup", name: "opencode" },
   supportsFreshStart: true,
   // Exact-session sleep continuation: the plugin reopens the recorded session
   // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
