@@ -135,12 +135,14 @@ install_deb() {
   [[ ${#files[@]} == 1 && $(dpkg-deb -f "${files[0]}" Package) == cotal && $(dpkg-deb -f "${files[0]}" Version) == "$target" ]] || fail metadata
   [[ -z $(dpkg-deb -f "${files[0]}" Replaces Breaks Conflicts) ]] || fail metadata
   at_stage verify
-  # Check the package against the installed dependencies, without allowing the resolver to change them.
-  failure=install
+  # Check the package against the installed dependencies, without allowing the resolver to change them. A simulation changes
+  # nothing, so its failure is the update's requirements, recorded before the install stage.
+  failure=metadata
   run timeout -k 15 120 apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends install "./${files[0]}"
-  awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail install
+  awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail metadata
   before_install
   at_stage install maybe
+  failure=install
   run timeout -k 30 600 dpkg --refuse-downgrade --install "${files[0]}"
   [[ $(installed_version) == "$target" ]] || fail install
 }
@@ -157,10 +159,12 @@ install_rpm() {
   rpmkeys --dbpath "$work/keys" --import "$key" || fail signature
   rpmkeys --dbpath "$work/keys" --define '_pkgverify_level signature' --checksig "${files[0]}" || fail signature
   # The private keyring above authenticates the staged file. Do not import into the system RPM keyring.
-  failure=install
+  # The test transaction changes nothing, so its failure is the update's requirements, recorded before the install stage.
+  failure=metadata
   run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
   before_install
   at_stage install maybe
+  failure=install
   run timeout -k 30 600 rpm --nosignature -F "${files[0]}"
   [[ $(installed_version) == "$target" ]] || fail install
 }
