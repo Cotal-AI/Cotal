@@ -38,14 +38,14 @@ const key = (p: typeof person | typeof other) => JSON.stringify(p.id);
 const uuid = (stamp = 1000, count = 0) => `${stamp.toString(16).padStart(12, "0").replace(/^(........)/, "$1-")}-7000-8000-${count.toString(16).padStart(12, "0")}`;
 const args = (overrides: Record<string, unknown> = {}) => ({ form: "submit", operationId: uuid(), channel: "build", tag: "team:eng", expectedRevision: policyView.revision, ...overrides });
 const replies = {
-  D: ["permission-denied", "operation result not available"], F: ["not-found", "policy target not found"],
+  D: ["permission-denied", "operation result not available; nothing stored"], F: ["not-found", "policy target not found"],
   U: ["unavailable", "operation result not available"], I: ["bad-request", "invalid policy operation ID"],
   V: ["unavailable", "policy operation service unavailable"], T: ["expired", "policy operation ID expired"],
   M: ["bad-request", "invalid channel tag request"], P: ["permission-denied", "write not authorized; nothing stored"],
   G: ["bad-request", "invalid channel name or tag; nothing stored"], L: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
 } as const;
-const refusedClauses: Partial<Record<keyof typeof replies, string>> = { P: "15.2", G: "15.1", L: "15.1" };
+const refusedClauses: Partial<Record<keyof typeof replies, string>> = { D: "15.2", P: "15.2", G: "15.1", L: "15.1" };
 type Expected = keyof typeof replies | "silent" | "registered";
 function expectedReply(transportId: string, expected: keyof typeof replies) {
   const [code, message] = replies[expected];
