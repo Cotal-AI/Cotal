@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { actorKey, tagFactKey, type ProvedTagDomain, type TagFact } from "./channel-tag-effect-domain.js";
 import { matchesRuleTags, matchesTagSubject, trustsTagOwner, withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
+import type { AssignmentRecord } from "./channel-tag-policy.js";
 import type { PersonId } from "./channel-tag-store.js";
 
-export type EffectAssignment = { object: { kind: "channel" | "agent"; id: string }; owner: PersonId;
+export type EffectAssignment = { object: AssignmentRecord["object"]; owner: PersonId;
   tag: string; writer: TagActor };
 export type EffectGrant = { id: string; fact: TagFact; requires: readonly TagFact[]; baseline: boolean };
 export const assignmentSource = (row: EffectAssignment) => JSON.stringify([row.object.kind, row.object.id, row.tag, row.owner]);

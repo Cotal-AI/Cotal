@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
+import { endpointToken } from "@cotal-ai/core";
 import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
-import { isAgentId, isPersonId, nonempty, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
+import { isAgentId, isPersonId, nonempty, recordedTagActor, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
 import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-tag-terminal.js";
 import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
@@ -147,7 +148,9 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
   return store;
 }
 
-export type AssignmentRecord = { object: { kind: "channel" | "agent"; id: string }; owner: PersonId; tag: string; record: string };
+type AssignmentObject = { kind: "channel"; id: string } | { kind: "agent"; id: string } | { kind: "person"; id: string }
+  | { kind: "endpoint"; id: readonly [string, string] };
+export type AssignmentRecord = { object: AssignmentObject; owner: PersonId; tag: string; record: string };
 type RuleRecord = { id: string; record: string };
 
 export function rowObject(record: unknown): Record<string, unknown> | undefined {
@@ -158,15 +161,24 @@ export function rowObject(record: unknown): Record<string, unknown> | undefined 
   } catch { return undefined; }
 }
 
+function isAssignmentObjectId(kind: unknown, id: unknown): boolean {
+  if (kind === "channel") return isChannelTagName(id);
+  if (kind === "agent") return isAgentId(id);
+  if (kind === "person") return isPersonId(id);
+  if (kind !== "endpoint" || !Array.isArray(id) || id.length !== 2 || typeof id[0] !== "string" || !isPersonId(id[1])) return false;
+  try { endpointToken(id[0]); return true; }
+  catch { return false; }
+}
+
 function assignmentKey(row: unknown): string | undefined {
   if (!object(row) || !object(row.object) || !isPersonId(row.owner)) return undefined;
   const { kind, id } = row.object;
-  if ((kind === "channel" ? !isChannelTagName(id) : kind !== "agent" || !isAgentId(id)) || !isChannelTagValue(row.tag)) return undefined;
+  if (!isAssignmentObjectId(kind, id) || !isChannelTagValue(row.tag)) return undefined;
   const record = rowObject(row.record);
-  if (record?.v !== 1 || !object(record.object) || record.object.kind !== kind || record.object.id !== id || record.tag !== row.tag
-    || typeof record.addedAt !== "number" || !Number.isSafeInteger(record.addedAt) || record.addedAt < 0 || !object(record.addedBy)
-    || (record.addedBy.kind === "person" ? !isPersonId(record.addedBy.id) || !isDeepStrictEqual(record.addedBy.id, row.owner)
-      : record.addedBy.kind !== "agent" || !isAgentId(record.addedBy.id))
+  const actor = recordedTagActor(record?.addedBy);
+  if (record?.v !== 1 || !object(record.object) || record.object.kind !== kind || !isDeepStrictEqual(record.object.id, id) || record.tag !== row.tag
+    || typeof record.addedAt !== "number" || !Number.isSafeInteger(record.addedAt) || record.addedAt < 0 || !actor
+    || (actor.kind === "person" && !isDeepStrictEqual(actor.id, row.owner))
     || (record.writerOwner !== undefined && JSON.stringify(record.writerOwner) !== JSON.stringify(row.owner))) return undefined;
   return JSON.stringify([kind, id, row.tag, row.owner]);
 }

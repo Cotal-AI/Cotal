@@ -5,7 +5,7 @@ import type { TagActor } from "./channel-tag-match.js";
 import { readConcreteTagPermissions, type TagAcceptedBlock } from "./channel-tag-paths.js";
 import type { AssignmentRecord } from "./channel-tag-policy.js";
 import type { TagControl } from "./channel-tag-staging.js";
-import type { PersonId, Registration, RegistrationHead } from "./channel-tag-store.js";
+import { recordedTagActor, type PersonId, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, type StoredTagTerminal } from "./channel-tag-terminal.js";
 import { prepareTagWrite, proposeTagMutation } from "./tag-store-proposal.js";
 import { closedFields, positiveInteger, type TagAssignment, type VerifiedRetiredTagWriter,
@@ -53,16 +53,17 @@ export function proposeTagSave(head: RegistrationHead, row: Registration, at: nu
   if (proposal.status !== "stored" || !proposal.assignment || proposal.change.entries.length !== 1) return undefined;
   const savedRevision = String(BigInt(policy.revision) + 1n);
   const assignment = { object, owner, tag, record: JSON.stringify({ v: 1, object, tag,
-    writerOwner: owner, addedBy: actor, addedAt: proposal.assignment.addedAt }) };
+    writerOwner: owner, addedBy: proposal.assignment.addedBy, addedAt: proposal.assignment.addedAt }) };
   const audit = { v: 1 as const, seq: proposal.auditSeq, op: "write" as const, writer: actor, at, before, after: assignment };
   return { savedRevision, assignment, audit };
 }
 
 function readDonorAssignment(item: AssignmentRecord, owner: PersonId): TagAssignment | undefined {
-  const raw = JSON.parse(item.record) as { v: 1; addedBy: TagActor; addedAt: number; writerOwner?: PersonId };
-  if (raw.v !== 1 || !Number.isSafeInteger(raw.addedAt) || raw.addedAt < 0 || !raw.addedBy
+  const raw = JSON.parse(item.record) as { v: 1; addedBy: unknown; addedAt: number; writerOwner?: PersonId };
+  const actor = recordedTagActor(raw.addedBy);
+  if (raw.v !== 1 || !Number.isSafeInteger(raw.addedAt) || raw.addedAt < 0 || !actor
     || raw.writerOwner !== undefined && !isDeepStrictEqual(owner, raw.writerOwner) || item.object.kind !== "channel") return undefined;
-  const addedBy = raw.addedBy.kind === "agent" ? { kind: "agent" as const, agentUid: raw.addedBy.id } : raw.addedBy;
+  const addedBy = actor.kind === "agent" ? { kind: "agent" as const, agentUid: actor.id } : actor;
   return { v: 1, object: { kind: "channel", id: item.object.id }, tag: item.tag, addedBy, addedAt: raw.addedAt, writerOwner: owner };
 }
 
@@ -79,7 +80,7 @@ export function tagSaveHead(previous: RegistrationHead, key: string, terminal: S
 export function validTagSave(previous: RegistrationHead, next: RegistrationHead, key: string, terminal: StoredTagTerminal) {
   const original = previous.registrations[key]!;
   const before = terminal.audit?.before;
-  const oldActor = before && (JSON.parse(before.record) as { addedBy?: TagActor }).addedBy;
+  const oldActor = before && recordedTagActor((JSON.parse(before.record) as { addedBy?: unknown }).addedBy);
   const proposal = proposeTagSave(previous, original, terminal.at, oldActor && oldActor.kind === "agent" ? oldActor.id : undefined);
   return !!proposal && isDeepStrictEqual(terminal.audit, proposal.audit) && isDeepStrictEqual(terminal.assignment, proposal.assignment)
     && terminal.savedRevision === proposal.savedRevision && validWork(terminal.work, terminal.at)

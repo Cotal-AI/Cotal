@@ -5,7 +5,7 @@ import type { TagGate6Authority, TagPrerequisiteGenerations } from "./channel-ta
 import { checkTagGuarantees, type TagGuaranteeProof } from "./channel-tag-guarantee.js";
 import { consultsChannelTag, readTagRule, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
-import { type PersonId, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
+import { recordedTagActor, type PersonId, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, type ChannelTagTerminal, type RuleIdentity } from "./channel-tag-terminal.js";
 
 type Fact = boolean | null;
@@ -52,9 +52,10 @@ function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, 
   let sameOwner: TagActor | undefined;
   for (const row of rows) {
     if (row.object.kind !== "channel" || row.object.id !== cut.channel || row.tag !== cut.tag) continue;
-    const recorded = JSON.parse(row.record) as { writerOwner?: PersonId; addedBy: TagActor };
-    if (recorded.writerOwner === undefined && evidence.historicalOwner(row, cut) !== true) return "unknown";
-    if (isDeepStrictEqual(row.owner, owner)) sameOwner = recorded.addedBy;
+    const recorded = JSON.parse(row.record) as { writerOwner?: PersonId; addedBy: unknown };
+    const actor = recordedTagActor(recorded.addedBy);
+    if (!actor || (recorded.writerOwner === undefined && evidence.historicalOwner(row, cut) !== true)) return "unknown";
+    if (isDeepStrictEqual(row.owner, owner)) sameOwner = actor;
   }
   if (!sameOwner) return "new";
   if (sameOwner.kind === "person") return "unchanged";
@@ -65,14 +66,15 @@ function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, 
 function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: ChannelTagDecisionEvidence, owner: PersonId, ceiling: string,
   actualEdit: boolean,
 ) {
-  let complete = policy.rules !== null && evidence.ruleInventory(cut) === true;
+  let inventory = policy.rules !== null && evidence.ruleInventory(cut) === true;
+  let complete = inventory;
   let blocker: RuleIdentity | undefined;
   let hidden = false, undecided = false;
   let consultingRead = false;
   const parsed: TagRule[] = [];
   for (const row of policy.rules ?? []) {
     const rule = readTagRule(row.id, row.record);
-    if (!rule) { complete = false; continue; }
+    if (!rule) { inventory = false; complete = false; continue; }
     parsed.push(rule);
     if (!consultsChannelTag(rule, cut.channel, cut.tag, owner)) continue;
     if (rule.action === "read") consultingRead = true;
@@ -87,7 +89,7 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
     else if (readable !== true) undecided = true;
     else if (!blocker || rule.id < blocker.id) blocker = { id: rule.id, incarnation: rule.incarnation };
   }
-  return { blocker, unseenBlocker: !blocker && hidden && !undecided, complete, consultingRead, parsed };
+  return { blocker, unseenBlocker: inventory && !blocker && hidden && !undecided, complete, consultingRead, parsed };
 }
 
 export function isFrozenRulePresent(policy: ChannelTagPolicy, identity: RuleIdentity): boolean {

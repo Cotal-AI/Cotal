@@ -4,9 +4,9 @@ import { closeTagProfiles } from "./channel-tag-profiles.js";
 import { compareTagSupport, type TagClassification } from "./channel-tag-support.js";
 import { assignmentSource, tagFixedPoint, type EffectAssignment, type EffectGrant, type EffectRule } from "./channel-tag-fixed-point.js";
 import type { ChannelTagDecisionEvidence, DecisionCut } from "./channel-tag-gates.js";
-import { isTagActor, withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
+import { withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
-import { isPersonId, nonempty, type PersonId } from "./channel-tag-store.js";
+import { isPersonId, nonempty, recordedTagActor, type PersonId } from "./channel-tag-store.js";
 import { provedTagWorld } from "./channel-tag-world.js";
 
 type Overlay = {
@@ -42,12 +42,14 @@ function readEffectAssignments(policy: ChannelTagPolicy, domain: ProvedTagDomain
   const rows: EffectAssignment[] = [];
   for (const row of policy.assignments) {
     const record = rowObject(row.record)!;
-    if (!isTagActor(record.addedBy) || (record.writerOwner === undefined && evidence.historicalOwner(row, cut) !== true)) return undefined;
-    const writer = domain.principals.get(actorKey(record.addedBy));
+    const actor = recordedTagActor(record.addedBy);
+    if (!actor || (record.writerOwner === undefined && evidence.historicalOwner(row, cut) !== true)) return undefined;
+    const writer = domain.principals.get(actorKey(actor));
     if (!writer || !isDeepStrictEqual(writer.owner, row.owner)) return undefined;
-    if (row.object.kind === "channel" ? !domain.channels.includes(row.object.id)
-      : !domain.principals.has(actorKey({ kind: "agent", id: row.object.id }))) return undefined;
-    rows.push({ object: row.object, owner: row.owner, tag: row.tag, writer: record.addedBy });
+    const { object } = row;
+    if (object.kind === "channel" ? !domain.channels.includes(object.id)
+      : object.kind === "agent" && !domain.principals.has(actorKey({ kind: "agent", id: object.id }))) return undefined;
+    rows.push({ object, owner: row.owner, tag: row.tag, writer: actor });
   }
   return rows;
 }

@@ -7,7 +7,7 @@ import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPo
 import { buildTagSaveWork } from "./channel-tag-save-work.js";
 import { proposeTagSave } from "./channel-tag-save-records.js";
 import { acquireTagControls, inspectTagControls, revalidateTagPaths, tagControls } from "./channel-tag-staging.js";
-import { isAgentId, isPersonId, liveFloor, nonempty, recoverChannelTagEntries, terminalRefusal,
+import { isAgentId, isPersonId, liveFloor, nonempty, recordedTagActor, recoverChannelTagEntries, terminalRefusal,
   type AbandonedAppend, type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal, type StoredTagTerminal } from "./channel-tag-terminal.js";
 
@@ -199,8 +199,8 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   if (assurance.kind === "stop") return appendTerminal(store, final, original.key, { ...projected, ...assurance }, retireOwned);
   if (commit) {
     const before = ready.analysis.overlay.before;
-    const addedBy = before && rowObject(before.record)?.addedBy as { kind?: string; id?: unknown } | null;
-    const retired = addedBy?.kind === "agent" && isAgentId(addedBy.id) && addedBy.id !== final.row.writer?.id
+    const addedBy = before && recordedTagActor(rowObject(before.record)?.addedBy);
+    const retired = addedBy?.kind === "agent" && addedBy.id !== final.row.writer?.id
       && evidence.retirement(addedBy.id, finalCut) === true ? addedBy.id : undefined;
     const proposal = proposeTagSave(final.snapshot.head, final.row, final.at, retired);
     const work = buildTagSaveWork(ready.analysis, controls, assurance, guarantee);

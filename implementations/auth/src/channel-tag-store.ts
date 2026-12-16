@@ -2,6 +2,7 @@ import { JetStreamApiError, type JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { isCasLoss, isDerivedOwner, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
+import type { TagActor } from "./channel-tag-match.js";
 import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
 export type PersonId = string;
@@ -66,6 +67,14 @@ export function isPersonId(value: unknown): value is PersonId {
 export function isAgentId(value: unknown): value is string {
   try { parseAgentUid(value); return true; }
   catch { return false; }
+}
+
+/** The actor a stored assignment names. The tag store spells an agent `agentUid`; rows the channel path wrote spell it `id`. */
+export function recordedTagActor(value: unknown): TagActor | undefined {
+  if (!object(value) || Object.keys(value).length !== 2) return undefined;
+  if (value.kind === "person") return isPersonId(value.id) ? { kind: "person", id: value.id } : undefined;
+  const id = value.kind === "agent" ? value.id ?? value.agentUid : undefined;
+  return isAgentId(id) ? { kind: "agent", id } : undefined;
 }
 
 export function isLifecycle(value: unknown): value is string {
