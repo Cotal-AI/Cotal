@@ -54,6 +54,16 @@ function missingObject(object: TagObjectKey, world: TagWorld): string | undefine
   }
 }
 
+const isSpaceOwner = (caller: TagCaller, world: TagWorld) => caller.kind === "person" && world.spaceOwners.includes(caller.key);
+
+function unseenObject(object: TagObjectKey, caller: TagCaller, callerOwner: string, world: TagWorld): string | undefined {
+  const retired = object.kind === "agent" ? world.agents[object.id]?.state === "revoked"
+    : object.kind === "person" && world.members[object.id] === "ended";
+  if (!retired) return missingObject(object, world);
+  if (isSpaceOwner(caller, world) || controls(object, caller, callerOwner, world)) return undefined;
+  return object.kind === "agent" ? "no active agent has that permanent ID" : "no member holds that person key";
+}
+
 function resolve(request: TagRequest, world: TagWorld): Context | TagRefusal {
   let object: TagObjectKey, tag: string;
   try { object = parseTagObjectKey(request.object); tag = parseTag(request.tag); }
@@ -63,7 +73,7 @@ function resolve(request: TagRequest, world: TagWorld): Context | TagRefusal {
   const callerOwner = derived.owner;
   const owner = request.op === "remove" ? request.owner ?? callerOwner : callerOwner;
   try { parseTagOwner(owner); } catch (cause) { return malformed(cause); }
-  const missing = request.op === "remove" ? undefined : missingObject(object, world);
+  const missing = request.op === "remove" ? unseenObject(object, request.caller, callerOwner, world) : missingObject(object, world);
   if (missing) return refusal("15.1", "not-found", missing);
   return { object, tag, writer: derived.writer, callerOwner, owner };
 }
@@ -82,8 +92,7 @@ function authorize(request: TagRequest, context: Context, world: TagWorld): TagR
   if (!world.holdsTags(caller)) return refusal("15.2", "permission-denied", "the caller does not hold tags");
   if (request.op !== "remove") return undefined;
   const { owner, callerOwner, object } = context;
-  const spaceOwner = caller.kind === "person" && world.spaceOwners.includes(caller.key);
-  if (owner === callerOwner || spaceOwner || controls(object, caller, callerOwner, world)) return undefined;
+  if (owner === callerOwner || isSpaceOwner(caller, world) || controls(object, caller, callerOwner, world)) return undefined;
   return refusal("15.2", "permission-denied", "only the assigning owner, the object's controller or a space owner may remove this assignment");
 }
 
