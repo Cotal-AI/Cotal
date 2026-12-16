@@ -72,8 +72,8 @@ function controls(object: TagObjectKey, caller: TagCaller, callerOwner: string, 
   switch (object.kind) {
     case "channel": return caller.kind === "person" && world.spaceOwners.includes(caller.key);
     case "agent": return world.agents[object.id]?.owner === callerOwner;
-    case "person": return object.id === callerOwner;
-    case "endpoint": return object.id[1] === callerOwner;
+    case "person": return caller.kind === "person" && object.id === caller.key;
+    case "endpoint": return caller.kind === "person" && object.id[1] === caller.key;
   }
 }
 
