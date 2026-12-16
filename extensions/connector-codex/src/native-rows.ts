@@ -175,6 +175,15 @@ export const WRITABLE_SETTINGS: ReadonlyMap<string, string> = new Map([["respons
  *  setting id, with the `[tui]` key Codex writes. */
 export const WRITABLE_TUI_SETTINGS: ReadonlyMap<string, string> = new Map(TUI_SETTINGS.map(([field, setting]) => [setting, `tui.${field}`]));
 
+// In Codex 0.172.0 and 0.173.0 generic reloads retain Animations, Tips, paste detection and
+// recaps (codex-rs/tui/src/local_settings.rs:226-239). Vim mode is set at widget construction
+// (chatwidget/constructor.rs:337-340); no in-place reload of the existing composer is established.
+// The remaining keys read refreshed local settings (app/config_persistence.rs:494-516) or
+// are reapplied on thread resume (app/agents_overview.rs:1062-1068 / :1102-1108).
+const TUI_RESTART_FIELDS = new Set(["animations", "show_tooltips", "disable_paste_burst", "auto_recap", "vim_mode_default"]);
+const TUI_RESTART_DESCRIPTION = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts.";
+const TUI_SESSION_RELOAD_DESCRIPTION = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts or opens another session.";
+
 /** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
  *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
  *  private CODEX_HOME) or from a layer below it, Codex's default included, offers `setting-set`
@@ -214,10 +223,6 @@ export function settingRowsWithLayer(answer: unknown, idOf: (setting: string) =>
  *  a write lands. Editable by the same layer rule as the other settings. */
 function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting: string) => string): { row: NativeSettingRow; layer: string | undefined }[] {
   const tui = record(config.tui) ?? {};
-  // Both codex-cli 0.172.0 and 0.173.0 take local TUI settings at startup (codex-rs/tui/src/app/startup.rs:338).
-  // Generic reloads keep live values such as Animations (local_settings.rs:226-239); applying the
-  // preference to the running TUI is part of its own panel's save path (app/config_panel.rs:11-20,68-70).
-  const description = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts.";
   return TUI_SETTINGS.flatMap(([field, setting, title, choices, fallback]): { row: NativeSettingRow; layer: string | undefined }[] => {
     const set = tui[field];
     const value: unknown = set === undefined || set === null ? fallback : set;
@@ -229,7 +234,8 @@ function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting:
     const layer = set === undefined || set === null || !Object.hasOwn(origins ?? {}, key) ? undefined : layerOf(origins, key);
     if (layer === null) return [];
     const writable = userWriteWins(layer);
-    const base = { id: idOf(setting), title, description, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
+    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]!,
+      description: TUI_RESTART_FIELDS.has(field) ? TUI_RESTART_DESCRIPTION : TUI_SESSION_RELOAD_DESCRIPTION };
     const actions: NativeSettingRow["actions"] = writable ? [{ action: "setting-set", availability: "enabled" }] : [];
     if (typeof value === "boolean") {
       const options = choices.filter((c): c is boolean => typeof c === "boolean");
