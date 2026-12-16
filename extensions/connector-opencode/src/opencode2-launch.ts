@@ -1,5 +1,5 @@
 import { briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial } from "@cotal-ai/connector-core";
-import { LAUNCH_MATERIAL_ENV } from "@cotal-ai/core";
+import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { isAbsolute } from "node:path";
 import { nativeHeaders } from "./native-rows2.js";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
@@ -7,6 +7,7 @@ import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import { forkApprovedOpenCodeSession, takeApprovedForkSource } from "./approved-fork2.js";
 import { continuationTargetFromEnv, lookupSession, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
+import { SEAT_CREDENTIAL_PROOF_ENV } from "./seat-own-env.js";
 
 export interface ModelRef { providerID: string; id: string; variant?: string }
 
@@ -28,6 +29,11 @@ export function clearOpencode2Launch(): void {
 
 function readLaunch() {
   const config = configFromEnv();
+  const path = process.env[LAUNCH_MATERIAL_ENV];
+  const proof = process.env[SEAT_CREDENTIAL_PROOF_ENV];
+  delete process.env[SEAT_CREDENTIAL_PROOF_ENV];
+  const credentialCustody = Boolean(config.userAuth && path && proof && proof === config.lifecycleUid &&
+    readLaunchMaterial(path).userAuth?.managerOwnerMatch === true);
   const eventsArmed = eventPlaneArmed(config);
   const control = controlFromEnv();
   const tuiEndpoint = tuiEndpointFromEnv();
@@ -38,7 +44,7 @@ function readLaunch() {
   scrubTuiEndpoint();
   scrubLaunchMaterial();
   config.connector = "opencode";
-  return { config, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
+  return { config, credentialCustody, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
 }
 
 /** A host reload can run setup again in the same process. It reuses the already parsed launch,

@@ -1,0 +1,26 @@
+import type { UserAuthLaunch } from "@cotal-ai/core";
+import { qualifiedOpenCode2Version } from "./opencode-line.js";
+
+// Match the selected provider, never the presence of some other provider's key.
+const providerKeys = new Map([
+  ["opencode", "OPENCODE_API_KEY"],
+  ["openai", "OPENAI_API_KEY"],
+  ["anthropic", "ANTHROPIC_API_KEY"],
+  ["openrouter", "OPENROUTER_API_KEY"],
+]);
+
+export function credentialCustodyRefusal(
+  userAuth: UserAuthLaunch,
+  version: string,
+  env: NodeJS.ProcessEnv,
+  uid: number | undefined,
+): string | undefined {
+  if (userAuth.managerOwnerMatch !== true || !env.COTAL_MANAGER_INSTANCE)
+    return "the seat and its hosted Manager are not proven to have the same owner";
+  if (qualifiedOpenCode2Version(version) !== "2.4.3") return "private credentials require OpenCode 2.4.3";
+  if (uid === undefined) return "private credential file ownership is not supported on this platform";
+  const [provider, model] = env.COTAL_MODEL?.split("/", 2) ?? [];
+  const key = provider && providerKeys.get(provider);
+  if (!model || !key || !env[key]?.trim()) return "the selected model does not have a supported provider key in the seat's env vars";
+  return undefined;
+}

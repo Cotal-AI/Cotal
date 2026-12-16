@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-material";
+import { attestLaunchOwner } from "../../../implementations/manager/src/launch-owner-match.js";
+import { credentialCustodyRefusal } from "../src/credential-eligibility.js";
+import { CREDENTIAL_MARKER, claimCredentialStore, clearCredentialStore, prepareCredentialDirectory } from "../src/credential-store.js";
+import { opencodeNative2 } from "../src/native2.js";
+import { clearOpencode2Launch, opencode2Launch } from "../src/opencode2-launch.js";
+import { SEAT_CREDENTIAL_PROOF_ENV } from "../src/seat-own-env.js";
+import { persistSessionState, sessionWasQuiesced } from "../src/session-continuation.js";
+
+const root = mkdtempSync(join(tmpdir(), "cotal-opencode-credential-store-"));
+const uid = process.getuid!();
+const lifecycle = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const identity = { owner: "u_owner", actor: "seat", sentinelCredsPath: join(root, "sentinel.creds"), bearerCmd: ["unused"] };
+const owner = { owner: identity.owner };
+const host = { COTAL_MANAGER_INSTANCE: "bbbbbbbbbbbbbbbbbbbbbbbbbb", COTAL_MODEL: "openai/mock-model", OPENAI_API_KEY: "fixture-key" };
+const material = join(root, "material.json");
+const shim = resolve("extensions/connector-opencode/dist/serve.js");
+let assertions = 0;
+
+function cell(name: string, run: () => void): void {
+  run();
+  assertions++;
+  console.log(`INFO PASS ${name}`);
+}
+
+function database(home: string): string {
+  prepareCredentialDirectory(home, uid);
+  const path = join(home, "opencode.db");
+  const db = new DatabaseSync(path);
+  chmodSync(path, 0o600);
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT);
+    CREATE TABLE session (id TEXT PRIMARY KEY);
+    INSERT INTO session VALUES ('session-kept');
+    INSERT INTO credential VALUES ('one', 'mcp_one', 'mcp-fixture-token'), ('two', 'shared_identity', 'identity-fixture-token');`);
+  db.close();
+  return path;
+}
+
+function counts(path: string) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return [db.prepare("SELECT count(*) AS n FROM credential").get()?.n, db.prepare("SELECT count(*) AS n FROM session").get()?.n];
+  } finally { db.close(); }
+}
+
+function gate(credentialCustody: boolean) {
+  return opencodeNative2({
+    version: "2.4.3", credentialCustody, profileOwned: false,
+    api: async () => { throw new Error("unexpected call"); }, signal: new AbortController().signal,
+    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+  }).dispatcher;
+}
+
+function checkGate(proven: boolean): void {
+  const dispatcher = gate(proven);
+  assert.equal(dispatcher.kinds.has("accounts"), proven);
+  assert.equal(dispatcher.actions?.has("mcp-sign-in"), proven);
+}
+
+function fakeLaunch(home: string, fixture: string) {
+  writeFileSync(material, JSON.stringify({ userAuth: attestLaunchOwner(identity, owner) }), { mode: 0o600 });
+  return spawnSync(process.execPath, [shim], {
+    cwd: root, encoding: "utf8", timeout: 15_000,
+    env: { ...host, PATH: process.env.PATH, COTAL_OPENCODE_BIN: fixture,
+      COTAL_OPENCODE_HOME: dirname(dirname(dirname(home))), COTAL_LIFECYCLE_UID: lifecycle,
+      COTAL_SERVE_HEADLESS: "1", [LAUNCH_MATERIAL_ENV]: material },
+  });
+}
+
+try {
+  const same = attestLaunchOwner(identity, owner);
+  cell("hosted same owner is eligible", () => {
+    assert.equal(same.managerOwnerMatch, true);
+    assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid), undefined);
+    checkGate(true);
+  });
+  cell("hosted other owner and local user mode do not get custody", () => {
+    for (const authority of [{ owner: "u_other" }, undefined]) {
+      const launch = attestLaunchOwner(same, authority);
+      assert.equal(launch.managerOwnerMatch, undefined);
+      assert.match(credentialCustodyRefusal(launch, "2.4.3", host, uid)!, /same owner/);
+      checkGate(false);
+    }
+  });
+  cell("DB-only provider and unrelated provider key do not get custody", () => {
+    assert.match(credentialCustodyRefusal(same, "2.4.3", { ...host, OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "fixture" }, uid)!, /selected model/);
+    checkGate(false);
+  });
+  cell("private carrier preserves the boolean and rejects a non-boolean", () => {
+    writeFileSync(material, JSON.stringify({ userAuth: same }), { mode: 0o600 });
+    assert.equal(readLaunchMaterial(material).userAuth?.managerOwnerMatch, true);
+    writeFileSync(material, JSON.stringify({ userAuth: { ...same, managerOwnerMatch: "true" } }));
+    assert.throws(() => readLaunchMaterial(material), /managerOwnerMatch.*not a boolean/);
+  });
+  cell("plugin reload retains the launcher proof after scrubbing the carrier", () => {
+    writeFileSync(identity.sentinelCredsPath, "fixture", { mode: 0o600 });
+    writeFileSync(material, JSON.stringify({ userAuth: same, servers: "nats://127.0.0.1:4222" }), { mode: 0o600 });
+    const env = { ...host, COTAL_SPACE: "store", COTAL_NAME: "seat", COTAL_LIFECYCLE_UID: lifecycle,
+      COTAL_OPENCODE_VERSION: "2.4.3", [LAUNCH_MATERIAL_ENV]: material, [SEAT_CREDENTIAL_PROOF_ENV]: lifecycle };
+    const before = new Map(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    try {
+      const url = "http://127.0.0.1:12345";
+      assert.equal(opencode2Launch(url).credentialCustody, true);
+      assert.equal(process.env[SEAT_CREDENTIAL_PROOF_ENV], undefined);
+      assert.equal(opencode2Launch(url).credentialCustody, true);
+    } finally {
+      clearOpencode2Launch();
+      for (const [key, value] of before) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+  const home = join(root, "seat", ".cotal", "seat-stores", lifecycle);
+  const path = database(home);
+  const marker = join(home, CREDENTIAL_MARKER);
+  cell("foreign marker scrubs every credential and keeps the session", () => {
+    writeFileSync(marker, "foreign\n", { mode: 0o600 });
+    claimCredentialStore(home, path, lifecycle, uid);
+    assert.deepEqual(counts(path), [0, 1]);
+    assert.equal(readFileSync(marker, "utf8"), `${lifecycle}\n`);
+    assert.equal(statSync(marker).mode & 0o777, 0o600);
+    assert.ok(!readFileSync(path).includes("identity-fixture-token"));
+  });
+  cell("matching marker preserves sign-in rows across relaunch", () => {
+    const db = new DatabaseSync(path);
+    db.exec("INSERT INTO credential VALUES ('after', 'mcp_two', 'signed-in-fixture')");
+    db.close();
+    claimCredentialStore(home, path, lifecycle, uid);
+    assert.deepEqual(counts(path), [1, 1]);
+  });
+  cell("cleanup drops the marker and credentials but not session rows", () => {
+    clearCredentialStore(home, path, uid);
+    assert.deepEqual(counts(path), [0, 1]);
+    assert.throws(() => statSync(marker), { code: "ENOENT" });
+  });
+  cell("a quiesced stop is distinguished from a clean retirement", () => {
+    const state = join(root, "state.json");
+    persistSessionState(state, "session-kept", "running", true);
+    assert.equal(sessionWasQuiesced(state, "session-kept"), true);
+    assert.equal(sessionWasQuiesced(state, "another-session"), false);
+    persistSessionState(state, "session-kept", "quit");
+    assert.equal(sessionWasQuiesced(state, "session-kept"), false);
+  });
+  const fixture = join(root, "opencode");
+  writeFileSync(fixture, '#!/bin/sh\nif [ "$1" = --version ]; then echo 2.4.3; exit 0; fi\necho fixture-serve-was-started >&2\nexit 0\n', { mode: 0o700 });
+  cell("busy DB refuses before the serving child starts", () => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      const refused = fakeLaunch(home, fixture);
+      assert.equal(refused.status, 1);
+      assert.ok(/database is locked/i.test(refused.stderr), "busy DB did not reach the scrub refusal");
+      assert.ok(!refused.stderr.includes("fixture-serve-was-started"));
+      assert.throws(() => statSync(marker), { code: "ENOENT" });
+    } finally { db.close(); }
+  });
+  cell("a reader that blocks WAL truncation refuses before serve", () => {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec("INSERT INTO credential VALUES ('wal', 'shared_identity', 'wal-fixture'); BEGIN");
+      assert.equal(db.prepare("SELECT count(*) AS n FROM credential").get()?.n, 1);
+      const refused = fakeLaunch(home, fixture);
+      assert.equal(refused.status, 1);
+      assert.ok(/checkpoint did not finish/i.test(refused.stderr), "reader did not reach the checkpoint refusal");
+      assert.ok(!refused.stderr.includes("fixture-serve-was-started"));
+      assert.throws(() => statSync(marker), { code: "ENOENT" });
+    } finally { db.close(); }
+  });
+  cell("an unwritable marker refuses before serve after scrubbing rows", () => {
+    mkdirSync(marker);
+    const refused = fakeLaunch(home, fixture);
+    assert.equal(refused.status, 1);
+    assert.ok(/EISDIR|ENOTDIR/i.test(refused.stderr), "marker write did not reach the refusal");
+    assert.ok(!refused.stderr.includes("fixture-serve-was-started"));
+    assert.deepEqual(counts(path), [0, 1]);
+    rmSync(marker, { recursive: true });
+  });
+  cell("a symlinked marker is unclaimed without touching its target", () => {
+    const target = join(root, "other-marker");
+    writeFileSync(target, `${lifecycle}\n`, { mode: 0o600 });
+    symlinkSync(target, marker);
+    claimCredentialStore(home, path, lifecycle, uid);
+    assert.equal(readFileSync(target, "utf8"), `${lifecycle}\n`);
+    assert.equal(statSync(marker).nlink, 1);
+  });
+  cell("the real shim pins private paths and scrubs credentials after serving exits cleanly", () => {
+    const db = new DatabaseSync(path);
+    db.exec("INSERT INTO credential VALUES ('new', 'shared_identity', 'exit-fixture')");
+    db.close();
+    writeFileSync(fixture, `#!/bin/sh
+if [ "$1" = --version ]; then echo 2.4.3; exit 0; fi
+test "$OPENCODE_DB" = '${path}' || exit 2
+test "$XDG_DATA_HOME" = '${join(home, "opencode-private-data")}' || exit 3
+test "$COTAL_OPENCODE_CREDENTIAL_LIFECYCLE" = '${lifecycle}' || exit 4
+echo '[cotal-session] session-kept'
+exit 0
+`);
+    const served = fakeLaunch(home, fixture);
+    assert.equal(served.status, 0);
+    assert.deepEqual(counts(path), [0, 1]);
+    assert.throws(() => statSync(marker), { code: "ENOENT" });
+  });
+  console.log(`INFO OpenCode owner credential store: ${assertions} cells passed`);
+} finally {
+  rmSync(root, { force: true, recursive: true });
+}

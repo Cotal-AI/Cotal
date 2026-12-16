@@ -9,12 +9,14 @@ import type { FixedOptions } from "./fixed-options.js";
 
 /** User-mode launch identity shared by the manager, connector and launch-material carrier. The
  *  sentinel is a file path, and the bearer command is argv. The material reader checks its rebuilt
- *  value against `Required<UserAuthLaunch>` so added optional fields also need explicit validation. */
+ *  value against `UserAuthLaunch` with the identity fields required. */
 export interface UserAuthLaunch {
   owner: string;
   actor: string;
   sentinelCredsPath: string;
   bearerCmd: string[];
+  /** Private Manager attestation that this seat and its hosted Manager have the same owner. */
+  managerOwnerMatch?: boolean;
 }
 
 /** Identity + mesh coordinates the manager hands a connector to launch an agent. */

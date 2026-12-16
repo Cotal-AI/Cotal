@@ -272,6 +272,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
     version: process.env.COTAL_OPENCODE_VERSION,
     signal: controller.signal,
     profileOwned: !config.userAuth,
+    credentialCustody: launch.credentialCustody,
     header: launch.header,
     localDirectory: () => createdDirectory,
     // Use the verified launch-owned root, never a session id seen on the event stream.
@@ -783,7 +784,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
   })();
 
   const controlServer = control && startOpencode2Control({
-    agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi,
+    agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi, credentialCustody: launch.credentialCustody,
     ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && { forkSource: openCodeForkSource({
       signal: controller.signal,
       api: opencodeApi,
@@ -825,7 +826,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
     await eventLock?.release().catch((e: Error) => log(`event WAL lock release failed: ${e.message}`));
     // The final session-state write: `status: "quit"`, after the settle bounds; see
     // sleep-gate.ts for the shared shape.
-    persistQuitState(sessionStatePath, sessionID, log);
+    persistQuitState(sessionStatePath, sessionID, log, launch.credentialCustody && agent.quiesced);
     await agent.stop();
   }
   // A once seat that must end itself, because its task's handoff could not be reported, runs the
@@ -850,6 +851,7 @@ function startOpencode2Control(seat: {
   control: NonNullable<ReturnType<typeof opencode2Launch>["control"]>;
   sessionStatePath: ReturnType<typeof opencode2Launch>["sessionStatePath"];
   sessionId(): string | undefined;
+  credentialCustody: boolean;
   forkSource?: ReturnType<typeof openCodeForkSource>;
   tuiEndpoint: ReturnType<typeof opencode2Launch>["tuiEndpoint"];
   opencodeApi: OpenCodeApi;
@@ -869,6 +871,7 @@ function startOpencode2Control(seat: {
     shutdown: seat.shutdown,
     seat: {
       sessionId: seat.sessionId,
+      credentialCustody: seat.credentialCustody,
       inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook() }),
       nativeHook: seat.nativeHook,
       confirmIdle: (id) => confirmSessionIdle2(seat.opencodeApi, id),

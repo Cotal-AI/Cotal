@@ -30,6 +30,10 @@ Cotal loads its plugin at launch. You don't need to install or enable it in Open
 
 If OpenCode is missing from **Agent app**, check **Computers > Agent apps** for the selected computer. A copy installed on the computer running your browser doesn't count unless that's where the agent will run.
 
+On OpenCode 2.4.3, the seat owner can see **Accounts** and sign in to a remote MCP server that asks for OAuth when the hosted Manager belongs to the same owner, the seat uses a supported provider key from its env vars, and OpenCode can open the seat's private credential store. A new seat created from a saved session or fork needs its own MCP sign-in.
+
+These controls are unavailable on local user-auth Managers, when the hosted Manager belongs to another owner, or when the model relies on OpenCode's stored provider login. OpenCode [supports native MCP sign-in](https://opencode.ai/docs/mcp-servers/#oauth); it stores MCP and provider credentials together in [its credential database](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/credential/sql.ts#L5-L14), so Cotal does not carry the operator's stored login into a private seat.
+
 ## Launch from your terminal
 
 Start a [self-hosted mesh](self-hosted-mesh.mdx). Run this from the space's project folder:
