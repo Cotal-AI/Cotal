@@ -34,7 +34,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, as the agent endpoint runs it.
 import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS, NATIVE_WRITE_METHODS } from "../src/app-server.js";
-import { TUI_SETTINGS } from "../src/native-rows.js";
+import { settingRowsWithLayer, TUI_SETTINGS } from "../src/native-rows.js";
 import { codexNative, CODEX_NATIVE_KINDS, type NativeHost, type NativeWriteMethod, type NativeWriteParams } from "../src/native.js";
 
 const { check, finish } = createSuite();
@@ -972,6 +972,29 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     });
     check("tui settings: with a TUI attached, each fixed-choice /config setting reads Codex's default and offers setting-set among Codex's own choices",
       readsChoices && tuiRows.length === expected.length && view.items.every((r) => !nativeRowDefect("settings", r)) && valid(view), tuiRows);
+  }
+  {
+    const defaults = TUI_SETTINGS.flatMap(([field, , , , fallback]) => fallback === undefined ? [] : [[field, fallback] as const]);
+    const { config, lane, origins } = tuiSetup({ ...Object.fromEntries(defaults), show_tooltips: false }, { show_tooltips: "user" });
+    config.check_for_update_on_startup = false;
+    delete origins.check_for_update_on_startup;
+    const view = await page(lane, "settings");
+    const tuiRows = view.items.filter((row) => row.setting.startsWith("tui-"));
+    const tips = tuiRows.find((row) => row.setting === "tui-tips");
+    const layers = settingRowsWithLayer({ config, origins }, (id) => id, true);
+    const originless = layers.filter(({ row, layer }) => row.setting.startsWith("tui-") && layer === undefined);
+    check("tui settings: a Tips-only table keeps all eleven filled-in defaults and the user-layer Tips row",
+      tuiRows.length === 12 && originless.length === 11 && tips?.value === false &&
+      layers.find(({ row }) => row.setting === "tui-tips")?.layer === "user" &&
+      tuiRows.every((row) => row.scope === "profile" && row.editable && row.actions[0]?.action === "setting-set") &&
+      !view.items.some((row) => row.setting === "tui-resume-directory" || row.setting === "check-updates-on-startup"));
+    config.tui = { ...Object.fromEntries(defaults), show_tooltips: false, resume_cwd: "current" };
+    const all = await page(lane, "settings");
+    const allTui = all.items.filter((row) => row.setting.startsWith("tui-"));
+    const allLayers = settingRowsWithLayer({ config, origins }, (id) => id, true);
+    check("tui settings: all thirteen values appear when config/read supplies a Resume directory choice",
+      allTui.length === 13 && allTui.every((row) => row.editable && row.actions[0]?.action === "setting-set") &&
+      allLayers.filter(({ row, layer }) => row.setting.startsWith("tui-") && layer === undefined).length === 12);
   }
   {
     const { host, lane } = tuiSetup({ copy_on_select: "always" }, { copy_on_select: "user" });
