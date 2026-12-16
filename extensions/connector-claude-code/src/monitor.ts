@@ -8,7 +8,8 @@
  */
 import { createConnection } from "node:net";
 import { hasIdentity } from "@cotal-ai/connector-core/relay";
-import { WAKE_ID, wakeSockets, nativeSocketPath } from "./wake-feed.js";
+import { wakeSockets, nativeSocketPath } from "./wake-paths.js";
+import { NATIVE_ID as WAKE_ID } from "./personal-hook-routes.js";
 import { approvalEvent, approvalFrame } from "./approval-notice.js";
 import { INLINE_FRAME_LIMIT, isNativeInlineFrame } from "./native-deliveries.js";
 import { bindPersonalSession, readPersonalBinding } from "./native-binding.js";

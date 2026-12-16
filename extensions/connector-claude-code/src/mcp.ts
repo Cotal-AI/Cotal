@@ -100,12 +100,15 @@ async function serveLocal(desktop: boolean): Promise<void> {
     ...(commands ? { commands } : {}),
     ...(holds ? { following: (session: string, on: boolean) => needs.following(session, on) } : {}),
   });
-  feed?.onNative(async (event) => {
-    await host.nativeEvent(event);
+  feed?.onPrompt(host.promptEvent, host.promptReply);
+  feed?.onNative(async (event, proven) => {
+    const session = typeof event.session_id === "string" ? event.session_id : undefined;
+    const end = session && event.hook_event_name === "SessionEnd" && event.agent_id === undefined && (proven || !host.hasProvenBinding(session)) ? session : undefined;
+    await host.nativeEvent(event, proven);
     // A session's end closes its connection and drops its request inside the host, so its hold ends too.
-    if (holds && event.hook_event_name === "SessionEnd" && typeof event.session_id === "string" && event.agent_id === undefined) {
-      markNeeded(event.session_id, "connection", false);
-      markNeeded(event.session_id, "request", false);
+    if (holds && end) {
+      markNeeded(end, "connection", false);
+      markNeeded(end, "request", false);
     }
   });
   let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};

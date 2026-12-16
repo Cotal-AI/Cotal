@@ -343,14 +343,22 @@ async function serveControlRequest(
     await writeReply(sock, seal(JSON.stringify(forkSource ? { ok: false } : {})), awaitHandoff);
     return;
   }
+  await serveHookReply(sock, seal, ev, awaitHandoff, (signal) => forkSource
+    ? opts.onForkSource?.(frame, signal) ?? Promise.resolve({ ok: false })
+    : handle(agent, ev, { signal }), forkSource ? undefined : opts.onReply);
+}
+
+async function serveHookReply(
+  sock: Socket, seal: (body: string) => SealedReply, ev: HookEvent, awaitHandoff: boolean,
+  handle: (signal: AbortSignal) => Promise<Record<string, unknown>>, onReply?: ControlServerOpts["onReply"],
+): Promise<void> {
   const closed = new AbortController();
   const abort = (): void => closed.abort();
   sock.once("close", abort);
   if (sock.destroyed) abort();
   let reply: Record<string, unknown>;
   try {
-    reply = forkSource ? await opts.onForkSource?.(frame, closed.signal) ?? { ok: false }
-      : await handle(agent, ev, { signal: closed.signal });
+    reply = await handle(closed.signal);
   } finally {
     sock.off("close", abort);
   }
@@ -359,7 +367,7 @@ async function serveControlRequest(
   // written at all for the callers that do not observe delivery (opencode, hermes, pi, codex).
   // Answering the client is the server's job; `onReply` only watches it.
   const delivered = await writeReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
-  if (!forkSource) opts.onReply?.(ev, delivered, awaitHandoff);
+  onReply?.(ev, delivered, awaitHandoff);
 }
 
 /** Start the authenticated control server. One proven request → one MAC'd reply per connection.
@@ -374,6 +382,35 @@ export function startControlServer(
   handle: HookHandle,
   opts: ControlServerOpts = {},
 ): Server {
+  return bindControlServer(endpoint, (sock, request, seal) => serveControlRequest(sock, request, seal, agent, handle, opts), opts.fatalBind);
+}
+
+/** A personal host routes authenticated hook frames itself and serves no manager operations. */
+export function startHookServer(
+  endpoint: ControlEndpoint,
+  handle: (ev: HookEvent, ctx: HookContext, handoff: boolean) => Promise<Record<string, unknown>>,
+  onReply: NonNullable<ControlServerOpts["onReply"]>,
+): { server: Server; close(): void } {
+  const sockets = new Set<Socket>();
+  const server = bindControlServer(endpoint, async (sock, request, seal) => {
+    const frame = JSON.parse(request) as { event?: unknown; handoff?: unknown; op?: unknown } | null;
+    const event = frame?.event;
+    if (frame?.op !== undefined || !event || typeof event !== "object" || Array.isArray(event)) return void sock.destroy();
+    const handoff = frame.handoff === true;
+    await serveHookReply(sock, seal, event as HookEvent, handoff, (signal) => handle(event as HookEvent, { signal }, handoff), onReply);
+  });
+  server.on("connection", (sock: Socket) => {
+    sockets.add(sock);
+    sock.once("close", () => sockets.delete(sock));
+  });
+  return { server, close() { server.close(); for (const sock of sockets) sock.destroy(); } };
+}
+
+function bindControlServer(
+  endpoint: ControlEndpoint,
+  handle: (sock: Socket, request: string, seal: (body: string) => SealedReply) => Promise<void>,
+  fatalBind?: boolean,
+): Server {
   const { path } = endpoint;
   assertControlEndpoint(endpoint);
   // A host restart reuses its launch-pinned path. Probe before removing a crash leftover;
@@ -385,7 +422,7 @@ export function startControlServer(
     // The exchange bounds an UNPROVEN peer: on Windows any local process can open the pipe, so a
     // client that streams bytes with no newline, sends nothing, or dribbles a byte at a time is cut
     // off by its size caps and absolute deadline before anything here runs.
-    serverExchange(sock, endpoint, ({ request, seal }) => void serveControlRequest(sock, request, seal, agent, handle, opts));
+    serverExchange(sock, endpoint, ({ request, seal }) => { void handle(sock, request, seal).catch(() => sock.destroy()); });
   });
   let bound = false;
   let retried = false;
@@ -442,7 +479,7 @@ export function startControlServer(
     // A bind we never held (listen errored before "listening", e.g. EADDRINUSE from a squatter) is
     // fatal for a managed listener — better to die than serve a hijacked/no-op control plane. A
     // post-bind error is just logged.
-    if (opts.fatalBind && !bound) process.exit(1);
+    if (fatalBind && !bound) process.exit(1);
   });
   try {
     assertControlSocketDir(path);

@@ -91,6 +91,10 @@
     "./agent-contract": {
       "types": "./dist/agent-contract.d.ts",
       "import": "./dist/agent-contract.js"
+    },
+    "./canonical-json": {
+      "types": "./dist/canonical-json.d.ts",
+      "import": "./dist/canonical-json.js"
     }
   },
   "scripts": {

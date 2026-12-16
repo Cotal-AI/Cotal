@@ -10,6 +10,8 @@ import { createClaudeEventPlane } from "./claude-events.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
 import type { CommandFeed } from "./command-feed.js";
 import { claudeCommands, commandTurns } from "./commands.js";
+import { createPersonalPrompts } from "./personal-prompts.js";
+import type { PersonalHookHandler, PersonalHookReply } from "./personal-hook-server.js";
 
 const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
 const PLUMBING_MS = 60_000;
@@ -43,7 +45,10 @@ interface AppHostOptions {
 
 interface AppHost extends GatewayHost {
   closeAll(): Promise<void>;
-  nativeEvent(event: Record<string, unknown>): Promise<void>;
+  nativeEvent(event: Record<string, unknown>, proven?: boolean): Promise<void>;
+  hasProvenBinding(session: string): boolean;
+  promptEvent: PersonalHookHandler;
+  promptReply: PersonalHookReply;
   sessionFor(id: string): string | undefined;
   /** The bound session whose pending request this host follows under `approvalId`. */
   awaiting(approvalId: string): string | undefined;
@@ -59,6 +64,7 @@ interface Held {
   retireRequested?: boolean;
   session?: string;
   hooks?: ClaudeHooks;
+  prompts?: ReturnType<typeof createPersonalPrompts>;
   plane?: ReturnType<typeof createClaudeEventPlane>;
   closing?: Promise<boolean>;
   stopped?: boolean;
@@ -175,6 +181,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
   // A native refusal notice carries no server text. Reading its approval handle returns this
   // saved explanation without issuing another request or asking for another approval.
   const refusals = new Map<string, { name: string; id: string; error: string }>();
+  const provenBindings = new Set<string>();
+  const promptReplies = new WeakMap<HookEvent, PersonalHookReply>();
   const watch = o.watch ?? WATCH;
   let opening: Promise<unknown> = Promise.resolve();
   /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
@@ -345,7 +353,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant, !!binding && !!config.userAuth) } : {}) };
-      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
+      const prompts = process.platform === "linux" && binding && config.userAuth ? createPersonalPrompts(agent, warn) : undefined;
+      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane, prompts,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);
       if (config.userAuth) reap(config.space);
@@ -365,6 +374,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (h.closing) return h.closing;
     h.closing = (async () => {
       if (!h.stopped) {
+        h.prompts?.close();
         await closePlane(h.plane);
         await h.conn.agent.stop();
         h.stopped = true;
@@ -393,16 +403,32 @@ export function createAppHost(o: AppHostOptions): AppHost {
     ...(o.participate ? { participate: (_account: string, connection: GatewayConnection) => o.participate!(connection) } : {}),
     sessionFor: (id) => held.get(id)?.session,
     awaiting: (approvalId) => [...watches].find(([, w]) => w.approval.id === approvalId)?.[0],
-    async nativeEvent(event) {
+    hasProvenBinding: (session) => provenBindings.has(session),
+    async promptEvent(event, ctx, handoff) {
+      const session = event.session_id;
+      if (typeof session !== "string" || !provenBindings.has(session) || bindings.get(session)?.path !== event.transcript_path) return {};
+      const h = [...held.values()].find((candidate) => candidate.session === session && !candidate.stopped && !candidate.closing);
+      if (!h?.prompts) return {};
+      if (event.hook_event_name === "PermissionRequest" && handoff) promptReplies.set(event, h.prompts.onReply);
+      return h.prompts.handle(event, ctx, handoff);
+    },
+    promptReply(event, delivered, handoff) {
+      const reply = promptReplies.get(event);
+      promptReplies.delete(event);
+      reply?.(event, delivered, handoff);
+    },
+    async nativeEvent(event, proven = false) {
       const session = event.session_id;
       if (typeof session !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(session) || typeof event.hook_event_name !== "string")
         throw new Error("invalid native session binding");
       if (event.agent_id !== undefined) return;
+      if (!proven && provenBindings.has(session)) return;
       const previous = bindings.get(session);
       const path = typeof event.transcript_path === "string" ? event.transcript_path : previous?.path;
       if (!path || !isAbsolute(path) || basename(path) !== `${session}.jsonl` || (previous && previous.path !== path))
         throw new Error("native transcript does not match its explicit session identity");
       const bound = { ...event, transcript_path: path } as HookEvent;
+      if (proven) provenBindings.add(session);
       bindings.set(session, { session, path, event: bound });
       for (const [id, h] of held) {
         if (h.session !== session || h.stopped) continue;
@@ -416,6 +442,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
         if (event.hook_event_name === "SessionEnd") await close(id, true);
       }
       if (event.hook_event_name === "SessionEnd") {
+        provenBindings.delete(session);
         bindings.delete(session);
         refusals.delete(session);
         // Retire watcher-issued material that the conversation did not claim.

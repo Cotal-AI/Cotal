@@ -138,6 +138,8 @@ export interface HookRelayOptions {
   readonly holds?: (event: unknown) => boolean;
   /** Add host-local hook output without changing the connector's reply or delivery receipt. */
   readonly decorate?: (event: unknown, reply: string) => string;
+  /** Resolve one destination and a projected event for a personal hook's held exchange. */
+  readonly personal?: (event: unknown) => Promise<{ endpoint: ControlEndpoint; event: unknown } | undefined>;
 }
 
 /** Relay one hook event from stdin to the connector's control socket and print the reply. `answer`
@@ -148,7 +150,7 @@ export async function runHookRelay(
   opts: HookRelayOptions = {},
 ): Promise<void> {
   const managed = hasIdentity();
-  if (!managed && !answer && !observe) return done(""); // plain session with nothing to answer — no-op
+  if (!managed && !answer && !observe && !opts.personal) return done("");
   const raw = (await readStdin()).trim() || "{}";
   let event: unknown = {};
   try {
@@ -168,7 +170,12 @@ export async function runHookRelay(
   }
   if (local) return done(output(JSON.stringify(local)));
   try { await observe?.(event, { managed }); } catch { /* observation cannot block a native hook */ }
-  if (!managed) return done(output("")); // plain session, not a managed one — no connector to relay to
+  if (!managed) {
+    let target: Awaited<ReturnType<NonNullable<HookRelayOptions["personal"]>>>;
+    try { target = await opts.personal?.(event); } catch { /* Claude's dialog can answer */ }
+    if (!target) return done(output(""));
+    return relayTo(target.endpoint, target.event, true, (reply) => output(reply === "{}" ? "" : reply), false);
+  }
   // The socket path comes from the launch env; the key and version come from the launch-material
   // file that env points at (the same file the in-agent server reads), never recomputed from public
   // identity. A malformed or missing material file, or a version this build does not speak, THROWS
@@ -190,14 +197,17 @@ export async function runHookRelay(
   // and names the missing pair, and warning here would repeat it on every hook and teach the
   // operator to ignore the channel.
   if (!control) return done(output(""));
-  const endpoint = control;
   let held = false;
   try {
     held = opts.holds?.(event) === true;
   } catch {
     /* a predicate that throws holds nothing */
   }
-  const startupCritical = isSessionStart(event);
+  relayTo(control, event, held, output, true);
+}
+
+function relayTo(endpoint: ControlEndpoint, event: unknown, held: boolean, output: (reply: string) => string, managed: boolean): void {
+  const startupCritical = managed && isSessionStart(event);
   const launch = startupCritical && LAUNCH_SOURCES.has((event as { source?: unknown }).source);
   let sock: ReturnType<typeof connect> | undefined;
   let settled = false;

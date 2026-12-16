@@ -21,10 +21,10 @@
  * {@link launchedSessionHooks} is the hook transport of a session Cotal launched: the control server's
  * held exchange, and every other event handed on, whole and once, to the existing consumer.
  */
-import { createHash } from "node:crypto";
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptInput, type PromptOption } from "@cotal-ai/core";
 import type { Delivery, HookEvent, HookHandle, MeshAgent, PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
 import { DISMISSED, answeredInput, questionContent, submitted } from "./question-prompt.js";
+import { evidenceDigest as sha256, scopeOf, toolCalls } from "./prompt-hook-evidence.js";
 
 /** How long a prompt is offered: a prompt left on a Friday can still be answered on Monday. */
 const OPEN_MS = 7 * 24 * 60 * 60 * 1000;
@@ -74,18 +74,6 @@ export interface ClaudePrompts {
   batch(scope: Scope, calls: readonly ToolCallKey[]): void;
   turnEnd(scope: Scope): void;
   sessionEnd(): void;
-}
-
-const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
-
-/** The SHA-256 of the RFC 8785 canonical JSON of a tool input, or undefined for a value that is not
- *  interchangeable JSON. */
-function inputDigest(input: unknown): string | undefined {
-  try {
-    return sha256(canonicalJson(input));
-  } catch {
-    return undefined;
-  }
 }
 
 const ALLOW: PromptOption = { id: "allow", label: "Allow", effect: "proceed" };
@@ -242,19 +230,6 @@ export function createClaudePrompts(opts: {
 
 // ---- the launched session's hook transport ----------------------------------------------------
 
-const scopeOf = (ev: HookEvent): Scope => (typeof ev.agent_id === "string" && ev.agent_id ? ev.agent_id : undefined);
-
-/** A `PostToolBatch`'s calls: one per element of `tool_calls` with a string `tool_name` and an input
- *  that is interchangeable JSON, with the digest of a string `tool_response`. */
-function toolCalls(ev: HookEvent): ToolCallKey[] {
-  if (!Array.isArray(ev.tool_calls)) return [];
-  return ev.tool_calls.flatMap((c: { tool_name?: unknown; tool_input?: unknown; tool_response?: unknown } | null) => {
-    if (typeof c?.tool_name !== "string") return [];
-    const digest = inputDigest(c.tool_input);
-    if (digest === undefined) return [];
-    return [{ tool: c.tool_name, digest, ...(typeof c.tool_response === "string" ? { result: sha256(c.tool_response) } : {}) }];
-  });
-}
 
 /** The hook consumer the session had before prompts: it sees every event but `PermissionRequest`. */
 export interface HookConsumer {
@@ -262,24 +237,15 @@ export interface HookConsumer {
   onReply(ev: HookEvent, delivered: boolean, handoff?: boolean): void;
 }
 
-/**
- * The control server's handler and reply observer for a session Cotal launched. A
- * `PermissionRequest` is held until the module writes its output, or until its hook's connection
- * closes, and the relay's receipt for that output is the exchange's receipt. Every other event goes to
- * the module's inputs first and then to `next`, whole and once, which replies to it.
- */
-export function launchedSessionHooks(
+/** Hold one permission until the adapter writes a reply or the hook disconnects. */
+export function permissionHooks(
   prompts: ClaudePrompts,
-  next: HookConsumer,
   warn: (msg: string) => void,
   opts: {
     bindPermission?: (onResolve: (output: Record<string, unknown>) => void) => { write(output: Record<string, unknown>): boolean; release(): void };
     onPermissionSettled?: () => void;
   } = {},
-): {
-  handle: HookHandle;
-  onReply(ev: HookEvent, delivered: boolean, handoff: boolean): void;
-} {
+) {
   const receipts = new WeakMap<HookEvent, () => void>();
   const held = (ev: HookEvent, closed: AbortSignal): Promise<Record<string, unknown>> => new Promise((resolve) => {
     const tool = ev.tool_name;
@@ -314,23 +280,38 @@ export function launchedSessionHooks(
       finish({});
     }
   });
-  const observe = (ev: HookEvent): void => {
-    switch (ev.hook_event_name) {
-      case "PostToolBatch":
-        return prompts.batch(scopeOf(ev), toolCalls(ev));
-      case "Stop":
-      case "StopFailure":
-      case "SubagentStop":
-        return prompts.turnEnd(scopeOf(ev));
-      case "SessionEnd":
-        return prompts.sessionEnd();
-    }
+  return {
+    held,
+    onReply(ev: HookEvent, delivered: boolean, handoff: boolean) {
+      const confirmed = receipts.get(ev);
+      receipts.delete(ev);
+      if (delivered && handoff) confirmed?.();
+    },
   };
+}
+
+/** Send evidence to the same adapter from either native hook transport. */
+export function observePromptHook(prompts: ClaudePrompts, ev: HookEvent, calls: (ev: HookEvent) => ToolCallKey[]): void {
+  switch (ev.hook_event_name) {
+    case "PostToolBatch": return prompts.batch(scopeOf(ev), calls(ev));
+    case "Stop":
+    case "StopFailure":
+    case "SubagentStop": return prompts.turnEnd(scopeOf(ev));
+    case "SessionEnd": return prompts.sessionEnd();
+  }
+}
+
+/** A launched session passes all non-permission events to its lifecycle consumer, whole and once. */
+export function launchedSessionHooks(
+  prompts: ClaudePrompts, next: HookConsumer, warn: (msg: string) => void,
+  opts?: Parameters<typeof permissionHooks>[2],
+): { handle: HookHandle; onReply(ev: HookEvent, delivered: boolean, handoff: boolean): void } {
+  const permission = permissionHooks(prompts, warn, opts);
   return {
     handle: (agent, ev, ctx) => {
-      if (ev.hook_event_name === "PermissionRequest") return held(ev, ctx.signal);
+      if (ev.hook_event_name === "PermissionRequest") return permission.held(ev, ctx.signal);
       try {
-        observe(ev);
+        observePromptHook(prompts, ev, toolCalls);
       } catch (e) {
         warn(`the prompt desk missed a ${ev.hook_event_name} event: ${(e as Error).message}`);
       }
@@ -338,9 +319,7 @@ export function launchedSessionHooks(
     },
     onReply: (ev, delivered, handoff) => {
       if (ev.hook_event_name !== "PermissionRequest") return next.onReply(ev, delivered, handoff);
-      const confirmed = receipts.get(ev);
-      receipts.delete(ev);
-      if (delivered && handoff) confirmed?.();
+      permission.onReply(ev, delivered, handoff);
     },
   };
 }
