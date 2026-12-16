@@ -33,6 +33,7 @@ export * from "./docs.js";
 export * from "./connector-version.js";
 export * from "./tools.js";
 export * from "./gateway.js";
+export { inProcessGatewayTools, type InProcessGatewayTool } from "./gateway-inproc.js";
 export { createCodexPersonalHost, type ApprovalNotice, type CodexPersonalEvents, type CodexPersonalHost, type CodexPersonalHostOptions, type CodexThreadFacts } from "./personal-host.js";
 export * from "./control.js";
 export * from "./relay.js";
