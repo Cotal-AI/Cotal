@@ -7,14 +7,13 @@ import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_CMD_NATIVE_CONTROLS, nativeControlsContractFor } from "./agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT } from "./agent-endpoint.js";
 import { epPrincipalCall } from "./endpoint-call.js";
 import { EpEnvelopeError, type EndpointReply } from "./endpoint-envelope.js";
 import type { PrincipalServe, PrincipalServeIntent } from "./endpoint-options.js";
 import { servePrincipalRoute, describeContracts, type EpPrincipalCommandDef, type EpPrincipalServeHandle } from "./endpoint-serve.js";
 import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { processRuntime } from "./process-runtime.js";
-import { principalKey } from "./subject-grammar.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { spacePrefix } from "./subjects.js";
 import type { PresenceAgentEndpoint, PresenceNativeControls, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
@@ -391,11 +390,6 @@ export class EndpointPrincipalServe {
     return { seq: this.nativePresence.seq };
   }
 
-  servedNativeControlsOutputDigests(): readonly string[] | undefined {
-    if (!this.agentEndpointShown() || this.agentEndpointPresence?.nativeControls !== true) return undefined;
-    return [AGENT_CONTRACTS[AGENT_CMD_NATIVE_CONTROLS]!.output.closureDigest, nativeControlsContractFor().output.closureDigest];
-  }
-
   /** The `options` field this process's presence carries now, or none. */
   servedOptions(): PresenceOptions | undefined {
     return this.agentEndpointShown() ? this.optionsPresence : undefined;
@@ -438,7 +432,7 @@ export class EndpointPrincipalServe {
     const nc = this.conn.nc;
     if (!nc) throw new Error(this.notLiveMsg());
     const contract = call.contract
-      ?? (call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? this.agentContract(call.command, call.principal) : undefined);
+      ?? (call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined);
     if (contract === undefined)
       throw new EpEnvelopeError("bad-request", `no contract is built in for ${call.endpoint}.${call.command}; pass one`, undefined, "not-executed");
     const caller: EpCaller = { owner: this.identity.owner, actor: this.identity.actor, uid: this.requireLifecycleUid("callPrincipal") };
@@ -446,11 +440,5 @@ export class EndpointPrincipalServe {
       endpoint: call.endpoint, command: call.command, contract, caller, name: this.identity.card.name,
       ...(call.args !== undefined ? { args: call.args } : {}),
     }, { deadlineMs: call.deadlineMs, ...(call.signal ? { signal: call.signal } : {}) });
-  }
-
-  private agentContract(command: string, principal: EpPrincipal): { input: CompiledContract; output: CompiledContract } | undefined {
-    if (command !== AGENT_CMD_NATIVE_CONTROLS) return AGENT_CONTRACTS[command];
-    const id = principalKey(principal.owner, principal.actor).key;
-    return nativeControlsContractFor(this.parts.presence.liveRuntime(id, principal.uid, principal.runtimeId));
   }
 }

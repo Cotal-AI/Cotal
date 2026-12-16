@@ -86,11 +86,6 @@ presenceNative.properties.seq.type = "integer";
 presenceNative.properties.seq.minimum = 0;
 // The counter is a hint and carries nothing else: no row, state or link may ride beside `seq`.
 presenceNative.additionalProperties = false;
-const nativePins = definitions.Presence?.properties?.nativeControlsOutputDigests;
-if (!nativePins?.items) throw new Error("expected Presence.nativeControlsOutputDigests as an array");
-nativePins.items.pattern = "^sha256:[0-9a-f]{64}$";
-nativePins.maxItems = 8;
-nativePins.minItems = 1;
 
 const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
 if (!sleepAt) throw new Error("expected Presence.sleep.at");

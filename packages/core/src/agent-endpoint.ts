@@ -23,11 +23,9 @@
 import { contractDigest } from "./canonical.js";
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
-import { serviceContractTable, singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
+import { serviceContractTable, singleDocumentClosure } from "./schema-profile.js";
 import type { BrowserContractSource } from "./browser-validators-build.js";
 import { AGENT_CLUSTER_REVISION, AGENT_CLUSTER_URN, AGENT_COMMANDS, type PromptContent } from "./agent-endpoint-schema.js";
-import { AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } from "./agent-native-schema.js";
-import type { Presence } from "./types.js";
 
 export * from "./agent-endpoint-schema.js";
 
@@ -50,20 +48,6 @@ const TABLE = serviceContractTable(AGENT_COMMANDS);
 
 /** The compiled input and output pair per command, compiled on first access. */
 export const AGENT_CONTRACTS = TABLE.contracts;
-
-const LEGACY_NATIVE_CONTROLS = serviceContractTable([{
-  name: "native-controls", input: AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA,
-}]).contracts;
-
-/** Use this runtime's advertised output pin. Omit presence for a reader that only accepts legacy bytes. */
-export function nativeControlsContractFor(presence?: Pick<Presence, "nativeControlsOutputDigests">): Readonly<{ input: CompiledContract; output: CompiledContract }> {
-  const advertised = presence?.nativeControlsOutputDigests;
-  if (!Array.isArray(advertised) || advertised.length === 0 || advertised.length > 8 ||
-      !advertised.every(digest => typeof digest === "string" && /^sha256:[a-f0-9]{64}$/.test(digest)))
-    return LEGACY_NATIVE_CONTROLS["native-controls"]!;
-  const current = AGENT_CONTRACTS["native-controls"]!;
-  return advertised.includes(current.output.closureDigest) ? current : LEGACY_NATIVE_CONTROLS["native-controls"]!;
-}
 
 /** The cluster document of the current revision, deep-frozen. */
 export const AGENT_CLUSTER: Readonly<ClusterDocument> = deepFreeze(buildClusterDocument(AGENT_CLUSTER_URN, AGENT_CLUSTER_REVISION, AGENT_COMMANDS));
