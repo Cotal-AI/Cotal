@@ -62,7 +62,7 @@ For containers, see the [deployment example](https://github.com/Cotal-AI/Cotal/b
 | OpenCode | Injects a turn. No mid-turn steering. | In-process plugin tools | Supported, with streamed text |
 | Codex | Wakes a turn and steers connector-started turns. External turns defer automatic delivery. | Loopback MCP with a per-host bearer | Supported |
 | Hermes | Creates a fresh agent for each message. | Private Unix socket or a Windows named pipe restricted to the seat's user | Completed-message events |
-| Jcode | Injects a Harness turn; directed messages and owner `steer` join its live session through soft interrupts. | stdio MCP bridge relayed over a private Unix socket | Supported, with streamed text |
+| Jcode | Injects a Harness turn; directed messages steer its live session. | stdio MCP bridge relayed over a private Unix socket | Supported, with streamed text |
 | pi | Steers the live turn inside its process. | In-process tools | Supported, with streamed text |
 
 Jcode requires Node 22.13 or later; Node 23 requires 23.4 or later.

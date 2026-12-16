@@ -155,8 +155,6 @@ let sessionModel = initialSessionModel;
 // The reasoning effort `set_reasoning_effort` last took, which a model switch leaves in place here.
 let sessionEffort;
 let serviceTier = null;
-let turnCancelled = false;
-const queuedSoftInterrupts = [];
 const extraCapabilities = (process.env.FAKE_JCODE_CAPABILITIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const bridgeCapabilities = [...new Set(["sessions", "streaming", ...extraCapabilities])];
 const emitMcpReady = (event, sessionId) => {
@@ -164,14 +162,6 @@ const emitMcpReady = (event, sessionId) => {
   const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const tools = Number(process.env.FAKE_JCODE_MCP_TOOLS ?? "18");
   event({ ev: "mcp_ready", session_id: sessionId, tool_count: tools, failed_servers: failed });
-};
-const drainSoftInterrupts = (event, sessionId) => {
-  if (!bridgeCapabilities.includes("soft_interrupt_ids") || turnCancelled || !queuedSoftInterrupts.length) return;
-  if (process.env.FAKE_JCODE_SKIP_INJECT_ON_DONE === "1") return;
-  const drained = queuedSoftInterrupts.splice(0);
-  const clientIds = drained.map((x) => x.clientId).filter((x) => typeof x === "string");
-  log({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: clientIds, contents: drained.map((x) => x.content) });
-  event({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: clientIds, point: "D" });
 };
 const sessionStatePath = process.env.FAKE_JCODE_SESSION_STATE;
 const journalPath = process.env.FAKE_JCODE_JOURNAL;
@@ -301,7 +291,6 @@ function runTurn(frame, socket) {
     return;
   }
   turnBusy = true;
-  turnCancelled = false;
   busyOwner = socket;
   // A turn that STAYS OPEN, scoped by content. A real seat can take a message and then think for
   // minutes, and any host bookkeeping keyed to the turn's completion is held for exactly that long.
@@ -319,16 +308,11 @@ function runTurn(frame, socket) {
   const holdRelease = heldAsNoAccept ? noAcceptHold : process.env.FAKE_JCODE_HOLD_TURN_RELEASE_FILE;
   if (heldAsNoAccept || (holdMatch && String(frame.content).includes(holdMatch))) {
     log({ ev: "turn_held_open", content: frame.content });
-    const injectFile = process.env.FAKE_JCODE_INJECT_STEER_FILE;
     const waitForRelease = () => {
-      if (injectFile && existsSync(injectFile) && queuedSoftInterrupts.length) {
-        drainSoftInterrupts(event, frame.session_id);
-      }
       if (holdRelease && !existsSync(holdRelease)) {
         setTimeout(waitForRelease, 50).unref();
         return;
       }
-      drainSoftInterrupts(event, frame.session_id);
       log({ ev: "turn_hold_released", content: frame.content });
       event({ ev: "text_delta", session_id: frame.session_id, text: "fake reply" });
       log({ ev: "turn_done_emitted", content: frame.content });
@@ -401,7 +385,6 @@ function runTurn(frame, socket) {
         String(frame.content ?? "").includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT) ||
         JSON.stringify(frame).includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT));
     const completeTurn = () => {
-      drainSoftInterrupts(event, frame.session_id);
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
@@ -628,38 +611,6 @@ const server = createServer((socket) => {
             }, 10);
             release.unref();
           } else {
-            if (bridgeCapabilities.includes("soft_interrupt_ids")) {
-              queuedSoftInterrupts.push({ clientId: frame.client_id ?? null, content: String(frame.content ?? "") });
-            }
-            reply({ ev: "ok" });
-          }
-          break;
-        }
-        case "cancel":
-          turnCancelled = true;
-          reply({ ev: "ok" });
-          break;
-        case "cancel_soft_interrupts": {
-          if (Array.isArray(frame.client_ids)) {
-            if (!bridgeCapabilities.includes("soft_interrupt_ids")) {
-              reply({ ev: "error", code: "unknown_request", message: "daemon does not advertise the soft_interrupt_ids capability" });
-              break;
-            }
-            const cancelled = [];
-            const notQueued = [];
-            for (const id of frame.client_ids) {
-              const idx = queuedSoftInterrupts.findIndex((item) => item.clientId === id);
-              if (idx >= 0) {
-                queuedSoftInterrupts.splice(idx, 1);
-                cancelled.push(id);
-              } else {
-                notQueued.push(id);
-              }
-            }
-            log({ ev: "soft_interrupts_cancelled", cancelled, not_queued: notQueued });
-            reply({ ev: "soft_interrupts_cancelled", cancelled, not_queued: notQueued });
-          } else {
-            queuedSoftInterrupts.length = 0;
             reply({ ev: "ok" });
           }
           break;

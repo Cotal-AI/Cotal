@@ -54,7 +54,6 @@ export interface PositionedJcodeJournalRecord {
 export interface JcodeMapper {
   map: RecordMapper<Merged<PositionedJcodeJournalRecord>>;
   forgetOpenRun: (runId: string) => void;
-  openRun: () => { readonly threadId: string; readonly runId: string } | undefined;
 }
 
 function stamp(message: JcodeMessage, now: () => number): { value: number; arrival: boolean } {
@@ -293,6 +292,5 @@ export function createJcodeMapper(opts: {
         s.tools.clear();
       }
     },
-    openRun: () => (s.open === null ? undefined : { threadId: s.threadId, runId: s.open }),
   };
 }

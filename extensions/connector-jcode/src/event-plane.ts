@@ -76,7 +76,6 @@ export function createJcodeEventPlane(opts: {
           const resumeBrackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
           const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, resumeBrackets);
           mapper = createJcodeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: resumeBrackets?.run, resumeTools: resumeBrackets?.tools, seed });
-          hostState.openRun = () => mapper?.openRun();
           return AguiEmitter.start<Merged<PositionedJcodeJournalRecord>>({
             endpoint: agent.eventPlane.events(),
             withholdPayloads: config.eventPayloadsWithheld,
@@ -94,10 +93,7 @@ export function createJcodeEventPlane(opts: {
             if (!merged) throw new Error("jcode connector: the event plane has not started");
             return merged.end();
           },
-          onRunClosed: (runId: string) => {
-            mapper?.forgetOpenRun(runId);
-            hostState.onRunClosed?.(runId);
-          },
+          onRunClosed: (runId: string) => mapper?.forgetOpenRun(runId),
           // A flush landing in a mesh rebuild window measured `max_payload` off a connection
           // that was not there and killed the seat. The holder now rides the window out on this
           // wait instead. TWO edges are required, and the difference is measured rather than

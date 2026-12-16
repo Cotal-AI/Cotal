@@ -1,13 +1,14 @@
 /**
  * The Jcode seat's own commands on its `agent` endpoint (SPEC 13.22): Jcode's native session
- * operations, `/plan`, `/fast`, the stop for a running turn, the owner's own turns and mid-turn
- * `steer` over tagged soft interrupts, what Jcode reports of its context, and the switch of its
- * model and effort.
+ * operations, `/plan`, `/fast`, the stop for a running turn, the owner's own turns, what Jcode
+ * reports of its context, the switch of its model and effort, and truthful `unimplemented`
+ * refusals for `steer` and `options`.
  *
  * `clear` is not offered. Jcode answers it with a session status of `attached`, which the host's
  * turn tracking reads as a busy session, so the seat would stop taking messages after it.
  * `/compact mode` (`SetCompactionMode`) is internal to Jcode's TUI and not exposed on the Harness
- * API, and Jcode interactive sessions have no tool approval gate or agent mode.
+ * API, Jcode's `soft_interrupt` lacks an expected-turn guard for `steer`, and Jcode interactive
+ * sessions have no tool approval gate or agent mode.
  */
 import { HarnessError, type JcodeClient } from "@1jehuang/jcode-sdk";
 import type { CommandEntry, CommandTarget } from "@cotal-ai/core";
@@ -17,7 +18,7 @@ import { jcodeModelChoices, servesJcodeModelChoices } from "./model-choices.js";
 import { switchJcodeModel } from "./model-switch.js";
 import { jcodeNativeControls } from "./native-controls.js";
 import { buildJcodePlanPrompt } from "./plan-prompt.js";
-import { createJcodeSteer, type JcodeSteerController } from "./steer.js";
+import { jcodeSteer } from "./steer.js";
 import { jcodeUsage } from "./usage.js";
 
 type Session = Pick<JcodeClient, "cancel" | "compact" | "rewind" | "renameSession" | "request"> & {
@@ -112,14 +113,7 @@ export type JcodeCommandHost = Pick<
   | "historyPoints"
   | "jcodeHome"
   | "cotalMcpTools"
-  | "eventsArmed"
-  | "openRun"
-  | "onRunClosed"
-> & Partial<Pick<HostTurnState, "hostRun" | "stopping">>;
-
-export type JcodeCommandDispatcher = CommandDispatcher & {
-  readonly steerController: JcodeSteerController;
-};
+>;
 
 /** `host` is the host's turn state, read at each call: a bridge recovery replaces its client.
  *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. `idle` is
@@ -131,15 +125,8 @@ export function jcodeCommands(
   startTurn: (turn: AgentTurn) => Promise<void>,
   idle: () => void = () => {},
   cwd: string = process.cwd(),
-): JcodeCommandDispatcher {
-  const steerController = createJcodeSteer(host);
-  let endpointWatch: (() => void) | undefined;
-  host.onRunClosed = (runId) => { void steerController.retract({ runId }); };
-  const native = jcodeNativeControls(host as never, cwd, idle, (client) => {
-    steerController.watch(client);
-    endpointWatch?.();
-  });
-  steerController.watch(host.client);
+): CommandDispatcher {
+  const native = jcodeNativeControls(host as never, cwd, idle);
   const modelChoices = jcodeModelChoices(host);
   const commands = buildCommandMap(host, startTurn);
   const hasRuntimeCommands = (): boolean => typeof host.client?.supports === "function" && host.client.supports("runtime_commands");
@@ -148,10 +135,8 @@ export function jcodeCommands(
     targets: new Set<CommandTarget>(["command"]),
     images: true,
     native,
-    steer: steerController.dispatcher,
-    steerController,
+    steer: jcodeSteer(),
     options: { unsupported: () => JCODE_OPTIONS_UNSUPPORTED },
-    watch(changed) { endpointWatch = changed; },
     turn: (turn) => startTurn(turn),
     usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),
     setModel: (model, variant) => switchJcodeModel(host, model, variant, idle),
@@ -183,7 +168,6 @@ export function jcodeCommands(
       const { client, sessionId, turnActive } = host;
       if (!client || !sessionId || !turnActive) return "idle";
       await client.cancel(sessionId);
-      await steerController.retract().catch(() => {});
       return "interrupted";
     },
   };

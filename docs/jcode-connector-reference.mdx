@@ -309,17 +309,13 @@ status the host reads as busy, so the seat would stop taking messages. Model and
 are set at launch through [model selection](#model-selection), and on a running seat through
 [`set-model`](#switching-the-model).
 
-`interrupt` sends Jcode's cancel for the running turn, retracts any queued owner steers with
-`cancel_soft_interrupts` so they cannot enter the next turn, and answers `interrupted`, or `idle`
-when no turn runs. Jcode ends a cancelled turn as it ends
+`interrupt` sends Jcode's cancel for the running turn and answers `interrupted`, or `idle` when no
+turn runs. Jcode ends a cancelled turn as it ends
 one its user stopped, and the host closes that turn on its usual path.
 
-`steer` hands the owner's words to the running turn as a user message at Jcode's next safe tool or
-stream boundary (`steerReach: "tool-boundary"`, `steerAs: "user"`). It requires the event plane and
-Jcode's `soft_interrupt_ids` capability. Each steer queues a tagged `soft_interrupt` and answers
-`pending` until Jcode emits `soft_interrupt_injected` for that tag (`delivered`). When the target
-turn ends or is interrupted first, the host retracts the tag atomically with
-`cancel_soft_interrupts` so an uninjected steer settles `refused` and never enters a later turn.
+`steer` is not offered on the `agent` endpoint: Jcode's `soft_interrupt` request carries no
+expected-turn guard, so a steer racing a turn's end can start a new turn in Jcode or enter the next
+one. Presence keeps `steer` false and `steer` calls answer `unimplemented`.
 
 Jcode interactive sessions have no tool approval gate or permission mode: its safety queue serves
 ambient background runs only, and its bridge issues no permission prompts. The connector therefore

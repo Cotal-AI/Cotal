@@ -201,11 +201,10 @@ export function jcodeNativeControls(
   host: Host,
   cwd: string,
   idle: () => void = () => {},
-  onClient?: (client: Client) => void,
 ): NativeDispatcher & { changed(): void } {
   const salt = randomBytes(32);
   let notify: (() => void) | undefined;
-  const follow = followSeat(host, () => notify?.(), onClient);
+  const follow = followSeat(host, () => notify?.());
   host.nativeWatch = follow;
   const idOf = (...parts: string[]): string => createHmac("sha256", salt).update(JSON.stringify(parts)).digest("base64url").slice(0, 43);
   const ready = (): Attached => {
@@ -305,7 +304,7 @@ export function jcodeNativeControls(
  *  compaction `sessions`, and `mcp_ready` settles `mcp`. A new client after a bridge recovery may
  *  have missed events, and a new session id makes every earlier view stale, so either counts as a
  *  change. The host calls the returned check for each client it watches, and each read and act checks again. */
-function followSeat(host: Host, changed: () => void, onClient?: (client: Client) => void): () => void {
+function followSeat(host: Host, changed: () => void): () => void {
   const watched = new WeakSet<object>();
   let lastSession = host.sessionId;
   let lastClient: object | undefined = host.client;
@@ -318,7 +317,6 @@ function followSeat(host: Host, changed: () => void, onClient?: (client: Client)
     lastClient = client ?? lastClient;
     if (!client || watched.has(client)) return;
     watched.add(client);
-    onClient?.(client);
     recordMcpReadyEvents(client, (sid) => { if (sid === host.sessionId) changed(); });
     if (typeof client.on !== "function") return;
     const mine = (event: unknown): boolean => (event as { session_id?: unknown })?.session_id === host.sessionId;

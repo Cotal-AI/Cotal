@@ -180,7 +180,7 @@ export async function runJcodeHost(): Promise<void> {
     if (key.startsWith("COTAL_")) delete process.env[key];
   }
 
-  Object.assign(hostState, { jcodeHome, eventsArmed });
+  hostState.jcodeHome = jcodeHome;
   // The card reports the captured event-plane decision because COTAL_EVENTS is stripped above.
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
   // Bound once drive exists: a model switch that released the session drives what waited for it.
