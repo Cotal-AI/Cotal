@@ -65,9 +65,9 @@ function checkGate(proven: boolean): void {
   assert.equal(dispatcher.actions?.has("mcp-sign-in"), proven);
 }
 
-async function checkLockedCredentialOffers(cause: CredentialCustodyRefusal, reason: string): Promise<void> {
+async function checkLockedCredentialOffers(cause: CredentialCustodyRefusal, reason: string, version = "2.4.3"): Promise<void> {
   const { dispatcher } = opencodeNative2({
-    version: "2.4.3", credentialRefusal: cause, profileOwned: false,
+    version, credentialRefusal: cause, profileOwned: false,
     api: async <T>(path: string) => {
       assert.ok(/^\/api\/mcp\?/.test(path), "a locked credential control reached a harness route");
       return { location: { directory: root }, data: [
@@ -164,6 +164,16 @@ try {
     const cause = credentialCustodyCause(same, "2.4.3", host, uid, "22.12.0");
     assert.equal(cause, "node");
     await checkLockedCredentialOffers(cause, "needs Node 22.13 or later");
+  });
+  await cell("unqualified OpenCode sees the release reason on locked MCP sign-in", async () => {
+    const cause = credentialCustodyCause(same, "2.5.1", host, uid);
+    assert.equal(cause, "openCode");
+    await checkLockedCredentialOffers(cause, "needs OpenCode 2.4.3", "2.5.1");
+  });
+  await cell("unsupported platform sees the platform reason on locked MCP sign-in", async () => {
+    const cause = credentialCustodyCause(same, "2.4.3", host, undefined);
+    assert.equal(cause, "platform");
+    await checkLockedCredentialOffers(cause, "isn't available on this platform");
   });
   await cell("unlisted provider sees the model provider reason on locked MCP sign-in", async () => {
     const cause = credentialCustodyCause(same, "2.4.3", { ...host, COTAL_MODEL: "unlisted/mock-model" }, uid);

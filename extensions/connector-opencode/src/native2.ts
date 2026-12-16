@@ -52,8 +52,8 @@ const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const PRIVATE_STORE_REQUIRED = "needs a private credential store, which this placement does not provide";
 const CREDENTIAL_LOCK_REASONS: Record<CredentialCustodyRefusal, string> = {
   owner: PRIVATE_STORE_REQUIRED,
-  openCode: PRIVATE_STORE_REQUIRED,
-  platform: PRIVATE_STORE_REQUIRED,
+  openCode: "needs OpenCode 2.4.3",
+  platform: "isn't available on this platform",
   node: "needs Node 22.13 or later",
   provider: "isn't available for this model provider",
 };
