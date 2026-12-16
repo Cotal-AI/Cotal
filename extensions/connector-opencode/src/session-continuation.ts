@@ -16,7 +16,7 @@
  * malformed, or different body creates nothing: a seat that never recorded an id has nothing to
  * continue, and substituting another id would be a different session.
  */
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
 import { readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 

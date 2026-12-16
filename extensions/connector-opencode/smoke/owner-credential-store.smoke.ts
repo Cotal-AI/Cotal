@@ -132,7 +132,8 @@ try {
         if (loaded) process.exitCode = 2;
       } catch (error) {
         const code = error?.code ?? error?.name;
-        console.log('import-failed:' + (/^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'Error'));
+        const cause = /^Dynamic require of /.test(error?.message) ? ':dynamic-require' : '';
+        console.log('import-failed:' + (/^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'Error') + cause);
         process.exitCode = 1;
       }`;
     const probe = (target: string) => {
@@ -140,7 +141,7 @@ try {
         encoding: "utf8", timeout: 15_000,
       });
       const line = child.stdout?.trim() ?? "";
-      const outcome = /^(ok|sqlite-loaded|import-failed:[A-Za-z0-9_]{1,80})$/.test(line) ? line : "no-valid-outcome";
+      const outcome = /^(ok|sqlite-loaded|import-failed:[A-Za-z0-9_]{1,80}(?::dynamic-require)?)$/.test(line) ? line : "no-valid-outcome";
       return { status: child.status, outcome };
     };
     const loaded = probe(resolve("extensions/connector-opencode/dist/launch.js"));
