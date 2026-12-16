@@ -261,4 +261,37 @@ mod tests {
         assert_eq!(proven(&applied), Some(("installed".into(), "0.205.0".into(), WINDOW.into())));
         offers_no_install(&state, &view);
     }
+
+    /// The legacy files as the pair's worker leaves them after a check found a newer version, on top of an install.
+    fn seed_legacy_check_after_install(state: &State) {
+        put(state, "receipt.json", &legacy("0.207.0", "0.208.0", "installing", Some("available")));
+        put(state, "applied.json", &legacy(WINDOW, "0.207.0", "installed", None));
+    }
+
+    #[test]
+    fn control_a_later_check_after_a_proven_install_offers_the_newer_version() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &run(C, "check", 3000, "check", "newer-available", None, "no", "0.207.0", "0.208.0", None));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(A));
+        seed_legacy_check_after_install(&state);
+        let (view, applied) = read(&state);
+        assert_eq!((view.phase, view.version.as_deref()), ("available", Some("0.208.0")));
+        assert_eq!(apply_request(view.phase, read_policy(&state.0)), Some("install"), "a legitimate newer version is offered");
+        assert_eq!(proven(&applied), Some(("installed".into(), WINDOW.into(), "0.207.0".into())));
+    }
+
+    #[test]
+    fn a_later_check_does_not_turn_an_unproven_install_into_an_offer_or_a_claim() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &run(C, "check", 3000, "check", "newer-available", None, "no", "0.207.0", "0.208.0", None));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_check_after_install(&state);
+        let (view, applied) = read(&state);
+        offers_no_install(&state, &view);
+        assert_ne!(view.version.as_deref(), Some("0.207.0"), "the unproven install is not claimed");
+        assert_eq!(proven(&applied), None, "a missing last-installed is not replaced by a positive claim");
+    }
 }
