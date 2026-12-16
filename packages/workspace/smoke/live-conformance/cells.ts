@@ -647,6 +647,10 @@ export const CELLS: [number, string, Cell][] = [
     if (!clean) return cell(30, name, "fail", `the text turn's reply claims an image: ${facts}`);
     return cell(30, name, textOnly && kept ? "pass" : "no-evidence", textOnly && kept ? facts : `the request did not show a text-only last message over a history holding the image: ${facts}`);
   }],
+
+  // A harness that serves a native checkpoint restore supplies this cell (nativeCells); it runs last
+  // and on its own seat, so its rewind changes no history another cell reads.
+  [31, "native checkpoint restore", async () => cell(31, "native checkpoint restore", "not-served", "this harness supplies no restore cell")],
 ];
 
 export type PiReadKind = "catalog" | NativeKind;
@@ -1152,8 +1156,10 @@ export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<num
   const dedicated = opencode ? OPENCODE_NATIVE_CELLS : p.harness.name === "hermes" ? HERMES_NATIVE_CELLS : undefined;
   const cells = dedicated ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...dedicated].sort(([a], [b]) => a - b) : CELLS;
   for (const [n, listed, listedRun] of cells) {
-    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
-    const own = n >= 16 && n <= 24 ? p.harness.nativeCells?.[n] : undefined;
+    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones, and
+    // supplies cell 31 itself: no other harness runs it.
+    const own = (n >= 16 && n <= 24) || n === 31 ? p.harness.nativeCells?.[n] : undefined;
+    if (n === 31 && !own) continue;
     if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && !p.harness.structured) continue;
     if (n >= 17 && n <= 24 && !own && !dedicated && p.harness.name !== "pi") continue;
     const [name, run] = own ?? [listed, listedRun];
