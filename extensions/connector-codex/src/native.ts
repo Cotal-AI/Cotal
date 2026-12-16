@@ -181,11 +181,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       threads.set(id, nativeId);
       archivedRows.set(id, archived);
       const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (threads.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
-      if (row && own) row.actions = [{ action: "session-rename", availability: "enabled" }];
-      else if (row && archived) row.actions = [{ action: "session-unarchive", availability: "enabled" }];
-      else if (row && row.state === "active") row.actions = [{ action: "session-archive", availability: "locked", reason: "Codex reports this session running; archiving it would shut it down" }];
-      else if (row) row.actions = [{ action: "session-archive", availability: "enabled" }];
-      if (row) items.push(row);
+      if (!row) return;
+      row.actions = sessionOffers(row, own);
+      items.push(row);
     };
     if (q.position === undefined) {
       const own = (await ask("thread/read", { threadId: current })) as { thread?: unknown } | undefined;
@@ -206,8 +204,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     return { snapshot: snapshot("sessions"), items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
   }
 
-  const naming = sessionNaming(host, threads);
-  const archiving = sessionArchiving(host, threads, archivedRows);
+  const sessionActs = sessionActions(host, threads, archivedRows);
   return {
     get kinds() { return host().supportsCheckpoints ? WITH_CHECKPOINTS : CODEX_NATIVE_KINDS; },
     actions: CODEX_NATIVE_ACTIONS,
@@ -216,15 +213,10 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       if (!reader) throw new Error(`Codex serves no ${q.kind}`);
       return reader(q);
     },
-    async act(req, settle) {
-      if (req.action === "session-rename") return naming.rename(req, settle);
-      if (req.action === "session-archive" || req.action === "session-unarchive") return archiving.act(req, settle);
-      throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
-    },
+    act: sessionActs.act,
     watchNative(changed) {
       host().on("native", (method, params) => {
-        if (method === "thread/name/updated") naming.observe(params);
-        if (method === "thread/archived" || method === "thread/unarchived") archiving.observe(method, params);
+        sessionActs.observe(method, params);
         const currentThread = typeof params?.threadId === "string" && params.threadId === host().thread;
         if ((method === "thread/goal/updated" || method === "thread/goal/cleared") && !currentThread) return;
         const checkpointChange = (method === "thread/reverted" || method === "turn/started") && currentThread && host().supportsCheckpoints;
@@ -234,6 +226,23 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
         generation++;
         changed();
       });
+    },
+  };
+}
+
+/** The session actions, and the notifications that settle one whose answer was lost. */
+function sessionActions(host: () => NativeHost, threads: ReadonlyMap<string, string>, archivedRows: ReadonlyMap<string, boolean>) {
+  const naming = sessionNaming(host, threads);
+  const archiving = sessionArchiving(host, threads, archivedRows);
+  return {
+    async act(req: NativeActRequest, settle: (o: NativeSettlement) => void): Promise<{ status: "applied" }> {
+      if (req.action === "session-rename") return naming.rename(req, settle);
+      if (req.action === "session-archive" || req.action === "session-unarchive") return archiving.act(req, settle);
+      throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
+    },
+    observe(method: string, params?: Record<string, unknown>): void {
+      if (method === "thread/name/updated") naming.observe(params);
+      if (method === "thread/archived" || method === "thread/unarchived") archiving.observe(method, params);
     },
   };
 }
@@ -294,6 +303,15 @@ function sessionNaming(host: () => NativeHost, threads: ReadonlyMap<string, stri
       for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
     },
   };
+}
+
+/** What a session row offers: a rename of the seat's own, an unarchive of an archived one, and an
+ *  archive of any other, locked while Codex reports it running. */
+function sessionOffers(row: NativeSessionRow, own: boolean): NativeSessionRow["actions"] {
+  if (own) return [{ action: "session-rename", availability: "enabled" }];
+  if (row.state === "archived") return [{ action: "session-unarchive", availability: "enabled" }];
+  if (row.state === "active") return [{ action: "session-archive", availability: "locked", reason: "Codex reports this session running; archiving it would shut it down" }];
+  return [{ action: "session-archive", availability: "enabled" }];
 }
 
 function sessionArchiving(host: () => NativeHost, threads: ReadonlyMap<string, string>, archivedRows: ReadonlyMap<string, boolean>) {
