@@ -73,6 +73,13 @@ interface PersonalDeps {
   session: OpenCode2SessionCalls;
   cotal: () => readonly string[];
   env: NodeJS.ProcessEnv;
+  /** The release `cotal setup` wrote beside this plugin; the CLI refuses a plugin of another. */
+  pluginRelease?: string;
+}
+
+/** The release beside the plugin, when setup wrote one. */
+function releaseBeside(dir: string): string | undefined {
+  try { return readFileSync(join(dir, "release"), "utf8").trim() || undefined; } catch { return undefined; }
 }
 
 /** The session's messages as one page, newest first: message ids sort by creation. The plugin
@@ -93,6 +100,7 @@ export function createOpenCodePersonalHost(d: PersonalDeps): CodexPersonalHost {
   return createCodexPersonalHost({
     cotal: d.cotal,
     env: d.env,
+    ...(d.pluginRelease === undefined ? {} : { pluginRelease: d.pluginRelease }),
     account: openCodeSessionOf,
     harness: { connector: "opencode", label: "OpenCode" },
     async thread(id) {
@@ -130,9 +138,10 @@ type PersonalContext = OpenCode2Context & { session: OpenCode2Context["session"]
 
 /** The host and its tools, built from the first context. Every location's context registers the
  *  same tools, and the host outlives a location: OpenCode sets a plugin up once per location. */
-export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[] }) {
+export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[]; pluginRelease?: string }) {
   const here = dirname(fileURLToPath(import.meta.url));
-  const host = createOpenCodePersonalHost({ ...deps, session: ctx.session, cotal: deps.cotal ?? cliCommand(here) });
+  const pluginRelease = deps.pluginRelease ?? releaseBeside(here);
+  const host = createOpenCodePersonalHost({ ...deps, session: ctx.session, cotal: deps.cotal ?? cliCommand(here), ...(pluginRelease === undefined ? {} : { pluginRelease }) });
   const tools = inProcessGatewayTools(host, "opencode-local", {
     space: true, selection: true, approvalResume: true, tools: TOOLS, wake: wakeOf(host, ctx.session),
   });
@@ -153,7 +162,7 @@ export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.Process
 }
 
 /** Register the personal tools on `ctx` alone and return the teardown that disconnects every session. */
-export async function setupPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[] }): Promise<() => Promise<void>> {
+export async function setupPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[]; pluginRelease?: string }): Promise<() => Promise<void>> {
   const personal = createPersonal(ctx, deps);
   await personal.register(ctx);
   return personal.stop;

@@ -54,6 +54,9 @@ export interface CodexPersonalHostOptions {
   /** Where the transcript `facts.path` names ends now, the position its activity is published from.
    *  Defaults to the end of the rollout file. */
   transcriptEnd?: (transcript: string) => Promise<string>;
+  /** The release of the plugin this host runs in, passed on every CLI call so the CLI refuses a
+   *  plugin an update left behind. Omitted by default. */
+  pluginRelease?: string;
   /** The harness, as its connector name and as people call it. Defaults to Codex. */
   harness?: { connector: string; label: string };
 }
@@ -144,7 +147,8 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
 function identityCall(o: CodexPersonalHostOptions, args: string[], cwd: string): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+    const release = o.pluginRelease === undefined ? [] : ["--plugin-release", o.pluginRelease];
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args, ...release], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
       try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
       catch { reject(new Error((args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
         ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery")); }
