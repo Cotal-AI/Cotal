@@ -24,7 +24,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { AGENT_ENDPOINT, DEV_OWNER, epPrincipalRequestSubject, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
+import { AGENT_ENDPOINT, DEV_OWNER, epPrincipalRequestSubject, mintCreds, mintLifecycleUid, newIdentity, registry } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { connect, credsAuthenticator, PermissionViolationError } from "@nats-io/transport-node";
 import { runCells, type CellResult, type RunCtx, type SeatProbe } from "./live-conformance/cells.js";
@@ -131,6 +131,11 @@ const brokerAuth = staticAuth ? ", auth: static" : openMesh ? ", auth: false" : 
 if (!userAuth) writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
+
+if (userAuth && !registry.all("auth-provider").length) {
+  console.error("COTAL_LIVE_USER_AUTH=1 needs the auth package loaded in this process, and none is: run packages/workspace/smoke/live-conformance/run.sh with COTAL_LIVE_USER_AUTH=1, which preloads it, instead of starting the suite directly");
+  process.exit(1);
+}
 
 let up = false;
 let fixture: UserAuthFixture | undefined;

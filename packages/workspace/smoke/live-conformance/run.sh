@@ -18,6 +18,7 @@
 #   COTAL_LIVE_OPEN_MESH=1    verify refusals on an open mesh instead of using static auth.
 #   COTAL_LIVE_USER_AUTH=1    run on a local user-auth mesh: a disposable sign-in against a local identity
 #                             provider, with no external account. Not with the static or open switch.
+#                             Start the suite through this script: it preloads the auth package.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
 
@@ -126,7 +127,13 @@ if want hermes && command -v uv > /dev/null; then
 fi
 
 status=0
-pnpm --silent smoke:live-conformance:live "$@" || status=$?
+if [[ "${COTAL_LIVE_USER_AUTH:-}" == 1 ]]; then
+  # The suite's owner client resolves the auth provider by name, so this one process loads the auth
+  # package first. The flag is on this call alone: the seats and the fixture start without it.
+  pnpm --silent exec tsx --import ./implementations/auth/smoke/_register-auth-provider.ts packages/workspace/smoke/live-conformance.live.ts "$@" || status=$?
+else
+  pnpm --silent smoke:live-conformance:live "$@" || status=$?
+fi
 
 # Each harness heading, its tally and every cell row, one "INFO " line each, so a runner that keeps only
 # those lines still shows the version and every cell's result.
