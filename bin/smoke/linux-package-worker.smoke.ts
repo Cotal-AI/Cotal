@@ -31,7 +31,16 @@
  *  W15 RED: the timer's run on a held package ends `refused held` at check and fetches nothing, with automatic installs on;
  *  W16 control: on an rpm package with automatic installs on, a plain install installs once;
  *  W17 RED: on an rpm package with automatic installs off, the plain install unit ends `refused opted-out` and fetches nothing;
- *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once.
+ *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once;
+ *  W19 RED: an APT preferences pin that keeps cotal at its installed version is a hold: the plain install ends `refused held`;
+ *  W20 control: an APT preferences pin for another package refuses nothing: the plain install installs once;
+ *  W21 RED: an rpm versionlock entry for cotal is a hold: the plain install ends `refused held`;
+ *  W22 RED: an rpm `excludepkgs` naming cotal is a hold: the plain install ends `refused held`;
+ *  W23 control: an rpm versionlock entry for another package refuses nothing: the plain install installs once;
+ *  W24 control: the administrator unit installing while automatic installs are off leaves them off (the marker stays).
+ * The pin, versionlock and exclude cells place the file where the operating system keeps it. The stand-in's apt-cache and dnf do not
+ * apply them, so these cells grade only that the worker reads them as a hold and fetches nothing; what apt or dnf would do with them
+ * is not claimed. The versionlock path is dnf4's plugin list (`/etc/dnf/plugins/versionlock.list`) and is assumed, not measured.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -51,7 +60,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 20;
+const EXPECTED_CELLS = 26;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -180,6 +189,12 @@ const names = {
   w16: "on an rpm package with automatic installs on, a plain install installs once",
   w17: "on an rpm package with automatic installs off, the plain install unit ends refused opted-out and fetches nothing",
   w18: "an argument after the mode selects nothing: only the worker's own newest candidate is installed, once",
+  w19: "an APT pin keeping cotal at its installed version refuses the plain install as held, fetching nothing",
+  w20: "an APT pin for another package refuses nothing: the plain install installs once",
+  w21: "an rpm versionlock entry for cotal refuses the plain install as held, fetching nothing",
+  w22: "an rpm excludepkgs naming cotal refuses the plain install as held, fetching nothing",
+  w23: "an rpm versionlock entry for another package refuses nothing: the plain install installs once",
+  w24: "the administrator unit installing while automatic installs are off leaves them off",
 };
 
 /** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
@@ -347,6 +362,38 @@ try {
     if (r.status === null) return "unreached";
     const file = runFile(box, id);
     return r.status === 0 && count(r.events, "install") === 1 && ended(file, "installed", null, "install", "yes") && file?.installedAfter === "0.207.0" && file?.mode === "install";
+  });
+  /** A refusal as held: refused held at check, changed no, nothing fetched or installed. */
+  const refusedHeld = (box: Box, id: string, r: Run): boolean =>
+    count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  /** A plain install that went through once. */
+  const installedOnce = (box: Box, id: string, r: Run): boolean =>
+    r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  const pin = (pkg: string) => `install -d /etc/apt/preferences.d && printf 'Package: ${pkg}\\nPin: version 0.206.0\\nPin-Priority: 1001\\n' > /etc/apt/preferences.d/${pkg}`;
+  const versionlock = (pkg: string) => `install -d /etc/dnf/plugins && printf '${pkg}-0:0.206.0-1.*\\n' > /etc/dnf/plugins/versionlock.list`;
+  for (const [name, setup, expect, format, label] of [
+    [names.w19, pin("cotal"), "held", "deb", "install_apt_pin_cotal"],
+    [names.w20, pin("libother"), "installed", "deb", "install_apt_pin_other"],
+    [names.w21, versionlock("cotal"), "held", "rpm", "install_rpm_versionlock_cotal"],
+    [names.w22, "install -d /etc/dnf && printf '[main]\\nexcludepkgs=cotal\\n' > /etc/dnf/dnf.conf", "held", "rpm", "install_rpm_exclude_cotal"],
+    [names.w23, versionlock("libother"), "installed", "rpm", "install_rpm_versionlock_other"],
+  ] as const) {
+    inBox(name, box => {
+      if (shell(box, setup).status !== 0) return "unreached";
+      const id = runId();
+      const r = work(box, "install", id);
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return expect === "held" ? refusedHeld(box, id, r) : installedOnce(box, id, r);
+    }, format);
+  }
+  inBox(names.w24, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "admin-install", id);
+    line("install_admin_off_keeps_off", r);
+    if (r.status === null) return "unreached";
+    return installedOnce(box, id, r) && shell(box, `test -e ${STATE}/automatic-off`).status === 0;
   });
 } catch {
   failed++;
