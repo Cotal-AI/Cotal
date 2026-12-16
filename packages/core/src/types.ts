@@ -237,8 +237,8 @@ export interface PresenceOptions {
 }
 
 /** How many items a process's read-back store holds `queued`, the launch's first command included,
- *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
- *  store, so it means something only together with `runtime.id`. */
+ *  and the store's `seq`, which moves on every change `sent` or `queue` would show. The counter
+ *  restarts with the store, so it means something only together with `runtime.id`. */
 export interface PresenceSent {
   waiting: number;
   seq: number;
