@@ -7,14 +7,15 @@ import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT } from "./agent-endpoint.js";
-import { epPrincipalCall } from "./endpoint-call.js";
+import { AGENT_CLUSTER, AGENT_CLUSTER_URN, AGENT_CONTRACTS, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT, nativeControlsContractFor } from "./agent-endpoint.js";
+import { assertDeadline, epPrincipalCall } from "./endpoint-call.js";
 import { EpEnvelopeError, type EndpointReply } from "./endpoint-envelope.js";
 import type { PrincipalServe, PrincipalServeIntent } from "./endpoint-options.js";
 import { servePrincipalRoute, describeContracts, type EpPrincipalCommandDef, type EpPrincipalServeHandle } from "./endpoint-serve.js";
 import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { processRuntime } from "./process-runtime.js";
 import type { CompiledContract } from "./schema-profile.js";
+import { parseClusterDocument, type DescribeDescriptor } from "./endpoint-cluster.js";
 import { spacePrefix } from "./subjects.js";
 import type { PresenceAgentEndpoint, PresenceNativeControls, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
 import type { NatsConnection, PermissionViolationError } from "@nats-io/transport-node";
@@ -60,6 +61,7 @@ export class EndpointPrincipalServe {
   private sentPresence?: PresenceSent;
   private optionsPresence?: PresenceOptions;
   private nativePresence?: PresenceNativeControls;
+  private readonly nativeReadPins = new Map<string, string>();
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointPrincipalServeDeps, private readonly parts: Pick<EndpointParts, "presence">) {}
 
@@ -427,18 +429,58 @@ export class EndpointPrincipalServe {
     args?: Record<string, unknown>;
     deadlineMs: number;
     contract?: { input: CompiledContract; output: CompiledContract };
+    readerAccepts?: readonly string[];
     signal?: AbortSignal;
   }): Promise<EndpointReply> {
     const nc = this.conn.nc;
     if (!nc) throw new Error(this.notLiveMsg());
-    const contract = call.contract
-      ?? (call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined);
+    let deadlineMs = call.deadlineMs;
+    let contract = call.contract;
+    if (!contract) {
+      assertDeadline(deadlineMs);
+      const began = performance.now();
+      contract = await this.defaultContract(call);
+      deadlineMs -= Math.floor(performance.now() - began);
+      if (deadlineMs <= 0) throw new EpEnvelopeError("deadline-exceeded", "contract discovery used the request budget", undefined, "not-executed");
+    }
     if (contract === undefined)
       throw new EpEnvelopeError("bad-request", `no contract is built in for ${call.endpoint}.${call.command}; pass one`, undefined, "not-executed");
     const caller: EpCaller = { owner: this.identity.owner, actor: this.identity.actor, uid: this.requireLifecycleUid("callPrincipal") };
     return epPrincipalCall(nc, this.identity.space, { principal: call.principal, authority: call.authority }, {
       endpoint: call.endpoint, command: call.command, contract, caller, name: this.identity.card.name,
       ...(call.args !== undefined ? { args: call.args } : {}),
-    }, { deadlineMs: call.deadlineMs, ...(call.signal ? { signal: call.signal } : {}) });
+    }, { deadlineMs, ...(call.signal ? { signal: call.signal } : {}) });
+  }
+
+  private async defaultContract(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]) {
+    if (call.command === "describe") return describeContracts();
+    if (call.endpoint !== AGENT_ENDPOINT) return undefined;
+    if (call.command !== AGENT_CMD_NATIVE_CONTROLS) return AGENT_CONTRACTS[call.command];
+    const current = AGENT_CONTRACTS[AGENT_CMD_NATIVE_CONTROLS]!.output.closureDigest;
+    if (!call.readerAccepts?.includes(current)) return nativeControlsContractFor();
+    const key = JSON.stringify([call.principal.owner, call.principal.actor, call.principal.uid, call.principal.runtimeId, call.authority]);
+    let seatOutputDigest = this.nativeReadPins.get(key);
+    if (seatOutputDigest === undefined) {
+      seatOutputDigest = await this.describeNativeReadPin(call);
+      if (this.nativeReadPins.size >= 256) this.nativeReadPins.delete(this.nativeReadPins.keys().next().value!);
+      this.nativeReadPins.set(key, seatOutputDigest);
+    }
+    return nativeControlsContractFor({ seatOutputDigest, readerAccepts: call.readerAccepts });
+  }
+
+  private async describeNativeReadPin(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]): Promise<string> {
+    const reply = await this.callPrincipal({ endpoint: call.endpoint, principal: call.principal, authority: call.authority,
+      command: "describe", deadlineMs: call.deadlineMs, signal: call.signal });
+    if (!reply.ok) throw new EpEnvelopeError(reply.error.code, reply.error.message, reply.error.details, "not-executed");
+    const descriptor = (reply.data as { descriptor: DescribeDescriptor }).descriptor;
+    if (descriptor.endpoint !== call.endpoint || descriptor.owner !== call.principal.owner)
+      throw new EpEnvelopeError("internal", "the principal description did not match the addressed runtime", undefined, "not-executed");
+    for (const artifact of descriptor.clusters) {
+      if (!artifact.document) continue;
+      const cluster = parseClusterDocument(artifact.document);
+      if (cluster.urn === AGENT_CLUSTER_URN)
+        return cluster.commands.find(row => row.name === AGENT_CMD_NATIVE_CONTROLS)?.outputDigest ?? "";
+    }
+    return "";
   }
 }

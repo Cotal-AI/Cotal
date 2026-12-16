@@ -7287,7 +7287,11 @@ Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, rev
 `native-action` and `native-action-state`, revision 12 adds `model-choices`, revision 13 adds `turn-now`,
 and revision 14 adds optional MCP action persistence to the `native-controls` output. The revision 11
 through 13 `native-controls` output digest remains accepted on the principal route; a call pinning it
-gets the closed reply without persistence. The other command digests are unchanged, so a caller pinned
+gets the closed reply without persistence. A caller uses the revision 14 output pin only if the
+inline cluster returned by principal `describe` on the addressed runtime declares that digest and the
+downstream reader accepts it. Otherwise it pins the legacy output; a reader that declares no support
+gets the legacy shape on every page, including pages returned from a cache. A caller can cache the
+description by runtime; it never retries a refused native read to negotiate a pin. The other command digests are unchanged, so a caller pinned
 to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
