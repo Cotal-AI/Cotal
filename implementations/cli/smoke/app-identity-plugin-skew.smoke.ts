@@ -1,7 +1,8 @@
 /** A plugin that names its release is refused by a CLI of another release, with the remedy and
  *  nothing run, so a plugin an update left loaded never runs against a newer CLI quietly. The command
- *  runs in process, and a refusal sets `process.exitCode` as the CLI would exit; each call reads and
- *  clears it, as app-identity-live.smoke.ts does, so the suite's own exit is its checks'.
+ *  runs in process, and a refusal sets `process.exitCode` as the CLI would exit; each call reads it
+ *  and puts back the code it found, so the suite's own exit is its checks' and an earlier failure is
+ *  never reset.
  *  Run: tsx implementations/cli/smoke/app-identity-plugin-skew.smoke.ts */
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -22,10 +23,14 @@ async function run(positionals: string[], values: Record<string, unknown>): Prom
   const chunks: string[] = [];
   const write = process.stdout.write.bind(process.stdout);
   process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
+  const prior = process.exitCode;
+  let code = 0;
   try { await appIdentity({ positionals, values, raw: [] } as Parameters<typeof appIdentity>[0]); }
-  finally { process.stdout.write = write; }
-  const code = Number(process.exitCode ?? 0);
-  process.exitCode = 0;
+  finally {
+    process.stdout.write = write;
+    code = Number(process.exitCode ?? 0);
+    process.exitCode = prior;
+  }
   return { ...(JSON.parse(chunks.join("").trim().split("\n").at(-1)!) as Record<string, unknown>), code };
 }
 
@@ -44,7 +49,7 @@ try {
     check(`${verb} from a skewed plugin is refused the same way`, r.ok === false && r.code === 1 && String(r.error).includes("Restart OpenCode"));
   }
   const matched = await run([], { "plugin-release": cli });
-  check("a matching plugin reaches the command itself", matched.ok === false && String(matched.error).startsWith("usage:"));
+  check("a matching plugin reaches the command itself", matched.ok === false && matched.code === 1 && String(matched.error).startsWith("usage:"));
   console.log(`app-identity-plugin-skew: ${pass} checks passed`);
 } finally {
   rmSync(home, { recursive: true, force: true });
