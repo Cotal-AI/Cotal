@@ -127,7 +127,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       // A reload can change the inventory without a skills/changed notification.
       return pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows)));
     },
-    sessions: (q) => readSessions(q),
+    sessions: (q) => readSessions(host(), q, { threads, archivedRows, idOf, snapshot: snapshot("sessions") }),
     async history(q) {
       const nativeId = q.resourceId === undefined ? undefined : threads.get(q.resourceId);
       if (!nativeId) throw new Error("the session is not one this seat listed");
@@ -169,45 +169,6 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return pageOf(rows, q, idOf(snapshot("settings"), JSON.stringify(rows)));
     },
   };
-
-  /** The seat's own thread first, then the saved threads of its working directory and then the
-   *  archived ones, each newest first, paged with Codex's own cursor. A position is the list it is
-   *  in (`a` saved, `b` archived) and Codex's cursor in it. */
-  async function readSessions(q: NativeReadQuery): Promise<NativeReadPage> {
-    const current = thread();
-    let phase = q.position === undefined ? "a" : q.position[0];
-    let cursor = q.position === undefined ? undefined : q.position.slice(1) || undefined;
-    if (phase !== "a" && phase !== "b") throw new Error("the page position is not one this connector issued");
-    const items: NativeSessionRow[] = [];
-    const add = (t: unknown, archived: boolean, own = false): void => {
-      const nativeId = (t as { id?: unknown } | null)?.id;
-      if (typeof nativeId !== "string" || (!own && nativeId === current)) return;
-      const id = idOf("sessions", nativeId);
-      threads.set(id, nativeId);
-      archivedRows.set(id, archived);
-      const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (threads.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
-      if (!row) return;
-      row.actions = sessionOffers(row, own);
-      items.push(row);
-    };
-    if (q.position === undefined) {
-      const own = (await ask("thread/read", { threadId: current })) as { thread?: unknown } | undefined;
-      if (!own?.thread) throw new Error("thread/read answered with no thread");
-      add(own.thread, false, true);
-    }
-    // Fill the page. The end of the archived list ends the view, so no cursor follows it.
-    let ended = false;
-    while (items.length < q.limit && !ended) {
-      const page = (await ask("thread/list", { cwd: [host().cwd], sortKey: "updated_at", limit: q.limit - items.length, ...(phase === "b" ? { archived: true } : {}), ...(cursor ? { cursor } : {}) })) as { data?: unknown; nextCursor?: unknown } | undefined;
-      if (!Array.isArray(page?.data)) throw new Error("thread/list answered with no data list");
-      for (const t of page.data) add(t, phase === "b");
-      cursor = typeof page.nextCursor === "string" && page.nextCursor.length > 0 ? page.nextCursor : undefined;
-      if (cursor) continue;
-      if (phase === "b") ended = true;
-      else phase = "b";
-    }
-    return { snapshot: snapshot("sessions"), items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
-  }
 
   const acts = nativeActions(host, threads, archivedRows, signIn);
   return {
@@ -310,6 +271,56 @@ function sessionNaming(host: () => NativeHost, threads: ReadonlyMap<string, stri
       for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
     },
   };
+}
+
+/** What the session reads keep across calls: the native thread behind each row id this process
+ *  issued, and the list each row was in when last read. */
+interface SessionBook {
+  readonly threads: Map<string, string>;
+  readonly archivedRows: Map<string, boolean>;
+  idOf(kind: string, native: string): string;
+  readonly snapshot: string;
+}
+
+/** The seat's own thread first, then the saved threads of its working directory and then the
+ *  archived ones, each newest first, paged with Codex's own cursor. A position is the list it is
+ *  in (`a` saved, `b` archived) and Codex's cursor in it. */
+async function readSessions(live: NativeHost, q: NativeReadQuery, s: SessionBook): Promise<NativeReadPage> {
+  const current = live.thread;
+  if (!current) throw new Error("the Codex thread has not started");
+  const { threads, archivedRows, idOf } = s;
+  let phase = q.position === undefined ? "a" : q.position[0];
+  let cursor = q.position === undefined ? undefined : q.position.slice(1) || undefined;
+  if (phase !== "a" && phase !== "b") throw new Error("the page position is not one this connector issued");
+  const items: NativeSessionRow[] = [];
+  const add = (t: unknown, archived: boolean, own = false): void => {
+    const nativeId = (t as { id?: unknown } | null)?.id;
+    if (typeof nativeId !== "string" || (!own && nativeId === current)) return;
+    const id = idOf("sessions", nativeId);
+    threads.set(id, nativeId);
+    archivedRows.set(id, archived);
+    const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (threads.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
+    if (!row) return;
+    row.actions = sessionOffers(row, own);
+    items.push(row);
+  };
+  if (q.position === undefined) {
+    const own = (await live.nativeRequest("thread/read", { threadId: current })) as { thread?: unknown } | undefined;
+    if (!own?.thread) throw new Error("thread/read answered with no thread");
+    add(own.thread, false, true);
+  }
+  // Fill the page. The end of the archived list ends the view, so no cursor follows it.
+  let ended = false;
+  while (items.length < q.limit && !ended) {
+    const page = (await live.nativeRequest("thread/list", { cwd: [live.cwd], sortKey: "updated_at", limit: q.limit - items.length, ...(phase === "b" ? { archived: true } : {}), ...(cursor ? { cursor } : {}) })) as { data?: unknown; nextCursor?: unknown } | undefined;
+    if (!Array.isArray(page?.data)) throw new Error("thread/list answered with no data list");
+    for (const t of page.data) add(t, phase === "b");
+    cursor = typeof page.nextCursor === "string" && page.nextCursor.length > 0 ? page.nextCursor : undefined;
+    if (cursor) continue;
+    if (phase === "b") ended = true;
+    else phase = "b";
+  }
+  return { snapshot: s.snapshot, items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
 }
 
 /** What a session row offers: a rename of the seat's own, an unarchive of an archived one, and an
