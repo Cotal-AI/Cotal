@@ -19,7 +19,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   }
 } else {
   const { spawn } = await import("node:child_process");
-  const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
