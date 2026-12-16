@@ -180,6 +180,11 @@ const ANNOTATIONS = {
     notes:
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },
+  cotal_artifact_send: {
+    effect: "uploads a file and posts one attachment reference",
+    availability: "requires the `artifacts` capability, a workspace root, and permission to post to the named chat channel",
+    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
+  },
 };
 
 /** Unwrap a zod type to { type, optional, description } without depending on private API names. */
