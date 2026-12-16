@@ -195,7 +195,16 @@ try {
     retry: { enabled: true },
   });
   const connectedManager = SessionManager.create(cwd, sessionDir);
+  const steerSendsById = new Map<string, number>();
   const connectedAdapter = (pi: ExtensionAPI) => {
+    const rawSendMessage = pi.sendMessage.bind(pi);
+    pi.sendMessage = ((message, options) => {
+      const custom = message as { customType?: unknown; details?: { steerId?: unknown } };
+      if (custom?.customType === "cotal-steer" && typeof custom.details?.steerId === "string") {
+        steerSendsById.set(custom.details.steerId, (steerSendsById.get(custom.details.steerId) ?? 0) + 1);
+      }
+      return rawSendMessage(message, options);
+    }) as typeof pi.sendMessage;
     // Simulate Pi 1.7.0's `getSettings` and `scopedModels` surface on the pinned 0.79.10 SDK host.
     (pi as ExtensionAPI & { getSettings?: () => unknown }).getSettings = () => ({
       compaction: { enabled: false }, retry: { enabled: true },
@@ -554,11 +563,11 @@ try {
       const replayAbortState = !replayAwaitAbort.ok
         ? (replayAwaitAbort.details?.[0] as { state?: string } | undefined)?.state : undefined;
 
-      let nextPromptCarriedWords = false;
+      let nextPromptWordCount = 0;
       const afterAbortAt = connectedFrames.length;
       faux.setResponses([
         (context) => {
-          nextPromptCarriedWords = JSON.stringify(context.messages).includes("POST-SEND-ABORT-STEER-WORDS");
+          nextPromptWordCount = JSON.stringify(context.messages).split("POST-SEND-ABORT-STEER-WORDS").length - 1;
           return fauxAssistantMessage("POST-ABORT-NEXT-PROMPT-DONE");
         },
       ]);
@@ -566,14 +575,15 @@ try {
       const nextAfterAbortDone = Boolean(nextAfterAbort.ok && await until(() =>
         connectedFrames.slice(afterAbortAt).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) &&
         findPresence(connectedId.id)?.status === "idle"));
+      const steerSendCount = typeof awaitAbortId === "string" ? (steerSendsById.get(awaitAbortId) ?? 0) : 0;
 
-      check("post-send turn_end abort settles steer unknown while pi carries the words into the next prompt",
+      check("post-send turn_end abort settles steer unknown while pi carries the words once into the next prompt without resend",
         postSendHookRuns === hooksBeforeAbort + 1 && settledAwaitAbort?.state.kind === "unknown" &&
         !replayAwaitAbort.ok && replayAwaitAbort.code === "internal" && replayAbortState === "unknown" &&
-        nextAfterAbortDone && nextPromptCarriedWords,
-        `hookRan=${postSendHookRuns === hooksBeforeAbort + 1}; kind=${settledAwaitAbort?.state.kind ?? "none"}; replayState=${replayAbortState ?? "ok"}; nextDone=${nextAfterAbortDone}; nextCarried=${nextPromptCarriedWords}`);
+        nextAfterAbortDone && nextPromptWordCount === 1 && steerSendCount === 1,
+        `hooks=${postSendHookRuns - hooksBeforeAbort}; unknown=${settledAwaitAbort?.state.kind === "unknown" ? 1 : 0}; replayUnknown=${replayAbortState === "unknown" ? 1 : 0}; nextDone=${nextAfterAbortDone ? 1 : 0}; wordCount=${nextPromptWordCount}; sends=${steerSendCount}`);
     } else {
-      check("post-send turn_end abort settles steer unknown while pi carries the words into the next prompt", false, "started=false");
+      check("post-send turn_end abort settles steer unknown while pi carries the words once into the next prompt without resend", false, "started=0");
     }
   }
 
