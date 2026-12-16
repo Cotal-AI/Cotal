@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
-const RUN_SH = resolve(import.meta.dirname, "live-conformance", "run.sh");
+const RUN_SH = resolve(import.meta.dirname, "run.sh");
+if (!existsSync(RUN_SH)) throw new Error(`the runner is missing: ${RUN_SH}`);
 const ARCH = ({ x64: "x86_64", arm64: "aarch64" } as Record<string, string | undefined>)[process.arch];
 if (process.platform !== "linux" || !ARCH) skipSuite("the runner installs Linux assets only");
 
@@ -54,28 +55,29 @@ function makeCase(name: string, checksums: Record<string, string>, files: Record
 
 const runScript = (c: Case, args: string[], env: NodeJS.ProcessEnv = c.env) => spawnSync("bash", [RUN_SH, ...args], { env, encoding: "utf8", timeout: 60_000 });
 const callFunction = (c: Case, fn: string) => spawnSync("bash", ["-c", 'f=$1; fn=$2; shift 2; source "$f"; "$fn"', "bash", RUN_SH, fn], { env: c.env, encoding: "utf8", timeout: 60_000 });
+const err = (r: { stderr: string }) => JSON.stringify(r.stderr.slice(0, 200));
 const onPath = (c: Case, bin: string) => spawnSync("/bin/sh", ["-c", `command -v ${bin}`], { env: { PATH: join(c.prefix, "bin") }, encoding: "utf8" }).status === 0;
 
 try {
   const tampered = makeCase("tampered", { [JCODE_KEY]: sha(good) }, { [JCODE_KEY]: Buffer.from("not the pinned bytes") });
   const t = runScript(tampered, ["jcode"]);
   record("tampered-download-refused", t.status === 1 && /install failed: jcode/.test(t.stderr) && tampered.log().includes(`SHA-256 mismatch for ${JCODE_KEY}`) && tampered.installed().length === 0 && !onPath(tampered, "jcode"),
-    `exit ${t.status}, named jcode ${/install failed: jcode/.test(t.stderr)}, log names the asset ${tampered.log().includes(JCODE_KEY)}, installed ${JSON.stringify(tampered.installed())}`);
+    `exit ${t.status}, named jcode ${/install failed: jcode/.test(t.stderr)}, log names the asset ${tampered.log().includes(JCODE_KEY)}, installed ${JSON.stringify(tampered.installed())}, stderr ${err(t)}`);
 
   const noEntry = makeCase("no-entry", {}, { [JCODE_KEY]: good });
   const n = runScript(noEntry, ["jcode"]);
   record("asset-without-entry-refused", n.status === 1 && /install failed: jcode/.test(n.stderr) && noEntry.log().includes(`no SHA-256 committed for ${JCODE_KEY}`) && noEntry.installed().length === 0 && !onPath(noEntry, "jcode"),
-    `exit ${n.status}, named jcode ${/install failed: jcode/.test(n.stderr)}, installed ${JSON.stringify(noEntry.installed())}`);
+    `exit ${n.status}, named jcode ${/install failed: jcode/.test(n.stderr)}, installed ${JSON.stringify(noEntry.installed())}, stderr ${err(n)}`);
 
   const missing = makeCase("missing", { [JCODE_KEY]: sha(good) }, {});
   const m = runScript(missing, ["jcode"]);
   record("unfetchable-asset-refused", m.status === 1 && /install failed: jcode/.test(m.stderr) && missing.log().includes(`download failed for ${JCODE_KEY}`) && missing.installed().length === 0,
-    `exit ${m.status}, log names the asset ${missing.log().includes(JCODE_KEY)}, installed ${JSON.stringify(missing.installed())}`);
+    `exit ${m.status}, log names the asset ${missing.log().includes(JCODE_KEY)}, installed ${JSON.stringify(missing.installed())}, stderr ${err(m)}`);
 
   const uv = makeCase("uv", { [UV_KEY]: sha(good) }, { [UV_KEY]: Buffer.from("not the pinned bytes") });
   const u = callFunction(uv, "install_uv");
   record("tampered-uv-refused", u.status !== 0 && `${u.stdout}${u.stderr}`.includes(`SHA-256 mismatch for ${UV_KEY}`) && uv.installed().length === 0 && !onPath(uv, "uv"),
-    `exit ${u.status}, output names the asset ${`${u.stdout}${u.stderr}`.includes(UV_KEY)}, installed ${JSON.stringify(uv.installed())}`);
+    `exit ${u.status}, output names the asset ${`${u.stdout}${u.stderr}`.includes(UV_KEY)}, installed ${JSON.stringify(uv.installed())}, stderr ${err(u)}`);
 
   const failing = makeCase("failing", {}, {});
   const shim = join(failing.prefix, "..", "shim");
@@ -86,7 +88,7 @@ try {
   const f = runScript(failing, ["codex", "opencode"], { ...failing.env, PATH: `${shim}:${process.env.PATH}` });
   const npmCalls = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").length : 0;
   record("failing-install-command-fatal", f.status === 1 && /install failed: codex/.test(f.stderr) && npmCalls === 1 && failing.installed().length === 0 && !/opencode\s+(ok|failed)/.test(f.stdout),
-    `exit ${f.status}, named codex ${/install failed: codex/.test(f.stderr)}, install commands run ${npmCalls}, installed ${JSON.stringify(failing.installed())}`);
+    `exit ${f.status}, named codex ${/install failed: codex/.test(f.stderr)}, install commands run ${npmCalls}, installed ${JSON.stringify(failing.installed())}, stderr ${err(f)}`);
 
   const tarDir = join(root, "control", "src");
   mkdirSync(tarDir, { recursive: true });
@@ -99,7 +101,7 @@ try {
   const c = callFunction(control, "install_harnesses");
   const link = join(control.prefix, "bin", "jcode");
   record("verified-asset-installs", c.status === 0 && existsSync(link) && lstatSync(link).isSymbolicLink() && onPath(control, "jcode"),
-    `exit ${c.status}, jcode on the prefix bin ${existsSync(link)}`);
+    `exit ${c.status}, jcode on the prefix bin ${existsSync(link)}, stderr ${err(c)}`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
