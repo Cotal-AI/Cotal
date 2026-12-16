@@ -17,7 +17,7 @@ import { MANAGER_STATUS_CONTRACT, managerShippedSurface, type ManagerConnectorSt
 
 const { check, finish } = createSuite();
 
-check("the Manager cluster is at revision 65, past the launch fields of revision 56", managerShippedSurface().revision === 65);
+check("the Manager cluster is at revision 66, past the launch fields of revision 56", managerShippedSurface().revision === 66);
 
 const base = {
   instanceId: "a".repeat(26), execution: "runtime", runtime: "pty", custody: "legacy", runHosting: false,

@@ -4,7 +4,7 @@
  * The driver claims a once task when it builds the batch that carries it, stops the handoff timer
  * when Pi starts that batch, and confirms the task on the provider's clean answer. A batch Pi does
  * not confirm, because it never started or its turn ended unclean, is held: its once task is sealed
- * and reported, and the automatic continuation does not send it again. The extension registers the
+ * and reported with the cause of the hold, and the automatic continuation does not send it again. The extension registers the
  * driver's shutdown as the exit a once seat takes when its report cannot land. With the session's
  * context cleared, that exit shuts down the next session Pi starts, and connector-core's forced exit
  * ends the process if none starts. Both run in a process of their own, on a broker with no manager:
@@ -88,7 +88,7 @@ const registry = () => (globalThis as Record<symbol, { handoffs: Map<string, { s
 const stateOf = (uid: string, goalId: string) => registry()?.handoffs.get(`${uid}:${goalId}`)?.state ?? "pending";
 
 /** A real MeshAgent over a scripted endpoint: `turn-pending` serves `pending`, `turn-unconfirmed`
- *  records each report. */
+ *  records each report's arguments. */
 const rig = () => {
   const uid = mintLifecycleUid();
   const config: AgentConfig = {
@@ -96,16 +96,16 @@ const rig = () => {
     managerInstanceId: mintLifecycleUid(), lifecycleUid: uid, subscribe: [], allowSubscribe: [], allowPublish: [],
   };
   const mesh = new MeshAgent(config);
-  const state = { pending: [] as object[], reports: [] as unknown[] };
+  const state = { pending: [] as object[], reports: [] as Array<{ goalId?: string; detail?: string }> };
   (mesh as unknown as { ep: unknown }).ep = {
     principal: { owner: "local", actor: "pi-once" },
     setStatus: async () => {},
     setActivity: async () => {},
     setCondition: async () => {},
-    invokeService: async (_ep: string, command: string, args: { goalId?: string }) => {
+    invokeService: async (_ep: string, command: string, args: { goalId?: string; detail?: string }) => {
       if (command === "turn-pending") return { reply: { ok: true, data: { turns: [...state.pending], notices: true } } };
       if (command === "turn-unconfirmed") {
-        state.reports.push(args.goalId);
+        state.reports.push(args);
         return { reply: { ok: true, data: { goalId: args.goalId, state: "failed" } } };
       }
       return { reply: { ok: false, error: { message: `unscripted command ${command}` } } };
@@ -170,10 +170,12 @@ console.log("\n2. an unclean turn end holds the batch: the task is sealed, repor
   driver.onSessionStart(ctx);
   driver.onAgentStart(ctx);
   start(driver, host.sent[0]!.details);
-  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
+  driver.onAgentEnd([{ role: "assistant", stopReason: "error", errorMessage: "No API key for provider: google" }], ctx);
   await sleep(20);
   check("the held batch's task is sealed", stateOf(uid, "p2") === "sealed", stateOf(uid, "p2"));
-  check("...and reported to the manager once", state.reports.length === 1 && state.reports[0] === "p2", state.reports);
+  check("...and reported to the manager once", state.reports.length === 1 && state.reports[0]?.goalId === "p2", state.reports);
+  check("...with Pi's error as the reason, and not the hold's retry note",
+    state.reports[0]?.detail === "Pi turn ended with error (No API key for provider: google)", state.reports);
   await sleep(200);
   check("the automatic continuation does not send the batch again", host.sent.length === 1, host.sent.length);
   check("the driver stays held", driver.state === "held", driver.state);
@@ -190,6 +192,7 @@ console.log("\n3. a batch Pi never starts is held by its watchdog: the task is s
   driver.onSessionStart(context());
   await sleep(100);
   check("the watchdog's hold seals the task and reports it", stateOf(uid, "p3") === "sealed" && state.reports.length === 1, { state: stateOf(uid, "p3"), reports: state.reports });
+  check("...with the watchdog's reason", state.reports[0]?.detail === `Pi did not start dispatched Cotal batch ${host.sent[0]!.details.batchId}`, state.reports);
   answer(driver, host.sent[0]!.details, 200);
   check("a provider answer that arrives later confirms nothing", stateOf(uid, "p3") === "sealed", stateOf(uid, "p3"));
 }

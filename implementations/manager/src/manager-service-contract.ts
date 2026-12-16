@@ -616,11 +616,12 @@ const TURN_YIELD_INPUT_SCHEMA = {
 } as const;
 /** `turn-unconfirmed`: a `once` seat reports that the handoff of its task to its harness was not
  *  confirmed, so the task may or may not have reached the session. Nothing hands it over again: the
- *  manager fails the task `delivery-unconfirmed` and stops the seat. Only for the once task pending
+ *  manager fails the task `delivery-unconfirmed` and stops the seat. `detail` is the seat's reason,
+ *  such as the harness's error, and the terminal's data carries it. Only for the once task pending
  *  against the calling seat; the output is the terminal state committed, as `turn-yield` answers. */
 const TURN_UNCONFIRMED_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["goalId"],
-  properties: { goalId: { type: "string", minLength: 1 } },
+  properties: { goalId: { type: "string", minLength: 1 }, detail: { type: "string", minLength: 1, maxLength: 4096 } },
 } as const;
 
 const MODELS_INPUT_SCHEMA = {
@@ -1165,9 +1166,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
- *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it. */
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = `turn-unconfirmed` takes `detail`, the seat's reason its handoff failed. The input schema is
+ *  closed, so a revision-65 contract rejects the field. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

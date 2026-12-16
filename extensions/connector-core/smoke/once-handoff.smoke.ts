@@ -148,6 +148,22 @@ console.log("\n3. a dispatch given up on: the task is sealed, reported once, and
   check("a later pull of the same task offers it to no one", a.peekPendingTurns() === undefined && a.pendingWake() === 0);
 }
 
+console.log("\n3a. the adapter's reason for giving up rides the report, bounded below the manager's cap");
+{
+  const { a, state, poll } = rig();
+  state.pending = [onceRow("o3a", "refused"), onceRow("o3c", "refused at length")];
+  await poll();
+  a.claimTurns(["o3a"]);
+  a.releaseTurns(["o3a"], "Pi turn ended with error (Connection error.)");
+  a.claimTurns(["o3c"]);
+  a.releaseTurns(["o3c"], "x".repeat(5_000));
+  await tick();
+  check("the report carries the reason as the adapter gave it", state.reports[0]?.goalId === "o3a" && state.reports[0].detail === "Pi turn ended with error (Connection error.)", state.reports);
+  const long = state.reports[1]?.detail as string | undefined;
+  check("...and a long one is cut to a length the manager takes, saying how long it was",
+    typeof long === "string" && [...long].length <= 4096 && long.startsWith("x".repeat(100)) && long.endsWith("(5000 characters)"), long?.length);
+}
+
 console.log("\n3b. a task its manager settles while it waits takes no permit from a stale peek");
 {
   const { a, uid, state, poll } = rig();
@@ -474,7 +490,7 @@ console.log("\n8. a seat whose report cannot land exits its own process, even wh
     exit?.code === 1 && Number.isFinite(graceful) && lapse !== undefined && lapse >= ONCE_EXIT_GRACE_MS - 500 && lapse < ONCE_EXIT_GRACE_MS + 5_000,
     { exit, lapse, out, err: err.slice(-800) });
 }
-const EXPECTED_CELLS = 37;
+const EXPECTED_CELLS = 39;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "ONCE HANDOFF SMOKE OK ✅" : "ONCE HANDOFF SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
