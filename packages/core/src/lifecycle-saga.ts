@@ -306,6 +306,31 @@ export async function headSetCurrentRootCredential(
   await t.updateRecord(headKey(args.owner, args.actor), { ...cur.mapping, currentCredentialId: args.credentialId }, cur.revision);
 }
 
+/** The §15.5 reissue's head CAS moving the root stamp from the superseded id to its replacement
+ *  (SPEC 10, "Root rotation under 15.5"): the one named exception to the absent-to-value rule of
+ *  {@link headSetCurrentRootCredential}. Pinned to the superseded id and to `headRevision`, the store
+ *  revision of the head read the caller decided on, so of two reissues that read the same head exactly
+ *  one wins; the other gets `conflict`. Active head at the same uid only. Nothing but
+ *  `currentCredentialId` moves. */
+export async function headRotateCurrentRootCredential(
+  t: LifecycleStateTransport,
+  args: { owner: string; actor: string; lifecycleUid: string; from: string; credentialId: string; headRevision: number },
+): Promise<void> {
+  await assertOrdinaryNativeMutation(t, args);
+  if (typeof args.from !== "string" || args.from.length === 0)
+    throw new EpEnvelopeError("failed-precondition", "rotating the root credential requires the superseded id; an absent stamp is stamped by setCurrentRootCredential only");
+  if (typeof args.credentialId !== "string" || args.credentialId.length === 0 || args.credentialId === args.from)
+    throw new EpEnvelopeError("failed-precondition", "rotating the root credential requires a replacement id that differs from the superseded one");
+  const cur = await headCandidate(t, args.owner, args.actor);
+  if (cur === undefined || cur.mapping.state !== "active" || cur.mapping.lifecycleUid !== args.lifecycleUid)
+    throw new EpEnvelopeError("failed-precondition", `rotating the root credential for "${args.owner}/${args.actor}" requires an ACTIVE head at uid ${args.lifecycleUid}; found ${cur === undefined ? "no head" : `${cur.mapping.state} at ${cur.mapping.lifecycleUid}`} (SPEC 10)`);
+  if (cur.mapping.currentCredentialId !== args.from)
+    throw new EpEnvelopeError("conflict", `the head for "${args.owner}/${args.actor}" names root credential ${cur.mapping.currentCredentialId ?? "(none)"}, not the superseded ${args.from}; another reissue moved it first (SPEC 10)`);
+  if (cur.revision !== args.headRevision)
+    throw new EpEnvelopeError("conflict", `the head for "${args.owner}/${args.actor}" is at revision ${cur.revision}, not the ${args.headRevision} this reissue read; another write moved it first (SPEC 10)`);
+  await t.updateRecord(headKey(args.owner, args.actor), { ...cur.mapping, currentCredentialId: args.credentialId }, cur.revision);
+}
+
 /** The retirement's head CONTAINMENT CAS (`active → retiring`, bound to the retirement
  *  operation's durable intent). Idempotent for the operation's crash-resume; a stranger never
  *  advances it. */

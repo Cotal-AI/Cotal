@@ -58,6 +58,13 @@ export interface ChatParentPin {
   lifecycleUid: string;
   headRevision: number;
   rowDigest: string;
+  /** SHA-256 of the head as it stood, less its root stamp. Absent on a pin written before rotation:
+   *  such a pin keeps the exact-revision rule. */
+  headDigest?: string;
+  /** The parent's root credential id as the pin was taken. A moved head is a restamp only while this
+   *  root's `cred.` row is still active, so a pin without it keeps the exact-revision rule. Present only
+   *  beside `headDigest`. */
+  rootCredentialId?: string;
 }
 
 /** The full (uncompacted) row. */
@@ -99,6 +106,7 @@ const ROW_FIELDS = new Set([
 const ROW_REQUIRED = ["ver", "owner", "actor", "lifecycleUid", "holderHash", "allowSubscribe", "allowPublish", "scope", "admittedAt", "expiresAt", "parentPin", "state"];
 const TOMBSTONE_FIELDS = ["ver", "owner", "actor", "lifecycleUid", "holderHash", "state", "retiredAt", "expiresAt"];
 const PIN_FIELDS = ["actor", "lifecycleUid", "headRevision", "rowDigest"];
+const PIN_OPTIONAL = ["headDigest", "rootCredentialId"];
 
 const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const epochMs = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
@@ -149,13 +157,24 @@ export function assertChatList(list: unknown, what: string): string[] {
 
 /** Validate a closed parent pin (shared with the holder index digest). */
 export function parseChatParentPin(v: unknown, what: string): ChatParentPin {
-  if (!isRec(v) || Object.keys(v).length !== PIN_FIELDS.length || !PIN_FIELDS.every((k) => k in v))
-    throw new EpEnvelopeError("failed-precondition", `${what} is not the closed {actor, lifecycleUid, headRevision, rowDigest} pin`);
+  if (!isRec(v) || !PIN_FIELDS.every((k) => k in v) || Object.keys(v).some((k) => !PIN_OPTIONAL.includes(k) && !PIN_FIELDS.includes(k)))
+    throw new EpEnvelopeError("failed-precondition", `${what} is not the closed {actor, lifecycleUid, headRevision, rowDigest, headDigest?, rootCredentialId?} pin`);
+  if (v.headDigest !== undefined && (typeof v.headDigest !== "string" || !HEX64.test(v.headDigest)))
+    throw new EpEnvelopeError("failed-precondition", `${what} does not validate`);
+  if (v.rootCredentialId !== undefined) {
+    if (v.headDigest === undefined || typeof v.rootCredentialId !== "string")
+      throw new EpEnvelopeError("failed-precondition", `${what} does not validate`);
+    try { assertLifecycleToken(v.rootCredentialId); } catch { throw new EpEnvelopeError("failed-precondition", `${what} carries a malformed rootCredentialId`); }
+  }
   if (v.actor !== "cli" || typeof v.lifecycleUid !== "string" || typeof v.rowDigest !== "string" || !HEX64.test(v.rowDigest) ||
     typeof v.headRevision !== "number" || !Number.isSafeInteger(v.headRevision) || v.headRevision < 1)
     throw new EpEnvelopeError("failed-precondition", `${what} does not validate`);
   try { assertLifecycleToken(v.lifecycleUid); } catch { throw new EpEnvelopeError("failed-precondition", `${what} carries a malformed lifecycleUid`); }
-  return { actor: "cli", lifecycleUid: v.lifecycleUid, headRevision: v.headRevision, rowDigest: v.rowDigest };
+  return {
+    actor: "cli", lifecycleUid: v.lifecycleUid, headRevision: v.headRevision, rowDigest: v.rowDigest,
+    ...(v.headDigest !== undefined ? { headDigest: v.headDigest } : {}),
+    ...(v.rootCredentialId !== undefined ? { rootCredentialId: v.rootCredentialId } : {}),
+  };
 }
 
 function sessionsDir(dir: string): string {

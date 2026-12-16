@@ -69,6 +69,7 @@ import {
   uidReadReservation,
   headAdvanceEpochWithinTakeover,
   headSetCurrentRootCredential,
+  headRotateCurrentRootCredential,
   headBeginRetirement,
   headCompleteRetirement,
   runActivationSaga,
@@ -330,6 +331,17 @@ export async function setCurrentRootCredential(
   args: { owner: string; actor: string; lifecycleUid: string; credentialId: string },
 ): Promise<void> {
   return headSetCurrentRootCredential(transportOf(reg), args);
+}
+
+/** The §15.5 reissue's head CAS moving the root stamp from the superseded id to its replacement,
+ *  PACKAGE-INTERNAL for `root-rotation.ts`. Unlike {@link setCurrentRootCredential} it moves a stamp
+ *  from one value to another, pinned to the superseded id and to the revision of the head read the
+ *  reissue decided on. */
+export async function rotateCurrentRootCredential(
+  reg: LifecycleRegistry,
+  args: { owner: string; actor: string; lifecycleUid: string; from: string; credentialId: string; headRevision: number },
+): Promise<void> {
+  return headRotateCurrentRootCredential(transportOf(reg), args);
 }
 
 /** The retirement barrier's head CONTAINMENT CAS (SPEC 13.1: `active → retiring`, bound to the

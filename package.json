@@ -1135,6 +1135,7 @@
     "smoke:mediator-confinement:auth": "tsx implementations/auth/smoke/mediator-confinement.smoke.ts",
     "smoke:deny-new:auth": "tsx implementations/auth/smoke/deny-new.smoke.ts",
     "smoke:connect-reader-acl:auth": "tsx implementations/auth/smoke/connect-reader-acl.smoke.ts",
+    "smoke:root-rotation": "tsx implementations/auth/smoke/root-rotation.smoke.ts",
     "smoke:shape-supervisor:auth": "tsx implementations/auth/smoke/shape-supervisor.smoke.ts",
     "smoke:barrier-plane:auth": "tsx implementations/auth/smoke/barrier-plane.smoke.ts",
     "smoke:plane-claim:auth": "tsx implementations/auth/smoke/plane-claim.smoke.ts",
