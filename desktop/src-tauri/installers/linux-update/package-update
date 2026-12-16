@@ -78,6 +78,15 @@ installed_version() {
   fi
 }
 
+# The package's own dpkg selection: one successful answer, one line, `cotal`, blanks, then exactly install or hold. Anything else
+# (a non-zero exit even with output, no line, another package, two lines, no state, another state) is not a selection read.
+deb_selection() {
+  local out
+  out=$(dpkg --get-selections cotal 2>/dev/null) || return 1
+  [[ $out != *$'\n'* && $out =~ ^cotal[[:blank:]]+(install|hold)$ ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
 before_install() {
   can_run && [[ $(installed_version 2>/dev/null) == "$from" ]] && can_run || exit 0
 }
@@ -193,6 +202,15 @@ if [[ $mode == check || ( $mode == scheduled && -e $state/automatic-off ) ]]; th
   receipt installing available
   record ended newer-available '' no
   exit 0
+fi
+# A Debian hold set for cotal refuses every installing run before anything is fetched; a selection that cannot be read exactly is
+# the update's information, never permission to install.
+if [[ $kind == deb ]]; then
+  selection=$(deb_selection) || fail metadata
+  if [[ $selection == hold ]]; then
+    record ended refused held no
+    exit 0
+  fi
 fi
 receipt installing
 failure=network
