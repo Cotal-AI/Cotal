@@ -279,7 +279,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     process.stderr.write(`[cotal-connector] Accounts and MCP sign-in unavailable: ${refusal ?? "this seat has no lifecycle"}.\n`);
   }
   if (!custody && lifecycleUid && credentialStorePresent(agentHome))
-    throw new Error("OpenCode cannot reopen a private credential store without proven custody");
+    throw new Error(`OpenCode cannot reopen the private credential store: ${refusal ?? "this launch has no proven owner and lifecycle"}. Restore custody to retain the session, or remove the store at ${agentHome} to start fresh (this discards its local session history).`);
   mkdirSync(agentHome, { recursive: true });
   mkdirSync(bootDir, { recursive: true });
   reserveForkDatabase(versionRaw, dbPath);
