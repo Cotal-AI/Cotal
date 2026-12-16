@@ -29,24 +29,24 @@ function personKey() {
   assert.deepEqual(parseTagObjectKey({ kind: "person", id: alice }), { kind: "person", id: alice });
   for (const id of ["u_aaaaaaaaaaaaaaaaaaaaaaaaa", "u_aaaaaaaaaaaaaaaaaaaaaaaaaaa", "u_AAAAAAAAAAAAAAAAAAAAAAAAAA",
     "u_aaaaaaaaaaaaaaaaaaaaaaaaa1", "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "local", "alice"]) {
-    assert.throws(() => parseTagObjectKey({ kind: "person", id }), undefined, `person id ${id} must be refused, not sanitized`);
+    assert.throws(() => parseTagObjectKey({ kind: "person", id }), /tag-person-key/, `person id ${id} must be refused, not sanitized`);
   }
-  assert.throws(() => parseTagObjectKey({ kind: "person", id: ["https://idp.example", "alice"] }), undefined, "the pair form is not a person key");
+  assert.throws(() => parseTagObjectKey({ kind: "person", id: ["https://idp.example", "alice"] }), /tag-person-key/, "the pair form is not a person key");
 }
 
 function agentKey() {
   assert.deepEqual(parseTagObjectKey(agentObject), agentObject);
   for (const id of ["alice", "ag_aaaaaaaaaaaaaaaaaaaaaaaaa", "AG_aaaaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaaaaaaa", ["ag", red]]) {
-    assert.throws(() => parseTagObjectKey({ kind: "agent", id }), undefined, `agent id ${JSON.stringify(id)} is an alias or a lifecycle UID`);
+    assert.throws(() => parseTagObjectKey({ kind: "agent", id }), /agent ID/, `agent id ${JSON.stringify(id)} is an alias or a lifecycle UID`);
   }
-  assert.throws(() => parseTagObjectKey({ kind: "agent", id: red, extra: 1 }), undefined, "closed shape");
+  assert.throws(() => parseTagObjectKey({ kind: "agent", id: red, extra: 1 }), /tag-object-key/, "closed shape");
 }
 
 function endpointKey() {
   const exact = { kind: "endpoint", id: ["linear", alice] };
   assert.deepEqual(parseTagObjectKey(exact), exact);
   for (const id of ["linear", ["linear"], ["linear", "alice"], ["linear", alice, "x"], ["", alice], [alice, "linear"], { name: "linear", owner: alice }]) {
-    assert.throws(() => parseTagObjectKey({ kind: "endpoint", id }), undefined, `endpoint id ${JSON.stringify(id)}`);
+    assert.throws(() => parseTagObjectKey({ kind: "endpoint", id }), /tag-endpoint-key/, `endpoint id ${JSON.stringify(id)}`);
   }
 }
 
@@ -65,7 +65,7 @@ function assignmentRecord() {
   assert.throws(() => parseTagAssignment(row(agentObject, "team:red", alice, person(bob))), /tag-assignment/, "a person writer owns the assignment");
   assert.throws(() => parseTagAssignment({ ...ownerAgent, extra: 1 }), /tag-assignment/, "closed shape");
   assert.throws(() => parseTagAssignment({ ...ownerAgent, addedAt: 0 }), /tag-assignment/, "positive addedAt");
-  assert.throws(() => parseTagAssignment({ ...ownerAgent, writerOwner: "alice" }), undefined, "writerOwner is a person key");
+  assert.throws(() => parseTagAssignment({ ...ownerAgent, writerOwner: "alice" }), /tag-person-key/, "writerOwner is a person key");
 }
 
 function agentAssignmentLifecycle() {
@@ -115,9 +115,17 @@ function sharedOwnerQuota() {
   assert.equal(other.status, "stored", "another owner's assignments do not use this quota");
   const swapped = propose(owned, 64, { op: "set", object: agentObject, owner: alice, writer: person(alice), tag: "n:swap" });
   assert.equal(swapped.status, "stored", "the quota is tested on the result the write would commit");
-  assert.equal(swapped.status === "stored" ? swapped.assignments.length : -1, 64);
+  assert.equal(swapped.status === "stored" ? swapped.assignments.length : -1, 1, "set replaces every n value of the owner, so only n:swap remains");
   const moved = propose(owned, 64, { object: { kind: "agent", id: blue }, owner: alice, writer: person(alice), tag: "n:1" });
   assert.equal(moved.status, "stored", "the quota is per owner and object");
+}
+
+function quotaApartFromSet() {
+  const owned = Array.from({ length: 64 }, (_, i) => row(agentObject, `n:${i}`, alice, person(alice)));
+  const before = JSON.stringify(owned);
+  const refused = propose(owned, 64, { object: agentObject, owner: alice, writer: person(alice), tag: "n:64" });
+  assert.deepEqual(refused, { status: "refused", reason: "tag-owner-quota" }, "a plain add of a 65th value is over quota");
+  assert.equal(JSON.stringify(owned), before, "nothing is stored");
 }
 
 function retiredWriterReplacement() {
@@ -158,8 +166,9 @@ for (const [name, run] of [
   ["P9 a person and their agents share one 64-assignment quota per object, tested on the result", sharedOwnerQuota],
   ["P10 repeated add replaces only a retired recorded writer, keeps addedAt and owner key, audits it", retiredWriterReplacement],
   ["P11 set leaves bare names and other owners alone and audits each removal and the add", setLeavesBareAndForeign],
+  ["P12 a plain add of a 65th value of one category is refused over quota and stores nothing", quotaApartFromSet],
 ] as const) await cell(name, run);
 
 const count = suite.passed() + suite.failed();
-if (count !== 11) suite.check(`cell count: ran ${count}, expected 11`, false);
+if (count !== 12) suite.check(`cell count: ran ${count}, expected 12`, false);
 suite.finish();
