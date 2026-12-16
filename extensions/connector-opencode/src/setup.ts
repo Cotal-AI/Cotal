@@ -111,11 +111,13 @@ function place(cotal: readonly string[], wrote?: ConnectorSetupInput["wrote"], l
   }
   if (loaded) {
     if (files.every(([file, bytes]) => same(join(dir, "next", file), bytes))) return { state: "staged", changed: false };
-    wrote?.("OpenCode plugin update", writeFolder(dir, "next", files));
+    const staged = writeFolder(dir, "next", files);
+    wrote?.("OpenCode plugin update", staged);
     return { state: "staged", changed: true };
   }
   rmSync(join(dir, "next"), { recursive: true, force: true });
-  wrote?.("OpenCode plugin", writeFolder(dir, "current", files));
+  const current = writeFolder(dir, "current", files);
+  wrote?.("OpenCode plugin", current);
   if (!same(join(dir, "index.js"), entry)) {
     writeFileSync(join(dir, "index.js.tmp"), entry);
     renameSync(join(dir, "index.js.tmp"), join(dir, "index.js"));
