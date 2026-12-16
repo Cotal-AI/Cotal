@@ -120,17 +120,35 @@ try {
     assert.match(credentialCustodyRefusal(same, "2.4.3", { ...host, OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "fixture" }, uid)!, /selected model/);
     checkGate(false);
   });
-  await cell("simulated Node 22.12 eligibility refuses custody; launcher import on the installed Node does not load SQLite", () => {
+  await cell("launcher imports with SQLite disabled as a stand-in for Node 22.12", () => {
     assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.12.0"), "private credentials require Node 22.13 or later");
     assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.13.0"), undefined);
     const script = `import { pathToFileURL } from 'node:url';
-      await import(pathToFileURL(process.argv[1]).href);
-      const loaded = process.moduleLoadList.filter((entry) => /sqlite/i.test(entry));
-      if (loaded.length) { console.error('Unexpected SQLite modules: ' + loaded.join(', ')); process.exitCode = 1; }`;
-    const loaded = spawnSync(process.execPath, ["--input-type=module", "--eval", script, resolve("extensions/connector-opencode/dist/launch.js")], {
-      encoding: "utf8", timeout: 15_000,
-    });
-    assert.equal(loaded.status, 0, `launcher import: ${loaded.stderr.slice(0, 300)}`);
+      try {
+        const target = process.argv[1];
+        await import(target === 'node:sqlite' ? target : pathToFileURL(target).href);
+        const loaded = process.moduleLoadList.some((entry) => /sqlite/i.test(entry));
+        console.log(loaded ? 'sqlite-loaded' : 'ok');
+        if (loaded) process.exitCode = 2;
+      } catch (error) {
+        const code = error?.code ?? error?.name;
+        console.log('import-failed:' + (/^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'Error'));
+        process.exitCode = 1;
+      }`;
+    const probe = (target: string) => {
+      const child = spawnSync(process.execPath, ["--no-experimental-sqlite", "--input-type=module", "--eval", script, target], {
+        encoding: "utf8", timeout: 15_000,
+      });
+      const line = child.stdout?.trim() ?? "";
+      const outcome = /^(ok|sqlite-loaded|import-failed:[A-Za-z0-9_]{1,80})$/.test(line) ? line : "no-valid-outcome";
+      return { status: child.status, outcome };
+    };
+    const loaded = probe(resolve("extensions/connector-opencode/dist/launch.js"));
+    assert.deepEqual(loaded, { status: 0, outcome: "ok" });
+    const control = probe("node:sqlite");
+    assert.equal(control.status, 1, `disabled SQLite control: ${control.outcome}`);
+    assert.match(control.outcome, /^import-failed:/);
+    console.log(`INFO SQLite-disabled control: ${control.outcome}`);
   });
   await cell("private carrier preserves the boolean and rejects a non-boolean", () => {
     writeFileSync(material, JSON.stringify({ userAuth: same }), { mode: 0o600 });
