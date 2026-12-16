@@ -190,15 +190,20 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const out = await page(lane, kind);
     const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
     // The seat's own session offers a rename and the archived one an unarchive, each enabled skill a
-    // disable; no other row offers anything.
+    // disable. The recorded config sets no served setting, so Check for updates on startup reads
+    // Codex's default and, with no layer above user, offers setting-set; no other row offers anything.
     const offered = out.items.filter((r) => r.actions.length > 0);
     const offersOk = kind === "sessions"
       ? offered.length === 2 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }])
         && (offered[1] as { state?: string }).state === "archived" && JSON.stringify(offered[1]!.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
       : kind === "extensions"
         ? offered.length > 0 && offered.every((r) => (r as { category?: string }).category === "skill" && JSON.stringify(r.actions) === JSON.stringify([{ action: "extension-disable", availability: "enabled" }]))
-        : offered.length === 0;
-    check(`${kind}: the page passes the row schema, only sessions and skills offer actions, and nothing private leaks`,
+        : kind === "settings"
+          ? JSON.stringify(out.items.map((r) => [r.setting, (r as { value?: unknown }).value, r.actions])) === JSON.stringify([
+            ["check-updates-on-startup", true, [{ action: "setting-set", availability: "enabled" }]],
+          ])
+          : offered.length === 0;
+    check(`${kind}: the page passes the row schema, only sessions, skills and a setting a user-layer write decides offer actions, and nothing private leaks`,
       valid(out) && defects.length === 0 && offersOk && leaks(out).length === 0, { defects, leaks: leaks(out), offered });
   }
 }
