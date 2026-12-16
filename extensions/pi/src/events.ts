@@ -24,11 +24,16 @@ interface Adopted {
   journalPath: string;
 }
 
+export interface PiOpenRun extends DisplayedRun {
+  readonly turn: object;
+}
+
 /** One holder per native session. The file is the source, while hooks only wake its reader. */
 export class PiEvents {
   private holder?: AguiEmitterHolder<Merged<PiSessionEntry>>;
   private mapper?: TrackedPiMapper;
   private readonly continued = new Set<string>();
+  private readonly runTurns = new Map<string, object>();
   private lock?: PrincipalLock;
   private deltas?: DeltaJournal;
   private sessionId?: string;
@@ -88,10 +93,18 @@ export class PiEvents {
     this.pending = step.catch((error: Error) => this.fail(error));
   }
 
-  /** The run the event plane currently displays as open on the active session. */
-  openRun(): DisplayedRun | undefined {
+  /** The run the event plane displays as open, bound to the in-process turn that produced it. */
+  openRun(): PiOpenRun | undefined {
     const runId = this.holder?.running ? this.mapper?.openRun() : undefined;
-    return this.sessionId && runId ? { threadId: this.sessionId, runId } : undefined;
+    const turn = runId ? this.runTurns.get(runId) : undefined;
+    return this.sessionId && runId && turn ? { threadId: this.sessionId, runId, turn } : undefined;
+  }
+
+  /** Record which in-process turn owns a stream key or saved assistant entry id that can open a run. */
+  noteRunTurn(runKey: string | undefined, turn: object | undefined): void {
+    if (!runKey || !turn) return;
+    this.runTurns.set(runKey, turn);
+    if (this.runTurns.size > 64) this.runTurns.delete(this.runTurns.keys().next().value!);
   }
 
   /** Mark a saved assistant entry whose turn continues via a queued steer, keeping its run open. */
@@ -118,9 +131,13 @@ export class PiEvents {
 
   /** A piece of the reply Pi is streaming. Thinking is journaled only when reasoning is published,
    *  and never once its block is redacted: Pi then streams a placeholder, not the model's reasoning. */
-  delta(update: PiStreamUpdate): void {
+  delta(update: PiStreamUpdate, turn?: object): void {
     if (this.closing || !this.deltas || update.partial === undefined || update.contentIndex === undefined || update.delta === undefined) return;
-    const at = (kind: "text" | "thinking") => piStreamKey(update.partial!.timestamp, kind, update.contentIndex!);
+    const at = (kind: "text" | "thinking") => {
+      const key = piStreamKey(update.partial!.timestamp, kind, update.contentIndex!);
+      this.noteRunTurn(key, turn);
+      return key;
+    };
     if (update.type === "text_delta") this.deltas.append({ key: at("text"), kind: "text", text: update.delta });
     else if (update.type === "thinking_delta" && this.reasoning && !update.partial.content?.[update.contentIndex]?.redacted)
       this.deltas.append({ key: at("thinking"), kind: "reasoning", text: update.delta });
@@ -143,6 +160,7 @@ export class PiEvents {
     this.holder = undefined;
     this.mapper = undefined;
     this.continued.clear();
+    this.runTurns.clear();
     if (holder) await holder.close();
     this.deltas?.close();
     this.deltas = undefined;

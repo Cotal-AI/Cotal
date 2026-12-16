@@ -669,11 +669,11 @@ console.log("\n12. typed compact runs pi's session compaction while idle and rep
     await outcome(dispatcher.dispatch({ target: "command", name: "compact", args: "" })) === "refused/failed-precondition");
 }
 
-console.log("\n13. owner steer guards the displayed run, dispatches at turn boundary and drops on abort");
+console.log("\n13. owner steer guards the displayed run, dispatches at turn boundary and drops on abort or turn swap");
 {
   const sent: Array<{ content: string; details: PiSteerDetails }> = [];
   let active: object | undefined;
-  let open: { threadId: string; runId: string } | undefined;
+  let open: { threadId: string; runId: string; turn: object } | undefined;
   const unarmed = createPiSteer({ armed: false, openRun: () => open, activeTurn: () => active, send: () => {} });
   check("unarmed event plane names steer unsupported", typeof unarmed.dispatcher.unsupported?.() === "string");
   const steer = createPiSteer({
@@ -687,8 +687,9 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   try { steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" }); } catch (e) { idleRefused = e instanceof SteerRefused; }
   check("idle steer is refused before handover", idleRefused);
 
-  active = {};
-  open = { threadId: "t1", runId: "r1" };
+  const turn1 = {};
+  active = turn1;
+  open = { threadId: "t1", runId: "r1", turn: turn1 };
   let wrongRun = false;
   try { steer.dispatcher.steerTarget({ threadId: "t1", runId: "other" }); } catch (e) { wrongRun = e instanceof SteerRefused; }
   check("stale or mismatched run id is refused", wrongRun);
@@ -697,8 +698,9 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   const held = await steer.dispatcher.steer(target, { id: "st-1", text: "include token" });
   check("accepted steer is held pending before turn boundary", steer.pending && sent.length === 0);
   steer.onTurnBoundary(active, "stop", false);
-  check("turn boundary dispatches the steered message once", sent.length === 1 && sent[0]?.content === "include token" && sent[0]?.details.steerId === "st-1");
-  steer.onMessageStart({ role: "custom", customType: PI_STEER_CUSTOM_TYPE, details: { version: 1, steerId: "st-1" } });
+  check("turn boundary dispatches the steered message once",
+    sent.length === 1 && sent[0]?.content === "include token" && sent[0]?.details.steerId === "st-1" && sent[0]?.details.runId === "r1");
+  steer.onMessageStart({ role: "custom", customType: PI_STEER_CUSTOM_TYPE, details: { version: 1, steerId: "st-1", runId: "r1" } }, active);
   check("matching message_start settles the steer appended", same(await held.pending, { outcome: "appended" }) && !steer.pending);
 
   const target2 = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
@@ -707,6 +709,19 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   check("aborted turn boundary does not enqueue into pi", sent.length === 1);
   steer.onAgentEnd();
   check("agent end drops unconsumed steer cleanly", same(await aborted.pending, { outcome: "dropped" }) && !steer.pending);
+
+  // Race: turn1 has a pending steer, then turn1 ends and turn2 starts before the event plane flushed
+  // turn1's RUN_FINISHED (`open` still holds `r1` bound to `turn1`, while `active` is now `turn2`).
+  const target3 = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
+  const raced = await steer.dispatcher.steer(target3, { id: "st-3", text: "must drop on turn swap" });
+  const turn2 = {};
+  active = turn2;
+  let laggingRefused = false;
+  try { steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" }); } catch (e) { laggingRefused = e instanceof SteerRefused; }
+  check("a lagging openRun from turn1 is refused once turn2 is active", laggingRefused);
+  steer.onTurnBoundary(turn2, "stop", false);
+  check("a pending steer from turn1 is dropped and never sent to turn2's boundary",
+    same(await raced.pending, { outcome: "dropped" }) && !steer.pending && sent.length === 1);
 }
 
 console.log("\n14. session-rename and connected placement (no custody) serve native controls and model choices");

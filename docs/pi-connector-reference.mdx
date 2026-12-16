@@ -236,7 +236,11 @@ On an authenticated mesh, a managed Pi seat or a connected Pi host running 0.84.
 session and its journal file match the latest `sessions` read before calling `setSessionName`, refuses
 blank, multi-line, command-shaped or URL titles as `bad-request`, and confirms the saved
 `session_info` entry. On a connected Pi host, native views and `model-choices` rebind when the host
-switches sessions through `/new`, `/resume` or `/fork`.
+switches sessions locally through `/new`, `/resume` or `/fork`, or through RPC mode's `new_session`,
+`switch_session` and `fork` commands on stdin. Cotal cannot trigger a session switch or fork on an
+unmanaged connected host because Pi exposes `switchSession` and `fork` only on interactive
+`ExtensionCommandContext` and RPC stdin rather than `ExtensionAPI` or `ExtensionContext`, and an
+unmanaged host has no Manager control socket for `fork-source`.
 
 In Pi 1.7.0, changing automatic compaction or retry in Pi updates the profile. A trusted project
 setting can still override it. Pi sends no settings change notification to the extension for these

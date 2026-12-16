@@ -345,24 +345,25 @@ function bindSessionHooks(
   });
   pi.on("agent_start", async (_event, context) => {
     runtime.mesh.noteActivity();
+    runtime.driver.onAgentStart(asContext(context));
     await runtime.events?.start(context.sessionManager.getSessionId(), context.sessionManager.getSessionFile(),
       freshManagedSession || !startupSessionId && !expectedSessionId);
-    runtime.driver.onAgentStart(asContext(context));
   });
   pi.on("message_start", (event) => {
-    runtime.steer.onMessageStart(event.message);
+    runtime.steer.onMessageStart(event.message, runtime.driver.activeTurn);
     runtime.driver.onMessageStart(event.message);
   });
   pi.on("message_update", (event) => {
     const update = event.assistantMessageEvent;
     if ((update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta") && update.delta.length > 0)
       runtime.mesh.noteActivity();
-    runtime.events?.delta(update);
+    runtime.events?.delta(update, runtime.driver.activeTurn);
   });
   // Pi saves the message after its extensions see message_end, so that hook cannot read it yet.
   pi.on("message_end", () => runtime.events?.settle());
   /** Read what Pi has saved so far onto the event plane. */
-  const readSaved = (context: ExtensionContext): void => {
+  const readSaved = (context: ExtensionContext, turn?: object): void => {
+    runtime.events?.noteRunTurn(context.sessionManager.getLeafId() ?? undefined, turn);
     runtime.events?.start(context.sessionManager.getSessionId(), context.sessionManager.getSessionFile());
     runtime.events?.flush(context.sessionManager.getSessionId(), context.sessionManager.getSessionFile());
   };
@@ -372,7 +373,7 @@ function bindSessionHooks(
   pi.on("tool_execution_start", (event, context) => {
     runtime.mesh.noteActivity();
     runtime.driver.onToolStart(event.toolName);
-    readSaved(context);
+    readSaved(context, runtime.driver.activeTurn);
   });
   pi.on("tool_execution_update", () => runtime.mesh.noteActivity());
   pi.on("tool_execution_end", () => {
@@ -386,14 +387,15 @@ function bindSessionHooks(
     runtime.events?.finishTurn(context.sessionManager.getSessionId(), context.sessionManager.getSessionFile());
   });
   pi.on("turn_end", (event, context) => {
+    const turn = runtime.driver.activeTurn;
     const stopReason = (event.message as { stopReason?: string } | undefined)?.stopReason;
     const aborted = context.signal?.aborted === true;
-    runtime.steer.onTurnBoundary(runtime.driver.activeTurn, stopReason, aborted);
+    runtime.steer.onTurnBoundary(turn, stopReason, aborted);
     const continuing = !aborted && stopReason !== "error" && stopReason !== "aborted" &&
       (stopReason === "toolUse" || runtime.steer.pending || runtime.driver.hasUnstartedBatch || context.hasPendingMessages?.() === true);
     const leafId = continuing ? context.sessionManager.getLeafId() : undefined;
     if (leafId) runtime.events?.noteContinuedEntry(leafId);
-    readSaved(context);
+    readSaved(context, turn);
     runtime.native?.changed();
   });
   pi.on("session_shutdown", async (event, context) => {
