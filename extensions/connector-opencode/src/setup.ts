@@ -52,6 +52,25 @@ function materialize(cotal: readonly string[], wrote?: ConnectorSetupInput["wrot
   return dest;
 }
 
+/** The person's global OpenCode config: `opencode.jsonc` or `opencode.json`, whichever exists,
+ *  under the OpenCode config folder. `opencode.json` when neither does. */
+export function openCodeConfigFile(): string {
+  const dir = join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "opencode");
+  for (const name of ["opencode.jsonc", "opencode.json"]) if (existsSync(join(dir, name))) return join(dir, name);
+  return join(dir, "opencode.json");
+}
+
+/** Whether the person's config names this folder with the personal option on. Read only, and a text
+ *  match, because the file is JSONC the person owns. */
+export function entryPresent(text: string, dir = personalPluginDir()): boolean {
+  return text.includes(JSON.stringify(dir)) && /"personal"\s*:\s*true/.test(text);
+}
+
+function configHasEntry(): boolean | undefined {
+  try { return entryPresent(readFileSync(openCodeConfigFile(), "utf8")); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined; }
+}
+
 function installed(): string | undefined {
   try { return readFileSync(join(personalPluginDir(), "release"), "utf8").trim(); } catch { return undefined; }
 }
@@ -60,7 +79,20 @@ function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
   const row = (state: ConnectorStatusRow["state"], text: string): ConnectorStatusRow => ({ label: "OpenCode plugin", state, text });
   const at = installed();
   if (at === undefined) return row("off", "not installed · run `cotal setup` in a terminal to connect OpenCode chats you open yourself");
-  return at === version ? row("ok", "current") : row("warn", "stale · run `cotal update`");
+  if (at !== version) return row("warn", "stale · run `cotal update`");
+  const entry = configHasEntry();
+  if (entry === undefined) return row("warn", `plugin directory ready; ${openCodeConfigFile()} could not be read`);
+  return entry ? row("ok", "current") : row("warn", `plugin directory ready; config entry not found · add ${configEntry()} to "plugins" in ${openCodeConfigFile()}`);
+}
+
+/** What the person does to turn the plugin on. Setup never writes their config. */
+function applyText(dir: string): string {
+  const file = openCodeConfigFile();
+  const already = configHasEntry() === true;
+  return `${release()} at ${dir}. ` + (already
+    ? `${file} already names it. OpenCode loads it on its next start (\`opencode service restart\`).`
+    : `Setup did not edit your OpenCode config. To turn it on, add this entry to the "plugins" list in ${file}: ${configEntry(dir)}. ` +
+      "Then run `opencode service restart`. OpenCode loads the plugin, and every later `cotal update` copy of it, on its next start.");
 }
 
 export const opencodeSetupProvider: ConnectorSetupProvider = {
@@ -75,7 +107,7 @@ export const opencodeSetupProvider: ConnectorSetupProvider = {
     context: [DOCS_URL],
     run({ cotal, wrote }: ConnectorSetupInput) {
       const dir = materialize(cotal, wrote);
-      return `${release()} at ${dir}. To turn it on, add ${configEntry(dir)} to "plugins" in ~/.config/opencode/opencode.json, then restart OpenCode with \`opencode service restart\``;
+      return applyText(dir);
     },
   },
   refresh: {
@@ -86,7 +118,7 @@ export const opencodeSetupProvider: ConnectorSetupProvider = {
     run({ cotal }: ConnectorSetupInput) {
       if (installed() === undefined) return "not installed";
       const dir = materialize(cotal);
-      return `${release()} at ${dir}; restart OpenCode with \`opencode service restart\` to load it`;
+      return `${release()} at ${dir}; OpenCode loads it on its next start (\`opencode service restart\`)`;
     },
   },
   status: (input) => [statusRow(input)],
