@@ -69,7 +69,8 @@ export function isFinal(state: SentState): boolean {
   return FINAL.has(state.kind);
 }
 
-/** The items the owner sent this session, by id, in the order they were sent. Past
+/** The items the owner sent this session, and the queued ones it adopted from the seat's read-back
+ *  list, by id, in the order they were taken in. Past
  *  {@link SENT_ITEMS_MAX} items the oldest final ones are dropped, then the oldest waiting ones, and each
  *  label keeps at most {@link SENT_LABEL_MAX} code points. */
 export class SentTracker {
@@ -169,6 +170,17 @@ export class SentTracker {
     const kept = this.items.get(id)!;
     this.bound();
     return kept;
+  }
+
+  /** Take on a `queued` item the seat's read-back list shows and this tracker does not hold, as after
+   *  a reload (SPEC 13.22 "Sent"). It is never sent again; it is held only so it can be followed and
+   *  cancelled. Returns undefined when the id is held already. */
+  adopt(id: string, kind: Exclude<SentKind, "steer">, label: string, at: number): SentItem | undefined {
+    if (this.items.has(id)) return undefined;
+    const item: SentItem = { id, kind, label: shortLabel(label), state: { kind: "queued" }, at };
+    this.items.set(id, item);
+    this.bound();
+    return this.items.get(id);
   }
 
   /** Take a state from `command-state` or `command-cancel`. A state at or below the one held is
