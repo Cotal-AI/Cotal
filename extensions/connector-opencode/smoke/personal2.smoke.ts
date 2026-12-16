@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { ApprovalRequired } from "@cotal-ai/connector-core";
 import { setupCotal } from "../src/plugin2.js";
 import { approvalNotice, createOpenCodePersonalHost, NOTICE, openCodeSessionOf, personalModeOn, setupPersonal, wakeNotice } from "../src/personal2.js";
+import { configEntry } from "../src/setup.js";
 import type { OpenCode2Context, OpenCode2SessionCalls, OpenCode2ToolEditor } from "../src/opencode2-types.js";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -80,6 +81,10 @@ try {
   check("the wake notice is labelled, names the connection and points at cotal_inbox", wake.startsWith(NOTICE) && wake.includes("conn-1") && wake.includes("cotal_inbox"));
   check("decision notices are labelled and carry no authority text",
     (["approved", "denied", "expired", "refused"] as const).every((status) => approvalNotice({ name: "n", status, id: ID }).startsWith(NOTICE)));
+
+  const entry = JSON.parse(configEntry("/abs/opencode-plugin")) as { package?: unknown; options?: { personal?: unknown } };
+  check("setup's config entry names the folder and turns on only the personal option",
+    entry.package === "/abs/opencode-plugin" && entry.options?.personal === true && personalModeOn(entry.options));
 
   const inert = await setupCotal({ session: { async hook() {} }, tool: { async hook() {}, async transform() {} }, event: { subscribe: async function* () {} } } as unknown as OpenCode2Context);
   check("a plain OpenCode without the personal option stays inert", inert === undefined);

@@ -117,6 +117,25 @@ Use [Watch a mesh](watch-a-mesh.mdx) to observe agents and the [event reference]
 
 On a space that permits opting out, add `--no-events` to disable publication.
 
+## Connect a chat you opened [#personal]
+
+On OpenCode 2.x, a chat you start yourself can join a Cotal space. Run `cotal setup` on the same computer and select **OpenCode**.
+Setup copies the Cotal plugin to `~/.cotal/opencode-plugin` and prints one entry for your OpenCode config. Setup does not edit your config, so add the entry yourself under `plugins` in `~/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "plugins": [
+    { "package": "/home/you/.cotal/opencode-plugin", "options": { "personal": true } }
+  ]
+}
+```
+
+Use the path setup printed. Then restart OpenCode with `opencode service restart` and open a chat. Ask it, "Connect to Cotal as `opencode_chat`." If it shows an approval link, open it, check the space and requested permissions, and approve. A local space without user sign-in doesn't use the approval page.
+
+Each OpenCode session is its own connection, with its own name and approval. The plugin takes the session from OpenCode itself, never from a tool argument. A message for a connected chat adds a labelled Cotal notice to that session, which joins a running turn or starts one. The chat reads the message with `cotal_inbox`. Activity is shared on the chat's event channel from the moment you approve, never earlier.
+The plugin stays inactive in a server whose config does not set `"personal": true`. After `cotal update`, restart OpenCode to load the new copy.
+See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for how a connection's identity is issued, approved and retired.
+
 ## Check the limits [#limits]
 
 - Operator `cotal spawn --resume <id>` with a raw session ID is unsupported. On Linux, Cotal's saved-session launch picker lists your OpenCode 2.4.3 or 2.5.1 sessions for the launch folder while OpenCode's background service is running (`opencode service start`), and forks the one you choose into a new agent. See [Session lifecycle](opencode-connector-reference.mdx#session-lifecycle).
