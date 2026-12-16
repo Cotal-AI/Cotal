@@ -197,6 +197,22 @@ function tasksPage(query: NativeReadQuery, data: Raw, id: Id): NativeReadPage {
   return page(query, digest(["tasks", id("session", session), sorted]), sorted);
 }
 
+function mcpControl(bridge: () => BridgeServer | undefined, id: Id, scope: NativeScope) {
+  let latest = new Map<string, NativeRows["mcp"]>();
+  return {
+    async read(query: NativeReadQuery): Promise<NativeReadPage> {
+      const live = bridge();
+      if (!live) throw new Error("the Hermes bridge is not started");
+      const rows = mcpRows(await live.ask("native", { kind: "mcp" }), id, scope, scope === "managed" && live.nativeMcpWrites === true);
+      latest = new Map(rows.map((row) => [row.id, row]));
+      return page(query, digest(["mcp", rows]), rows);
+    },
+    async act(live: BridgeServer, request: NativeActRequest): Promise<void> {
+      await writeMcp(live, request, id, latest.get(request.resourceId));
+    },
+  };
+}
+
 /** The seat's native dispatcher. `bridge` is read at each call. `managedProfile` says the gateway runs
  *  the profile the launch wrote, the only one whose sessions the owner may rename or archive. */
 type NativeBridge = Pick<BridgeServer, "ask"> & Partial<Pick<BridgeServer, "idle" | "nativeCheckpoints" | "nativeTasks" | "watchCheckpoints">>;
@@ -207,7 +223,7 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
   const scope: NativeScope = opts.managedProfile ? "managed" : "profile";
   /** The native session behind each session id the latest sessions read issued, and its row. */
   let sessions = new Map<string, { key: string; row: SessionRow }>();
-  let mcp = new Map<string, NativeRows["mcp"]>();
+  const mcp = mcpControl(bridge, id, scope);
   let notify: (() => void) | undefined;
 
   const ask = async (request: "native" | "native_act", args: Raw): Promise<Raw> => {
@@ -242,12 +258,7 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
   };
 
   const readers: Record<string, (query: NativeReadQuery) => Promise<NativeReadPage>> = {
-    async mcp(query) {
-      const live = bridge();
-      const rows = mcpRows(await ask("native", { kind: "mcp" }), id, scope, opts.managedProfile === true && live?.nativeMcpWrites === true);
-      mcp = new Map(rows.map((row) => [row.id, row]));
-      return page(query, digest(["mcp", rows]), rows);
-    },
+    mcp: mcp.read,
     async extensions(query) {
       const rows = extensionRows(await ask("native", { kind: "extensions" }), id, scope);
       return page(query, digest(["extensions", rows]), rows);
@@ -298,7 +309,7 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
     const live = bridge();
     if (opts.managedProfile && live?.nativeMcpWrites && MCP_WRITES.has(request.action)) {
       if (!live.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
-      await writeMcp(live, request, id, mcp.get(request.resourceId));
+      await mcp.act(live, request);
       notify?.();
       return { status: "applied" };
     }
