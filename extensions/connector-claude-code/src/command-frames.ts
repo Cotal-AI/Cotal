@@ -202,8 +202,9 @@ function policyList(v: unknown, field: string, each: (f: Fields) => void): void 
 }
 
 function policy(f: Fields): void {
-  if (!isFields(f.effective)) refuse("effective is not an object");
-  for (const [key, value] of Object.entries(f.effective)) {
+  const effective = f.effective;
+  if (!isFields(effective)) refuse("effective is not an object");
+  for (const [key, value] of Object.entries(effective)) {
     matches(key, PREFERENCE, "an effective key");
     if (typeof value !== "boolean" && !(typeof value === "string" && MODEL.test(value))) refuse(`effective ${key} is not a boolean or a word`);
   }

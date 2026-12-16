@@ -42,7 +42,8 @@ export async function claudeInteractiveNativeProof(p: SeatProbe, ctx: RunCtx): P
   const quiet = !fixture || p.providerSaw!(started).length === 0;
   // Cloud offers a Manager live fork only on a seat whose presence publishes native controls with a counter.
   const forkVisible = serves?.nativeControls === true && p.mesh.nativeCounter?.(p.seat)?.runtime === runtimeId;
-  const ok = kinds === "mcp,extensions,sessions+,checkpoints+,rules,hooks,settings" && serves?.nativeControls === true && serves.nativeActions === true &&
+  // The session row is writable only where the installed Claude Code lists /rename (cell 24).
+  const ok = /^mcp,extensions,sessions\+?,checkpoints\+,rules,hooks,settings$/.test(kinds) && serves?.nativeControls === true && serves.nativeActions === true &&
     forkVisible && notServed && engine && closed && pointsOk && prefs && policy && !leaked && writeRefused && agrees && quiet;
   return cell(16, "native discovery", ok ? "pass" : "fail",
     `catalog ${kinds}; presence ${serves?.nativeControls}/${serves?.nativeActions}, counter under this runtime (live fork shown) ${forkVisible}; tasks unimplemented ${notServed}; Cotal server, plugin and mode ${engine}; checkpoints read ${pointsOk}; ` +

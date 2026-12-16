@@ -126,11 +126,12 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       // the list a switch is checked against.
       listModelChoices: async (signal: AbortSignal): Promise<ModelChoice[]> => {
         // Reading the list starts a headless `claude`, so the seat keeps the first list it read.
-        choices ??= o.models!.catalog().then((catalog) => {
+        const reading: Promise<ModelChoice[]> = choices ?? o.models!.catalog().then((catalog) => {
           if (catalog.unavailable !== undefined) throw new Error(catalog.unavailable);
           return catalog.models.map((m) => ({ model: m.id, variants: (m.variants ?? []).map((v) => v.name) }));
         });
-        const listed = await choices.catch((e: unknown) => { choices = undefined; throw e; });
+        choices = reading;
+        const listed = await reading.catch((e: unknown): never => { choices = undefined; throw e; });
         signal.throwIfAborted();
         return listed;
       },

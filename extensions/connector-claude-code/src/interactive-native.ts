@@ -21,7 +21,7 @@ import type { CommandAsk, EnginePlugin, EngineServer, ModAnswer } from "./comman
 import { nativePage, preferenceRows, rowId } from "./structured-native.js";
 import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 
-const SETTINGS_KINDS: readonly NativeKind[] = ["rules", "hooks", "settings"];
+const BASE_KINDS: readonly NativeKind[] = ["sessions", "rules", "hooks", "settings"];
 const POLICY_MS = 5_000;
 const REWIND_ACTIONS: readonly NativeActionName[] = ["checkpoint-preview", "checkpoint-restore"];
 const TITLE_CHECKS = [250, 1_000, 3_000, 10_000];
@@ -29,14 +29,16 @@ const NO_FEED = "this session names no Claude Code process, so no command mod re
 
 type Policy = Extract<ModAnswer, { op: "policy" }>;
 
+type NativeOp = "policy" | "checkpoints" | "rewind" | "rename";
+
 /** One request to the mod, bounded, answered with its own op. A late or mismatched answer throws. */
-async function ask<Op extends "policy" | "checkpoints" | "rewind" | "rename">(feed: CommandFeed, request: Extract<CommandAsk, { op: Op }>): Promise<Extract<ModAnswer, { op: Op }>> {
+async function ask<Op extends NativeOp>(feed: CommandFeed, request: CommandAsk & { op: Op }): Promise<Extract<ModAnswer, { op: Op }>> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`the command mod did not answer the ${request.op} request in time`)), POLICY_MS);
   });
   try {
-    const answer = await Promise.race([feed.request(request), late]);
+    const answer: ModAnswer = await Promise.race([feed.request(request), late]);
     if (answer.op !== request.op) throw new Error(`the command mod did not answer the ${request.op} request`);
     return answer as Extract<ModAnswer, { op: Op }>;
   } finally {
@@ -44,7 +46,7 @@ async function ask<Op extends "policy" | "checkpoints" | "rewind" | "rename">(fe
   }
 }
 
-const readPolicy = (feed: CommandFeed): Promise<Policy> => ask(feed, { op: "policy" });
+const readPolicy = (feed: CommandFeed): Promise<Policy> => ask<"policy">(feed, { op: "policy" });
 
 const CONNECTION: Record<EngineServer["state"], NativeMcpConnection> = {
   connected: "connected", pending: "connecting", failed: "failed", "needs-auth": "needs-auth", disabled: "disabled",
@@ -97,7 +99,7 @@ function rows(kind: NativeKind, policy: Policy, salt: Buffer): NativeRow[] {
 type Points = Map<string, { index: number; digest: string }>;
 
 async function checkpointPage(f: CommandFeed, salt: Buffer, points: Points, query: Parameters<NativeDispatcher["read"]>[0]): Promise<NativeReadPage> {
-  const { points: read } = await ask(f, { op: "checkpoints" });
+  const { points: read } = await ask<"checkpoints">(f, { op: "checkpoints" });
   points.clear();
   const rows = read.map(({ index, digest }): NativeRow => {
     const id = rowId(salt, "checkpoints", `${index}\0${digest}`);
@@ -124,7 +126,7 @@ function sessionRows(policy: Policy, salt: Buffer, canConfirm: boolean): NativeR
  *  confirms a rename in the session's transcript; without it no rename is offered. */
 export function interactiveNative(feed: () => CommandFeed | undefined, titled?: TitleCheck): NativeDispatcher {
   const salt = randomBytes(32);
-  let kinds: ReadonlySet<NativeKind> = new Set(SETTINGS_KINDS);
+  let kinds: ReadonlySet<NativeKind> = new Set(BASE_KINDS);
   let actions: ReadonlySet<NativeActionName> = new Set();
   let notify: (() => void) | undefined;
   const points: Points = new Map();
@@ -137,7 +139,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
    *  probe at each reader's hello learns: a change during a read would fence that read off. */
   const learn = (policy: Policy): void => {
     const next = new Set<NativeKind>([...(policy.servers ? ["mcp" as const] : []), ...(policy.plugins ? ["extensions" as const] : []),
-      "sessions", ...(policy.rewind ? ["checkpoints" as const] : []), ...SETTINGS_KINDS]);
+      ...(policy.rewind ? ["checkpoints" as const] : []), ...BASE_KINDS]);
     const offered = new Set<NativeActionName>([...(policy.rewind ? REWIND_ACTIONS : []), ...(policy.renamable && titled ? ["session-rename" as const] : [])]);
     if ([...next].join() === [...kinds].join() && [...offered].join() === [...actions].join()) return;
     kinds = next;
@@ -146,13 +148,13 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   };
   const probe = (): void => {
     const f = feed();
-    if (!f || f.unsupported() !== undefined) { kinds = new Set(SETTINGS_KINDS); actions = new Set(); return; }
+    if (!f || f.unsupported() !== undefined) { kinds = new Set(BASE_KINDS); actions = new Set(); return; }
     void readPolicy(f).then(learn, () => {});
   };
   /** Runs /rename, then reads the session's transcript for the title. `applied` only once it shows;
    *  a title that shows later settles the action, and one that never shows leaves it unknown. */
   const renameSession = async (f: CommandFeed, title: string, settle: (o: NativeSettlement) => void): Promise<NativeActResult> => {
-    const answer = await ask(f, { op: "rename", title });
+    const answer = await ask<"rename">(f, { op: "rename", title });
     if (answer.outcome === "refused") throw new NativeRefused(answer.reason, "failed-precondition");
     notify?.();
     if (await titled!(answer.session, title)) return { status: "applied" };
@@ -174,7 +176,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       const point = points.get(request.resourceId);
       if (!point) throw new NativeRefused("read the checkpoints again", "not-found");
       const preview = request.action === "checkpoint-preview";
-      const answer = await ask(served(), { op: "rewind", ...point, preview });
+      const answer = await ask<"rewind">(served(), { op: "rewind", ...point, preview });
       if (answer.outcome === "refused") throw new NativeRefused(answer.reason, "failed-precondition");
       if (preview) return { status: "preview", restorable: true };
       // The conversation changed, so every view of it is stale.
