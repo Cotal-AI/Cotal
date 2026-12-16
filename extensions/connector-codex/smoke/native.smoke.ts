@@ -841,7 +841,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const updates = by(view, "check-updates-on-startup");
     stopApplying();
     const unread = await act(lane, view, updates.id, false);
-    check("setting-set: a write Codex answers but does not read back is unknown", unread.ok && unread.data.state.status === "unknown", unread);
+    check("setting-set: a write Codex answers but does not read back is unknown, after one config/batchWrite of that key",
+      unread.ok && unread.data.state.status === "unknown" && writes(host).length === 1 && writes(host)[0]!.params.key === "check_for_update_on_startup", { unread, w: writes(host) });
   }
   {
     // A fresh seat: an unknown action keeps the lane's one slot until it settles.
