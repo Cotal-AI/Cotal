@@ -47,8 +47,8 @@
  *  W27 RED: a hold printed with six tabs, as dpkg 1.21 prints it, refuses the plain install as held, fetching nothing;
  *  W28 control: an unheld cotal printed with six tabs refuses nothing: the plain install installs once;
  *  W29-W33 RED: a selection read that is not one exact, successful answer for cotal (exit 2 with nothing on stdout, empty, another
- *      package only, cotal twice, cotal with no state) is unknown: the worker ends the run at stage check with changed no, fetches
- *      and installs nothing, and does not record it as held or installed. Which failure word it records is not yet ruled;
+ *      package only, cotal twice, cotal with no state) is unknown, never held: the worker ends the run failed metadata at stage
+ *      check with changed no, and fetches and installs nothing;
  *  W34 control: with automatic installs off, a plain install refuses opted-out before any selection read, even when that read
  *      would fail;
  *  W35 control: a check of a held package records newer-available at check and fetches nothing; a check never refuses as held.
@@ -252,11 +252,11 @@ const names = {
   w26: "an rpm excludepkgs naming another package refuses nothing: the plain install installs once",
   w27: "a hold printed with six tabs refuses the plain install as held, fetching nothing",
   w28: "an unheld cotal printed with six tabs refuses nothing: the plain install installs once",
-  w29: "a selection read that fails with exit 2 and no output is unknown: nothing fetched or installed, not held",
-  w30: "an empty selection answer is unknown: nothing fetched or installed, not held",
-  w31: "a selection answer for another package only is unknown: nothing fetched or installed, not held",
-  w32: "a selection answer naming cotal twice is unknown: nothing fetched or installed, not held",
-  w33: "a selection answer for cotal with no state is unknown: nothing fetched or installed, not held",
+  w29: "a selection read that fails with exit 2 and no output ends failed metadata at check: nothing fetched or installed, not held",
+  w30: "an empty selection answer ends failed metadata at check: nothing fetched or installed, not held",
+  w31: "a selection answer for another package only ends failed metadata at check: nothing fetched or installed, not held",
+  w32: "a selection answer naming cotal twice ends failed metadata at check: nothing fetched or installed, not held",
+  w33: "a selection answer for cotal with no state ends failed metadata at check: nothing fetched or installed, not held",
   w34: "with automatic installs off, a plain install refuses opted-out even when the selection read would fail",
   w35: "a check of a held package records newer-available at check and fetches nothing",
 };
@@ -504,12 +504,9 @@ try {
     if (r.status === null) return "unreached";
     return installedOnce(box, id, r);
   });
-  /** An unknown hold reading: the run ended at check with changed no, nothing fetched or installed, and neither held nor installed. */
-  const unknownHold = (box: Box, id: string, r: Run): boolean => {
-    const file = runFile(box, id);
-    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && file?.state === "ended" && file.stage === "check"
-      && file.changed === "no" && !(file.outcome === "refused" && file.code === "held") && file.outcome !== "installed";
-  };
+  /** An unknown hold reading: the run ends failed metadata at check with changed no, and nothing is fetched or installed. */
+  const unknownHold = (box: Box, id: string, r: Run): boolean =>
+    count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "failed", "metadata", "check", "no");
   for (const [name, form, label] of [
     [names.w29, "fail", "install_selection_fails"],
     [names.w30, "empty", "install_selection_empty"],
