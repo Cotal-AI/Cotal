@@ -196,6 +196,13 @@ Reconnecting without a new approval requires a saved resume proof. If a conversa
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
 
+A connected conversation's owner can read its native controls: the conversation's own session and the saved and archived sessions of its folder, a listed session's history, installed plugins and skills, the account, rate limits and settings.
+The plugin's server reaches Codex through a second `codex app-server` on your Codex home, which reads Codex's store but has not loaded the conversation.
+So MCP servers, background tasks and hooks are not shown, because Codex serves them only to the process running the conversation.
+The owner can archive another saved session of the folder and unarchive an archived one. Codex refuses a session another Codex process has open, and a session Codex reports running offers archive locked.
+The conversation's own session is never archived or renamed from Cotal: rename it in Codex with `/rename`.
+Nothing changes your Codex configuration: skills, settings and MCP sign-in are not offered here.
+
 The plugin needs a Codex release that serves `thread/queue/add`; tested on 0.156.1, 0.163.0 and 0.166.0-alpha.6.
 The marketplace filter works on those releases and on 0.171.0.
 If Codex reports that the queue method is unavailable, `cotal_connect` asks you to update before it requests a connection.

@@ -38,6 +38,11 @@ class CodexRpcRefusal extends Error {
   }
 }
 
+/** Codex answered with an error: the request changed nothing. */
+export function isCodexRefusal(error: unknown): boolean {
+  return error instanceof Error && error.cause instanceof CodexRpcRefusal;
+}
+
 function hasRpcRefusal(error: unknown, kind: CodexRpcRefusal["kind"]): boolean {
   return error instanceof Error && error.cause instanceof CodexRpcRefusal && error.cause.kind === kind;
 }
@@ -171,6 +176,12 @@ export class CodexController {
     await this.start();
     try { return (await this.send(method, params)) as Record<string, unknown>; }
     catch (e) { throw new Error(`${(e as Error).message} (${method})`, { cause: e }); }
+  }
+
+  /** One native-control request for a connected conversation (native-connected.ts allows the
+   *  methods). Codex's error answer rejects with a cause {@link isCodexRefusal} recognizes. */
+  native(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.call(method, params);
   }
 
   /** The thread as Codex records it, with its rollout checked to be its own, in this home. */
