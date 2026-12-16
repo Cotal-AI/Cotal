@@ -23,6 +23,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const { createServer } = await import("node:http");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
+  const promptAcceptance = process.argv.includes("--connected-prompts");
+  if (promptAcceptance && process.platform !== "linux") {
+    console.log("Connected Claude prompt acceptance needs Linux.");
+    process.exit(0);
+  }
   const home = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}personal-native-`));
   const root = join(home, "workspace");
   mkdirSync(root);
@@ -36,7 +41,6 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
   const { saveIdpSession } = await import("../src/login.js");
   const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
-  const promptAcceptance = process.argv.includes("--connected-prompts");
   const prompts = promptAcceptance ? await import("./_claude-connected-prompts.js") : undefined;
   const { pickFreePort } = await import("./_free-port.js");
   const { EMPTY, startApprovalAuthority } = await import("./_approval-authority.js");

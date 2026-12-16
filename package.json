@@ -805,6 +805,7 @@
     "smoke:prompt-desk:auth": "tsx extensions/connector-core/smoke/prompt-desk-auth.smoke.ts",
     "smoke:hook-relay-hold": "tsx extensions/connector-core/smoke/hook-relay-hold.smoke.ts",
     "smoke:claude-permission-prompts": "tsx extensions/connector-claude-code/smoke/permission-prompts.smoke.ts",
+    "smoke:claude-connected-prompts": "tsx implementations/auth/smoke/personal-native-auth.smoke.ts --connected-prompts",
     "smoke:agent-commands:auth": "tsx extensions/connector-core/smoke/agent-commands-auth.smoke.ts",
     "smoke:agent-endpoint-served": "tsx extensions/connector-core/smoke/agent-endpoint-served.smoke.ts",
     "smoke:first-command": "tsx extensions/connector-core/smoke/first-command.smoke.ts",

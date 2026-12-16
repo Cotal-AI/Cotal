@@ -10,6 +10,7 @@ import { CotalEndpoint, type AgentPrompt, type EpPrincipal, type PromptsOutput, 
 import type { createAppHost } from "../../../extensions/connector-claude-code/src/app-host.js";
 import { bindPersonalSession, readPersonalBinding } from "../../../extensions/connector-claude-code/src/native-binding.js";
 import { nativeSocketPath, openWakeFeed, wakeSocketPath } from "../../../extensions/connector-claude-code/src/wake-feed.js";
+import { personalRoutes } from "../../../extensions/connector-claude-code/src/personal-hook-routes.js";
 
 type Host = ReturnType<typeof createAppHost>;
 type Connection = NonNullable<Awaited<ReturnType<Host["find"]>>>;
@@ -55,8 +56,8 @@ async function openOwner(o: Fixture): Promise<CotalEndpoint> {
     lifecycleUid: o.uid, channels: [], consume: false, registerPresence: false, watchChannels: false, watchPresence: true,
     card: { owner: o.owner, actor: "cli", name: "cli", kind: "agent" } });
   endpoint.on("error", () => {});
-  await endpoint.start();
-  return endpoint;
+  try { await endpoint.start(); return endpoint; }
+  catch (error) { await endpoint.stop().catch(() => {}); throw error; }
 }
 
 function promptCalls(owner: CotalEndpoint, connection: Connection) {
@@ -105,6 +106,8 @@ async function checkPrompts(o: Fixture, root: string, observed: Record<string, u
   const run = (name: string, payload?: Record<string, unknown>) => hook(event(name, payload), root, script.signal);
   const calls = promptCalls(owner, o.a);
   const legacy = nativeSocketPath(wakeSocketPath(process.pid));
+  const control = personalRoutes(base.session_id, base.transcript_path)[0]?.endpoint.path;
+  assert(control, "the explicitly bound host announced an authenticated hook route");
   const permission = { tool_name: "Bash", tool_input: { command: "printf PRIVATE_TOOL_INPUT" } };
   const started = observed.length;
   const next = async () => {
@@ -114,7 +117,7 @@ async function checkPrompts(o: Fixture, root: string, observed: Record<string, u
   try {
     assert.equal(await run("UserPromptSubmit", { prompt: "PRIVATE_PROMPT" }), "");
     assert.equal(await run("PreToolUse", permission), "");
-    await sendUnproven(legacy, event("PermissionRequest", permission));
+    for (const socket of [legacy, control]) await sendUnproven(socket, event("PermissionRequest", permission));
     assert.equal((await calls.list()).open.length, 0, "an unproven local frame cannot open a prompt");
 
     const decision = run("PermissionRequest", permission);
@@ -124,8 +127,10 @@ async function checkPrompts(o: Fixture, root: string, observed: Record<string, u
     assert.deepEqual(pending.content.subject, { type: "tool", name: "Bash", cwd: root, input: { kind: "shown", value: permission.tool_input } });
     assert.equal((await promptCalls(owner, o.b).list()).open.length, 0, "the other session did not receive the hold");
     assert.equal(await run("Notification", { notification_type: "permission_prompt" }), "");
-    for (const name of ["PostToolBatch", "Stop", "SessionEnd"])
-      await sendUnproven(legacy, event(name, { tool_calls: [permission] }));
+    for (const socket of [legacy, control]) {
+      for (const name of ["PostToolBatch", "Stop", "SessionEnd"])
+        await sendUnproven(socket, event(name, { tool_calls: [permission] }));
+    }
     assert.equal((await calls.read(pending.id)).prompt.state.kind, "open", "unproven lifecycle cannot settle a held prompt or end its session");
 
     const holdMs = 180_000;
@@ -144,12 +149,13 @@ async function checkPrompts(o: Fixture, root: string, observed: Record<string, u
     void question.catch(() => {});
     const form = await next();
     assert.equal(form.content.kind, "question");
-    const reply = await calls.answer(form, "submit", { values: { q1: "South" } });
+    const reply = await calls.answer(form, "submit", { values: { q0: "South" } });
     assert(reply.state.kind === "sent" && reply.state.delivery === "delivered");
     assert.deepEqual((await question).trim().split("\n").map((line) => JSON.parse(line)), [{ hookSpecificOutput: {
       hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: { questions, answers: { "Take which route?": "South" } } },
     } }]);
     assert.equal(await run("PostToolBatch", { tool_calls: [{ tool_name: "AskUserQuestion", tool_input: { questions } }] }), "");
+    assert.equal((await calls.list()).open.length, 0, "authenticated batch evidence settles the question");
     assert.equal(await run("SessionEnd"), "");
     assert.deepEqual(observed.slice(started).map((row) => row.hook_event_name),
       ["UserPromptSubmit", "PreToolUse", "Notification", "StopFailure", "PostToolBatch", "SessionEnd"]);
@@ -167,7 +173,8 @@ export async function connectedPromptFeed(host: Host, root: string) {
   const old = process.env.TMPDIR;
   process.env.TMPDIR = root;
   const observed: Record<string, unknown>[] = [];
-  const feed = await openWakeFeed(process.pid);
+  const restore = () => { if (old === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = old; };
+  const feed = await openWakeFeed(process.pid).catch((error: unknown) => { restore(); throw error; });
   feed.onNative(async (event, proven) => {
     await host.nativeEvent(event, proven);
     if (proven) observed.push(event);
@@ -181,8 +188,7 @@ export async function connectedPromptFeed(host: Host, root: string) {
     check: (fixture: Fixture) => checkPrompts(fixture, root, observed),
     close() {
       feed.close();
-      if (old === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = old;
+      restore();
     },
   };
 }

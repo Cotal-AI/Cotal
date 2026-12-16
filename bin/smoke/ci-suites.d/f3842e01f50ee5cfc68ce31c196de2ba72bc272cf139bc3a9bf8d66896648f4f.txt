@@ -1,0 +1,2 @@
+# A Linux connected Claude command-hook hold through the signed-in personal session fixture.
+smoke:claude-connected-prompts

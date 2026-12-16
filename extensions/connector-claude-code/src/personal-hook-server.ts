@@ -17,6 +17,7 @@ export async function openPersonalHookServer(
   const route = createPersonalRoute(hostPid);
   const bound = new Map<string, string>();
   const binding = new Map<string, Promise<void>>();
+  const ending = new Set<string>();
   let closed = false;
   let control: ReturnType<typeof startHookServer> | undefined;
   try {
@@ -24,6 +25,7 @@ export async function openPersonalHookServer(
       const native = personalSession(event);
       if (!native || closed || ctx.signal.aborted) return {};
       const { session, path } = native;
+      if (ending.has(session)) return {};
       const name = event.hook_event_name!;
       if (event.cotal_personal_binding === true && !bound.has(session)) {
         const handle = lifecycle();
@@ -50,12 +52,17 @@ export async function openPersonalHookServer(
         return await prompt()?.(event, ctx, handoff) ?? {};
       if (handoff || !lifecycle()) return {};
       if (event.agent_id === undefined ? !PERSONAL_LIFECYCLE.has(name) : name !== "PostToolBatch" && name !== "SubagentStop") return {};
-      if (name === "SessionEnd" && event.agent_id === undefined) {
+      const end = name === "SessionEnd";
+      // Retire the route before yielding; an overlapping probe or hold cannot enter after this end.
+      if (end) {
         bound.delete(session);
         route.unbind(session);
+        ending.add(session);
       }
-      await prompt()?.(event, ctx, false);
-      if (event.agent_id === undefined) await lifecycle()?.(lifecycleMetadata(event), true);
+      try {
+        await prompt()?.(event, ctx, false);
+        if (event.agent_id === undefined) await lifecycle()?.(lifecycleMetadata(event), true);
+      } finally { if (end) ending.delete(session); }
       return { ok: true };
     }, (ev, delivered, handoff) => reply()?.(ev, delivered, handoff));
     await once(control.server, "listening");
