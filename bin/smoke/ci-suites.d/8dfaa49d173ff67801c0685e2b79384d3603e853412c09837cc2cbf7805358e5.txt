@@ -1,0 +1,3 @@
+# The seat's session binding for session-resume: epoch ordering, busy and stale refusals, derived
+# copies that move only on a higher epoch. No broker, no harness.
+smoke:session-binding
