@@ -33,8 +33,6 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_USER_AUTH=1` | Use a sandbox-local user-auth mesh with a disposable signed-in user: the suite starts `implementations/auth/smoke/_live-user-auth-fixture.ts` as its own process (a local identity provider, no external sign-in), runs `cotal up --user-auth`, signs the user in and grants its `cli` actor. The Manager is a local user-mode Manager with no remote authority. A cell reads the signed-in owner from `ctx.userAuth` and returns no evidence on any other mesh. Setting it with `COTAL_LIVE_STATIC_AUTH` or `COTAL_LIVE_OPEN_MESH` exits 1. Start the suite through `run.sh`, which preloads the auth package into the suite's own process only (`implementations/auth/smoke/_register-auth-provider.ts`); started directly, the suite exits 1 and says so. |
 | `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
 
-The harness and cell lists can also be given as arguments, which win over the two variables: `pnpm smoke:live-conformance:live claude 1,16`.
-
 Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
 directory. On the mock route each harness's provider configuration is written there, as its operator
 would write it in their own home (for example `~/.jcode/config.toml` or `~/.pi/agent/models.json`).
