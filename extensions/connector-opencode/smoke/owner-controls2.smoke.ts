@@ -12,7 +12,7 @@ const signal = new AbortController().signal;
 let title = "Initial title";
 let status = "connected";
 let writeFailure: unknown;
-const writes: { path: string; method: string | undefined; body: BodyInit | null | undefined }[] = [];
+const writes: { path: string; method: string | undefined; body: RequestInit["body"] }[] = [];
 
 const { dispatcher } = opencodeNative2({
   version: "2.5.1", signal, profileOwned: false,
