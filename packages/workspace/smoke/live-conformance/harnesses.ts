@@ -229,6 +229,7 @@ export function opencode(provider: MockProvider | undefined): Harness {
     command: (listed) => runnable(listed, ["init", "review"]),
     optionEffect: {
       mode: async (p, ctx, set) => {
+        if (provider) await modeTurnTools(p, ctx, provider, "default");
         const r = await set("plan");
         if (!r.ok) return `set plan refused: ${r.error}`;
         const t = `PLAN-${Date.now().toString(36)}`;
@@ -237,6 +238,8 @@ export function opencode(provider: MockProvider | undefined): Harness {
         await waitIdle(p, ctx.turnMs);
         await set("default");
         if (!provider) return "ok: set and the next turn ran (real route: effect read from the reply only)";
+        printModeTools("plan", request?.tools);
+        await modeTurnTools(p, ctx, provider, "default restored");
         if (!request) return "the next turn never reached the provider";
         // The plan agent denies edit and bash, so the model is offered neither.
         const offered = request.tools.filter((t) => /^(bash|edit|write)$/.test(t));
@@ -244,6 +247,20 @@ export function opencode(provider: MockProvider | undefined): Harness {
       },
     },
   };
+}
+
+/** One request's tool names, names only and bounded, as a line a runner that keeps INFO lines shows. */
+function printModeTools(label: string, tools: readonly string[] | undefined): void {
+  console.log(`INFO mode tools ${label}: ${tools ? `${tools.length} [${tools.slice(0, 60).map((name) => name.slice(0, 40)).join(", ")}]` : "request not seen"}`);
+}
+
+/** A turn in the seat's current mode, and the tool names its request offered. */
+async function modeTurnTools(p: SeatProbe, ctx: RunCtx, provider: MockProvider, label: string): Promise<void> {
+  const t = `MODE-${Date.now().toString(36)}`;
+  await p.mesh.agentCall(p.seat, "turn", { text: say("Reply with the token.", `ECHO:${t}`) });
+  const request = await waitFor(() => provider.requests().find((q) => q.last.includes(t)), ctx.turnMs);
+  await waitIdle(p, ctx.turnMs);
+  printModeTools(label, request?.tools);
 }
 
 function opencodeNativeFixtures(cwd: string): void {
