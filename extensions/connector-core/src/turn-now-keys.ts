@@ -100,7 +100,9 @@ export class KeyTable<T> {
   /** Bind `key` and `envelopeId` to the queued item and its answer. */
   bind(envelopeId: string, key: string, input: string, id: string, answer: T, deadlineAt: number, caller?: string): void {
     const alias = this.alias(envelopeId, caller);
-    if (caller !== undefined && this.envelopes.has(alias)) return;
+    if (caller !== undefined && this.envelopes.has(alias)) {
+      throw new EpEnvelopeError("internal", "a request envelope is already bound");
+    }
     const held: Held<T> = { answer, id, key, fingerprint: input, heldUntil: deadlineAt };
     if (answer instanceof Promise) void answer.finally(() => { held.settledAt = this.now(); }).catch(() => {});
     else held.settledAt = this.now();
