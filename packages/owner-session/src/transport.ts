@@ -68,7 +68,8 @@ export interface SessionTransport {
    *  {@link frames} and {@link history} hand it. */
   readonly seat: SeatId;
   /** Call one `agent` endpoint command as the seat's owner. With `pin`, only that process may take
-   *  it. Rejects with {@link CallRefused}. */
+   *  it. Rejects with {@link CallRefused}. For `describe`, omit the empty argument object when
+   *  constructing the wire request. */
   call(command: string, args: Record<string, unknown>, pin?: ProcessPin): Promise<CallAnswer>;
   /** The seat's presence now, undefined while it is offline or absent. */
   presence(): SeatPresence | undefined;

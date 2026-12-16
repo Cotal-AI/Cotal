@@ -15,11 +15,11 @@
  */
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
-  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
-  AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
+  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
+  AGENT_CLUSTER_URN, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
-  type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
+  type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type TurnNowOutput, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
 import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "./native.js";
@@ -566,6 +566,23 @@ export class OwnerSession {
     const pin = this.need("turn", "a turn");
     if (images.length) this.need("images", "images with a turn");
     return this.send("turn", text, AGENT_CMD_TURN, { text, ...(images.length ? { images: [...images] } : {}) }, pin);
+  }
+
+  /** Promote a queued turn on its own process. Reuse its request key to retrieve the first receipt. */
+  async turnNow(id: string, key: string): Promise<TurnNowOutput> {
+    if (this.closed) throw new Error("the owner session is closed");
+    const pin = this.need("turnNow", "turn-now");
+    const original = this.pins.get(id);
+    if (original && (original.uid !== pin.uid || original.runtimeId !== pin.runtimeId))
+      throw new NotServed(`turn ${id} belongs to another process`);
+    const description = await this.read<{ descriptor: { clusters: { document?: { urn?: string; revision?: number } }[] } }>("describe", pin);
+    this.stillCurrent(pin, "its agent endpoint description");
+    if (!description?.descriptor?.clusters?.some(({ document }) =>
+      document?.urn === AGENT_CLUSTER_URN && typeof document.revision === "number" && Number.isSafeInteger(document.revision) && document.revision >= 14))
+      throw new NotServed("the agent does not serve turning now by queued id");
+    const out = await this.call<TurnNowOutput>(AGENT_CMD_TURN_NOW, { id, key }, pin);
+    if (out?.id !== id) throw new Error(`turn-now for ${id} answered with another item`);
+    return out;
   }
 
   async interrupt(): Promise<InterruptOutput> {

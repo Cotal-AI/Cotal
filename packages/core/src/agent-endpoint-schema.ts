@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 13 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 14 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -21,7 +21,7 @@ export * from "./agent-native-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 13;
+export const AGENT_CLUSTER_REVISION = 14;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -407,13 +407,10 @@ export interface SteerInput {
   key: string;
 }
 
-/** What `turn-now` takes: the words and images as `turn` takes them, and a key the caller makes for
- *  this one request. */
-export interface TurnNowInput {
-  text: string;
-  images?: TurnImage[];
-  key: string;
-}
+/** A queued turn's id or the words and images as `turn` takes them, with a key for this request. */
+export type TurnNowInput =
+  | (TurnInput & { key: string; id?: never })
+  | { id: string; key: string; text?: never; images?: never };
 
 /** What `turn-now` answers once the stop answered: the item's id; what happened to the running turn,
  *  `interrupted`, `idle` when none ran, `refused` when the harness did not accept the stop and nothing
@@ -428,7 +425,7 @@ export interface TurnNowOutput {
   as: "user" | "note";
 }
 
-/** The detail kind of a `turn-now` refused because its key already names other words. */
+/** The detail kind of a `turn-now` refused because its key already names another input. */
 export const AGENT_TURN_NOW_KEY_CONFLICT_DETAIL = "ai.cotal.agent.turn-now-key-conflict";
 
 /** What `steer` answers once the harness enqueued the words into that turn. */
@@ -805,11 +802,17 @@ export const AGENT_STEER_INPUT_SCHEMA = deepFreeze(closed(["text", "run", "key"]
   key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
 }));
 export const AGENT_STEER_OUTPUT_SCHEMA = deepFreeze(closed(["id", "delivered"], { id: COMMAND_ID, delivered: { const: "running-turn" } }));
-export const AGENT_TURN_NOW_INPUT_SCHEMA = deepFreeze(closed(["text", "key"], {
+const TURN_NOW_KEY = { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" };
+/** Revision 13's input remains available under its original pin. */
+export const AGENT_TURN_NOW_R13_INPUT_SCHEMA = deepFreeze(closed(["text", "key"], {
   text: { type: "string", maxLength: AGENT_TURN_TEXT_MAX },
   images: { type: "array", minItems: 1, maxItems: AGENT_TURN_IMAGES_MAX, items: IMAGE },
-  key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
+  key: TURN_NOW_KEY,
 }));
+export const AGENT_TURN_NOW_INPUT_SCHEMA = deepFreeze({ oneOf: [
+  AGENT_TURN_NOW_R13_INPUT_SCHEMA,
+  closed(["id", "key"], { id: COMMAND_ID, key: TURN_NOW_KEY }),
+] });
 export const AGENT_TURN_NOW_OUTPUT_SCHEMA = deepFreeze(closed(["id", "stopped", "where", "as"], {
   id: COMMAND_ID,
   stopped: { enum: ["interrupted", "idle", "refused", "unknown"] },
@@ -854,7 +857,7 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 13. Every command is untargeted. Only the prompt commands admit
+/** The command rows of revision 14. Every command is untargeted. Only the prompt commands admit
  *  both authority words. All other commands are for the owner's interactive session. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
