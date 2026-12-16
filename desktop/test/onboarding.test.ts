@@ -497,7 +497,7 @@ for (const phase of ["current", "failed"] as const) {
 }
 
 test("manual updater explains why a busy app cannot check", async () => {
-  const a = await app({ installed: true, appUpdate: { phase: "current" } });
+  const a = await app({ installed: true, appUpdate: { phase: "current", checkedAt: Date.now() } });
   try {
     await a.click("connect");
     assert.equal(a.calls.filter(call => call.op === "setup").length, 1);
@@ -764,7 +764,7 @@ test("Home update banner shares a Windows wait reason that needs no other action
 });
 
 test("manual updater puts a failed check beside the check button and recovers on retry", async () => {
-  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" } });
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current", checkedAt: Date.now() } });
   try {
     await a.emit("desktop-open-settings");
     a.options.nativeCheckError = true;

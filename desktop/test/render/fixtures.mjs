@@ -1895,7 +1895,7 @@ export const scenarios = [
   ...[
     ["settings", { phase: "ready", version: "0.161.0" }, true],
     ["banner", { phase: "ready", version: "0.161.0" }, true],
-    ["settings", { phase: "current" }, false],
+    ["settings", { phase: "current", checkedAt: Date.now() }, false],
     ["settings", { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, true],
     // The release is between publications: the updater keeps the verified candidate, and the retry installs it.
     ["settings", { phase: "preparing", version: "0.161.0" }, true],
@@ -1938,7 +1938,7 @@ export const scenarios = [
   // Check now pressed while Try again's check runs is acknowledged once; the next Check now is a new check, not "already checking".
   { name: "failed-check-try-again-check-now-acknowledged-once",
     state: { installed: true, signedIn: true, connected: true, platform: "darwin", arch: "arm64", autoUpdates: false, update, nativeManualCheckHold: true,
-      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current" } },
+      appUpdate: { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)" }, appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
     act: page => page.click("#view-settings"),
     expect: async page => {
       const summary = page.locator("#settings-update-summary");
@@ -2186,6 +2186,39 @@ export const scenarios = [
       }
       await page.click("#view-connection");
       assert.equal(await page.locator("#update-banner").isVisible(), !["current", "failed"].includes(mode));
+    },
+  })),
+  ...["on", "off", "unreadable", "checked"].map(mode => ({
+    name: `app-current-time-${mode}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "darwin", autoUpdates: mode !== "off", policyError: mode === "unreadable",
+      appUpdate: { phase: "current", ...(mode === "checked" ? { checkedAt: Date.now() } : {}) },
+      appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
+    act: page => page.click("#view-settings"),
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      const last = page.locator("#settings-last-check");
+      const check = page.locator("#check-updates");
+      const manual = () => page.evaluate(() => (window.__renderState.appChecks ?? []).filter(c => c.manual).length);
+      await page.locator('#settings-update-summary[data-update-state="current"]').waitFor();
+      if (mode === "checked") {
+        assert.equal(await summary.innerText(), "You are up to date.");
+        assert.match(await last.innerText(), /^Last checked /);
+        return;
+      }
+      await page.click("#view-connection");
+      await page.click("#view-settings");
+      assert.equal(await manual(), 0);
+      assert.equal(await last.innerText(), "Not checked yet");
+      assert.equal(await check.innerText(), mode === "unreadable" ? "Check again" : "Check now");
+      if (mode === "off") assert.match(await summary.innerText(), /Automatic updates are off\./);
+      if (mode === "unreadable") assert.match(await summary.innerText(), /Could not read the automatic update preference\./);
+      assert.doesNotMatch(await page.locator('section[aria-labelledby="updates-heading"]').innerText(), /You are up to date/i);
+      assert.match(await summary.innerText(), /Latest version unknown\./);
+      if (mode === "unreadable") return;
+      await check.click();
+      await page.waitForFunction(() => document.querySelector("#settings-last-check").textContent.startsWith("Last checked "));
+      assert.equal(await manual(), 1);
+      assert.match(await summary.innerText(), /You are up to date\./);
     },
   })),
   ...["current", "failed"].map(phase => ({
@@ -2512,7 +2545,7 @@ export const scenarios = [
     state: { recordApplyVersion: true, installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
       appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." },
-      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current" } },
+      appUpdate: { phase: "idle" }, appUpdateAfterCheck: { phase: "current", checkedAt: Date.now() } },
     expect: async page => {
       // The app opens on a stopped update and finishes it by itself once: here its check finds nothing.
       await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Download installer");
