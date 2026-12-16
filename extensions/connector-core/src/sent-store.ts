@@ -14,7 +14,7 @@
  * `unimplemented`: the `owner` word is self-asserted there (SPEC 13.21).
  */
 import {
-  AGENT_CONTRACTS, AGENT_SENT_BODY_BYTES_MAX, AGENT_SENT_ITEMS_MAX, AGENT_SENT_PREVIEW_MAX, AGENT_SENT_RUN_ID_MAX, EpEnvelopeError, processRuntime, sentItemDefect, sentListDefect,
+  AGENT_CONTRACTS, AGENT_QUEUE_ORDER_MAX, AGENT_SENT_BODY_BYTES_MAX, AGENT_SENT_ITEMS_MAX, AGENT_SENT_PREVIEW_MAX, AGENT_SENT_RUN_ID_MAX, EpEnvelopeError, processRuntime, sentItemDefect, sentListDefect,
   type CommandIdInput, type CommandState, type CommandTarget, type EpPrincipalCommandDef, type EpPrincipalServeContext,
   type SentCut, type SentItem, type SentItemOutput, type SentOutput, type SentRun,
 } from "@cotal-ai/core";
@@ -30,9 +30,9 @@ export const SENT_ITEM_REPLY_CEILING = 524288;
  * steer lane holds at most that many steers waiting at once (`STEER_PENDING_MAX`), plus the one being
  * handed over. A steer's row takes no late `output` report and at most one late `run`, the message
  * its words show as, so the two steps the reserve keeps for each kept row cover that and the step
- * that settles it.
+ * that settles it. Each queued item can also be promoted once, and the held command released once.
  */
-export const SENT_SEQ_RESERVE = 9 * 2 + AGENT_SENT_ITEMS_MAX * 2 + 5 * 2;
+export const SENT_SEQ_RESERVE = 9 * 2 + AGENT_SENT_ITEMS_MAX * 2 + 5 * 2 + AGENT_QUEUE_ORDER_MAX + 1;
 
 /** What the lane tells the store. */
 export type SentAdmission =
@@ -119,6 +119,7 @@ export interface SentStoreOptions {
   authed: boolean;
   /** Called after every change a list would show, with the presence counter. */
   changed?(sent: { waiting: number; seq: number }): void;
+  warn?(message: string): void;
   /** The highest value `seq` may reach. Tests lower it to exercise the reserve. */
   seqMax?: number;
   /** The `seq` the store starts at: above every `seq` an earlier store of this runtime used (SPEC
@@ -139,9 +140,17 @@ export interface SentStore extends SentReports {
   state(id: string, state: CommandState): void;
   /** The presence counter. */
   presence(): { waiting: number; seq: number };
+  reordered(): void;
+  reorderPublish(): void;
+  cursor(): number;
+  canReorder(): boolean;
   /** The two handlers, which answer `unimplemented` when the store keeps nothing. */
   readonly handlers: EpPrincipalCommandDef[];
 }
+
+/** The runtime a reply answers under: this process, as the request reached it. */
+export const sentRuntimeOf = (ctx: EpPrincipalServeContext): SentOutput["runtime"] =>
+  ({ id: ctx.principal.runtimeId, startedAt: processRuntime(ctx.principal.uid).startedAt });
 
 /** Make a store. Its lifetime is the endpoint open that made it (SPEC 13.22). */
 export function createSentStore(o: SentStoreOptions): SentStore {
@@ -262,12 +271,8 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     return { ...base, kind: "command", target: c.target, name: c.name, ...(c.args ? { args: true as const } : {}), ...(r.output ? { output: { bytes: r.output.of } } : {}) };
   }
 
-  /** The runtime a reply answers under: this process, as the request reached it. */
-  const runtimeOf = (ctx: EpPrincipalServeContext): { id: string; startedAt: number } =>
-    ({ id: ctx.principal.runtimeId, startedAt: processRuntime(ctx.principal.uid).startedAt });
-
   function sent(ctx: EpPrincipalServeContext): SentOutput {
-    const out: SentOutput = { runtime: runtimeOf(ctx), seq, accepted, dropped, items: [...rows.values()].sort((a, b) => a.n - b.n).map(itemOf) };
+    const out: SentOutput = { runtime: sentRuntimeOf(ctx), seq, accepted, dropped, items: [...rows.values()].sort((a, b) => a.n - b.n).map(itemOf) };
     const defect = sentListDefect(out);
     if (defect) throw new EpEnvelopeError("internal", `this agent's read-back list failed its own check: ${defect}`, undefined, "not-executed");
     return out;
@@ -277,7 +282,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     const { id } = ctx.request.args as unknown as CommandIdInput;
     const r = rows.get(id);
     if (!r) throw new EpEnvelopeError("not-found", `this agent keeps no sent item ${id}`, undefined, "not-executed");
-    const out = fitDetail({ runtime: runtimeOf(ctx), seq, id, state: r.state }, { output: r.output, text: r.text }, (data) => ctx.replyFits(data, SENT_ITEM_REPLY_CEILING));
+    const out = fitDetail({ runtime: sentRuntimeOf(ctx), seq, id, state: r.state }, { output: r.output, text: r.text }, (data) => ctx.replyFits(data, SENT_ITEM_REPLY_CEILING));
     const defect = sentItemDefect(out, id, r.turn?.preview ?? r.steer?.preview);
     if (defect) throw new EpEnvelopeError("internal", `this agent's read-back item failed its own check: ${defect}`, undefined, "not-executed");
     return out;
@@ -291,7 +296,19 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     { command: "sent-item", contract: AGENT_CONTRACTS["sent-item"], handler: (ctx) => (o.authed ? sentItem(ctx) : unimplemented()) },
   ];
 
-  return { serves: o.authed, admit, state, presence, handlers, ...reports };
+  return {
+    serves: o.authed, admit, state, presence, handlers, ...reports,
+    cursor: () => seq,
+    canReorder: () => !inReserve(),
+    reordered: () => { seq++; },
+    reorderPublish() {
+      try { o.changed?.(presence()); }
+      catch (error) {
+        try { o.warn?.(`presence does not show the read-back store: ${String(error)}`); }
+        catch { /* The order and its receipt are already committed. */ }
+      }
+    },
+  };
 }
 
 /**
