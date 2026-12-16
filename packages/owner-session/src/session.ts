@@ -19,13 +19,14 @@ import {
   AGENT_CLUSTER_URN, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
-  type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type TurnNowOutput, type UsageOutput,
+  type PromptState, type PromptsOutput, type QueueMoveOutput, type QueueMoveTarget, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type TurnNowOutput, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
 import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "./native.js";
 import { NativeReads, type NativeActionArgs } from "./native-session.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
+import { QueueSession, type QueueState } from "./queue-session.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
@@ -82,6 +83,7 @@ export interface SessionState {
   readonly readBack: readonly SentRow[];
   /** Why the read-back list may be out of date. Never shown as an empty list. */
   readonly readBackStale?: string;
+  readonly queue: QueueState;
   /** The seat's settings, read from `options` whenever presence shows they changed and taken from
    *  each `set-option` reply. Empty while the seat serves no `options` or its harness reads none. */
   readonly options: readonly SessionOption[];
@@ -199,6 +201,7 @@ export class OwnerSession {
   /** Items taken on from the read-back list rather than sent by this session. */
   private readonly adopted = new Set<string>();
   private readonly native: NativeReads;
+  private readonly queue: QueueSession;
   private readonly listeners = new Set<(s: SessionState) => void>();
   private extra: Pick<SessionState, "historyUnread" | "payloadsUnread" | "commands" | "usage"> = {};
   private current: SessionState;
@@ -215,9 +218,38 @@ export class OwnerSession {
       changed: () => this.changed(),
     }, now, elapsed ?? (() => globalThis.performance.now()));
     this.log = new FrameLog(transport.seat);
+    this.queue = new QueueSession({
+      presence: () => {
+        const p = transport.presence();
+        const serves = servesOf(p);
+        const pin = serves.sent ? pinOf(p) : undefined;
+        return { turn: serves.turn, ...(pin ? { pin } : {}), ...(p?.sent ? { seq: p.sent.seq } : {}) };
+      },
+      generation: () => transport.credentialGeneration?.() ?? 0,
+      call: (name, args, pin) => within(transport.call(name, args, pin), this.readDeadlineMs, `the agent's ${name} call`),
+      sent: () => this.sentList.snapshot(),
+      takeSent: (out, pin) => this.takeSent(out, pin),
+      failedSent: (why) => this.sentList.failed(why),
+      changed: () => this.changed(),
+      notServed: (why) => new NotServed(why),
+    }, LIST_READS_MAX);
     this.current = this.build();
-    this.stops = [transport.watchPresence(() => { this.observePresence(); void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); void this.native.refresh(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
+    this.stops = [transport.watchPresence(() => this.presenceChanged()), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
     if (transport.watchReconnect) this.stops.push(transport.watchReconnect(() => this.reconnected()));
+    if (transport.watchCredential) this.stops.push(transport.watchCredential((generation) => {
+      this.queue.credential(generation);
+      this.changed();
+      void this.queue.refresh();
+    }));
+  }
+
+  private presenceChanged(): void {
+    this.queue.presence(true);
+    this.observePresence();
+    void this.refreshPrompts();
+    void this.refreshSent();
+    void this.refreshOptions();
+    void this.native.refresh();
   }
 
   state(): SessionState {
@@ -345,6 +377,7 @@ export class OwnerSession {
   reconnected(): void {
     this.promptList.invalidate();
     this.sentList.invalidate();
+    this.queue.invalidate("the host reconnected");
     this.optionList.invalidate();
     this.native.readAgain();
     void this.loadHistory();
@@ -357,6 +390,7 @@ export class OwnerSession {
    *  refused read changes no row and leaves the list stale. A list at a `seq` already taken with other
    *  content keeps the first and is read again, within the same bound as a moved presence. */
   async refreshSent(): Promise<void> {
+    if (this.queue.active) return this.queue.refresh();
     const list = this.sentList;
     await this.readList({
       name: "sent",
@@ -368,22 +402,37 @@ export class OwnerSession {
       ticket: () => list.ticket,
       read: async (pin, ticket) => {
         const out = await this.read<SentOutput>(AGENT_CMD_SENT, pin);
+        if (this.queue.active) return;
         // A reply that lands once presence shows no read-back list answers for a process that is gone,
         // and one from another runtime than presence shows now is dropped by the list.
         if (!servesOf(this.observePresence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
-        if (list.take(out, ticket) !== undefined) return;
-        this.adoptQueued(pin);
-        // The seat's list is what changes an item's status: items it shows as ended end here too. The
-        // list holds no message, so each refusal it ended is owed one read of the seat's own reason.
-        const ended = this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
-        if (ended.length === 0) return;
-        // Subscribers see `pending` before any read can answer.
-        this.changed();
-        for (const id of ended) void this.readReason(id);
+        this.takeSent(out, pin, ticket);
       },
-      failed: (e) => list.failed(messageOf(e)),
+      failed: (e) => { if (!this.queue.active) list.failed(messageOf(e)); },
       conflict: () => list.conflict,
     });
+  }
+
+  private takeSent(out: SentOutput, pin: ProcessPin, ticket = this.sentList.ticket): string | undefined {
+    const why = this.sentList.take(out, ticket);
+    if (why !== undefined) return why;
+    this.queue.noteSent(out);
+    this.adoptQueued(pin);
+    const ended = this.tracker.reconcile(this.sentList.rows().filter((r) => r.kept).map((r) => r.item));
+    if (ended.length !== 0) this.changed();
+    for (const id of ended) void this.readReason(id);
+    return undefined;
+  }
+
+  /** Read the queue and its read-back list together. Subsequent refreshes keep the pair current. */
+  async queueOrder(): Promise<QueueState> {
+    await this.queue.open();
+    return this.state().queue;
+  }
+
+  /** Send one move to the current process. An unknown outcome is reconciled by reading the queue. */
+  queueMove(id: string, target: QueueMoveTarget): Promise<QueueMoveOutput> {
+    return this.queue.send(id, target);
   }
 
   /** Take on each `queued` turn or command the list just taken shows and this session does not hold,
@@ -766,12 +815,14 @@ export class OwnerSession {
   close(): void {
     this.closed = true;
     this.native.close();
+    this.queue.close();
     for (const stop of this.stops) stop();
     this.listeners.clear();
   }
 
   private build(): SessionState {
     const presence = this.observePresence();
+    this.queue.presence();
     const process = pinOf(presence);
     const stale = this.promptList.stale;
     const refused = this.log.refused + this.historyRefused;
@@ -783,6 +834,7 @@ export class OwnerSession {
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
       native: this.native.state(),
+      queue: this.queue.state(),
     };
   }
 
