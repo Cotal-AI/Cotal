@@ -33,17 +33,32 @@ try {
   const run = (bin: string, args: string[], timeout = 30_000) => spawnSync(bin, args, { cwd: root, env, encoding: "utf8", timeout });
   const uv = run("uv", ["--version"]).status === 0;
   const python = join(root, "venv", "bin", "python");
-  if (!uv) {
+  if (uv) {
+    writeFileSync(join(root, "pyproject.toml"), `[project]\nname = "hermes-qualification"\nversion = "0.0.0"\nrequires-python = ">=3.11"\ndependencies = ["hermes-agent==${VERSION}"]\n[tool.uv]\npackage = false\n`);
+  } else {
     if (run("python3", ["-m", "venv", join(root, "venv")]).status !== 0) throw new Error("disposable Hermes venv setup failed");
-    if (run(python, ["-m", "pip", "--isolated", "--disable-pip-version-check", "install", "--no-cache-dir", `hermes-agent==${VERSION}`], 180_000).status !== 0)
-      throw new Error("pinned Hermes install failed");
   }
+  const install = uv
+    ? run("uv", ["sync", "--quiet", "--project", root], 180_000)
+    : run(python, ["-m", "pip", "--isolated", "--disable-pip-version-check", "install", "--no-cache-dir", `hermes-agent==${VERSION}`], 180_000);
+  console.log(`install: ${install.status === 0 ? "passed" : "failed"} (exit ${install.status ?? "none"})`);
+  if (install.status !== 0) throw new Error("pinned Hermes install failed");
+  const uvArgs = (program: string, args: string[]) => ["run", "--quiet", "--no-sync", "--project", root, program, ...args];
   const pinned = (program: string, args: string[]) => uv
-    ? run("uv", ["--no-config", "run", "--isolated", "--no-project", "--with", `hermes-agent==${VERSION}`, program, ...args], 180_000)
+    ? run("uv", uvArgs(program, args), 120_000)
     : run(join(root, "venv", "bin", program), args, 120_000);
+  const metadata = pinned("python", ["-c", "from importlib.metadata import version; print(version('hermes-agent'))"]);
+  if (metadata.status !== 0 || metadata.stdout.trim() !== VERSION) throw new Error("installed Hermes package version did not match the pin");
   const hermes = (args: string[]) => pinned("hermes", args);
   const version = hermes(["--version"]);
-  if (version.status !== 0 || !/\b0\.19\.0\b/.test(version.stdout)) throw new Error("pinned Hermes version was not confirmed");
+  const stdoutVersion = /\b0\.19\.0\b/.test(version.stdout ?? "");
+  const stderrVersion = /\b0\.19\.0\b/.test(version.stderr ?? "");
+  if (version.status !== 0 || !(stdoutVersion || stderrVersion)) {
+    const word = version.stderr?.trim().split(/\s+/, 1)[0]?.toLowerCase().replace(/:$/, "");
+    const knownWords = new Set(["error", "warning", "traceback", "usage", "hermes", "uv", "python", "failed"]);
+    console.log(`version step: exit ${version.status ?? "none"}; stdout has ${VERSION}: ${stdoutVersion}; stderr has ${VERSION}: ${stderrVersion}; first stderr word: ${word && knownWords.has(word) ? word : "other"}`);
+    throw new Error("pinned Hermes version was not confirmed");
+  }
   const help = hermes(["gateway", "--help"]);
   const methods = help.stdout.match(/\{([a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)+)\}/)?.[1];
   if (help.status !== 0 || !methods || methods.length > 300) throw new Error("gateway command inventory was unavailable");
@@ -56,7 +71,7 @@ try {
   console.log("plugin dir: plugins/qualification; opt-in: plugins.enabled");
   const script = fileURLToPath(new URL("./attach-qualification.probe.py", import.meta.url));
   const probe = await new Promise<{ stdout: string; ok: boolean }>((resolve) => {
-    const args = uv ? ["--no-config", "run", "--isolated", "--no-project", "--with", `hermes-agent==${VERSION}`, "python", script] : [script];
+    const args = uv ? uvArgs("python", [script]) : [script];
     execFile(uv ? "uv" : python, args, { cwd: root, env, encoding: "utf8", timeout: 180_000 }, (error, stdout) => resolve({ stdout, ok: !error }));
   });
   const labels = ["plugin registration", "native tool context", "resumed tool context"];
