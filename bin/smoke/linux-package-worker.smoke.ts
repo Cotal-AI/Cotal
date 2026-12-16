@@ -26,7 +26,12 @@
  *      nothing is installed, the installed version stays, and the run never reaches stage install;
  *  W12 RED: the same on an rpm package, where the requirements check is `rpm -F --test`;
  *  W13 RED: when the system's APT configuration cannot be read (`apt-config dump` exits non-zero), a check ends `failed metadata`
- *      at stage check with changed no, and nothing is fetched or installed.
+ *      at stage check with changed no, and nothing is fetched or installed;
+ *  W14 control: the timer's run with automatic installs off ends newer-available at check and fetches nothing;
+ *  W15 RED: the timer's run on a held package ends `refused held` at check and fetches nothing, with automatic installs on;
+ *  W16 control: on an rpm package with automatic installs on, a plain install installs once;
+ *  W17 RED: on an rpm package with automatic installs off, the plain install unit ends `refused opted-out` and fetches nothing;
+ *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -46,7 +51,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 15;
+const EXPECTED_CELLS = 20;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -170,6 +175,11 @@ const names = {
   w11: "a simulation that would change another package ends failed metadata at verify, installs nothing and never reaches install",
   w12: "on an rpm package, a failed requirements check ends failed metadata at verify and installs nothing",
   w13: "an APT configuration that cannot be read ends failed metadata at check, and nothing is fetched or installed",
+  w14: "the timer's run with automatic installs off ends newer-available at check and fetches nothing",
+  w15: "the timer's run on a held package ends refused held at check and fetches nothing",
+  w16: "on an rpm package with automatic installs on, a plain install installs once",
+  w17: "on an rpm package with automatic installs off, the plain install unit ends refused opted-out and fetches nothing",
+  w18: "an argument after the mode selects nothing: only the worker's own newest candidate is installed, once",
 };
 
 /** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
@@ -299,6 +309,44 @@ try {
     line("install_apt_config_unreadable", r);
     if (r.status === null) return "unreached";
     return r.status === 1 && count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+  });
+  inBox(names.w14, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "scheduled", id);
+    line("scheduled_off", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "newer-available", null, "check", "no");
+  });
+  inBox(names.w15, box => {
+    const id = runId();
+    const r = work(box, "scheduled", id, { STANDIN_SELECTION: "hold" });
+    line("scheduled_held", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  });
+  inBox(names.w16, box => {
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_on", r);
+    if (r.status === null) return "unreached";
+    return r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  }, "rpm");
+  inBox(names.w17, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_off_plain", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "opted-out", "check", "no");
+  }, "rpm");
+  inBox(names.w18, box => {
+    const id = runId();
+    const r = work(box, "install /run/stand-in --source=elsewhere cotal=0.205.0", id);
+    line("install_extra_arguments", r);
+    if (r.status === null) return "unreached";
+    const file = runFile(box, id);
+    return r.status === 0 && count(r.events, "install") === 1 && ended(file, "installed", null, "install", "yes") && file?.installedAfter === "0.207.0" && file?.mode === "install";
   });
 } catch {
   failed++;
