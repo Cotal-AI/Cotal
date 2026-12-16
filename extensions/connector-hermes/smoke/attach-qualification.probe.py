@@ -120,6 +120,12 @@ async def main():
             return False
         first = current()
         print("native tool context: passed", flush=True)
+        native_sessions = event_hooks.native_read(home, first, {"kind": "sessions"})
+        native_history = event_hooks.native_read(home, first, {"kind": "history", "key": first, "offset": 0, "limit": 20})
+        if ([row["key"] for row in native_sessions["rows"]] != [first]
+                or not any(row["role"] == "user" and "model-argument" in row["text"] for row in native_history["rows"])):
+            return False
+        print("bound native reads: passed", flush=True)
         if any(journals.iterdir()):
             return False
         print("preapproval events excluded: passed", flush=True)
@@ -152,6 +158,12 @@ async def main():
         await message("/new")
         second = current()
         if not second or second == first:
+            return False
+        try:
+            event_hooks.native_read(home, first, {"kind": "sessions"})
+        except ValueError:
+            print("moved native route refused: passed", flush=True)
+        else:
             return False
         await message(f"/resume {first}")
         if current() != first or not await verify_context() or current() != first:

@@ -229,7 +229,6 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await host.close("local", b.id);
     check("both personal connections can complete exact cleanup", !await host.find("local", b.id));
     if (process.argv.includes("--hermes-connected")) {
-      const { DatabaseSync } = await import("node:sqlite");
       const { connectedHermesHost } = await import("../../../extensions/connector-hermes/src/connected.js");
       const { provisionUserApp } = await import("../../cli/src/lib/app-user-identity.js");
       const { resolveTargetOrThrow } = await import("@cotal-ai/workspace");
@@ -237,20 +236,15 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       const profile = join(home, "hermes");
       const journals = join(profile, "journals");
       mkdirSync(journals, { recursive: true });
-      const db = new DatabaseSync(join(profile, "state.db"));
-      try {
-        db.exec(`CREATE TABLE sessions (id TEXT, source TEXT, session_key TEXT, cwd TEXT, title TEXT, started_at REAL, archived INTEGER, rewind_count INTEGER);
-          CREATE TABLE gateway_routing (session_key TEXT, entry_json TEXT);
-          CREATE TABLE messages (id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL, active INTEGER);`);
-        db.prepare("INSERT INTO sessions VALUES ('fixture-hermes', 'fixture', 'fixture-route', ?, 'Existing Hermes chat', 42, 0, 0)").run(root);
-        db.prepare("INSERT INTO gateway_routing VALUES ('fixture-route', ?)").run(JSON.stringify({ session_id: "fixture-hermes" }));
-      } finally { db.close(); }
       const target = await resolveTargetOrThrow({ space });
       const priorRequests = authority.counts.posts;
       await assert.rejects(provisionUserApp(target, "hermes_fixture", "fixture-hermes", false), /real native conversation event source/);
       check("an events-required user-auth mesh refuses an unarmed Hermes identity before approval", authority.counts.posts === priorRequests);
       const connected = connectedHermesHost({ home: profile, journalDir: journals, argv: [process.execPath, ...process.execArgv, import.meta.filename],
-        release: cliVersion() }, childEnv);
+        release: cliVersion() }, async (id, request) => {
+        assert(id === "fixture-hermes" && request.kind === "binding");
+        return { cwd: root, session_key: "fixture-route" };
+      }, childEnv);
       hermes = connected;
       const pending = await connected.host.open("fixture-hermes", "hermes_fixture", undefined, undefined, undefined, space)
         .then(() => undefined, (e: unknown) => e) as { name?: string; pending?: import("@cotal-ai/core").ConversationPending } | undefined;

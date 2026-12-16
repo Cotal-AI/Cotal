@@ -1,20 +1,67 @@
-"""Plugin installed separately for chats a person opens in their own gateway."""
+"""Private connected-chat transport for Hermes 0.19.0.
+
+Use the native read-only SessionDB (hermes_state.py:1026–1056), its gateway
+routing reader (:2133–2140), get_session (:3251), and get_messages (:4505).
+The routing scope is Hermes's resolved sessions directory (gateway/session.py:1082–1091).
+"""
 import atexit
 import hashlib
 import json
 import re
 import select
-import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import closing
+from queue import Empty, Queue
 from importlib.metadata import version
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
+from hermes_state import SessionDB
+
+
+def native_read(home, session, request):
+    if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+        raise ValueError("invalid Hermes session")
+    db = SessionDB(db_path=home / "state.db", read_only=True)
+    try:
+        row = db.get_session(session)
+        if not row or row.get("source") == "cotal" or row.get("archived") or not row.get("session_key"):
+            raise ValueError("not a person-owned Hermes chat")
+        key = row["session_key"]
+        if request.get("route", key) != key:
+            raise ValueError("Hermes route changed")
+        routing = db.load_gateway_routing_entries(scope=str((home / "sessions").resolve()))
+        if json.loads(routing.get(key, "{}")).get("session_id") != session:
+            raise ValueError("Hermes routing no longer names that session")
+        kind = request.get("kind")
+        if kind == "binding":
+            return {"cwd": row.get("cwd"), "session_key": key}
+        if kind == "sessions":
+            return {"rows": [{"key": session, "title": row.get("title"), "updatedAt": row.get("started_at"), "current": True}]}
+        if kind != "history" or request.get("key") != session:
+            raise ValueError("not a connected history read")
+        offset, limit = request.get("offset"), request.get("limit")
+        if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("invalid history page")
+        visible = []
+        messages = db.get_messages(session, limit=10001)
+        if len(messages) > 10000:
+            raise ValueError("Hermes transcript exceeds the connected history bound")
+        for message in messages:
+            role, content = message.get("role"), message.get("content")
+            if role not in ("user", "assistant"):
+                continue
+            if isinstance(content, list):
+                content = "\n".join(part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str))
+            if isinstance(content, str) and content:
+                visible.append({"key": str(message.get("id")), "role": role, "text": content[:4097], "at": message.get("timestamp")})
+        digest = hashlib.sha256(json.dumps(visible, ensure_ascii=True).encode()).hexdigest()
+        return {"total": len(visible), "version": digest, "rows": visible[offset:offset + limit]}
+    finally:
+        db.close()
 
 
 def register(ctx):
@@ -40,6 +87,7 @@ def register(ctx):
 
     atexit.register(close)
     lock = threading.Lock()
+    write_lock = threading.Lock()
     if not select.select([child.stdout], [], [], 10)[0]:
         child.stdin.close()
         raise RuntimeError("Cotal connection host did not start; run Cotal setup again")
@@ -47,27 +95,50 @@ def register(ctx):
     if not line.endswith("\n"):
         child.stdin.close()
         raise RuntimeError("Cotal could not start the Hermes connection host; run Cotal setup again")
+    results = Queue(maxsize=1)
+
+    def send(frame):
+        with write_lock:
+            child.stdin.write(json.dumps(frame) + "\n")
+            child.stdin.flush()
+
+    def relay_reads():
+        while True:
+            line = child.stdout.readline(2 * 1024 * 1024)
+            if not line.endswith("\n"):
+                return
+            frame = json.loads(line)
+            if "toolResult" in frame:
+                results.put(frame["toolResult"])
+                continue
+            response = {"reply": frame["read"]}
+            try:
+                response["data"] = native_read(home, frame["session"], frame["request"])
+            except Exception:
+                pass  # The host reports a fixed unavailable result without exposing the profile.
+            try:
+                send(response)
+            except OSError:
+                return
+
+    threading.Thread(target=relay_reads, name="cotal-hermes-reads", daemon=True).start()
 
     def handler(name):
         def call(args, session_id=None, **context):
             if not isinstance(session_id, str) or not session_id:
                 return "This tool requires a native Hermes chat."
-            request = json.dumps({"session": session_id, "tool": name, "args": args})
-            if len(request.encode("utf-8")) > 256 * 1024:
+            request = {"session": session_id, "tool": name, "args": args}
+            if len(json.dumps(request).encode("utf-8")) > 256 * 1024:
                 return "The Cotal tool request is too large."
             with lock:
                 if child.poll() is not None:
                     return "The Cotal connection host stopped. Restart the Hermes gateway."
-                child.stdin.write(request + "\n")
-                child.stdin.flush()
-                if not select.select([child.stdout], [], [], 90)[0]:
+                try:
+                    send(request)
+                    return results.get(timeout=90)["text"]
+                except (Empty, OSError):
                     child.stdin.close()
                     return "The Cotal connection host did not answer. Restart the Hermes gateway."
-                answer = child.stdout.readline(2 * 1024 * 1024)
-                if not answer.endswith("\n"):
-                    child.stdin.close()
-                    return "The Cotal connection host stopped or sent an invalid reply."
-                return json.loads(answer)["text"]
         return call
 
     register_events(ctx, home, journals)
@@ -85,9 +156,8 @@ def bound_journal(home, journals, session):
     path = Path(binding["journal"])
     if path.parent != journals or not path.is_file():
         return None
-    with closing(sqlite3.connect((home / "state.db").as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-        rows = db.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ? LIMIT 2", (binding["route"],)).fetchall()
-    if len(rows) == 1 and json.loads(rows[0][0]).get("session_id") == session:
+    row = native_read(home, session, {"kind": "binding", "route": binding["route"]})
+    if row["session_key"] == binding["route"]:
         return path, binding.get("withholdText") is True
     return None
 
@@ -104,7 +174,7 @@ def register_events(ctx, home, journals):
             return
         try:
             binding = bound_journal(home, journals, session_id)
-        except (OSError, sqlite3.Error, ValueError, KeyError):
+        except Exception:
             return
         if binding is not None:
             with lock:
@@ -142,7 +212,7 @@ def register_events(ctx, home, journals):
                 if bound_journal(home, journals, session_id) == binding:
                     with path.open("a", encoding="utf-8") as journal:
                         journal.write(text)
-            except (OSError, sqlite3.Error, ValueError, KeyError):
+            except Exception:
                 return
 
     ctx.register_hook("pre_llm_call", start)
