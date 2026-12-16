@@ -7,7 +7,8 @@
  * left out. No field copies a native path, URL, command line, native id, email address or workspace
  * name. Free text (a session title from Codex's preview of its first message, a goal's objective, a
  * skill's or plugin's description) is Codex's own or the user's words, cut to one line with control
- * characters removed, and is shown as it is. Every row offers no action.
+ * characters removed, and is shown as it is. An MCP row may offer a sign-in; native.ts adds the
+ * session rows' actions. Every other row offers no action.
  */
 import type {
   NativeAccountRow, NativeExtensionRow, NativeHistoryRow, NativeHookRow, NativeLimitRow, NativeMcpConnection, NativeMcpRow,
@@ -54,11 +55,14 @@ const LAYER_SCOPE: Record<string, NativeScope> = {
 /** The MCP servers the seat's thread runs: `mcpServerStatus/list` for that thread, with each
  *  server's transport and scope from `config/read`. A plugin's server, which the config does not
  *  name, is `profile`, as plugins install into the seat's own Codex home. A server the config names
- *  without a layer this seat can place is left out. `tools` is counted only for a connected server. */
+ *  without a layer this seat can place is left out. `tools` is counted only for a connected server.
+ *  An HTTP server Codex reports not signed in, or needing auth, offers `mcp-sign-in`, but only when
+ *  the seat's Codex keeps MCP sign-ins in its file store (see {@link privateMcpCredentials}). */
 export function mcpRows(status: unknown, config: unknown, idOf: (name: string) => string): NativeMcpRow[] {
   const servers = list(record(status)?.data, "mcpServerStatus/list");
   const configured = record(record(record(config)?.config)?.mcp_servers) ?? {};
   const origins = record(record(config)?.origins) ?? {};
+  const privateStore = privateMcpCredentials(config);
   const rows: NativeMcpRow[] = [];
   for (const s of servers.map(record)) {
     const name = str(s?.name);
@@ -73,12 +77,25 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     const tools = connection === "connected" && record(s.tools) ? Object.keys(record(s.tools)!).length : undefined;
     // Codex's own `enabled` from the config wins; a server it reports disabled is not enabled.
     const enabled = typeof def?.enabled === "boolean" ? def.enabled : runtime === "disabled" ? false : undefined;
+    // Codex signs in to a streamable HTTP server only, and this offers it where Codex reports none.
+    const signIn = privateStore && transport === "http" && (s.authStatus === "notLoggedIn" || connection === "needs-auth");
     rows.push({
-      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, actions: [], origin: "configured", transport, connection,
+      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, origin: "configured", transport, connection,
+      actions: signIn ? [{ action: "mcp-sign-in", availability: "enabled" }] : [],
       ...(enabled === undefined ? {} : { enabled }), ...(tools === undefined ? {} : { tools }),
     });
   }
   return rows.sort(byTitle);
+}
+
+/** Whether the token an MCP sign-in gets stays with this seat. Codex 0.173.0 keeps it in the OS
+ *  keyring by default (`mcp_oauth_credentials_store` `auto`, keyring first), under a key made of the
+ *  server's name and URL only (rmcp-client `oauth.rs` `compute_store_key`). That keyring belongs to
+ *  the OS user, so every Codex of that user, the operator's own and other seats', would load the
+ *  token for a server of the same name and URL. Only the `file` store writes it inside the seat's
+ *  private CODEX_HOME (`.credentials.json`, mode 0600), where no other Codex home looks. */
+export function privateMcpCredentials(config: unknown): boolean {
+  return record(record(config)?.config)?.mcp_oauth_credentials_store === "file";
 }
 
 const SETTINGS = [
@@ -87,17 +104,31 @@ const SETTINGS = [
   ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
 ] as const;
 
-/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump. */
+/** The settings an owner may change, by setting id, with the config key Codex writes. Web search
+ *  mode is not among them: `live` lets Codex fetch from the web, a reach the launch decides. */
+export const WRITABLE_SETTINGS: ReadonlyMap<string, string> = new Map([["response-verbosity", "model_verbosity"], ["check-updates-on-startup", "check_for_update_on_startup"]]);
+
+/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
+ *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
+ *  private CODEX_HOME) offers `setting-set` among its allowed values; one from any other layer
+ *  offers nothing, because Codex writes only that file and a higher layer would still win. */
 export function settingRows(answer: unknown, idOf: (setting: string) => string): NativeSettingRow[] {
   const config = record(record(answer)?.config);
   if (!config) throw new Error("config/read answered with no configuration");
   const origins = record(record(answer)?.origins);
-  return SETTINGS.flatMap(([field, setting, title, allowed]) => {
+  return SETTINGS.flatMap(([field, setting, title, allowed]): NativeSettingRow[] => {
     const value = config[field];
     const layer = record(record(origins?.[field])?.name)?.type;
     if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
       (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
-    return [{ id: idOf(setting), title, scope: LAYER_SCOPE[layer]!, actions: [], setting, value, editable: false }];
+    const base = { id: idOf(setting), title, scope: LAYER_SCOPE[layer]! };
+    if (layer === "user" && WRITABLE_SETTINGS.has(setting)) {
+      const actions: NativeSettingRow["actions"] = [{ action: "setting-set", availability: "enabled" }];
+      return [typeof value === "boolean"
+        ? { ...base, actions, setting, value, choices: [...allowed].filter((c): c is boolean => typeof c === "boolean"), editable: true }
+        : { ...base, actions, setting, value, choices: [...allowed].filter((c): c is string => typeof c === "string"), editable: true }];
+    }
+    return [typeof value === "boolean" ? { ...base, actions: [], setting, value, editable: false } : { ...base, actions: [], setting, value, editable: false }];
   });
 }
 
@@ -107,7 +138,10 @@ const SKILL_SCOPE: Record<string, NativeScope> = { user: "profile", repo: "proje
 
 /** The installed plugins (`plugin/installed`) and the skills Codex finds for the seat's working
  *  directory (`skills/list`). A catalog plugin that is not installed is not listed. */
-export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): NativeExtensionRow[] {
+/** The installed plugins and skills as extension rows, with each skill row's listed path and state
+ *  by row id, for the skill switch (native-skills.ts). A skill an administrator manages is not listed there, so it offers no switch. */
+export function extensionInventory(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): { rows: NativeExtensionRow[]; skills: Map<string, { path: string; enabled: boolean }> } {
+  const listedSkills = new Map<string, { path: string; enabled: boolean }>();
   const inventory = record(plugins);
   if (list(inventory?.marketplaceLoadErrors, "plugin/installed load errors").length > 0) {
     throw new Error("Codex did not load the complete plugin inventory");
@@ -136,14 +170,16 @@ export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: st
       if (!s || !name) continue;
       const ui = record(s.interface);
       const description = oneLine(ui?.shortDescription ?? s.shortDescription ?? s.description, 240);
+      const id = idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`);
+      if (typeof s.path === "string" && s.path && typeof s.enabled === "boolean" && s.scope !== "admin") listedSkills.set(id, { path: s.path, enabled: s.enabled });
       rows.push({
-        id: idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`), title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
+        id, title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
         ...(description ? { description } : {}), scope: SKILL_SCOPE[String(s.scope)] ?? "profile", actions: [], category: "skill",
         origin: s.scope === "system" ? "builtin" : "installed", ...(typeof s.enabled === "boolean" ? { enabled: s.enabled } : {}),
       });
     }
   }
-  return rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1));
+  return { rows: rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1)), skills: listedSkills };
 }
 
 // ---- sessions and history -----------------------------------------------------------------------

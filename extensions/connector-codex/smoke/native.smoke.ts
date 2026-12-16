@@ -5,7 +5,7 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: only sessions are writable. The measured build adds read-only conversation points;
+ * Covered: mcp, extensions, sessions, tasks and settings are writable. The measured build adds read-only conversation points;
  * otherwise `checkpoints` is unimplemented. Rules are never served. Pages use the wire row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
@@ -18,6 +18,13 @@
  * Codex error answer is `unavailable`. A notification that changes a view makes the earlier revision
  * stale. The driver sends only its read methods, and `account/read` never with a token refresh.
  *
+ * Actions: the seat's own session offers a rename, every other saved session an archive (locked
+ * while Codex reports it running) and every archived one an unarchive. Archive and unarchive send
+ * `thread/archive` and `thread/unarchive` for that thread and read applied on Codex's answer. Codex's
+ * error answer is refused, a lost answer unknown until Codex reports the change, a row in the other
+ * list or the seat's own thread is refused before Codex is asked, and the driver sends neither for
+ * the seat's own thread.
+ *
  * Run: pnpm smoke:codex-native
  */
 import { readFileSync } from "node:fs";
@@ -26,8 +33,8 @@ import { AGENT_CONTRACTS, nativeRowDefect, type NativeControlsOutput, type Nativ
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, as the agent endpoint runs it.
 import { NativeLane } from "../../connector-core/dist/native-lane.js";
-import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS } from "../src/app-server.js";
-import { codexNative, CODEX_NATIVE_KINDS, type NativeHost } from "../src/native.js";
+import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS, NATIVE_WRITE_METHODS } from "../src/app-server.js";
+import { codexNative, CODEX_NATIVE_KINDS, type NativeHost, type NativeWriteMethod, type NativeWriteParams } from "../src/native.js";
 
 const { check, finish } = createSuite();
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/native-0.172.json", import.meta.url), "utf8")) as Record<string, unknown>;
@@ -43,10 +50,28 @@ class FakeHost extends EventEmitter implements NativeHost {
   busy = false;
   supportsCheckpoints = false;
   supportsSubagentTasks = false;
+  /** The seat cleared other lifecycles' MCP sign-ins at start (mcp-credentials.ts). */
+  mcpSignIn = true;
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
+  /** How `thread/archive`, `thread/unarchive` and `mcpServer/oauth/login` answer. */
+  writeAnswer: "ok" | "rpc-error" | "lost" = "ok";
+  /** The state `skills/config/write` reports, when it reports another than asked. */
+  skillAnswer: boolean | undefined;
+  /** What `thread/backgroundTerminals/terminate` answers. */
+  terminateAnswer: unknown = { terminated: true };
+  /** What `mcpServer/oauth/login` answers when it answers. */
+  loginAnswer: unknown = { authorizationUrl: "https://auth.example.test/authorize?client_id=c&state=s", loginId: "login-1" };
   constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
+  async nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown> {
+    this.calls.push({ method, params: params as Record<string, unknown> });
+    if (this.writeAnswer === "rpc-error") throw new AppServerRpcError(-32600, "no rollout found for thread id private-detail");
+    if (this.writeAnswer === "lost") throw new Error(`${method} timed out after 10000ms`);
+    if (method === "skills/config/write") return { effectiveEnabled: this.skillAnswer ?? params.enabled };
+    if (method === "thread/backgroundTerminals/terminate") return structuredClone(this.terminateAnswer);
+    return method === "mcpServer/oauth/login" ? structuredClone(this.loginAnswer) : {};
+  }
   async nameThread(threadId: string, name: string): Promise<void> {
     this.calls.push({ method: "thread/name/set", params: { threadId, name } });
     if (this.nameAnswer === "rpc-error") throw new AppServerRpcError(-32600, "thread name must not be empty");
@@ -97,8 +122,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the nine kinds Codex reads, in schema order, only sessions writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" }))),
+  check("the catalog lists the nine kinds Codex reads, in schema order, mcp, extensions, sessions, tasks and settings writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind !== "history" && kind !== "accounts" && kind !== "limits" && kind !== "hooks" }))),
     cat.ok ? cat.data : cat);
   check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
   for (const kind of ["checkpoints", "rules"]) {
@@ -161,10 +186,16 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks", "settings"] as const) {
     const out = await page(lane, kind);
     const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
-    // Only the seat's own session row offers an action, and that action is a rename.
+    // The seat's own session offers a rename and the archived one an unarchive, each enabled skill a
+    // disable; no other row offers anything.
     const offered = out.items.filter((r) => r.actions.length > 0);
-    const offersOk = kind === "sessions" ? offered.length === 1 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }]) : offered.length === 0;
-    check(`${kind}: the page passes the row schema, only the seat's own session offers a rename, and nothing private leaks`,
+    const offersOk = kind === "sessions"
+      ? offered.length === 2 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }])
+        && (offered[1] as { state?: string }).state === "archived" && JSON.stringify(offered[1]!.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
+      : kind === "extensions"
+        ? offered.length > 0 && offered.every((r) => (r as { category?: string }).category === "skill" && JSON.stringify(r.actions) === JSON.stringify([{ action: "extension-disable", availability: "enabled" }]))
+        : offered.length === 0;
+    check(`${kind}: the page passes the row schema, only sessions and skills offer actions, and nothing private leaks`,
       valid(out) && defects.length === 0 && offersOk && leaks(out).length === 0, { defects, leaks: leaks(out), offered });
   }
 }
@@ -189,6 +220,16 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: needs-auth, connecting, and an unreported status reads unknown with no enabled flag",
     ab.oauth?.connection === "needs-auth" && ab.starting?.connection === "connecting" && ab.gone?.connection === "unknown" && ab.gone.origin === "configured" && !("enabled" in ab.gone) && !("tools" in ab.gone), a.items);
   check("mcp: a server the config does not name is profile scope, and no origin URL is shown", ab.oauth?.scope === "profile" && !JSON.stringify(a).includes("example.com"), ab.oauth);
+  check("mcp: with Codex's default credential store (the OS keyring, shared by the OS user), no server offers mcp-sign-in",
+    a.items.every((r) => r.actions.length === 0), a.items);
+  const fileStore = () => { const c = structuredClone(fixtures["config/read"]) as { config: Record<string, unknown> }; c.config.mcp_oauth_credentials_store = "file"; return c; };
+  const authFile = new FakeHost({ ...auth.answers, "config/read": fileStore });
+  const af = await page(laneFor(authFile), "mcp");
+  const afb = Object.fromEntries(af.items.map((r) => [r.title, r]));
+  check("mcp: with the seat's own file store, only the HTTP server Codex reports not signed in offers mcp-sign-in",
+    JSON.stringify(afb.oauth?.actions) === JSON.stringify([{ action: "mcp-sign-in", availability: "enabled" }]) && af.items.filter((r) => r.actions.length > 0).length === 1, af.items);
+  const keyring = new FakeHost({ ...auth.answers, "config/read": () => { const c = fileStore(); c.config.mcp_oauth_credentials_store = "keyring"; return c; } });
+  check("mcp: the keyring store offers no sign-in either", (await page(laneFor(keyring), "mcp")).items.every((r) => r.actions.length === 0));
   // A server the config names, from a layer Codex reports no origin for or one this seat cannot place, is left out, not guessed.
   const unplaced = new FakeHost({ ...base(), "config/read": () => {
     const c = structuredClone(fixtures["config/read"]) as { origins: Record<string, { name: { type: string } }> };
@@ -253,8 +294,9 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost({ ...base(), "config/read": () => ({ config, origins }) });
   const lane = laneFor(host);
   const out = await page(lane, "settings");
-  check("settings: only reported and placed scalars are returned, including false; no edits or private details",
-    valid(out) && out.items.every((r) => !nativeRowDefect("settings", r) && !r.editable && !r.actions.length) && !leaks(out).length &&
+  const editableOnly = (r: { setting: string; editable: boolean; actions: unknown[] }) => r.setting === "check-updates-on-startup" ? r.editable && r.actions.length === 1 : !r.editable && !r.actions.length;
+  check("settings: only reported and placed scalars are returned, including false; only the one from the seat's own config.toml is editable; no private details",
+    valid(out) && out.items.every((r) => !nativeRowDefect("settings", r) && editableOnly(r)) && !leaks(out).length &&
     JSON.stringify(out.items.map((row) => [row.setting, row.scope, row.value])) === JSON.stringify([
       ["response-verbosity", "project", "low"], ["check-updates-on-startup", "profile", false], ["web-search", "session", "cached"],
     ]), out.items);
@@ -288,6 +330,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("extensions: Codex's system skills are builtin skills, enabled, profile scope",
     skills.length === 6 && skills.every((s) => s.origin === "builtin" && s.enabled === true && s.scope === "profile"), skills.map((s) => s.title));
   check("extensions: no skill or plugin path reaches the row", leaks(out).length === 0, leaks(out));
+  check("extensions: a plugin offers no switch", plugin?.actions.length === 0, plugin);
   const lane = laneFor(host);
   host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
   const healthy = await page(lane, "extensions");
@@ -372,8 +415,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   });
   const lane = laneFor(host);
   const withoutGoals = await page(lane, "tasks");
-  check("tasks: a native Goals-disabled reply omits only the goal", valid(withoutGoals) && withoutGoals.items.length === 1 &&
-    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 0, withoutGoals.items);
+  check("tasks: a native Goals-disabled reply omits only the goal; with no turn running, a terminal offers the stop", valid(withoutGoals) && withoutGoals.items.length === 1 &&
+    withoutGoals.items[0]?.taskType === "terminal" && JSON.stringify(withoutGoals.items[0].actions) === JSON.stringify([{ action: "task-stop", availability: "enabled" }]), withoutGoals.items);
   for (const [label, error] of [
     ["another invalid request", new AppServerRpcError(-32600, "thread not found")],
     ["the same message with a different RPC code", new AppServerRpcError(-32601, message)],
@@ -590,7 +633,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const view = await page(lane, "sessions");
     const archived = view.items.find((r) => r.state === "archived")!;
     const r = await act(lane, view, archived.id, "Someone else's");
-    check("rename: an archived session offers nothing, and a rename of it is refused before Codex is asked", !r.ok && r.code === "failed-precondition" && names(host).length === 0 && archived.actions.length === 0, r);
+    check("rename: an archived session offers no rename, and a rename of it is refused before Codex is asked",
+      !r.ok && r.code === "failed-precondition" && names(host).length === 0 && !archived.actions.some((a) => a.action === "session-rename"), r);
   }
   {
     const { host, lane } = setup();
@@ -666,6 +710,377 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
     const other = await driver.nameThread(THREAD, "x").then(() => "sent", (e: Error) => e.message);
     check("the driver names only its own running thread", other === "only the seat's own thread is named", other);
+  }
+}
+
+// ---- task-stop --------------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-task-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-task-${++n}`; })();
+  const setup = () => {
+    const host = new FakeHost({ ...base(), "thread/goal/get": () => ({ goal: null }),
+      "thread/backgroundTerminals/list": () => ({ data: [
+        { itemId: "cmd-done", processId: "4101", command: "npm run dev", cwd: CWD, osPid: 9001, cpuPercent: null, rssKb: null },
+        { itemId: "cmd-live", processId: "4102", command: "make test", cwd: CWD, osPid: 9002, cpuPercent: null, rssKb: null },
+      ], nextCursor: null }) });
+    // The dispatcher hears Codex's notifications from when the lane attaches it, so the command
+    // completes after that, as it does on a live seat. A turn runs, so the other command is still its own.
+    host.busy = true;
+    const lane = laneFor(host);
+    host.emit("native", "item/completed", { threadId: THREAD, turnId: "t1", item: { type: "commandExecution", id: "cmd-done" } });
+    return { host, lane };
+  };
+  const act = (lane: NativeLane, view: Page<"tasks">, resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "task-stop", resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const stops = (h: FakeHost) => h.calls.filter((c) => c.method === "thread/backgroundTerminals/terminate");
+  const terminalsOf = (v: Page<"tasks">) => v.items.filter((r) => r.taskType === "terminal");
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "tasks");
+    const [done, live] = terminalsOf(view);
+    check("task-stop: a terminal whose command completed offers it; the running turn's command offers it locked; no command or pid on the wire",
+      JSON.stringify(done?.actions) === JSON.stringify([{ action: "task-stop", availability: "enabled" }]) && live?.actions[0]?.availability === "locked"
+      && valid(view) && view.items.every((r) => !nativeRowDefect("tasks", r)) && !/npm run dev|make test|9001|4101/.test(JSON.stringify(view)), view.items);
+    const r = await act(lane, view, done!.id);
+    check("task-stop: thread/backgroundTerminals/terminate of that process on the seat's thread, applied on terminated true",
+      r.ok && r.data.state.status === "applied" && stops(host).length === 1 && JSON.stringify(stops(host)[0]!.params) === JSON.stringify({ threadId: THREAD, processId: "4101" }), { r, s: stops(host) });
+    const locked = await act(lane, await page(lane, "tasks"), live!.id);
+    check("task-stop: the running turn's command is refused before Codex is asked", (!locked.ok || locked.data.state.status === "refused") && stops(host).length === 1, locked);
+  }
+  {
+    const { host, lane } = setup();
+    let view = await page(lane, "tasks");
+    host.terminateAnswer = { terminated: false };
+    const gone = await act(lane, view, terminalsOf(view)[0]!.id);
+    check("task-stop: Codex answering terminated false is refused", gone.ok && gone.data.state.status === "refused", gone);
+    host.writeAnswer = "rpc-error";
+    view = await page(lane, "tasks");
+    const refused = await act(lane, view, terminalsOf(view)[0]!.id);
+    check("task-stop: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+  }
+  {
+    const { host, lane } = setup();
+    host.writeAnswer = "lost";
+    const view = await page(lane, "tasks");
+    const lost = await act(lane, view, terminalsOf(view)[0]!.id);
+    check("task-stop: a lost answer is unknown", lost.ok && lost.data.state.status === "unknown", lost);
+  }
+  {
+    // With no turn running, a terminal whose command this seat never saw complete (it completed
+    // before the seat listened, as after a restart) is free: it offers the stop and is stopped.
+    const host = new FakeHost({ ...base(), "thread/goal/get": () => ({ goal: null }),
+      "thread/backgroundTerminals/list": () => ({ data: [{ itemId: "cmd-before", processId: "4103", command: "x", cwd: CWD, osPid: null, cpuPercent: null, rssKb: null }], nextCursor: null }) });
+    const lane = laneFor(host);
+    const view = await page(lane, "tasks");
+    const row = terminalsOf(view)[0]!;
+    const r = await act(lane, view, row.id);
+    check("task-stop: with no turn running, an earlier terminal offers the stop and is stopped",
+      row.actions[0]?.availability === "enabled" && r.ok && r.data.state.status === "applied" && stops(host)[0]?.params.processId === "4103", { row, r });
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "tasks");
+    host.thread = "01a230c0-0000-7000-8000-00000000ffff";
+    const swapped = await act(lane, view, terminalsOf(view)[0]!.id);
+    host.thread = THREAD;
+    check("task-stop: after the seat's thread changed, the old row is refused", (!swapped.ok || swapped.data.state.status === "refused") && stops(host).length === 0, swapped);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const bad = await driver.nativeWrite("thread/backgroundTerminals/terminate", { threadId: THREAD, processId: "4101" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver stops terminals only on its own running thread", bad === "a terminal stop names one process of the seat's own thread", bad);
+  }
+}
+
+// ---- setting-set ------------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-setting-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-set-${++n}`; })();
+  const setup = () => {
+    const config: Record<string, unknown> = { model_verbosity: "low", check_for_update_on_startup: true, web_search: "cached" };
+    const origins: Record<string, { name: { type: string } }> = {
+      model_verbosity: { name: { type: "user" } }, check_for_update_on_startup: { name: { type: "user" } }, web_search: { name: { type: "user" } },
+    };
+    const host = new FakeHost({ ...base(), "config/read": () => ({ config: structuredClone(config), origins: structuredClone(origins) }) });
+    const write = host.nativeWrite.bind(host);
+    let applies = true;
+    host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      if (method === "config/batchWrite" && applies) config[params.key as string] = params.value;
+      return out;
+    };
+    return { host, lane: laneFor(host), config, origins, stopApplying: () => { applies = false; } };
+  };
+  const act = (lane: NativeLane, view: Page<"settings">, resourceId: string, value: unknown) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "setting-set", resourceId, args: { value } as never }, budget(), { ...caller, envelopeId: env() });
+  const writes = (h: FakeHost) => h.calls.filter((c) => c.method === "config/batchWrite");
+  const by = (v: Page<"settings">, id: string) => v.items.find((r) => r.setting === id)!;
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "settings");
+    const verbosity = by(view, "response-verbosity"), updates = by(view, "check-updates-on-startup"), web = by(view, "web-search");
+    check("setting-set: verbosity and update checks from the seat's config.toml offer it with Codex's values; web search mode offers nothing",
+      verbosity.editable && JSON.stringify((verbosity as { choices?: unknown }).choices) === JSON.stringify(["low", "medium", "high"]) && verbosity.actions[0]?.action === "setting-set"
+      && updates.editable && JSON.stringify((updates as { choices?: unknown }).choices) === JSON.stringify([false, true]) && !web.editable && web.actions.length === 0
+      && view.items.every((r) => !nativeRowDefect("settings", r)), view.items);
+    const r = await act(lane, view, verbosity.id, "high");
+    check("setting-set: config/batchWrite of that key, reloaded into the thread, reads applied once config/read shows it",
+      r.ok && r.data.state.status === "applied" && writes(host).length === 1 && JSON.stringify(writes(host)[0]!.params) === JSON.stringify({ key: "model_verbosity", value: "high" }), { r, w: writes(host) });
+    const bad = await act(lane, await page(lane, "settings"), verbosity.id, "loud");
+    const same = await act(lane, await page(lane, "settings"), verbosity.id, "high");
+    const webSet = await act(lane, await page(lane, "settings"), web.id, "live");
+    check("setting-set: a value Codex does not take, the value it has, and web search mode are refused before Codex is asked",
+      [bad, same, webSet].every((x) => !x.ok || x.data.state.status === "refused") && writes(host).length === 1, { bad, same, webSet });
+  }
+  {
+    const { host, lane, origins, stopApplying } = setup();
+    origins.model_verbosity = { name: { type: "project" } };
+    const view = await page(lane, "settings");
+    const verbosity = by(view, "response-verbosity");
+    check("setting-set: a setting a project layer sets offers nothing, since Codex writes only the seat's config.toml", !verbosity.editable && verbosity.actions.length === 0, verbosity);
+    const updates = by(view, "check-updates-on-startup");
+    stopApplying();
+    const unread = await act(lane, view, updates.id, false);
+    check("setting-set: a write Codex answers but does not read back is unknown, after one config/batchWrite of that key",
+      unread.ok && unread.data.state.status === "unknown" && writes(host).length === 1 && writes(host)[0]!.params.key === "check_for_update_on_startup", { unread, w: writes(host) });
+  }
+  {
+    // A fresh seat: an unknown action keeps the lane's one slot until it settles.
+    const { host, lane } = setup();
+    host.writeAnswer = "rpc-error";
+    const view = await page(lane, "settings");
+    const refused = await act(lane, view, by(view, "check-updates-on-startup").id, false);
+    check("setting-set: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+  }
+  {
+    // Codex takes the write, then the setting is gone from its read (another layer now hides it).
+    const { host, lane, origins } = setup();
+    const view = await page(lane, "settings");
+    const updates = by(view, "check-updates-on-startup");
+    const write = host.nativeWrite.bind(host);
+    host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      if (method === "config/batchWrite") delete origins.check_for_update_on_startup;
+      return out;
+    };
+    const gone = await act(lane, view, updates.id, false);
+    check("setting-set: a write whose row is gone on re-read is unknown, never applied", gone.ok && gone.data.state.status === "unknown", gone);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nativeWrite("config/batchWrite", { key: "approval_policy", value: "never" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver writes only its listed config keys", other === "a setting names one listed config key and a scalar", other);
+  }
+}
+
+// ---- extension-enable and extension-disable of a skill --------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-skill-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-skill-${++n}`; })();
+  const ON = `${CWD}/.agents/skills/on/SKILL.md`, OFF = `${CWD}/.agents/skills/off/SKILL.md`;
+  const listing = { data: [{ cwd: CWD, errors: [], skills: [
+    { name: "on-skill", description: "An enabled repo skill.", path: ON, scope: "repo", enabled: true },
+    { name: "off-skill", description: "A disabled repo skill.", path: OFF, scope: "repo", enabled: false },
+    { name: "managed", description: "An admin skill.", path: "/etc/codex/skills/managed/SKILL.md", scope: "admin", enabled: true },
+  ] }] };
+  const setup = () => {
+    const host = new FakeHost({ ...base(), "plugin/installed": () => ({ marketplaces: [], marketplaceLoadErrors: [] }), "skills/list": () => structuredClone(listing) });
+    return { host, lane: laneFor(host) };
+  };
+  const act = (lane: NativeLane, view: Page<"extensions">, action: "extension-enable" | "extension-disable", resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action, resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const writes = (h: FakeHost) => h.calls.filter((c) => c.method === "skills/config/write");
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "extensions");
+    const on = view.items.find((r) => r.title === "on-skill")!, off = view.items.find((r) => r.title === "off-skill")!, managed = view.items.find((r) => r.title === "managed")!;
+    check("skills: an enabled skill offers disable, a disabled one enable, an admin skill nothing, and no path is on the wire",
+      JSON.stringify(on.actions) === JSON.stringify([{ action: "extension-disable", availability: "enabled" }])
+      && JSON.stringify(off.actions) === JSON.stringify([{ action: "extension-enable", availability: "enabled" }]) && managed.actions.length === 0 && !JSON.stringify(view).includes("SKILL.md"), view.items);
+    const r = await act(lane, view, "extension-disable", on.id);
+    check("skills: disable sends skills/config/write with the listed path and false, and Codex's answer reads applied",
+      r.ok && r.data.state.status === "applied" && writes(host).length === 1 && JSON.stringify(writes(host)[0]!.params) === JSON.stringify({ path: ON, enabled: false }), { r, w: writes(host) });
+    const wrong = await act(lane, await page(lane, "extensions"), "extension-disable", off.id);
+    check("skills: disabling a skill Codex lists disabled is refused before Codex is asked", (!wrong.ok || wrong.data.state.status === "refused") && writes(host).length === 1, wrong);
+    const en = await act(lane, await page(lane, "extensions"), "extension-enable", off.id);
+    check("skills: enable sends true for that skill and reads applied", en.ok && en.data.state.status === "applied" && writes(host).at(-1)?.params.enabled === true && writes(host).at(-1)?.params.path === OFF, en);
+  }
+  {
+    const { host, lane } = setup();
+    let view = await page(lane, "extensions");
+    const on = view.items.find((r) => r.title === "on-skill")!;
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, view, "extension-disable", on.id);
+    check("skills: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+    host.writeAnswer = "ok";
+    host.skillAnswer = true;
+    view = await page(lane, "extensions");
+    const other = await act(lane, view, "extension-disable", on.id);
+    check("skills: an answer reporting another state than asked is unknown, never applied", other.ok && other.data.state.status === "unknown", other);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const bad = await driver.nativeWrite("skills/config/write", { name: "on-skill", enabled: false }).then(() => "sent", (e: Error) => e.message);
+    check("the driver sets a skill by its path only", bad === "a skill setting names one skill path and a state", bad);
+  }
+}
+
+// ---- mcp-sign-in -----------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-signin-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-sign-${++n}`; })();
+  const STATUS = () => ({ data: [{ name: "oauth", runtimeStatus: "authenticationRequired", tools: {}, authStatus: "notLoggedIn", httpOrigin: "https://mcp.example.com" },
+    { name: "stdio-one", runtimeStatus: "connected", tools: {}, authStatus: "unsupported" }], nextCursor: null });
+  const fileConfig = () => { const c = structuredClone(fixtures["config/read"]) as { config: Record<string, unknown> }; c.config.mcp_oauth_credentials_store = "file"; return c; };
+  const setup = () => {
+    const host = new FakeHost({ ...base(), "mcpServerStatus/list": STATUS, "config/read": fileConfig });
+    return { host, lane: laneFor(host) };
+  };
+  {
+    // A row read while the file store was set is refused at use once Codex reports the shared keyring.
+    const { host, lane } = setup();
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!;
+    host.answers["config/read"] = fx("config/read");
+    const r = await lane.act({ runtimeId: "rt-codex", revision: view.revision, key: "codex-signin-keyring-0001", action: "mcp-sign-in", resourceId: oauth.id, args: {} }, budget(), { ...caller, envelopeId: "env-sign-keyring" });
+    check("sign-in: on the shared keyring store it is refused, and Codex is not asked", (!r.ok || r.data.state.status === "refused") && host.calls.every((c) => c.method !== "mcpServer/oauth/login"), r);
+  }
+  const act = (lane: NativeLane, view: Page<"mcp">, resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "mcp-sign-in", resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const logins = (h: FakeHost) => h.calls.filter((c) => c.method === "mcpServer/oauth/login");
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!, other = view.items.find((r) => r.title === "stdio-one")!;
+    const r = await act(lane, view, oauth.id);
+    const st = r.ok ? r.data.state : undefined;
+    check("sign-in: mcpServer/oauth/login for that server and the seat's thread, waiting 300 s, answers authorizing with Codex's link",
+      st?.status === "authorizing" && st.url === "https://auth.example.test/authorize?client_id=c&state=s" && logins(host).length === 1
+      && JSON.stringify(logins(host)[0]!.params) === JSON.stringify({ name: "oauth", threadId: THREAD, timeoutSecs: 300 }), { r, calls: logins(host) });
+    const exp = st?.status === "authorizing" ? Date.parse(st.expiresAt) - Date.now() : 0;
+    check("sign-in: the link expires within 300 s", exp > 290_000 && exp <= 300_000, exp);
+    host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-other", success: true });
+    const k = r.ok ? r.data.key : "";
+    const still = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-1", success: true });
+    const done = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    check("sign-in: a completion for another login settles nothing; Codex's success for this login settles applied",
+      still.ok && still.data.state.status === "authorizing" && done.ok && done.data.state.status === "applied", { still, done });
+    const none = await act(lane, await page(lane, "mcp"), other.id);
+    check("sign-in: a server Codex does not report needing a sign-in is refused before Codex is asked", (!none.ok || none.data.state.status === "refused") && logins(host).length === 1, none);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!;
+    host.loginAnswer = { authorizationUrl: "https://auth.example.test/a", loginId: "login-2" };
+    const r = await act(lane, view, oauth.id);
+    host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-2", success: false, error: "private failure text" });
+    const st = lane.state({ runtimeId: "rt-codex", key: r.ok ? r.data.key : "" }, caller);
+    check("sign-in: Codex's failed completion settles refused, with none of Codex's words", st.ok && st.data.state.status === "refused" && !JSON.stringify(st).includes("private failure"), st);
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, await page(lane, "mcp"), oauth.id);
+    check("sign-in: Codex refusing to start it is refused", refused.ok && refused.data.state.status === "refused", refused);
+    host.writeAnswer = "ok";
+    host.loginAnswer = { authorizationUrl: "http://insecure.example.test/a", loginId: "login-3" };
+    const bad = await act(lane, await page(lane, "mcp"), oauth.id);
+    check("sign-in: a link that is not https is never shown, and reads unknown", bad.ok && bad.data.state.status === "unknown" && !JSON.stringify(bad).includes("insecure"), bad);
+  }
+  {
+    // The seat could not clear another lifecycle's sign-ins at start.
+    const { host, lane } = setup();
+    host.mcpSignIn = false;
+    const view = await page(lane, "mcp");
+    const oauth = view.items.find((r) => r.title === "oauth")!;
+    const r = await act(lane, view, oauth.id);
+    check("sign-in: a seat that could not clear old sign-ins offers none and refuses one, without asking Codex",
+      oauth.actions.length === 0 && (!r.ok || r.data.state.status === "refused") && logins(host).length === 0, { oauth, r });
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nativeWrite("mcpServer/oauth/login", { threadId: "someone-else", name: "x" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver signs in only on the seat's own thread", other === "a sign-in names an MCP server of the seat's own thread", other);
+  }
+}
+
+// ---- session-archive and session-unarchive ---------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-archive-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-arch-${++n}`; })();
+  const savedTemplate = (structuredClone(fixtures["thread/list archived"]) as { data: Record<string, unknown>[] }).data[0]!;
+  const SAVED = "01a230c0-0000-7000-8000-00000000bbbb", RUNNING = "01a230c0-0000-7000-8000-00000000cccc";
+  const ARCHIVED = (savedTemplate.id as string);
+  const setup = () => {
+    const host = new FakeHost(base());
+    host.answers["thread/list"] = (p) => p.archived ? structuredClone(fixtures["thread/list archived"]) : {
+      data: [...(structuredClone(fixtures["thread/list"]) as { data: unknown[] }).data,
+        { ...savedTemplate, id: SAVED, name: "Saved one", status: { type: "notLoaded" } },
+        { ...savedTemplate, id: RUNNING, name: "Running one", status: { type: "active", activeFlags: [] } }],
+      nextCursor: null, backwardsCursor: null,
+    };
+    return { host, lane: laneFor(host) };
+  };
+  const act = (lane: NativeLane, view: Page<"sessions">, action: "session-archive" | "session-unarchive", resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action, resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const writes = (h: FakeHost) => h.calls.filter((c) => NATIVE_WRITE_METHODS.has(c.method));
+  const byTitle = (v: Page<"sessions">, t: string) => v.items.find((r) => r.title === t)!;
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const saved = byTitle(view, "Saved one"), running = byTitle(view, "Running one"), archived = view.items.find((r) => r.state === "archived")!;
+    const own = view.items.find((r) => r.current)!;
+    check("archive: a saved session offers archive, a running one offers it locked, an archived one unarchive, the seat's own neither",
+      JSON.stringify(saved.actions) === JSON.stringify([{ action: "session-archive", availability: "enabled" }])
+      && running.actions.length === 1 && running.actions[0]!.action === "session-archive" && running.actions[0]!.availability === "locked"
+      && JSON.stringify(archived.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
+      && !own.actions.some((a) => a.action === "session-archive" || a.action === "session-unarchive"), view.items);
+    const cat = await read(lane, "catalog");
+    const writable = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items.filter((r) => r.writable).map((r) => r.kind) : undefined;
+    check("the catalog says mcp, extensions, sessions, tasks and settings are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "extensions", "sessions", "tasks", "settings"]), cat);
+    const r = await act(lane, view, "session-archive", saved.id);
+    check("archive: thread/archive for that thread only, and Codex's answer reads applied",
+      r.ok && r.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/archive" && writes(host)[0]!.params.threadId === SAVED, { r, w: writes(host) });
+    const locked = await act(lane, view, "session-archive", running.id);
+    check("archive: the locked offer on a running session is refused before Codex is asked", !locked.ok || locked.data.state.status === "refused", locked);
+    check("archive: nothing more was sent", writes(host).length === 1, writes(host));
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const archived = view.items.find((r) => r.state === "archived")!;
+    const saved = byTitle(view, "Saved one"), own = view.items.find((r) => r.current)!;
+    const wrongList = await act(lane, view, "session-archive", archived.id);
+    const wrongList2 = await act(lane, view, "session-unarchive", saved.id);
+    const ownArchive = await act(lane, view, "session-archive", own.id);
+    check("archive: an archived row, a saved row's unarchive and the seat's own session are refused, and Codex is not asked",
+      [wrongList, wrongList2, ownArchive].every((x) => !x.ok || x.data.state.status === "refused") && writes(host).length === 0, { wrongList, wrongList2, ownArchive });
+    const un = await act(lane, view, "session-unarchive", archived.id);
+    check("unarchive: thread/unarchive for that thread, applied on Codex's answer",
+      un.ok && un.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/unarchive" && writes(host)[0]!.params.threadId === ARCHIVED, { un, w: writes(host) });
+  }
+  {
+    const { host, lane } = setup();
+    let view = await page(lane, "sessions");
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, view, "session-archive", byTitle(view, "Saved one").id);
+    check("archive: Codex's error answer is refused, and Codex's words stay out of the reply",
+      refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+    host.writeAnswer = "lost";
+    view = await page(lane, "sessions");
+    const lost = await act(lane, view, "session-archive", byTitle(view, "Saved one").id);
+    check("archive: a lost answer is unknown", lost.ok && lost.data.state.status === "unknown", lost);
+    host.emit("native", "thread/archived", { threadId: RUNNING });
+    const k = lost.ok ? lost.data.key : "";
+    const still = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    host.emit("native", "thread/archived", { threadId: SAVED });
+    const settled = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    check("archive: thread/archived for another thread settles nothing; for that thread it settles applied",
+      still.ok && still.data.state.status === "unknown" && settled.ok && settled.data.state.status === "applied", { still, settled });
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nativeWrite("thread/delete", { threadId: THREAD }).then(() => "sent", (e: Error) => e.message);
+    check("the driver sends no write outside its list", other === "thread/delete is not a native action", other);
   }
 }
 

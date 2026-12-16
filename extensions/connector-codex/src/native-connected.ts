@@ -49,7 +49,7 @@
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
-import type { NativeActionName, NativeKind, NativeSessionRow } from "@cotal-ai/core";
+import type { NativeActionName, NativeKind, NativeRow, NativeSessionRow, NativeSettingRow } from "@cotal-ai/core";
 import { codexNative, type NativeHost } from "./native.js";
 import { historyRow, sessionRow, type CodexHistoryItem } from "./native-rows.js";
 
@@ -86,6 +86,12 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       return codex.request(method, params);
     },
     nameThread: () => Promise.reject(new Error("a connected conversation is not renamed from Cotal")),
+    // The shared dispatcher's writes (skills, settings, MCP sign-in, terminal stops) never run here:
+    // they would change the person's own Codex config or need the loaded thread. Archive and
+    // unarchive go through `codex.request` below, under CONNECTED_WRITES.
+    nativeWrite: (method) => Promise.reject(new Error(`${method} is not served for a connected conversation`)),
+    // The person's MCP sign-ins are theirs; this conversation starts none.
+    mcpSignIn: false,
     // The second app-server reports no change of the person's thread; every read is fresh.
     on: () => undefined,
   };
@@ -100,7 +106,8 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       // History names a session by the row id the sessions read issued.
       if (q.kind === "history") return sessions.history(q);
       const page = await inner.read(q);
-      return { ...page, items: page.items.map((row) => ({ ...row, actions: [] })) };
+      // Nothing here writes the person's own config: a setting is shown, never editable.
+      return { ...page, items: page.items.map((row): NativeRow => (isSettingRow(row) ? readOnlySetting(row) : { ...row, actions: [] })) };
     },
     async act(req: NativeActRequest) {
       const row = sessions.row(req.resourceId);
@@ -118,6 +125,17 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       return { status: "applied" };
     },
   };
+}
+
+/** A settings row: the only row kind with a `setting` and an `editable` field. */
+function isSettingRow(row: NativeRow): row is NativeSettingRow {
+  return "setting" in row && "editable" in row;
+}
+
+/** A setting as a connected conversation shows it: its value, never editable, with no choices. */
+function readOnlySetting(row: NativeSettingRow): NativeSettingRow {
+  const base = { id: row.id, title: row.title, scope: row.scope, setting: row.setting, actions: [], editable: false, ...(row.description !== undefined ? { description: row.description } : {}) };
+  return typeof row.value === "boolean" ? { ...base, value: row.value } : { ...base, value: row.value };
 }
 
 /** The connected conversation's sessions: its own first, then the saved and then the archived
