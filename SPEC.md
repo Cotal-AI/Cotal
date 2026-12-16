@@ -514,7 +514,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `channelModes` | `Record<string, ChannelMode>` | MAY | per-channel attention overrides (`ChannelMode` = `quiet` \| `muted`), keyed by concrete channel name. Advisory, **not** access control (the broker still authorises and delivers); a receive-side preference, reset on restart |
 | `prompts` | `PresencePrompts` | MAY | `{ open, seq }`, the prompts this process serves on its `agent` endpoint (§13.22). `open` counts the prompts that are `open` or `sent`. `seq` is an integer that goes up by one each time a prompt opens or changes state; it restarts with the process, so it means something only together with `runtime.id`, and under one `runtime.id` it never goes back, also when the process stops serving the endpoint and serves it again. Present exactly while the process serves that endpoint and the broker accepted its subscription on the current connection (§13.21). Each serve takes a fresh `seq` when it starts, one above every `seq` the process used under its `runtime.id`, and shows `open` 0 with it until the server sets the field, so one `(runtime.id, seq)` never names two states. It carries no prompt content and no authority. An offline record omits it. A reader learns from it that it should read the prompts (§13.22, reader rules) |
 | `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent?, steer?, steerReach?, steerAs?, options?, setOption?, nativeControls?, nativeActions?, turnNow? }`, four required booleans and optional ones, and two optional words beside `steer`: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, `setModel` only while the connector can switch the harness's model, `sent` only while the process keeps a read-back copy of what its owner sent it, `steer` only while the connector resolves displayed runs to native turns and hands words over with the harness's own expected-turn guard, `steerReach` and `steerAs` only while `steer` is true and the connector can say: `steerReach` is `next-request` or `tool-boundary`, where a steer's words reach the running turn, and `steerAs` is `user` or `note`, how they show in the harness's own record, the owner's own message or a note. A connector that cannot say omits the word, and a reader treats an absent word, and one it does not know, as not known. `options` only while the connector reads the harness's settings, `setOption` only while it also writes them, `nativeControls` only while the connector reads at least one native control kind on a mesh that authenticates the owner, `nativeActions` only while it also carries out at least one native action, and `turnNow` only while the connector names the running turn and stops that turn alone. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates a flag omits it, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
-| `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
+| `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show and every change of the order `queue` shows. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
 | `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.options` is true: the process removes it when it stops serving `options` and shows it again when it serves `options` again. An offline record omits it. It carries no setting and no authority |
 | `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true: the process writes the flag and the counter in one record. An offline record omits it. It carries `seq` and nothing else: no row, no state, no URL and no authority. A reader keeps only `seq`, and drops the counter from a record whose `agentEndpoint.nativeControls` is not true. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
 | `ts` | number | MUST | epoch ms of last heartbeat |
@@ -6823,8 +6823,8 @@ invalid, and a fresh terminal session still requires a supported terminal transp
 ### 13.19 Private tool results
 
 This optional, additive contract permits a verified human to consent to one holder reading a
-managed agent's future tool results through the endpoint control surface. It adds no public event
-payload. The ordinary `events.<owner>.<actor>` channel MUST continue to withhold `TOOL_CALL_ARGS`
+managed agent's future tool results through the endpoint control surface. The consent path adds
+no public event payload. The ordinary `events.<owner>.<actor>` channel MUST continue to withhold `TOOL_CALL_ARGS`
 and `TOOL_CALL_RESULT`; the separately authorized payload rail below does not change that rule.
 This consent path remains useful for a holder not admitted to that rail. Admission to either path
 MUST NOT imply admission to the other. Tool arguments, transcript scraping, a private HTTP result
@@ -6845,6 +6845,17 @@ not by scanning their text. Exclusion uses the bare tool name regardless of the 
 tools that share a registered Cotal tool's name are excluded as well. Native connector mapping and
 qualification determine which other tools are supported; this revision does not claim complete
 connector coverage.
+
+**Run reference.** Excluding `cotal_run`'s result would leave a reader unable to tell which run a
+call started. The reference emitter therefore adds `CUSTOM cotal.runStarted` with
+`{ toolCallId, runId }` to the ordinary event channel, beside the call's `cotal.toolResult` marker,
+when a `cotal_run` call's result names the run it started. It recognises the call by the same tool
+identity the exclusion uses, recorded when the call starts and kept across restarts. It reads only
+the run id from the start answer the tool itself writes; one reader is kept with that writer. The
+value is closed: `toolCallId` is non-empty, `runId` is `run-` and 32 lowercase hexadecimal digits,
+and nothing else rides along. No endpoint, Manager instance or other result text is published. A
+run id is a name, not authority. Every reader of the ordinary channel learns that this actor
+started that run, and reading the run still goes through `run-status` under the reader's own reach.
 
 The reference emitter bounds the encoded frame by the live broker maximum and the positive
 `max_msg_size` and `max_bytes` limits of the payload stream, which requires one replica. If a frame
@@ -7184,7 +7195,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 13 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state`, `model-choices` and `turn-now`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 15 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state`, `model-choices`, `turn-now`, `queue` and `queue-move`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -7328,15 +7339,16 @@ about the harness commands and skills it runs, about its turns, about what its h
 its usage, about the model it runs, about its display name and label, about what its owner sent
 it, about the turn it is running, about its harness's settings, and about its harness's native
 controls. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 13, every schema closed and frozen, nothing published
+cluster URN `ai.cotal.agent`, revision 15, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
-`set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`
-`native-action-state`, `model-choices` and `turn-now` declare `authorities: ["owner"]`,
-so only the owner runs an agent's commands, gives it a turn, steers its turn, stops its turn, reads
-its usage, lists or switches models, reads or changes its settings, reads or acts on its native controls,
-renames it, labels it or reads back what it sent. The owner
+`set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`,
+`native-action-state`, `model-choices`, `turn-now`, `queue` and `queue-move` declare
+`authorities: ["owner"]`, so only the owner runs an agent's commands, gives it a turn, steers its
+turn, stops its turn, reads or changes the order of its queue, reads its usage, lists or switches
+models, reads or changes its settings, reads or acts on its native controls, renames it, labels it
+or reads back what it sent. The owner
 calls from an interactive session on a user-auth space and from its `agent-caller` on a static space;
 on an open mesh any client calls (§13.21).
 
@@ -7344,10 +7356,13 @@ Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, rev
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
 `steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
-`native-action` and `native-action-state`, revision 12 adds `model-choices`, and revision 13 adds `turn-now`. The earlier commands and their digests are
-unchanged, so a caller pinned to an earlier revision still calls them. An agent that serves an earlier
-revision
-answers a command it lacks with `unimplemented`, `not-executed`.
+`native-action` and `native-action-state`, revision 12 adds `model-choices`, and revision 13 adds
+`turn-now`. Revision 14 adds the `id` form of `turn-now`. Only the `turn-now` input digest changes.
+A revision 14 or later agent also honors the revision 13 `turn-now` input digest, validating it
+against the revision 13 schema for the text form. A caller uses `describe` to learn which revision
+the agent serves before using the `id` form. Revision 15 adds `queue` and `queue-move`; no earlier
+digest changes, and a caller calls them without `describe` first. An agent that serves an earlier
+revision answers a command it lacks with `unimplemented`, `not-executed`.
 
 | Command | Capability | Args | Output |
 | --- | --- | --- | --- |
@@ -7374,7 +7389,9 @@ answers a command it lacks with `unimplemented`, `not-executed`.
 | `native-action` | `agent.native.write` | `{ runtimeId, revision, key, action, resourceId, args }` | `{ runtime, key, state: NativeActionState }` |
 | `native-action-state` | `agent.native.read` | `{ runtimeId, key }` | `{ runtime, key, state: NativeActionState }` |
 | `model-choices` | `agent.model.read` | `{ query? }` | `{ runtime, items: { model, variants: string[] }[], more }` |
-| `turn-now` | `agent.turn.now` | `{ text, images?, key }` | `{ id, stopped, where, ahead?, as }` |
+| `turn-now` | `agent.turn.now` | `{ text, images?, key }` or `{ id, key }` | `{ id, stopped, where, ahead?, as }` |
+| `queue` | `agent.sent.read` | `{}` | `{ runtime, seq, order: QueueEntry[], held? }` |
+| `queue-move` | `agent.commands.run` | `{ id, before, key }` or `{ id, to, key }` | `{ id, runtime, seq, order: QueueEntry[], held? }` |
 
 `prompts` lists at most 32 prompts in `open`, those that are `open` or `sent`, and at most 32 in
 `closed`, the last prompts of this runtime to close. `runtime` is the `id` and `startedAt` of the
@@ -7577,7 +7594,8 @@ harness, whatever arrives while the receipt is pending.
 | `ai.cotal.agent.prompt-state` | `{ state }` | `conflict`, and `failed-precondition` on a closed prompt |
 | `ai.cotal.agent.prompt-digest` | `{ digest }` | `failed-precondition` on a digest that differs from the prompt's |
 | `ai.cotal.agent.prompt-size` | `{ bytes, limit }` | `resource-exhausted` |
-| `ai.cotal.agent.command-state` | `{ state }` | `conflict` on `command-cancel` |
+| `ai.cotal.agent.command-state` | `{ state, id? }` | `conflict` on `command-cancel`, `turn-now` and `queue-move`; `id` is present on `queue-move` only and names the item |
+| `ai.cotal.agent.queue-limit` | `{ limit }`: `keys` or `sequence` | `resource-exhausted` on `queue-move`: `keys` when its key records are full, `sequence` when the read-back store takes no more order changes |
 | `ai.cotal.agent.name-refused` | `{ reason }`: `name-invalid` or `name-taken` | `bad-request` and `already-exists` on `set-name` |
 
 **Commands.** `commands` lists the harness commands and skills the agent runs, and `command` queues
@@ -7714,12 +7732,35 @@ stops, and its outcome leaves with the process.
 | `turn-now` | The agent's connector has no `turn`, no stop, no handle of the running turn, or cannot now | `unimplemented`, `not-executed` |
 | `turn-now` | `images` is given and the harness takes none | `unimplemented`, `not-executed` |
 | `turn-now` | `text` is empty and no image is given | `bad-request`, `not-executed` |
+| `turn-now` | `id` is given with `text` or `images` | `bad-request`, `not-executed` |
 | `turn-now` | The agent is stopping | `unavailable`, `not-executed` |
 | `turn-now` | Under 11 s of the request's time is left | `unavailable`, `not-executed` |
-| `turn-now` | `key` names earlier words other than these | `bad-request`, `not-executed`, with one `turn-now-key-conflict` detail `{ kind, heldId }` |
-| `turn-now` | `key` names the same words, or the request is a second delivery of the same envelope `id` | the first request's answer; nothing more is queued |
-| `turn-now` | The agent holds 256 `turn-now` records, or 8 commands and turns wait | `resource-exhausted`, `not-executed` |
+| `turn-now` | `key` names other words or another item, or was used with the other input form | `bad-request`, `not-executed`, with one `turn-now-key-conflict` detail `{ kind, heldId }` |
+| `turn-now` | `key` names the same words or item using the same form, or the request is a second delivery of the same envelope `id` | the first request's answer; no queue change or stop |
+| `turn-now` | The agent holds 256 `turn-now` records, or the text form would add to 8 waiting commands and turns | `resource-exhausted`, `not-executed` |
+| `turn-now` | `id` is unknown to this endpoint | `not-found`, `not-executed` |
+| `turn-now` | `id` names an item whose state is no longer `queued` | `conflict`, `not-executed`, with one `ai.cotal.agent.command-state` detail `{ kind, state }` |
+| `turn-now` | `id` names a queued command rather than a turn | `failed-precondition`, `not-executed` |
 | `turn-now` | Otherwise | `ok`, with `{ id, stopped, where, ahead?, as }` once the stop answered |
+| `queue` | The mesh does not authenticate the owner | `unimplemented`, `not-executed` |
+| `queue` | Otherwise | `ok`, with `{ runtime, seq, order, held? }` |
+| `queue-move` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
+| `queue-move` | The mesh does not authenticate the owner | `unimplemented`, `not-executed` |
+| `queue-move` | `before` is `id` | `bad-request`, `not-executed` |
+| `queue-move` | The agent is stopping | `unavailable`, `not-executed` |
+| `queue-move` | The envelope `id`, from the same caller, is still bound, and the request's fingerprint and `key` both equal those bound | the first answer; no queue change |
+| `queue-move` | The envelope `id`, from the same caller, is still bound, and the fingerprint or `key` differs | `bad-request`, `not-executed`; no queue change, and the binding stands |
+| `queue-move` | `key` names the same fingerprint | the first answer; no queue change |
+| `queue-move` | `key` names another fingerprint | `bad-request`, `not-executed`, with one `turn-now-key-conflict` detail `{ kind, heldId }` |
+| `queue-move` | The connector takes no turn from its owner, or none now | `unimplemented`, `not-executed` |
+| `queue-move` | The agent holds 255 or more `queue-move` records | `resource-exhausted`, `not-executed`, with one `queue-limit` detail `{ kind, limit: "keys" }` |
+| `queue-move` | `id` or `before` is unknown to this endpoint | `not-found`, `not-executed` |
+| `queue-move` | `id` or `before` names an item no longer `queued` | `conflict`, `not-executed`, with one `command-state` detail `{ kind, id, state }`, for `id` if it is not queued, else for `before` |
+| `queue-move` | `id` or `before` names a command | `failed-precondition`, `not-executed` |
+| `queue-move` | `before` names an item in the other part of the queue | `failed-precondition`, `not-executed` |
+| `queue-move` | A `turn-now` answer for `id` or `before` has not settled | `unavailable`, `not-executed` |
+| `queue-move` | The move changes the order and the read-back store takes no more admissions | `resource-exhausted`, `not-executed`, with one `queue-limit` detail `{ kind, limit: "sequence" }` |
+| `queue-move` | Otherwise | `ok`, with `{ id, runtime, seq, order, held? }` |
 | `options` | The caller principal is the agent itself | `permission-denied`, `not-executed` |
 | `options` | The agent's connector cannot read its settings, or cannot now | `unimplemented`, `not-executed` |
 | `options` | The agent is stopping | `unavailable`, `not-executed` |
@@ -7775,7 +7816,13 @@ refusal is `refused`, `failed-precondition`, and nothing started.
 
 **Turning now.** `turn-now` gives the agent a turn on its owner's own words ahead of every queued
 command, turn and waiting message, and stops the turn it is running. `text` and `images` are as
-`turn` takes them. In one step the agent puts the item at the front of the queue `command` and `turn`
+`turn` takes them. The `id` form takes the id of a turn already queued on this endpoint in place of
+text and images. It promotes that item, keeping its id and its place in read-back. If it already has
+`turn-now` priority, it keeps its place among those items. A known item that is no longer queued is
+a `conflict` for the same reason as in `command-cancel`: its current state prevents a queue change.
+Refusals neither move an item nor ask the harness to stop.
+
+In one step the agent puts the new or promoted item at the front of the queue `command` and `turn`
 use, behind earlier `turn-now` items, takes its connector's handle of the turn running, and asks the
 harness to stop that turn only. A turn that ended first is not stopped, and a turn that starts after
 the step is never stopped. Until the stop answers, at most 10 s, the agent starts no item, this one
@@ -7791,13 +7838,45 @@ front and start when that turn ends, and `command-cancel` with the `id` removes 
 turn. `as` says how the harness takes the words: `user` as the owner's own message, or `note` as a
 plugin's note. The agent replies within 10 s of the request, so a caller sets a deadline of at
 least 11 s, and SHOULD wait 15 s as for other commands. `key` is 16 to 64 characters of
-`[A-Za-z0-9_-]` that the caller makes for this one request. A key binds when its words are queued and
-keeps that first answer: a repeat with the same key and words, and a second delivery of one envelope
-`id`, answer the first answer and queue nothing. The agent holds a key and an envelope until 60 s
+`[A-Za-z0-9_-]` that the caller makes for this one request. A key binds when the item is queued or
+promoted and keeps that first answer: a repeat with the same key and words or item id, or a second
+delivery of one envelope `id`, answers the first answer without changing the queue or stopping a
+turn again. The agent holds a key and an envelope until 60 s
 after the later of the last deadline of a request that met it and the stop's answer, and holds at
 most 256 such records. The `id`, `command-state`, `command-cancel` and `sent` treat the item as a
 `turn`. An agent serves `turn-now` only when its connector names the running turn and either its
 harness stops that turn alone or the connector checks the handle in the same step as the stop.
+
+**Ordering the queue.** `queue` lists the queued items in the lane's take order, each
+`{ id, kind, now?, launch? }`: the `turn-now` items first with `now: true`, then the rest. It says the order in
+which the agent hands queued items to its harness, not when each starts: messages waiting for the
+agent can go before the next ordinary item, the harness's readiness and a pause gate every take, and a
+`turn-now` stop holds them. While the launch's first command waits for the harness to run commands,
+`held` names it and `order` leaves it out; it starts only once released, or is refused after 60 s.
+If the store admits it, the launch command appears first among ordinary items with `launch: true`
+whenever it is queued and not held. This includes a command queued at seed, never held, and a
+command released after being held. A `turn-now` item still goes before it. `runtime` and `seq` are
+those a `sent` list taken at the same step carries. Ids are unique, `now` marks a prefix of turns,
+`launch` marks at most the first ordinary item, which is a command, and `order` with `held` holds at
+most 8 items. The first legal slot of the rest is right after the `launch` entry when there is one,
+else its first position; of the `turn-now` items, their first position. `seq` moves on every change of
+this order: a move, a promotion by `turn-now`, and the release of the first command. `queue-move`
+moves one queued turn before another queued turn (`before`), or to the `front` (its part's first
+legal slot) or `back` of its part of the queue: the `turn-now` items, or the rest. A turn moves only
+within its part, and never before the launch's first command while that is queued. A move stops no
+turn, starts nothing and changes no state or `n`; a move to the turn's own position, `front` from the
+first legal slot included, changes nothing. Moves apply to the queue as it is when they land, and
+the last one wins. `key` works as for `turn-now`, in a table of its own scoped to the endpoint: a key
+binds only on `ok` and keeps that answer; a refusal binds nothing. The fingerprint is
+`move:<id>:before:<before>` or `move:<id>:to:<front|back>`. A second delivery of an envelope `id`
+that is still bound answers the first answer only for the same caller, fingerprint and `key`; any
+other request under that envelope `id` is `bad-request`, `not-executed`, and a live binding is never
+overwritten. The agent holds a record until 60 s after the later of the last deadline of a request
+that met it and its answer, and at most 256 records, for as long as the endpoint stays open. A request
+that reaches the agent after its record expired, or after the endpoint was opened again, runs as a
+new move. A repeat after the agent began stopping answers `unavailable`, `not-executed`. These
+commands serve only where the mesh authenticates the owner, and any of the owner's sessions may
+reorder any queued turn. `queue` does not refuse the agent itself; `queue-move` does.
 
 **Sent.** `sent` and `sent-item` read back what the owner sent the agent, so a reload, a second
 device or a resumed session shows the owner's own words and commands. The agent keeps a read-back
@@ -7807,7 +7886,8 @@ the launch's first command included, is one item under the `id` its reply carrie
 - **What `sent` returns.** Every item the store keeps, at most 128, in ascending `n`, in one reply:
   no cursor, no page. `n` is given when the agent accepts the item, 1 for the first and one higher
   for each. `accepted` is the highest `n` given (0 before any) and `dropped` the items evicted. `seq`
-  moves on every change a list would show, and `runtime` is the presence `runtime`'s `id` and
+  moves on every change a list would show and on every change of the order `queue` shows, and
+  `runtime` is the presence `runtime`'s `id` and
   `startedAt`. `n`, `seq`, `accepted` and `dropped` only grow within one endpoint open; a later open
   starts an empty store whose `seq` starts above every `seq` the runtime used.
 - **An item.** `id`, `n`, `kind`, `status` and `at` are required. `kind` is `turn`, `command` or
@@ -7839,7 +7919,8 @@ the launch's first command included, is one item under the `id` its reply carrie
   replaces the stored one, and one for an item no longer kept is ignored. A body is normalised once,
   each lone surrogate replaced with U+FFFD, and the preview, `of` and the stored bytes come from that
   one string. An acceptance is refused `resource-exhausted`, before it takes an `n`, unless at least
-  284 `seq` values remain after it, so every step a kept item can still need fits.
+  293 `seq` values remain after it, so every step a kept item can still need fits, one promotion of
+  each queued item and the release of the first command included.
 - **Checks the schema cannot make.** The agent MUST NOT reply, and a reader MUST NOT use a reply,
   that fails one: in a list each `id` once, `n` strictly ascending, every `n ≤ accepted`, and
   `items.length + dropped = accepted`, so a list is the whole retained set; in a detail `id` is the id
@@ -8342,6 +8423,20 @@ consumes the value and never passes it to the harness as an argument.
   again. An error never changes an item. A reader MUST NOT hide a sent item: a `published` turn shows
   marked as also in the transcript. A reader that keeps rows no longer kept bounds them (the
   reference keeps the last 128).
+- A reader uses a `queue` reply's or a `queue-move` answer's `order` and `held` only when, as the
+  reply lands, presence still shows the process the request was sent to, that process answered, and
+  it serves `sent`; its `runtime` and `seq` equal those of the `sent` list the reader holds; its `seq`
+  is not below the highest `seq` the reader has seen for that runtime; and the items in `order` with
+  `held` are the same items that list keeps and shows `queued`, with the same `kind`. When the two
+  disagree, the reader reads `sent` and then `queue` again, even before presence moves, and keeps the
+  order stale, with reordering off, until a coherent pair is held. At an equal `seq` another order is
+  the agent's fault. A `command-state` detail on `queue-move` is used only when its shape validates,
+  its `id` is one the request named and its `state` is not `queued`. A receipt or detail never
+  changes an item's status; only a `sent` list does. A client sends each move attempt once with a
+  fresh key. A stated `not-executed` makes the attempt refused, including on `internal`. With no
+  usable receipt and no `not-executed` outcome the attempt ends as `unknown`; the reader reads `sent`
+  and `queue` and shows the result without resending the move. A caller that reuses a key receives
+  the bound receipt while the record lives.
 
 ### 13.23 The `artifacts` endpoint
 
@@ -10131,7 +10226,7 @@ narrows the Observer and Admin rows for a governed person.
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
   `P.ep.prin.agent.<owner>.*.*.*.<command>.owner.<owner>.<actor>.<uid>.*` for each of `describe`,
-  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state` and `model-choices`. The kind is the ledger row's, never a scope token's. A
+  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state`, `model-choices`, `turn-now`, `queue` and `queue-move`. The kind is the ledger row's, never a scope token's. A
   static mint holds no caller row. A principal outside the ledger's row spaces such as a chat
   session, every view, and every observer, admin, delivery, supervisor, serve and infrastructure
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
@@ -10567,6 +10662,8 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-16 | **Read and reorder an agent's queue (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 15. `queue` lists the queued items in the lane's take order with the read-back store's `runtime` and `seq`, and names a held launch command apart; `queue-move` moves a queued turn before another or to the front or back of its part of the queue, never ahead of the launch command, and stops no turn. A repeat under the same `key` answers the first `ok` answer, in a key table of its own; envelope repeats are scoped to the caller. The read-back store's `seq` also moves when the take order changes, a `turn-now` promotion and the first command's release included, and its reserve is 293 steps. The `command-state` detail gains `id` on `queue-move`, and `queue-limit` is new. Both serve only where the mesh authenticates the owner. An interactive mint and a static `agent-caller` mint gain their `owner` rows, and the Appendix B interactive list gains `turn-now` as well. Earlier commands, their digests and presence fields are unchanged. |
+| 2026-12-16 | **Send a queued turn now (§13.22), additive.** The `agent` endpoint is revision 14. `turn-now` accepts `{ id, key }` to move a queued turn ahead of ordinary work and stop the running turn. The turn keeps its id. The text form and its revision 13 pin remain supported. Other commands, their digests and presence are unchanged. |
 | 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement in which a pure widening releases the replacement at once and every narrowing or mixed change cuts at once, like a revocation, with durable backlog never lost. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space every §15.5 reissue rotates the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), trusted readers decide channel coverage by the principal's effective read access under committed policy, so a narrowing and a widening both reach them at commit (§7.1, §9, Appendix B), the callout records each connection it admits in user mode under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` for targeted eviction (§10, §15.5), a child's managed row records an immutable `spawnerChain` and `spawnerPerson`, so a forbid on a spawning agent or on the launching person also applies to the agents launched under it (§13.15, §15.3), the eviction scan waits for the callout's own response deadline (§15.5), the retirement fence there is an explicit `retiring: true` marker on the ACL row (§7.1, Appendix B), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
 | 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |

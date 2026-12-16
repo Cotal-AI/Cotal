@@ -7,7 +7,7 @@ import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT } from "./agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CMD_TURN_NOW, AGENT_CONTRACTS, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
 import { epPrincipalCall } from "./endpoint-call.js";
 import { EpEnvelopeError, type EndpointReply } from "./endpoint-envelope.js";
 import type { PrincipalServe, PrincipalServeIntent } from "./endpoint-options.js";
@@ -431,8 +431,9 @@ export class EndpointPrincipalServe {
   }): Promise<EndpointReply> {
     const nc = this.conn.nc;
     if (!nc) throw new Error(this.notLiveMsg());
-    const contract = call.contract
-      ?? (call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined);
+    const textTurnNow = call.endpoint === AGENT_ENDPOINT && call.command === AGENT_CMD_TURN_NOW && typeof call.args?.text === "string" && call.args.id === undefined;
+    const contract = call.contract ?? (textTurnNow ? turnNowTextContract()
+      : call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined);
     if (contract === undefined)
       throw new EpEnvelopeError("bad-request", `no contract is built in for ${call.endpoint}.${call.command}; pass one`, undefined, "not-executed");
     const caller: EpCaller = { owner: this.identity.owner, actor: this.identity.actor, uid: this.requireLifecycleUid("callPrincipal") };

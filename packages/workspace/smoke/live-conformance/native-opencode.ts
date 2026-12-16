@@ -45,7 +45,8 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   }
   const catalog = await read(p, "catalog");
   const expected = [...kinds, "history", "checkpoints", ...(ctx.openCode243 ? ["tasks"] : [])].sort().join(",");
-  const actual = catalog.kind === "catalog" && catalog.items.every((r) => r.writable === (ctx.openCode243 === true && r.kind === "tasks"))
+  const actual = catalog.kind === "catalog" && catalog.items.every((r) =>
+    r.writable === (r.kind === "mcp" || r.kind === "sessions" || (ctx.openCode243 === true && r.kind === "tasks")))
     ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or write capability";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
   const declined = await refused(p, "native-controls", { kind: "limits" });
@@ -55,9 +56,10 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     const second = await read({ ...p, mesh: other }, "catalog");
     agrees = JSON.stringify(second) === JSON.stringify(catalog);
   } finally { await other.close(); }
-  const closed = pages.every((page, i) => page.kind === kinds[i] && page.items.every((row) => "actions" in row && row.actions.length === 0));
-  const ok = actual === expected && agrees && closed && declined === absent && flags?.nativeControls && Boolean(flags.nativeActions) === Boolean(ctx.openCode243);
-  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; closed readonly panels ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
+  const closed = pages.every((page, i) => page.kind === kinds[i] && page.items.every((row) =>
+    "actions" in row && (page.kind === "mcp" || page.kind === "sessions" || row.actions.length === 0)));
+  const ok = actual === expected && agrees && closed && declined === absent && flags?.nativeControls && flags.nativeActions;
+  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; row validation ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
 }
 
 async function mcp(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -67,9 +69,16 @@ async function mcp(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const connected = rows.find(row => row.title === "native-live-connected");
   const failed = rows.find(row => row.title === "native-live-unavailable");
   const label = connected?.description === (ctx.openCode243 ? "Local Fixture Service" : undefined);
-  const ok = connected?.connection === "connected" && failed?.connection === "failed" && failed.description === undefined &&
-    label && rows.every(row => row.actions.length === 0);
-  return result(18, "native MCP", ok ? "pass" : "fail", `${rows.length} rows; connected and failed states, versioned title and no writes: ${ok}`);
+  if (r.kind !== "mcp" || connected?.connection !== "connected" || failed?.connection !== "failed" || failed.description !== undefined || !label)
+    return result(18, "native MCP", "fail", "connected and failed native fixtures were not reported");
+  // Change only the failed fixture; the connected one is also used by the status refresh cell.
+  const disabled = await call<NativeActionOutput>(p, "native-action", { runtimeId: r.runtime.id, revision: r.revision,
+    key: key(), action: "mcp-disable", resourceId: failed.id, args: {} });
+  const next = await read(p, "mcp");
+  const changed = next.kind === "mcp" && next.items.find(row => row.id === failed.id);
+  const ok = disabled.ok && disabled.data.state.status === "applied" && changed && changed.connection === "disabled" &&
+    changed.actions.some(offer => offer.action === "mcp-enable") && next.revision !== r.revision;
+  return result(18, "native MCP", ok ? "pass" : "fail", `${rows.length} rows; owner disconnected the failed fixture and OpenCode read back disabled: ${!!ok}`);
 }
 
 async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -147,17 +156,29 @@ async function skillRefresh(p: SeatProbe, ctx: RunCtx, before: Extract<NativeCon
 
 async function session(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const before = await read(p, "sessions");
-  const second = await ctx.respawn({ name: "opencode-native-isolation" });
+  const second = await ctx.respawn({ name: "opencode_native_isolation" });
   try {
     const isolated = await read(second, "sessions");
     const owned = before.kind === "sessions" && isolated.kind === "sessions" && before.items.length === 1 && isolated.items.length === 1 &&
       before.items[0]?.current && isolated.items[0]?.current && before.items[0].id !== isolated.items[0].id &&
-      before.items[0].title === "Current session" && before.items[0].actions.length === 0;
+      before.items[0].actions.some(offer => offer.action === "session-rename");
     if (!owned) return result(20, "native sessions", "fail", "the two seats did not return distinct owned session rows");
     if (route() !== "mock") return result(20, "native sessions", "pass", "two distinct owned rows; history fixture not installed");
     const history = await ownHistory(p, ctx, before.items[0]!.id, isolated.items[0]!.id);
-    return result(20, "native sessions", history ? "pass" : "fail", `distinct owned rows; paged owner history, quiet read and foreign row refusal ${history}; launch/fork not offered`);
+    const renamed = await renameOwnedSession(second, isolated);
+    return result(20, "native sessions", history && renamed ? "pass" : "fail", `distinct owned rows; paged owner history and foreign row refusal ${history}; rename and stale revision refusal ${renamed}`);
   } finally { await second.mesh.despawn(second.seat); }
+}
+
+async function renameOwnedSession(p: SeatProbe, view: Extract<NativeControlsOutput, { kind: "sessions" }>): Promise<boolean> {
+  const at = Date.now();
+  const title = "Disposable OpenCode session";
+  const request = { runtimeId: view.runtime.id, revision: view.revision, resourceId: view.items[0]!.id, action: "session-rename", args: { title } };
+  const renamed = await call<NativeActionOutput>(p, "native-action", { ...request, key: key() });
+  const stale = await refused(p, "native-action", { ...request, key: key() });
+  const readBack = await read(p, "sessions");
+  return renamed.ok && renamed.data.state.status === "applied" && stale === "failed-precondition/not-executed" &&
+    readBack.kind === "sessions" && readBack.items[0]?.title === title && p.providerSaw?.(at).length === 0;
 }
 
 async function ownHistory(p: SeatProbe, ctx: RunCtx, resourceId: string, foreign: string): Promise<boolean> {
@@ -200,7 +221,7 @@ async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean
   const config = (enabled: boolean) => JSON.stringify({ ...JSON.parse(original), compaction: { auto: enabled, keep: { tokens: keep } } });
   writeFileSync(path, config(auto));
   try {
-    const p = await ctx.respawn({ name: `opencode-compaction-${auto ? "on" : "off"}` });
+    const p = await ctx.respawn({ name: `opencode_compaction_${auto ? "on" : "off"}` });
     try {
       const since = Date.now();
       const view = await read(p, "settings");
@@ -256,7 +277,7 @@ async function observeTasks(p: SeatProbe, ms: number, accept: (page: TaskPage) =
 }
 
 async function backgroundCommandTask(ctx: RunCtx): Promise<string | undefined> {
-  const p = await ctx.respawn({ name: "opencode-native-shell-proof" });
+  const p = await ctx.respawn({ name: "opencode_native_shell_proof" });
   const marker = token("PRIVATE-SHELL");
   const release = () => writeFileSync(join(ctx.cwd, `${marker}.release`), "");
   const lock = () => spawnSync("flock", ["-n", "-E", "23", join(ctx.cwd, `${marker}.lock`), "/bin/true"], { stdio: "ignore" }).status;
@@ -294,7 +315,7 @@ async function stoppedOnSameKey(p: SeatProbe, request: { runtimeId: string; key:
 }
 
 async function subagentTask(ctx: RunCtx): Promise<string | undefined> {
-  const childSeat = await ctx.respawn({ name: "opencode-native-task-proof" });
+  const childSeat = await ctx.respawn({ name: "opencode_native_task_proof" });
   try { return await observeSubagentTask(childSeat, ctx); }
   finally { await childSeat.mesh.despawn(childSeat.seat); }
 }
@@ -369,7 +390,7 @@ async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const count = list.ok ? list.data.commands.filter(c => c.target === "command" && c.name === "compact").length : -1;
   if (count !== 1) return result(21, name, "fail", `Compact count ${count}`);
   if (!p.providerSaw || !ctx.delayNextMockReply) return result(21, name, "no-evidence", "the Compact fixture requires the scripted provider");
-  const seat = await ctx.respawn({ name: "opencode-native-compact-proof" });
+  const seat = await ctx.respawn({ name: "opencode_native_compact_proof" });
   try { return await compactFixture(seat, ctx, name); }
   finally { await seat.mesh.despawn(seat.seat); }
 }
@@ -408,7 +429,7 @@ async function compactTurn(p: SeatProbe, ctx: RunCtx, prefix: string): Promise<b
 async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "OpenCode conversation points";
   if (route() !== "mock") return result(27, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
-  const seat = await ctx.respawn({ name: "opencode-native-checkpoint-proof" });
+  const seat = await ctx.respawn({ name: "opencode_native_checkpoint_proof" });
   try { return await checkpointFixture(seat, ctx, name); }
   finally { await seat.mesh.despawn(seat.seat); }
 }
@@ -487,13 +508,15 @@ function runReadCell(n: number, name: string, run: NativeCell[2]): NativeCell {
 
 export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   [16, "native discovery", (p, ctx) => ctx.nativeExpected === undefined ? Promise.resolve(result(16, "native discovery", "no-evidence", "this harness has no cell implementation here")) : discovery(p, ctx)],
-  runReadCell(17, "native admission and privacy", async (p, ctx) => {
+  runReadCell(17, "owned session title and observer denial", async (p, ctx) => {
+    const name = "owned session title and observer denial";
     const r = await read(p, "sessions");
-    const owned = r.kind === "sessions" && r.items.length === 1 && r.items[0]?.title === "Current session";
-    if (!owned) return result(17, "native admission and privacy", "fail", "the owner reply did not redact the native title");
-    if (!ctx.nativeObserverRefused) return result(17, "native admission and privacy", "no-evidence", "owner view redacts native title; select static auth for a restricted observer");
-    const denied = await ctx.nativeObserverRefused(p.seat, runtime(p));
-    return result(17, "native admission and privacy", denied ? "pass" : "fail", `owner view redacts native title; ordinary observer publish denied: ${denied}`);
+    const row = r.kind === "sessions" && r.items.length === 1 ? r.items[0] : undefined;
+    const owned = row?.current === true && /^[^\p{C}\u2028\u2029]{1,120}$/u.test(row.title);
+    if (!owned) return result(17, name, "fail", "the owner did not receive one current session row with a bounded single-line title");
+    if (!ctx.nativeObserverRefused) return result(17, name, "no-evidence", "owner received a bounded session title; select static auth for a restricted observer");
+    const denied = await ctx.nativeObserverRefused(p.seat, runtime(p), "native-controls", row.title);
+    return result(17, name, denied ? "pass" : "fail", `owner received one current row with a bounded title; ordinary observer denied without title: ${denied}`);
   }),
   runReadCell(18, "native MCP", mcp),
   runReadCell(19, "native extensions", extensions),

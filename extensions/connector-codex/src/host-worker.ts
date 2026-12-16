@@ -228,6 +228,8 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       { armed: eventPlaneArmed(config), openRun: () => events?.openRun() },
       (id, turnId) => sentRuns.turnStarted(id, turnId),
       { fixed: config.fixedOptions, policed: config.modelPolicy },
+      () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
+      () => tui.attached,
     ),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: surface.launchPrompt }),
     ...(handoff ? { handoff: handoff.agent } : {}),

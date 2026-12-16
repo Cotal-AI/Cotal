@@ -80,7 +80,7 @@ When the program is the launcher of pi's own installer (`<agent>/bin/pi`), the l
 A level that is not one of pi's own (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) is refused before launch.
 A restarted or resumed seat passes the level again, so it runs the level it was launched with.
 
-On managed Pi 0.84.3 and 1.7.0 seats, the owner can search the current session's available models and thinking levels with `model-choices`. When Pi has a configured model scope, the search stays within it. It reports IDs and supported thinking levels without selecting a model, changing settings, or starting a turn.
+On Pi 0.84.3 and newer sessions, both managed seats and connected Pi hosts let the owner search the current session's available models and thinking levels with `model-choices`. When Pi has a configured model scope, the search stays within it. It reports IDs and supported thinking levels without selecting a model, changing settings, or starting a turn.
 
 To give pi an initial task, add `--prompt`:
 

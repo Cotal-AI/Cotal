@@ -169,6 +169,8 @@ try {
     // Two Claude Code conversations, each with its own plugin server, as two sessions would have.
     const codeA = await serve(installed, [], root);
     const codeB = await serve(installed, [], root);
+    const serviceTools = ["cotal_endpoints", "cotal_describe", "cotal_invoke"];
+    check("the installed Code server registers all three service tools", serviceTools.every(name => codeA.tools.includes(name)));
     check("a personal session receives gateway tools and the instruction lead", ["cotal_connect", "cotal_disconnect", "cotal_dm"].every((name) => codeA.tools.includes(name)) && hasToolLead(codeA.instructions), codeA.instructions);
     check("the plugin prefers its own signed-in connection unless the person chooses hosted access",
       /including signed-in remote spaces/.test(codeA.instructions) && /use this one unless the person asks for the hosted one/.test(codeA.instructions), codeA.instructions);
@@ -192,6 +194,9 @@ try {
     const idB = /connection_id: ([0-9a-f-]{36})/.exec(connectedB)![1]!;
     check("connect reports the native reader", connectedB.includes("incoming-message reader is connected with complete short-message delivery"), connectedB);
     check("the model never sees a credential", [connectedA, connectedB].every((o) => !secretShaped.test(o)));
+    check(`the ${kind} connection has no signed-in service tools`,
+      !serviceTools.some(name => connectedA.includes(name)) &&
+      (await codeA.call("cotal_endpoints", { connection_id: idA })).includes("cotal_endpoints is not available on this connection."));
     const held = identities(space);
     const [recA, recB] = [held.find((r) => r.session === sessionA), held.find((r) => r.session === sessionB)];
     check("each conversation holds its own identity, recorded with its native session and server",
@@ -309,6 +314,7 @@ try {
 
     // Desktop chat supplies no native session, so even with this one mesh running it opens nothing.
     const desktop = await serve(installed, ["--desktop"]);
+    check("Desktop does not register service tools", !serviceTools.some(name => desktop.tools.includes(name)));
     check("the Desktop instruction lead explains which tools to use and when", hasToolLead(desktop.instructions), desktop.instructions);
     check("the Desktop server still names its own signed-in connection limit", /cannot join a signed-in Cotal space/.test(desktop.instructions), desktop.instructions);
     check("the Desktop server prefers the plugin for a signed-in space when both servers are present",

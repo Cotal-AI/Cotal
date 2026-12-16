@@ -29,6 +29,7 @@ import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput } f
 import { NativeLane } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
+import { recordMcpReadyEvents } from "../src/native-mcp.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
 const binary = process.env.COTAL_JCODE_BIN?.trim() || "jcode";
@@ -53,6 +54,12 @@ for (const { name, path } of skillFixtures) {
   mkdirSync(join(path, name), { recursive: true });
   writeFileSync(join(path, name, "SKILL.md"), `---\nname: ${name}\ndescription: An inert fixture skill.\n---\n\nDo nothing.\n`);
 }
+mkdirSync(home, { recursive: true });
+writeFileSync(join(home, "mcp.json"), JSON.stringify({
+  servers: {
+    "disabled-live-mcp": { command: "/bin/true", enabled: false },
+  },
+}));
 const RID = "jcode-native-live-runtime";
 const json = (v: unknown) => JSON.stringify(v);
 /** A page as the suite reads it: every kind's rows, with the fields the checks look at. */
@@ -78,6 +85,7 @@ function overnightFixture(runId: string, parent: string, status: "running" | "co
 
 const instance = await launchInstance({ binary, jcodeHome: home, workingDir: cwd, inheritLogins: false, env: { JCODE_HOME: home, JCODE_NO_AUTO_UPDATE: "1", JCODE_DISABLE_CLAUDE_MCP: "1" } });
 const seat = await JcodeClient.connect({ socketPath: instance.socketPath, requestTimeoutMs: 15_000 });
+recordMcpReadyEvents(seat);
 const other = await JcodeClient.connect({ socketPath: instance.socketPath, requestTimeoutMs: 15_000 });
 try {
   // Another saved session of the same folder, written and left by a second connection.
@@ -87,7 +95,7 @@ try {
   const session = await seat.createSession(cwd);
   for (const text of ["NATIVE-FIRST-TOKEN", "NATIVE-SECOND-TOKEN", "NATIVE-THIRD-TOKEN"]) await seat.sendMessage(session.session_id, text, { noReply: true });
 
-  const host = { client: seat, sessionId: session.session_id, turnActive: false, driving: false, reconnecting: false } as unknown as Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">;
+  const host = { client: seat, sessionId: session.session_id, turnActive: false, driving: false, reconnecting: false, jcodeHome: home } as unknown as Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "jcodeHome">;
   const dispatcher = jcodeCommands(host as never, async () => { throw new Error("no turn in this smoke"); }, () => {}, cwd);
   const lane = new NativeLane();
   lane.bindRuntime({ id: RID, startedAt: 1 });
@@ -104,7 +112,12 @@ try {
 
   check("Jcode's bridge advertises runtime_commands", seat.supports("runtime_commands"), seat.capabilities);
   const catalog = await read("catalog");
-  check("the negotiated catalog includes the read-only Tasks view", catalog.ok && json(catalog.data.items.map((i) => i.kind)) === json(["extensions", "sessions", "history", "tasks", "settings"]), catalog);
+  check("the negotiated catalog includes read-only MCP and Tasks views", catalog.ok && json(catalog.data.items.map((i) => i.kind)) === json(["mcp", "extensions", "sessions", "history", "tasks", "settings"]), catalog);
+  const mcp = await read("mcp");
+  const mcpRow = mcp.ok ? (mcp.data.items[0] as (Row & { transport: string; connection: string; enabled?: boolean }) | undefined) : undefined;
+  check("MCP view validates against the revision 11 schema and reports the disabled server without leaking paths",
+    mcp.ok && AGENT_CONTRACTS["native-controls"].output.validate(mcp.data) && mcpRow?.title === "disabled-live-mcp" &&
+      mcpRow.transport === "stdio" && mcpRow.connection === "disabled" && mcpRow.enabled === false && !json(mcp.data).includes(root), mcp);
   const empty = await read("tasks");
   check("a fresh Jcode session reports no Overnight run", empty.ok && empty.data.items.length === 0, empty);
   const ownRun = overnightFixture("private-owned-run", session.session_id, "running", 1);

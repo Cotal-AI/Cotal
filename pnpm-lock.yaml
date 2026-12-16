@@ -437,6 +437,10 @@ importers:
         version: 6.2.3
 
   extensions/connector-hermes:
+    dependencies:
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*
@@ -465,6 +469,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
+      semver:
+        specifier: 7.8.5
+        version: 7.8.5
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*

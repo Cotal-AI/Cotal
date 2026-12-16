@@ -67,8 +67,13 @@ function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, s
   if (typeof effort === "string" && CLAUDE_EFFORT_LEVELS.includes(effort)) {
     items.push({ id: rowId(salt, "settings", "effort"), title: "Effort", scope: "session", actions: [], setting: "effort", value: effort, editable: false });
   }
-  // The merged values describe this session. They do not identify a writable source file.
-  const effective = record(reply.effective);
+  return [...items, ...preferenceRows(record(reply.effective), salt)];
+}
+
+/** Selected merged preferences of the session. The merged values describe this session and do not
+ *  identify a writable source file. */
+export function preferenceRows(effective: Record<string, unknown> | undefined, salt: Buffer): NativeRow[] {
+  const items: NativeRow[] = [];
   for (const [field, setting, title] of EFFECTIVE_BOOLS) {
     const value = effective?.[field];
     if (typeof value === "boolean") items.push({ id: rowId(salt, "settings", setting), title, scope: "session", actions: [], setting, value, editable: false });
@@ -79,11 +84,11 @@ function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, s
   return items;
 }
 
-function rowId(salt: Buffer, kind: NativeKind, key: string): string {
+export function rowId(salt: Buffer, kind: NativeKind, key: string): string {
   return createHmac("sha256", salt).update(kind).update("\0").update(key).digest("base64url");
 }
 
-function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): NativeReadPage {
+export function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): NativeReadPage {
   const offset = query.position === undefined ? 0 : Number(query.position);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid Claude Code native read position.");
   const end = offset + query.limit;

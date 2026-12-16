@@ -284,7 +284,7 @@ The agent's owner can list an agent's own harness commands and skills and queue 
 It cancels a queued command with `command-cancel` and reads how far a command got with `command-state`.
 It stops the agent's running turn with `interrupt`, so a command queued behind a turn that hangs can run.
 It gives the agent a turn on the owner's own words, images included, with `turn`, and reads what the harness reports of its context window and cost with `usage`.
-It stops the running turn and gives the agent a turn on the owner's words ahead of everything queued with `turn-now`.
+With `turn-now`, it stops the running turn and puts a new or already queued owner turn ahead of ordinary work.
 It switches the model and variant the harness runs from its next turn with `set-model`.
 No one else can call them: the broker refuses a sibling agent of the same owner, any other owner, and every grant.
 The agent cannot run a command on itself, give itself a turn or switch its own model: `command`, `turn` and `set-model` from the agent's own identity are `permission-denied`.
@@ -335,17 +335,27 @@ At most 8 commands and turns are queued. A queued command has no time bound: it 
 Stopping the agent moves every queued command to `refused` with `unavailable`. A command the harness is still being asked to start stays `taken`, and its outcome leaves with the process.
 The agent remembers the last 32 commands to end, and an older id is `not-found`.
 
-`turn-now` takes `{ text, images?, key }` and answers `{ id, stopped, where, ahead?, as }`.
-In one step the agent puts the words at the front of the queue, behind earlier `turn-now` words, takes the connector's handle of the running turn, and asks the harness to stop that turn only.
+`turn-now` takes `{ text, images?, key }` for a new turn or `{ id, key }` to promote an existing queued turn. Both forms answer `{ id, stopped, where, ahead?, as }`.
+The queued turn keeps its id and read-back entry. Use `describe` to check for agent endpoint revision 14 or later before sending the id form. These agents also accept the revision 13 text form and its original input digest.
+In one step the agent puts the turn at the front of the queue, behind earlier `turn-now` items, takes the connector's handle of the running turn, and asks the harness to stop that turn only.
 Until the stop answers, the agent starts nothing, these words included. A stop that names no turn can therefore at worst find the turn already ended and stop nothing, and it never reaches the owner's new words.
 `stopped` is `interrupted`, `idle` when no turn ran, `refused` when the harness did not accept the stop, or `unknown` when it failed.
 After `refused` or `unknown` the words stay queued and start when that turn ends; `command-cancel` with the `id` removes them like any queued turn.
 `where` is `started`, `taken` or `queued`, and `ahead`, only while queued, counts what starts first.
 `as` says how the harness takes the words: `user` on every connector in this release.
 The agent waits at most 10 seconds for the stop and then answers, so a caller sets a deadline of at least 11 seconds. Under 11 seconds left, the call is refused `unavailable` before anything changes. The owner session's 20-second calls fit.
-`key` is 16 to 64 characters of `[A-Za-z0-9_-]` that the caller makes for this one request. A repeat with the same key and words, or a second delivery of the same request, answers the first answer and queues nothing. The same key with other words is `bad-request`.
+`key` is 16 to 64 characters of `[A-Za-z0-9_-]` that the caller makes for this request. A repeat with the same key and input, or a second delivery of the same request, gets the first answer without moving the queue or stopping another turn. Reusing the key for a different input is `bad-request`.
+An unknown id is `not-found`. A known item that has left the queue returns `conflict` with its state. A queued command returns `failed-precondition`, and combining an id with text or images returns `bad-request`. These refusals leave the queue and the running turn alone.
 [Claude Code](claude-connector-reference.mdx#agent-commands) structured seats and plugin seats with an event plane serve it, and so does [Codex](codex-connector-reference.mdx#agent-commands).
 The states, codes and outcomes are in [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
+
+`queue` lists the order in which the command lane hands queued work to the harness. It names a held
+launch command separately and marks the launch command when it is listed. `queue-move` moves a
+queued turn before another turn, or to the front or back of its part. A `turn-now` item keeps its
+priority and ordinary turns stay behind the launch command. A move does not start or stop a turn.
+The read-back sequence advances when the order changes, while `sent` keeps its acceptance order.
+Both commands require a mesh that authenticates the owner. A reader uses `sent` presence to decide
+when to probe for queue support and `turn` to tell when the harness takes turns from the owner.
 
 ## Native controls [#native-controls]
 
@@ -358,7 +368,7 @@ A connector opts in with a `native` dispatcher on its `commands` option:
 - `kinds` names the kinds it reads, and `actions` the actions it carries out. A row may offer only an action of its own kind that `actions` lists.
 - `read({ kind, resourceId?, position?, limit })` returns one page, `{ snapshot, items, next? }`. `snapshot` names the native view the page came from, and `next` is the connector's own position for the following page. The runtime turns them into the wire's revision and cursor, and refuses a page whose rows break the row schema as `internal`. A rejection reaches the caller as `unavailable`, never as an empty page.
 - `act(request, settle)`, optional, carries out one action on a row of the latest revision. It resolves `applied`, `applying`, `authorizing` with a sign-in link, or `preview` for `checkpoint-preview`. It throws `NativeRefused` when the harness proved nothing changed. Any other throw leaves the outcome `unknown`. For `applying`, `authorizing` or an unknown outcome, it later calls `settle` once with `applied` or a typed refusal. A sign-in link must match `AGENT_NATIVE_SIGN_IN_URL_PATTERN`: lowercase `https`, a plain host, printable ASCII, no fragment.
-- `unsupported()`, optional, gives the caller a reason the connector serves no native controls now.
+- `unsupported()`, optional, names why the connector serves no native controls now. The reason stays with the connector: the caller gets a fixed refusal.
 - `watchNative(changed)`, optional, is called once. The connector calls `changed` after each native change it can detect. Every earlier revision is then stale.
 
 The runtime checks the runtime pin, the latest revision, the row and its offer before it calls `act`, and runs one action per seat at a time.
@@ -367,7 +377,7 @@ The connector owes the projection of native data into rows: no path, secret, acc
 No text the connector gives (a `NativeRefused` message, an error, an `unsupported()` cause) reaches a caller or the log; a refusal carries its typed code.
 An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
-Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3 and 2.5.1, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves session, history and skill reads and a session rename.
+Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3 and 2.5.1, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves MCP, session, history, checkpoint, skill, task and settings reads and a session rename.
 
 ## Commands before launch [#commands-before-launch]
 
@@ -385,7 +395,7 @@ While the dispatcher's `unsupported()` names a cause, the command reads `queued`
 | Harness | Listed before launch from | Runs | Notes |
 | --- | --- | --- | --- |
 | Claude Code 2.1.330 or later | a headless `claude` run in `cwd`: its `initialize` answer, with no MCP server, hooks, mods or saved session | `command` | The command mod's policy drops what a remote request may not run. Claude does not mark skills, so they are listed as commands. MCP prompts are missing, because no MCP server starts. An older Claude Code lists `supported: false`. |
-| Codex | `skills/list` on a short-lived `codex app-server` in `cwd`, under an empty private `CODEX_HOME` as a seat's is | `skill` | Listing needs no login. Built-in slash commands and custom prompts are not listed, because the app-server cannot run them. |
+| Codex | `skills/list` on a short-lived `codex app-server` in `cwd`, under an empty private `CODEX_HOME` as a seat's is | `skill` | Listing needs no login. A running seat also lists and runs Codex's `compact` command. This list and a first command leave it out, because a new seat has no conversation to compact. Other built-in slash commands and custom prompts are not listed, because the app-server cannot run them. |
 | pi 0.84.2 or later | `get_commands` on a pi in RPC mode in `cwd`, which trusts the project as a supervised seat does | `command`, `skill` | A project with no saved Pi trust decision lists none of its templates or skills, because its seat loads none. An older pi lists `supported: false`. |
 | OpenCode 2.x | a private `opencode serve` in `cwd`, on loopback with its own password and database, read once both lists loaded | `command`, `skill` | OpenCode lists a directory's commands only at a running server and loads them on first request, so the read starts one for 1 to 3 s and creates no session. |
 | OpenCode 1.x | `GET /command` on a private `opencode serve` in `cwd`, on loopback with its own free port, password and database | `command`, `skill` | The server lists commands and skills in one list on the first request, and the read creates no session. It names a free port because OpenCode 1.x takes port 0 as 4096 while that port is free. |

@@ -29,6 +29,7 @@ export interface CotalBatchDetails {
 export interface PiContextLike {
   signal?: AbortSignal;
   isIdle(): boolean;
+  hasPendingMessages?(): boolean;
   hasUI: boolean;
   ui: { notify(message: string, level?: "info" | "warning" | "error"): void };
   shutdown(): void;
@@ -88,6 +89,7 @@ export class PiDriver {
   private nudges: string[] = [];
   private presence = Promise.resolve();
   private activeSignal?: AbortSignal;
+  private currentTurn?: object;
   /** Pi is running a turn: set at its agent start, cleared at its agent end. */
   private running = false;
   private pendingContinuation = false;
@@ -110,6 +112,7 @@ export class PiDriver {
   constructor(
     private readonly mesh: MeshAgent,
     private readonly startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
+    private readonly pendingSteer: () => boolean = () => false,
   ) {
     this.inbox = new InboxTurn(mesh);
   }
@@ -118,10 +121,22 @@ export class PiDriver {
     return this._state;
   }
 
+  /** Opaque handle of the active pi turn while it is running and not aborting. */
+  get activeTurn(): object | undefined {
+    return this.running && this.currentTurn && this.context && !this.context.isIdle() && !this.activeSignal?.aborted
+      ? this.currentTurn : undefined;
+  }
+
+  /** Whether a dispatched Cotal batch is still waiting for pi to dequeue it. */
+  get hasUnstartedBatch(): boolean {
+    return this.batches.some((batch) => !batch.started);
+  }
+
   /** Pi and this driver have no turn, batch, take or command in flight, so Pi is not writing its
    *  session file. */
   get forkIdle(): boolean {
     return this._state === "idle" && this.context !== undefined && !this.running && this.context.isIdle() &&
+      this.context.hasPendingMessages?.() !== true && !this.pendingSteer() &&
       this.batches.length === 0 && !this.taking && !this.commandTaking && this.mesh.queuedCommands === 0;
   }
 
@@ -138,7 +153,8 @@ export class PiDriver {
     if (this.running || !this.context.isIdle()) return { ok: false, reason: "Pi turn is active" };
     if (this.batches.length > 0) return { ok: false, reason: "dispatched Cotal batch is still in flight" };
     if (this.taking) return { ok: false, reason: "role request take is in flight" };
-    if (this.commandTaking || this.mesh.queuedCommands > 0) return { ok: false, reason: "owner command is in flight" };
+    if (this.commandTaking || this.mesh.queuedCommands > 0 || this.context.hasPendingMessages?.() === true || this.pendingSteer())
+      return { ok: false, reason: "owner command is in flight" };
     beforeLatch?.();
     this.mesh.quiesce();
     return { ok: true };
@@ -162,6 +178,7 @@ export class PiDriver {
   onSessionStart(context: PiContextLike): void {
     this.context = context;
     this.running = false;
+    this.currentTurn = undefined;
     if (this._state === "shuttingDown") {
       context.shutdown();
       return;
@@ -171,6 +188,7 @@ export class PiDriver {
 
   onSessionShutdown(): void {
     this.context = undefined;
+    this.currentTurn = undefined;
   }
 
   onIncoming(): void {
@@ -205,6 +223,7 @@ export class PiDriver {
       return;
     }
     this.activeSignal = context.signal;
+    this.currentTurn = {};
     this.running = true;
     this.overflowRetry = false;
     if (this.pendingContinuation) {
@@ -301,6 +320,7 @@ export class PiDriver {
     // must be the current one, or a turn ending without a Cotal batch never published idle.
     this.context = context;
     this.running = false;
+    this.currentTurn = undefined;
     const lastAssistant = [...messages]
       .reverse()
       .find((message) => message && typeof message === "object" && (message as { role?: unknown }).role === "assistant") as
@@ -377,12 +397,14 @@ export class PiDriver {
   requestShutdown(): void {
     if (this._state === "shuttingDown") return;
     this._state = "shuttingDown";
+    this.currentTurn = undefined;
     this.clearTimers();
     if (this.context) this.context.shutdown();
   }
 
   async quit(): Promise<void> {
     this._state = "shuttingDown";
+    this.currentTurn = undefined;
     this.clearTimers();
     await this.presence.catch(() => {});
   }

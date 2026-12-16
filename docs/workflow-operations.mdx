@@ -22,7 +22,10 @@ Read `cotal_docs` pages `lang-card` and `workflows`, then try:
 Pass this object to `cotal_run`. `source` contains the program; `file` only labels diagnostics
 and reads nothing from disk. The response returns a run ID before execution finishes. Call
 `cotal_run` with `verb: "status"` and that `runId` to inspect the state and step journal.
-A completed timer records its sleep step as `ok`.
+A completed timer records its sleep step as `ok`. The calling agent's event stream names the
+started run as `cotal.runStarted` with `{ toolCallId, runId }`, so a chat can show the run its
+call started. The Manager and instance are not on the stream; a viewer finds them through
+`run-status` under its own access.
 
 ## Tool availability [#if-cotal_run-is-missing]
 

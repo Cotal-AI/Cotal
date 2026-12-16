@@ -10,10 +10,10 @@
  * Hermes 0.19.0 and 0.18.2; that run is recorded in the pull request.
  */
 import { AGENT_CONTRACTS, type NativeActionInput, type NativeControlsOutput } from "@cotal-ai/core";
-import { NativeLane } from "@cotal-ai/connector-core";
+import { NativeLane, NativeRefused } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { GatewayRefused, type BridgeServer } from "../src/bridge.js";
-import { hermesNative } from "../src/native.js";
+import { hermesNative, writeMcp } from "../src/native.js";
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
 const { check, finish } = createSuite();
@@ -28,6 +28,8 @@ const store = {
   idle: true,
   nativeTasks: false,
   nativeCheckpoints: false,
+  nativeMcpWrites: false,
+  mcpEnabled: true,
   compression: undefined as boolean | string | undefined,
   checkpointRead: { session: null, rows: [] } as { session: string | null; rows: Record<string, unknown>[] },
   checkpointAsks: 0,
@@ -40,10 +42,15 @@ const bridge = {
   idle: () => store.idle,
   get nativeTasks() { return store.nativeTasks; },
   get nativeCheckpoints() { return store.nativeCheckpoints; },
+  get nativeMcpWrites() { return store.nativeMcpWrites; },
   watchCheckpoints() {},
   async ask(request: string, args: Record<string, unknown> = {}) {
     if (request === "native_act") {
       store.acts.push(args);
+      if (args.action === "mcp-disable" && args.key === "files") {
+        store.mcpEnabled = false;
+        return { enabled: false };
+      }
       const s = store.sessions.find((x) => x.key === args.key);
       if (!s) throw new GatewayRefused("not-found", "the seat's Hermes profile holds no such session");
       if (args.action === "rename") {
@@ -56,7 +63,7 @@ const bridge = {
     }
     switch (args.kind) {
       case "mcp": return { client: true, rows: [
-        { key: "files", transport: "stdio", status: "connected", disabled: false, tools: 3 },
+        { key: "files", transport: "stdio", status: store.mcpEnabled ? "connected" : "disabled", disabled: !store.mcpEnabled, tools: 3 },
         { key: "remote", transport: "http", status: "failed", disabled: false, tools: null },
         { key: "off", transport: "stdio", status: "disabled", disabled: true, tools: null },
         { key: "later", transport: "weird", status: "configured", disabled: false, tools: null },
@@ -120,6 +127,29 @@ check("MCP rows carry Hermes's registry state, and tools only for a connected se
   && byTitle.off?.connection === "disabled" && byTitle.off?.enabled === false && byTitle.later?.connection === "unknown" && byTitle.later?.transport === "other", mcp.items);
 check("no MCP row offers an action, and none carries a command, URL or native name in its id",
   mcp.items.every((r) => (r.actions as unknown[]).length === 0 && /^[A-Za-z0-9_-]{43}$/.test(r.id as string) && r.origin === "configured"), mcp.items.map((r) => r.id));
+
+const writableMcp = laneFor(true);
+store.nativeMcpWrites = true;
+const writableView = await read(writableMcp, "mcp");
+const files = writableView.items.find((row) => row.title === "files")!;
+const mcpInput = { action: "mcp-disable", revision: writableView.revision, resourceId: files.id as string, args: {} } as const;
+const catalogRefusal = await writeMcp(bridge, { ...mcpInput, kind: "mcp", key: keyOf() }, () => {
+  throw new Error("a catalog row must be refused before resolving native coordinates");
+}, {
+  id: mcpInput.resourceId, title: "Catalog entry", scope: "managed", origin: "catalog", transport: "stdio", connection: "unknown", actions: [],
+}).then(() => undefined, (error: unknown) => error);
+check("an MCP catalog row is refused before writing to Hermes", catalogRefusal instanceof NativeRefused &&
+  catalogRefusal.code === "failed-precondition" && catalogRefusal.message.includes("configured Hermes MCP server") && store.acts.length === 0, catalogRefusal);
+store.mcpEnabled = false;
+const staleMcp = await act(writableMcp, mcpInput);
+check("an unseen MCP change refuses the old action before the adapter writes", staleMcp.ok && staleMcp.data.state.status === "refused" && store.acts.length === 0, staleMcp);
+store.mcpEnabled = true;
+const appliedMcp = await act(writableMcp, mcpInput);
+const mcpAfter = await read(writableMcp, "mcp");
+check("a qualified managed seat disables the exact configured server and reads the new state", appliedMcp.ok && appliedMcp.data.state.status === "applied" && mcpAfter.items.find((row) => row.id === files.id)?.enabled === false, appliedMcp);
+store.mcpEnabled = true;
+store.nativeMcpWrites = false;
+store.acts.length = 0;
 
 const ext = await read(managed, "extensions");
 const plugins = ext.items.filter((r) => r.category === "plugin");

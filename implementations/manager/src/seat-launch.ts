@@ -730,7 +730,15 @@ export class SeatLaunch {
   async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
     const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries, harness.resolvedPath);
     if (modeRefused) return modeRefused;
-    if (!isSessionHandle(opts.resume)) return undefined;
+    const id = opts.resume;
+    if (!isSessionHandle(opts.resume)) {
+      if (!id || !connector.sessions?.captureResume) return undefined;
+      if (opts.resumeClaim !== undefined) return "resume: a local session ID does not take a carried transcript";
+      const source = await this.harnessSessions.resolveResume(id, { caller, connector, cwd, ...harness });
+      if ("refusal" in source) return source.refusal;
+      harness.resumeSource = source;
+      return undefined;
+    }
     if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";
     if (!connector.sessions && !connector.supportsSnapshotFork) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
     const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });

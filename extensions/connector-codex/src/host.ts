@@ -27,6 +27,7 @@ import type { CodexSupervisorSurface, CodexWorkerHandle } from "./host-surface.j
 import { createCodexSwapCoordinator } from "./host-swap.js";
 import { codexHostTui } from "./host-tui.js";
 import { MCP_SERVER_NAME, MCP_TOKEN_ENV, startDelegatedCotalMcp, type DelegatedCotalMcpEndpoint } from "./mcp.js";
+import { claimMcpCredentials, dropMcpCredentials, MCP_FILE_STORE_OVERRIDE } from "./mcp-credentials.js";
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
 import { deriveOwnAnchor, loadInitialWorker, type LoadedCodexWorker } from "./worker-loader.js";
 
@@ -99,6 +100,7 @@ function createSupervisorDriver(o: {
   codexBin: string | undefined;
   baseOverrides: [string, string][];
   mcp: DelegatedCotalMcpEndpoint;
+  mcpSignIn: boolean;
   requirePrimer: boolean;
   log: (msg: string) => void;
   hold: (request: import("./app-server.js").ServerRequest) => boolean;
@@ -108,7 +110,8 @@ function createSupervisorDriver(o: {
     hold,
     cwd: process.cwd(),
     codexHome,
-    configOverrides: [...baseOverrides, ...mcpOverrides(mcp)],
+    configOverrides: [...baseOverrides, ...mcpOverrides(mcp), MCP_FILE_STORE_OVERRIDE],
+    mcpSignIn: o.mcpSignIn,
     developerInstructions: developerInstructions(config, persona),
     threadSettings: config.askPermissions ? ASKING_THREAD : undefined,
     requirePrimer: o.requirePrimer,
@@ -147,6 +150,9 @@ export async function runCodexHost(): Promise<void> {
   const def = process.env.COTAL_AGENT_FILE?.trim() ? loadAgentFile(process.env.COTAL_AGENT_FILE.trim()) : undefined;
   const persona = def?.persona || undefined;
   const codexHome = prepareCodexHome(config.space, config.name);
+  // Before Codex starts: MCP sign-in tokens of another lifecycle of this name go, or the seat does
+  // not start (mcp-credentials.ts).
+  const mcpSignIn = claimMcpCredentials(codexHome, config.lifecycleUid, out.log);
   const checkpoint = codexSessionCheckpoint(codexHome, config.lifecycleUid);
   const exactTarget = codexSessionTarget(process.env);
   const forkBundle = takeApprovedCodexFork();
@@ -174,7 +180,7 @@ export async function runCodexHost(): Promise<void> {
     () => activeWorker?.boundThread(),
   );
   const driver = createSupervisorDriver({
-    config, persona, codexHome, codexBin, baseOverrides, mcp,
+    config, persona, codexHome, codexBin, baseOverrides, mcp, mcpSignIn,
     requirePrimer: checkpoint !== undefined,
     log: out.log,
     hold: (request) => activeWorker?.holdRequest(request) ?? false,
@@ -235,6 +241,8 @@ export async function runCodexHost(): Promise<void> {
     try { await driver.interrupt(); await driver.stop(); } catch { /* ignore */ }
     try { await activeWorker?.shutdownDrain(); } catch { /* forced-exit timer owns deadline */ }
     try { await mcp.close(); } catch { /* ignore */ }
+    // A clean exit takes the seat's MCP sign-ins with it: they last one lifecycle.
+    if (code === 0) dropMcpCredentials(codexHome);
     try {
       await activeWorker?.stopAgent();
     } finally {

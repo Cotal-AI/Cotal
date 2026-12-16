@@ -36,7 +36,7 @@
 // `[unrenderable part kind "ag-ui.frame" ...]`, true and named, which is the honest-refusal property
 // that module exists for and the reason this is not a branch inside it.
 import { registerPartRenderer } from "./parts.js";
-import { toolResultOf } from "./toolResult.js";
+import { runStartedOf, toolResultOf } from "./toolResult.js";
 
 const KIND = "ag-ui.frame";
 
@@ -171,8 +171,11 @@ export function renderEvents(events: unknown[]): string[] {
       case "CUSTOM": {
         // The tool result marker draws as the result line it stands in for: done or failed, and no
         // content, since it carries none. Any other shape stays a plain custom line.
+        // The run reference names the run a `cotal_run` call started.
         const marker = toolResultOf(e);
+        const started = runStartedOf(e);
         if (marker !== undefined) emit(lines, RESULT_PREFIX, CONT, marker.isError ? "failed" : "done");
+        else if (started !== undefined) emit(lines, RESULT_PREFIX, CONT, `started run ${started.runId}`);
         else emit(lines, "• ", CONT, `custom ${str(e.name) ?? "(unnamed)"}`);
         break;
       }

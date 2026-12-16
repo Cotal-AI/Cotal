@@ -9,12 +9,14 @@ import type { FixedOptions } from "./fixed-options.js";
 
 /** User-mode launch identity shared by the manager, connector and launch-material carrier. The
  *  sentinel is a file path, and the bearer command is argv. The material reader checks its rebuilt
- *  value against `Required<UserAuthLaunch>` so added optional fields also need explicit validation. */
+ *  value against `UserAuthLaunch` with the identity fields required. */
 export interface UserAuthLaunch {
   owner: string;
   actor: string;
   sentinelCredsPath: string;
   bearerCmd: string[];
+  /** Private Manager attestation that this seat and its hosted Manager have the same owner. */
+  managerOwnerMatch?: boolean;
 }
 
 /** Identity + mesh coordinates the manager hands a connector to launch an agent. */
@@ -465,6 +467,10 @@ export interface ConnectorSessions {
    *  the store or the session changed since the listing, or the harness did not answer; the text
    *  stays in the Manager's host log. */
   capture?(opts: SavedSessionCaptureOpts): Promise<Uint8Array>;
+  /** Read an explicitly named local source for an owner-authorized Manager `--resume` launch.
+   *  No launch or source write is allowed here. The Manager passes the captured source to the
+   *  connector as one-shot launch input, with the same custody as a saved-session handle. */
+  captureResume?(opts: SavedSessionListOpts & { id: string }): Promise<SavedSessionSource>;
 }
 
 /** The listed session {@link ConnectorSessions.capture} reads. */

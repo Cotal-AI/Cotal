@@ -1080,7 +1080,9 @@ Tool arguments (`TOOL_CALL_ARGS`) and results (`TOOL_CALL_RESULT`) use the separ
 subject `cotal.<space>.evp.<owner>.<actor>` and stream `EVP_<space>`. The ordinary event channel
 still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTOM` event
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
-A connector whose harness record does not say whether a call failed leaves `isError` out.
+A connector whose harness record does not say whether a call failed leaves `isError` out. A
+`cotal_run` call that started a run also gets `cotal.runStarted` with `{ toolCallId, runId }`, and
+nothing else of its result ([SPEC 13.19](../SPEC.md#1319-private-tool-results)).
 
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the

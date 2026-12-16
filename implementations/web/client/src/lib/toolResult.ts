@@ -14,6 +14,9 @@
 /** The name of the content-free tool result marker. */
 export const TOOL_RESULT_EVENT = "cotal.toolResult";
 
+/** The name of the run reference beside a `cotal_run` call that started a run. */
+export const RUN_STARTED_EVENT = "cotal.runStarted";
+
 /** The marker an event carries, or `undefined` when it is not a `cotal.toolResult` CUSTOM of the
  *  closed shape. */
 export function toolResultOf(e: unknown): { toolCallId: string; isError?: boolean } | undefined {
@@ -27,4 +30,20 @@ export function toolResultOf(e: unknown): { toolCallId: string; isError?: boolea
   const v = value as { toolCallId?: unknown; isError?: unknown };
   if (typeof v.toolCallId !== "string" || ("isError" in v && typeof v.isError !== "boolean")) return undefined;
   return { toolCallId: v.toolCallId, ...(typeof v.isError === "boolean" ? { isError: v.isError } : {}) };
+}
+
+/** The run reference an event carries, or `undefined` when it is not a `cotal.runStarted` CUSTOM of
+ *  the closed shape `{ toolCallId, runId }`. The rule matches `runStartedValue` in connector-core's
+ *  `agui.ts`: a non-empty call id, a run id of `run-` and 32 lowercase hex digits, and no other key. */
+export function runStartedOf(e: unknown): { toolCallId: string; runId: string } | undefined {
+  if (typeof e !== "object" || e === null) return undefined;
+  const ev = e as { type?: unknown; name?: unknown; value?: unknown };
+  if (ev.type !== "CUSTOM" || ev.name !== RUN_STARTED_EVENT) return undefined;
+  const value = ev.value;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (Object.keys(value).some((k) => k !== "toolCallId" && k !== "runId")) return undefined;
+  const v = value as { toolCallId?: unknown; runId?: unknown };
+  if (typeof v.toolCallId !== "string" || v.toolCallId.length === 0) return undefined;
+  if (typeof v.runId !== "string" || !/^run-[0-9a-f]{32}$/.test(v.runId)) return undefined;
+  return { toolCallId: v.toolCallId, runId: v.runId };
 }

@@ -163,10 +163,21 @@ Codex's own context meter counts, and `size` is the model's context window. It h
 Codex reports both. After an app-server restart, the meter is empty until Codex reports usage
 again for the resumed thread. Codex reports no cost.
 
-The connector does not offer a generic `command` target for Codex slash commands or custom prompts.
-It also does not offer Compact. In Codex 0.172.0, `thread/compact/start` interrupts an active turn
-and has no option to require an idle thread. A TUI attached to the same thread can start a turn
-after the connector checks for idleness, so that check cannot prevent the interruption.
+Of Codex's built-in slash commands, the host runs `compact` as a `command`, listed first. It sends
+`thread/compact/start`, the request Codex's own `/compact` sends, and only while no turn runs, as
+Codex's TUI offers `/compact` only while no task runs. Codex answers that request with no turn id
+and runs the compaction as a turn of its own. The host claims that turn only when Codex marks it as
+the compaction with a `contextCompaction` item, or the older `thread/compacted`, that names it. The
+command reads `started` then. A turn that just starts next is never taken for it. Until the claim, no
+mesh message starts a turn or is steered, and none is steered into the compaction's turn. Compact
+with arguments is refused as `failed-precondition`, and so is Compact while a turn runs, while
+another compaction is on its way, or while a Codex TUI is attached to the thread. The attached TUI
+counts because it can start a turn after the host's idle check, and Codex's compaction replaces a
+running turn. Use `/compact` in the TUI then. When Codex starts no compaction turn within 10 s, or
+the turn it starts ends without the marker, the command reads `unknown`.
+
+The app-server has no method that lists or runs Codex's other slash commands or custom prompts, so
+any other `command` name is refused as `not-found`.
 
 ## Model reporting
 
@@ -297,19 +308,61 @@ that the current thread spawned directly and Codex still reports active. A fresh
 workers. The rows carry no native names, prompts or actions. For this view, the app-server must
 report no more than 100 loaded threads. Other Codex versions omit subagent rows.
 Conversation points carry no file data and offer no restore or fork. Other Codex builds do not
-serve `checkpoints`. The app-server lists no permission rules. The read-only `settings` rows omit values and scopes Codex
+serve `checkpoints`. The app-server lists no permission rules. The `settings` rows omit values and scopes Codex
 has not reported or the connector does not recognize. They do not replace the thread's
 [session settings](#session-settings) or change how a provider handles a turn.
 
-The agent carries out one native action: `session-rename` of its own session, the `current` row.
+The agent carries out three native actions on its sessions: `session-rename` of its own session, the `current` row, and `session-archive` and `session-unarchive` of its other sessions. It also carries out `mcp-sign-in` on an MCP server, `extension-enable` and `extension-disable` on a skill, `setting-set` on a setting, and `task-stop` on a background terminal, described below.
 It sends `thread/name/set` for the agent's own thread and answers `applied` once `thread/read` shows the new name.
 Codex keeps the name in the agent's own Codex home and tells every attached client, so the attached TUI shows it too.
 The rename is refused as `bad-request` for a title that starts with `/` or names a URL. It is refused as `failed-precondition` while a turn runs, after the agent's thread changed, and for the title the session already has.
 When Codex refuses the name, the state is `refused` and nothing changed.
 When Codex does not answer within 10 seconds, or answers and does not read the name back, the state is `unknown`.
 It turns `applied` once Codex reports or reads back the new name, and until then no second native action runs on the agent.
-No other row offers an action, and any other action answers `unimplemented`.
 A rename changes the session's title, never the agent's name on the mesh.
+
+Every other saved session offers `session-archive`, and every archived one offers `session-unarchive`, as Codex's own `/archive` and its archived list do.
+They send `thread/archive` and `thread/unarchive` for that session and answer `applied` when Codex answers, because Codex answers only once its store has changed.
+Codex archives a session's spawned workers with it, and shuts a running session down before it archives it.
+So a session Codex reports running offers archive locked, and the agent's own session offers neither.
+An archive of an archived row, an unarchive of a saved row, and either action on the agent's own session are refused as `failed-precondition` before Codex is asked.
+When Codex refuses, the state is `refused` and nothing changed. When Codex does not answer within 10 seconds, the state is `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that session.
+An MCP server that Codex reports not signed in, or needing authentication, offers `mcp-sign-in` when it is a streamable HTTP server, the only kind Codex signs in to, and only when the agent keeps MCP sign-ins in its own Codex home.
+Codex keeps them in the OS keyring by default, under the server's name and URL alone, so every Codex of the same OS user, yours and other agents', would use the token.
+So a managed agent launches Codex with `mcp_oauth_credentials_store="file"` as a launch override, and Codex writes the token to `.credentials.json` in the agent's private Codex home, readable by its owner only. Your own Codex config is never changed.
+A sign-in lasts one agent lifecycle. A later agent of the same name finds no token, because the agent removes a token another lifecycle left before Codex starts, and removes its own when it exits cleanly. Sign in again after a respawn.
+Tokens you saved in the keyring for your own Codex are not copied. Sign in to each server through the agent once.
+If the agent cannot remove a token left by another lifecycle, it refuses to start, and its error names the file. Codex never starts while another lifecycle's token is present.
+If Codex reports another store, for example after a launch option sets one, no server offers sign-in, and a sign-in asked from an earlier view is refused before Codex is asked.
+It sends `mcpServer/oauth/login` for that server and the agent's thread, as `codex mcp login` does, and answers `authorizing` with Codex's sign-in link.
+The link expires after 300 seconds, which is how long the agent asks Codex to wait.
+Open it on the agent's machine, because Codex receives the sign-in there.
+The state turns `applied` when Codex reports that sign-in complete, and `refused` when Codex reports it failed. A completion for another sign-in changes nothing.
+A server that offers no sign-in is refused before Codex is asked, and so is a second sign-in to a server while one is open.
+A skill Codex lists offers `extension-disable` when Codex reports it enabled, and `extension-enable` when it reports it disabled.
+It sends `skills/config/write` with the skill's listed path, as Codex's own skill switch does, so the setting lands in the agent's own Codex home and never in your shared Codex config.
+Codex answers only once the setting is written, so an answer with the asked state is `applied`, and any other answer is `unknown`.
+An administrator's skill offers neither, and a plugin offers no switch, because Codex's plugin switch writes the shared config.
+The switch applies to turns that start after it.
+Response verbosity and Check for updates on startup offer `setting-set` among Codex's own values when a write to the agent's own `config.toml`, in its private Codex home, would decide them: when their value comes from that file, from a layer below it, or from Codex's default.
+Codex ranks its config layers from its packaged defaults up through system and managed preferences, your user config, a project's `.codex` folder and the launch's flags, a higher one overriding a lower one.
+It sends `config/batchWrite` of that one key with `reloadUserConfig`, which writes only that file and reloads it into the running thread, and answers `applied` once `config/read` shows the new value.
+A setting whose value comes from a layer above the user config, such as a project's `.codex` folder or a launch option, offers nothing, because Codex writes only the agent's own file and that layer would still win.
+Web search mode offers nothing, because its `live` value lets Codex fetch from the web, which the launch decides.
+A value Codex does not take is refused as `bad-request`, and the value the setting already has as `failed-precondition`, both before Codex is asked.
+The state is `applied` only when `config/read` shows the new value from the agent's own file. When Codex answers and `config/read` shows another value or another layer, the state is `unknown`.
+While a Codex TUI is attached to the agent's thread, Settings also lists the TUI's own settings from Codex's `/config` panel that take one of a fixed set of values: Animations, Tips, Status line colors, Notify when, Start in Vim mode, Turn off paste detection, Automatic recaps, Session picker layout, Resume directory (once set), Copy on select, Deselect after copy, Right-click paste and Collapse turn details.
+Each offers `setting-set` among the values Codex's own config takes for it, by the same layer rule, and reads Codex's default when no layer sets it.
+It writes the `[tui]` key in the agent's own `config.toml` with the same rules as above.
+The attached TUI picks some of them up at once and the rest when it starts again, as Codex's own `/config` does.
+Theme, effects, the status line and terminal title, keyboard shortcuts, mouse scroll speed and the notifications switch take values outside a fixed set and are not offered.
+Without an attached TUI, none of these settings is listed.
+A background terminal in Tasks offers `task-stop`, as Codex's own background-terminal view stops one.
+It sends `thread/backgroundTerminals/terminate` with that terminal's process, which ends that one process and nothing else of the conversation, and answers `applied` when Codex reports it stopped.
+A terminal whose command has not finished its first run is still part of the running turn, so it offers the stop locked and is refused; interrupt the turn instead.
+When Codex reports there was no such terminal to stop, or refuses, the state is `refused`. When Codex does not answer within 10 seconds, the state is `unknown`.
+A goal and a subagent row offer no action.
+No other row offers an action, and any other action answers `unimplemented`.
 A Codex notification that changes a view moves presence `nativeControls.seq`.
 Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
 A background process can exit without a notification. When the task list changes, a cursor from
@@ -366,7 +419,7 @@ terminal. The defaults follow from that, and all three are overridable per spawn
 
 | Default | What it means |
 | --- | --- |
-| `approval_policy="never"` | Never **ask** before running a command. Not "refuse": the agent runs its commands, it just does not stop to prompt. An asking policy is answered through the prompt desk (see [Answering approvals](#answering-approvals)). |
+| `approval_policy="never"` | Never **ask** before running a command. Not "refuse": the agent runs its commands, it just does not stop to prompt. MCP tool calls differ: Codex refuses one that needs approval and tells the model so, and the server is never called (checked on Codex 0.172.0). An asking policy is answered through the prompt desk (see [Answering approvals](#answering-approvals)). |
 | `sandbox_mode="workspace-write"` | Commands may read anywhere but write only inside the agent's workspace. This, not the prompt, is the part that is actually enforced; see below for the (real) exposure it leaves. |
 | `sandbox_workspace_write={network_access=true}` | Network **on** inside that sandbox. Codex's own default is off, which breaks installing a dependency, pushing a branch, or calling an API, with an error that reads like the task is impossible rather than the sandbox saying no. Applied only when the sandbox is actually `workspace-write`: tighten the mode and no network grant is emitted at all. |
 

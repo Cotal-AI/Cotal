@@ -34,8 +34,8 @@ function readSessionFile(path: string, directory: string): Buffer {
  *  turn of the event loop, so no turn can write the file in between. It refuses with `{ ok: false }`
  *  and nothing else. The directory is only checked; it does not locate a file. */
 export function piForkSource(deps: {
-  /** The directory the Manager launched this seat in. */
-  directory: string;
+  /** The directory the Manager launched this seat in, or the active session directory. */
+  directory: string | (() => string | undefined);
   /** The session file Pi is writing now, once it has one. */
   sessionFile(): string | undefined;
   idle(): boolean;
@@ -44,7 +44,8 @@ export function piForkSource(deps: {
   return async (frame: unknown): Promise<Record<string, unknown>> => {
     const request = (frame ?? {}) as Record<string, unknown>;
     const { directory, revision } = request;
-    if (typeof directory !== "string" || directory !== deps.directory ||
+    const expectedDirectory = typeof deps.directory === "function" ? deps.directory() : deps.directory;
+    if (!expectedDirectory || typeof directory !== "string" || directory !== expectedDirectory ||
       (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision))) ||
       Object.keys(request).some((key) => key !== "op" && key !== "directory" && key !== "revision")) return { ok: false };
     const file = deps.sessionFile();

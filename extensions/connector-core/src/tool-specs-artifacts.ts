@@ -20,10 +20,15 @@
  * directory the session happens to run in. A personal app conversation's workspace is its Cotal home,
  * so its attachments are saved under `~/.cotal/.cotal/attachments/`.
  */
-import { realpathSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { constants, realpathSync } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
-import { AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, writeSecretFile, type ArtifactsCaller } from "@cotal-ai/core";
+import {
+  AGENT_TURN_IMAGE_TYPES, ARTIFACT_MAX_BYTES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
+  confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, isConcreteChannel,
+  putArtifact, writeSecretFile, type ArtifactsCaller, type Part,
+} from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
@@ -35,10 +40,15 @@ const DIGEST = /^sha256:([0-9a-f]{64})$/;
 /** The session's workspace root, read from `env` on each call. Throws when there is none, or when it
  *  is not an absolute path. */
 export function attachmentsRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): string {
-  const root = env.COTAL_WORKSPACE_ROOT;
-  if (typeof root !== "string" || root.trim() === "" || !isAbsolute(root))
+  const root = workspaceRoot(env);
+  if (root === undefined)
     throw new Error("this session was started outside a manager, so it has no workspace root to save attachments to");
   return root;
+}
+
+function workspaceRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): string | undefined {
+  const root = env.COTAL_WORKSPACE_ROOT;
+  return typeof root === "string" && root.trim() !== "" && isAbsolute(root) ? root : undefined;
 }
 
 /** The longest saved file name, in code points, well inside every file system's name limit. */
@@ -93,11 +103,12 @@ function caller(agent: MeshAgent, space: string): ArtifactsCaller {
   return { space, invokeService: (endpoint, command, args, opts) => agent.invokeEndpoint(endpoint, command, args, opts) };
 }
 
-/** Whether the tool `name` is offered to `config`: `cotal_artifact_fetch` only with the `artifacts`
+/** Whether the tool `name` is offered to `config`: attachment tools need the `artifacts`
  *  capability, the grant the endpoint's commands need. There is no open-mode exception: open mode
  *  serves no artifacts endpoint, so the tool would only ever refuse there. */
 export function artifactsOffered(config: { capabilities?: string[] }, name: string): boolean {
-  return name !== "cotal_artifact_fetch" || (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
+  return (name !== "cotal_artifact_fetch" && name !== "cotal_artifact_send") ||
+    (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
 }
 
 /** The tool. `env` is read on each call for the workspace root. */
@@ -137,6 +148,95 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
         structured: result,
         ...(image ? { images: [{ data: Buffer.from(got.bytes).toString("base64"), mimeType: got.mediaType }] } : {}),
       };
+    },
+  };
+}
+
+function requireWorkspaceFile(root: string, path: string): void {
+  const fromRoot = relative(root, path);
+  if (fromRoot === "" || fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot))
+    throw new Error("the file must resolve inside your workspace");
+}
+
+/** Read the checked file through one descriptor, with a bound even if it grows while read. */
+async function readWorkspaceFile(root: string, path: string): Promise<Buffer> {
+  const workspace = await realpath(root);
+  const target = await realpath(isAbsolute(path) ? path : `${workspace}${sep}${path}`);
+  requireWorkspaceFile(workspace, target);
+  const before = await lstat(target, { bigint: true });
+  if (!before.isFile()) throw new Error("the path must name a regular file");
+  const file = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || await realpath(target) !== target)
+      throw new Error("the file changed before it could be read");
+    // On Linux the descriptor's real path also detects an ancestor swapped during open.
+    if (process.platform === "linux") requireWorkspaceFile(workspace, await realpath(`/proc/self/fd/${file.fd}`));
+    if (opened.size > ARTIFACT_MAX_BYTES) throw new Error(`the file exceeds the ${ARTIFACT_MAX_BYTES}-byte artifact limit`);
+    const bytes = Buffer.allocUnsafe(Number(opened.size) + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset === 0) throw new Error("an artifact must hold at least one byte");
+    if (offset === bytes.length) throw new Error("the file grew while it was read");
+    return bytes.subarray(0, offset);
+  } finally {
+    await file.close();
+  }
+}
+
+type SendArtifactArgs = { channel: string; path: string; text?: string; name?: string; mediaType?: string };
+
+export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined): CotalToolSpecDecl {
+  return {
+    name: "cotal_artifact_send",
+    title: "Cotal: send a workspace file to a channel",
+    description:
+      "Attach one file from your workspace to a channel you may post to. The tool uploads the file, posts a reference with optional text, " +
+      "and confirms the attachment. The reply gives the digest, channel and chat sequence. If confirmation fails after the post, " +
+      "the error includes the sequence; sending again would create another post.",
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+    schema: {
+      channel: z.string().min(1).describe("The concrete chat channel to post to. You must be able to post there."),
+      path: z.string().min(1).describe("The file to send, absolute or relative to your workspace root. It must resolve inside that workspace."),
+      text: z.string().optional().describe("Optional text to include in the channel post."),
+      name: z.string().min(1).max(256).optional().describe("The attachment name. Defaults to the file name."),
+      mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
+    },
+    async run(agent, config, { channel, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs) {
+      const root = workspaceRoot(env ?? process.env);
+      if (root === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
+      const endpoint = caller(agent, config.space);
+      let upload: Awaited<ReturnType<typeof putArtifact>>;
+      try {
+        assertValidChannel(channel);
+        if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
+        if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
+        const bytes = await readWorkspaceFile(root, path);
+        await agent.whenConnected();
+        upload = await putArtifact(endpoint, bytes, { name, mediaType });
+      } catch (e) {
+        return err(`cotal_artifact_send: no post attempted: ${(e as Error).message}`);
+      }
+
+      const { digest, size } = upload;
+      const parts: Part[] = [{ kind: "artifact", name, mediaType, digest, size }];
+      if (text !== undefined) parts.unshift({ kind: "text", text });
+      let seq: number;
+      try { seq = await agent.sendChatParts(channel, text ?? "", parts); }
+      catch (e) {
+        return err(`Uploaded ${digest}, but did not get a post receipt for #${channel}. Check the channel before sending again: ${(e as Error).message}`);
+      }
+
+      const receipt = { digest, channel, seq };
+      try { await confirmAttach(endpoint, receipt); }
+      catch (e) {
+        return { ...err(`Posted ${digest} to #${channel} at seq ${seq}, but attachment confirmation failed: ${(e as Error).message}`), structured: receipt };
+      }
+      return { text: `Attached ${digest} to #${channel} at seq ${seq}.`, structured: receipt };
     },
   };
 }

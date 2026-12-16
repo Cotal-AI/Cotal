@@ -1,5 +1,16 @@
 # @cotal-ai/connector-jcode
 
+## 0.207.0
+
+### Minor Changes
+
+- 93059e0: Jcode seats now serve native MCP status and the `plan` and `fast` agent commands. Native controls read the seat's private `mcp.json` and `mcp_ready` discovery state without exposing commands, paths, or relay tokens; `plan` starts Jcode's plan-only turn and `fast` switches the session's service tier through `runtime_commands`; and unsupported owner `steer`, `/compact mode`, tool prompts, and agent modes refuse truthfully.
+
+### Patch Changes
+
+- f6b5f35: Refuse Jcode launches with a clear Node.js version error before spawning the seat host when the runtime does not satisfy the connector's `>=22.13.0 <23 || >=23.4.0` requirement. `jcodeConnector.buildLaunch` now checks `process.versions.node` against the range declared in `package.json` up front instead of letting the spawned `dist/host.js` process fail at module link on `node:sqlite`.
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+
 ## 0.206.0
 
 No changes in this release.

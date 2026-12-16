@@ -198,9 +198,9 @@ export interface PresencePrompts {
  *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
  *  owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the
  *  harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls
- *  and the state of an action, `nativeActions` acts on one, and `turnNow` stops the turn it is running
- *  and starts one on its owner's words ahead of everything queued. False means that
- *  call answers `unimplemented`, or `supported: false` for `usage`.
+ *  and the state of an action, `nativeActions` acts on one, and `turnNow` stops the running turn
+ *  and gives a new or already queued owner turn priority. False means that call answers
+ *  `unimplemented`, or `supported: false` for `usage`.
  *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
   interrupt: boolean;
@@ -237,8 +237,8 @@ export interface PresenceOptions {
 }
 
 /** How many items a process's read-back store holds `queued`, the launch's first command included,
- *  and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the
- *  store, so it means something only together with `runtime.id`. */
+ *  and the store's `seq`, which moves on every change `sent` or `queue` would show. The counter
+ *  restarts with the store, so it means something only together with `runtime.id`. */
 export interface PresenceSent {
   waiting: number;
   seq: number;

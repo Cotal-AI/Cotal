@@ -12,6 +12,7 @@ Mode ``floor`` leaves ``resolve_reasoning_config`` out, as Hermes 0.18 does.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import os
 import sys
@@ -253,4 +254,42 @@ def _threadsafe(coro, loop):
 adapter_mod.asyncio.run_coroutine_threadsafe = _threadsafe
 asyncio.run(drive())
 out["adapter_answers"] = sorted(ad._client.answers, key=lambda a: a["id"])
+
+
+async def adopted():
+    commands = importlib.import_module("cotal.commands")
+    commands.operator_commands = lambda *_: [{"target": "command", "name": name} for name in ("model", "reasoning")]
+    pending = {}
+    tools = sys.modules.setdefault("tools", types.ModuleType("tools"))
+    tools.slash_confirm = types.SimpleNamespace(
+        get_pending=pending.get, clear=pending.pop, clear_if_stale=lambda _: None,
+    )
+    run = Runner()
+    run.config = {}
+    run._session_key_for_source = lambda _: "chat-a"
+    run._resolve_session_agent_runtime = lambda **_: (run._session_model_overrides["chat-a"]["model"], {})
+    run._set_session_reasoning_override = lambda key, effect: run._session_reasoning_overrides.update({key: effect})
+    run._resolve_session_reasoning_config = lambda **_: run._session_reasoning_overrides["chat-a"]
+
+    async def command(event):
+        if event.text == "/model expensive --session":
+            pending["chat-a"] = {"command": "model"}
+        else:
+            assert event.text == "/model m-one --session"
+            run._session_model_overrides["chat-a"] = {"model": "m-one"}
+
+    run._handle_model_command = command
+    before = file()
+    switched = await model_switch.switch_session(run, object(), "m-one", "low")
+    try:
+        await model_switch.switch_session(run, object(), "expensive", "high")
+    except model_switch.SwitchRefused as exc:
+        refusal = exc.code
+    else:
+        refusal = None
+    return {"switched": switched, "unchanged": file() == before and run._session_model_overrides["chat-c"] == {"model": "m-three"},
+            "confirmation": refusal, "cleared": not pending, "reasoning": run._session_reasoning_overrides["chat-a"]["effort"]}
+
+
+out["adopted"] = asyncio.run(adopted())
 print("RESULT " + json.dumps(out, default=str))

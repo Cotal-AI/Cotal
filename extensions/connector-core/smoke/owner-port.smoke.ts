@@ -37,6 +37,7 @@ const delivery: Delivery = { ack: () => {}, nak: () => {}, durable: true, redeli
 /** Each member group of the port, called once. */
 const uses: [string, (port: LogicPort, owner: Owner) => unknown][] = [
   ["publish.multicast", (p) => p.publish.multicast("hello", { channel: "general" })],
+  ["publish.multicastWithAck", (p) => p.publish.multicastWithAck("hello", { channel: "general" })],
   ["publish.unicast", (p) => p.publish.unicast("peer", "hello")],
   ["presence.setStatus", (p) => p.presence.setStatus("working")],
   ["read.roster", (p) => p.read.roster()],

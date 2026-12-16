@@ -392,14 +392,30 @@ cluster document, its closure digest and each distinct schema root.
 ### Owner session reader [#owner-session-reader]
 
 `@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
-cluster revision 12. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+cluster revision 15. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
 takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
-`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
-`setModel`, `options`, `setOption`, `sentDetail` and `usage`:
+`turnNow`, `steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`setModel`, `options`, `setOption`, `sentDetail`, `queueOrder`, `queueMove` and `usage`:
 
 - `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
   serves that read. A reply is discarded if the process changed. Use `setModel` separately to apply
   a choice. Readers of revision 11 keep their existing native controls.
+- `turnNow(id, key)` promotes a queued turn and returns the stop receipt under the same id. The
+  session reads `describe` at the pinned process before sending the id form. A transport that
+  exposes this method carries `describe` as an argument-free call on the wire.
+- `queueOrder()` reads `sent` followed by `queue` from the same process, without a `describe` call.
+  It keeps `state().queue` current on presence changes and reconnects. An order is current only
+  while it agrees with the kept queued items from `sent` at the same sequence. `held` names a launch
+  command that is waiting for the harness. A stale order cannot be edited.
+- `queueMove(id, target)` takes `{ before }` or `{ to: "front" }` or `{ to: "back" }`. The session
+  makes a new key and sends the move once. It records `done`, `refused` or `unknown`. A refusal that
+  states `not-executed` is `refused`, including `internal`. After an unknown outcome the session
+  reads both lists again without resending the move. A receipt cannot change an item's status.
+- The transport validates `queue` and `queue-move` replies with the generated agent validators and
+  passes refusals with their outcome and details. A host that replaces credentials supplies
+  `credentialGeneration()` and `watchCredential()`, and includes the dispatch generation on answers
+  and refusals. The session drops the old order and refreshes under the new credential. A pending
+  move becomes `unknown` and its later answer is ignored.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process

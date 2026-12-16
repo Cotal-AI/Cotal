@@ -28,3 +28,9 @@ const mcpTool = /^mcp__.+__(cotal_[a-z0-9_]+)$/;
 export function isCotalPayloadExcludedTool(name: string): boolean {
   return (ownTools ??= registeredToolNames()).has(mcpTool.exec(name)?.[1] ?? name);
 }
+
+/** Whether a call is Cotal's `cotal_run`, by the same bare-name identity the exclusion uses. Its
+ *  result is read for the run it started (`run-started.ts`), and no other tool's is. */
+export function isCotalRunTool(name: string): boolean {
+  return (mcpTool.exec(name)?.[1] ?? name) === "cotal_run";
+}

@@ -14,6 +14,8 @@
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
+import { claudeInteractiveCompactProof, claudeInteractiveModelChoicesProof, claudeInteractiveNativeProof, claudeInteractiveRenameProof } from "./claude-interactive-native.js";
+import { claudeLiveRestoreProof } from "./claude-live-restore.js";
 import { claudeReloadProof } from "./claude-reload-proof.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
@@ -229,6 +231,7 @@ export function opencode(provider: MockProvider | undefined): Harness {
     command: (listed) => runnable(listed, ["init", "review"]),
     optionEffect: {
       mode: async (p, ctx, set) => {
+        const first = provider && await modeTurnTools(p, ctx, provider, "default");
         const r = await set("plan");
         if (!r.ok) return `set plan refused: ${r.error}`;
         const t = `PLAN-${Date.now().toString(36)}`;
@@ -237,13 +240,51 @@ export function opencode(provider: MockProvider | undefined): Harness {
         await waitIdle(p, ctx.turnMs);
         await set("default");
         if (!provider) return "ok: set and the next turn ran (real route: effect read from the reply only)";
+        printModeTools("plan", request?.tools);
+        const restored = await modeTurnTools(p, ctx, provider, "default restored");
         if (!request) return "the next turn never reached the provider";
+        if (ctx.openCode243) return planToolsVerdict(first, request.tools, restored);
         // The plan agent denies edit and bash, so the model is offered neither.
         const offered = request.tools.filter((t) => /^(bash|edit|write)$/.test(t));
         return offered.length === 0 ? `ok: the next turn offered no edit, write or bash (${request.tools.length} tools)` : `the next turn still offered ${offered.join(", ")}`;
       },
     },
   };
+}
+
+/** One request's tool names, names only and bounded, as a line a runner that keeps INFO lines shows. */
+function printModeTools(label: string, tools: readonly string[] | undefined): void {
+  console.log(`INFO mode tools ${label}: ${tools ? `${tools.length} [${tools.slice(0, 60).map((name) => name.slice(0, 40)).join(", ")}]` : "request not seen"}`);
+}
+
+/** A turn in the seat's current mode, and the tool names its request offered. */
+async function modeTurnTools(p: SeatProbe, ctx: RunCtx, provider: MockProvider, label: string): Promise<readonly string[] | undefined> {
+  const t = `MODE-${Date.now().toString(36)}`;
+  await p.mesh.agentCall(p.seat, "turn", { text: say("Reply with the token.", `ECHO:${t}`) });
+  const request = await waitFor(() => provider.requests().find((q) => q.last.includes(t)), ctx.turnMs);
+  await waitIdle(p, ctx.turnMs);
+  printModeTools(label, request?.tools);
+  return request?.tools;
+}
+
+/** The tools OpenCode 2.4.3 offers in the default mode and withholds in plan mode: its shell tool and
+ *  its patch tool, the only edit tool it names. Measured on 2.4.3 with the scripted provider: the default
+ *  turn offered 11 tools, the plan turn 9 without these two, and the restored default the same 11. It
+ *  has no tool named `bash`, `edit` or `write`, so the filter this replaces matched nothing. */
+const PLAN_WITHHELD = ["shell", "patch"];
+
+/** The default turn must offer both tools, the plan turn neither, and the restored default both again;
+ *  the plan turn must also lose only those two. Names the failing step, never passes on a missing turn. */
+function planToolsVerdict(first: readonly string[] | undefined, plan: readonly string[], restored: readonly string[] | undefined): string {
+  if (!first || !restored) return `a default turn never reached the provider (default ${first ? "seen" : "not seen"}, restored ${restored ? "seen" : "not seen"})`;
+  const missing = (tools: readonly string[]) => PLAN_WITHHELD.filter((name) => !tools.includes(name));
+  if (missing(first).length) return `the default turn did not offer ${missing(first).join(", ")}, so the plan check has no positive control (offered ${first.join(", ")})`;
+  const kept = PLAN_WITHHELD.filter((name) => plan.includes(name));
+  if (kept.length) return `the plan turn still offered ${kept.join(", ")}`;
+  const lost = first.filter((name) => !plan.includes(name));
+  if (lost.length !== PLAN_WITHHELD.length || PLAN_WITHHELD.some((name) => !lost.includes(name))) return `the plan turn lost ${lost.join(", ")}, not exactly ${PLAN_WITHHELD.join(", ")}`;
+  if (missing(restored).length) return `the restored default turn did not offer ${missing(restored).join(", ")} again`;
+  return `ok: the default turn offered ${PLAN_WITHHELD.join(" and ")}, the plan turn withheld exactly those, and the restored default offered them again (${first.length}, ${plan.length}, ${restored.length} tools)`;
 }
 
 function opencodeNativeFixtures(cwd: string): void {
@@ -332,6 +373,16 @@ export function hermes(provider: MockProvider | undefined): Harness {
       return say(`Run exactly this with your terminal tool, then say finished: ${command}`, `TOOL:terminal:${JSON.stringify({ command })}`);
     },
     command: (listed) => runnable(listed, ["help", "status", "usage"]),
+    optionEffect: {
+      "busy-input-mode": async (p, _ctx, set) => {
+        const change = await set("queue");
+        const current = await p.mesh.agentCall(p.seat, "options", {}) as { options?: { id: string; value: unknown }[] };
+        const queued = change.ok && current.options?.some((row) => row.id === "busy-input-mode" && row.value === "queue");
+        const invalid = await set("off");
+        const restored = await set("interrupt");
+        return queued && !invalid.ok && restored.ok ? "ok: queue read back, off refused, interrupt restored" : "busy mode did not settle as requested";
+      },
+    },
   };
 }
 
@@ -346,6 +397,11 @@ export function claude(provider: MockProvider | undefined): Harness {
     otherModel: b.mock ? undefined : b.otherModel,
     catalogSecondModel: true,
     supports: { askPermissions: true, reasoningEvents: true },
+    nativeCells: {
+      16: ["Claude interactive native reads", claudeInteractiveNativeProof], 21: ["Claude interactive Compact", claudeInteractiveCompactProof],
+      22: ["Claude interactive model choices", claudeInteractiveModelChoicesProof], 24: ["Claude interactive rename", claudeInteractiveRenameProof],
+      31: ["native checkpoint restore", claudeLiveRestoreProof],
+    },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) return { env: {} };
       // The user-scope `cotal` entry `cotal setup` registers, which the seat's wake channel binds to;
@@ -353,7 +409,7 @@ export function claude(provider: MockProvider | undefined): Harness {
       writeJson(join(home, ".claude.json"), { hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true, mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } });
       // The one-time acceptance of Bypass Permissions mode an operator gives in a terminal; Cotal never
       // gives it, so the sandbox records it as Claude does once the operator has.
-      writeJson(join(home, ".claude", "settings.json"), { skipDangerousModePermissionPrompt: true });
+      writeJson(join(home, ".claude", "settings.json"), CLAUDE_SETTINGS_FIXTURE);
       return { env: { ANTHROPIC_BASE_URL: p!.url.replace(/\/v1$/, ""), ANTHROPIC_AUTH_TOKEN: "mock" } };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your Bash tool, then say finished.`, `TOOL:Bash:{"command":"echo done > ${file}","description":"write the file"}`),
@@ -442,14 +498,18 @@ function claudePluginFixture(home: string): void {
   writeFileSync(join(skill, "SKILL.md"), "---\nname: proof\ndescription: Check the passive session init view\n---\nFixture only.\n");
   writeJson(join(plugins, "installed_plugins.json"), { version: 2, plugins: { [id]: records, [offId]: [{ ...records[0], installPath: offPath }] } });
   writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
-  writeJson(join(config, "settings.json"), {
-    skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
-    autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
-    env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
-    permissions: { allow: ["Bash(sleep 8)"], deny: ["Read(./private-claude-policy-fixture)"] },
-    hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
-  });
+  writeJson(join(config, "settings.json"), { ...CLAUDE_SETTINGS_FIXTURE, enabledPlugins: { [id]: true, [offId]: false } });
 }
+
+/** The operator settings both Claude seat modes read natively on the mock route: preferences, a rule
+ *  and a hook whose private values must never reach the owner. */
+const CLAUDE_SETTINGS_FIXTURE = {
+  skipDangerousModePermissionPrompt: true,
+  autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+  env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
+  permissions: { allow: ["Bash(sleep 8)"], deny: ["Read(./private-claude-policy-fixture)"] },
+  hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
+};
 
 /** Every harness the suite knows, by connector name. */
 export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode, "claude-structured": claudeStructured };

@@ -31,7 +31,7 @@ export interface SeatProbe {
   frames(): readonly SeatFrame[];
   /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
   providerSaw?(since: number): string[];
-  nativeInput?(token: string): ReadonlyArray<{ images: number; last: string }>;
+  nativeInput?(token: string): ReadonlyArray<{ images: number; historyImages: number; last: string }>;
   attachRefused?(): boolean;
   discoveryQuiet?: boolean;
 }
@@ -219,12 +219,18 @@ export interface RunCtx {
   piJournals?(): ReadonlyMap<string, string>;
   /** Every Codex seat's `session_index.jsonl` under the workspace, by seat folder, read from disk. */
   codexSessionIndex?(): ReadonlyMap<string, string>;
-  nativeObserverRefused?(seat: SeatRef, runtimeId: string, command?: "native-controls" | "model-choices"): Promise<boolean>;
+  nativeObserverRefused?(seat: SeatRef, runtimeId: string, command?: "native-controls" | "model-choices", privateText?: string): Promise<boolean>;
   /** The temp directory the seats run with, where a Hermes seat keeps its disposable profile, and the
    *  space they run in. */
   readonly seatTmp?: string;
   readonly space?: string;
+  /** Set only on the user-auth mesh (`COTAL_LIVE_USER_AUTH=1`): the signed-in test user's owner id. */
+  readonly userAuth?: { readonly owner: string };
 }
+
+/** The result a cell that needs the user-auth mesh returns on any other mesh, or undefined on it. */
+export const needsUserAuthMesh = (n: number, name: string, ctx: RunCtx): CellResult | undefined =>
+  ctx.userAuth ? undefined : cell(n, name, "no-evidence", "select the user-auth mesh (COTAL_LIVE_USER_AUTH=1)");
 
 export const CELLS: [number, string, Cell][] = [
   [1, "joins; presence shows what it serves", async (p) => {
@@ -351,7 +357,7 @@ export const CELLS: [number, string, Cell][] = [
 
   [10, "askPermissions: a tool call asks; approve runs it, deny does not", async (p, ctx) => {
     if (!p.harness.supports.askPermissions) return notServed(10, "approvals", "the connector declares no askPermissions");
-    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}-ask` });
+    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}_ask` });
     const run = async (verdict: "allow" | "deny"): Promise<string> => {
       const file = `cotal-live-${verdict}-${randomBytes(3).toString("hex")}.txt`;
       const at = asking.frames().length;
@@ -400,7 +406,7 @@ export const CELLS: [number, string, Cell][] = [
   [11, "reasoningEvents: reasoning is published", async (p, ctx) => {
     if (!p.harness.supports.reasoningEvents) return notServed(11, "reasoning", "the connector declares no reasoningEvents");
     if (!p.harness.reasoningRoute) return cell(11, "reasoning", "no-evidence", "no model and route known to return reasoning on this run");
-    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}-think` });
+    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}_think` });
     // A fresh seat may serve turn before its harness is idle and ready for one.
     await until(() => idle(seat), 60_000);
     const at = seat.frames().length;
@@ -512,7 +518,7 @@ export const CELLS: [number, string, Cell][] = [
     return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
   }],
   [16, "native discovery and second owner connection", async (p, ctx) => {
-    if (p.harness.name === "claude" || p.harness.structured) return claudeNativeDiscovery(p, ctx);
+    if (p.harness.structured) return claudeNativeDiscovery(p, ctx);
     const catalog = await nativeRead(p, "catalog");
     if (!catalog.ok) return nativeUnavailable(16, "native discovery", catalog);
     const kinds = catalog.data.items.map((row) => row.kind).join(",");
@@ -522,10 +528,12 @@ export const CELLS: [number, string, Cell][] = [
     try {
       const again = await nativeRead({ ...p, mesh: other }, "catalog");
       const unsupported = await nativeRead(p, "mcp");
+      const sessionsEntry = catalog.data.items.find((row) => row.kind === "sessions");
       const ok = AGENT_CONTRACTS["native-controls"].output.validate(catalog.data) &&
-        kinds === expected && settings?.writable !== true && p.mesh.served(p.seat)?.nativeControls === true &&
+        kinds === expected && sessionsEntry?.writable === true && settings?.writable !== true &&
+        p.mesh.served(p.seat)?.nativeControls === true && p.mesh.served(p.seat)?.nativeActions === true &&
         again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data) && !unsupported.ok && unsupported.code === "unimplemented";
-      if (ok && p.providerSaw && (ctx.piVersion === "0.84.3" || ctx.piVersion === "1.7.0"))
+      if (ok && p.providerSaw && ctx.piVersion && ctx.piVersion !== "0.79.10")
         return await piModelChoicesProof(p, ctx, catalog.data.runtime.id, other);
       return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; second owner connection ${again.ok}; stock MCP ${unsupported.ok ? "answered" : unsupported.code}`);
     } finally { await other.close(); }
@@ -550,16 +558,16 @@ export const CELLS: [number, string, Cell][] = [
   [21, "pi checkpoints describe conversation points only", async (p, ctx) => piCheckpointProof(p, ctx)],
   [22, "pi native settings cannot widen launch permissions", async (_p, ctx) => piOptionProof(ctx)],
   [23, "pi stock tasks are not served", async (p) => nativeKindRefusal(p, 23, "tasks")],
-  [24, "pi native sessions stay read-only", async (p, ctx) => {
+  [24, "pi native session rename", async (p, ctx) => {
     const catalog = await nativeRead(p, "catalog");
     if (!catalog.ok) return nativeUnavailable(24, "native runtime fence", catalog);
     const stale = await nativeRead(p, "catalog", { runtimeId: `${catalog.data.runtime.id}-old` });
     if (stale.ok || stale.code !== "failed-precondition") return cell(24, "native runtime fence", "fail", `wrong runtime ${stale.ok ? "answered" : stale.code}`);
-    return piReadOnlyProof(ctx);
+    return piRenameProof(ctx);
   }],
   [25, "Claude Code structured launch, native images and terminal refusal", async (parent, ctx) => {
     if (!parent.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
-    const p = await ctx.respawn({ name: "claude-structured-proof" });
+    const p = await ctx.respawn({ name: "claude_structured_proof" });
     try { return await structuredLaunchProof(p, ctx); }
     finally { await p.mesh.despawn(p.seat).catch(() => {}); }
   }],
@@ -617,6 +625,32 @@ export const CELLS: [number, string, Cell][] = [
     const ok = replaySameId && replayStateOk && settledOk && postSettleOk && sawReceipt && deliveries === 1 && runsAfterSteer === 1 && sentSingle;
     return cell(29, "steer replay", ok ? "pass" : "fail", `sameId=${replaySameId} replayStateOk=${replayStateOk} settled=${settledOk} postSettle=${postSettleOk} deliveries=${deliveries} runs=${runsAfterSteer} sentRows=${sentRows.length}`);
   }],
+
+  [30, "a text turn after an image turn is not told it saw an image", async (p, ctx) => {
+    const name = "image then text";
+    if (!p.providerSaw || !p.nativeInput) return cell(30, name, "no-evidence", "the operator route has no scripted provider to read the request from");
+    if (!p.mesh.served(p.seat)?.images) return notServed(30, name, "this seat does not serve images");
+    const img = await turnFor(p, p.harness.prompt("What colour is this image? Answer with one word.", "describe"), "IMAGE-SEEN red", ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    await until(() => idle(p), 30_000);
+    if (!img.sent.ok || !img.replied) return cell(30, name, "no-evidence", "the image turn was not named, so the text turn after it proves nothing");
+    const t = token("TEXT-AFTER-IMAGE");
+    const text = await turnFor(p, p.harness.prompt(`Reply with ${t} and nothing else.`, `ECHO:${t}`), t, ctx.turnMs);
+    await until(() => idle(p), 30_000);
+    if (!text.sent.ok) return cell(30, name, "fail", `text turn refused: ${text.sent.code}: ${text.sent.error}`);
+    if (!text.replied) return cell(30, name, "fail", `no reply with the token in ${ctx.turnMs} ms`);
+    const reply = [...runTexts(p, text.at).values()].find((s) => s.includes(t)) ?? "";
+    const seen = p.nativeInput(t);
+    const clean = !reply.includes("IMAGE-SEEN");
+    const textOnly = seen.length > 0 && seen.every((input) => input.images === 0);
+    const kept = seen.some((input) => input.historyImages > 0);
+    const facts = `reply ${JSON.stringify(reply.slice(0, 60))}; requests carrying the token ${seen.length}; last message images ${seen.map((input) => input.images).join(",") || "none"}; earlier image still in the history ${kept}`;
+    if (!clean) return cell(30, name, "fail", `the text turn's reply claims an image: ${facts}`);
+    return cell(30, name, textOnly && kept ? "pass" : "no-evidence", textOnly && kept ? facts : `the request did not show a text-only last message over a history holding the image: ${facts}`);
+  }],
+
+  // A harness that serves a native checkpoint restore supplies this cell (nativeCells); it runs last
+  // and on its own seat, so its rewind changes no history another cell reads.
+  [31, "native checkpoint restore", async () => cell(31, "native checkpoint restore", "not-served", "this harness supplies no restore cell")],
 ];
 
 export type PiReadKind = "catalog" | NativeKind;
@@ -641,7 +675,7 @@ export async function settledItem(p: SeatProbe, id: string): Promise<SentItemOut
 export async function claudeCompactProof(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "Claude native Compact";
   if (!parent.providerSaw || !ctx.delayNextMockReply) return cell(21, name, "no-evidence", "the compact fixture requires the scripted provider");
-  const p = await ctx.respawn({ name: "claude-native-compact-proof" });
+  const p = await ctx.respawn({ name: "claude_native_compact_proof" });
   try { return await compactFixture(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
@@ -745,31 +779,50 @@ export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
   return cell(23, name, "fail", `target stop ${ended.ok ? ended.data.state.status : ended.code}; outcome ${state.ok ? state.data.state.status : state.code}; sibling preserved ${scoped}`);
 }
 
-async function piReadOnlyProof(ctx: RunCtx): Promise<CellResult> {
-  const name = "native sessions read-only";
+async function piRenameProof(ctx: RunCtx): Promise<CellResult> {
+  const name = "native session rename";
   if (!ctx.piJournals) return cell(24, name, "no-evidence", "the real provider route does not inspect the operator's session store");
-  const p = await ctx.respawn({ name: "pi-native-read-only" });
+  const p = await ctx.respawn({ name: "pi_native_rename" });
   try {
-    const t = token("PI-READ-ONLY");
+    const t = token("PI-RENAME");
     const turn = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
     if (!turn.replied || !await until(() => idle(p), 30_000)) return cell(24, name, "fail", "fixture turn did not finish");
     const catalog = await nativeRead(p, "catalog");
     const sessions = await nativeRead(p, "sessions");
     const row = sessions.ok && sessions.data.items[0];
     const before = ctx.piJournals();
-    if (!catalog.ok || !sessions.ok || !row || !row.current || ![...before.values()].some(text => text.includes(t)))
+    if (!catalog.ok || !sessions.ok || !row || !row.current || ![...before.values()].some((text) => text.includes(t)))
       return cell(24, name, "fail", "the launch's saved session did not reach the owner view");
     const { runtime, revision } = sessions.data;
+    const writable = catalog.data.items.some((item) => item.kind === "sessions" && item.writable) &&
+      row.actions.some((offer) => offer.action === "session-rename" && offer.availability === "enabled");
+    const bad = await call<NativeActionOutput>(p, "native-action", {
+      runtimeId: runtime.id, revision, resourceId: row.id, key: steerKey(), action: "session-rename", args: { title: "/compact" },
+    });
+    const afterBad = ctx.piJournals();
+    const unchangedOnBad = before.size === afterBad.size && [...before].every(([file, text]) => afterBad.get(file) === text);
+    const badRefused = bad.ok && bad.data.state.status === "refused" && bad.data.state.code === "bad-request";
+    const fresh = await nativeRead(p, "sessions");
+    if (!fresh.ok) return cell(24, name, "fail", "could not reread sessions after refused rename");
     const key = steerKey();
-    const rename = await call(p, "native-action", { runtimeId: runtime.id, revision, resourceId: row.id,
-      key, action: "session-rename", args: { title: "Refused fixture title" } });
-    const state = await call(p, "native-action-state", { runtimeId: runtime.id, key });
-    const after = ctx.piJournals();
-    const unchanged = before.size === after.size && [...before].every(([file, text]) => after.get(file) === text);
-    const readOnly = catalog.data.items.some(item => item.kind === "sessions" && !item.writable) && row.actions.length === 0;
-    const refused = !rename.ok && rename.code === "unimplemented" && !state.ok && state.code === "not-found";
-    return cell(24, name, readOnly && refused && unchanged ? "pass" : "fail",
-      `current saved session read-only ${readOnly}; rename refused without binding a key ${refused}; native journals unchanged ${unchanged}`);
+    const title = token("Pi renamed");
+    const args = { runtimeId: runtime.id, revision: fresh.data.revision, resourceId: row.id, key, action: "session-rename", args: { title } };
+    const other = await ctx.connectOwner();
+    try {
+      const peer = { ...p, mesh: other };
+      const [a, b] = await Promise.all([call<NativeActionOutput>(p, "native-action", args), call<NativeActionOutput>(peer, "native-action", args)]);
+      const applied = [a, b].filter((r) => r.ok && r.data.state.status === "applied").length;
+      const repeat = [a, b].filter((r) => !r.ok && r.code === "failed-precondition").length;
+      const state = await call<NativeActionOutput>(peer, "native-action-state", { runtimeId: runtime.id, key });
+      const reread = await nativeRead(peer, "sessions");
+      const readBack = reread.ok && reread.data.items[0]?.title === title;
+      const persisted = [...ctx.piJournals().values()].filter((text) => text.includes(title)).length === 1;
+      const stale = await call(p, "native-action", { ...args, key: steerKey(), args: { title: token("Stale") } });
+      const ok = writable && badRefused && unchangedOnBad && applied === 1 && repeat === 1 &&
+        state.ok && state.data.state.status === "applied" && readBack && persisted && !stale.ok && stale.code === "failed-precondition";
+      return cell(24, name, ok ? "pass" : "fail",
+        `writable ${writable}; command title refused ${badRefused} (unchanged ${unchangedOnBad}); racing owners applied ${applied}, repeat refused ${repeat}; read back ${readBack}; persisted once ${persisted}; stale refused ${!stale.ok}`);
+    } finally { await other.close(); }
   } finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
 
@@ -827,13 +880,20 @@ async function piCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult>
   const turn = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
   if (!turn.replied || !await until(() => idle(p), 30_000)) return cell(21, "native checkpoints", "fail", "fixture turn did not finish");
   const after = await nativeRead(p, "checkpoints");
+  const wrongArgs = await call<{ id: string }>(p, "command", { target: "command", name: "compact", args: "unexpected" });
+  const argsItem = wrongArgs.ok ? await settledItem(p, wrongArgs.data.id) : undefined;
+  const compactSent = await call<{ id: string }>(p, "command", { target: "command", name: "compact" });
+  const compactItem = compactSent.ok ? await settledItem(p, compactSent.data.id) : undefined;
+  const compactOk = argsItem?.state.kind === "refused" && argsItem.state.code === "failed-precondition" &&
+    compactItem?.state.kind === "started" &&
+    (compactItem.output === "Pi did not compact this conversation." || compactItem.output === "Conversation compacted.");
   const ok = after.ok && after.data.revision !== before.data.revision && after.data.items.length > before.data.items.length &&
-    after.data.items.every((r) => r.checkpointType === "conversation" && r.filesAffected === undefined && r.actions.length === 0);
-  return cell(21, "native checkpoints", ok ? "pass" : "fail", `a new native conversation point appeared ${ok}; no file restore or preview offer`);
+    after.data.items.every((r) => r.checkpointType === "conversation" && r.filesAffected === undefined && r.actions.length === 0) && compactOk;
+  return cell(21, "native checkpoints", ok ? "pass" : "fail", `a new native conversation point appeared ${ok}; typed compact ${compactOk}; no file restore or preview offer`);
 }
 
 async function piOptionProof(ctx: RunCtx): Promise<CellResult> {
-  const p = await ctx.respawn({ name: "pi-native-ask-locked", askPermissions: true });
+  const p = await ctx.respawn({ name: "pi_native_ask_locked", askPermissions: true });
   try {
     const started = Date.now();
     const settings = await nativeRead(p, "settings");
@@ -893,16 +953,7 @@ async function structuredModelReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: st
 }
 
 async function claudeNativeDiscovery(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
-  if (!parent.harness.structured) {
-    const sent = await call<SentOutput>(parent, "sent");
-    if (!sent.ok) return cell(16, "native discovery", "fail", "the interactive seat did not return a runtime pin");
-    const read = await call(parent, "native-controls", { runtimeId: sent.data.runtime.id, kind: "catalog" });
-    const hidden = parent.mesh.served(parent.seat)?.nativeControls !== true;
-    const refused = !read.ok && read.code === "unimplemented";
-    return cell(16, "native discovery", refused && hidden ? "pass" : "fail",
-      `interactive native controls ${read.ok ? "answered" : read.code}; presence did not advertise reads: ${hidden}`);
-  }
-  const p = await ctx.respawn({ name: "claude-native-read-proof" });
+  const p = await ctx.respawn({ name: "claude_native_read_proof" });
   try { return await structuredNativeReadProof(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
@@ -1105,9 +1156,11 @@ export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<num
   const dedicated = opencode ? OPENCODE_NATIVE_CELLS : p.harness.name === "hermes" ? HERMES_NATIVE_CELLS : undefined;
   const cells = dedicated ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...dedicated].sort(([a], [b]) => a - b) : CELLS;
   for (const [n, listed, listedRun] of cells) {
-    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
-    const own = n >= 16 && n <= 24 ? p.harness.nativeCells?.[n] : undefined;
-    if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones, and
+    // supplies cell 31 itself: no other harness runs it.
+    const own = (n >= 16 && n <= 24) || n === 31 ? p.harness.nativeCells?.[n] : undefined;
+    if (n === 31 && !own) continue;
+    if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && !p.harness.structured) continue;
     if (n >= 17 && n <= 24 && !own && !dedicated && p.harness.name !== "pi") continue;
     const [name, run] = own ?? [listed, listedRun];
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;

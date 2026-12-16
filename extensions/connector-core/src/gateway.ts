@@ -253,6 +253,9 @@ const APPROVAL_POLL_MS = 2000;
 /** What a held `cotal_connect` leaves of the wait bound for the connect that follows an approval. */
 const APPROVAL_SETTLE_SECONDS = 25;
 
+/** The part of an MCP server the gateway tools register on. */
+export type GatewayToolServer = Pick<McpServer, "registerTool">;
+
 /** How an embedder tunes the surface for what sits in front of it. */
 export interface GatewayOptions {
   /** Replace the default approval instructions in the cotal_connect tool description. */
@@ -475,7 +478,7 @@ function waitingNotice(agent: MeshAgent, suppress: boolean): { type: "text"; tex
 }
 
 function registerRoutedGatewayTools(
-  server: McpServer,
+  server: GatewayToolServer,
   host: GatewayHost,
   source: string,
   offered: ReadonlySet<string>,
@@ -542,7 +545,7 @@ function registerRoutedGatewayTools(
  * arrives and then returns it, and most other routed tools say when messages are waiting.
  */
 export function registerCotalGatewayTools(
-  server: McpServer,
+  server: GatewayToolServer,
   host: GatewayHost,
   source = "gateway",
   options: GatewayOptions = {},

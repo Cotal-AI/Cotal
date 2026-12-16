@@ -109,7 +109,7 @@ async function codexModelsProof(p: SeatProbe, ctx: Parameters<Cell>[1], runtime:
 
 async function codexTaskCursorProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
   const name = "native task cursor";
-  const fresh = await ctx.respawn({ name: "codex-task-cursor-proof" });
+  const fresh = await ctx.respawn({ name: "codex_task_cursor_proof" });
   const gates = [token("CODEx-EXIT"), token("CODEx-EXIT")];
   try { return await taskCursorFixture(fresh, ctx, gates, name); }
   finally {
@@ -156,7 +156,7 @@ async function codexCheckpointProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Pro
     return !r.ok && r.code === "unimplemented" ? notServed(21, name, r.error) : cell(21, name, "fail", r.ok ? "returned a view" : `${r.code}: ${r.error}`);
   }
   if (!p.providerSaw) return cell(21, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
-  const fresh = await ctx.respawn({ name: "codex-checkpoint-proof" });
+  const fresh = await ctx.respawn({ name: "codex_checkpoint_proof" });
   try { return await checkpointFixture(fresh, ctx, name); }
   finally { await fresh.mesh.despawn(fresh.seat); }
 }
