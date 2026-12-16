@@ -253,6 +253,20 @@ export function nativeIssuanceKey(userNkey: string): string {
     throw new EpEnvelopeError("failed-precondition", `natkey: ${JSON.stringify(userNkey)} is not a broker user public key (SPEC 13.1)`);
   return `natkey.${userNkey}`;
 }
+/** The connection-record key prefix `conn.<lifecycleUid>.<credentialId>.` (SPEC 10). A credential id
+ *  may contain dots, so a longer id sharing this prefix is told apart by the two segments after it. */
+export function connectionRecordPrefix(lifecycleUid: string, credentialId: string): string {
+  return `conn.${assertLifecycleToken(lifecycleUid)}.${assertCredentialIdTail(credentialId, "credentialId")}.`;
+}
+/** The connection-record key `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>`: the broker's
+ *  `server_id.id` and `client_info.id` of the callout request that admitted the connection. */
+export function connectionRecordKey(lifecycleUid: string, credentialId: string, serverId: string, cid: number): string {
+  if (typeof serverId !== "string" || !/^N[A-Z2-7]{55}$/.test(serverId))
+    throw new EpEnvelopeError("failed-precondition", `connection record: ${JSON.stringify(serverId)} is not a broker server id (SPEC 10)`);
+  if (!Number.isSafeInteger(cid) || cid <= 0)
+    throw new EpEnvelopeError("failed-precondition", `connection record: client id ${JSON.stringify(cid)} is not a positive safe integer (SPEC 10)`);
+  return `${connectionRecordPrefix(lifecycleUid, credentialId)}${serverId}.${cid}`;
+}
 /** The endpoint-family ledger key `epcred.<endpoint>.<instanceId>.<credentialId>` (disjoint by
  *  explicit prefix, never arity, SPEC 13.1). */
 export function epcredRowKey(endpoint: string, instanceId: string, credentialId: string): string {

@@ -54,6 +54,8 @@ interface DrainedRow {
   data: Uint8Array;
   seq: number;
   op: string | undefined;
+  /** The `Nats-Marker-Reason` header: a per-message TTL expiry leaves a marker that carries it. */
+  markerReason: string | undefined;
 }
 
 /** One scan over a literal consumer: what it reads, and the scanner its refusals name. */
@@ -162,7 +164,7 @@ export async function drainLiteralConsumer(jsm: JetStreamManager, js: JetStreamC
           throw new EpEnvelopeError("internal", `${label} received a non-positive/unsafe sequence ${m.seq} for ${m.subject}; refusing (SPEC 13.9)`);
         const prev = latest.get(m.subject);
         if (prev === undefined || m.seq > prev.seq)
-          latest.set(m.subject, { data: m.data, seq: m.seq, op: m.headers?.get("KV-Operation") || undefined });
+          latest.set(m.subject, { data: m.data, seq: m.seq, op: m.headers?.get("KV-Operation") || undefined, markerReason: m.headers?.get("Nats-Marker-Reason") || undefined });
       }
       if (round === 0 && probe?.afterFirstFetch) await probe.afterFirstFetch();
       // A round that observed pending > 0 yet delivered nothing makes no progress toward the

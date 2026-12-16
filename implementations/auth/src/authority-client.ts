@@ -63,7 +63,8 @@ export const serviceHostEffectLabel = (space: string) => `cotal:service-host-eff
  *    reads here only feed revision-pinned CASes, which a stale read LOSES — fail-closed).
  *  - `$KV` writes on EXACTLY the issuance keys: auth `gate.` / `cred.` / `bysrc.` (the gate CAS
  *    fence and the mint's rows), auth `natkey.` (the callout's create-only native-key issuance
- *    evidence), auth `consent.*` (create-only consent issuance evidence) and records `lifecycle.` / `uid.` (the alias head and the space-global uid
+ *    evidence), auth `consent.*` (create-only consent issuance evidence), auth `conn.` (the connection
+ *    record the full service's user-mode callout writes, callout-authority.ts recordIssuance) and records `lifecycle.` / `uid.` (the alias head and the space-global uid
  *    reservation). No `srcgate.`/`stage.`/`session.` writes: root issuance
  *    presents no handles and runs no takeover; barriers are NOT this credential's job.
  *
@@ -107,7 +108,7 @@ export function authorityWriterGrants(space: string, connId: string): { publish:
   const base = baseAuthorityWriterGrants(space, connId);
   // Chat admission and the chat sweep run on this writer: the holder index, the owner quota and
   // the sweep cursor, each an exact-arity family (SPEC 13.9). Derived host writers do not get them.
-  return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
+  return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, `$KV.${epAuthBucket(space)}.conn.>`, ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
 }
 
 /** Host-private environment reservation writer. It adds manager gates and multi-segment operation
@@ -175,7 +176,9 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
 /** The CALLOUT REPLICA's store credential: what a callout-only replica reads to answer
  * a connect, and the evidence each answer writes. Leader reads of the auth, records and sessions
  * stores (`STREAM.INFO`, `STREAM.MSG.GET`), records `DIRECT.GET`, and `$KV` writes for native-key
- * issuance and exact session connection receipts (create and revision-pinned purge). It holds no
+ * issuance, exact session connection receipts (create and revision-pinned purge) and the `conn.`
+ * connection record, which the lane's user-mode callout writes through this connection
+ * (callout-lane.ts, via callout-authority.ts recordIssuance). It holds no
  * `STREAM.CREATE` or `UPDATE` and no gate, credential, source, lifecycle or uid write. A replica
  * runs no barrier. Its targeted sweep calls delivery on a separate, short-lived `supervisor` credential. */
 export function calloutReplicaGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
@@ -195,6 +198,7 @@ export function calloutReplicaGrants(space: string, connId: string): { publish: 
       `$JS.API.DIRECT.GET.${records}.>`,
       `$KV.${epAuthBucket(space)}.natkey.>`,
       `$KV.${epAuthBucket(space)}.sessionconn.*`,
+      `$KV.${epAuthBucket(space)}.conn.>`,
     ],
     subscribe: [`_INBOX_${assertInboxConnId(connId)}.>`],
   };
@@ -489,10 +493,12 @@ const NO_EFFECT_READS: ServiceHostEffectReads = Object.freeze({ records: Object.
  *  Named residual: a broker ACL cannot confine one endpoint-token key family to service
  *  assignments, so these families also cover native control endpoints' rows. The native service
  *  mint writes only the bearer's own assignment rows, and every service gate parse refuses another
- *  authority family. */
+ *  authority family. The `conn.` grant is the service-endpoint arm's connection record
+ *  (native-service-callout.ts), written on this connection and on no other. Its credential id is the
+ *  service root's lifecycle token, one segment, so the key has exactly four tokens after `conn.`. */
 export function serviceCalloutWriterGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
   const base = baseAuthorityWriterGrants(space, connId), auth = epAuthBucket(space);
-  return { publish: [...base.publish, `$KV.${auth}.epgate.*.*`, `$KV.${auth}.epcred.*.*.*`], subscribe: base.subscribe };
+  return { publish: [...base.publish, `$KV.${auth}.epgate.*.*`, `$KV.${auth}.epcred.*.*.*`, `$KV.${auth}.conn.*.*.*.*`], subscribe: base.subscribe };
 }
 
 export interface AuthorityClientOpts {
