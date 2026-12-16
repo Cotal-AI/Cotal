@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { proposeTagSave } from "../src/channel-tag-save-records.js";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
+import { parseTagAssignment } from "../src/tag-store-records.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { agent, assertRefusedClause, decide, fixture, memberKey, person, pin, refusedDetail, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
@@ -243,6 +245,29 @@ async function blockerOrder(broker: HostedAuthFixture, account: HostedAuthAccoun
   });
 }
 
+async function incompleteInventoryIsK(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await scenario(broker, account, { policy: { rules: [rule("01")] }, evidence: { ruleInventory: () => false,
+    delegationFacts: () => deniedDelegation, readRule: () => false } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
+  await scenario(broker, account, { policy: { rules: [rule("01"), { id: "02", record: JSON.stringify({ v: 1 }) }] },
+    evidence: { delegationFacts: () => deniedDelegation, readRule: () => false } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
+}
+
+async function storeRecordKindsAreReadable(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const stored = (object: unknown, addedBy: unknown) => ({ object, owner, tag: "team:ops",
+    record: JSON.stringify({ v: 1, object, tag: "team:ops", writerOwner: owner, addedBy, addedAt: 850 }) });
+  for (const row of [stored({ kind: "person", id: otherOwner }, person), stored({ kind: "endpoint", id: ["linear", owner] }, person),
+    stored(subject, { kind: "agent", agentUid: priorAgent })]) {
+    await scenario(broker, account, { policy: { assignments: [row] } }, reachesG4);
+  }
+  await scenario(broker, account, {}, async (f) => {
+    const original = await f.register(agent);
+    const { head } = await f.read();
+    const proposal = proposeTagSave(head, head.registrations[original.key]!, 1000, undefined);
+    assert(proposal, "the Save is proposed");
+    assert.doesNotThrow(() => parseTagAssignment(JSON.parse(proposal.assignment.record)), "the Save writes the record shape the store parses");
+  });
+}
+
 async function allConsulting(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const extra of [rule("02", { action: "post", tags: ["team:eng", "team:ops"] }),
     rule("02", { action: "post", tags: ["team:ops"], except: ["team:eng"] }),
@@ -432,5 +457,7 @@ export const g2Cells = [
   ["05 EffectiveTags", effectiveTags], ["06 ExactStale", exactStale], ["07 NewKeyQuota", newKeyQuota],
   ["08 SameKey (WORKING RULE)", sameKey], ["09 BaseSupport", baseSupport], ["10 Takeover (WORKING RULE)", takeover],
   ["11 BlockerOrder", blockerOrder], ["12 AllConsulting", allConsulting], ["26 DecisionAck", decisionAck],
+  ["28 IncompleteInventoryIsK: an unseen blocker never answers R while rule inventory or parsing is incomplete", incompleteInventoryIsK],
+  ["29 StoreRecordKinds: person and endpoint rows and agentUid writers are readable, and the Save writes a row the store parses", storeRecordKindsAreReadable],
   ["27 Handoff (OWNER CHOICE L2: A at cap interface; WORKING RULE interval)", handoff],
 ] as const;

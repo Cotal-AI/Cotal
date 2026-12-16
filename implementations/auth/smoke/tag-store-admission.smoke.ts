@@ -3,13 +3,16 @@
 // version and audit sequence before and after.
 import assert from "node:assert/strict";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { loadTagSettings } from "../src/tag-store-settings.js";
 import {
   admit, agent, alice, blue, bob, carol, chan, empty, gone, ofAgent, ofEndpoint, ofPerson, person, red, refusedAndUnchanged,
-  refusedWith, row, snapshot, storeOf, stored, unlinked, world, type Blocker, type Caller, type Request,
+  refusedWith, row, snapshot, storeOf, stored, unlinked, world, type Blocker, type Caller, type Request, type World,
 } from "./_tag-store-admission.js";
 
 const suite = createSuite();
 const dave = "u_dddddddddddddddddddddddddd";
+const carolAgent = "ag_gggggggggggggggggggggggggg";
+const daveAgent = "ag_hhhhhhhhhhhhhhhhhhhhhhhhhh";
 const build = chan("build");
 const add = (object: Request["object"], tag: string, caller: Caller, extra: object = {}) => ({ op: "add" as const, object, tag, caller, ...extra });
 const blocker = (id: string, readable: boolean): Blocker => ({ id, delegation: false, readable });
@@ -202,6 +205,78 @@ async function settingsCheckedWithRuleEdit() {
   assert.equal(error.details.filter(d => d.kind === "ai.cotal.access.refused").length, 2, "one entry for each refusing subsection");
 }
 
+async function agentOfRetiredOwnerHoldsNothing() {
+  const known = world();
+  const w = world({ agents: { ...known.agents,
+    [carolAgent]: { owner: carol, state: "active", linked: true }, [daveAgent]: { owner: dave, state: "active", linked: true } } });
+  for (const caller of [agent(carolAgent), agent(daveAgent)]) {
+    await refusedAndUnchanged(empty(), add(build, "env:a", caller), ["15.2"], w);
+    await refusedAndUnchanged(empty(), { op: "set", object: build, tag: "env:a", caller }, ["15.2"], w);
+    await refusedAndUnchanged(empty(), { op: "remove", object: build, tag: "env:a", caller }, ["15.2"], w);
+  }
+  stored(await admit(empty(), add(build, "env:a", agent(red)), w));
+}
+
+async function controllerGrantFollowsTheTable() {
+  const w = world({ members: { [alice]: "active", [bob]: "active", [dave]: "active", [carol]: "ended" } });
+  const remove = (object: Request["object"], tag: string, caller: Caller, owner: string) => ({ op: "remove" as const, object, tag, caller, owner });
+  for (const object of [ofPerson(bob), ofEndpoint("linear", bob)]) {
+    const held = storeOf(row(object, "t:a", dave, person(dave)));
+    await refusedAndUnchanged(held, remove(object, "t:a", agent(red), dave), ["15.2"], w);
+    stored(await admit(held, remove(object, "t:a", person(bob), dave), w));
+    stored(await admit(held, remove(object, "t:a", person(alice), dave), w));
+    stored(await admit(storeOf(row(object, "t:b", bob, person(bob))), remove(object, "t:b", agent(red), bob), w));
+  }
+  const onAgent = storeOf(row(ofAgent(red), "t:a", dave, person(dave)));
+  stored(await admit(onAgent, remove(ofAgent(red), "t:a", agent(red), dave), w));
+}
+
+async function retiredObjectKeepsOnlyControllerAndSpaceOwnerRemoval() {
+  const w = world({ members: { [alice]: "active", [bob]: "active", [dave]: "active", [carol]: "ended" } });
+  const remove = (object: Request["object"], tag: string, caller: Caller) => ({ op: "remove" as const, object, tag, caller, owner: dave });
+  const onAgent = storeOf(row(ofAgent(gone), "team:red", dave, person(dave)));
+  const onPerson = storeOf(row(ofPerson(carol), "t:a", dave, person(dave)));
+  await refusedAndUnchanged(onAgent, remove(ofAgent(gone), "team:red", person(dave)), ["15.1"], w);
+  await refusedAndUnchanged(onPerson, remove(ofPerson(carol), "t:a", person(dave)), ["15.1"], w);
+  stored(await admit(onAgent, remove(ofAgent(gone), "team:red", person(bob)), w));
+  stored(await admit(onAgent, remove(ofAgent(gone), "team:red", agent(red)), w));
+  stored(await admit(onAgent, remove(ofAgent(gone), "team:red", person(alice)), w));
+  stored(await admit(onPerson, remove(ofPerson(carol), "t:a", person(alice)), w));
+}
+
+async function removeOnAnObjectTheCallerCannotSee() {
+  const w = world({ members: { [alice]: "active", [bob]: "active", [dave]: "active", [carol]: "ended" } });
+  const remove = (object: Request["object"], caller: Caller) => ({ op: "remove" as const, object, tag: "t:a", caller });
+  const missing = await refusedAndUnchanged(empty(), remove(ofAgent("ag_ffffffffffffffffffffffffff"), person(dave)), ["15.1"], w);
+  const hidden = await refusedAndUnchanged(empty(), remove(ofAgent(gone), person(dave)), ["15.1"], w);
+  assert.deepEqual([hidden.code, hidden.message, hidden.details], [missing.code, missing.message, missing.details],
+    "a hidden object and a missing one get the same refusal");
+  await refusedAndUnchanged(empty(), remove(ofAgent("ag_ffffffffffffffffffffffffff"), person(alice)), ["15.1"], w);
+  await refusedAndUnchanged(empty(), remove(ofPerson(dave), person(alice)), ["15.1"], world());
+  await refusedAndUnchanged(empty(), remove(ofEndpoint("nope", bob), person(bob)), ["15.1"], w);
+  for (const [object, caller] of [[ofAgent(red), person(bob)], [ofAgent(gone), person(bob)], [chan("Gone.channel-1"), person(dave)],
+    [ofEndpoint("linear", bob), person(bob)]] as const) {
+    assert.deepEqual(await admit(empty(), remove(object, caller), w), { status: "unchanged" }, "an absent assignment on a visible object");
+  }
+}
+
+const settingsOf = (config?: unknown): World["settings"] => {
+  const loaded = loadTagSettings(config);
+  return { values: Object.fromEntries(Object.entries(loaded.values).map(([category, list]) => [category, [...list]])), oneValue: [...loaded.oneValue] };
+};
+
+async function settingsLoadRefusesUnknownCategories() {
+  for (const bad of [{ unknown: 1 }, { values: { Bad: ["a"] } }, { values: { "a:b": ["c"] } }, { values: { env: [] } },
+    { values: { env: ["a", "a"] } }, { oneValue: ["Bad"] }, { oneValue: ["tier", "tier"] }]) {
+    assert.throws(() => loadTagSettings(bad), Error, JSON.stringify(bad));
+  }
+  for (const config of [undefined, {}]) assert.deepEqual(settingsOf(config), { values: {}, oneValue: [] }, "an empty config restricts nothing");
+  stored(await admit(storeOf(row(build, "tier:a", bob, person(bob))), add(build, "tier:b", person(bob)), world({ settings: settingsOf({}) })));
+  const w = world({ settings: settingsOf({ values: { env: ["prod"] }, oneValue: ["tier"] }) });
+  stored(await admit(empty(), add(build, "env:prod", person(bob)), w));
+  await refusedAndUnchanged(empty(), add(build, "env:staging", person(bob)), ["15.1"], w);
+}
+
 for (const [name, run] of [
   ["A1 a member adds a tag to an agent they own; the record, version and one audit entry commit together", memberAddsOnOwnAgent],
   ["A2 an agent writer's owner comes from its identity record, not from the request", agentOwnerComesFromIdentityRecord],
@@ -227,8 +302,13 @@ for (const [name, run] of [
   ["S3 a one-value category counts values of every owner on the object", settingsOneValueAcrossOwners],
   ["S4 settings change only admission: existing off-list rows stay, repeat as unchanged and can be removed", settingsDoNotRewriteHistory],
   ["S5 a write refused by a setting and by a rule carries both clause entries", settingsCheckedWithRuleEdit],
+  ["A20 an agent whose owner is not an active member holds no tags: add, set and remove are refused (15.2)", agentOfRetiredOwnerHoldsNothing],
+  ["A21 the person and endpoint controller is that person or proved owner, never an agent acting for its owner", controllerGrantFollowsTheTable],
+  ["A22 on a retired object only its controller and a space owner may remove, not the assigning owner", retiredObjectKeepsOnlyControllerAndSpaceOwnerRemoval],
+  ["A23 a remove on an object the caller cannot see is the 15.1 refusal of a missing one; unchanged only on a visible object", removeOnAnObjectTheCallerCannotSee],
+  ["S6 an unknown category refuses to load, an empty config restricts nothing, and a loaded config gates a write", settingsLoadRefusesUnknownCategories],
 ] as const) await cell(name, run);
 
 const count = suite.passed() + suite.failed();
-if (count !== 24) suite.check(`cell count: ran ${count}, expected 24`, false);
+if (count !== 29) suite.check(`cell count: ran ${count}, expected 29`, false);
 suite.finish();

@@ -227,6 +227,26 @@ async function rawCells() {
     await edit({ agents: { [agent.lifecycle]: { ...agentLink, id: "unknown", link: null } } });
     await call("not JSON", "V", 0, agent);
   });
+  await cell("Clauses: a malformed channel or tag and an unlinked agent name 15.1 and say nothing was stored; transport syntax names none", async ({ authority, entry, edit }) => {
+    const refusal = async (raw: string, requester: Requester = person) => {
+      const result = await entry.enterChannelTagWrite(authority, { raw: enc.encode(raw), transportId: "clauses", requester });
+      assert.equal(result.kind, "reply");
+      if (result.kind !== "reply") throw new Error("expected a reply");
+      const { error } = result.reply;
+      if (!error) throw new Error("expected a refusal");
+      return error;
+    };
+    for (const overrides of [{ tag: "Env:A" }, { tag: "x:y:z" }, { channel: "bad..name" }, { channel: "build.>" }]) {
+      const error = await refusal(JSON.stringify(args(overrides)));
+      assert.deepEqual(error.details, [{ kind: "ai.cotal.access.refused", clause: "15.1" }], JSON.stringify(overrides));
+      assert.match(error.message, /nothing stored/);
+    }
+    assert.equal((await refusal(`{"operationId":"${uuid()}"`)).details, undefined, "a JSON syntax failure names no subsection");
+    await edit({ agents: { [agent.lifecycle]: { ...agentLink, id: null, link: null } } });
+    const unlinked = await refusal("not JSON", agent);
+    assert.deepEqual(unlinked.details, [{ kind: "ai.cotal.access.refused", clause: "15.1" }]);
+    assert.match(unlinked.message, /nothing stored/);
+  });
 }
 
 async function boundCells() {
@@ -736,7 +756,7 @@ try {
   await rulingAppendCells();
   await rulingProofCells();
   await rulingClockCells();
-  check("cell count: 44 behavior cells", passed() + failed() === 44, passed() + failed());
+  check("cell count: 45 behavior cells", passed() + failed() === 45, passed() + failed());
 } finally {
   await writer.close();
   await inspector.close();
