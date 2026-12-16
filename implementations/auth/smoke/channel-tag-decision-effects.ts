@@ -29,7 +29,10 @@ export function grant(id: string, row: Fact, requires: Fact[] = []) {
   return JSON.stringify({ v: 1, id, ...row, requires });
 }
 
-export function assignment(object: typeof build | typeof worker, tag: string, addedBy: Actor, writerOwner: TagEffectDomain["spaceOwner"] = alice.id, addedAt = 850,
+const stranger = { kind: "person", id: "u_cccccccccccccccccccccccccc" } as const;
+const linear = { kind: "endpoint", id: ["linear", alice.id] } as const;
+
+export function assignment(object: typeof build | typeof worker | typeof bob | typeof stranger | typeof linear, tag: string, addedBy: Actor, writerOwner: TagEffectDomain["spaceOwner"] = alice.id, addedAt = 850,
   legacy = false,
 ) {
   return { object, owner: writerOwner, tag, record: JSON.stringify({ v: 1, object, tag,
@@ -217,6 +220,42 @@ async function tagConditions(broker: HostedAuthFixture, account: HostedAuthAccou
   }
 }
 
+const forbidPeople = (id: string, extra: Record<string, unknown>) => rule(id, { forbid: true, who: { kind: "all-people" }, ...extra });
+const peopleSeeds = [grant("seed-a", fact(alice)), grant("seed-b", fact(bob))];
+const checkout = "project:checkout";
+const onBob = [assignment(bob, checkout, alice)];
+const bobLoss = { kind: "withdrawal-only", gains: [], losses: [fact(bob)], addedSupport: [], lostSupport: [], mixedHold: false };
+
+async function personJoinForbid(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await exercise(broker, account, { grants: peopleSeeds, tag: checkout, assignments: onBob,
+    rules: [forbidPeople("01", { tags: [join], whoTags: [join] })], nowBefore: [fact(alice), fact(bob)], nowAfter: [fact(alice)], classification: bobLoss });
+}
+
+async function personJoinForbidPost(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await exercise(broker, account, { grants: [...peopleSeeds, grant("seed-c", fact(bob, "post"))], tag: checkout, assignments: onBob,
+    rules: [rule("01", readPredicate([join])), forbidPeople("02", { action: "post", tags: [join], whoTags: [join] })], stop: "K" });
+}
+
+async function personSameValueForbid(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await exercise(broker, account, { grants: peopleSeeds, tag: checkout, assignments: onBob,
+    rules: [rule("01", { forbid: true, who: bob, tags: [join] })], nowBefore: [fact(alice), fact(bob)], nowAfter: [fact(alice)], classification: bobLoss });
+}
+
+async function personWhoExceptForbid(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await exercise(broker, account, { grants: peopleSeeds, tag: checkout, assignments: onBob,
+    rules: [rule("01", { forbid: true, who: bob, tags: [], whoExcept: [join] })], nowBefore: [fact(alice)], nowAfter: [fact(alice), fact(bob)] });
+}
+
+async function personObjectWithoutPrincipal(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await exercise(broker, account, { grants: [grant("seed", fact(alice))], assignments: [assignment(stranger, "team:eng", alice)],
+    rules: [rule("01")], stop: "K" });
+}
+
+async function endpointObjectIsUnevaluated(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await exercise(broker, account, { grants: [grant("seed", fact(alice))], assignments: [assignment(linear, "team:eng", alice)],
+    rules: [rule("01")], stop: "K" });
+}
+
 async function neutralEdit(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const stable = [fact(alice)];
   await exercise(broker, account, { rules: [rule("01", readPredicate(["team:eng", "team:ops"]))], grants: [grant("seed", stable[0]!)],
@@ -275,6 +314,12 @@ async function nonRead(broker: HostedAuthFixture, account: HostedAuthAccount) {
 
 export const g3Cells = [
   ["13 TagConditions (cross-owner join: OWNER CHOICE 4)", tagConditions],
+  ["13a TagConditions on people: a forbid joined by whoTags on a person object withdraws that person's read", personJoinForbid],
+  ["13b TagConditions on people: the same forbid on post stops K", personJoinForbidPost],
+  ["13c TagConditions on people: a same-value join in tags on a forbid that names the person withdraws that person's read", personSameValueForbid],
+  ["13d TagConditions on people: whoExcept on a person object exempts that person from a forbid", personWhoExceptForbid],
+  ["13e TagConditions on people: a person object that is no principal of the domain stops K", personObjectWithoutPrincipal],
+  ["13f TagConditions guard: an endpoint object the effect step does not evaluate stops K", endpointObjectIsUnevaluated],
   ["16 NeutralEdit and prospective takeover", neutralEdit],
   ["17 FixedPoint", fixedPoint],
   ["17 FixedPoint: private admission and launcher inheritance (OWNER CHOICE 6)", chosenModes],

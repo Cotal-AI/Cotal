@@ -244,6 +244,16 @@ async function retiredObjectKeepsOnlyControllerAndSpaceOwnerRemoval() {
   stored(await admit(onPerson, remove(ofPerson(carol), "t:a", person(alice)), w));
 }
 
+const endedMemberWorld = () => world({ members: { [alice]: "active", [bob]: "active", [dave]: "active", [carol]: "ended" } });
+
+async function addOnAnEndedMember() {
+  await refusedAndUnchanged(empty(), add(ofPerson(carol), "t:a", person(dave)), ["15.1"], endedMemberWorld());
+}
+
+async function setOnAnEndedMember() {
+  await refusedAndUnchanged(empty(), { op: "set", object: ofPerson(carol), tag: "t:a", caller: person(dave) }, ["15.1"], endedMemberWorld());
+}
+
 async function removeOnAnObjectTheCallerCannotSee() {
   const w = world({ members: { [alice]: "active", [bob]: "active", [dave]: "active", [carol]: "ended" } });
   const remove = (object: Request["object"], caller: Caller) => ({ op: "remove" as const, object, tag: "t:a", caller });
@@ -305,10 +315,12 @@ for (const [name, run] of [
   ["A20 an agent whose owner is not an active member holds no tags: add, set and remove are refused (15.2)", agentOfRetiredOwnerHoldsNothing],
   ["A21 the person and endpoint controller is that person or proved owner, never an agent acting for its owner", controllerGrantFollowsTheTable],
   ["A22 on a retired object only its controller and a space owner may remove, not the assigning owner", retiredObjectKeepsOnlyControllerAndSpaceOwnerRemoval],
+  ["A22a an add on an ended member the caller cannot see is the 15.1 refusal of a missing one", addOnAnEndedMember],
+  ["A22b a set on an ended member the caller cannot see is the 15.1 refusal of a missing one", setOnAnEndedMember],
   ["A23 a remove on an object the caller cannot see is the 15.1 refusal of a missing one; unchanged only on a visible object", removeOnAnObjectTheCallerCannotSee],
   ["S6 an unknown category refuses to load, an empty config restricts nothing, and a loaded config gates a write", settingsLoadRefusesUnknownCategories],
 ] as const) await cell(name, run);
 
 const count = suite.passed() + suite.failed();
-if (count !== 29) suite.check(`cell count: ran ${count}, expected 29`, false);
+if (count !== 31) suite.check(`cell count: ran ${count}, expected 31`, false);
 suite.finish();

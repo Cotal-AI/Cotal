@@ -250,6 +250,9 @@ async function incompleteInventoryIsK(broker: HostedAuthFixture, account: Hosted
     delegationFacts: () => deniedDelegation, readRule: () => false } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
   await scenario(broker, account, { policy: { rules: [rule("01"), { id: "02", record: JSON.stringify({ v: 1 }) }] },
     evidence: { delegationFacts: () => deniedDelegation, readRule: () => false } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
+  await scenario(broker, account, { policy: { rules: [rule("01"), rule("02")] }, evidence: {
+    delegationFacts: (entry) => entry.id === "01" ? { recordedSideAuthority: null, entireReachAuthority: true, eligibleFutureReachAuthority: true } : deniedDelegation,
+    readRule: (entry) => entry.id === "01" } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
 }
 
 async function storeRecordKindsAreReadable(broker: HostedAuthFixture, account: HostedAuthAccount) {
