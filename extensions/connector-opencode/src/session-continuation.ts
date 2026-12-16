@@ -17,7 +17,7 @@
  * continue, and substituting another id would be a different session.
  */
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** The shape the manager's `readSessionStatePath` parses (version 1 only). */
