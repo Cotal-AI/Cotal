@@ -83,6 +83,7 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
     const proofs = [facts.recordedSideAuthority, facts.entireReachAuthority, facts.eligibleFutureReachAuthority];
     if (proofs.every((proof) => proof === true)) continue;
     complete = false;
+    if (proofs.includes(null)) undecided = true;
     if (!proofs.includes(false)) continue;
     const readable = evidence.readRule(rule, cut, ceiling);
     if (readable === false) hidden = true;

@@ -73,7 +73,7 @@ function resolve(request: TagRequest, world: TagWorld): Context | TagRefusal {
   const callerOwner = derived.owner;
   const owner = request.op === "remove" ? request.owner ?? callerOwner : callerOwner;
   try { parseTagOwner(owner); } catch (cause) { return malformed(cause); }
-  const missing = unseenObject(object, request.caller, callerOwner, world);
+  const missing = (request.op === "remove" ? undefined : missingObject(object, world)) ?? unseenObject(object, request.caller, callerOwner, world);
   if (missing) return refusal("15.1", "not-found", missing);
   return { object, tag, writer: derived.writer, callerOwner, owner };
 }
