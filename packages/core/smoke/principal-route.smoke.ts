@@ -19,10 +19,10 @@ import {
   agentClusterArtifacts, agentPromptDigest, assertRuntimeToken, buildClusterDocument, checkRequestSubjectAgreement,
   epPrincipalCallerReplyFilter, epPrincipalGrantRows, epPrincipalNoRespondersSubject, epPrincipalOwnerGrantRows,
   epPrincipalReplySubject, epPrincipalRequestSubject, epPrincipalServeFilter, epPrincipalServeGrantRows, epServeGrantRows,
-  isPrincipalAuthority, mintLifecycleUid, parseClusterDocument, parseEndpointRequest, parseEpSubject, permissionsFor,
+  isPrincipalAuthority, mintLifecycleUid, parseClusterDocument, parseEndpointReply, parseEndpointRequest, parseEpSubject, permissionsFor,
   importNativeSubjectPermissions, issuedPermitsPattern, grantOverreach, mintAcceptedToken, mintGeneration, type IssuedCaller,
   principalRouteCommands, isAgentCommandName, EpEnvelopeError, ContractInvalidError, chatHistDurable, assertValidLabel,
-  type EndpointRequest, type EpCaller, type EpCapability, type EpPrincipal, type ParsedEpPrincipalRequest, type PromptContent,
+  type EndpointReply, type EndpointRequest, type EpCaller, type EpCapability, type EpPrincipal, type ParsedEpPrincipalRequest, type PromptContent,
 } from "../src/index.js";
 import * as coreRoot from "../src/index.js";
 import { servePrincipalRoute } from "../src/endpoint-serve.js";
@@ -113,10 +113,10 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 13 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 14 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
-check("the agent cluster is ai.cotal.agent revision 13 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action, native-action-state, model-choices and turn-now",
-  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 13
+check("the agent cluster is ai.cotal.agent revision 14 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action, native-action-state, model-choices and turn-now",
+  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 14
   && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now", agentDoc.commands.map((c) => c.name));
 check("every command is ephemeral, untargeted and without modes",
   agentDoc.commands.every((c) => c.class === "ephemeral" && c.targeted === false && c.modes === undefined));
@@ -578,11 +578,50 @@ check("turn-now takes { text, images?, key }: text as turn, a key of 16 to 64 of
   && !nowIn({ text: "hi", key: "k".repeat(65) }) && !nowIn({ text: "hi", key: "bad key with spaces" }) && !nowIn({ text: "x".repeat(262145), key: NOW_KEY })
   && !nowIn({ text: "hi", key: NOW_KEY, run: {} }));
 const NOW_ID = "a".repeat(26);
+check("turn-now also takes a command id and key, without text or images",
+  nowIn({ id: NOW_ID, key: NOW_KEY }) && !nowIn({ id: NOW_ID }) && !nowIn({ key: NOW_KEY })
+  && NOT_IDS.every((id) => !nowIn({ id, key: NOW_KEY }))
+  && !nowIn({ id: NOW_ID, text: "hi", key: NOW_KEY }) && !nowIn({ id: NOW_ID, images: [PNG], key: NOW_KEY }));
 check("turn-now answers { id, stopped, where, ahead?, as }, with ahead exactly when queued",
   nowOut({ id: NOW_ID, stopped: "interrupted", where: "started", as: "user" }) && nowOut({ id: NOW_ID, stopped: "refused", where: "queued", ahead: 1, as: "user" })
   && nowOut({ id: NOW_ID, stopped: "idle", where: "taken", as: "note" }) && !nowOut({ id: NOW_ID, stopped: "idle", where: "queued", as: "user" })
   && !nowOut({ id: NOW_ID, stopped: "idle", where: "started", ahead: 0, as: "user" }) && !nowOut({ id: NOW_ID, stopped: "maybe", where: "started", as: "user" })
   && !nowOut({ id: NOW_ID, stopped: "idle", where: "started" }) && !nowOut({ id: NOW_ID, stopped: "idle", where: "queued", ahead: 9, as: "user" }));
+
+const TURN_NOW_R13_INPUT = "sha256:52e22be7a9c25a41839d0fa3284b09ef183655d60d1175663df165fb6e36a2ab";
+const TURN_NOW_R14_INPUT = "sha256:ee89302eafcf1f8864fd346ad28c3218dccec6101a705ab9171ebdea404b398f";
+check("revision 14 advertises the digest of the two-form turn-now input",
+  agentDoc.commands.find((c) => c.name === "turn-now")?.inputDigest === TURN_NOW_R14_INPUT);
+{
+  let receive!: (err: null, msg: { subject: string; data: Uint8Array }) => void;
+  let answer!: (r: EndpointReply) => void;
+  const nc = {
+    subscribe(_filter: string, opts: { callback: typeof receive }) { receive = opts.callback; return { async drain() {} }; },
+    async flush() {},
+    closed: () => new Promise<never>(() => {}),
+    publish(_subject: string, data: Uint8Array) { answer(parseEndpointReply(JSON.parse(new TextDecoder().decode(data)))); },
+  };
+  const served = servePrincipalRoute(nc as never, SPACE, agent, { endpoint: AGENT_ENDPOINT, cluster: AGENT_CLUSTER,
+    handlers: agentDoc.commands.map(({ name }) => ({ command: name, contract: AGENT_CONTRACTS[name],
+      handler: () => ({ id: NOW_ID, stopped: "idle", where: "queued", ahead: 0, as: "user" }) })),
+  });
+  await served.ready;
+  const subject = epPrincipalRequestSubject(SPACE, { endpoint: AGENT_ENDPOINT, principal: agent, command: "turn-now", authority: "owner", caller: web, nonce: NONCE });
+  const send = (inputDigest: string, args: Record<string, unknown>, outputDigest = AGENT_CONTRACTS["turn-now"].output.closureDigest) => new Promise<EndpointReply>((resolve) => {
+    answer = resolve;
+    receive(null, { subject, data: new TextEncoder().encode(JSON.stringify(envOf({ op: { endpoint: "agent", command: "turn-now", inputDigest, outputDigest }, args }))) });
+  });
+  const text = await send(TURN_NOW_R13_INPUT, { text: "hi", key: NOW_KEY });
+  const oldId = await send(TURN_NOW_R13_INPUT, { id: NOW_ID, key: NOW_KEY });
+  const newId = await send(TURN_NOW_R14_INPUT, { id: NOW_ID, key: NOW_KEY });
+  const mixed = await send(TURN_NOW_R14_INPUT, { id: NOW_ID, text: "hi", key: NOW_KEY });
+  const wrongOutput = await send(TURN_NOW_R13_INPUT, { text: "hi", key: NOW_KEY }, D);
+  check("principal route honors the revision 13 pin for text only and validates the revision 14 queued-id input",
+    text.ok && !oldId.ok && oldId.error.code === "bad-request" && oldId.error.outcome === "not-executed"
+    && newId.ok && !mixed.ok && mixed.error.code === "bad-request" && mixed.error.outcome === "not-executed"
+    && !wrongOutput.ok && wrongOutput.error.code === "contract-mismatch", { text, oldId, newId, mixed, wrongOutput });
+  await served.stop();
+}
 const steerIn = AGENT_CONTRACTS.steer.input.validate;
 const steerArgs = (text: string) => ({ text, run: { threadId: "t", runId: "r" }, key: "k".repeat(16) });
 check("steer refuses empty text", !steerIn(steerArgs("")));
