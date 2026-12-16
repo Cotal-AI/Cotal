@@ -61,6 +61,7 @@ import {
 import { grantCommandLine } from "./grant-command.js";
 import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
+import { assertRecordedSpawnerChain, recordedSpawnerChain, sameSpawnerChain } from "./spawner-chain.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { grantReadFailure, GrantUnreadable } from "./grant-unreadable.js";
 import { writeRevocationTombstone } from "./managed-revocations.js";
@@ -114,6 +115,10 @@ export interface ActorRow {
   /** The spawning principal (`<owner>.<actor>` dot-form) when the ledger records one (audit link). */
   parent?: string;
   originalDelegation?: ManagedParentEdge;
+  /** The agents that launched this one, nearest spawner first (SPEC 15.3), recorded once by the
+   *  authority at the managed row's admission. A person launch records `[]`. Absent on a row written
+   *  before it was recorded and on a child of a spawner with no recorded chain: never a partial chain. */
+  spawnerChain?: string[];
   /** Operator-chosen display label for `list` legibility (e.g. "david laptop"). NEVER the IdP
    *  subject/email — the ledger stays as non-PII as the wire. */
   label?: string;
@@ -145,7 +150,7 @@ interface RowFile extends ActorRow {
   ver: number;
 }
 
-type ActorGrantInput = Omit<ActorRow, "grantedAt" | "agentUid" | "linkOperationId" | "originalDelegation">;
+type ActorGrantInput = Omit<ActorRow, "grantedAt" | "agentUid" | "linkOperationId" | "originalDelegation" | "spawnerChain">;
 
 function spaceDir(dir: string, kind: ActorKind): string {
   return join(dir, kind === "interactive" ? ACTORS_DIR : MANAGED_DIR);
@@ -237,6 +242,10 @@ function readRow(path: string, kind: ActorKind): ActorRow {
     if (kind !== "managed-agent" || parsed.custody?.kind !== "remote-manager")
       throw new Error("original delegation requires hosted managed custody");
     assertManagedParentEdge(parsed.originalDelegation, parsed);
+  }
+  if (Object.hasOwn(parsed, "spawnerChain")) {
+    try { assertRecordedSpawnerChain(parsed, kind); }
+    catch (e) { throw new GrantUnreadable(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`); }
   }
   const { ver: _ver, ...row } = parsed;
   return row;
@@ -407,6 +416,7 @@ export function grantActor(dir: string, row: ActorGrantInput): ActorRow {
 function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
   assertRowInputs(row);
   assertNotChatAlias(dir, row.owner, row.actor, "grantActor");
+  if (Object.hasOwn(row, "spawnerChain")) throw new Error("grantActor: an interactive grant cannot carry a spawnerChain");
   if (row.tokenHash !== undefined)
     throw new Error("grantActor: an interactive grant cannot carry an agent token hash - managed-agent rows are written by the spawn path only");
   if (row.custody !== undefined)
@@ -593,6 +603,23 @@ export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginCha
   return withManagedGrantTransaction(dir, (tx) => tx.grantManaged(row, pluginChannelsEnabled));
 }
 
+/** The chain this write records. The authority computes it from the spawner's row read under the
+ *  lock; a caller never chooses it, and a chain it carries (a row spread back in) must equal it. A
+ *  write at the lifecycle already recorded keeps that row's chain, and one that would change it is refused. */
+function admittedSpawnerChain(dir: string, row: ManagedGrantInput): string[] | undefined {
+  const computed = recordedSpawnerChain(row.parent, (owner, actor) => findActorUnified(dir, owner, actor));
+  let held: ActorRow | undefined;
+  try { held = findIn(dir, "managed-agent", row.owner, row.actor); } catch { held = undefined; }
+  const recorded = held?.lifecycleUid === row.lifecycleUid ? held.spawnerChain : undefined;
+  if (recorded !== undefined && !sameSpawnerChain(recorded, computed))
+    throw new Error(`grantManagedActor: actor "${row.actor}" at this lifecycle records spawnerChain [${recorded.join(", ")}], which a write never changes`);
+  const chain = recorded ?? (held?.lifecycleUid === row.lifecycleUid ? undefined : computed);
+  const supplied: unknown = Reflect.get(row, "spawnerChain");
+  if (Object.hasOwn(row, "spawnerChain") && !(Array.isArray(supplied) && sameSpawnerChain(supplied, chain)))
+    throw new Error("grantManagedActor: spawnerChain is recorded by the authority at admission and a caller never supplies one");
+  return chain;
+}
+
 function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnabled: boolean, originalDelegation?: ManagedParentEdge): ActorRow {
   assertRowInputs(row);
   assertNotChatAlias(dir, row.owner, row.actor, "grantManagedActor");
@@ -619,8 +646,9 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
       throw new Error("original delegation requires a fresh hosted managed grant");
     assertManagedParentEdge(originalDelegation, row);
   }
+  const spawnerChain = admittedSpawnerChain(dir, row);
   const full: ActorRow = { ...row, lifecycleUid: row.lifecycleUid, custody: row.custody, grantedAt: new Date().toISOString(),
-    ...(originalDelegation !== undefined ? { originalDelegation } : {}) };
+    ...(originalDelegation !== undefined ? { originalDelegation } : {}), ...(spawnerChain !== undefined ? { spawnerChain } : {}) };
   writeRow(dir, "managed-agent", full);
   // Symmetric post-write compensation (see grantActor) — at most one surviving row per principal.
   if (findIn(dir, "interactive", row.owner, row.actor)) {
