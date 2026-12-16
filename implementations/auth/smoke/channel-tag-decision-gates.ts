@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { agent, decide, fixture, memberKey, person, pin, refusedDetail, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, assertRefusedClause, decide, fixture, memberKey, person, pin, refusedDetail, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
 const previousRevision = "9007199254740992";
 const owner = person.id;
@@ -63,9 +63,11 @@ async function terminal(f: Fixture, expected: Expected, requester = person as ty
   const payload = expected.unchanged ? { kind: "unchanged", ...proof } : { kind: "stop", reason, ...proof, ...(blocker ? { blocker } : {}) };
   const application = expected.application ?? (expected.unchanged ? unchanged() : expected.reason === "B"
     ? blocked(expected.blocker.id) : reply(originalId, expected.reason));
-  assert.deepEqual(await decide(f, original, basis), expected.unchanged
+  const result = await decide(f, original, basis);
+  assert.deepEqual(result, expected.unchanged
     ? { kind: "unchanged", terminal: payload, application }
     : { kind: "stopped", reason, terminal: payload, application });
+  if (!expected.unchanged && reason !== undefined && reason !== "B") assertRefusedClause((result as { application: unknown }).application, reason);
   const selected = { position: before.position + 2, head: { ...before.head, lastTime: before.head.now,
     fence: before.head.fence + (reason === "A" ? 1 : 0),
     registrations: { ...before.head.registrations, [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };

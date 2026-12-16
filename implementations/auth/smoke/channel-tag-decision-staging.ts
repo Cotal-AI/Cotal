@@ -3,7 +3,7 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import { transitionHeader } from "../src/channel-tag-log-records.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { agent, decide, decisionModule, memberKey, operationId, pin, policyModule, refusedDetail, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, assertRefusedClause, decide, decisionModule, memberKey, operationId, pin, policyModule, refusedDetail, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assertReadRefused, observeUnsettled, refusedOutsideRecord } from "./_channel-tag-decision-legacy.js";
 import { alice, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
@@ -397,7 +397,9 @@ async function decidingLedger(broker: HostedAuthFixture, account: HostedAuthAcco
         const reason = variant === "spent" ? "W" : "K";
         const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7", at: 2100, predecessor: before.position + 2,
           ...(reason === "W" ? { windowEnd: 4 } : {}) };
-        assert.deepEqual(await decide(f, original, await pin(f)), { kind: "stopped", reason, terminal, application: reply(original.transportId, reason, 4) });
+        const stopped = await decide(f, original, await pin(f));
+        assert.deepEqual(stopped, { kind: "stopped", reason, terminal, application: reply(original.transportId, reason, 4) });
+        assertRefusedClause((stopped as { application: unknown }).application, reason);
         assert.deepEqual(await f.read(), { position: before.position + 3, head: { ...before.head, now: 2100, lastTime: 2100, registrations: {
           [original.key]: { ...before.head.registrations[original.key], terminal },
         } } });

@@ -49,6 +49,15 @@ const errors = {
 };
 const clauses: Partial<Record<keyof typeof errors | "W", string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
 export const refusedDetail = (clause: string) => ({ kind: "ai.cotal.access.refused", clause });
+const literalClauses: Record<string, string> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
+export function assertRefusedClause(application: unknown, reason: string) {
+  const want = literalClauses[reason];
+  if (want === undefined) return;
+  const error = (application as { reply?: { error?: { details?: unknown[] } } }).reply?.error;
+  if (error === undefined) return;
+  assert.deepEqual(error.details?.[0], { kind: "ai.cotal.access.refused", clause: want }, `refusal ${reason} names subsection ${want}`);
+}
+
 export function reply(id: string, reason: keyof typeof errors | "W", windowEnd?: number) {
   const [code, message] = reason === "W"
     ? ["failed-precondition", `reissue budget, rate or share check failed; nothing stored; member write budget window ends at ${windowEnd}`]

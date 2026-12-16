@@ -3,7 +3,7 @@ import type { TagProfile } from "../src/channel-tag-profiles.js";
 import type { TagEffectDomain, TagFact } from "../src/channel-tag-effect-domain.js";
 import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { agentLink, decide, fixture, person, pin, refusedDetail, reply, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agentLink, assertRefusedClause, decide, fixture, person, pin, refusedDetail, reply, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
 export const alice = person;
 export const bob = { kind: "person", id: "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" } as const;
@@ -145,6 +145,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
         at: before.head.now, predecessor: before.position + 1, ...(blocking ? { blocker: blocking } : {}),
         ...(scenario.windowEnd === undefined ? {} : { windowEnd: scenario.windowEnd }) };
       assert.deepEqual(seen, { kind: "stopped", reason: scenario.stop, terminal, application });
+      if (!blocking) assertRefusedClause((seen as { application: unknown }).application, scenario.stop);
       assert.equal(f.releases(), 1);
       assert.equal(f.terminalSends(), 1);
       assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, lastTime: before.head.now, registrations: {
