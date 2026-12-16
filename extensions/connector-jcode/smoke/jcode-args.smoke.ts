@@ -212,8 +212,12 @@ try {
   throws("refuses exact-session continuation", () => launch({ space: "s", name: "n", continueSession: "old" }), /continuation/);
   throws("refuses tool sharing", () => launch({ space: "s", name: "n", mcpServers: { extra: { command: "x" } } }), /tool-sharing/);
   throws("refuses askPermissions", () => launch({ space: "s", name: "n", askPermissions: true }), /askPermissions is not supported/);
-  throws("refuses modes", () => launch({ space: "s", name: "n", modes: ["plan"] }), /modes are not supported/);
+  throws("refuses modes", () => launch({ space: "s", name: "n", modes: { fast: true } }), /modes are not supported/);
   throws("refuses fixedOptions", () => launch({ space: "s", name: "n", fixedOptions: { mode: ["default"] } }), /fixedOptions are not supported/);
+  check(
+    "launches when askPermissions is false and modes and fixedOptions are empty records",
+    Boolean(launch({ space: "s", name: "n", askPermissions: false, modes: {}, fixedOptions: {} }).command),
+  );
   check(
     "declares no prompts, askPermissions, modes or fixedOptions support",
     jcodeConnector.prompts === undefined &&

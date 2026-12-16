@@ -7,7 +7,7 @@
 import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput } from "@cotal-ai/core";
 import type { Mesh } from "../../src/owner-session/index.js";
 import {
-  call, cell, idle, nativeKindRefusal, nativeRead, nativeUnavailable, runStarts, steerKey, token, turnFor, until,
+  call, cell, idle, nativeRead, nativeUnavailable, runStarts, steerKey, token, turnFor, until,
   type Cell, type CellResult, type RunCtx, type SeatProbe,
 } from "./cells.js";
 
@@ -22,7 +22,6 @@ const k = {
   token: (tag: string) => token(tag),
   key: () => steerKey(),
   unavailable: (...a: Parameters<typeof nativeUnavailable>) => nativeUnavailable(...a),
-  kindRefusal: (...a: Parameters<typeof nativeKindRefusal>) => nativeKindRefusal(...a),
   read: <K extends Parameters<typeof nativeRead>[1]>(p: SeatProbe, kind: K, args: Record<string, unknown> = {}) => nativeRead(p, kind, args),
   turnFor: (p: SeatProbe, text: string, needle: string, ms: number) => turnFor(p, text, needle, ms),
 };

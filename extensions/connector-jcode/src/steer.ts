@@ -13,7 +13,7 @@ export const JCODE_STEER_UNSUPPORTED =
   "Jcode's soft_interrupt has no expected-turn guard, so a steer racing a turn boundary can start a new turn or enter the next one";
 
 /** Truthful unimplemented `steer` dispatcher for a Jcode seat. */
-export function jcodeSteer(): SteerDispatcher<never> {
+export function jcodeSteer(): SteerDispatcher {
   return {
     unsupported: () => JCODE_STEER_UNSUPPORTED,
     steerTarget: () => {

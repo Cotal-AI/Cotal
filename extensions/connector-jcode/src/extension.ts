@@ -114,7 +114,7 @@ export const jcodeConnector: Connector = {
       throw new Error("jcode connector: tool-sharing (connectors.jcode.mcpServers) is not implemented — the connector owns the private MCP configuration that carries cotal_*");
     if (opts.askPermissions)
       throw new Error("jcode connector: askPermissions is not supported — Jcode interactive sessions have no tool approval gate");
-    if (opts.modes && opts.modes.length > 0)
+    if (opts.modes && Object.keys(opts.modes).length > 0)
       throw new Error("jcode connector: modes are not supported — Jcode interactive sessions have no permission or agent mode");
     if (opts.fixedOptions && Object.keys(opts.fixedOptions).length > 0)
       throw new Error("jcode connector: fixedOptions are not supported — Jcode interactive sessions expose no session options");
