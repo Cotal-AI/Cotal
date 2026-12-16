@@ -24,17 +24,20 @@ export const mcpWrite = {
 export function mcpRecords(value: unknown) {
   return array(object(value).data).map(raw => {
     const entry = object(raw);
-    return { name: identity(entry.name), status: object(entry.status).status, title: entry.title };
+    const integration = typeof entry.integrationID === "string" && /^mcp_[a-f0-9]{16}$/.test(entry.integrationID) ? entry.integrationID : undefined;
+    return { name: identity(entry.name), status: object(entry.status).status, title: entry.title, integration };
   });
 }
 
-export function mcpOffers(status: unknown): NativeActionOffer[] {
+export function mcpOffers(status: unknown, oauth: boolean): NativeActionOffer[] {
   const remove = { action: "mcp-remove", availability: "enabled" } as const;
+  const reconnect = { action: "mcp-reconnect", availability: "enabled" } as const;
+  const disable = { action: "mcp-disable", availability: "enabled" } as const;
   switch (status) {
     case "disabled": return [{ action: "mcp-enable", availability: "enabled" }, remove];
-    case "connected": case "failed": case "disconnected": case "needs-auth": case "needs_auth":
-      return [{ action: "mcp-disable", availability: "enabled" }, { action: "mcp-reconnect", availability: "enabled" }, remove];
-    case "pending": case "connecting": return [{ action: "mcp-disable", availability: "enabled" }, remove];
+    case "needs-auth": case "needs_auth": return [...(oauth ? [{ action: "mcp-sign-in", availability: "enabled" } as const] : []), disable, reconnect, remove];
+    case "connected": case "failed": case "disconnected": return [disable, reconnect, remove];
+    case "pending": case "connecting": return [disable, remove];
     default: return [];
   }
 }

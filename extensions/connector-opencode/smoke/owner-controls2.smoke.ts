@@ -1,7 +1,8 @@
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { NativeRefused } from "@cotal-ai/connector-core";
+import { NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { opencodeNative2 } from "../src/native2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 const { check, finish } = createSuite();
 const sessionID = "ses_owned";
@@ -64,4 +65,55 @@ writeFailure = new Error("lost native reply");
 check("a lost native reply leaves the action unknown and is not retried",
   await act(rename, settle).then(() => false, (err: unknown) => err === writeFailure) && applied === 5 && writes.length === 7);
 
+const integration = "mcp_0123456789abcdef";
+const oauthPath = `/api/integration/${integration}/connect/oauth`;
+const signInUrl = "https://identity.example/authorize?state=synthetic";
+let starts = 0;
+let oauthUrl = signInUrl;
+let cancels = 0;
+function oauthFixture(profileOwned: boolean, controller: AbortController) {
+  return opencodeNative2({
+    version: "2.5.1", signal: controller.signal, profileOwned,
+    session: () => sessionID, sessionReady: async () => sessionID, localDirectory: () => location.directory, running: () => false,
+    api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      switch (path.split("?")[0]) {
+        case `/api/session/${sessionID}`: return { data: { id: sessionID, location } } as T;
+        case "/api/mcp": return { location, data: [{ name: "oauth-peer", integrationID: integration, status: { status: "needs_auth" } }] } as T;
+        case `/api/integration/${integration}`:
+          return { data: { id: integration, metadata: { source: "mcp" }, methods: [{ id: integration, type: "oauth" }] } } as T;
+        case oauthPath:
+          if (init?.method !== "POST" || JSON.parse(String(init.body)).methodID !== integration) throw new Error("Unexpected OAuth hand-off");
+          starts++;
+          return { data: { attemptID: "con_fixture", url: oauthUrl, mode: "auto", time: { expires: Date.now() + 10_000 } } } as T;
+        case `${oauthPath}/con_fixture`:
+          if (init?.method === "DELETE") { cancels++; return undefined as T; }
+          return { data: { status: "complete" } } as T;
+        default: throw new Error("Unexpected OpenCode route");
+      }
+    },
+  }).dispatcher;
+}
+const oauthController = new AbortController();
+try {
+  const owned = oauthFixture(true, oauthController);
+  const shared = oauthFixture(false, oauthController);
+  const ownedView = await owned.read({ kind: "mcp", limit: 1 });
+  const sharedView = await shared.read({ kind: "mcp", limit: 1 });
+  const request = { ...toggle, resourceId: ownedView.items[0]!.id, action: "mcp-sign-in" } as const;
+  check("OAuth sign-in is offered only for the local profile and rows keep integration IDs private",
+    ownedView.items[0]?.actions.some(offer => offer.action === request.action) && !JSON.stringify(ownedView).includes(integration) &&
+    !shared.actions?.has(request.action) && !sharedView.items[0]?.actions.some(offer => offer.action === request.action) &&
+    await shared.act!(request, () => {}).then(() => false, (error: unknown) => error instanceof NativeRefused && error.code === "unimplemented"));
+  let settleOAuth!: (outcome: NativeSettlement) => void;
+  const outcome = new Promise<NativeSettlement>(resolve => { settleOAuth = resolve; });
+  const handover = await owned.act!(request, settleOAuth);
+  check("OAuth hands the owner a bounded HTTPS link and waits for the native result",
+    handover.status === "authorizing" && handover.url === signInUrl && handover.expiresAt > Date.now() && starts === 1);
+  check("the native attempt completes the original action", (await Promise.race([outcome, delay(2500, undefined, { ref: true })]))?.status === "applied");
+  oauthUrl = "http://identity.example/authorize";
+  check("an unsafe native link is withheld and cancellation does not claim a known outcome",
+    await owned.act!({ ...request, key: "unsafe-oauth" }, () => {}).then(() => false, (err: unknown) => !(err instanceof NativeRefused)) && cancels === 1);
+} finally {
+  oauthController.abort();
+}
 finish();
