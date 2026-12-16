@@ -17,7 +17,7 @@ export type DecisionCut = { snapshot: RegistrationSnapshot; writer: Standing; ch
   key: string; attempt: string };
 /** `no-channel` is a valid channel name that has no channel; its policy object is still taggable (SPEC 15.2). */
 type Visibility = "visible" | "no-channel" | "absent" | "unknown";
-type Projection = { visibility: "visible" | "no-channel"; ceiling: string } | { visibility: "absent" | "unknown" };
+type Projection = { visibility: "visible" | "no-channel"; ceiling: string } | { visibility: "absent" } | { visibility: "unknown" };
 
 /** STAND-IN producers attest facts at the supplied ordered head, under the bound initiating writer. */
 export interface ChannelTagDecisionEvidence {
