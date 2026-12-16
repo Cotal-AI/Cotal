@@ -332,7 +332,7 @@ Codex keeps them in the OS keyring by default, under the server's name and URL a
 So a managed agent launches Codex with `mcp_oauth_credentials_store="file"` as a launch override, and Codex writes the token to `.credentials.json` in the agent's private Codex home, readable by its owner only. Your own Codex config is never changed.
 A sign-in lasts one agent lifecycle. A later agent of the same name finds no token, because the agent removes a token another lifecycle left before Codex starts, and removes its own when it exits cleanly. Sign in again after a respawn.
 Tokens you saved in the keyring for your own Codex are not copied. Sign in to each server through the agent once.
-If the agent cannot remove a token left by another lifecycle, it still starts, but offers no sign-in.
+If the agent cannot remove a token left by another lifecycle, it refuses to start, and its error names the file. Codex never starts while another lifecycle's token is present.
 If Codex reports another store, for example after a launch option sets one, no server offers sign-in, and a sign-in asked from an earlier view is refused before Codex is asked.
 It sends `mcpServer/oauth/login` for that server and the agent's thread, as `codex mcp login` does, and answers `authorizing` with Codex's sign-in link.
 The link expires after 300 seconds, which is how long the agent asks Codex to wait.

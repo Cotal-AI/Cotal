@@ -150,7 +150,8 @@ export async function runCodexHost(): Promise<void> {
   const def = process.env.COTAL_AGENT_FILE?.trim() ? loadAgentFile(process.env.COTAL_AGENT_FILE.trim()) : undefined;
   const persona = def?.persona || undefined;
   const codexHome = prepareCodexHome(config.space, config.name);
-  // Before Codex starts: MCP sign-in tokens of another lifecycle of this name go (mcp-credentials.ts).
+  // Before Codex starts: MCP sign-in tokens of another lifecycle of this name go, or the seat does
+  // not start (mcp-credentials.ts).
   const mcpSignIn = claimMcpCredentials(codexHome, config.lifecycleUid, out.log);
   const checkpoint = codexSessionCheckpoint(codexHome, config.lifecycleUid);
   const exactTarget = codexSessionTarget(process.env);

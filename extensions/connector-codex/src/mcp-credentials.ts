@@ -6,7 +6,8 @@
  * The seat home is keyed by space and name only (`namedSeatHomeDir`), so a later seat of the same
  * name opens it too. A marker beside the tokens names the lifecycle that may use them: at start, a
  * marker that is missing, unreadable or names another lifecycle has the tokens deleted before
- * Codex starts, and the host's clean exit deletes them as well.
+ * Codex starts, or the seat refuses to start when they cannot be deleted. The host's clean exit
+ * deletes them as well.
  */
 import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -40,23 +41,29 @@ export function dropMcpCredentials(codexHome: string): boolean {
   }
 }
 
+/** Remove a token this lifecycle may not use, or refuse to start: Codex runs with the file store,
+ *  so it would load any token left in the seat home. */
+function removeForeign(codexHome: string): void {
+  if (!dropMcpCredentials(codexHome))
+    throw new Error(`cannot remove ${join(codexHome, MCP_CREDENTIALS_FILE)} left by another seat; refusing to start Codex`);
+}
+
 /** Run before Codex starts: keep the tokens only for the lifecycle the marker names, then mark
- *  this lifecycle. Answers whether the seat may offer MCP sign-in: false when the tokens of another
- *  lifecycle could not be removed, or there is no lifecycle to bind them to. */
+ *  this lifecycle. Throws, so the seat does not start, when a token this lifecycle may not use
+ *  cannot be removed. Answers whether the seat may offer MCP sign-in: false when there is no
+ *  lifecycle to bind tokens to, or the marker could not be written after the old token was gone. */
 export function claimMcpCredentials(codexHome: string, lifecycleUid: string | undefined, log: (m: string) => void): boolean {
   const marker = join(codexHome, MCP_CREDENTIALS_MARKER);
   if (!lifecycleUid) {
-    dropMcpCredentials(codexHome);
+    removeForeign(codexHome);
     return false;
   }
-  if (markedLifecycle(marker) !== lifecycleUid && !dropMcpCredentials(codexHome)) {
-    log("could not remove MCP sign-ins left by another seat; MCP sign-in is off for this seat");
-    return false;
-  }
+  if (markedLifecycle(marker) !== lifecycleUid) removeForeign(codexHome);
   try {
     writeSecretFileAtomic(marker, `${lifecycleUid}\n`);
     return true;
   } catch (e) {
+    // No token is left, so the seat may start; it starts no sign-in it could not bind to itself.
     log(`could not mark the MCP sign-in owner: ${(e as Error).message}; MCP sign-in is off for this seat`);
     return false;
   }

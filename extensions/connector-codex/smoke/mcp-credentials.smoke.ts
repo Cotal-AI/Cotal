@@ -4,8 +4,8 @@
  *
  * Covered: a second lifecycle of the same seat home finds no token; a missing marker and a corrupt
  * marker each delete the token; the same lifecycle restarting keeps it; a launch with no lifecycle
- * keeps none and offers no sign-in; a token file that cannot be removed leaves the seat starting
- * with sign-in off; the marker is 0600 and written in place of a symlink, never through it; the
+ * keeps none and offers no sign-in; a foreign or unmarked token that cannot be removed refuses the
+ * start with the file named, with and without a lifecycle; the marker is 0600 and written in place of a symlink, never through it; the
  * clean-exit drop removes the token; the launch override names the file store.
  *
  * Run: tsx extensions/connector-codex/smoke/mcp-credentials.smoke.ts
@@ -60,14 +60,24 @@ try {
     token(h);
     check("a launch with no lifecycle keeps no token and offers no sign-in", !claimMcpCredentials(h, undefined, log) && !hasToken(h));
   }
+  // A folder in the token file's place: a plain remove cannot take it.
+  const stuck = (n: string) => { const h = home(n); mkdirSync(join(h, MCP_CREDENTIALS_FILE)); writeFileSync(join(h, MCP_CREDENTIALS_FILE, "x"), "y"); return h; };
+  const refusal = (f: () => unknown): string | undefined => { try { f(); return undefined; } catch (e) { return (e as Error).message; } };
   {
-    const h = home("stuck");
-    // A folder in the token file's place: a plain remove cannot take it.
-    mkdirSync(join(h, MCP_CREDENTIALS_FILE));
-    writeFileSync(join(h, MCP_CREDENTIALS_FILE, "x"), "y");
-    const before = logs.length;
-    const on = claimMcpCredentials(h, B, log);
-    check("a token store that cannot be removed: the seat still starts, sign-in off, with a plain log line", !on && logs.length > before, logs.slice(before));
+    const h = stuck("stuck");
+    const why = refusal(() => claimMcpCredentials(h, B, log));
+    check("an unremovable token of another lifecycle refuses the start, naming the file",
+      why === `cannot remove ${join(h, MCP_CREDENTIALS_FILE)} left by another seat; refusing to start Codex` && !existsSync(join(h, MCP_CREDENTIALS_MARKER)), why);
+  }
+  {
+    const h = stuck("stuck-nolifecycle");
+    const why = refusal(() => claimMcpCredentials(h, undefined, log));
+    check("with no lifecycle, an unremovable token refuses the start too", why?.endsWith("left by another seat; refusing to start Codex") === true, why);
+  }
+  {
+    const h = stuck("stuck-own");
+    writeFileSync(join(h, MCP_CREDENTIALS_MARKER), `${A}\n`, { mode: 0o600 });
+    check("the own lifecycle's token is not removed, so nothing refuses", refusal(() => claimMcpCredentials(h, A, log)) === undefined);
   }
   {
     const h = home("exit");
