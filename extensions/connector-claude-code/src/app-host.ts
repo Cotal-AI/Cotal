@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
@@ -106,11 +106,14 @@ interface Watch {
   stopped: boolean;
 }
 
-/** The native tools a signed-in conversation's own grant can use. The manager that serves each
- *  call still decides it from that grant. */
-function grantedTools(grant: ConversationGrant): ReadonlySet<string> {
+/** Registration is shared across the Code server. Each connection still gets its own subset. */
+export const CODE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([...NATIVE_GATEWAY_TOOLS, ...GATEWAY_ENDPOINT_TOOLS]);
+
+/** An endpoint decides each call from the signed-in conversation's own caller grants. */
+function grantedTools(grant: ConversationGrant, signedIn: boolean): ReadonlySet<string> {
   return new Set([
     ...GATEWAY_TOOLS,
+    ...(signedIn ? GATEWAY_ENDPOINT_TOOLS : []),
     "cotal_reconnect",
     ...(grant.scope.includes("spawn") ? ["cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn"] : []),
     ...(grant.scope.includes("run") ? ["cotal_run", "cotal_turn_participate", "cotal_yield"] : []),
@@ -341,7 +344,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       hooks?.adoptTranscript(binding!.path, "resume");
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
-      const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
+      const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant, !!binding && !!config.userAuth) } : {}) };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);

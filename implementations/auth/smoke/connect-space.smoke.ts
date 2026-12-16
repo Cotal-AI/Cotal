@@ -39,6 +39,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const { authDir, assertUserAuthInfo, saveSpaceAuth, setCurrent, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
   const { saveIdpSession } = await import("../src/login.js");
+  const { fixtureCluster, registerFixture, runRegistryFixture } = await import("../../registry/smoke/_fixture.js");
   const { pickFreePort } = await import("./_free-port.js");
   const { EMPTY, startApprovalAuthority } = await import("./_approval-authority.js");
   type Child = import("node:child_process").ChildProcess;
@@ -269,6 +270,26 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     authority.decide(explicitAsk!.requestId, { approve: EMPTY });
     const live = await g.connect({ name: "ada", context: session, space: explicitSpace });
     check("approval of the explicit request connects that space", !live.error && live.id && record(session, explicitSpace)?.state === "ready", live.text);
+
+    const endpointTools = ["cotal_endpoints", "cotal_describe", "cotal_invoke"];
+    const orientation = await g.call("cotal_orientation", { connection_id: live.id });
+    check("the signed-in Code connection offers all three service tools without an extra approval",
+      !orientation.error && endpointTools.every((tool) => orientation.text.includes(tool)) && authority.counts.issues === 2);
+    const mesh = { auth: explicitAuth, space: explicitSpace, servers: explicitServers };
+    const { grant } = await registerFixture(mesh, "private.example", fixtureCluster("ai.example.private", ["read"]));
+    const registry = await runRegistryFixture(mesh);
+    try {
+      const connection = { connection_id: live.id };
+      const listed = await g.call("cotal_endpoints", connection);
+      check("the signed-in session sees the registry and not the ungranted service",
+        !listed.error && listed.text.includes('"endpoint": "registry"') && !listed.text.includes("private.example"), listed.text);
+      const described = await g.call("cotal_describe", { ...connection, endpoint: "registry" });
+      check("the session can read the registry contract", !described.error && described.text.includes('"command": "endpoints"'), described.text);
+      const denied = await g.call("cotal_invoke", { ...connection, endpoint: "private.example", instance: grant.instanceId, command: "read", timeoutMs: 3000 });
+      check("the session cannot call the ungranted service", denied.error && denied.text.includes("permission-denied"), denied.text);
+    } finally {
+      await registry.stop();
+    }
 
     const hijack = await g.call("cotal_connect", { name: "ada", context: session, space: projectSpace });
     check("a live connection is not replaced by another space without disconnect", hijack.error && /already has a connection/.test(hijack.text) &&
