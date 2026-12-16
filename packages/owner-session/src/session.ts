@@ -385,9 +385,9 @@ export class OwnerSession {
 
   /** The one read of the seat's own reason for an item the list ended (`detail: "pending"`). It is
    *  bounded by the session's read deadline, made once for the item and never repeated: a failure, a
-   *  deadline, an answer from a process that is no longer the agent's or one that is not well formed all
-   *  end it as `unavailable`, and an answer after that changes nothing. It never changes the item's id,
-   *  kind, code or outcome. */
+   *  deadline, an answer from a process that has stopped being the agent's or one that is not well
+   *  formed all end it as `unavailable`, and an answer after that changes nothing. It never changes the
+   *  item's id, kind, code or outcome. */
   private async readReason(id: string): Promise<void> {
     let seen: CommandState | undefined;
     try {
