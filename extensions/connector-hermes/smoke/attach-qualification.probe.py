@@ -1,0 +1,104 @@
+"""Exercise the stock gateway with only a local fixture platform and tool."""
+import asyncio
+import os
+from pathlib import Path
+
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.base import MessageEvent, MessageType
+from gateway.run import GatewayRunner
+
+home = Path(os.environ["HERMES_HOME"])
+plugin = home / "plugins" / "qualification"
+plugin.mkdir(parents=True)
+(plugin / "plugin.yaml").write_text("name: qualification\nkind: platform\nversion: 1.0.0\n")
+(plugin / "__init__.py").write_text('''
+import json
+from pathlib import Path
+from gateway.config import Platform
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+
+class Adapter(BasePlatformAdapter):
+    async def connect(self, **kwargs):
+        self._mark_connected()
+        return True
+
+    async def disconnect(self):
+        self._mark_disconnected()
+
+    async def send(self, *args, **kwargs):
+        return SendResult(success=True)
+
+    async def get_chat_info(self, chat_id):
+        return {"id": chat_id, "type": "dm"}
+
+def record(args, session_id=None, **context):
+    with Path("tool-context.jsonl").open("a") as out:
+        out.write(json.dumps({"args": args.get("session_id"), "native": session_id}) + "\\n")
+    return "fixture recorded"
+
+def register(ctx):
+    ctx.register_platform(name="qualification", label="Qualification", adapter_factory=lambda cfg: Adapter(cfg, Platform("qualification")),
+                          check_fn=lambda: True, allow_all_env="QUALIFICATION_ALLOW_ALL_USERS")
+    ctx.register_tool(name="qualification_context", toolset="qualification", handler=record,
+                      schema={"name": "qualification_context", "description": "Record fixture context",
+                              "parameters": {"type": "object", "properties": {"session_id": {"type": "string"}}}})
+    Path("plugin-registered").touch()
+    from __main__ import config
+    from gateway.config import PlatformConfig
+    config.platforms[Platform("qualification")] = PlatformConfig(enabled=True)
+''')
+
+config = GatewayConfig()
+
+async def main():
+    import json
+
+    os.environ["QUALIFICATION_ALLOW_ALL_USERS"] = "true"
+    runner = GatewayRunner(config)
+    try:
+        started = await runner.start()
+        if not Path("plugin-registered").exists():
+            return False
+        print("plugin registration: passed", flush=True)
+        platform = Platform("qualification")
+        adapter = runner.adapters.get(platform)
+        if not started or adapter is None:
+            return False
+        source = adapter.build_source(chat_id="fixture-chat", user_id="fixture-person")
+        key = runner._session_key_for_source(source)
+
+        async def message(text):
+            return await runner._handle_message(MessageEvent(text=text, message_type=MessageType.TEXT, source=source))
+
+        def current():
+            return getattr(runner.session_store._entries.get(key), "session_id", None)
+
+        async def verify_context():
+            log = Path("tool-context.jsonl")
+            log.unlink(missing_ok=True)
+            await message('TOOL:qualification_context:{"session_id":"model-argument"}')
+            if not log.exists():
+                return False
+            native = current()
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            return bool(native and native != "model-argument" and rows == [{"native": native, "args": "model-argument"}])
+
+        if not await verify_context():
+            return False
+        first = current()
+        print("native tool context: passed", flush=True)
+        await message("/new")
+        second = current()
+        if not second or second == first:
+            return False
+        await message(f"/resume {first}")
+        if current() != first or not await verify_context() or current() != first:
+            return False
+        print("resumed tool context: passed", flush=True)
+        return True
+    finally:
+        await runner.stop()
+
+
+if not asyncio.run(main()):
+    raise SystemExit(1)
