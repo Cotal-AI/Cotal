@@ -437,6 +437,10 @@ importers:
         version: 6.2.3
 
   extensions/connector-hermes:
+    dependencies:
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*
@@ -453,9 +457,6 @@ importers:
       tsx:
         specifier: ^4.22.4
         version: 4.22.4
-      yaml:
-        specifier: ^2.9.0
-        version: 2.9.0
       zod:
         specifier: ^4.4.3
         version: 4.4.3
