@@ -8,6 +8,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
+import type { CommandDispatcher } from "./agent-commands.js";
 import { MeshAgent } from "./agent.js";
 import { configFromEnv, eventPlaneArmed, type AgentConfig } from "./config.js";
 import { JsonlFileSource } from "./durable-source.js";
@@ -59,6 +60,9 @@ export interface CodexPersonalHostOptions {
   pluginRelease?: string;
   /** The harness, as its connector name and as people call it. Defaults to Codex. */
   harness?: { connector: string; label: string };
+  /** The harness commands and native controls a connection's `agent` endpoint serves for `thread`,
+   *  built once per connection. Absent, or answering undefined, the endpoint serves none. */
+  commands?: (thread: string, facts: CodexThreadFacts) => CommandDispatcher | undefined;
 }
 
 export interface CodexPersonalHost extends GatewayHost {
@@ -311,7 +315,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       config.connector = connector;
       config.turnRelay = false;
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error(`this mesh requires the conversation's activity, and ${label} keeps no record of this conversation`);
-      agent = new MeshAgent(config, env, { withholdProcessCwd: true });
+      const commands = o.commands?.(thread, facts);
+      agent = new MeshAgent(config, env, { withholdProcessCwd: true, ...(commands ? { commands } : {}) });
       agent.on("error", () => process.stderr.write(`[cotal-${connector}] personal connection error; inspect cotal_connection_status\n`));
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
