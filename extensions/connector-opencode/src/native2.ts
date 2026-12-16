@@ -8,12 +8,15 @@ import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
 import { callNativeWrite, mcpOffers, mcpRecords, mcpWrite, openCodeLocation } from "./native-writes2.js";
 import { signInMcp } from "./mcp-sign-in2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
+import type { CredentialCustodyRefusal } from "./credential-eligibility.js";
 
 interface Deps {
   api: OpenCodeApi;
   version?: string;
   signal: AbortSignal;
   profileOwned: boolean;
+  credentialCustody?: boolean;
+  credentialRefusal?: CredentialCustodyRefusal;
   /** Stable row identity for the same launch across a host plugin reload. */
   header?: Header;
   /** Verified default local directory shared by the root session and its native events. */
@@ -46,6 +49,14 @@ const TASK_JOBS = {
 type TaskJobKind = keyof typeof TASK_JOBS;
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const PRIVATE_STORE_REQUIRED = "needs a private credential store, which this placement does not provide";
+const CREDENTIAL_LOCK_REASONS: Record<CredentialCustodyRefusal, string> = {
+  owner: PRIVATE_STORE_REQUIRED,
+  openCode: "needs OpenCode 2.4.3",
+  platform: "isn't available on this platform",
+  node: "needs Node 22.13 or later",
+  provider: "isn't available for this model provider",
+};
 
 function taskJobPath(sessionID: string, kind: TaskJobKind): string {
   return `${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`;
@@ -53,9 +64,11 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = qualifiedOpenCode2Version(deps.version);
+  const credentialsOwned = deps.profileOwned || (version === "2.4.3" && deps.credentialCustody === true);
+  const credentialRefusal = credentialsOwned ? undefined : deps.credentialRefusal;
   const header = deps.header ?? nativeHeaders();
-  const readers = nativeReaders(deps, header);
-  const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
+  const readers = nativeReaders(deps, header, credentialsOwned, credentialRefusal && CREDENTIAL_LOCK_REASONS[credentialRefusal]);
+  const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || credentialsOwned) : []);
   if (version) {
     kinds.add("history");
     kinds.add("checkpoints");
@@ -72,7 +85,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   const writes = new Set<NativeActionName>(stop?.actions);
   if (version) {
     writes.add("session-rename");
-    if (deps.profileOwned) writes.add("mcp-sign-in");
+    if (credentialsOwned || credentialRefusal) writes.add("mcp-sign-in");
     for (const action of Object.keys(mcpWrite) as (keyof typeof mcpWrite)[]) writes.add(action);
   }
   return {
@@ -81,8 +94,9 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       ...(version && { actions: writes, async act(request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult> {
         if (request.action === "task-stop" && stop) return stop.act(request, settle);
         if (!writes.has(request.action)) throw new NativeRefused("OpenCode does not serve this action.", "unimplemented");
+        if (request.action === "mcp-sign-in" && !credentialsOwned) throw new NativeRefused("OpenCode MCP sign-in is locked.");
         try {
-          const result = await actOnRoot(deps, header, request, (outcome) => { invalidate(); settle(outcome); });
+          const result = await actOnRoot(deps, header, request, credentialsOwned, (outcome) => { invalidate(); settle(outcome); });
           if (result) return result;
         } catch (error) {
           if (error instanceof NativeRefused) throw error;
@@ -137,14 +151,15 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
           (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session))));
       const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
         ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
-      if (sessionChanged || viewChanged || jobChanged) invalidate();
+      const credentialChanged = deps.credentialCustody === true && (ev.type === "credential.updated" || ev.type === "credential.switched");
+      if (sessionChanged || viewChanged || jobChanged || credentialChanged) invalidate();
     },
   };
 }
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean, credentialRefusal: string | undefined): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
     mcp: async (get) => {
       const directory = deps.localDirectory?.();
@@ -153,7 +168,7 @@ function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => P
       const local = location && typeof location === "object" && !Array.isArray(location) ? object(location) : undefined;
       const writable = directory !== undefined && local?.directory === directory && local.workspaceID === undefined &&
         directory === deps.localDirectory?.() && deps.session() !== undefined;
-      return mcpRows(header, value, writable, deps.profileOwned);
+      return mcpRows(header, value, writable, credentialsOwned, credentialRefusal);
     },
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
@@ -206,12 +221,15 @@ function mcpRowKey(name: string, integration: string | undefined) {
   return integration ? JSON.stringify([name, integration]) : name;
 }
 
-function mcpRows(header: Header, value: unknown, writable: boolean, profileOwned: boolean): NativeRows["mcp"][] {
+function mcpRows(header: Header, value: unknown, writable: boolean, credentialsOwned: boolean, credentialRefusal: string | undefined): NativeRows["mcp"][] {
   return mcpRecords(value).map(({ name, status, title, integration }): NativeRows["mcp"] => {
     const row = header("mcp", mcpRowKey(name, integration), safeName(name) ?? "MCP server", "profile");
     const connection = mcpState(status);
     const description = connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
-    return { ...row, actions: writable ? mcpOffers(status, profileOwned && integration !== undefined) : [], origin: "configured", transport: "other", connection, ...(description && { description }) };
+    const offers = writable ? mcpOffers(status, integration !== undefined && (credentialsOwned || credentialRefusal !== undefined)) : [];
+    const actions = credentialRefusal ? offers.map((offer) => offer.action === "mcp-sign-in"
+      ? { action: offer.action, availability: "locked" as const, reason: credentialRefusal } : offer) : offers;
+    return { ...row, actions, origin: "configured", transport: "other", connection, ...(description && { description }) };
   }).sort(byTitle);
 }
 
@@ -303,7 +321,7 @@ async function ownedSession(deps: Deps, get: Get, route: string) {
   return row;
 }
 
-async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult | undefined> {
+async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest, credentialsOwned: boolean, settle: (result: NativeSettlement) => void): Promise<NativeActResult | undefined> {
   const id = deps.session(), directory = deps.localDirectory?.();
   if (!id || !directory || deps.signal.aborted) throw new NativeRefused("The session is not ready.");
   const call = callNativeWrite(deps.api, deps.signal);
@@ -326,7 +344,7 @@ async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest, 
       const target = records.filter(({ name, integration }) => header("mcp", mcpRowKey(name, integration), "MCP server", "profile").id === request.resourceId);
       if (target.length !== 1) throw new NativeRefused("The selected MCP server is no longer listed.", "not-found");
       const { name, status, integration } = target[0]!;
-      if (!mcpOffers(status, deps.profileOwned && integration !== undefined).some(offer => offer.action === request.action))
+      if (!mcpOffers(status, credentialsOwned && integration !== undefined).some(offer => offer.action === request.action))
         throw new NativeRefused("The MCP server no longer offers this action.");
       if (request.action === "mcp-sign-in" && integration) oauth = integration;
       else write = mcpWrite[request.action as keyof typeof mcpWrite](directory, name);

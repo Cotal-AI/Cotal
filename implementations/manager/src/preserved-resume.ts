@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { sameStrings } from "./credential-renewal.js";
+import { attestLaunchOwner } from "./launch-owner-match.js";
 import { launchSpecForRun } from "./launch.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
@@ -845,7 +846,7 @@ export class PreservedResume {
           adopted.role !== entry.role || adopted.parent !== entry.authorityParent)
         throw new Error(`retained user authority for ${entry.identity.owner}.${entry.identity.actor} no longer matches the inventory`);
       return {
-        userAuth: {
+        userAuth: attestLaunchOwner({
           owner: entry.identity.owner,
           actor: entry.identity.actor,
           sentinelCredsPath: entry.identity.sentinelCredential.path,
@@ -861,7 +862,7 @@ export class PreservedResume {
             "--token-file", entry.identity.actorToken.path,
             "--health-file", entry.identity.health.path,
           ],
-        },
+        }, this.remoteAuthority),
       };
     } catch (e) {
       throw new Error(`retained user principal ${entry.identity.owner}.${entry.identity.actor} could not be reused: ${rejectionText(e)}`);

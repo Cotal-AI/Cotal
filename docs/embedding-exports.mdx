@@ -55,8 +55,9 @@ access; the broker and issuer remain responsible for those checks.
 `LaunchMaterial.userAuth`, connector launch options and the manager's provisioning and resume data.
 Import it with `import type`. The sentinel field is a path, not credential content.
 
-The material reader checks its reconstructed value against `Required<UserAuthLaunch>` at build
-time. Runtime field validation and the policy of ignoring unknown input fields are unchanged.
+The material reader requires all four identity fields. A hosted Manager may additionally attest
+that it owns the seat by writing `managerOwnerMatch: true` in the private launch material.
+The reader refuses a non-boolean value for that field.
 
 ## Login confirmation
 

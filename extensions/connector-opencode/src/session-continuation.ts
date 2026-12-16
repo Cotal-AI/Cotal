@@ -16,8 +16,8 @@
  * malformed, or different body creates nothing: a seat that never recorded an id has nothing to
  * continue, and substituting another id would be a different session.
  */
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { rmSync } from "node:fs";
+import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
+import { readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** The shape the manager's `readSessionStatePath` parses (version 1 only). */
@@ -25,6 +25,7 @@ export interface SessionState {
   version: 1;
   sessionId: string;
   status: "running" | "quit";
+  quiesced?: true;
 }
 
 /** Read `COTAL_OPENCODE_SESSION_STATE`; undefined when this launch carries none (no lifecycle uid). */
@@ -34,10 +35,19 @@ export function sessionStatePathFromEnv(env: NodeJS.ProcessEnv = process.env): s
 }
 
 /** Persist the session state atomically (0600, atomic rename). Throws on a failed write. */
-export function persistSessionState(path: string | undefined, sessionId: string, status: SessionState["status"]): void {
+export function persistSessionState(path: string | undefined, sessionId: string, status: SessionState["status"], quiesced = false): void {
   if (!path) return;
   mkSecretDir(dirname(path));
-  writeSecretFileAtomic(path, `${JSON.stringify({ version: 1, sessionId, status } as SessionState)}\n`);
+  writeSecretFileAtomic(path, `${JSON.stringify({ version: 1, sessionId, status, ...(quiesced && { quiesced: true }) } as SessionState)}\n`);
+}
+
+/** A quiesced seat is stopping for a same-lifecycle wake, not retiring its credentials. */
+export function sessionWasQuiesced(path: string | undefined, sessionId: string | undefined): boolean {
+  if (!path || !sessionId) return false;
+  try {
+    const state = JSON.parse(readFileSync(path, "utf8")) as Partial<SessionState>;
+    return state.version === 1 && state.sessionId === sessionId && state.quiesced === true;
+  } catch { return false; }
 }
 
 /** Mint the launch's per-lifecycle session-state path and prepare it:
