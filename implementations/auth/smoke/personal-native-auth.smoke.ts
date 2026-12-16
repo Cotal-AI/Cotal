@@ -36,6 +36,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const { cotalAuthProvider, grantActor, loadCalloutAuth } = await import("@cotal-ai/auth");
   const { saveIdpSession } = await import("../src/login.js");
   const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
+  const promptAcceptance = process.argv.includes("--connected-prompts");
+  const prompts = promptAcceptance ? await import("./_claude-connected-prompts.js") : undefined;
   const { pickFreePort } = await import("./_free-port.js");
   const { EMPTY, startApprovalAuthority } = await import("./_approval-authority.js");
   const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -51,7 +53,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const human = "isolated-human-session";
   const stateDir = userAuthStateDir(root, space);
   const store = workspaceSecretStore(root);
-  const jwks = JSON.stringify({ keys: [generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" })] });
+  const idpKeys = generateKeyPairSync("ed25519");
+  const jwks = JSON.stringify({ keys: [{ ...idpKeys.publicKey.export({ format: "jwk" }), kid: "personal-fixture" }] });
   const idp = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(jwks); });
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
   const idpUrl = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}/auth`;
@@ -62,6 +65,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const authority = await startApprovalAuthority({ home, human });
   const childEnv = { ...process.env, COTAL_HOME: home, NODE_EXTRA_CA_CERTS: authority.caFile };
   let host: ReturnType<typeof createAppHost> | undefined;
+  let promptFeed: Awaited<ReturnType<NonNullable<typeof prompts>["connectedPromptFeed"]>> | undefined;
   let hermes: { close(): Promise<void> } | undefined;
   const notices = new Map<string, import("../../../extensions/connector-claude-code/src/app-host.js").ApprovalNotice>();
   let complete = false;
@@ -86,13 +90,14 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     recordMesh({ space, server: servers, root, mode: "user", policy: { events: "required" }, userAuth: assertUserAuthInfo(prepared.publicAuth), ts: new Date().toISOString() });
     saveIdpSession(home, idpUrl, { token: human, sub: "personal-fixture-human", expiresAt: Math.floor(Date.now() / 1000) + 600 });
     const owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space });
-    grantActor(stateDir, { owner, actor: "cli", scope: ["spawn"], allowSubscribe: [], allowPublish: [`events.${owner}.>`], label: "isolated fixture operator" });
+    const operator = grantActor(stateDir, { owner, actor: "cli", scope: ["spawn"], allowSubscribe: [], allowPublish: [`events.${owner}.>`], label: "isolated fixture operator" });
     authService = spawn(process.execPath, [...process.execArgv, import.meta.filename, "auth-service", "--space", space, "--server", servers,
       "--exchange-public-port", String(publicPort)], { cwd: root, env: childEnv, stdio: "ignore" });
     await until(async () => { try { return (await fetch(`http://127.0.0.1:${publicPort}/health`)).ok; } catch { return false; } }, "isolated real auth service did not become ready");
     check("actual user-auth service and broker are live", authService.exitCode === null && broker.exitCode === null);
     host = createAppHost({ cotal: () => [process.execPath, ...process.execArgv, import.meta.filename], cwd: root, env: childEnv,
       watch: { pollMs: 100, graceMs: 10_000 }, notify: (session, notice) => { notices.set(session, notice); return true; } });
+    if (prompts) promptFeed = await prompts.connectedPromptFeed(host, home);
     await assert.rejects(host.open("local", "unbound", "native-unbound"), /not bound/);
     check("unbound native connect refuses before identity creation", !existsSync(join(home, "app-identities")));
     const paths = new Map<string, string>();
@@ -100,7 +105,9 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       const path = join(home, `${session}.jsonl`);
       paths.set(session, path);
       writeFileSync(path, JSON.stringify({ type: "user", uuid: `before-${session}`, message: { role: "user", content: "PRIVATE_BEFORE_CONNECT" }, timestamp: new Date().toISOString() }) + "\n");
-      await host.nativeEvent({ hook_event_name: "SessionStart", session_id: session, transcript_path: path, source: "startup", cwd: root });
+      const event = { hook_event_name: "SessionStart", session_id: session, transcript_path: path, source: "startup", cwd: root };
+      if (promptFeed) await promptFeed.bind(event);
+      else await host.nativeEvent(event);
     }
     // This machine holds the mesh's authority, so it has no page where a person approves anything.
     await assert.rejects(host.open("local", "personal_a", "native-a"), /no human approval for a new conversation identity, so none was requested/);
@@ -112,8 +119,10 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     endpoints.push(provisioner);
     provisioner.on("error", () => {});
     await provisioner.start();
+    const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
+    const exchange = `http://127.0.0.1:${publicPort}/exchange`;
     authority.addMesh({ space, server: servers, root, owner, selection: true, userAuth: assertUserAuthInfo(prepared.publicAuth),
-      sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,
+      sentinelCreds, exchange,
       local: { stateDir, provisioner, auth, servers } });
     // The connector's ApprovalRequired, by name: this package does not depend on the connector.
     const proposal = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
@@ -191,6 +200,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       frames.every((frame) => !frame.includes("PRIVATE_BEFORE_CONNECT") && !frame.includes("PRIVATE_DURING_APPROVAL")));
     await assert.rejects(a.agent.ep.multicast("SIBLING_MUST_NOT_PUBLISH", { channel: bChannel }));
     check("sibling event publication is denied", frames.every((frame) => !frame.includes("SIBLING_MUST_NOT_PUBLISH")));
+    if (promptFeed) {
+      assert(operator.lifecycleUid);
+      await promptFeed.check({ a, b, owner, uid: operator.lifecycleUid, space, servers, sentinelCreds, idpUrl, exchange,
+        privateKey: idpKeys.privateKey });
+    }
     if (nativeAcceptance) {
       const { runPersonalNativeAcceptance } = await import("./_personal-native-driver.js");
       const evidence = process.argv.includes("--native-evidence") ? process.argv[process.argv.indexOf("--native-evidence") + 1] : undefined;
@@ -222,10 +236,12 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
           left!.markers.every((marker) => !right!.stdout.includes(marker)) && right!.markers.every((marker) => !left!.stdout.includes(marker)));
       } else await runPersonalNativeAcceptance({ ...options, evidence });
     }
-    await host.close("local", a.id);
-    check("disconnect retires only one local identity", !await host.find("local", a.id) && b.agent.connected);
-    const grant = await cotalAuthProvider.actorScope({ dir: stateDir, owner, actor: a.config.userAuth!.actor });
-    check("disconnected actor has no remaining live grant", grant === undefined);
+    if (!promptFeed) {
+      await host.close("local", a.id);
+      check("disconnect retires only one local identity", !await host.find("local", a.id) && b.agent.connected);
+      const grant = await cotalAuthProvider.actorScope({ dir: stateDir, owner, actor: a.config.userAuth!.actor });
+      check("disconnected actor has no remaining live grant", grant === undefined);
+    } else check("the authenticated session end releases only its own connection", !await host.find("local", a.id) && b.agent.connected);
     await host.close("local", b.id);
     check("both personal connections can complete exact cleanup", !await host.find("local", b.id));
     if (process.argv.includes("--hermes-connected")) {
@@ -281,6 +297,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   } finally {
     await hermes?.close().catch(() => {});
     await host?.closeAll().catch(() => {});
+    promptFeed?.close();
     for (const endpoint of endpoints.reverse()) await endpoint.stop().catch(() => {});
     await stopped(authService);
     await stopped(broker);
