@@ -218,7 +218,11 @@ function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting:
     const set = tui[field];
     const value: unknown = set === undefined || set === null ? fallback : set;
     if ((typeof value !== "boolean" && typeof value !== "string") || !choices.includes(value)) return [];
-    const layer = set === undefined || set === null ? undefined : layerOf(origins, `tui.${field}`);
+    const key = `tui.${field}`;
+    // Codex fills in TUI defaults without origins. ConfigRequirementsToml cannot set tui keys
+    // (codex-cli 0.172.0 and 0.173.0, codex-rs/config/src/config_requirements.rs:1221-1277).
+    // A named but unrecognized origin still fails closed.
+    const layer = set === undefined || set === null || !Object.hasOwn(origins ?? {}, key) ? undefined : layerOf(origins, key);
     if (layer === null) return [];
     const writable = userWriteWins(layer);
     const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
