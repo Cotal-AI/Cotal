@@ -74,6 +74,7 @@ cannot show it, with the reason).
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
 29. Replaying a `steer` with the same key returns the same id and current state with no second delivery.
 30. After an image turn, a text turn's reply does not claim an image, and the provider's request shows a text-only last message over a history that still holds the image. Scripted provider only; a seat that does not send its history back reports no evidence.
+31. Interactive Claude Code restores a conversation point on its own seat. After two fixture turns the owner previews the point before the second prompt. An unknown preview key, a restore while a turn runs, and the spent preview after the restore are refused. The restore applies, and the next request the scripted provider receives lacks the second prompt and its reply and still carries the first. If Claude Code does not rewind, the cell fails and says so.
 
 OpenCode uses the same native cell numbers:
 

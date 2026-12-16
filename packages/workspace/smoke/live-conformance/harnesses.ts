@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
 import { claudeInteractiveCompactProof, claudeInteractiveModelChoicesProof, claudeInteractiveNativeProof, claudeInteractiveRenameProof } from "./claude-interactive-native.js";
+import { claudeLiveRestoreProof } from "./claude-live-restore.js";
 import { claudeReloadProof } from "./claude-reload-proof.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
@@ -389,6 +390,7 @@ export function claude(provider: MockProvider | undefined): Harness {
     nativeCells: {
       16: ["Claude interactive native reads", claudeInteractiveNativeProof], 21: ["Claude interactive Compact", claudeInteractiveCompactProof],
       22: ["Claude interactive model choices", claudeInteractiveModelChoicesProof], 24: ["Claude interactive rename", claudeInteractiveRenameProof],
+      31: ["native checkpoint restore", claudeLiveRestoreProof],
     },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) return { env: {} };
