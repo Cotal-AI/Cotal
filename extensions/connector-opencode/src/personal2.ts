@@ -19,6 +19,7 @@ import {
 import type { OpenCode2MessagePage } from "./agui-source2.js";
 import type { OpenCode2Context, OpenCode2SessionCalls, OpenCode2ToolContext } from "./opencode2-types.js";
 import { startOpenCodePersonalEvents, sessionEnd } from "./personal-events2.js";
+import { connectedOpenCodeNative, type ConnectedOpenCode } from "./native-connected2.js";
 
 /** Every notice is marked as Cotal's, so the chat never reads it as the person's. */
 export const NOTICE = "[Cotal notice: automated, not written by the person]";
@@ -71,6 +72,8 @@ function cliCommand(dir: string): () => string[] {
 
 interface PersonalDeps {
   session: OpenCode2SessionCalls;
+  /** The plugin context calls the chat's native controls make. Without them the chat serves none. */
+  native?: ConnectedOpenCode;
   cotal: () => readonly string[];
   env: NodeJS.ProcessEnv;
   /** The release `cotal setup` wrote beside this plugin; the CLI refuses a plugin of another. */
@@ -113,6 +116,13 @@ export function createOpenCodePersonalHost(d: PersonalDeps): CodexPersonalHost {
     transcriptEnd: (session) => sessionEnd(contextPage(d.session, session)),
     events: (agent, config, env, session, _transcript, start) => startOpenCodePersonalEvents(agent, config, env, session, contextPage(d.session, session), start),
     notify: (session, notice) => void offer(session, approvalNotice(notice)),
+    // The connection's native controls: what the person's OpenCode answers through the plugin context.
+    ...(d.native ? { commands: (session: string, facts: { cwd: string }) => ({
+      targets: new Set<never>(),
+      list: async () => [],
+      dispatch: async () => { throw new Error("a connected OpenCode chat runs no commands from Cotal"); },
+      native: connectedOpenCodeNative(d.native!, session, facts.cwd),
+    }) } : {}),
   });
 }
 
@@ -138,7 +148,7 @@ type PersonalContext = OpenCode2Context & { session: OpenCode2Context["session"]
 
 /** The host and its tools, built from the first context. Every location's context registers the
  *  same tools, and the host outlives a location: OpenCode sets a plugin up once per location. */
-export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[]; pluginRelease?: string }) {
+export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[]; pluginRelease?: string; native?: ConnectedOpenCode }) {
   const here = dirname(fileURLToPath(import.meta.url));
   const pluginRelease = deps.pluginRelease ?? releaseBeside(here);
   const host = createOpenCodePersonalHost({ ...deps, session: ctx.session, cotal: deps.cotal ?? cliCommand(here), ...(pluginRelease === undefined ? {} : { pluginRelease }) });
@@ -162,7 +172,7 @@ export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.Process
 }
 
 /** Register the personal tools on `ctx` alone and return the teardown that disconnects every session. */
-export async function setupPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[]; pluginRelease?: string }): Promise<() => Promise<void>> {
+export async function setupPersonal(ctx: PersonalContext, deps: { env: NodeJS.ProcessEnv; cotal?: () => readonly string[]; pluginRelease?: string; native?: ConnectedOpenCode }): Promise<() => Promise<void>> {
   const personal = createPersonal(ctx, deps);
   await personal.register(ctx);
   return personal.stop;
