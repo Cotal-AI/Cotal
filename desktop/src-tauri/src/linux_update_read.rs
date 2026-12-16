@@ -364,4 +364,60 @@ mod tests {
         seed_legacy_success(&state, "0.207.0");
         assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
     }
+
+    // Design tests: an ambiguous or unorderable latest run is unknown. No install is offered, nothing current or ready is
+    // invented, and the separately proven install stays as it is. They assert only what the projection must not claim,
+    // since no word for an unknown latest run is approved. A misleading legacy 'available' is seeded so that a reader
+    // that falls back to it offers an install, as the C4 control does where the latest run is known.
+
+    /// The legacy files as if a check had found 0.208.0 on top of B's install.
+    fn seed_legacy_available(state: &State) {
+        put(state, "receipt.json", &legacy(WINDOW, "0.208.0", "installing", Some("available")));
+        put(state, "applied.json", &legacy("0.205.0", WINDOW, "installed", None));
+    }
+
+    fn proven_b(state: &State) {
+        put(state, &format!("runs/{B}.json"), &installed_run(B, 1000, "0.205.0", WINDOW));
+        put(state, "last-install.json", &pointer(B));
+        put(state, "last-installed.json", &pointer(B));
+    }
+
+    fn assert_unknown_latest(state: &State) {
+        let (phase, version, _, offer, proven) = seen(state);
+        assert_eq!((matches!(phase, "ready" | "current" | "available"), version, offer, proven), (false, None, None, installed("0.205.0", WINDOW)),
+            "phase {phase} claims a latest run the record cannot order");
+    }
+
+    #[test]
+    fn design_two_latest_checks_started_at_the_same_time_are_unknown() {
+        // The two checks disagree and share one start. The run naming 0.208.0 sorts last by name, so a reader that
+        // breaks the tie by file name picks it and offers an install.
+        let state = state();
+        proven_b(&state);
+        put(&state, &format!("runs/{C}.json"), &run(C, "check", 3000, "check", "none", None, "no", WINDOW, WINDOW, None));
+        put(&state, &format!("runs/{R}.json"), &newer_check(R, 3000, WINDOW, "0.208.0"));
+        seed_legacy_available(&state);
+        assert_unknown_latest(&state);
+    }
+
+    #[test]
+    fn design_two_latest_checks_started_at_the_same_time_are_unknown_whichever_name_sorts_last() {
+        let state = state();
+        proven_b(&state);
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 3000, WINDOW, "0.208.0"));
+        put(&state, &format!("runs/{R}.json"), &run(R, "check", 3000, "check", "none", None, "no", WINDOW, WINDOW, None));
+        seed_legacy_available(&state);
+        assert_unknown_latest(&state);
+    }
+
+    #[test]
+    fn design_an_unreadable_run_beside_an_older_newer_available_check_makes_the_latest_unknown() {
+        // No pointer names the unreadable run, so its start is unknown and it may be the newest.
+        let state = state();
+        proven_b(&state);
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 2000, WINDOW, "0.208.0"));
+        put(&state, &format!("runs/{R}.json"), "{");
+        seed_legacy_available(&state);
+        assert_unknown_latest(&state);
+    }
 }
