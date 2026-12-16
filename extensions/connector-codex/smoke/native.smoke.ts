@@ -5,7 +5,7 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: mcp and sessions are writable. The measured build adds read-only conversation points;
+ * Covered: mcp, extensions and sessions are writable. The measured build adds read-only conversation points;
  * otherwise `checkpoints` is unimplemented. Rules are never served. Pages use the wire row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
@@ -34,7 +34,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, as the agent endpoint runs it.
 import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS, NATIVE_WRITE_METHODS } from "../src/app-server.js";
-import { codexNative, CODEX_NATIVE_KINDS, type NativeHost } from "../src/native.js";
+import { codexNative, CODEX_NATIVE_KINDS, type NativeHost, type NativeWriteMethod, type NativeWriteParams } from "../src/native.js";
 
 const { check, finish } = createSuite();
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/native-0.172.json", import.meta.url), "utf8")) as Record<string, unknown>;
@@ -55,13 +55,16 @@ class FakeHost extends EventEmitter implements NativeHost {
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
   /** How `thread/archive`, `thread/unarchive` and `mcpServer/oauth/login` answer. */
   writeAnswer: "ok" | "rpc-error" | "lost" = "ok";
+  /** The state `skills/config/write` reports, when it reports another than asked. */
+  skillAnswer: boolean | undefined;
   /** What `mcpServer/oauth/login` answers when it answers. */
   loginAnswer: unknown = { authorizationUrl: "https://auth.example.test/authorize?client_id=c&state=s", loginId: "login-1" };
   constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
-  async nativeWrite(method: "thread/archive" | "thread/unarchive" | "mcpServer/oauth/login", params: { threadId: string; name?: string; timeoutSecs?: number }): Promise<unknown> {
-    this.calls.push({ method, params });
+  async nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown> {
+    this.calls.push({ method, params: params as Record<string, unknown> });
     if (this.writeAnswer === "rpc-error") throw new AppServerRpcError(-32600, "no rollout found for thread id private-detail");
     if (this.writeAnswer === "lost") throw new Error(`${method} timed out after 10000ms`);
+    if (method === "skills/config/write") return { effectiveEnabled: this.skillAnswer ?? params.enabled };
     return method === "mcpServer/oauth/login" ? structuredClone(this.loginAnswer) : {};
   }
   async nameThread(threadId: string, name: string): Promise<void> {
@@ -114,8 +117,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the nine kinds Codex reads, in schema order, mcp and sessions writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" }))),
+  check("the catalog lists the nine kinds Codex reads, in schema order, mcp, extensions and sessions writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" || kind === "extensions" }))),
     cat.ok ? cat.data : cat);
   check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
   for (const kind of ["checkpoints", "rules"]) {
@@ -178,13 +181,16 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks", "settings"] as const) {
     const out = await page(lane, kind);
     const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
-    // The seat's own session offers a rename and the archived one an unarchive; no other kind offers anything.
+    // The seat's own session offers a rename and the archived one an unarchive, each enabled skill a
+    // disable; no other row offers anything.
     const offered = out.items.filter((r) => r.actions.length > 0);
     const offersOk = kind === "sessions"
       ? offered.length === 2 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }])
         && (offered[1] as { state?: string }).state === "archived" && JSON.stringify(offered[1]!.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
-      : offered.length === 0;
-    check(`${kind}: the page passes the row schema, sessions offer only a rename of the seat's own and an unarchive of the archived one, and nothing private leaks`,
+      : kind === "extensions"
+        ? offered.length > 0 && offered.every((r) => (r as { category?: string }).category === "skill" && JSON.stringify(r.actions) === JSON.stringify([{ action: "extension-disable", availability: "enabled" }]))
+        : offered.length === 0;
+    check(`${kind}: the page passes the row schema, only sessions and skills offer actions, and nothing private leaks`,
       valid(out) && defects.length === 0 && offersOk && leaks(out).length === 0, { defects, leaks: leaks(out), offered });
   }
 }
@@ -310,6 +316,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("extensions: Codex's system skills are builtin skills, enabled, profile scope",
     skills.length === 6 && skills.every((s) => s.origin === "builtin" && s.enabled === true && s.scope === "profile"), skills.map((s) => s.title));
   check("extensions: no skill or plugin path reaches the row", leaks(out).length === 0, leaks(out));
+  check("extensions: a plugin offers no switch", plugin?.actions.length === 0, plugin);
   const lane = laneFor(host);
   host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
   const healthy = await page(lane, "extensions");
@@ -692,6 +699,58 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   }
 }
 
+// ---- extension-enable and extension-disable of a skill --------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-skill-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-skill-${++n}`; })();
+  const ON = `${CWD}/.agents/skills/on/SKILL.md`, OFF = `${CWD}/.agents/skills/off/SKILL.md`;
+  const listing = { data: [{ cwd: CWD, errors: [], skills: [
+    { name: "on-skill", description: "An enabled repo skill.", path: ON, scope: "repo", enabled: true },
+    { name: "off-skill", description: "A disabled repo skill.", path: OFF, scope: "repo", enabled: false },
+    { name: "managed", description: "An admin skill.", path: "/etc/codex/skills/managed/SKILL.md", scope: "admin", enabled: true },
+  ] }] };
+  const setup = () => {
+    const host = new FakeHost({ ...base(), "plugin/installed": () => ({ marketplaces: [], marketplaceLoadErrors: [] }), "skills/list": () => structuredClone(listing) });
+    return { host, lane: laneFor(host) };
+  };
+  const act = (lane: NativeLane, view: Page<"extensions">, action: "extension-enable" | "extension-disable", resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action, resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const writes = (h: FakeHost) => h.calls.filter((c) => c.method === "skills/config/write");
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "extensions");
+    const on = view.items.find((r) => r.title === "on-skill")!, off = view.items.find((r) => r.title === "off-skill")!, managed = view.items.find((r) => r.title === "managed")!;
+    check("skills: an enabled skill offers disable, a disabled one enable, an admin skill nothing, and no path is on the wire",
+      JSON.stringify(on.actions) === JSON.stringify([{ action: "extension-disable", availability: "enabled" }])
+      && JSON.stringify(off.actions) === JSON.stringify([{ action: "extension-enable", availability: "enabled" }]) && managed.actions.length === 0 && !JSON.stringify(view).includes("SKILL.md"), view.items);
+    const r = await act(lane, view, "extension-disable", on.id);
+    check("skills: disable sends skills/config/write with the listed path and false, and Codex's answer reads applied",
+      r.ok && r.data.state.status === "applied" && writes(host).length === 1 && JSON.stringify(writes(host)[0]!.params) === JSON.stringify({ path: ON, enabled: false }), { r, w: writes(host) });
+    const wrong = await act(lane, await page(lane, "extensions"), "extension-disable", off.id);
+    check("skills: disabling a skill Codex lists disabled is refused before Codex is asked", (!wrong.ok || wrong.data.state.status === "refused") && writes(host).length === 1, wrong);
+    const en = await act(lane, await page(lane, "extensions"), "extension-enable", off.id);
+    check("skills: enable sends true for that skill and reads applied", en.ok && en.data.state.status === "applied" && writes(host).at(-1)?.params.enabled === true && writes(host).at(-1)?.params.path === OFF, en);
+  }
+  {
+    const { host, lane } = setup();
+    let view = await page(lane, "extensions");
+    const on = view.items.find((r) => r.title === "on-skill")!;
+    host.writeAnswer = "rpc-error";
+    const refused = await act(lane, view, "extension-disable", on.id);
+    check("skills: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+    host.writeAnswer = "ok";
+    host.skillAnswer = true;
+    view = await page(lane, "extensions");
+    const other = await act(lane, view, "extension-disable", on.id);
+    check("skills: an answer reporting another state than asked is unknown, never applied", other.ok && other.data.state.status === "unknown", other);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const bad = await driver.nativeWrite("skills/config/write", { name: "on-skill", enabled: false }).then(() => "sent", (e: Error) => e.message);
+    check("the driver sets a skill by its path only", bad === "a skill setting names one skill path and a state", bad);
+  }
+}
+
 // ---- mcp-sign-in -----------------------------------------------------------------------------------
 {
   const key = (() => { let n = 0; return () => `codex-signin-key-${String(++n).padStart(4, "0")}`; })();
@@ -783,7 +842,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
       && !own.actions.some((a) => a.action === "session-archive" || a.action === "session-unarchive"), view.items);
     const cat = await read(lane, "catalog");
     const writable = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items.filter((r) => r.writable).map((r) => r.kind) : undefined;
-    check("the catalog says mcp and sessions are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "sessions"]), cat);
+    check("the catalog says mcp, extensions and sessions are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "extensions", "sessions"]), cat);
     const r = await act(lane, view, "session-archive", saved.id);
     check("archive: thread/archive for that thread only, and Codex's answer reads applied",
       r.ok && r.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/archive" && writes(host)[0]!.params.threadId === SAVED, { r, w: writes(host) });

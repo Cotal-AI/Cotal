@@ -112,7 +112,10 @@ const SKILL_SCOPE: Record<string, NativeScope> = { user: "profile", repo: "proje
 
 /** The installed plugins (`plugin/installed`) and the skills Codex finds for the seat's working
  *  directory (`skills/list`). A catalog plugin that is not installed is not listed. */
-export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): NativeExtensionRow[] {
+/** The installed plugins and skills as extension rows, with each skill row's listed path and state
+ *  by row id, for the skill switch (native-skills.ts). A skill an administrator manages is not listed there, so it offers no switch. */
+export function extensionInventory(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): { rows: NativeExtensionRow[]; skills: Map<string, { path: string; enabled: boolean }> } {
+  const listedSkills = new Map<string, { path: string; enabled: boolean }>();
   const inventory = record(plugins);
   if (list(inventory?.marketplaceLoadErrors, "plugin/installed load errors").length > 0) {
     throw new Error("Codex did not load the complete plugin inventory");
@@ -141,14 +144,16 @@ export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: st
       if (!s || !name) continue;
       const ui = record(s.interface);
       const description = oneLine(ui?.shortDescription ?? s.shortDescription ?? s.description, 240);
+      const id = idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`);
+      if (typeof s.path === "string" && s.path && typeof s.enabled === "boolean" && s.scope !== "admin") listedSkills.set(id, { path: s.path, enabled: s.enabled });
       rows.push({
-        id: idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`), title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
+        id, title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
         ...(description ? { description } : {}), scope: SKILL_SCOPE[String(s.scope)] ?? "profile", actions: [], category: "skill",
         origin: s.scope === "system" ? "builtin" : "installed", ...(typeof s.enabled === "boolean" ? { enabled: s.enabled } : {}),
       });
     }
   }
-  return rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1));
+  return { rows: rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1)), skills: listedSkills };
 }
 
 // ---- sessions and history -----------------------------------------------------------------------

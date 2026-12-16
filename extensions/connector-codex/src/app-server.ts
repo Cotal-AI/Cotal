@@ -121,8 +121,9 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
  *  changes one thing the owner chose on a row Codex listed. `thread/archive` and `thread/unarchive`
  *  name another saved thread, never the seat's own: `thread/archive` shuts a loaded thread down
  *  before it archives it (codex-cli 0.173.0). `mcpServer/oauth/login` starts a sign-in to one MCP
- *  server of the seat's own thread. */
-export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive", "mcpServer/oauth/login"]);
+ *  server of the seat's own thread. `skills/config/write` turns one listed skill on or off in the
+ *  config of the seat's own CODEX_HOME. */
+export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive", "mcpServer/oauth/login", "skills/config/write"]);
 const THREAD_WRITES: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
 /** Codex's own compaction of a thread, the request its `/compact` sends. */
 const COMPACT = "thread/compact/start";
@@ -453,8 +454,12 @@ export class AppServerDriver extends EventEmitter {
    *  {@link NATIVE_WRITE_METHODS} is sent, and never for the seat's own thread. It has the native
    *  deadline and does not count toward the consecutive timeouts. An error answer throws
    *  {@link AppServerRpcError} and Codex changed nothing; a write that timed out may have landed. */
-  nativeWrite(method: string, params: { threadId: string; name?: string; timeoutSecs?: number }): Promise<unknown> {
+  nativeWrite(method: string, params: { threadId?: string; name?: string; timeoutSecs?: number; path?: string; enabled?: boolean }): Promise<unknown> {
     if (!NATIVE_WRITE_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native action`));
+    if (method === "skills/config/write") {
+      if (typeof params.path !== "string" || !params.path || typeof params.enabled !== "boolean") return Promise.reject(new Error("a skill setting names one skill path and a state"));
+      return this.request(method, { path: params.path, enabled: params.enabled }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+    }
     if (typeof params.threadId !== "string" || !params.threadId) return Promise.reject(new Error(`${method} names no thread`));
     if (THREAD_WRITES.has(method)) {
       if (params.threadId === this.threadId) return Promise.reject(new Error("the seat's own thread is not archived or unarchived"));

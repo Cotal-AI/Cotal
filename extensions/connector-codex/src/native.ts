@@ -30,7 +30,8 @@
  * offered archive locked, and the seat's own thread is never archived. Codex answers each only once
  * its store changed, so an answer is `applied` and an error answer is refused; a lost answer is
  * `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that thread.
- * `mcp-sign-in` is offered on an HTTP MCP server Codex reports not signed in (see native-mcp.ts). Resource ids are HMACs of the
+ * `mcp-sign-in` is offered on an HTTP MCP server Codex reports not signed in (see native-mcp.ts).
+ * A skill row offers `extension-enable` or `extension-disable` (see native-skills.ts). Resource ids are HMACs of the
  * native id under a key this process draws, so a session keeps its id across reads and nothing
  * outside this process can turn one back into a Codex thread id.
  */
@@ -40,15 +41,21 @@ import type { NativeKind, NativeSessionRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
 import { checkpointPage } from "./checkpoints.js";
 import { mcpSignIn } from "./native-mcp.js";
+import { skillSwitch } from "./native-skills.js";
 import { activeSubagentRows } from "./native-subagents.js";
-import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
+import { accountRows, extensionInventory, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
 /** The kinds the Codex seat reads. */
 export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]);
 const WITH_CHECKPOINTS: ReadonlySet<NativeKind> = new Set([...CODEX_NATIVE_KINDS, "checkpoints"]);
 const MAX_MCP_SERVERS = 256;
 /** The actions the Codex seat carries out. */
-export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename" | "session-archive" | "session-unarchive" | "mcp-sign-in"> = new Set(["session-rename", "session-archive", "session-unarchive", "mcp-sign-in"]);
+export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename" | "session-archive" | "session-unarchive" | "mcp-sign-in" | "extension-enable" | "extension-disable"> =
+  new Set(["session-rename", "session-archive", "session-unarchive", "mcp-sign-in", "extension-enable", "extension-disable"]);
+
+/** The native writes, as `AppServerDriver.nativeWrite` sends them. */
+export type NativeWriteMethod = "thread/archive" | "thread/unarchive" | "mcpServer/oauth/login" | "skills/config/write";
+export interface NativeWriteParams { threadId?: string; name?: string; timeoutSecs?: number; path?: string; enabled?: boolean }
 
 /** What the native reads need from the seat's app-server client. */
 export interface NativeHost {
@@ -64,9 +71,10 @@ export interface NativeHost {
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
   /** Name the seat's own thread. An error answer throws `AppServerRpcError`, and Codex changed nothing. */
   nameThread(threadId: string, name: string): Promise<void>;
-  /** Archive or unarchive another saved thread, or start a sign-in to one MCP server of the seat's
-   *  thread. An error answer throws `AppServerRpcError`, and Codex changed nothing. */
-  nativeWrite(method: "thread/archive" | "thread/unarchive" | "mcpServer/oauth/login", params: { threadId: string; name?: string; timeoutSecs?: number }): Promise<unknown>;
+  /** Archive or unarchive another saved thread, start a sign-in to one MCP server of the seat's
+   *  thread, or turn one listed skill on or off in the seat's own Codex config. An error answer
+   *  throws `AppServerRpcError`, and Codex changed nothing. */
+  nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown>;
   /** A turn runs on the thread, the host's or one typed into the attached TUI. */
   readonly busy: boolean;
   /** Every notification Codex sends, by method, with its params. */
@@ -92,6 +100,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
   /** Whether each listed session row was archived when it was last listed. */
   const archivedRows = new Map<string, boolean>();
   const signIn = mcpSignIn(host);
+  const switches = skillSwitch(host);
   let generation = 0;
   const snapshot = (kind: string): string => `${kind}:${generation}`;
   const thread = (): string => {
@@ -123,7 +132,8 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
         // In-place skill edits may not notify. Reload discovery on the first page, not every continuation.
         ask("skills/list", { cwds, ...(q.position === undefined ? { forceReload: true } : {}) }),
       ]);
-      const rows = extensionRows(plugins, skills, (k, n) => idOf(`extensions:${k}`, n));
+      const { rows, skills: listed } = extensionInventory(plugins, skills, (k, n) => idOf(`extensions:${k}`, n));
+      switches.listed(rows, listed);
       // A reload can change the inventory without a skills/changed notification.
       return pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows)));
     },
@@ -170,7 +180,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     },
   };
 
-  const acts = nativeActions(host, threads, archivedRows, signIn);
+  const acts = nativeActions(host, threads, archivedRows, signIn, switches);
   return {
     get kinds() { return host().supportsCheckpoints ? WITH_CHECKPOINTS : CODEX_NATIVE_KINDS; },
     actions: CODEX_NATIVE_ACTIONS,
@@ -197,7 +207,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
 }
 
 /** The native actions, and the notifications that settle one whose answer was lost or came later. */
-function nativeActions(host: () => NativeHost, threads: ReadonlyMap<string, string>, archivedRows: ReadonlyMap<string, boolean>, signIn: ReturnType<typeof mcpSignIn>) {
+function nativeActions(host: () => NativeHost, threads: ReadonlyMap<string, string>, archivedRows: ReadonlyMap<string, boolean>, signIn: ReturnType<typeof mcpSignIn>, switches: ReturnType<typeof skillSwitch>) {
   const naming = sessionNaming(host, threads);
   const archiving = sessionArchiving(host, threads, archivedRows);
   return {
@@ -205,6 +215,7 @@ function nativeActions(host: () => NativeHost, threads: ReadonlyMap<string, stri
       if (req.action === "session-rename") return naming.rename(req, settle);
       if (req.action === "session-archive" || req.action === "session-unarchive") return archiving.act(req, settle);
       if (req.action === "mcp-sign-in") return signIn.act(req, settle);
+      if (req.action === "extension-enable" || req.action === "extension-disable") return switches.act(req, settle);
       throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
     },
     observe(method: string, params?: Record<string, unknown>): void {

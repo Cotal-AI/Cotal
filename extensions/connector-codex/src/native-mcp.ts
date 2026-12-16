@@ -11,11 +11,12 @@
 import { NativeRefused, type NativeActRequest, type NativeActResult, type NativeSettlement } from "@cotal-ai/connector-core";
 import { AGENT_NATIVE_SIGN_IN_TTL_MS, type NativeMcpRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
+import type { NativeWriteMethod, NativeWriteParams } from "./native.js";
 
 /** What the sign-in needs from the seat's app-server client. */
 export interface McpSignInHost {
   readonly thread: string | undefined;
-  nativeWrite(method: "mcpServer/oauth/login", params: { name: string; threadId: string; timeoutSecs: number }): Promise<unknown>;
+  nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown>;
 }
 
 /** Sign-ins Codex is waiting on, by login id. */
