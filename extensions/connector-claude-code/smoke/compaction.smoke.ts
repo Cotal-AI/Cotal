@@ -80,7 +80,9 @@ async function seat() {
     },
     publishEventPayload: async () => ({ ack: { seq: 0, duplicate: false } }),
   };
-  const agent = Object.assign(new EventEmitter(), { connected: true, transportConnected: true, ep });
+  const agent = Object.assign(new EventEmitter(), {
+    connected: true, transportConnected: true, eventPlane: { principal: () => ep.principal, events: () => ep },
+  });
   const env = { COTAL_WORKSPACE_ROOT: root } as NodeJS.ProcessEnv;
   const config = { space: "cc", eventPayloadsWithheld: false, reasoningEvents: false } as unknown as AgentConfig;
   const build = () => createClaudeEventPlane(agent as never, config, env);
@@ -597,7 +599,7 @@ console.log("\nthe reviewed claims: overlap, restart, failure paths");
     },
     publishEventPayload: async () => ({ ack: { seq: 0, duplicate: false } }),
   };
-  const agent = { ep, waitUntilConnected: async () => {} };
+  const agent = { eventPlane: { principal: () => ep.principal, events: () => ep }, waitUntilConnected: async () => {} };
   const savedRoot = process.env.COTAL_WORKSPACE_ROOT;
   process.env.COTAL_WORKSPACE_ROOT = root;
   let failedCalls = 0;
