@@ -77,10 +77,16 @@ function requestControlShutdown(ep: ControlEndpoint): Promise<void> {
     });
     socket.on("error", () => resolve());
     socket.on("connect", () => {
-      clientExchange(socket, ep, { op: "shutdown" }, () => {
-        socket.destroy();
-        resolve();
-      });
+      clientExchange(
+        socket,
+        ep,
+        { op: "shutdown" },
+        () => {
+          socket.destroy();
+          resolve();
+        },
+        { maxReplyBytes: 1024 },
+      );
     });
   });
 }
