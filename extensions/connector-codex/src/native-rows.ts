@@ -175,6 +175,11 @@ export const WRITABLE_SETTINGS: ReadonlyMap<string, string> = new Map([["respons
  *  setting id, with the `[tui]` key Codex writes. */
 export const WRITABLE_TUI_SETTINGS: ReadonlyMap<string, string> = new Map(TUI_SETTINGS.map(([field, setting]) => [setting, `tui.${field}`]));
 
+// In Codex 0.172.0 and 0.173.0 batch writes reload server-side config (codex-rs/app-server/src/
+// request_processors/config_processor.rs:181-205 / :182-205). The TUI refresh path is separate
+// (codex-rs/tui/src/app/config_persistence.rs:494-521, resume_config.rs:44, session_picker.rs:127).
+const TUI_SETTING_DESCRIPTION = "Saved to this agent's Codex config. Restart the Codex TUI if you still see the old value.";
+
 /** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
  *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
  *  private CODEX_HOME) or from a layer below it, Codex's default included, offers `setting-set`
@@ -218,10 +223,15 @@ function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting:
     const set = tui[field];
     const value: unknown = set === undefined || set === null ? fallback : set;
     if ((typeof value !== "boolean" && typeof value !== "string") || !choices.includes(value)) return [];
-    const layer = set === undefined || set === null ? undefined : layerOf(origins, `tui.${field}`);
+    const key = `tui.${field}`;
+    // Codex fills in TUI defaults without origins. ConfigRequirementsToml cannot set tui keys
+    // (codex-cli 0.172.0 and 0.173.0, codex-rs/config/src/config_requirements.rs:1221-1277).
+    // A named but unrecognized origin still fails closed.
+    const layer = set === undefined || set === null || !Object.hasOwn(origins ?? {}, key) ? undefined : layerOf(origins, key);
     if (layer === null) return [];
     const writable = userWriteWins(layer);
-    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
+    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]!,
+      description: TUI_SETTING_DESCRIPTION };
     const actions: NativeSettingRow["actions"] = writable ? [{ action: "setting-set", availability: "enabled" }] : [];
     if (typeof value === "boolean") {
       const options = choices.filter((c): c is boolean => typeof c === "boolean");
