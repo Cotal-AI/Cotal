@@ -23,8 +23,8 @@ const material = join(root, "material.json");
 const shim = resolve("extensions/connector-opencode/dist/serve.js");
 let assertions = 0;
 
-function cell(name: string, run: () => void): void {
-  run();
+async function cell(name: string, run: () => void | Promise<void>): Promise<void> {
+  await run();
   assertions++;
   console.log(`INFO PASS ${name}`);
 }
@@ -103,12 +103,12 @@ function seedHistory(path: string, count: number): void {
 
 try {
   const same = attestLaunchOwner(identity, owner);
-  cell("hosted same owner is eligible", () => {
+  await cell("hosted same owner is eligible", () => {
     assert.equal(same.managerOwnerMatch, true);
     assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid), undefined);
     checkGate(true);
   });
-  cell("hosted other owner and local user mode do not get custody", () => {
+  await cell("hosted other owner and local user mode do not get custody", () => {
     for (const authority of [{ owner: "u_other" }, undefined]) {
       const launch = attestLaunchOwner(same, authority);
       assert.equal(launch.managerOwnerMatch, undefined);
@@ -116,17 +116,29 @@ try {
       checkGate(false);
     }
   });
-  cell("DB-only provider and unrelated provider key do not get custody", () => {
+  await cell("DB-only provider and unrelated provider key do not get custody", () => {
     assert.match(credentialCustodyRefusal(same, "2.4.3", { ...host, OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "fixture" }, uid)!, /selected model/);
     checkGate(false);
   });
-  cell("private carrier preserves the boolean and rejects a non-boolean", () => {
+  await cell("Node below 22.13 refuses private credentials without loading SQLite from the launcher", () => {
+    assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.12.0"), "private credentials require Node 22.13 or later");
+    assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.13.0"), undefined);
+    const script = `import { pathToFileURL } from 'node:url';
+      Object.defineProperty(process.versions, 'node', { value: '22.12.0' });
+      await import(pathToFileURL(process.argv[1]).href);
+      if (process.moduleLoadList.includes('NativeModule sqlite')) process.exit(1);`;
+    const loaded = spawnSync(process.execPath, ["--input-type=module", "--eval", script, resolve("extensions/connector-opencode/dist/launch.js")], {
+      encoding: "utf8", timeout: 15_000,
+    });
+    assert.equal(loaded.status, 0);
+  });
+  await cell("private carrier preserves the boolean and rejects a non-boolean", () => {
     writeFileSync(material, JSON.stringify({ userAuth: same }), { mode: 0o600 });
     assert.equal(readLaunchMaterial(material).userAuth?.managerOwnerMatch, true);
     writeFileSync(material, JSON.stringify({ userAuth: { ...same, managerOwnerMatch: "true" } }));
     assert.throws(() => readLaunchMaterial(material), /managerOwnerMatch.*not a boolean/);
   });
-  cell("plugin reload retains the launcher proof after scrubbing the carrier", () => {
+  await cell("plugin reload retains the launcher proof after scrubbing the carrier", () => {
     writeFileSync(identity.sentinelCredsPath, "fixture", { mode: 0o600 });
     writeFileSync(material, JSON.stringify({ userAuth: same, servers: "nats://127.0.0.1:4222" }), { mode: 0o600 });
     const env = { ...host, COTAL_SPACE: "store", COTAL_NAME: "seat", COTAL_LIFECYCLE_UID: lifecycle,
@@ -149,27 +161,27 @@ try {
   const home = join(root, "seat", ".cotal", "seat-stores", lifecycle);
   const path = database(home);
   const marker = join(home, CREDENTIAL_MARKER);
-  cell("foreign marker scrubs every credential and keeps the session", () => {
+  await cell("foreign marker scrubs every credential and keeps the session", async () => {
     writeFileSync(marker, "foreign\n", { mode: 0o600 });
-    claimCredentialStore(home, path, lifecycle, uid);
+    await claimCredentialStore(home, path, lifecycle, uid);
     assert.deepEqual(counts(path), [0, 1]);
     assert.equal(readFileSync(marker, "utf8"), `${lifecycle}\n`);
     assert.equal(statSync(marker).mode & 0o777, 0o600);
     assert.ok(!readFileSync(path).includes("identity-fixture-token"));
   });
-  cell("matching marker preserves sign-in rows across relaunch", () => {
+  await cell("matching marker preserves sign-in rows across relaunch", async () => {
     const db = new DatabaseSync(path);
     db.exec("INSERT INTO credential VALUES ('after', 'mcp_two', 'signed-in-fixture')");
     db.close();
-    claimCredentialStore(home, path, lifecycle, uid);
+    await claimCredentialStore(home, path, lifecycle, uid);
     assert.deepEqual(counts(path), [1, 1]);
   });
-  cell("cleanup drops the marker and credentials but not session rows", () => {
-    clearCredentialStore(home, path, uid);
+  await cell("cleanup drops the marker and credentials but not session rows", async () => {
+    await clearCredentialStore(home, path, uid);
     assert.deepEqual(counts(path), [0, 1]);
     assert.throws(() => statSync(marker), { code: "ENOENT" });
   });
-  cell("a quiesced stop is distinguished from a clean retirement", () => {
+  await cell("a quiesced stop is distinguished from a clean retirement", () => {
     const state = join(root, "state.json");
     persistSessionState(state, "session-kept", "running", true);
     assert.equal(sessionWasQuiesced(state, "session-kept"), true);
@@ -179,7 +191,7 @@ try {
   });
   const fixture = join(root, "opencode");
   writeFileSync(fixture, '#!/bin/sh\nif [ "$1" = --version ]; then echo 2.4.3; exit 0; fi\necho fixture-serve-was-started >&2\nexit 0\n', { mode: 0o700 });
-  cell("busy DB refuses before the serving child starts", () => {
+  await cell("busy DB refuses before the serving child starts", () => {
     const db = new DatabaseSync(path);
     try {
       db.exec("BEGIN IMMEDIATE");
@@ -190,7 +202,7 @@ try {
       assert.throws(() => statSync(marker), { code: "ENOENT" });
     } finally { db.close(); }
   });
-  cell("a reader that blocks WAL truncation refuses before serve", () => {
+  await cell("a reader that blocks WAL truncation refuses before serve", () => {
     const db = new DatabaseSync(path);
     try {
       db.exec("INSERT INTO credential VALUES ('wal', 'shared_identity', 'wal-fixture'); BEGIN");
@@ -202,7 +214,7 @@ try {
       assert.throws(() => statSync(marker), { code: "ENOENT" });
     } finally { db.close(); }
   });
-  cell("an unwritable marker refuses before serve after scrubbing rows", () => {
+  await cell("an unwritable marker refuses before serve after scrubbing rows", () => {
     mkdirSync(marker);
     const refused = fakeLaunch(home, fixture);
     assert.equal(refused.status, 1);
@@ -211,15 +223,15 @@ try {
     assert.deepEqual(counts(path), [0, 1]);
     rmSync(marker, { recursive: true });
   });
-  cell("a symlinked marker is unclaimed without touching its target", () => {
+  await cell("a symlinked marker is unclaimed without touching its target", async () => {
     const target = join(root, "other-marker");
     writeFileSync(target, `${lifecycle}\n`, { mode: 0o600 });
     symlinkSync(target, marker);
-    claimCredentialStore(home, path, lifecycle, uid);
+    await claimCredentialStore(home, path, lifecycle, uid);
     assert.equal(readFileSync(target, "utf8"), `${lifecycle}\n`);
     assert.equal(statSync(marker).nlink, 1);
   });
-  cell("lost custody names the reason and the store without starting serve", () => {
+  await cell("lost custody names the reason and the store without starting serve", () => {
     const refused = fakeLaunch(home, fixture, "");
     assert.equal(refused.status, 1);
     assert.ok(refused.stderr.includes("the selected model does not have a supported provider key"));
@@ -227,7 +239,7 @@ try {
     assert.ok(refused.stderr.includes("this discards its local session history"));
     assert.ok(!refused.stderr.includes("fixture-serve-was-started"));
   });
-  cell("the real shim pins private paths and scrubs credentials after serving exits cleanly", () => {
+  await cell("the real shim pins private paths and scrubs credentials after serving exits cleanly", () => {
     const db = new DatabaseSync(path);
     db.exec("INSERT INTO credential VALUES ('new', 'shared_identity', 'exit-fixture')");
     db.close();
@@ -244,10 +256,10 @@ exit 0
     assert.deepEqual(counts(path), [0, 1]);
     assert.throws(() => statSync(marker), { code: "ENOENT" });
   });
-  cell("clean stop preserves a populated OpenCode session history", () => {
+  await cell("clean stop preserves a populated OpenCode session history", async () => {
     const messageCount = 4_000;
     seedHistory(path, messageCount);
-    claimCredentialStore(home, path, lifecycle, uid);
+    await claimCredentialStore(home, path, lifecycle, uid);
     const db = new DatabaseSync(path);
     db.exec("INSERT INTO credential VALUES ('history', 'mcp_one', 'history-fixture')");
     db.close();

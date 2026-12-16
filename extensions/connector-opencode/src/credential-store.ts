@@ -1,16 +1,14 @@
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
 
 export const CREDENTIAL_MARKER = ".cotal-opencode-credentials-lifecycle";
 const DATA_DIR = "opencode-private-data";
-const requireSqlite = createRequire(import.meta.url);
 
 /** Load SQLite only for claimed stores, so ordinary launches keep working on older Node releases. */
-function sqliteDatabase(): typeof DatabaseSync {
-  try { return (requireSqlite("node:sqlite") as typeof import("node:sqlite")).DatabaseSync; }
+async function sqliteDatabase(): Promise<typeof DatabaseSync> {
+  try { return (await import("node:sqlite")).DatabaseSync; }
   catch { throw new Error("OpenCode private credentials require a Node runtime with built-in SQLite enabled"); }
 }
 
@@ -94,8 +92,8 @@ function truncateCredentialWal(db: DatabaseSync): void {
 }
 
 /** Call under the launch lock, with the old server stopped. The returned data root excludes imports. */
-export function claimCredentialStore(home: string, dbPath: string, lifecycleUid: string, uid: number): string {
-  const Database = sqliteDatabase();
+export async function claimCredentialStore(home: string, dbPath: string, lifecycleUid: string, uid: number): Promise<string> {
+  const Database = await sqliteDatabase();
   const marker = join(home, CREDENTIAL_MARKER);
   const data = join(home, DATA_DIR);
   const global = join(data, "opencode");
@@ -114,7 +112,7 @@ export function claimCredentialStore(home: string, dbPath: string, lifecycleUid:
 }
 
 /** Cleanup starts by dropping the claim: even a failed scrub must not authorize the next start. */
-export function clearCredentialStore(home: string, dbPath: string, uid: number): void {
+export async function clearCredentialStore(home: string, dbPath: string, uid: number): Promise<void> {
   rmSync(join(home, CREDENTIAL_MARKER), { force: true });
-  scrubDatabase(dbPath, uid, sqliteDatabase());
+  scrubDatabase(dbPath, uid, await sqliteDatabase());
 }

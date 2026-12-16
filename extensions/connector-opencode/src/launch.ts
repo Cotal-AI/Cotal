@@ -283,7 +283,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   mkdirSync(agentHome, { recursive: true });
   mkdirSync(bootDir, { recursive: true });
   reserveForkDatabase(versionRaw, dbPath);
-  const privateData = custody ? claimCredentialStore(agentHome, dbPath, lifecycleUid, uid) : undefined;
+  const privateData = custody ? await claimCredentialStore(agentHome, dbPath, lifecycleUid, uid) : undefined;
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
   // its own pid and only then becomes the serve, which keeps that pid. Windows has no exec, so there
@@ -374,11 +374,11 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   let bootFailed = false;
   let viewerExit: number | undefined;
   let viewer: { detach(): Promise<boolean>; close(): void } | undefined;
-  serve.on("close", (code, signal) => {
+  serve.on("close", async (code, signal) => {
     let cleanupFailed = false;
     const clean = code === 0 || (!bootFailed && (stopping || viewerExit === 0) && signal === "SIGTERM");
     if (custody && clean && !sessionWasQuiesced(sessionStatePathFromEnv(), sessionId)) {
-      try { clearCredentialStore(agentHome, dbPath, uid); }
+      try { await clearCredentialStore(agentHome, dbPath, uid); }
       catch {
         cleanupFailed = true;
         bootOutput("[cotal-connector] OpenCode could not clear the private credential store.\n");

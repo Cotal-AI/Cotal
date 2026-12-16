@@ -14,11 +14,15 @@ export function credentialCustodyRefusal(
   version: string,
   env: NodeJS.ProcessEnv,
   uid: number | undefined,
+  nodeVersion = process.versions.node,
 ): string | undefined {
   if (userAuth.managerOwnerMatch !== true || !env.COTAL_MANAGER_INSTANCE)
     return "the seat and its hosted Manager are not proven to have the same owner";
   if (qualifiedOpenCode2Version(version) !== "2.4.3") return "private credentials require OpenCode 2.4.3";
   if (uid === undefined) return "private credential file ownership is not supported on this platform";
+  // Node's SQLite built-in requires an experimental flag before 22.13.
+  const [major, minor] = nodeVersion.split(".").map(Number);
+  if (!(major > 22 || (major === 22 && minor >= 13))) return "private credentials require Node 22.13 or later";
   const [provider, model] = env.COTAL_MODEL?.split("/", 2) ?? [];
   const key = provider && providerKeys.get(provider);
   if (!model || !key || !env[key]?.trim()) return "the selected model does not have a supported provider key in the seat's env vars";
