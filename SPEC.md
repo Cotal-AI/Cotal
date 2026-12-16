@@ -6469,10 +6469,11 @@ role needs the spawner's scope to list `role:<r>`. In a policy-enabled space (§
 covers the `tags` and `access` management actions, including those a default persona holds: an
 agent holds either only when its spawner holds it, tested against the spawner's effective access
 with forbids included (§15.3), at the managed row's write and at every exchange. A forbid on an
-agent spawner also applies to every agent it launched, directly or through its launched agents
-(§15.3), so the bound holds for each target. Person launches are not covered (§15.3). The chain
-is the immutable `spawnerChain` the authority records on the child's managed row (§15.3), so a
-restart or a reused alias changes nothing.
+agent spawner also applies to every agent it launched, directly or through its launched agents,
+and a forbid on a person applies the same way to every agent that person launched (§15.3), so the
+bound holds for each target. The chain is the immutable `spawnerChain` and `spawnerPerson` the
+authority records on the child's managed row (§15.3), so a restart or a reused alias changes
+nothing.
 On a user-auth space a `role:<r>` scope token mints no task-queue row: the agent binds only its row's own role. Endpoint commands are not part of
 a user-auth grant: endpoint access there comes from the service owner's caller grants, which a spawn
 cannot write, so the manager refuses a persona that names `endpoints` (§13.7).
@@ -9496,7 +9497,8 @@ its own reach and never reach past the person it acts for. The launcher bound of
 bearer exchange, and the default persona's grant of them is bounded the same way: an agent holds
 either action only when its spawner holds it, tested against the spawner's effective access with
 forbids included (§15.3). A forbid on an agent also applies to every agent it
-launched, directly or through its launched agents (§15.3). A forbid of `tags` or `access` never applies to a
+launched, directly or through its launched agents, and a forbid on a person applies the same way
+to every agent that person launched (§15.3). A forbid of `tags` or `access` never applies to a
 space owner acting as a person, and the authority MUST refuse at write a forbid whose `who` names a
 space owner as a person by exact ID; a tag-selected or all-of-kind forbid does not match one.
 This revision cannot limit which tag
@@ -9660,14 +9662,21 @@ A principal's **effective access** is the set of (action, object) pairs this sec
 each with the rows §15.4 compiles for it.
 
 A forbid whose `who` matches an agent also applies, at every evaluation, to every agent that agent
-launched, directly or through agents those launched. At the managed row's admission of an
-agent-initiated launch (§13.15), the authority records an immutable `spawnerChain` on the child's
-managed row: the spawning agent's permanent agent ID followed by the spawning lifecycle's own
-recorded chain. A person launch records an empty chain. A forbid whose `who` matches any agent in
-a child's chain applies to the child, so a restart or a reused alias changes nothing, and the
-chain still applies after a spawner's identity record is revoked. A launched agent is therefore
-forbidden whatever its spawner is forbidden, so the §13.15 bound on `tags` and `access` holds for
-each target. Agents a person launched are not covered by this sentence.
+launched, directly or through agents those launched. A forbid whose `who` matches a person also
+applies, at every evaluation, to every agent that person launched, directly or through agents
+those launched. At the managed row's admission of every launch (§13.15), the authority records two
+immutable fields on the child's managed row. `spawnerChain` is, for an agent-initiated launch, the
+spawning agent's permanent agent ID followed by the spawning lifecycle's own recorded chain, and is
+empty for a person launch. `spawnerPerson` is, for a person launch, the launching person's person
+key (§15.1), and for an agent-initiated launch, the spawning lifecycle's own recorded
+`spawnerPerson`. A run's spawn is recorded as a launch by the run's starter (§14.8). A launch with
+no person at its root, such as a manager's spawn on its own behalf, records `spawnerPerson: null`.
+A forbid whose `who` matches any agent in a child's chain, or the person its `spawnerPerson` names,
+applies to the child, so a restart or a reused alias changes nothing. Both still apply after a
+spawner's identity record is revoked or the person's membership ends. A launched agent is
+therefore forbidden whatever its spawner is forbidden, so the §13.15 bound on `tags` and `access`
+holds for each target. A forbid that does not match a space owner (§15.2) does not reach that
+owner's launched agents through `spawnerPerson` either.
 
 For every rule, regardless of which side wrote it, the evaluator MUST read a tag only from an
 assignment whose `writerOwner` is the rule's `authorOwner`, or the person key of a current space
@@ -9727,7 +9736,7 @@ readers and writers that do not understand the person key of §15.1, and MUST re
 while any such process is live. It MUST also refuse this step while any user-mode JWT its callout
 released before the callout wrote connection records (§10) is unexpired, because no record names
 that JWT's connections for eviction. It MUST refuse this step while a live managed row lacks a
-recorded `spawnerChain` (a row written before the authority recorded one), and while either
+recorded `spawnerChain` or `spawnerPerson` (a row written before the authority recorded them), and while either
 deployment setting of §15.5, the response deadline or the broker clock tolerance, is unset. Only
 then may it enable tag
 and grant writes. Second, as a later step, the authority sets the durable per-space forbid-write
@@ -10558,7 +10567,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement in which a pure widening releases the replacement at once and every narrowing or mixed change cuts at once, like a revocation, with durable backlog never lost. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space every §15.5 reissue rotates the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), trusted readers decide channel coverage by the principal's effective read access under committed policy, so a narrowing and a widening both reach them at commit (§7.1, §9, Appendix B), the callout records each connection it admits in user mode under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` for targeted eviction (§10, §15.5), a child's managed row records an immutable `spawnerChain` that forbids follow (§13.15, §15.3), the eviction scan waits for the callout's own response deadline (§15.5), the retirement fence there is an explicit `retiring: true` marker on the ACL row (§7.1, Appendix B), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
+| 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement in which a pure widening releases the replacement at once and every narrowing or mixed change cuts at once, like a revocation, with durable backlog never lost. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space every §15.5 reissue rotates the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), trusted readers decide channel coverage by the principal's effective read access under committed policy, so a narrowing and a widening both reach them at commit (§7.1, §9, Appendix B), the callout records each connection it admits in user mode under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` for targeted eviction (§10, §15.5), a child's managed row records an immutable `spawnerChain` and `spawnerPerson`, so a forbid on a spawning agent or on the launching person also applies to the agents launched under it (§13.15, §15.3), the eviction scan waits for the callout's own response deadline (§15.5), the retirement fence there is an explicit `retiring: true` marker on the ACL row (§7.1, Appendix B), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
 | 2026-12-13 | **A steer's read-back row names its words' message (§13.22), additive.** A steer item's `run` gains `messageId` once its words were appended, the id of the message they show as in that run, when the connector can name it. A caller ties a steer to a transcript message only by an equal `messageId`. No revision change. |
 | 2026-12-10 | **The agent's `turn-now` (§6, §13.22), additive.** The `agent` endpoint is revision 13. `turn-now` gives the agent a turn on its owner's words ahead of everything queued and stops the turn it runs, in one step; the agent starts nothing until the stop answers, so the stop never reaches the new words. It answers `{ id, stopped, where, ahead?, as }` within 10 s, so a caller sets a deadline of at least 11 s, and a key or a second delivery answers the first answer. Presence `agentEndpoint` gains an optional `turnNow`. Earlier commands and their digests are unchanged. |
 | 2026-12-10 | **A steer whose words wait in the connector's list is `pending`, and is an item of the read-back store (§6, §13.22), clarification and additive presence.** `steer` no longer answers `delivered` for words a connector holds in its own list and the harness has not taken. The `steer-state` detail gains the state `pending`, answered as `unavailable`, outcome `unknown`, so the first answer and a repeat read what the steer is in: `delivered` once the harness accepted the words for the turn, `refused` with `failed-precondition` when the turn ended first, `unknown` when the connector cannot tell. At most 5 steers wait at once. Each steer is a `sent` item from its hand-over, `taken` until it settles, so the store's `seq` moves when it does. Presence `agentEndpoint` gains the optional words `steerReach` (`next-request` or `tool-boundary`) and `steerAs` (`user` or `note`), shown only while `steer` is true and the connector can say. No command, schema or digest of the `agent` cluster changes. |
