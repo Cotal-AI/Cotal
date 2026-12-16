@@ -14,7 +14,10 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 
 | Variable | Effect |
 | --- | --- |
-| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`). Nothing is installed system-wide. |
+| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`), only the picked ones when any are. Nothing is installed system-wide. A failed install exits 1 and names the harness. Jcode and uv come from their release assets, checked against the SHA-256 in `checksums.sha256`; a mismatch fails the install. |
+| `COTAL_LIVE_CHECKSUMS`, `COTAL_LIVE_ASSET_ROOT` | Test-only. A checksum file to use instead of `checksums.sha256`, and a local directory laid out as its keys that replaces the download URL. `pnpm smoke:live-conformance-install-guard` sets them to show, with no network, that a tampered asset, an asset with no entry, an unfetchable asset and a failing install command each exit 1, name the harness or asset and install nothing. |
+| `pnpm smoke:live-conformance:live claude 1 2 16` | Cell numbers as plain arguments, for a runner that refuses `=` and `,`. They add to `--cells=`. |
+| `pnpm smoke:live-conformance:harness opencode` | `run.sh` with install on and the build skipped, for a runner that builds first and cannot set env vars. Its arguments are the harness names and cell numbers. After the suite, `run.sh` prints each harness heading, its tally and every cell row of `results.md`, each prefixed `INFO `, and exits with the suite's status. |
 | `COTAL_LIVE_PROVIDER=real` | Use the operator's own logins and routes. The default, `mock`, is the suite's scripted provider and needs no credentials. |
 | `COTAL_LIVE_MODEL_<HARNESS>`, `..._2` | On the real route, the model each harness runs, and a second one for `set-model`. |
 | `COTAL_LIVE_CODEX_BASE_URL` | On the real route, the OpenAI-compatible base URL Codex's seat uses (`openai_base_url`). Needed when your Codex reaches a proxy through `~/.codex/config.toml`, which a seat's own `CODEX_HOME` does not read. The key stays in your `auth.json`. |
@@ -23,9 +26,11 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_VARIANT_<HARNESS>` | On the real route, the variant (reasoning effort) cell 11's seat launches with, as `cotal spawn --variant` takes it. Some models return reasoning only at a higher effort, and a seat launched without one runs the model's default. The cell's detail names the variant. |
 | `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
+| `pnpm smoke:live-conformance:live codex pi --cells=1,3,15` | The same two choices as arguments, for a runner that cannot set env vars. An argument wins over its variable, and an unknown harness name exits 1. |
 | `COTAL_LIVE_OPEN_MESH=1` | Use an open mesh instead of the default static-auth mesh to verify native control refusals. |
 | `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
 | `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and check native owner admission against a restricted observer. |
+| `COTAL_LIVE_USER_AUTH=1` | Use a sandbox-local user-auth mesh with a disposable signed-in user: the suite starts `implementations/auth/smoke/_live-user-auth-fixture.ts` as its own process (a local identity provider, no external sign-in), runs `cotal up --user-auth`, signs the user in and grants its `cli` actor. The Manager is a local user-mode Manager with no remote authority. A cell reads the signed-in owner from `ctx.userAuth` and returns no evidence on any other mesh. Setting it with `COTAL_LIVE_STATIC_AUTH` or `COTAL_LIVE_OPEN_MESH` exits 1. Start the suite through `run.sh`, which preloads the auth package into the suite's own process only (`implementations/auth/smoke/_register-auth-provider.ts`); started directly, the suite exits 1 and says so. |
 | `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
 
 Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
@@ -68,6 +73,7 @@ cannot show it, with the reason).
 24. pi refuses a native read pinned to another runtime, refuses a command-shaped rename without writing the journal, applies one racing `session-rename` to the active session journal, reads the title back on a second owner connection, and refuses the earlier revision.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
 29. Replaying a `steer` with the same key returns the same id and current state with no second delivery.
+30. After an image turn, a text turn's reply does not claim an image, and the provider's request shows a text-only last message over a history that still holds the image. Scripted provider only; a seat that does not send its history back reports no evidence.
 
 OpenCode uses the same native cell numbers:
 

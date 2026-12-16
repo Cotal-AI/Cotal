@@ -306,7 +306,7 @@ async function compressionSettings(p: SeatProbe, ctx: RunCtx): Promise<string | 
 }
 
 async function settingsAndWidening(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
-  const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}-native-ask` });
+  const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}_native_ask` });
   try {
     const compression = await compressionSettings(asking, ctx);
     if (compression) return result(22, "native settings and widening", "fail", compression);

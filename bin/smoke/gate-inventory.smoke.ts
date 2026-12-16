@@ -102,6 +102,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:claude-command-mod": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.330 and with 2.1.332 on PATH: 80 of 83 cells pass and three steer cells fail (#12656); it needs a Claude Code CLI on PATH for `claude plugin test`, which no CI job installs for it", recheckBy: "2026-12-22" },
   "smoke:first-command:live": standing("drives the real claude, opencode, pi and codex CLIs on PATH with the operator's own logins; the broker-free arms are gated as smoke:first-command and smoke:command-catalogs"),
   "smoke:live-conformance:live": standing("drives every installed harness CLI (codex, opencode, pi, hermes, claude, jcode) through real seats; run by packages/workspace/smoke/live-conformance/run.sh on a machine that has them"),
+  "smoke:live-conformance:harness": standing("installs the pinned harness CLIs into a private prefix, then runs smoke:live-conformance:live for the harnesses named in its arguments; needs network access and a machine that may install them"),
   "smoke:claude-permission-prompts:live": standing("drives a real claude CLI under a PTY with the operator's Claude login and a model; the offline arm is gated as smoke:claude-permission-prompts"),
   "smoke:claude-effort:live": standing("needs a real claude CLI with the operator's Claude login to read its model catalog; the fixture arms are gated as smoke:claude-models and smoke:claude-launch-model"),
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),

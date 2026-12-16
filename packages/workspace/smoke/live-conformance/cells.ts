@@ -31,7 +31,7 @@ export interface SeatProbe {
   frames(): readonly SeatFrame[];
   /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
   providerSaw?(since: number): string[];
-  nativeInput?(token: string): ReadonlyArray<{ images: number; last: string }>;
+  nativeInput?(token: string): ReadonlyArray<{ images: number; historyImages: number; last: string }>;
   attachRefused?(): boolean;
   discoveryQuiet?: boolean;
 }
@@ -224,7 +224,13 @@ export interface RunCtx {
    *  space they run in. */
   readonly seatTmp?: string;
   readonly space?: string;
+  /** Set only on the user-auth mesh (`COTAL_LIVE_USER_AUTH=1`): the signed-in test user's owner id. */
+  readonly userAuth?: { readonly owner: string };
 }
+
+/** The result a cell that needs the user-auth mesh returns on any other mesh, or undefined on it. */
+export const needsUserAuthMesh = (n: number, name: string, ctx: RunCtx): CellResult | undefined =>
+  ctx.userAuth ? undefined : cell(n, name, "no-evidence", "select the user-auth mesh (COTAL_LIVE_USER_AUTH=1)");
 
 export const CELLS: [number, string, Cell][] = [
   [1, "joins; presence shows what it serves", async (p) => {
@@ -351,7 +357,7 @@ export const CELLS: [number, string, Cell][] = [
 
   [10, "askPermissions: a tool call asks; approve runs it, deny does not", async (p, ctx) => {
     if (!p.harness.supports.askPermissions) return notServed(10, "approvals", "the connector declares no askPermissions");
-    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}-ask` });
+    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}_ask` });
     const run = async (verdict: "allow" | "deny"): Promise<string> => {
       const file = `cotal-live-${verdict}-${randomBytes(3).toString("hex")}.txt`;
       const at = asking.frames().length;
@@ -400,7 +406,7 @@ export const CELLS: [number, string, Cell][] = [
   [11, "reasoningEvents: reasoning is published", async (p, ctx) => {
     if (!p.harness.supports.reasoningEvents) return notServed(11, "reasoning", "the connector declares no reasoningEvents");
     if (!p.harness.reasoningRoute) return cell(11, "reasoning", "no-evidence", "no model and route known to return reasoning on this run");
-    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}-think` });
+    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}_think` });
     // A fresh seat may serve turn before its harness is idle and ready for one.
     await until(() => idle(seat), 60_000);
     const at = seat.frames().length;
@@ -561,7 +567,7 @@ export const CELLS: [number, string, Cell][] = [
   }],
   [25, "Claude Code structured launch, native images and terminal refusal", async (parent, ctx) => {
     if (!parent.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
-    const p = await ctx.respawn({ name: "claude-structured-proof" });
+    const p = await ctx.respawn({ name: "claude_structured_proof" });
     try { return await structuredLaunchProof(p, ctx); }
     finally { await p.mesh.despawn(p.seat).catch(() => {}); }
   }],
@@ -619,6 +625,28 @@ export const CELLS: [number, string, Cell][] = [
     const ok = replaySameId && replayStateOk && settledOk && postSettleOk && sawReceipt && deliveries === 1 && runsAfterSteer === 1 && sentSingle;
     return cell(29, "steer replay", ok ? "pass" : "fail", `sameId=${replaySameId} replayStateOk=${replayStateOk} settled=${settledOk} postSettle=${postSettleOk} deliveries=${deliveries} runs=${runsAfterSteer} sentRows=${sentRows.length}`);
   }],
+
+  [30, "a text turn after an image turn is not told it saw an image", async (p, ctx) => {
+    const name = "image then text";
+    if (!p.providerSaw || !p.nativeInput) return cell(30, name, "no-evidence", "the operator route has no scripted provider to read the request from");
+    if (!p.mesh.served(p.seat)?.images) return notServed(30, name, "this seat does not serve images");
+    const img = await turnFor(p, p.harness.prompt("What colour is this image? Answer with one word.", "describe"), "IMAGE-SEEN red", ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    await until(() => idle(p), 30_000);
+    if (!img.sent.ok || !img.replied) return cell(30, name, "no-evidence", "the image turn was not named, so the text turn after it proves nothing");
+    const t = token("TEXT-AFTER-IMAGE");
+    const text = await turnFor(p, p.harness.prompt(`Reply with ${t} and nothing else.`, `ECHO:${t}`), t, ctx.turnMs);
+    await until(() => idle(p), 30_000);
+    if (!text.sent.ok) return cell(30, name, "fail", `text turn refused: ${text.sent.code}: ${text.sent.error}`);
+    if (!text.replied) return cell(30, name, "fail", `no reply with the token in ${ctx.turnMs} ms`);
+    const reply = [...runTexts(p, text.at).values()].find((s) => s.includes(t)) ?? "";
+    const seen = p.nativeInput(t);
+    const clean = !reply.includes("IMAGE-SEEN");
+    const textOnly = seen.length > 0 && seen.every((input) => input.images === 0);
+    const kept = seen.some((input) => input.historyImages > 0);
+    const facts = `reply ${JSON.stringify(reply.slice(0, 60))}; requests carrying the token ${seen.length}; last message images ${seen.map((input) => input.images).join(",") || "none"}; earlier image still in the history ${kept}`;
+    if (!clean) return cell(30, name, "fail", `the text turn's reply claims an image: ${facts}`);
+    return cell(30, name, textOnly && kept ? "pass" : "no-evidence", textOnly && kept ? facts : `the request did not show a text-only last message over a history holding the image: ${facts}`);
+  }],
 ];
 
 export type PiReadKind = "catalog" | NativeKind;
@@ -643,7 +671,7 @@ export async function settledItem(p: SeatProbe, id: string): Promise<SentItemOut
 export async function claudeCompactProof(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "Claude native Compact";
   if (!parent.providerSaw || !ctx.delayNextMockReply) return cell(21, name, "no-evidence", "the compact fixture requires the scripted provider");
-  const p = await ctx.respawn({ name: "claude-native-compact-proof" });
+  const p = await ctx.respawn({ name: "claude_native_compact_proof" });
   try { return await compactFixture(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
@@ -750,7 +778,7 @@ export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
 async function piRenameProof(ctx: RunCtx): Promise<CellResult> {
   const name = "native session rename";
   if (!ctx.piJournals) return cell(24, name, "no-evidence", "the real provider route does not inspect the operator's session store");
-  const p = await ctx.respawn({ name: "pi-native-rename" });
+  const p = await ctx.respawn({ name: "pi_native_rename" });
   try {
     const t = token("PI-RENAME");
     const turn = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
@@ -861,7 +889,7 @@ async function piCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult>
 }
 
 async function piOptionProof(ctx: RunCtx): Promise<CellResult> {
-  const p = await ctx.respawn({ name: "pi-native-ask-locked", askPermissions: true });
+  const p = await ctx.respawn({ name: "pi_native_ask_locked", askPermissions: true });
   try {
     const started = Date.now();
     const settings = await nativeRead(p, "settings");
@@ -930,7 +958,7 @@ async function claudeNativeDiscovery(parent: SeatProbe, ctx: RunCtx): Promise<Ce
     return cell(16, "native discovery", refused && hidden ? "pass" : "fail",
       `interactive native controls ${read.ok ? "answered" : read.code}; presence did not advertise reads: ${hidden}`);
   }
-  const p = await ctx.respawn({ name: "claude-native-read-proof" });
+  const p = await ctx.respawn({ name: "claude_native_read_proof" });
   try { return await structuredNativeReadProof(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
