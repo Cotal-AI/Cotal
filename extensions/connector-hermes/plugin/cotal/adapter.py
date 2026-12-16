@@ -98,6 +98,7 @@ class CotalAdapter(BasePlatformAdapter):
         # How many operator turns the gateway has started, so a live fork read can tell that none
         # started and finished while it read.
         self._operator_turns = 0
+        self._operator_resumed = False
         self._listing_models = False
         self._session_control = asyncio.Lock()
 
@@ -354,7 +355,7 @@ class CotalAdapter(BasePlatformAdapter):
         paths = [cache_image_from_bytes(base64.b64decode(i["data"], validate=True), IMAGE_EXTENSIONS[i["mimeType"]]) for i in images]
         source = self._operator_source()
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
-        if fork:
+        if fork and not self._operator_resumed:
             seed_chat(getattr(self, "_session_store", None), source, fork)
         event = MessageEvent(
             text=text,
@@ -471,7 +472,9 @@ class CotalAdapter(BasePlatformAdapter):
         return model_switch.switch(runner, model, variant, catalog=lambda: listed)
 
     def _require_operator_idle(self) -> None:
-        if self._operator_busy() or self._session_key(self._operator_source()) in self._active_sessions:
+        source = self._operator_source()
+        key = self.gateway_runner._session_key_for_source(source)
+        if self._operator_busy() or key in self._active_sessions or key in self.gateway_runner._running_agents:
             raise native.NativeRefused("failed-precondition", "wait for the operator chat to finish its turn")
 
     async def _session_request(self, frame: dict) -> dict:
@@ -480,15 +483,24 @@ class CotalAdapter(BasePlatformAdapter):
             raise RuntimeError("the gateway gave the cotal adapter no runner")
         if frame.get("t") == "busy_mode":
             return session_controls.busy_mode(runner, self, frame)
+        if self._session_control.locked():
+            raise native.NativeRefused("failed-precondition", "wait for the Hermes session control to finish")
         async with self._session_control:
             self._require_operator_idle()
             source = self._operator_source()
             if not runner._is_user_authorized(source):
                 raise native.NativeRefused("failed-precondition", "Hermes does not authorize the operator chat")
             fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
-            if fork:
+            if fork and not self._operator_resumed:
                 seed_chat(getattr(self, "_session_store", None), source, fork)
-            return await session_controls.run(runner, source, frame)
+            before = native.current_session(runner, source)
+            result = await session_controls.run(runner, source, frame)
+            after = native.current_session(runner, source)
+            if frame.get("name") == "resume" and after is not None and after != before:
+                self._operator_resumed = True
+            if after is not None:
+                self._client.busy(len(self._busy), checkpoints_changed=True)
+            return result
 
     async def _native(self, frame: dict) -> dict:
         """A native read or session write (native.py). The database calls block, so they run off the
