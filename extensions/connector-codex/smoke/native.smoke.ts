@@ -886,7 +886,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const view = await page(s.lane, "settings");
     const updates = by(view, "check-updates-on-startup"), verbosity = by(view, "response-verbosity");
     check("settings: a value from Codex's default reads that default and offers setting-set; a sessionFlags value stays read-only",
-      updates?.value === true && updates.editable && updates.actions[0]?.action === "setting-set" && updates.scope === "profile"
+      updates.value === true && updates.editable && updates.actions[0]?.action === "setting-set" && updates.scope === "profile"
       && !verbosity.editable && verbosity.actions.length === 0 && view.items.every((r) => !nativeRowDefect("settings", r)), view.items);
     // The fake records the write as a user-layer value, as Codex does.
     const write = s.host.nativeWrite.bind(s.host);
@@ -963,7 +963,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const expected = TUI_SETTINGS.filter(([, , , , fallback]) => fallback !== undefined);
     const readsChoices = expected.every(([, setting, , choices, fallback]) => {
       const row = tuiRows.find((r) => r.setting === setting) as { value?: unknown; choices?: unknown[]; editable?: boolean; actions: { action: string }[] } | undefined;
-      return row?.value === fallback && JSON.stringify(row.choices) === JSON.stringify(choices) && row.editable === true && row.actions[0]?.action === "setting-set";
+      return row !== undefined && row.value === fallback && JSON.stringify(row.choices) === JSON.stringify(choices) && row.editable === true && row.actions[0]?.action === "setting-set";
     });
     check("tui settings: with a TUI attached, each fixed-choice /config setting reads Codex's default and offers setting-set among Codex's own choices",
       readsChoices && tuiRows.length === expected.length && view.items.every((r) => !nativeRowDefect("settings", r)) && valid(view), tuiRows);
