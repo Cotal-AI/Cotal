@@ -527,7 +527,7 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
         authority: "owner",
         args,
         deadlineMs: AGENT_CALL_MS,
-        contract,
+        ...(command === AGENT_CMD_NATIVE_CONTROLS ? { readerAccepts: [contract.output.closureDigest] } : { contract }),
       });
     } catch (e) {
       const code = (e as { code?: unknown }).code;

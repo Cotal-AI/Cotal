@@ -23,9 +23,10 @@
 import { contractDigest } from "./canonical.js";
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
-import { serviceContractTable, singleDocumentClosure } from "./schema-profile.js";
+import { serviceContractTable, singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
 import type { BrowserContractSource } from "./browser-validators-build.js";
 import { AGENT_CLUSTER_REVISION, AGENT_CLUSTER_URN, AGENT_COMMANDS, type PromptContent } from "./agent-endpoint-schema.js";
+import { AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } from "./agent-native-schema.js";
 
 export * from "./agent-endpoint-schema.js";
 
@@ -48,6 +49,19 @@ const TABLE = serviceContractTable(AGENT_COMMANDS);
 
 /** The compiled input and output pair per command, compiled on first access. */
 export const AGENT_CONTRACTS = TABLE.contracts;
+
+const LEGACY_NATIVE_CONTROLS = serviceContractTable([{
+  name: "native-controls", input: AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA,
+}]).contracts;
+
+/** Legacy is the common contract. The current pin needs both runtime discovery and reader opt-in. */
+export function nativeControlsContractFor(opts: { seatOutputDigest?: string; readerAccepts?: readonly string[] } = {}):
+  Readonly<{ input: CompiledContract; output: CompiledContract }> {
+  const current = AGENT_CONTRACTS["native-controls"]!;
+  const digest = current.output.closureDigest;
+  return opts.seatOutputDigest === digest && opts.readerAccepts?.includes(digest)
+    ? current : LEGACY_NATIVE_CONTROLS["native-controls"]!;
+}
 
 /** The cluster document of the current revision, deep-frozen. */
 export const AGENT_CLUSTER: Readonly<ClusterDocument> = deepFreeze(buildClusterDocument(AGENT_CLUSTER_URN, AGENT_CLUSTER_REVISION, AGENT_COMMANDS));

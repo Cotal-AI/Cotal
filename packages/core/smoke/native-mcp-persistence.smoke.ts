@@ -1,8 +1,10 @@
 import type { Msg, NatsConnection } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } from "../src/agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_COMMANDS, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, nativeControlsContractFor } from "../src/agent-endpoint.js";
 import { buildPrincipalRequest } from "../src/endpoint-call.js";
+import { buildClusterDocument } from "../src/endpoint-cluster.js";
 import { parseEndpointReply, type EndpointReply } from "../src/endpoint-envelope.js";
+import { EndpointPrincipalServe } from "../src/endpoint-principal-serve.js";
 import { servePrincipalRoute } from "../src/endpoint-serve.js";
 import { compileContract } from "../src/schema-profile.js";
 
@@ -28,12 +30,28 @@ check("the new closed schema refuses unknown metadata and persistence on another
 
 let receive!: (err: null, msg: Pick<Msg, "subject" | "data">) => void;
 let answer!: (value: EndpointReply) => void;
+let receiveReply: typeof receive | undefined;
 let reads = 0;
+let describes = 0;
 const broker = {
-  subscribe(_filter: string, opts: { callback: typeof receive }) { receive = opts.callback; return { async drain() {} }; },
+  subscribe(filter: string, opts: { callback: typeof receive }) {
+    if (filter.includes(".ep.prin-reply.")) {
+      receiveReply = opts.callback;
+      return { unsubscribe() { receiveReply = undefined; } };
+    }
+    receive = opts.callback;
+    return { async drain() {} };
+  },
+  status() { return { stop() {}, async *[Symbol.asyncIterator]() {} }; },
   async flush() {},
   async closed() {},
-  publish(_subject: string, bytes: Uint8Array) { answer(parseEndpointReply(JSON.parse(new TextDecoder().decode(bytes)))); },
+  publish(subject: string, data: Uint8Array) {
+    if (subject.includes(".ep.prin.")) {
+      if (subject.includes(".describe.")) describes++;
+      receive(null, { subject, data });
+    } else if (receiveReply) receiveReply(null, { subject, data });
+    else answer(parseEndpointReply(JSON.parse(new TextDecoder().decode(data))));
+  },
 } as unknown as NatsConnection;
 const serving = servePrincipalRoute(broker, "fixture", principal, { endpoint: AGENT_ENDPOINT, cluster: AGENT_CLUSTER,
   handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: AGENT_CONTRACTS[name]!, handler: () => { reads++; return page([annotated, saved]); } })),
@@ -58,5 +76,54 @@ check("the current pin receives the annotated offers",
   newReply.ok && current.output.validate(newReply.data) && JSON.stringify(newReply.data).includes('"persistence":"saved"'));
 const mismatch = await call(current, `sha256:${"c".repeat(64)}`);
 check("an unknown output pin is refused before dispatch", !mismatch.ok && mismatch.error.code === "contract-mismatch" && reads === 2);
+const reader = (target: typeof principal) => {
+  const endpoint = new EndpointPrincipalServe(
+    { space: "fixture", owner: caller.owner, actor: caller.actor, card: { name: "Web" } } as ConstructorParameters<typeof EndpointPrincipalServe>[0],
+    { nc: broker } as ConstructorParameters<typeof EndpointPrincipalServe>[1],
+    {} as ConstructorParameters<typeof EndpointPrincipalServe>[2],
+    { emitRecoverable() {}, requireLifecycleUid: () => caller.uid, notLiveMsg: () => "not connected" },
+    {} as ConstructorParameters<typeof EndpointPrincipalServe>[4],
+  );
+  return (readerAccepts?: readonly string[], cursor?: string) => endpoint.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: target,
+    authority: "owner", command, args: { runtimeId: target.runtimeId, kind: "mcp", ...(cursor === undefined ? {} : { cursor }) },
+    deadlineMs: 2000, readerAccepts });
+};
+const assertLegacy = (reply: EndpointReply) => reply.ok && legacy.output.validate(reply.data) &&
+  JSON.stringify(reply.data) === JSON.stringify(page([plain, plainEnable]));
+const accepts = [current.output.closureDigest];
+const upgradedReader = reader(principal);
+const capable = await upgradedReader(accepts);
+check("an opted-in reader discovers the current pin and receives persistence",
+  capable.ok && JSON.stringify(capable.data) === JSON.stringify(page([annotated, saved])) && describes === 1);
+const olderTab = await upgradedReader();
+const olderTabNext = await upgradedReader(undefined, "c".repeat(24));
+check("after the backend caches current discovery, an old tab still gets legacy first and continuation pages",
+  assertLegacy(olderTab) && assertLegacy(olderTabNext) && describes === 1);
+const cursor = "c".repeat(24);
+const cachedPages = new Map([
+  [JSON.stringify([cursor, legacy.output.closureDigest]), olderTabNext],
+  [JSON.stringify([cursor, current.output.closureDigest]), capable],
+]);
+const oldTabPin = nativeControlsContractFor({ seatOutputDigest: current.output.closureDigest });
+const cachedLegacy = cachedPages.get(JSON.stringify([cursor, oldTabPin.output.closureDigest]));
+check("a cache partitioned by output pin serves legacy continuation bytes to an old tab after upgrade",
+  cachedLegacy !== undefined && assertLegacy(cachedLegacy));
+check("the stock selector requires both the seat pin and the reader opt-in",
+  nativeControlsContractFor({ seatOutputDigest: current.output.closureDigest }).output.closureDigest === legacy.output.closureDigest &&
+  nativeControlsContractFor({ seatOutputDigest: legacy.output.closureDigest, readerAccepts: accepts }).output.closureDigest === legacy.output.closureDigest);
 await serving.stop();
+const oldPrincipal = { ...principal, runtimeId: "runtime-legacy" };
+const oldCluster = buildClusterDocument(AGENT_CLUSTER.urn, 13, AGENT_COMMANDS.map(def => def.name === command
+  ? { ...def, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : def));
+const oldSeat = servePrincipalRoute(broker, "fixture", oldPrincipal, { endpoint: AGENT_ENDPOINT, cluster: oldCluster,
+  handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: name === command ? legacy : AGENT_CONTRACTS[name]!,
+    handler: () => ({ ...page([plain, plainEnable]), runtime: { id: oldPrincipal.runtimeId, startedAt: 1 } }) })),
+});
+await oldSeat.ready;
+const legacyReader = reader(oldPrincipal);
+const onOldSeat = await legacyReader(accepts);
+const onOldSeatAgain = await legacyReader(accepts);
+check("an opted-in reader discovers the stock seat's old pin and caches it for that runtime",
+  onOldSeat.ok && onOldSeatAgain.ok && legacy.output.validate(onOldSeat.data) && describes === 2);
+await oldSeat.stop();
 finish();
