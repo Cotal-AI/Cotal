@@ -20,6 +20,9 @@ mod linux_update;
 #[cfg(any(test, all(feature = "desktop", target_os = "linux")))]
 #[cfg_attr(not(all(feature = "desktop", target_os = "linux")), allow(dead_code))]
 mod linux_update_decide;
+#[cfg(any(test, all(feature = "desktop", target_os = "linux")))]
+#[cfg_attr(not(all(feature = "desktop", target_os = "linux")), allow(dead_code))]
+mod linux_update_read;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
 pub mod app_activity;
