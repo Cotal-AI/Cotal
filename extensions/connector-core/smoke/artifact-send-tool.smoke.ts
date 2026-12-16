@@ -1,0 +1,188 @@
+/** Run with pnpm smoke:artifact-send-tool. Uses a throwaway broker and the delivery daemon. */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND,
+  CotalEndpoint, createSpaceAuth, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
+  mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
+  type SecretStore,
+} from "@cotal-ai/core";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import {
+  DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey,
+  membershipObserverCredsKey, membershipRwCredsKey,
+} from "../../../packages/workspace/dist/index.js";
+import { startDeliveryService, type DeliveryServiceHandle } from "../../../implementations/delivery/dist/index.js";
+import { MeshAgent, cotalToolSpecs, type AgentConfig } from "../src/index.js";
+import { pickFreePort } from "./_free-port.js";
+
+const { check, finish } = createSuite();
+const space = "artifact-send";
+const channel = "work.files.reports";
+const deniedChannel = "work.readonly";
+const port = await pickFreePort();
+const servers = `nats://127.0.0.1:${port}`;
+const auth = await createSpaceAuth(space);
+const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const configPath = join(dir, "server.conf");
+writeFileSync(configPath, serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") }));
+const broker = spawn("nats-server", ["-c", configPath], { stdio: "ignore" });
+const release = teardownOnSignal(broker, dir);
+const agents: MeshAgent[] = [];
+let daemon: DeliveryServiceHandle | undefined;
+let provisioner: CotalEndpoint | undefined;
+
+async function serveArtifacts(): Promise<DeliveryServiceHandle> {
+  const identity = { kind: "injected" as const, coordinate: `memory:${space}` };
+  const rows = new Map<string, string>();
+  const store: SecretStore = {
+    identity,
+    async get(key) { return rows.get(key); },
+    async put(key, value) { rows.set(key, value); },
+    async create(key, value) { if (rows.has(key)) return false; rows.set(key, value); return true; },
+    async delete(key) { rows.delete(key); },
+  };
+  const composition = { injected: true as const };
+  await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
+  await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
+  await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
+  await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
+  const handle = await startDeliveryService({
+    context: { accountPublicKey: auth.account.pub, lifecycleUid: "artifact-send" },
+    space, servers, store, storeIdentity: identity, stateDir: join(dir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  try {
+    await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function startAgent(prov: CotalEndpoint, name: string, allowPublish: string[], root: string): Promise<MeshAgent> {
+  const identity = newIdentity();
+  const grant = {
+    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel],
+    allowPublish, capabilities: [ARTIFACTS_CAPABILITY],
+  };
+  const creds = await provisionAgent(prov, auth, identity, grant);
+  const config: AgentConfig = { ...grant, space, servers, name, creds, id: identity.id, tls: false, kind: "agent" };
+  const agent = new MeshAgent(config, { COTAL_WORKSPACE_ROOT: root });
+  agents.push(agent);
+  agent.on("error", () => {});
+  void agent.start().catch(() => {});
+  await agent.waitUntilConnected();
+  return agent;
+}
+
+function toolFor(agent: MeshAgent, env: NodeJS.ProcessEnv, name: string) {
+  const tool = cotalToolSpecs(agent.config, "smoke", env).find((spec) => spec.name === name);
+  assert.ok(tool, `${name} is offered to a holder of the artifacts capability`);
+  return (args: Record<string, unknown>) => tool.run(agent, agent.config, tool.schema.parse(args));
+}
+
+async function exercise(sender: MeshAgent, reader: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
+  const bytes = Buffer.from([0, 10, 70, 255]);
+  writeFileSync(join(workspace, "report.bin"), bytes);
+  const env = { COTAL_WORKSPACE_ROOT: workspace };
+  const send = toolFor(sender, env, "cotal_artifact_send");
+  const fetch = toolFor(reader, { COTAL_WORKSPACE_ROOT: readerRoot }, "cotal_artifact_fetch");
+  const args = { channel, path: "report.bin" };
+  const result = await send({ ...args, name: "data.bin", mediaType: "application/x-test", text: "Here is the report." });
+  assert.ok(!result.isError, result.text);
+  const receipt = result.structured as { digest: string; channel: string; seq: number };
+  const fetched = await fetch({ channel, digest: receipt.digest });
+  check("another reader fetches identical bytes through the tool", !fetched.isError &&
+    readFileSync((fetched.structured as { path: string }).path).equals(bytes), fetched.text);
+
+  const chat = await reader.ep.recallChannel(channel, 0);
+  const attachments = await listArtifacts(reader.ep, { channel });
+  const post = chat.messages[0];
+  check("one channel post has one artifact part and its acknowledged sequence was confirmed",
+    !chat.unanswered && chat.messages.length === 1 && chat.seqs[0] === receipt.seq && receipt.channel === channel &&
+    post?.from.id === sender.ep.card.id && JSON.stringify(post.parts) === JSON.stringify([
+      { kind: "text", text: "Here is the report." },
+      { kind: "artifact", name: "data.bin", mediaType: "application/x-test", digest: receipt.digest, size: bytes.length },
+    ]) && attachments.rows.length === 1 && attachments.rows[0]?.digest === receipt.digest, { chat, attachments });
+
+  await checkRefusals(sender, reader, workspace, args, receipt.seq);
+}
+
+async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: string, args: { channel: string; path: string }, since: number): Promise<void> {
+  let puts = 0, posts = 0, confirms = 0;
+  let refuseConfirm = false;
+  const invoke = sender.invokeEndpoint.bind(sender);
+  sender.invokeEndpoint = (endpoint, command, input, opts) => {
+    if (endpoint === ARTIFACTS_ENDPOINT && command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++;
+    if (endpoint === ARTIFACTS_ENDPOINT && command === ARTIFACTS_CONFIRM_ATTACH_COMMAND) {
+      confirms++;
+      if (refuseConfirm) return Promise.reject(new Error("confirmation interrupted"));
+    }
+    return invoke(endpoint, command, input, opts);
+  };
+  const publish = sender.ep.multicastWithAck.bind(sender.ep);
+  sender.ep.multicastWithAck = (text, opts) => { posts++; return publish(text, opts); };
+  const send = toolFor(sender, { COTAL_WORKSPACE_ROOT: workspace }, "cotal_artifact_send");
+  const outside = join(dir, "outside.bin");
+  writeFileSync(outside, Buffer.from([42]));
+  const escaped = await send({ ...args, path: outside });
+  check("an absolute path outside the workspace is refused before put", escaped.isError === true && puts === 0, escaped.text);
+  if (process.platform !== "win32") {
+    symlinkSync(outside, join(workspace, "link.bin"));
+    const linked = await send({ ...args, path: "link.bin" });
+    check("a symlink escape is refused before put", linked.isError === true && puts === 0, linked.text);
+  }
+  const noRoot = await toolFor(sender, {}, "cotal_artifact_send")(args);
+  check("a missing workspace root is refused before put", noRoot.isError === true && /workspace root/.test(noRoot.text) && puts === 0, noRoot.text);
+  check("the tool is absent without the artifacts capability",
+    !cotalToolSpecs({ ...sender.config, capabilities: [] }, "smoke", {}).some((spec) => spec.name === "cotal_artifact_send"));
+
+  const denied = await send({ ...args, channel: deniedChannel });
+  const deniedChat = await reader.ep.recallChannel(deniedChannel, 0);
+  check("a channel outside the post ACL is refused before put or post",
+    denied.isError === true && !deniedChat.unanswered && deniedChat.messages.length === 0 && puts === 0 && posts === 0, denied.text);
+
+  const failed = await send({ ...args, text: "x".repeat(sender.ep.maxPayload) });
+  const failedChat = await reader.ep.recallChannel(channel, since);
+  check("a failed post after put is attempted once and never confirmed", failed.isError === true && /post/.test(failed.text) &&
+    puts === 1 && posts === 1 && confirms === 0 && !failedChat.unanswered && failedChat.messages.length === 0, failed.text);
+
+  refuseConfirm = true;
+  const unconfirmed = await send(args);
+  const posted = await reader.ep.recallChannel(channel, since);
+  check("a failed confirmation reports the stored sequence without reposting", unconfirmed.isError === true &&
+    /confirmation interrupted/.test(unconfirmed.text) && (unconfirmed.structured as { seq?: number })?.seq === posted.seqs[0] &&
+    !posted.unanswered && posted.messages.length === 1 && posts === 2 && confirms === 1, { unconfirmed, posted });
+  assert.deepEqual(posted.messages[0]?.parts, [{ kind: "artifact", name: "report.bin", mediaType: "application/octet-stream",
+    digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
+}
+
+try {
+  await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
+  const identity = newIdentity();
+  const creds = await mintCreds(auth, identity, "provisioner");
+  await setupSpaceStreams({ space, servers, creds });
+  provisioner = new CotalEndpoint({ space, servers, creds, channels: [], consume: false, registerPresence: false, watchPresence: false,
+    card: { id: identity.id, name: "provisioner", kind: "endpoint" } });
+  provisioner.on("error", () => {});
+  await provisioner.start();
+  daemon = await serveArtifacts();
+  const workspace = join(dir, "writer"), readerRoot = join(dir, "reader");
+  mkdirSync(workspace);
+  mkdirSync(readerRoot);
+  const writer = await startAgent(provisioner, "writer", ["work.files.>"], workspace);
+  const reader = await startAgent(provisioner, "reader", [], readerRoot);
+  await exercise(writer, reader, workspace, readerRoot);
+} catch (error) {
+  check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));
+} finally {
+  await Promise.all(agents.map((agent) => agent.stop().catch(() => {})));
+  await provisioner?.stop().catch(() => {});
+  await daemon?.close().catch(() => {});
+  await release();
+}
+finish();
