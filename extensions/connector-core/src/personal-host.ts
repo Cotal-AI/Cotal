@@ -48,6 +48,14 @@ export interface CodexPersonalHostOptions {
   /** A connection stopped serving: withdraw anything queued for it. */
   released?: (thread: string, connection: string) => void;
   watch?: typeof WATCH;
+  /** The conversation a call came from, from what the harness itself attached to it. Defaults to
+   *  Codex's request metadata, with one conversation per server. */
+  account?: (meta: Readonly<Record<string, unknown>> | undefined) => string;
+  /** Where the transcript `facts.path` names ends now, the position its activity is published from.
+   *  Defaults to the end of the rollout file. */
+  transcriptEnd?: (transcript: string) => Promise<string>;
+  /** The harness, as its connector name and as people call it. Defaults to Codex. */
+  harness?: { connector: string; label: string };
 }
 
 export interface CodexPersonalHost extends GatewayHost {
@@ -144,6 +152,21 @@ function identityCall(o: CodexPersonalHostOptions, args: string[], cwd: string):
   });
 }
 
+/** Codex starts one server per thread: the first thread a call names is the only one it serves. */
+function oneCodexThread(): (meta: Readonly<Record<string, unknown>> | undefined) => string {
+  let served: string | undefined;
+  return (meta) => {
+    const thread = codexThreadOf(meta);
+    served ??= thread;
+    if (thread !== served) throw new Error("this Cotal server serves another Codex conversation");
+    return thread;
+  };
+}
+
+function harnessOf(o: CodexPersonalHostOptions) {
+  return { ...(o.harness ?? { connector: "codex", label: "Codex" }), transcriptEnd: o.transcriptEnd ?? ((path: string) => new JsonlFileSource(path).end()) };
+}
+
 export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPersonalHost {
   const held = new Map<string, Held>();
   const watches = new Map<string, Watch>();
@@ -151,8 +174,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   /** Identities whose retirement did not finish, by thread. */
   const pending = new Map<string, string>();
   const watch = o.watch ?? WATCH;
-  /** The one thread this server serves: Codex starts one server per thread. */
-  let served: string | undefined;
+  const { connector, label, transcriptEnd } = harnessOf(o);
+  const accountOf = o.account ?? oneCodexThread();
   let lastCwd = o.cwd ?? process.cwd();
   let opening: Promise<unknown> = Promise.resolve();
   /** Every CLI provision runs alone: a replay and a `cotal_connect` share a record lock. */
@@ -183,7 +206,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   };
   const tell = (thread: string, w: Watch, status: ApprovalNotice["status"]): void => {
     try { o.notify?.(thread, { name: w.name, status, id: w.approval.id }); }
-    catch { process.stderr.write("[cotal-codex] the person's decision could not be queued for this conversation\n"); }
+    catch { process.stderr.write(`[cotal-${connector}] the person's decision could not be queued for this conversation\n`); }
   };
   // One replay of the saved request. Only the authority's recorded answer decides anything: an
   // issued identity waits for the conversation's own cotal_connect, a refusal is final.
@@ -235,7 +258,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     if (approvalId !== undefined && watched && watched.approval.id !== approvalId)
       throw new Error("approval_id does not name this conversation's pending request; nothing was connected. Call cotal_connect with the approval_id from this conversation's own pending result, or without one");
     const prior = [...held.values()].find((h) => h.thread === thread);
-    if (prior && !prior.stopped) throw new Error("this Codex conversation already has a connection; disconnect it before connecting again");
+    if (prior && !prior.stopped) throw new Error(`this ${label} conversation already has a connection; disconnect it before connecting again`);
     if (prior) await close(prior.conn.id);
     const facts = await o.thread(thread);
     lastCwd = facts.cwd;
@@ -278,14 +301,14 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     let events: CodexPersonalEvents | undefined;
     try {
       // Approval can take minutes: activity is published from here, never from before it.
-      const start = facts.path ? await new JsonlFileSource(facts.path).end() : undefined;
+      const start = facts.path ? await transcriptEnd(facts.path) : undefined;
       const env = launchEnv(o.env, reply.env);
       const config = configFromEnv(env);
-      config.connector = "codex";
+      config.connector = connector;
       config.turnRelay = false;
-      if (eventPlaneArmed(config, env) && !facts.path) throw new Error("this mesh requires the conversation's activity, and Codex keeps no record of this conversation");
+      if (eventPlaneArmed(config, env) && !facts.path) throw new Error(`this mesh requires the conversation's activity, and ${label} keeps no record of this conversation`);
       agent = new MeshAgent(config, env, { withholdProcessCwd: true });
-      agent.on("error", () => process.stderr.write("[cotal-codex] personal connection error; inspect cotal_connection_status\n"));
+      agent.on("error", () => process.stderr.write(`[cotal-${connector}] personal connection error; inspect cotal_connection_status\n`));
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
       if (eventPlaneArmed(config, env)) events = o.events(agent, config, env, thread, facts.path!, start!);
@@ -330,12 +353,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     return h && h.thread === account ? h : undefined;
   };
   return {
-    account(_auth, meta) {
-      const thread = codexThreadOf(meta);
-      served ??= thread;
-      if (thread !== served) throw new Error("this Cotal server serves another Codex conversation");
-      return thread;
-    },
+    account: (_auth, meta) => accountOf(meta),
     open: (account, name, _context, selection, approvalId, space) => serial(() => open(account, name, selection, approvalId, space)),
     async find(account, id) {
       const h = owned(account, id);
