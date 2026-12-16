@@ -81,9 +81,10 @@ const ownerCaller = new CotalEndpoint({
 ownerCaller.on("error", () => {});
 
 const obsIdentity = newIdentity();
+const obsCreds = await mintCreds(spaceAuth, obsIdentity, "observer");
 const observer = new CotalEndpoint({
   space, servers,
-  creds: () => mintCreds(spaceAuth, obsIdentity, "observer"),
+  creds: obsCreds,
   card: { id: obsIdentity.id, name: "observer", kind: "endpoint" },
   channels: [], consume: false, registerPresence: false, watchPresence: true, watchChannels: false,
 });
