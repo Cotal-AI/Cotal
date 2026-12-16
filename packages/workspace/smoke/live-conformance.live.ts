@@ -31,8 +31,9 @@ import { runCells, type CellResult, type RunCtx, type SeatProbe } from "./live-c
 import { HARNESSES, route, type Harness } from "./live-conformance/harnesses.js";
 import { startMockProvider, type MockProvider } from "./live-conformance/mock-provider.js";
 import type { SeatRow } from "../src/owner-session/index.js";
-import { resolveTargetOrThrow } from "../src/connect.js";
+import { connectTargetOrThrow, resolveTargetOrThrow, userSignInAuth } from "../src/connect.js";
 import { renderResults } from "./live-conformance/report.js";
+import { startUserAuthFixture, type UserAuthFixture } from "./live-conformance/user-auth-mesh.js";
 
 const REPO = resolve(import.meta.dirname, "..", "..", "..");
 const CLI = join(REPO, "bin", "dist", "cotal.js");
@@ -56,6 +57,14 @@ if (unknown.length) {
 const wanted = (argvHarnesses.join(",") || process.env.COTAL_LIVE_HARNESSES || Object.keys(HARNESSES).filter((name) => name !== "claude-structured").join(",")).split(",").map((s) => s.trim()).filter(Boolean);
 const cellList = argvCells ?? process.env.COTAL_LIVE_CELLS;
 const onlyCells = cellList ? new Set(cellList.split(",").map(Number)) : undefined;
+const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
+const openMesh = process.env.COTAL_LIVE_OPEN_MESH === "1";
+const userAuth = process.env.COTAL_LIVE_USER_AUTH === "1";
+const meshSwitches = [["COTAL_LIVE_STATIC_AUTH", staticAuth], ["COTAL_LIVE_OPEN_MESH", openMesh], ["COTAL_LIVE_USER_AUTH", userAuth]].filter(([, on]) => on).map(([name]) => name);
+if (meshSwitches.length > 1) {
+  console.error(`one mesh kind per run: ${meshSwitches.join(" and ")} are both set`);
+  process.exit(1);
+}
 
 const scratch = mkdtempSync(join(tmpdir(), "cotal-live-"));
 const HOME = route() === "real" ? process.env.HOME! : join(scratch, "home");
@@ -118,19 +127,26 @@ writeFileSync(join(sandbox.XDG_CONFIG_HOME, "cotal", "config.json"), JSON.string
 const env = cliEnv(forwarded);
 const anchor = recordSmokeSandbox({ root: sandbox.ROOT, cotalHome: sandbox.COTAL_HOME, xdgConfigHome: sandbox.XDG_CONFIG_HOME });
 
-const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
-const brokerAuth = staticAuth ? ", auth: static" : process.env.COTAL_LIVE_OPEN_MESH === "1" ? ", auth: false" : "";
-writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
+const brokerAuth = staticAuth ? ", auth: static" : openMesh ? ", auth: false" : "";
+if (!userAuth) writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
 
 let up = false;
+let fixture: UserAuthFixture | undefined;
 try {
-  const u = cotal(["up", "-f", join(sandbox.ROOT, "mesh.yaml"), "--server", server, "--detach"], env);
+  fixture = userAuth ? await startUserAuthFixture(REPO, env) : undefined;
+  const u = cotal(fixture ? ["up", "--user-auth", "--idp", fixture.idp, "--detach", "--server", server, "--space", space] : ["up", "-f", join(sandbox.ROOT, "mesh.yaml"), "--server", server, "--detach"], env);
   if (u.status !== 0) throw new Error(`cotal up failed (${u.status})\n${u.stdout}\n${u.stderr}`);
   up = true;
+  if (fixture) {
+    const sub = await fixture.login();
+    const grant = cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--scope", "spawn,role:default,admin", "--label", "live conformance"], env);
+    if (grant.status !== 0) throw new Error(`cotal actor grant failed (${grant.status})\n${grant.stdout}\n${grant.stderr}`);
+  }
   process.chdir(sandbox.ROOT);
   Object.assign(process.env, { HOME, XDG_CONFIG_HOME: sandbox.XDG_CONFIG_HOME, COTAL_HOME: sandbox.COTAL_HOME });
+  const userOwner = fixture ? userSignInAuth(await connectTargetOrThrow(await resolveTargetOrThrow({ space, server }), "admin")).owner : undefined;
   const { openLiveMesh } = await import("../src/owner-session/index.js");
   const connectOwner = () => openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
   const mesh = await connectOwner();
@@ -209,6 +225,7 @@ try {
           seatTmp: sandbox.TMPDIR,
           space,
           ...(staticAuth ? { nativeObserverRefused } : {}),
+          ...(userOwner ? { userAuth: { owner: userOwner } } : {}),
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
           } : {}),
@@ -242,6 +259,7 @@ try {
     assertSmokeSandboxDown(anchor, down, { cwd: sandbox.ROOT, env });
     cotal(down, env);
   }
+  await fixture?.stop();
   await provider?.close();
   mkdirSync(OUT, { recursive: true });
   // What the scripted provider saw, one line per request, to diagnose a harness that never replied.
@@ -251,7 +269,7 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode" || r.harness === "hermes")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || ((staticAuth || userAuth) && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode" || r.harness === "hermes")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
 
 /** Use the sandbox's ordinary observer grant, which is not the owner caller. */

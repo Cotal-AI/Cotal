@@ -16,6 +16,8 @@
 #   COTAL_LIVE_SKIP_BUILD=1   use the tree as built.
 #   COTAL_LIVE_STATIC_AUTH=1  use a private static-auth mesh for native control cells.
 #   COTAL_LIVE_OPEN_MESH=1    verify refusals on an open mesh instead of using static auth.
+#   COTAL_LIVE_USER_AUTH=1    run on a local user-auth mesh: a disposable sign-in against a local identity
+#                             provider, with no external account. Not with the static or open switch.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
 

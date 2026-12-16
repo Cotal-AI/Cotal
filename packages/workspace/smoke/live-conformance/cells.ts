@@ -224,7 +224,13 @@ export interface RunCtx {
    *  space they run in. */
   readonly seatTmp?: string;
   readonly space?: string;
+  /** Set only on the user-auth mesh (`COTAL_LIVE_USER_AUTH=1`): the signed-in test user's owner id. */
+  readonly userAuth?: { readonly owner: string };
 }
+
+/** The result a cell that needs the user-auth mesh returns on any other mesh, or undefined on it. */
+export const needsUserAuthMesh = (n: number, name: string, ctx: RunCtx): CellResult | undefined =>
+  ctx.userAuth ? undefined : cell(n, name, "no-evidence", "select the user-auth mesh (COTAL_LIVE_USER_AUTH=1)");
 
 export const CELLS: [number, string, Cell][] = [
   [1, "joins; presence shows what it serves", async (p) => {
