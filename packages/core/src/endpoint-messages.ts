@@ -131,6 +131,8 @@ function isVerifiedHistoryRow(row: HistoryDrainEnvelope): row is HistoryDrainEnv
   if (!Array.isArray(row.parts) || !row.parts.every(isReadableMessagePart)) return false;
   if (row.mentions !== undefined &&
       (!Array.isArray(row.mentions) || !row.mentions.every((name) => typeof name === "string"))) return false;
+  if (row.mentionIds !== undefined &&
+      (!Array.isArray(row.mentionIds) || !row.mentionIds.every((id) => typeof id === "string"))) return false;
   if (row.replyTo !== undefined && typeof row.replyTo !== "string") return false;
   if (row.contextId !== undefined && typeof row.contextId !== "string") return false;
   return true;

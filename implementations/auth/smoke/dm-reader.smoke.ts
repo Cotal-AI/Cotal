@@ -12,10 +12,11 @@
  *           handler, acks it, survives one bearer renewal, and stops with the handler drained.
  *   U2 (2)  a spoofed `from` and an absent id are terminated before the handler runs.
  *   U3 (2)  a missing durable is refused, not created; a denied bind is refused.
- *   U4 (9+) the bearer is refused DM publish, chat publish, presence put, channel subscribe, its own
- *           `dlv_` bind, a peer's DM durable, `STREAM.INFO` on the DM stream, `$JS.API.INFO` and a
- *           durable in another space, each paired with the stock agent bearer allowed; plus the
- *           exact native-request census over start, renewal, reconnect and drain.
+ *   U4 (12+) the bearer is refused DM publish, chat publish, presence put, channel subscribe, its own
+ *           `dlv_` fetch when channel-less, a peer's `dlv_` durable, a peer's DM durable,
+ *           `STREAM.INFO` on the DM stream, `$JS.API.INFO` and a durable in another space, each
+ *           paired with the stock agent bearer allowed; plus own `dlv_` INFO and exact-row checks
+ *           and the exact native-request census over start, renewal, reconnect and drain.
  *   U5      the door x claim matrix. The base has eight routes that take a human IdP proof
  *           (`/exchange`, `/manager-instances`, `/manager-service-authority`, the three
  *           `/chat-session/*` routes, `/tool-result-human-proof/verify`, `/tool-result-consent/issue`),
@@ -53,7 +54,7 @@ import {
 } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 57;
 const { check, finish, passed, failed } = createSuite();
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const within = <T>(p: Promise<T>, ms: number): Promise<T | "deadline"> => Promise.race([p, sleep(ms).then(() => "deadline" as const)]);
@@ -286,7 +287,8 @@ try {
       ["chat-publish", (nc) => probePub(nc, chatSubject(a.space, owner, "dmreader", "general")), (nc) => probePub(nc, chatSubject(a.space, owner, "dmagent", "general"))],
       ["presence-put", (nc) => probeReq(nc, `$KV.${presenceBucket(a.space)}.${readerKey}`), (nc) => probeReq(nc, `$KV.${presenceBucket(a.space)}.${senderKey}`)],
       ["channel-subscribe", (nc) => probeSub(nc, chatSubject(a.space, "*", "*", "general")), (nc) => probeSub(nc, chatSubject(a.space, "*", "*", "general"))],
-      ["own-dlv-bind", (nc) => probeReq(nc, `$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(owner, "dmreader", readerRow.lifecycleUid!)}`), (nc) => probeReq(nc, `$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(owner, "dmagent", agentRow.lifecycleUid!)}`)],
+      ["own-dlv-next", (nc) => probeReq(nc, `$JS.API.CONSUMER.MSG.NEXT.${DLV}.${dlvDurable(owner, "dmreader", readerRow.lifecycleUid!)}`, JSON.stringify({ batch: 1, no_wait: true })), (nc) => probeReq(nc, `$JS.API.CONSUMER.MSG.NEXT.${DLV}.${dlvDurable(owner, "dmagent", agentRow.lifecycleUid!)}`, JSON.stringify({ batch: 1, no_wait: true }))],
+      ["peer-dlv-bind", (nc) => probeReq(nc, `$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(owner, "dmagent", agentRow.lifecycleUid!)}`), (nc) => probeReq(nc, `$JS.API.CONSUMER.INFO.${DLV}.${dlvDurable(owner, "dmagent", agentRow.lifecycleUid!)}`)],
       ["peer-dm-bind", (nc) => probeReq(nc, `$JS.API.CONSUMER.INFO.${DM}.${agentDurable}`), (nc) => probeReq(nc, `$JS.API.CONSUMER.INFO.${DM}.${agentDurable}`)],
       ["dm-stream-info", (nc) => probeReq(nc, `$JS.API.STREAM.INFO.${DM}`), (nc) => probeReq(nc, `$JS.API.STREAM.INFO.KV_${presenceBucket(a.space)}`)],
       ["js-api-info", (nc) => probeReq(nc, "$JS.API.INFO"), (nc) => probeReq(nc, "$JS.API.INFO")],
@@ -298,10 +300,17 @@ try {
     }
     const own_ = await probeReq(reader, `$JS.API.CONSUMER.INFO.${DM}.${readerDurable}`);
     check("U4.own-dm-bind: the dm-reader bearer binds its own dm_ (the row it does hold)", own_ === "allowed", { own: own_ });
+    const readerDlv = dlvDurable(owner, "dmreader", readerRow.lifecycleUid!);
+    const ownDlv = await probeReq(reader, `$JS.API.CONSUMER.INFO.${DLV}.${readerDlv}`);
+    check("U4.own-dlv-info: the dm-reader bearer queries CONSUMER.INFO on its own dlv_ durable", ownDlv === "allowed", { ownDlv });
     const rows = permissionsFor("dm-reader", a.space, { owner, actor: "dmreader", connId: "ibxcensus0123456789", lifecycleUid: readerRow.lifecycleUid }, {}) as { pub: { allow: string[] }; sub: { allow: string[] } };
-    check("U4.exact-rows: the profile mints exactly the three dm_ pub rows and the inbox sub row",
-      JSON.stringify(rows.pub.allow) === JSON.stringify([`$JS.API.CONSUMER.INFO.${DM}.${readerDurable}`, `$JS.API.CONSUMER.MSG.NEXT.${DM}.${readerDurable}`, `$JS.ACK.${DM}.${readerDurable}.>`])
+    check("U4.exact-rows: channel-less dm-reader mints the three dm_ pub rows, own dlv_ CONSUMER.INFO, and the inbox sub row",
+      JSON.stringify(rows.pub.allow) === JSON.stringify([`$JS.API.CONSUMER.INFO.${DM}.${readerDurable}`, `$JS.API.CONSUMER.MSG.NEXT.${DM}.${readerDurable}`, `$JS.ACK.${DM}.${readerDurable}.>`, `$JS.API.CONSUMER.INFO.${DLV}.${readerDlv}`])
         && JSON.stringify(rows.sub.allow) === JSON.stringify(["_INBOX_ibxcensus0123456789.>"]), rows);
+    const readableRows = permissionsFor("dm-reader", a.space, { owner, actor: "dmreader", connId: "ibxcensus0123456789", lifecycleUid: readerRow.lifecycleUid }, { allowSubscribe: ["general"] }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+    check("U4.exact-rows-readable: channel-readable dm-reader adds own dlv_ MSG.NEXT and ACK rows",
+      JSON.stringify(readableRows.pub.allow) === JSON.stringify([`$JS.API.CONSUMER.INFO.${DM}.${readerDurable}`, `$JS.API.CONSUMER.MSG.NEXT.${DM}.${readerDurable}`, `$JS.ACK.${DM}.${readerDurable}.>`, `$JS.API.CONSUMER.INFO.${DLV}.${readerDlv}`, `$JS.API.CONSUMER.MSG.NEXT.${DLV}.${readerDlv}`, `$JS.ACK.${DLV}.${readerDlv}.>`])
+        && JSON.stringify(readableRows.sub.allow) === JSON.stringify(["_INBOX_ibxcensus0123456789.>"]), readableRows);
   }
 
   // ---- U5: the door x claim matrix -----------------------------------------------------------------

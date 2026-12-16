@@ -12,6 +12,7 @@ import { assertIdToken } from "./endpoint-subjects.js";
 import { casLossSubjectTip, isCasLoss } from "./endpoint-records.js";
 import { endpointChannelRoute } from "./endpoint-channel-route.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
+import { validateMentionIds } from "./endpoint-mentions.js";
 import {
   anycastSubject,
   dmAddressFenceSubject,
@@ -31,7 +32,7 @@ const DM_PUBLISH_TIMEOUT_MS = 5_000;
 
 /** The options of a multicast: the concrete channel (default: the first concrete one joined), parts,
  *  thread and context links, and mentions. */
-export interface MulticastOptions { channel?: string; parts?: Part[]; replyTo?: string; contextId?: string; mentions?: string[] }
+export interface MulticastOptions { channel?: string; parts?: Part[]; replyTo?: string; contextId?: string; mentions?: string[]; mentionIds?: string[] }
 
 /** What the messaging component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time. */
@@ -44,7 +45,7 @@ export interface EndpointMessagingDeps {
 /** The messaging verbs of one endpoint: multicast (plain and serialized), unicast, anycast, and the
  *  event-payload channel. Internal: `CotalEndpoint` keeps the public methods and forwards to it. */
 export class EndpointMessaging {
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly deps: EndpointMessagingDeps, private readonly parts: Pick<EndpointParts, "history">) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly deps: EndpointMessagingDeps, private readonly parts: Pick<EndpointParts, "history" | "liveness">) {}
 
   private notLiveMsg() { return this.deps.notLiveMsg(); }
   private ref() { return this.deps.ref(); }
@@ -74,6 +75,10 @@ export class EndpointMessaging {
       );
     if (!isConcreteChannel(channel))
       throw new Error(`cannot publish to wildcard channel "${channel}" - pick a concrete sub-channel`);
+    const mentionIds = opts?.mentionIds !== undefined ? validateMentionIds(opts.mentionIds) : undefined;
+    if (mentionIds && mentionIds.length > 0) {
+      await this.parts.liveness.requirePrincipalMentions();
+    }
     const msg: CotalMessage = {
       id: randomUUID(),
       ts: Date.now(),
@@ -83,6 +88,7 @@ export class EndpointMessaging {
       // Priority/wake hint, not routing — validation (against the roster) is the connector's
       // job; core just canonicalizes and omits the field when empty.
       mentions: normalizeMentions(opts?.mentions),
+      ...(mentionIds !== undefined ? { mentionIds } : {}),
       parts: opts?.parts ?? [{ kind: "text", text }],
       replyTo: opts?.replyTo,
       contextId: opts?.contextId,

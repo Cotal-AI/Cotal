@@ -100,10 +100,10 @@ Anycast does not follow work to its end; a [workflow run](workflows.mdx) does.
 An open mesh runs no delivery daemon, so anycast there has no notices, status or cancel ([SPEC §8.1](../SPEC.md#81-anycast-request-status)).
 
 A channel mention raises a named peer's priority while keeping the message addressed to the whole channel.
-The wire carries names so that a mention can still match after a reconnect.
+The wire carries names in `mentions` (and optional canonical `<owner>.<actor>` principals in `mentionIds`, at most 32) so that a mention can match even when a target is offline or reconnects.
 Whether a mention wakes the session depends on its connector and attention settings.
-On a `live` channel, a mention also gets a durable copy for a uniquely resolved target whose read ACL permits the channel.
-That target need not be subscribed. Mentioning a peer cannot give it access to unreadable content.
+On either a `live` or a `durable` channel, a mention also gets a durable copy for a target whose read ACL permits the channel, stamped with `Cotal-Delivery-Reason: mention` (`MessageMeta.deliveryReason`).
+That target need not be subscribed, and no membership row is created. Mentioning a peer cannot give it access to unreadable content.
 
 Receivers derive the delivery mode from the broker-authorized subject.
 Payload routing fields are advisory and cannot establish that a message is a private DM or role request.

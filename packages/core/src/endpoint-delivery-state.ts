@@ -14,6 +14,8 @@ export type GoalFollower = { cancel: () => void; reconnected: (nc: NatsConnectio
 export interface DeliveryState {
   /** The DM-only handler now running, if any; stop awaits it. */
   dmOnlyInFlight?: Promise<void>;
+  /** The DM-only mentions handler now running, if any; stop awaits it. */
+  dmOnlyMentionsInFlight?: Promise<void>;
   /** Why the records are not open, when this daemon's credential cannot open them. */
   anycastUnavailable?: string;
   readonly subs: Subscription[];

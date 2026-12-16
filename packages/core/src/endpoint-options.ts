@@ -348,6 +348,8 @@ export function resolveEndpointSettings(opts: EndpointOptions, identity: Endpoin
   if (opts.dmOnly !== undefined) {
     if (typeof opts.dmOnly.handler !== "function")
       throw new Error("EndpointOptions.dmOnly.handler must be a function");
+    if (opts.dmOnly.mentions !== undefined && typeof opts.dmOnly.mentions.handler !== "function")
+      throw new Error("EndpointOptions.dmOnly.mentions.handler must be a function");
     const settle = opts.dmOnly.settleTimeoutMs;
     if (settle !== undefined && (!Number.isSafeInteger(settle) || settle <= 0))
       throw new Error("EndpointOptions.dmOnly.settleTimeoutMs must be a positive safe integer");
@@ -382,6 +384,12 @@ export interface DmOnlyOptions {
   /** Receives each authenticated DM. A resolved promise does not ack: call `delivery.ack()`. A
    *  rejection is emitted as `error` and leaves the copy unacked, so the broker redelivers it. */
   handler: (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) => void | Promise<void>;
+  /** Optional mention reader on this endpoint's own `dlv_` durable. Receives only copies whose
+   *  trusted `Cotal-Delivery-Reason` header is `mention`, serially with the same stop and reconnect
+   *  rules as `handler`; non-mention copies are acked unseen. */
+  mentions?: {
+    handler: (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) => void | Promise<void>;
+  };
   /** How long {@link CotalEndpoint.stop} waits for a running handler, in milliseconds. */
   settleTimeoutMs?: number;
 }
@@ -403,6 +411,16 @@ export class DmBindRefusedError extends Error {
   constructor(readonly stream: string, readonly durable: string, cause: unknown) {
     super(`dm-bind-refused: binding durable "${durable}" on stream "${stream}" was refused (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
     this.name = "DmBindRefusedError";
+  }
+}
+
+/** The broker refused a DM-only endpoint's bind of its own `dlv_` durable for mention reading. No
+ *  other credential or read path is tried. */
+export class DlvBindRefusedError extends Error {
+  readonly code = "dlv-bind-refused" as const;
+  constructor(readonly stream: string, readonly durable: string, cause: unknown) {
+    super(`dlv-bind-refused: binding durable "${durable}" on stream "${stream}" was refused (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
+    this.name = "DlvBindRefusedError";
   }
 }
 

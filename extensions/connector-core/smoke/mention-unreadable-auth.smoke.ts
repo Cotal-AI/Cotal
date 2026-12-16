@@ -87,11 +87,11 @@ try {
   await daemon.acquireDeliveryLease(0);
   stops.push(() => daemon.stop());
 
-  const mkAgent = async (name: string, channels: string[]) => {
+  const mkAgent = async (name: string, channels: string[], allowSubscribe: string[] = channels) => {
     const ident = newIdentity();
     const uid = mintLifecycleUid();
-    const creds = await provisionAgent(mgr, auth, ident, { subscribe: channels, allowSubscribe: channels, allowPublish: channels, lifecycleUid: uid });
-    const config: AgentConfig = { space, name, servers, creds, subscribe: channels, allowSubscribe: channels, allowPublish: channels, kind: "agent", tls: false, id: ident.id, lifecycleUid: uid };
+    const creds = await provisionAgent(mgr, auth, ident, { subscribe: channels, allowSubscribe, allowPublish: channels, lifecycleUid: uid });
+    const config: AgentConfig = { space, name, servers, creds, subscribe: channels, allowSubscribe, allowPublish: channels, kind: "agent", tls: false, id: ident.id, lifecycleUid: uid };
     const agent = new MeshAgent(config);
     agent.on("error", () => {});
     agent.start();
@@ -103,9 +103,10 @@ try {
   };
   const sender = await mkAgent("sender", ["general", "side", "log"]);
   const reader = await mkAgent("reader", ["general", "log"]);
+  const unjoined = await mkAgent("unjoined", ["side"], ["side", "log"]);
   const blind = await mkAgent("blind", ["side"]);
   const daemonSees = (id: string) => daemon.getRoster().some((p) => p.card.id === id);
-  await until(() => daemonSees(sender.id) && daemonSees(reader.id) && daemonSees(blind.id), 10_000);
+  await until(() => daemonSees(sender.id) && daemonSees(reader.id) && daemonSees(unjoined.id) && daemonSees(blind.id), 10_000);
   // What reached the sender's endpoint, for the notice's data part, which the inbox does not show.
   const senderRaw: CotalMessage[] = [];
   sender.agent.ep.on("message", (m: CotalMessage) => senderRaw.push(m));
@@ -130,12 +131,14 @@ try {
   check("1f it renders as the delivery daemon's notice, not a peer DM", notice1 !== undefined && fmtItem(notice1).startsWith("[mention notice from the delivery daemon]"), notice1 && fmtItem(notice1));
   check("1g the blind agent is given nothing", !blind.agent.peekInbox().some((i) => i.text === "please look at the build"), blind.agent.peekInbox());
 
-  // ── 2. a durable post does the same ───────────────────────────────────────────────────────
-  const sent2 = await send({ channel: "log", text: "deploy log is up", mentions: ["blind"] });
+  // ── 2. a durable post does the same, and delivers a mention copy to a readable non-member ──
+  const sent2 = await send({ channel: "log", text: "deploy log is up", mentions: ["unjoined", "blind"] });
   check("2a the durable post is sent", !sent2.isError, sent2.text);
   const post2 = await until(() => reader.agent.peekInbox().find((i) => i.channel === "log" && i.text === "deploy log is up"));
   const notice2 = post2 && (await until(() => noticeFor(post2.id ?? "")));
-  check("2b the sender gets a mention notice for the durable post", notice2 !== undefined && notice2.notice === "mention" && notice2.text.includes("@blind"), notice2);
+  check("2b the sender gets a mention notice for the durable post naming only blind", notice2 !== undefined && notice2.notice === "mention" && notice2.text.includes("@blind") && !notice2.text.includes("@unjoined"), notice2);
+  const unjoinedCopy = await until(() => unjoined.agent.peekInbox().find((i) => i.channel === "log" && i.text === "deploy log is up"));
+  check("2c the durable readable non-member receives the mention copy", unjoinedCopy !== undefined && unjoinedCopy.mentionsMe === true, unjoinedCopy);
 
   // ── 3. a post whose mentions can all read it gets no notice ───────────────────────────────
   await send({ channel: "general", text: "reader, thanks for the review", mentions: ["reader"] });

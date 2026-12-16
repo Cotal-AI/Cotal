@@ -666,7 +666,7 @@ const proto = MeshAgent.prototype as unknown as {
   // mention keeps a copy for a mentioned agent allowed to read the channel whose name is its own.
   check(
     "the cotal_send description says a live post misses an agent that is disconnected or busy, unless it mentions it",
-    send.description.includes("On a live channel, an agent that is disconnected, busy or not yet joined when you post misses it, and nothing is kept for it, unless you mention it: an agent you mention gets a copy if it may read the channel and no other agent has its name.") &&
+    send.description.includes("On a live channel, an agent that is disconnected, busy or not yet joined when you post misses it, and nothing is kept for it, unless you mention it: on either channel class, an agent you mention gets a durable copy if it may read the channel and no other agent has its name, without joining it to the channel.") &&
       !send.description.includes("Every agent on the channel receives the post"),
     send.description,
   );

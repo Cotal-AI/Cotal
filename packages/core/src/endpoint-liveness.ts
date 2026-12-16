@@ -6,7 +6,8 @@ import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { randomUUID } from "node:crypto";
-import { AuthorizationError, PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
+import { AuthorizationError, PermissionViolationError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { MentionTargetError } from "./endpoint-mentions.js";
 import {
   parseLivenessAnswer,
   responderFromProbe,
@@ -30,8 +31,16 @@ export interface EndpointLivenessDeps {
 /** One endpoint's peer-readable liveness surface: the responder it binds per plane, re-bound on
  *  every connection, and the probe that grades another responder. Internal: `CotalEndpoint` keeps
  *  the public methods and forwards to it. */
+const PRINCIPAL_MENTIONS_LIVENESS_TTL_MS = 30_000;
+
 export class EndpointLiveness {
+  private principalMentionsVerified?: { nc: NatsConnection; at: number };
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointLivenessDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "controlPlane">) {}
+
+  /** Clear connection-scoped liveness caches when the transport is torn down or rebuilt. */
+  resetConnection(): void {
+    this.principalMentionsVerified = undefined;
+  }
 
   private notLiveMsg() { return this.deps.notLiveMsg(); }
   private emitRecoverable(err: Error) { this.deps.emitRecoverable(err); }
@@ -146,7 +155,12 @@ export class EndpointLiveness {
         } catch {
           responder = "unknown";
         }
-        const answer: LivenessAnswer = { plane, responder, instance };
+        const answer: LivenessAnswer = {
+          plane,
+          responder,
+          instance,
+          ...(plane === "delivery" ? { principalMentionsVersion: 1 as const } : {}),
+        };
         try { m.respond(JSON.stringify(answer)); } catch { /* the requester is gone */ }
       }
       // The loop itself ends only on a SUBSCRIPTION-level fault (the connection went away), which
@@ -184,6 +198,7 @@ export class EndpointLiveness {
     let outcome: ProbeOutcome;
     let answered: ResponderState | undefined;
     let instance: string | undefined;
+    let principalMentionsVersion: 1 | undefined;
     try {
       const m = await this.parts.controlPlane.requestBoundReply(this.conn.nc, reqSubject, "", reply, timeoutMs);
       let body: unknown;
@@ -195,14 +210,39 @@ export class EndpointLiveness {
       outcome = parsed ? "replied" : "malformed";
       answered = parsed?.responder;
       instance = parsed?.instance;
+      principalMentionsVersion = parsed?.principalMentionsVersion;
     } catch (e) {
       outcome = this.parts.anycastRail.isNoResponders(e) ? "noResponders" : this.probeFailureOutcome(e);
     }
     // `instance` rides ONLY a reply that was read. Every other outcome means no responder answered,
     // so there is no responder to name, and a token attached to an `unbound` or an `unknown` would
     // claim one had. It stays absent on those arms by construction: nothing assigns it.
-    const verdict: LivenessAnswer = { plane, responder: responderFromProbe(outcome, answered) };
-    return instance === undefined ? verdict : { ...verdict, instance };
+    return {
+      plane,
+      responder: responderFromProbe(outcome, answered),
+      ...(instance === undefined ? {} : { instance }),
+      ...(principalMentionsVersion === 1 ? { principalMentionsVersion } : {}),
+    };
+  }
+
+  /** Verify that the space's bound delivery daemon advertises `principalMentionsVersion: 1`.
+   *  Cached per connection for 30 s and cleared on disconnect/reconnect. Refuses with
+   *  `TARGET_UNAVAILABLE` so a post with principal mentions never silently drops mentions. */
+  async requirePrincipalMentions(ttlMs = PRINCIPAL_MENTIONS_LIVENESS_TTL_MS): Promise<void> {
+    const nc = this.conn.nc;
+    if (!nc) throw new Error(this.notLiveMsg());
+    const now = Date.now();
+    if (this.principalMentionsVerified && this.principalMentionsVerified.nc === nc && now - this.principalMentionsVerified.at < ttlMs) {
+      return;
+    }
+    const answer = await this.probeLiveness("delivery");
+    if (answer.responder !== "bound" || answer.principalMentionsVersion !== 1) {
+      throw new MentionTargetError(
+        "TARGET_UNAVAILABLE",
+        `delivery daemon for space "${this.identity.space}" does not advertise principalMentionsVersion 1 (responder=${answer.responder})`,
+      );
+    }
+    this.principalMentionsVerified = { nc, at: Date.now() };
   }
 
   /** Grade a failed probe that was NOT a no-responders answer. Both arms return an outcome that

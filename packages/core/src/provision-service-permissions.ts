@@ -357,17 +357,31 @@ export function sessionCallerPermissions(space: string, pr: MintPrincipal, pin: 
   };
 }
 
-/** The own-DM reader rows (#4189): CONSUMER.INFO and MSG.NEXT on the principal's own
- *  lifecycle-keyed `dm_` durable, its `$JS.ACK` subtree, and the connection inbox. Nothing else:
- *  no publish of any message, no CONSUMER.CREATE (the durable is provisioned, never created), no
- *  `$JS.API.INFO`, no STREAM.INFO, no presence, channel, CHAT or `dlv_` row. It is exactly what
- *  `EndpointOptions.dmOnly` sends. */
-export function dmReaderPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+/** The own-DM and mention reader rows: CONSUMER.INFO and MSG.NEXT on the principal's own
+ *  lifecycle-keyed `dm_` durable and its `$JS.ACK` subtree, CONSUMER.INFO on the lifecycle's own
+ *  `dlv_` durable, MSG.NEXT and `$JS.ACK` on that `dlv_` durable only when the lifecycle's read ACL
+ *  is non-empty, and the connection inbox. Nothing else: no publish of any message, no
+ *  CONSUMER.CREATE (durables are provisioned, never created), no `$JS.API.INFO`, no STREAM.INFO,
+ *  and no presence, channel, or CHAT row. Matches `EndpointOptions.dmOnly`. */
+export function dmReaderPermissions(space: string, pr: MintPrincipal, allowSubscribe: readonly string[] = []): Record<string, unknown> {
   if (!pr.lifecycleUid)
-    throw new Error('permissionsFor(dm-reader): a lifecycleUid is required - the dm_ durable name is lifecycle-keyed (SPEC 13.1)');
-  const DM = dmStream(space), dmD = dmDurable(pr.owner, pr.actor, assertLifecycleToken(pr.lifecycleUid));
+    throw new Error('permissionsFor(dm-reader): a lifecycleUid is required - the dm_ and dlv_ durable names are lifecycle-keyed (SPEC 13.1)');
+  const uid = assertLifecycleToken(pr.lifecycleUid);
+  const DM = dmStream(space), dmD = dmDurable(pr.owner, pr.actor, uid);
+  const DLV = dlvStream(space), dlvD = dlvDurable(pr.owner, pr.actor, uid);
   return {
-    pub: { allow: [`$JS.API.CONSUMER.INFO.${DM}.${dmD}`, `$JS.API.CONSUMER.MSG.NEXT.${DM}.${dmD}`, `$JS.ACK.${DM}.${dmD}.>`] },
+    pub: {
+      allow: [
+        `$JS.API.CONSUMER.INFO.${DM}.${dmD}`,
+        `$JS.API.CONSUMER.MSG.NEXT.${DM}.${dmD}`,
+        `$JS.ACK.${DM}.${dmD}.>`,
+        `$JS.API.CONSUMER.INFO.${DLV}.${dlvD}`,
+        ...(allowSubscribe.length > 0 ? [
+          `$JS.API.CONSUMER.MSG.NEXT.${DLV}.${dlvD}`,
+          `$JS.ACK.${DLV}.${dlvD}.>`,
+        ] : []),
+      ],
+    },
     sub: { allow: [`_INBOX_${pr.connId}.>`] },
   };
 }

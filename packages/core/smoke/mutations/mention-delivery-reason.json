@@ -1,0 +1,107 @@
+{
+  "suite": [
+    "packages/core/smoke/mention-delivery-reason-auth.smoke.ts"
+  ],
+  "guard": "principal mentions route via authenticated Plane-3 delivery reasons, re-check current read ACL before DLV transfer, preserve mention signal across catch-up, fail closed against legacy daemons, isolate dmOnly.mentions to own lifecycle dlv_, and narrowAcl never creates or widens ACL rows",
+  "command": "pnpm smoke:mention-delivery-reason:auth",
+  "proveWith": "node scripts/mutation-proof.mjs --config packages/core/smoke/mutations/mention-delivery-reason.json",
+  "mutations": [
+    {
+      "name": "M1: fan-out drops mentioned flag on durable-channel member copy",
+      "file": "packages/core/src/endpoint-delivery-plane.ts",
+      "find": "          ...(isMention ? { mentioned: true as const } : {}),",
+      "replace": "",
+      "expectRed": "R1: durable member named in mentionIds receives 1 DLV copy with deliveryReason: mention",
+      "cell": "R1"
+    },
+    {
+      "name": "M2: fan-out stamps mentioned on every durable-channel member copy",
+      "file": "packages/core/src/endpoint-delivery-plane.ts",
+      "find": "          ...(isMention ? { mentioned: true as const } : {}),",
+      "replace": "          mentioned: true as const,",
+      "expectRed": "R2: durable member not named receives 1 DLV copy with deliveryReason: durable-channel",
+      "cell": "R2"
+    },
+    {
+      "name": "M3: readerHandle drops current-ACL re-check before DLV transfer",
+      "file": "packages/core/src/endpoint-delivery-plane.ts",
+      "find": "    if (!channelInAllow(acl, entry.channel, this.conn.pluginChannelsEnabled)) { m.ack(); return; }",
+      "replace": "    void acl;",
+      "expectRed": "R9: revoke before transfer drops restricted copy for X while P1 (X on allowch) and P2 (Y on restr) deliver",
+      "cell": "R9"
+    },
+    {
+      "name": "M4: readerHandle omits Cotal-Delivery-Reason header on DLV publish",
+      "file": "packages/core/src/endpoint-delivery-plane.ts",
+      "find": "      frameHeaders.set(\n        DELIVERY_REASON_HEADER,\n        entry.mentioned === true || entry.reason === \"live-mention\" ? \"mention\" : \"durable-channel\",\n      );",
+      "replace": "",
+      "expectRed": "R1: durable member named in mentionIds receives 1 DLV copy with deliveryReason: mention",
+      "cell": "R1"
+    },
+    {
+      "name": "M5: readDlvCopy omits deliveryReason from delivered copy",
+      "file": "packages/core/src/endpoint-delivery-frame.ts",
+      "find": "  return { kind: \"deliver\", msg, ...(deliveryReason ? { deliveryReason } : {}) };",
+      "replace": "  return { kind: \"deliver\", msg };",
+      "expectRed": "R1: durable member named in mentionIds receives 1 DLV copy with deliveryReason: mention",
+      "cell": "R1"
+    },
+    {
+      "name": "M6: catchupCopy omits mentioned stamp during join activation backfill",
+      "file": "packages/core/src/endpoint-durable.ts",
+      "find": "            ...(catchupMentioned(msg, owner) ? { mentioned: true as const } : {}),",
+      "replace": "",
+      "expectRed": "R10: catch-up backfill copy stamps mentioned so join activation window delivers deliveryReason: mention",
+      "cell": "R10"
+    },
+    {
+      "name": "M7: multicastWithAck skips delivery-daemon principalMentionsVersion gate",
+      "file": "packages/core/src/endpoint-messaging.ts",
+      "find": "    if (mentionIds && mentionIds.length > 0) {\n      await this.parts.liveness.requirePrincipalMentions();\n    }",
+      "replace": "",
+      "expectRed": "R12: writer refuses mentionIds with TARGET_UNAVAILABLE against legacy daemon and stores nothing",
+      "cell": "R12"
+    },
+    {
+      "name": "M8: pumpDmOnlyMentionsLoop forwards non-mention DLV copies to mentions handler",
+      "file": "packages/core/src/endpoint-consumers.ts",
+      "find": "        if (copy.deliveryReason !== \"mention\") {\n          m.ack();\n          continue;\n        }",
+      "replace": "",
+      "expectRed": "R13: dmOnly.mentions surfaces only mention copies and acks member copies unseen",
+      "cell": "R13"
+    },
+    {
+      "name": "M9: dmReaderPermissions widens dlv_ CONSUMER.INFO grant across lifecycles",
+      "file": "packages/core/src/provision-service-permissions.ts",
+      "find": "        `$JS.API.CONSUMER.INFO.${DLV}.${dlvD}`,",
+      "replace": "        `$JS.API.CONSUMER.INFO.${DLV}.*`,",
+      "expectRed": "R14: dm-reader credential binds own dlv_ and is refused another lifecycle's dlv_ by broker",
+      "cell": "R14"
+    },
+    {
+      "name": "M10: narrowAcl writes caller allowSubscribe directly instead of intersecting with curAllow",
+      "file": "packages/core/src/acls.ts",
+      "find": "    for (const entry of allowSubscribe) {\n      if (patternInAllow(curAllow, entry, pluginChannelsEnabled)) add(entry);\n    }\n    for (const entry of curAllow) {\n      if (patternInAllow(allowSubscribe, entry, pluginChannelsEnabled)) add(entry);\n    }\n    if (curAllow.every((entry) => patternInAllow(kept, entry, pluginChannelsEnabled))) return \"unchanged\";",
+      "replace": "    for (const entry of allowSubscribe) add(entry);",
+      "expectRed": "N2: narrowAcl with a wider list keeps only entries covered by old live list and leaves issuedAllowSubscribe byte-equal",
+      "cell": "N2"
+    },
+    {
+      "name": "M11: narrowAcl creates a row instead of returning absent when the ACL row is missing",
+      "file": "packages/core/src/acls.ts",
+      "find": "    const cur = await readAcl(kv, owner, lifecycleUid);\n    if (!cur) return \"absent\";\n    const curAllow = cur.record.allowSubscribe;",
+      "replace": "    const cur = await readAcl(kv, owner, lifecycleUid);\n    if (!cur) { await commitAcl(kv, owner, lifecycleUid, allowSubscribe, pluginChannelsEnabled); return \"narrowed\"; }\n    const curAllow = cur.record.allowSubscribe;",
+      "expectRed": "N1: narrowAcl on absent or tombstoned row returns absent and leaves ACL bucket keys/revisions unchanged",
+      "cell": "N1"
+    }
+  ],
+  "why": [
+    "M1-M2 prove fan-out sets the mention flag for named members and withholds it for unmentioned members.",
+    "M3 proves the reader re-checks live ACLs before writing to DLV so a revoke-before-transfer cannot leak restricted text.",
+    "M4-M5 prove the authenticated Cotal-Delivery-Reason header crosses the DLV boundary and surfaces on MessageMeta.",
+    "M6 proves join activation catch-up preserves the mention flag for posts inside the join window.",
+    "M7 proves the writer refuses mentionIds against a daemon that does not advertise principalMentionsVersion.",
+    "M8-M9 prove dmOnly.mentions drops non-mention channel copies and stays broker-isolated to its own lifecycle dlv_ durable.",
+    "M10-M11 prove narrowAcl cannot widen an existing ACL or create one for an absent or tombstoned lifecycle."
+  ]
+}

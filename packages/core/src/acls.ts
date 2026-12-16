@@ -274,6 +274,59 @@ async function writeAcl(
 }
 
 /**
+ * Narrow one lifecycle's live read ACL. Intersects `allowSubscribe` with the current live list via
+ * {@link patternInAllow}. Never creates a row (absent or tombstoned returns `"absent"`, nothing
+ * written) and never raises the live list or the mint-time ceiling. One CAS write, retried on a
+ * revision conflict; idempotent.
+ */
+export async function narrowAcl(
+  kv: KV,
+  owner: string,
+  lifecycleUid: string,
+  allowSubscribe: string[],
+  pluginChannelsEnabled = false,
+): Promise<"narrowed" | "unchanged" | "absent"> {
+  if (pluginChannelsEnabled) for (const channel of allowSubscribe) classifyChannel(channel);
+  const key = aclKey(owner, lifecycleUid);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const cur = await readAcl(kv, owner, lifecycleUid);
+    if (!cur) return "absent";
+    const curAllow = cur.record.allowSubscribe;
+    const kept: string[] = [];
+    const seen = new Set<string>();
+    const add = (entry: string): void => {
+      if (seen.has(entry)) return;
+      seen.add(entry);
+      kept.push(entry);
+    };
+    for (const entry of allowSubscribe) {
+      if (patternInAllow(curAllow, entry, pluginChannelsEnabled)) add(entry);
+    }
+    for (const entry of curAllow) {
+      if (patternInAllow(allowSubscribe, entry, pluginChannelsEnabled)) add(entry);
+    }
+    if (curAllow.every((entry) => patternInAllow(kept, entry, pluginChannelsEnabled))) return "unchanged";
+    const next: AclRecord = {
+      allowSubscribe: kept,
+      issuedAllowSubscribe: [...(cur.record.issuedAllowSubscribe ?? curAllow)],
+      revision: (cur.record.revision ?? 0) + 1,
+      updatedAt: Date.now(),
+    };
+    try {
+      await kv.update(key, new TextEncoder().encode(JSON.stringify(next)), cur.revision);
+      return "narrowed";
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error(
+    `acl narrow exhausted retries for ${owner} uid ${lifecycleUid}${lastErr ? ` - last error: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}` : ""}`,
+    lastErr instanceof Error ? { cause: lastErr } : undefined,
+  );
+}
+
+/**
  * Fence a retiring lifecycle: narrow its read-ACL row to `allowSubscribe: []`, keeping the mint-time
  * ceiling. A compare-and-set update of the existing row at the revision just read, retried when the
  * revision moved; it NEVER creates a row. Returns `"absent"` when there is no usable row (never written,
