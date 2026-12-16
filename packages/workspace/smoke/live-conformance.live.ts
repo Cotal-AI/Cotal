@@ -13,7 +13,7 @@
  *
  * Writes `results.json` and `results.md` to `COTAL_LIVE_OUT` (default `./live-conformance-results`).
  * `COTAL_LIVE_HARNESSES=codex,pi` picks harnesses; `COTAL_LIVE_CELLS=1,3,15` picks cells. Arguments do the
- * same where the environment cannot be set: `pnpm smoke:live-conformance:live codex pi --cells=1,3,15`,
+ * same where env vars cannot be set: `pnpm smoke:live-conformance:live codex pi --cells=1,3,15`,
  * or with the cell numbers as plain arguments: `pnpm smoke:live-conformance:live codex pi 1 3 15`.
  *
  * Run: pnpm smoke:live-conformance:live, or packages/workspace/smoke/live-conformance/run.sh from a

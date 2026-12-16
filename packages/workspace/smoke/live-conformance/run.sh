@@ -17,10 +17,10 @@
 #   COTAL_LIVE_STATIC_AUTH=1  use a private static-auth mesh for native control cells.
 #   COTAL_LIVE_OPEN_MESH=1    verify refusals on an open mesh instead of using static auth.
 set -euo pipefail
-cd "$(dirname "$0")/../../../.."
+cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
 
 PREFIX="${COTAL_LIVE_PREFIX:-$HOME/.cache/cotal-live}"
-CHECKSUMS=packages/workspace/smoke/live-conformance/checksums.sha256
+CHECKSUMS="${COTAL_LIVE_CHECKSUMS:-packages/workspace/smoke/live-conformance/checksums.sha256}"
 CODEX_VERSION="${COTAL_LIVE_CODEX_VERSION:-0.173.0}"
 OPENCODE_VERSION="${COTAL_LIVE_OPENCODE_VERSION:-2.4.3}"
 CLAUDE_VERSION="${COTAL_LIVE_CLAUDE_VERSION:-2.1.332}"
@@ -40,12 +40,16 @@ want() {
 }
 
 # Download $1 as $3 and keep it only if its SHA-256 is the one committed in $CHECKSUMS under $2.
+# COTAL_LIVE_CHECKSUMS and COTAL_LIVE_ASSET_ROOT (a local directory laid out as the keys are) exist for
+# the install guard smoke, which sources this file to call the install functions; the hash is still
+# checked against the checksum file.
 fetch_pinned() {
   local url="$1" key="$2" out="$3" sum
   sum="$(awk -v key="$key" '$2 == key { print $1 }' "$CHECKSUMS")"
   [[ -n "$sum" ]] || { echo "no SHA-256 committed for $key in $CHECKSUMS"; return 1; }
-  curl -fsSL --retry 2 "$url" -o "$out" || return 1
-  printf '%s  %s\n' "$sum" "$out" | sha256sum -c --quiet -
+  [[ -z "${COTAL_LIVE_ASSET_ROOT:-}" ]] || url="file://$COTAL_LIVE_ASSET_ROOT/$key"
+  curl -fsSL --retry 2 "$url" -o "$out" || { echo "download failed for $key"; return 1; }
+  printf '%s  %s\n' "$sum" "$out" | sha256sum -c --quiet - > /dev/null 2>&1 || { echo "SHA-256 mismatch for $key"; return 1; }
 }
 
 linux_arch() {
@@ -100,6 +104,8 @@ install_harnesses() {
   # Hermes runs through `uv run --project extensions/connector-hermes`, which pins Hermes itself.
   ! want hermes || command -v uv > /dev/null || step uv install_uv
 }
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 [[ "${COTAL_LIVE_INSTALL:-}" == 1 ]] && install_harnesses
 export COTAL_LIVE_BIN_PATH="$PREFIX/bin${COTAL_LIVE_BIN_PATH:+:$COTAL_LIVE_BIN_PATH}"
