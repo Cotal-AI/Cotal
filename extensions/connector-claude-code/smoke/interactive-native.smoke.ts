@@ -264,7 +264,7 @@ async function rewinding(reader: ReturnType<typeof startReader>): Promise<void> 
   check("a restore asks the mod to rewind there, applies, and makes the earlier view stale",
     restoreAsk?.op === "rewind" && restoreAsk.preview === false && restored.ok && restored.data.state.status === "applied" &&
     !stale.ok && stale.code === "failed-precondition", { restoreAsk, restored, stale });
-  const again = await read("checkpoints");
+  const again = read("checkpoints");
   await answer(await expectOp(reader, "checkpoints"), { op: "checkpoints", points: [{ index: 2, digest: "0a1b2c3d" }] });
   const fresh = await again;
   const freshRev = fresh.ok ? fresh.data.revision : "";

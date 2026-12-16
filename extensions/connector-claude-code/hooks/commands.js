@@ -435,7 +435,10 @@ async function rewind($, { index, digest: expected, preview }) {
 }
 
 // Whether Claude Code offers its own /rename in this session, as its command list says.
-const renamable = async ($) => (await $.command.list()).some((entry) => entry.name === 'rename' && entry.source === 'builtin');
+// A function declaration: Claude Code's loader follows `$` only into declared functions.
+async function renamable($) {
+  return (await $.command.list()).some((entry) => entry.name === 'rename' && entry.source === 'builtin');
+}
 const TITLE = /^[^\p{C}\u2028\u2029]{1,120}$/u;
 
 // Renames this session with Claude Code's own /rename, between turns. The title is checked again
