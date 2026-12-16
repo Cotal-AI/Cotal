@@ -63,4 +63,58 @@ const list = (runtime: string, seq: number, items: unknown[]) => ({ runtime: { i
   s.close();
 }
 
+// ── the process that queued it was replaced: the cancel is refused here, with no call ──
+for (const [what, next] of [["runtime", at("rt2", 2)], ["lifecycle", at("rt1", 2, "v".repeat(26))]] as const) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  seat.answers.set("sent", (pin) => list(pin!.runtimeId, pin!.runtimeId === "rt1" && pin!.uid === UID ? 1 : 2, [turnRow(A, 1, "queued")]));
+  seat.answers.set("command-cancel", () => ({ state: { kind: "cancelled" } }));
+  const s = openSession(seat);
+  await settle();
+  seat.setPresence(next);
+  let refused: unknown;
+  try { await s.cancel(A); } catch (e) { refused = e; }
+  check(`a replaced process (${what} changed) refuses the cancel of an adopted item`, refused instanceof Error && /another process now serves the agent/.test((refused as Error).message), refused);
+  check(`...and sends no command-cancel (${what})`, seat.sentTo("command-cancel").length === 0, seat.calls);
+  s.close();
+}
+
+// ── only `queued` is adopted ──
+{
+  const T = "t".repeat(26);
+  const S = "s".repeat(26);
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  seat.answers.set("sent", (pin) => list(pin!.runtimeId, 1, [turnRow(T, 1, "taken"), turnRow(S, 2, "started")]));
+  seat.answers.set("command-cancel", () => ({ state: { kind: "cancelled" } }));
+  const s = openSession(seat);
+  await settle();
+  check("taken and started rows are not adopted", s.state().sent.length === 0, s.state().sent);
+  const a = await s.cancel(T);
+  const b = await s.cancel(S);
+  check("...so cancelling them sends nothing", a === undefined && b === undefined && seat.sentTo("command-cancel").length === 0, seat.calls);
+  s.close();
+}
+
+// ── nothing the earlier session sent is ever sent again ──
+{
+  const C = "c".repeat(26);
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  const command = { id: C, n: 2, kind: "command", status: "queued", at: ts, target: "command", name: "review" };
+  seat.answers.set("sent", (pin) => list(pin!.runtimeId, (seat.presenceNow as { sent: { seq: number } }).sent.seq, [turnRow(A, 1, "queued"), command]));
+  seat.answers.set("command-cancel", () => ({ state: { kind: "cancelled" } }));
+  seat.answers.set("command-state", () => ({ state: { kind: "queued" } }));
+  const s = openSession(seat);
+  await settle();
+  seat.setPresence(at("rt1", 2));
+  await settle();
+  await s.follow(C);
+  await s.cancel(A);
+  const sends = seat.calls.filter((c) => ["turn", "command", "turn-now", "steer"].includes(c.command));
+  check("an adopted turn and command show once each, as queued", s.state().sent.length === 2 && s.state().sent.every((i) => i.state.kind === "queued" || i.state.kind === "cancelled"), s.state().sent);
+  check("no turn, command or steer is ever sent again", sends.length === 0, sends);
+  s.close();
+}
+
 finish();
