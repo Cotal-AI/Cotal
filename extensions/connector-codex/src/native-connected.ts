@@ -49,7 +49,7 @@
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
-import type { NativeActionName, NativeKind, NativeSessionRow } from "@cotal-ai/core";
+import type { NativeActionName, NativeKind, NativeRow, NativeSessionRow, NativeSettingRow } from "@cotal-ai/core";
 import { codexNative, type NativeHost } from "./native.js";
 import { historyRow, sessionRow, type CodexHistoryItem } from "./native-rows.js";
 
@@ -107,12 +107,7 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       if (q.kind === "history") return sessions.history(q);
       const page = await inner.read(q);
       // Nothing here writes the person's own config: a setting is shown, never editable.
-      return { ...page, items: page.items.map((row) => {
-        if (q.kind !== "settings") return { ...row, actions: [] };
-        const shown: Record<string, unknown> = { ...row, actions: [], editable: false };
-        delete shown.choices;
-        return shown as typeof row;
-      }) };
+      return { ...page, items: page.items.map((row): NativeRow => (isSettingRow(row) ? readOnlySetting(row) : { ...row, actions: [] })) };
     },
     async act(req: NativeActRequest) {
       const row = sessions.row(req.resourceId);
@@ -130,6 +125,17 @@ export function connectedCodexNative(codex: ConnectedCodex, thread: string, cwd:
       return { status: "applied" };
     },
   };
+}
+
+/** A settings row: the only row kind with a `setting` and an `editable` field. */
+function isSettingRow(row: NativeRow): row is NativeSettingRow {
+  return "setting" in row && "editable" in row;
+}
+
+/** A setting as a connected conversation shows it: its value, never editable, with no choices. */
+function readOnlySetting(row: NativeSettingRow): NativeSettingRow {
+  const base = { id: row.id, title: row.title, scope: row.scope, setting: row.setting, actions: [], editable: false, ...(row.description !== undefined ? { description: row.description } : {}) };
+  return typeof row.value === "boolean" ? { ...base, value: row.value } : { ...base, value: row.value };
 }
 
 /** The connected conversation's sessions: its own first, then the saved and then the archived
