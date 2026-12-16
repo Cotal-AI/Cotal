@@ -912,6 +912,25 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const r = await act(s.lane, view, by(view, "check-updates-on-startup").id, false);
     check("settings: a write that config/read does not show from the user layer is unknown", r.ok && r.data.state.status === "unknown", r);
   }
+  {
+    // A model_verbosity value from the packaged defaults layer offers the write, and it applies.
+    const s = setup();
+    s.origins.model_verbosity = { name: { type: "packagedDefaults" } };
+    s.origins.check_for_update_on_startup = { name: { type: "legacyManagedConfigTomlFromFile" } };
+    const write = s.host.nativeWrite.bind(s.host);
+    s.host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      if (method === "config/batchWrite") s.origins[params.key as string] = { name: { type: "user" } };
+      return out;
+    };
+    const view = await page(s.lane, "settings");
+    const verbosity = by(view, "response-verbosity");
+    const r = await act(s.lane, view, verbosity.id, "high");
+    const managed = by(view, "check-updates-on-startup");
+    check("settings: a packaged-default model_verbosity offers setting-set and its write applies from the user layer; a managed value offers nothing",
+      verbosity.editable && verbosity.actions[0]?.action === "setting-set" && r.ok && r.data.state.status === "applied"
+      && !managed.editable && managed.actions.length === 0, { verbosity, managed, r });
+  }
   // ---- TUI settings (a Codex TUI attached to the seat's thread) ----
   const tuiSetup = (tui: Record<string, unknown> = {}, tuiOrigins: Record<string, string> = {}) => {
     const s = setup();
@@ -979,6 +998,20 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
     const unlisted = await driver.nativeWrite("config/batchWrite", { key: "tui.theme", value: "dark" }).then(() => "sent", (e: Error) => e.message);
     check("the driver writes only the listed [tui] keys, not tui.theme", unlisted === "a setting names one listed config key and a scalar", unlisted);
+  }
+  {
+    // Layers at or below user offer the write; sessionFlags, project and managed ones do not.
+    const layers = { packagedDefaults: true, mdm: true, system: true, enterpriseManaged: true, user: true, project: false, sessionFlags: false, legacyManagedConfigTomlFromFile: false };
+    const rows: unknown[] = [];
+    let ok = true;
+    for (const [layer, offered] of Object.entries(layers)) {
+      const { lane } = tuiSetup({ animations: false }, { animations: layer });
+      const view = await page(lane, "settings");
+      const row = by(view, "tui-animations");
+      rows.push({ layer, editable: row.editable, actions: row.actions.length });
+      ok &&= row.editable === offered && row.actions.length === (offered ? 1 : 0);
+    }
+    check("tui settings: a value from a layer at or below user offers setting-set, one from sessionFlags, project or managed config does not", ok, rows);
   }
 }
 
