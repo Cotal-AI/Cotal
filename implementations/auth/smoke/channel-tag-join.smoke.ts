@@ -6,6 +6,7 @@ import { jetstream, PubHeaders, type StoredMsg } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { openJoin, provisionJoin } from "../src/channel-tag-join.js";
 import type { JoinCreator, JoinStore } from "../src/channel-tag-join.js";
+import { prepareTagWrite, proposeTagMutation } from "../src/tag-store-proposal.js";
 import type { VerifiedTagObject } from "../src/tag-store-records.js";
 import {
   at, defaultMessageSize, discardAck, dupeMs, input, intercept, latch, nextRevision, owner, reopen, restart, revision,
@@ -14,6 +15,7 @@ import {
 
 const suite = createSuite();
 const stream = "JOIN_FIXTURE";
+const sizeBound = 4700;
 const subject = "$KV.join_fixture.entry.v1";
 const maxCharge = defaultMessageSize + Buffer.byteLength(subject) + 34;
 const full = { maxMessages: 6, registrations: 1 };
@@ -355,6 +357,10 @@ async function size(f: Fixture, store: JoinStore) {
   const wide = { kind: "channel", id: "a".repeat(3500) } as VerifiedTagObject;
   const mutation = { ...input("x").mutation, object: wide };
   const req = input("wide", { mutation });
+  const planned = proposeTagMutation([], 0, prepareTagWrite({ ...mutation, fixtureTimeMs: at, operationRef: "wide" }));
+  assert.equal(planned.status, "stored");
+  const encoded = planned.status === "stored" ? Buffer.byteLength(JSON.stringify({ assignments: planned.assignments, audit: planned.change.entries })) : 0;
+  assert.ok(encoded > sizeBound, `the complete mutation encodes to ${encoded} bytes, which must exceed the ${sizeBound} byte bound`);
   const entry = await store.admit(req, 1);
   assert.equal(entry.status, "admitted");
   const result = await store.decide(entry.creator);
@@ -405,7 +411,7 @@ const cells: readonly [string, () => Promise<void>][] = [
   ["J06/J14: exact decimal stale is durably distinct; missing and stale proofs close release", () => using(staleAndMissingAuthority)],
   ["J12: a native successor with altered terminal bytes cannot prove the attempted Save", () => using(corruptSuccessor)],
   ["J12: a skipped leader position is unproved; the intact broker history proves the original result", () => using(gappedRead)],
-  ["J16: escaped UTF-8 input fits Reg but complete mutation does not; typed refusal is retained", () => using(size, { maxMessageSize: 4700 })],
+  ["J16: escaped UTF-8 input fits Reg but complete mutation does not; typed refusal is retained", () => using(size, { maxMessageSize: sizeBound })],
   ["J16: native message cap includes headers and the leader returns the exact frozen terminal", () => using(nativeLimit)],
 ];
 
