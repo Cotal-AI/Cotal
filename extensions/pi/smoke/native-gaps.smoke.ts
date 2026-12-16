@@ -175,8 +175,23 @@ try {
   const authStorage = AuthStorage.inMemory();
   authStorage.setRuntimeApiKey("pi-gaps-faux", "test-key");
   const modelRegistry = ModelRegistry.inMemory(authStorage);
+  const fauxModel = faux.getModel();
+  modelRegistry.registerProvider("pi-gaps-faux", {
+    baseUrl: fauxModel.baseUrl,
+    apiKey: "test-key",
+    api: faux.api,
+    models: [{
+      id: fauxModel.id,
+      name: fauxModel.name,
+      reasoning: fauxModel.reasoning,
+      input: fauxModel.input,
+      cost: fauxModel.cost,
+      contextWindow: fauxModel.contextWindow,
+      maxTokens: fauxModel.maxTokens,
+    }],
+  });
   const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 50 },
+    compaction: { enabled: false, keepRecentTokens: 20, reserveTokens: 50 },
     retry: { enabled: true },
   });
   const connectedManager = SessionManager.create(cwd, sessionDir);
@@ -190,6 +205,25 @@ try {
     });
     return cotalMesh(pi, { piVersion: "1.7.0" });
   };
+
+  // Bad-creds SDK embed surfaces its setup error in extensionsResult.errors instead of failing silently.
+  for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
+  Object.assign(process.env, {
+    COTAL_SPACE: space, COTAL_NAME: "pi-bad-creds", COTAL_ID: newIdentity().id,
+    COTAL_LIFECYCLE_UID: mintLifecycleUid(), COTAL_CREDS: join(dir, "missing.creds"), COTAL_SERVERS: servers,
+  });
+  const badResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter] });
+  await badResources.reload();
+  const badEmbed = await createAgentSession({
+    cwd, agentDir: dir, model: fauxModel, resourceLoader: badResources,
+    authStorage, modelRegistry, sessionManager: SessionManager.inMemory(cwd), settingsManager: settings, noTools: "all",
+  });
+  const badErrors = badEmbed.extensionsResult.errors;
+  const sawMissingCreds = badErrors.length === 1 && Boolean(badErrors[0]?.error.includes("ENOENT"));
+  check("bad-creds SDK embed surfaces the missing-creds cause in extensionsResult.errors",
+    sawMissingCreds, `errors=${badErrors.length}; enoent=${sawMissingCreds}`);
+  badEmbed.session.dispose();
+
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
   Object.assign(process.env, {
     COTAL_SPACE: space, COTAL_NAME: "pi-connected", COTAL_ID: connectedId.id,
@@ -321,18 +355,22 @@ try {
 
     faux.setResponses([fauxAssistantMessage("Second seeded answer for compaction.")]);
     const framesBeforeSeed2 = connectedFrames.length;
-    const seed2 = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Seed conversation two." });
+    const seed2 = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Second seeded prompt for compaction." });
     check("second seed turn finished", Boolean(seed2.ok && await until(() =>
       connectedFrames.slice(framesBeforeSeed2).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) && findPresence(connectedId.id)?.status === "idle")));
 
     const framesBeforeCompact = connectedFrames.length;
-    faux.setResponses([fauxAssistantMessage("Structured summary of the conversation.")]);
+    faux.setResponses([
+      fauxAssistantMessage("Structured summary of the conversation."),
+      fauxAssistantMessage("Turn context summary."),
+    ]);
     const realCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact" });
     const realCompactItem = realCompact.ok ? await waitSentSettled(cPrincipal, realCompact.data.id) : undefined;
+    const compactCode = realCompactItem?.state && "code" in realCompactItem.state ? realCompactItem.state.code : "none";
     check("typed compact summarizes conversation privately and reports Conversation compacted.",
       realCompactItem?.state.kind === "started" && realCompactItem.output === "Conversation compacted." &&
       connectedFrames.slice(framesBeforeCompact).length === 0,
-      `started=${realCompactItem?.state.kind === "started"}; frames=${connectedFrames.slice(framesBeforeCompact).length}`);
+      `kind=${realCompactItem?.state.kind ?? "none"}; code=${compactCode}; frames=${connectedFrames.slice(framesBeforeCompact).length}`);
 
     const checkpointsAfterCompact = await callOwner<Extract<NativeControlsOutput, { kind: "checkpoints" }>>(
       cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "checkpoints" },

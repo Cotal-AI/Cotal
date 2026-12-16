@@ -21,8 +21,10 @@ The connector supports three Pi-hosted surfaces:
    `--prompt` supplies Pi's initial message. Cotal refuses an empty prompt or one that starts with `-` or `@`,
    since Pi would read it as an option or a file reference.
 2. Interactive Pi discovers a copied `~/.pi/agent/extensions/cotal.js`.
-3. Pi SDK applications using the default resource loader discover that same copy. SDK applications
-   must bind Pi's extension lifecycle when they expect an idle session to be driven proactively.
+3. Pi SDK applications using the default resource loader discover that same copy. Check
+   `extensionsResult.errors` after `createAgentSession` or `reload`, since Pi's SDK loader records
+   extension startup failures there instead of throwing. SDK applications must bind Pi's extension
+   lifecycle when they expect an idle session to be driven proactively.
 
 This release pins Pi `0.79.10`. The Cotal package requires Node 22.10; the separately
 installed Pi host requires Node 22.19 or newer.
