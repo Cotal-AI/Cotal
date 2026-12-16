@@ -9,6 +9,7 @@
     "node": ">=22.10"
   },
   "scripts": {
+    "smoke:hermes-connected-auth": "tsx implementations/auth/smoke/personal-native-auth.smoke.ts --hermes-connected",
     "smoke:session-connection-guards": "tsx implementations/auth/smoke/session-connection-guards.smoke.ts",
     "smoke:session-caller-eviction": "tsx implementations/auth/smoke/session-caller-eviction.smoke.ts",
     "smoke:session-connection-sweep-at-rest": "tsx implementations/auth/smoke/session-connection-sweep-at-rest.smoke.ts",

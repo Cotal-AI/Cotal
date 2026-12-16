@@ -85,6 +85,7 @@ export function hermesLaunchUnavailable(opts: Pick<LaunchOpts, "cwd" | "resume">
 export const hermesConnector: Connector = {
   kind: "connector",
   name: "hermes",
+  setup: { kind: "connector-setup", name: "hermes" },
   supportsFreshStart: true,
   supportsResume: true,
   sessions: { list: listHermesSavedSessions },
