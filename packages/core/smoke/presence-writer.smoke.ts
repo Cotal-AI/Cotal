@@ -120,15 +120,19 @@ try {
   // The native controls counter is a hint: the reader keeps only its `seq`, and only beside a true
   // `agentEndpoint.nativeControls` (SPEC §6).
   const nativeKey = "local.nativecounter";
+  const nativeControlsOutputDigests = [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`];
   const agentEndpoint = (nativeControls: boolean) => ({ interrupt: false, turn: false, images: false, usage: false, nativeControls });
   await kv.put(nativeKey, JSON.stringify({ card: { id: nativeKey, name: "nativecounter" }, status: "idle", ts: Date.now(), agentEndpoint: agentEndpoint(true),
-    nativeControls: { seq: 4, url: "https://leak.example/token", rows: [{ id: "x" }] } }));
+    nativeControls: { seq: 4, url: "https://leak.example/token", rows: [{ id: "x" }] }, nativeControlsOutputDigests }));
   const extended = (await reader.readPresence()).find((p) => p.card.id === nativeKey);
   check("the roster reader keeps only seq of a native controls counter that carries other fields",
     JSON.stringify(extended?.nativeControls) === JSON.stringify({ seq: 4 }));
-  await kv.put(nativeKey, JSON.stringify({ card: { id: nativeKey, name: "nativecounter" }, status: "idle", ts: Date.now(), agentEndpoint: agentEndpoint(false), nativeControls: { seq: 5 } }));
+  check("the roster retains the runtime's top-level native output pins",
+    JSON.stringify(extended?.nativeControlsOutputDigests) === JSON.stringify(nativeControlsOutputDigests));
+  await kv.put(nativeKey, JSON.stringify({ card: { id: nativeKey, name: "nativecounter" }, status: "idle", ts: Date.now(), agentEndpoint: agentEndpoint(false), nativeControls: { seq: 5 }, nativeControlsOutputDigests }));
   const stray = (await reader.readPresence()).find((p) => p.card.id === nativeKey);
   check("the roster reader drops a native controls counter beside a false nativeControls flag", stray !== undefined && stray.nativeControls === undefined);
+  check("the roster drops native output pins when the runtime does not serve native controls", stray !== undefined && stray.nativeControlsOutputDigests === undefined);
 } finally {
   await writer?.stop(); await reader?.stop(); await nc?.close();
   await killAndAwaitExit(broker); rmSync(directory, { recursive: true, force: true }); release();

@@ -1,15 +1,19 @@
 import type { Msg, NatsConnection } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } from "../src/agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, nativeControlsContractFor } from "../src/agent-endpoint.js";
 import { buildPrincipalRequest } from "../src/endpoint-call.js";
 import { parseEndpointReply, type EndpointReply } from "../src/endpoint-envelope.js";
+import { EndpointPrincipalServe } from "../src/endpoint-principal-serve.js";
 import { servePrincipalRoute } from "../src/endpoint-serve.js";
+import { buildClusterDocument } from "../src/endpoint-cluster.js";
 import { compileContract } from "../src/schema-profile.js";
+import { AGENT_COMMANDS } from "../src/agent-endpoint-schema.js";
 
 const { check, finish } = createSuite();
 const command = "native-controls";
 const current = AGENT_CONTRACTS[command]!;
 const legacy = { input: current.input, output: compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA }) };
+const upgraded = { nativeControlsOutputDigests: [current.output.closureDigest, legacy.output.closureDigest] };
 const principal = { owner: "u_alice", actor: "coder", uid: "a".repeat(26), runtimeId: "runtime-fixture" };
 const caller = { owner: principal.owner, actor: "web", uid: "b".repeat(26) };
 const row = { id: "f".repeat(16), title: "Fixture server", scope: "profile", origin: "configured", transport: "http", connection: "disabled" };
@@ -28,12 +32,25 @@ check("the new closed schema refuses unknown metadata and persistence on another
 
 let receive!: (err: null, msg: Pick<Msg, "subject" | "data">) => void;
 let answer!: (value: EndpointReply) => void;
+let receiveReply: typeof receive | undefined;
 let reads = 0;
 const broker = {
-  subscribe(_filter: string, opts: { callback: typeof receive }) { receive = opts.callback; return { async drain() {} }; },
+  subscribe(filter: string, opts: { callback: typeof receive }) {
+    if (filter.includes(".ep.prin-reply.")) {
+      receiveReply = opts.callback;
+      return { unsubscribe() { receiveReply = undefined; } };
+    }
+    receive = opts.callback;
+    return { async drain() {} };
+  },
+  status() { return { stop() {}, async *[Symbol.asyncIterator]() {} }; },
   async flush() {},
   async closed() {},
-  publish(_subject: string, bytes: Uint8Array) { answer(parseEndpointReply(JSON.parse(new TextDecoder().decode(bytes)))); },
+  publish(subject: string, data: Uint8Array) {
+    if (subject.includes(".ep.prin.")) receive(null, { subject, data });
+    else if (receiveReply) receiveReply(null, { subject, data });
+    else answer(parseEndpointReply(JSON.parse(new TextDecoder().decode(data))));
+  },
 } as unknown as NatsConnection;
 const serving = servePrincipalRoute(broker, "fixture", principal, { endpoint: AGENT_ENDPOINT, cluster: AGENT_CLUSTER,
   handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: AGENT_CONTRACTS[name]!, handler: () => { reads++; return page([annotated, saved]); } })),
@@ -53,10 +70,41 @@ async function call(contract: typeof legacy, outputDigest?: string): Promise<End
 const oldReply = await call(legacy);
 check("a legacy pin receives the same output bytes as the unannotated page on the old contract",
   oldReply.ok && legacy.output.validate(oldReply.data) && JSON.stringify(oldReply.data) === JSON.stringify(page([plain, plainEnable])));
-const newReply = await call(current);
+const newReply = await call(nativeControlsContractFor(upgraded));
 check("the current pin receives the annotated offers",
   newReply.ok && current.output.validate(newReply.data) && JSON.stringify(newReply.data).includes('"persistence":"saved"'));
 const mismatch = await call(current, `sha256:${"c".repeat(64)}`);
 check("an unknown output pin is refused before dispatch", !mismatch.ok && mismatch.error.code === "contract-mismatch" && reads === 2);
+check("an upgraded reader selects legacy for an old seat and an unrecognized signal",
+  nativeControlsContractFor().output.closureDigest === legacy.output.closureDigest &&
+  nativeControlsContractFor({ nativeControlsOutputDigests: [`sha256:${"d".repeat(64)}`] }).output.closureDigest === legacy.output.closureDigest);
+let observed: typeof upgraded | undefined = upgraded;
+const reader = new EndpointPrincipalServe(
+  { space: "fixture", owner: caller.owner, actor: caller.actor, card: { name: "Web" } } as ConstructorParameters<typeof EndpointPrincipalServe>[0],
+  { nc: broker } as ConstructorParameters<typeof EndpointPrincipalServe>[1],
+  {} as ConstructorParameters<typeof EndpointPrincipalServe>[2],
+  { emitRecoverable() {}, requireLifecycleUid: () => caller.uid, notLiveMsg: () => "not connected" },
+  { presence: { liveRuntime: () => observed } } as unknown as ConstructorParameters<typeof EndpointPrincipalServe>[4],
+);
+const read = (contract?: typeof legacy) => reader.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, authority: "owner", command,
+  args: { runtimeId: principal.runtimeId, kind: "mcp" }, deadlineMs: 2000, contract });
+const defaultNew = await read();
+check("the default principal call gets persistence from a seat that advertises the new pin",
+  defaultNew.ok && JSON.stringify(defaultNew.data) === JSON.stringify(page([annotated, saved])));
+// The backend can see an upgraded seat, but must explicitly use the downstream tab's contract.
+const oldTab = await read(nativeControlsContractFor());
+check("an upgraded backend can explicitly request legacy bytes for an old tab",
+  oldTab.ok && legacy.output.validate(oldTab.data) && JSON.stringify(oldTab.data) === JSON.stringify(page([plain, plainEnable])));
 await serving.stop();
+observed = undefined;
+const oldCluster = buildClusterDocument(AGENT_CLUSTER.urn, 13, AGENT_COMMANDS.map(def => def.name === command
+  ? { ...def, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : def));
+const oldSeat = servePrincipalRoute(broker, "fixture", principal, { endpoint: AGENT_ENDPOINT, cluster: oldCluster,
+  handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: name === command ? legacy : AGENT_CONTRACTS[name]!, handler: () => page([plain, plainEnable]) })),
+});
+await oldSeat.ready;
+const defaultOld = await read();
+check("the default principal call succeeds on an old seat with no advertisement",
+  defaultOld.ok && JSON.stringify(defaultOld.data) === JSON.stringify(page([plain, plainEnable])));
+await oldSeat.stop();
 finish();

@@ -216,6 +216,12 @@ export class EndpointPresence {
     );
   }
 
+  liveRuntime(id: string, lifecycleUid: string, runtimeId: string): Presence | undefined {
+    const row = this.roster.get(id);
+    return row?.lifecycleUid === lifecycleUid && row.runtime?.id === runtimeId && row.status !== "offline" &&
+      row.status !== "asleep" && Date.now() - row.ts <= this.identity.ttlMs ? row : undefined;
+  }
+
   /**
    * Read the roster from the broker now, for an endpoint that does not watch presence (SPEC §6). One
    * batched Direct Get of the bucket that binds no consumer, decoded and dropped as the watch decodes.
@@ -465,6 +471,7 @@ export class EndpointPresence {
       sent: this.parts.principalServe.servedSent(),
       options: this.parts.principalServe.servedOptions(),
       nativeControls: this.parts.principalServe.servedNativeControls(),
+      nativeControlsOutputDigests: this.parts.principalServe.servedNativeControlsOutputDigests(),
       ts: Date.now(),
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
@@ -821,11 +828,18 @@ export class EndpointPresence {
       const { nativeControls, ...rest } = p;
       p = p.agentEndpoint?.nativeControls === true ? { ...rest, nativeControls: { seq: nativeControls.seq } } : rest;
     }
-    const q = p as Presence;
+    const { nativeControlsOutputDigests, ...rest } = p;
+    const q = {
+      ...rest,
+      ...(p.agentEndpoint?.nativeControls === true && Array.isArray(nativeControlsOutputDigests) &&
+        nativeControlsOutputDigests.length > 0 && nativeControlsOutputDigests.length <= 8 &&
+        nativeControlsOutputDigests.every(digest => typeof digest === "string" && /^sha256:[a-f0-9]{64}$/.test(digest))
+        ? { nativeControlsOutputDigests } : {}),
+    } as Presence;
     if (q.status !== "asleep" && q.sleep === undefined) return q;
     const { sleep, ...row } = q;
     if (row.status !== "asleep") return row;
-    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, nativeControls, ...asleep } = row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, nativeControls, nativeControlsOutputDigests, ...asleep } = row;
     const at = sleep?.at;
     return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
   }
@@ -930,7 +944,7 @@ export class EndpointPresence {
    *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
     const { sleep, ...row } = p;
-    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined, nativeControlsOutputDigests: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */
