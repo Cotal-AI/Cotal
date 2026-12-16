@@ -14,7 +14,7 @@ import type { PrincipalServe, PrincipalServeIntent } from "./endpoint-options.js
 import { servePrincipalRoute, describeContracts, type EpPrincipalCommandDef, type EpPrincipalServeHandle } from "./endpoint-serve.js";
 import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { processRuntime } from "./process-runtime.js";
-import type { CompiledContract } from "./schema-profile.js";
+import { singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
 import { parseClusterDocument, type DescribeDescriptor } from "./endpoint-cluster.js";
 import { spacePrefix } from "./subjects.js";
 import type { PresenceAgentEndpoint, PresenceNativeControls, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
@@ -38,6 +38,7 @@ const STEER_AS: readonly string[] = ["user", "note"];
 /** The principal endpoint each `{space, runtime id, endpoint}` is served by in this process. Two
  *  would subscribe the same subject and both answer one request (SPEC 13.21). */
 const principalServers = new Map<string, PrincipalServeIntent>();
+const NATIVE_DESCRIBE_MS = 2_000;
 
 /** What the principal-serve component reads from its endpoint. State is read when it is used, never
  *  copied, a field it reassigns is written back through its setter, and every method is looked up on the
@@ -461,26 +462,30 @@ export class EndpointPrincipalServe {
     const key = JSON.stringify([call.principal.owner, call.principal.actor, call.principal.uid, call.principal.runtimeId, call.authority]);
     let seatOutputDigest = this.nativeReadPins.get(key);
     if (seatOutputDigest === undefined) {
-      seatOutputDigest = await this.describeNativeReadPin(call);
-      if (this.nativeReadPins.size >= 256) this.nativeReadPins.delete(this.nativeReadPins.keys().next().value!);
-      this.nativeReadPins.set(key, seatOutputDigest);
+      try { seatOutputDigest = await this.describeNativeReadPin(call); }
+      catch { call.signal?.throwIfAborted(); }
+      if (seatOutputDigest !== undefined) {
+        if (this.nativeReadPins.size >= 256) this.nativeReadPins.delete(this.nativeReadPins.keys().next().value!);
+        this.nativeReadPins.set(key, seatOutputDigest);
+      }
     }
     return nativeControlsContractFor({ seatOutputDigest, readerAccepts: call.readerAccepts });
   }
 
-  private async describeNativeReadPin(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]): Promise<string> {
+  private async describeNativeReadPin(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]): Promise<string | undefined> {
+    const deadlineMs = Math.min(NATIVE_DESCRIBE_MS, Math.floor(call.deadlineMs / 4));
+    if (deadlineMs <= 0) return undefined;
     const reply = await this.callPrincipal({ endpoint: call.endpoint, principal: call.principal, authority: call.authority,
-      command: "describe", deadlineMs: call.deadlineMs, signal: call.signal });
-    if (!reply.ok) throw new EpEnvelopeError(reply.error.code, reply.error.message, reply.error.details, "not-executed");
+      command: "describe", deadlineMs, signal: call.signal });
+    if (!reply.ok) return undefined;
     const descriptor = (reply.data as { descriptor: DescribeDescriptor }).descriptor;
-    if (descriptor.endpoint !== call.endpoint || descriptor.owner !== call.principal.owner)
-      throw new EpEnvelopeError("internal", "the principal description did not match the addressed runtime", undefined, "not-executed");
+    if (descriptor.endpoint !== call.endpoint || descriptor.owner !== call.principal.owner) return undefined;
     for (const artifact of descriptor.clusters) {
-      if (!artifact.document) continue;
+      if (!artifact.document || singleDocumentClosure(artifact.document).closureDigest !== artifact.digest) continue;
       const cluster = parseClusterDocument(artifact.document);
       if (cluster.urn === AGENT_CLUSTER_URN)
-        return cluster.commands.find(row => row.name === AGENT_CMD_NATIVE_CONTROLS)?.outputDigest ?? "";
+        return cluster.commands.find(row => row.name === AGENT_CMD_NATIVE_CONTROLS)?.outputDigest;
     }
-    return "";
+    return undefined;
   }
 }
