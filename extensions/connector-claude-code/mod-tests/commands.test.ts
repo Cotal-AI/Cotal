@@ -139,9 +139,11 @@ function seat(on: On, options: Options = {}) {
     record.aborts.push(e.turnId)
     return options.abort?.(e.turnId) ?? { value: undefined }
   })
-  on('session.load', ($, e) => {
+  // A session.load hook vetoes with { skip } ahead of next, or hands up the { id } next(e) resolved:
+  // "{ id } is core's alone: hand up what next gave" (SessionLoadResult).
+  on('session.load', ($, e, next) => {
     record.loads.push(e)
-    return options.loadSkip !== undefined ? { skip: options.loadSkip } : { id: 'sdk-session' }
+    return options.loadSkip !== undefined ? { skip: options.loadSkip } : next(e)
   })
   on('session.messages', () => {
     if (typeof options.messages === 'function') return { value: [...options.messages()] }
