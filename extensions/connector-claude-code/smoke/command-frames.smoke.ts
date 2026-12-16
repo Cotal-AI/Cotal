@@ -95,6 +95,9 @@ const policy = { id: ID, op: "policy", effective: { autoMemoryEnabled: false, au
   rules: [{ behavior: "deny", rule: "Read(./x)", source: "userSettings" }], hooks: [{ event: "PreCompact", source: "localSettings" }] };
 accepts("a policy answer", policy);
 accepts("an empty policy answer", { id: ID, op: "policy", effective: {}, rules: [], hooks: [] });
+accepts("a checkpoints answer", { id: ID, op: "checkpoints", points: [{ index: 2, digest: "0a1b2c3d" }] });
+accepts("a rewind preview answer", { id: ID, op: "rewind", outcome: "restorable" });
+accepts("a rewind refused answer", { id: ID, op: "rewind", outcome: "refused", reason: "a turn is running" });
 accepts("a policy answer with the engine's mode, servers and plugins", { ...policy, mode: "plan",
   servers: [{ name: "cotal", scope: "dynamic", state: "connected" }], plugins: [{ name: "cotal-skills", scope: "user", state: "failed" }] });
 accepts("a line of exactly 1 MiB", listOfBytes(MAX_LINE_BYTES));
@@ -176,7 +179,11 @@ refuses("a policy answer whose server carries its config", { ...policy, servers:
 refuses("a policy answer whose server state is unknown", { ...policy, servers: [{ name: "x", scope: "user", state: "pending-ish" }] });
 refuses("a policy answer whose plugin name is a path", { ...policy, plugins: [{ name: "/home/me/plugin", scope: "user", state: "enabled" }] });
 refuses("a policy answer whose mode has a space", { ...policy, mode: "accept edits" });
+refuses("a checkpoints answer whose point carries the prompt", { id: ID, op: "checkpoints", points: [{ index: 2, digest: "0a1b2c3d", text: "hi" }] });
+refuses("a checkpoints answer whose first point is the first row", { id: ID, op: "checkpoints", points: [{ index: 0, digest: "0a1b2c3d" }] });
+refuses("a rewind answer with an unknown outcome", { id: ID, op: "rewind", outcome: "rewound" });
+refuses("a policy answer whose rewind is not true", { ...policy, rewind: "yes" });
 
-check("ran 35 accepted and 76 refused frames", accepted === 35 && refused === 76, { accepted, refused });
+check("ran 38 accepted and 80 refused frames", accepted === 38 && refused === 80, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

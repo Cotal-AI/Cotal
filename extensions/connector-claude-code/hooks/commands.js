@@ -388,15 +388,56 @@ async function engine($) {
   const servers = engineList((await $.state.get({ plugin: 'engine', key: 'servers' })).value, ['connected', 'pending', 'failed', 'needs-auth', 'disabled']);
   const plugins = engineList((await $.state.get({ plugin: 'engine', key: 'plugins' })).value, ['enabled', 'disabled', 'failed']);
   return {
+    // `$.session.load` comes with the same release, so a rewind is offered from here on.
+    rewind: true,
     ...(typeof mode === 'string' && /^[A-Za-z]{1,32}$/.test(mode) ? { mode } : {}),
     ...(servers ? { servers } : {}),
     ...(plugins ? { plugins } : {}),
   };
 }
 
+const POINTS_MAX = 256;
+
+// A short digest of a prompt's text, so a rewind can check that the point it was offered still holds
+// the same prompt. It is a staleness check, not a secret.
+function digest(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return h.toString(16).padStart(8, '0');
+}
+
+// The main conversation's rows since its last compaction, with the handles a rewind needs.
+async function conversation($) {
+  const read = await $.session.messages({ id: await $.session.id() });
+  if (!Array.isArray(read)) throw new Error(read?.deny ?? 'Claude Code did not return the conversation');
+  return read;
+}
+
+// The prompts a rewind can return to: each by its place in the conversation and its digest.
+async function checkpoints($) {
+  // Claude Code keeps at least one row on a plugin's rewind, so the first prompt is no point.
+  const points = (await conversation($)).flatMap((m, index) => index > 0 && isPrompt(m) ? [{ index, digest: digest(m.text) }] : []);
+  return { op: 'checkpoints', points: points.slice(-POINTS_MAX) };
+}
+
+// Rewind the conversation to just before the prompt at `index`, as Claude Code's own rewind does,
+// keeping the permission mode. With `preview` it only says whether that rewind can run now.
+async function rewind($, { index, digest: expected, preview }) {
+  if (turnId !== undefined) return { op: 'rewind', outcome: 'refused', reason: 'a turn is running' };
+  const messages = await conversation($);
+  const point = messages[index];
+  if (index < 1 || !point || !isPrompt(point) || digest(point.text) !== expected) return { op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' };
+  if (preview) return { op: 'rewind', outcome: 'restorable' };
+  const loaded = await $.session.load({ id: await $.session.id(), messages: messages.slice(0, index) });
+  if (loaded.skip !== undefined) return { op: 'rewind', outcome: 'refused', reason: loaded.skip || 'a hook kept the conversation' };
+  return { op: 'rewind', outcome: 'loaded' };
+}
+
 async function answerFor($, request) {
   try {
     if (request.op === 'policy') return await policy($);
+    if (request.op === 'checkpoints') return await checkpoints($);
+    if (request.op === 'rewind') return await rewind($, request);
     if (request.op === 'list') return await list($);
     if (request.op === 'run') return await run($, request);
     if (request.op === 'interrupt') return await interrupt($, request);

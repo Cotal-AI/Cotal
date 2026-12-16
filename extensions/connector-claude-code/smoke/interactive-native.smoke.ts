@@ -26,7 +26,7 @@ import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { interactiveNative } from "../src/interactive-native.js";
 
-const EXPECTED_CELLS = 19;
+const EXPECTED_CELLS = 24;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "interactive-native-"));
 process.env.TMPDIR = scratch;
@@ -151,7 +151,7 @@ async function served(reader: ReturnType<typeof startReader>): Promise<void> {
 }
 
 const ENGINE = {
-  ...POLICY, mode: "plan",
+  ...POLICY, mode: "plan", rewind: true,
   servers: [{ name: "cotal", scope: "dynamic", state: "connected" }, { name: "docs", scope: "user", state: "needs-auth" }],
   plugins: [{ name: "cotal", scope: "session", state: "enabled" }, { name: "off-plugin", scope: "user", state: "disabled" }],
 };
@@ -169,9 +169,11 @@ async function engine(): Promise<ReturnType<typeof startReader>> {
   check("settings then carries the permission mode, read-only",
     rows.some((r) => r.setting === "permission-mode" && r.value === "plan" && !r.editable && !r.actions.length), rows);
   const catalog = await read("catalog");
-  check("the catalog now lists MCP and extensions too, none writable",
+  check("the catalog now lists MCP and extensions read-only and checkpoints writable",
     catalog.ok && catalog.data.kind === "catalog" && JSON.stringify(catalog.data.items) === JSON.stringify([
-      { kind: "mcp", writable: false }, { kind: "extensions", writable: false }, { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
+      { kind: "mcp", writable: false }, { kind: "extensions", writable: false }, { kind: "checkpoints", writable: true },
+      { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
+  check("...and presence now shows native actions", lane.flags().nativeActions, lane.flags());
   const mcpRead = read("mcp");
   await answer((await reader.next())!, ENGINE);
   const mcp = await mcpRead;
@@ -185,7 +187,52 @@ async function engine(): Promise<ReturnType<typeof startReader>> {
     servers.some((r) => r.title === "docs" && "connection" in r && r.connection === "needs-auth" && r.scope === "profile") &&
     plugins.some((r) => r.title === "off-plugin" && "enabled" in r && r.enabled === false && r.scope === "profile") &&
     [...servers, ...plugins].every((r) => r.actions.length === 0), { servers, plugins });
+  await rewinding(reader);
   return reader;
+}
+
+const act = (action: string, revision: string, resourceId: string, args: Record<string, unknown> = {}, key = `k${Math.random().toString(36).slice(2).padEnd(20, "0")}`) =>
+  lane.act({ runtimeId: RUNTIME, revision, key, action, resourceId, args } as never, budget(), { ...caller, envelopeId: key });
+
+async function rewinding(reader: ReturnType<typeof startReader>): Promise<void> {
+  const viewRead = read("checkpoints");
+  const ask = await reader.next();
+  await answer(ask!, { op: "checkpoints", points: [{ index: 2, digest: "0a1b2c3d" }, { index: 4, digest: "4e5f6071" }] });
+  const view = await viewRead;
+  const points = view.ok && view.data.kind === "checkpoints" ? view.data.items : [];
+  check("checkpoints lists each point as a conversation point offering preview and restore, with no prompt text",
+    ask?.op === "checkpoints" && points.length === 2 && points.every((r) => r.checkpointType === "conversation" &&
+      r.actions.map((a) => a.action).join() === "checkpoint-preview,checkpoint-restore"), view);
+  const revision = view.ok ? view.data.revision : "";
+  const target = points[1]!;
+  const previewing = act("checkpoint-preview", revision, target.id);
+  const previewAsk = await reader.next();
+  await answer(previewAsk!, { op: "rewind", outcome: "restorable" });
+  const preview = await previewing;
+  check("a preview asks the mod to check that point only, and answers restorable",
+    previewAsk?.op === "rewind" && previewAsk.index === 4 && previewAsk.digest === "4e5f6071" && previewAsk.preview === true &&
+    preview.ok && preview.data.state.status === "preview" && preview.data.state.restorable === true, { previewAsk, preview });
+  const previewKey = preview.ok ? preview.data.key : "";
+  const restoring = act("checkpoint-restore", revision, target.id, { previewKey });
+  const restoreAsk = await reader.next();
+  await answer(restoreAsk!, { op: "rewind", outcome: "loaded" });
+  const restored = await restoring;
+  // The rewind changed the conversation, so the view the restore was offered on is stale now.
+  const stale = await act("checkpoint-preview", revision, target.id);
+  check("a restore asks the mod to rewind there, applies, and makes the earlier view stale",
+    restoreAsk?.op === "rewind" && restoreAsk.preview === false && restored.ok && restored.data.state.status === "applied" &&
+    !stale.ok && stale.code === "failed-precondition", { restoreAsk, restored, stale });
+  const again = await read("checkpoints");
+  const reread = await reader.next();
+  await answer(reread!, { op: "checkpoints", points: [{ index: 2, digest: "0a1b2c3d" }] });
+  const fresh = await again;
+  const freshRev = fresh.ok ? fresh.data.revision : "";
+  const freshId = fresh.ok && fresh.data.kind === "checkpoints" ? fresh.data.items[0]!.id : "";
+  const refusing = act("checkpoint-preview", freshRev, freshId);
+  await answer((await reader.next())!, { op: "rewind", outcome: "refused", reason: "a turn is running" });
+  const refused = await refusing;
+  check("a point the mod refuses is refused, failed-precondition, and nothing changed",
+    refused.ok && refused.data.state.status === "refused" && refused.data.state.code === "failed-precondition", refused);
 }
 
 async function leaves(reader: ReturnType<typeof startReader>): Promise<void> {

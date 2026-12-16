@@ -52,12 +52,14 @@ interface Options {
   version?: string
   /** The engine's own values `$.state.get({ plugin: 'engine', key })` answers. */
   engine?: Record<string, unknown>
+  /** A hook keeps the conversation on a rewind, with this reason. */
+  loadSkip?: string
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
 function seat(on: On, options: Options = {}) {
   const record = { reader: [] as string[][], helper: [] as string[][], runs: [] as string[][], aborts: [] as string[], stops: [] as string[], prompts: [] as unknown[], steps: [] as unknown[][],
-    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[] }
+    rows: [] as unknown[], uuids: [] as unknown[], ends: 0, logs: [] as string[], loads: [] as unknown[] }
   const lines: string[] = []
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
@@ -136,6 +138,10 @@ function seat(on: On, options: Options = {}) {
   on('turn.abort', ($, e) => {
     record.aborts.push(e.turnId)
     return options.abort?.(e.turnId) ?? { value: undefined }
+  })
+  on('session.load', ($, e) => {
+    record.loads.push(e)
+    return options.loadSkip !== undefined ? { skip: options.loadSkip } : { id: 'sdk-session' }
   })
   on('session.messages', () => {
     if (typeof options.messages === 'function') return { value: [...options.messages()] }
@@ -812,7 +818,7 @@ describe('policy', () => {
     } })
     await start($)
     expect(await ask({ op: 'policy' })).toEqual({
-      id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], mode: 'plan',
+      id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], rewind: true, mode: 'plan',
       servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected' }, { name: 'docs', scope: 'user', state: 'needs-auth' }],
       plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
     })
@@ -820,13 +826,48 @@ describe('policy', () => {
   test('an engine that serves no lists leaves them out', async ($, on) => {
     const { ask } = seat(on, { version: '2.1.346', engine: { mode: 'default' } })
     await start($)
-    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], mode: 'default' })
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], rewind: true, mode: 'default' })
   })
   test('more rules than an answer carries is an error, never a cut list', async ($, on) => {
     const many = Array.from({ length: 513 }, (_, i) => `Bash(x${i})`)
     const { ask } = seat(on, { settings: { sources: { user: { permissions: { allow: many } } } } })
     await start($)
     expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' })
+  })
+})
+
+describe('rewind', () => {
+  const user = (text: string): SessionMessage => ({ role: 'user', text, toolUses: [] })
+  const reply = (text: string): SessionMessage => ({ role: 'assistant', text, toolUses: [] })
+  const convo = [user('first'), reply('one'), user('second'), reply('two'), user('third'), reply('three')]
+  test('lists every prompt after the first as a point, with a digest and no text', async ($, on) => {
+    const { ask } = seat(on, { messages: () => convo })
+    await start($)
+    const answer = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    expect(answer.points.map((p) => p.index)).toEqual([2, 4])
+    expect(JSON.stringify(answer).includes('second')).toBe(false)
+  })
+  test('a preview checks the point and loads nothing; a restore loads the rows before it', async ($, on) => {
+    const { ask, record } = seat(on, { messages: () => convo })
+    await start($)
+    const { points } = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    const point = points[1]!
+    expect(await ask({ op: 'rewind', ...point, preview: true })).toEqual({ id: 'r2', op: 'rewind', outcome: 'restorable' })
+    expect(record.loads).toHaveLength(0)
+    expect(await ask({ op: 'rewind', ...point, preview: false })).toEqual({ id: 'r3', op: 'rewind', outcome: 'loaded' })
+    expect(record.loads).toEqual([{ id: 'sdk-session', messages: convo.slice(0, 4) }])
+  })
+  test('a point whose prompt changed is refused unloaded', async ($, on) => {
+    const { ask, record } = seat(on, { messages: () => convo })
+    await start($)
+    expect(await ask({ op: 'rewind', index: 2, digest: '00000000', preview: false })).toEqual({ id: 'r1', op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' })
+    expect(record.loads).toHaveLength(0)
+  })
+  test('a hook that keeps the conversation is refused with its reason', async ($, on) => {
+    const { ask } = seat(on, { messages: () => convo, loadSkip: 'on hold' })
+    await start($)
+    const { points } = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    expect(await ask({ op: 'rewind', ...points[0]!, preview: false })).toEqual({ id: 'r2', op: 'rewind', outcome: 'refused', reason: 'on hold' })
   })
 })
 
