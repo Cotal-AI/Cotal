@@ -20,7 +20,7 @@ import type { ExtensionAPI, ExtensionContext, ProjectTrustEventResult } from "@e
 import { PiDriver, type CotalBatchDetails, type PiContextLike } from "./driver.js";
 import { registerCotalTools } from "./tools.js";
 import { wrapped } from "./wrap.js";
-import { PiEvents } from "./events.js";
+import { PiEvents, type PiOpenRun } from "./events.js";
 import { askBeforeTools } from "./approvals.js";
 import { piOptionDispatcher, type AskGate } from "./options.js";
 import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost } from "./commands.js";
@@ -162,20 +162,20 @@ function createRuntime(
     gate: askGate, launchedAsking: config.askPermissions === true, fixed: config.fixedOptions, policed: config.modelPolicy,
     deskServed: () => runtime?.mesh.prompts !== undefined,
   });
-  const steer = createPiSteer({
+  const steer: PiSteer = createPiSteer({
     armed: eventsArmed,
-    openRun: () => runtime?.events?.openRun(),
-    activeTurn: () => driver.activeTurn,
-    send: (msg) => {
+    openRun: (): PiOpenRun | undefined => runtime?.events?.openRun(),
+    activeTurn: (): object | undefined => driver.activeTurn,
+    send: (msg): void => {
       const host = runtime?.commandHost;
       if (!host) throw new Error("pi host is not bound");
       host.sendMessage(msg, { triggerTurn: true, deliverAs: "steer" });
     },
   });
-  const native = piSwitchesModels(piVersion) ? piNativeControls({
+  const native: ReturnType<typeof piNativeControls> | undefined = piSwitchesModels(piVersion) ? piNativeControls({
     host: () => runtime?.commandHost,
     context: () => runtime?.session,
-    idle: () => driver.forkIdle && !steer.pending,
+    idle: (): boolean => driver.forkIdle && !steer.pending,
     custody,
   }) : undefined;
   const commands = piCommandDispatcher({
@@ -184,14 +184,14 @@ function createRuntime(
     session: () => runtime?.session,
     commands: piRunsCommands(piVersion),
     models: piSwitchesModels(piVersion),
-    onNativeChanged: () => native?.changed(),
+    onNativeChanged: (): void => { native?.changed(); },
   });
   const listModelChoices = piModelCatalogVersion(piVersion)
     ? (signal: AbortSignal) => listPiModelChoices(() => runtime?.session, custody, signal) : undefined;
-  const mesh = new MeshAgent(config, undefined, {
+  const mesh: MeshAgent = new MeshAgent(config, undefined, {
     commands: { ...commands, steer: steer.dispatcher, options, native, ...(listModelChoices ? { listModelChoices } : {}) },
   });
-  const driver = new PiDriver(mesh, undefined, () => steer.pending);
+  const driver: PiDriver = new PiDriver(mesh, undefined, (): boolean => steer.pending);
   runtime = {
     config,
     mesh,

@@ -16,17 +16,17 @@
  */
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AGENT_ENDPOINT, CotalEndpoint, DEV_OWNER, EpEnvelopeError, createSpaceAuth, eventChannel,
-  isAguiFramePart, isReachable, mintCreds, mintLifecycleUid, newIdentity, parseAguiFrame,
-  provisionAgentDurables, seedChannelRegistry, serverConfig, setupSpaceStreams,
-  type EndpointReply, type EpPrincipal, type ModelChoicesOutput, type NativeActionOutput,
+  isAguiFramePart, isReachable, mintCreds, mintLifecycleUid, newIdentity,
+  provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams,
+  type CotalMessage, type EndpointReply, type EpPrincipal, type ModelChoicesOutput, type NativeActionOutput,
   type NativeControlsOutput, type Presence, type SentItemOutput,
 } from "@cotal-ai/core";
-import { controlEndpoint, materialEnv } from "@cotal-ai/connector-core";
+import { controlEndpoint, materialEnv, parseAguiFrame } from "@cotal-ai/connector-core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
 import {
@@ -55,6 +55,8 @@ function errorCode(res: { ok: true; value: EndpointReply } | { ok: false; error:
 const dir = realpathSync(mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN)));
 const cwd = join(dir, "project");
 const sessionDir = join(dir, "sessions");
+mkdirSync(cwd, { recursive: true });
+mkdirSync(sessionDir, { recursive: true });
 const priorEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("COTAL_") || k === "PI_SESSION_ID"));
 for (const k of Object.keys(priorEnv)) delete process.env[k];
 
@@ -107,11 +109,28 @@ async function waitSentSettled(principal: EpPrincipal, id: string): Promise<Sent
   return undefined;
 }
 
+let mgr: CotalEndpoint | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 60, delayMs: 100 });
   const provCreds = await mintCreds(spaceAuth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provCreds });
-  await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: true }, channels: {} } });
+  const connectedId = newIdentity();
+  const connectedUid = mintLifecycleUid();
+  const connectedEvents = eventChannel({ owner: DEV_OWNER, actor: connectedId.id });
+  const managedId = newIdentity();
+  const managedUid = mintLifecycleUid();
+  const managedEvents = eventChannel({ owner: DEV_OWNER, actor: managedId.id });
+  await seedChannelRegistry({
+    servers, space, creds: provCreds,
+    file: { defaults: { replay: false }, channels: { [connectedEvents]: { replay: true }, [managedEvents]: { replay: true } } },
+  });
+  mgr = new CotalEndpoint({
+    space, servers, creds: provCreds,
+    card: { name: "mgr", kind: "endpoint" },
+    consume: false, registerPresence: false, watchPresence: false,
+  });
+  mgr.on("error", () => {});
+  await mgr.start();
   await ownerCaller.start();
   await observer.start();
 
@@ -129,27 +148,26 @@ try {
   const savedNativeId = savedManager.getSessionId();
 
   // ── 1. Connected placement (C: no custody, no control socket) ──────────────────────────────────
-  const connectedId = newIdentity();
-  const connectedUid = mintLifecycleUid();
-  const connectedEvents = eventChannel({ owner: DEV_OWNER, actor: connectedId.id });
-  await provisionAgentDurables({ servers, space, creds: provCreds }, { owner: DEV_OWNER, actor: connectedId.id }, connectedUid);
-  const connectedCreds = await mintCreds(spaceAuth, connectedId, "agent", {
-    lifecycleUid: connectedUid, allowPublish: [connectedEvents],
+  const connectedCreds = await provisionAgent(mgr, spaceAuth, connectedId, {
+    subscribe: [], allowSubscribe: [], allowPublish: [connectedEvents], lifecycleUid: connectedUid, durableMembership: false,
+  });
+  const watcherId = newIdentity();
+  const watcherUid = mintLifecycleUid();
+  const watcherCreds = await provisionAgent(mgr, spaceAuth, watcherId, {
+    subscribe: [connectedEvents], allowSubscribe: [connectedEvents], allowPublish: [], lifecycleUid: watcherUid, durableMembership: false,
   });
   const connectedFrames: ReturnType<typeof parseAguiFrame>[] = [];
   const connectedWatcher = new CotalEndpoint({
-    space, servers,
-    creds: () => mintCreds(spaceAuth, newIdentity(), "observer"),
-    card: { id: `watch-${randomUUID().slice(0, 8)}`, name: "connected-watcher", kind: "endpoint" },
-    channels: [], registerPresence: false, watchPresence: false,
+    space, servers, creds: watcherCreds,
+    card: { id: watcherId.id, name: "connected-watcher", kind: "agent" },
+    channels: [connectedEvents], lifecycleUid: watcherUid, registerPresence: false, watchPresence: false,
   });
   connectedWatcher.on("error", () => {});
-  connectedWatcher.on("message", (msg, delivery) => {
+  connectedWatcher.on("message", (msg: CotalMessage) => {
+    if (msg.channel !== connectedEvents) return;
     for (const part of msg.parts) if (isAguiFramePart(part)) connectedFrames.push(parseAguiFrame(part));
-    delivery.ack();
   });
   await connectedWatcher.start();
-  await connectedWatcher.joinChannel(connectedEvents);
 
   const authStorage = AuthStorage.inMemory();
   authStorage.setRuntimeApiKey("pi-gaps-faux", "test-key");
@@ -173,7 +191,7 @@ try {
   Object.assign(process.env, {
     COTAL_SPACE: space, COTAL_NAME: "pi-connected", COTAL_ID: connectedId.id,
     COTAL_LIFECYCLE_UID: connectedUid, COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: dir,
-    ...materialEnv({ creds: connectedCreds, servers, userAuth: true }, artifacts),
+    ...materialEnv({ creds: connectedCreds, servers }, artifacts),
   });
   const connectedResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter] });
   await connectedResources.reload();
@@ -340,7 +358,7 @@ try {
 
   const steerAt = connectedFrames.length;
   faux.setResponses([
-    fauxAssistantMessage("Streaming initial response ".repeat(15)),
+    fauxAssistantMessage("Streaming initial response ".repeat(25)),
     fauxAssistantMessage("STEERED-TOKEN-CONFIRMED"),
   ]);
   const longTurn = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Write a long streaming response." });
@@ -390,13 +408,9 @@ try {
   await connectedWatcher.stop();
 
   // ── 2. Managed placement (M: supervised custody + control socket) ─────────────────────────────
-  const managedId = newIdentity();
-  const managedUid = mintLifecycleUid();
   const managedSessionId = randomUUID();
-  const managedEvents = eventChannel({ owner: DEV_OWNER, actor: managedId.id });
-  await provisionAgentDurables({ servers, space, creds: provCreds }, { owner: DEV_OWNER, actor: managedId.id }, managedUid);
-  const managedCreds = await mintCreds(spaceAuth, managedId, "agent", {
-    lifecycleUid: managedUid, allowPublish: [managedEvents],
+  const managedCreds = await provisionAgent(mgr, spaceAuth, managedId, {
+    subscribe: [], allowSubscribe: [], allowPublish: [managedEvents], lifecycleUid: managedUid, durableMembership: false,
   });
   const control = controlEndpoint(space, "pi-managed", artifacts);
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
@@ -405,7 +419,7 @@ try {
     COTAL_LIFECYCLE_UID: managedUid, COTAL_PI_SUPERVISED_CWD: cwd,
     COTAL_PI_EXPECTED_SESSION: managedSessionId, COTAL_PI_FRESH_SESSION: "1",
     COTAL_CONTROL_SOCKET: control.path, COTAL_WORKSPACE_ROOT: dir,
-    ...materialEnv({ creds: managedCreds, servers, control, userAuth: true }, artifacts),
+    ...materialEnv({ creds: managedCreds, servers, control }, artifacts),
   });
   const managedManager = SessionManager.create(cwd, sessionDir, { id: managedSessionId });
   const managedResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter] });
@@ -451,6 +465,7 @@ try {
   faux.unregister();
   await ownerCaller.stop().catch(() => {});
   await observer.stop().catch(() => {});
+  await mgr?.stop().catch(() => {});
   for (const artifact of artifacts) rmSync(artifact, { recursive: true, force: true });
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_") || k === "PI_SESSION_ID") delete process.env[k];
   Object.assign(process.env, priorEnv);
