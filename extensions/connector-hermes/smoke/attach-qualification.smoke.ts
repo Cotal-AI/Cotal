@@ -1,6 +1,7 @@
 /** Qualify the released gateway against a disposable profile and local fixture provider. */
 import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,12 +21,15 @@ try {
     UV_CACHE_DIR: join(root, "uv"), PIP_CONFIG_FILE: "/dev/null", PYTHONNOUSERSITE: "1",
     HERMES_INFERENCE_PROVIDER: "custom", CUSTOM_BASE_URL: mock.url, CUSTOM_API_KEY: "fixture-only",
   };
-  writeFileSync(join(home, "config.yaml"), JSON.stringify({
+  const configPath = join(home, "config.yaml");
+  const baseline = {
     model: { default: "mock-model", provider: "custom", base_url: mock.url },
-    plugins: { enabled: ["qualification"] },
+    plugins: { enabled: [] },
     platform_toolsets: { qualification: ["qualification"] },
     approvals: { destructive_slash_confirm: false },
-  }));
+  };
+  writeFileSync(configPath, JSON.stringify(baseline));
+  writeFileSync(configPath, JSON.stringify({ ...baseline, plugins: { enabled: ["qualification"] } }));
   const run = (bin: string, args: string[], timeout = 30_000) => spawnSync(bin, args, { cwd: root, env, encoding: "utf8", timeout });
   const uv = run("uv", ["--version"]).status === 0;
   const python = join(root, "venv", "bin", "python");
@@ -45,11 +49,11 @@ try {
   if (help.status !== 0 || !methods || methods.length > 300) throw new Error("gateway command inventory was unavailable");
   const attach = hermes(["gateway", "attach", "--help"]);
   const offered = methods.split(",").includes("attach");
-  const absent = !offered && attach.status === 2;
+  const classified = offered ? attach.status === 0 : attach.status === 2;
   console.log(`Hermes ${VERSION} gateway commands: ${methods}`);
-  console.log(`gateway attach: ${absent ? "absent" : "unexpected surface; needs separate qualification"}`);
+  console.log(`gateway attach: ${classified ? (offered ? "present" : "absent") : "not proven"}`);
   console.log("own ticket: not reached");
-  console.log("plugin discovery: HERMES_HOME/plugins/<name> with plugins.enabled opt-in; fixture profile only");
+  console.log("plugin dir: plugins/qualification; opt-in: plugins.enabled");
   const script = fileURLToPath(new URL("./attach-qualification.probe.py", import.meta.url));
   const probe = await new Promise<{ stdout: string; ok: boolean }>((resolve) => {
     const args = uv ? ["--no-config", "run", "--isolated", "--no-project", "--with", `hermes-agent==${VERSION}`, "python", script] : [script];
@@ -58,9 +62,21 @@ try {
   const labels = ["plugin registration", "native tool context", "resumed tool context"];
   const outcomes = labels.map((label) => probe.stdout.split("\n").includes(`${label}: passed`));
   for (const [i, label] of labels.entries()) console.log(`${label}: ${outcomes[i] ? "passed" : "not proven"}`);
-  const passed = Number(absent) + outcomes.filter(Boolean).length;
-  console.log(`COTAL_SMOKE_SENTINEL cells=4 passed=${passed} failed=${4 - passed}`);
-  if (passed !== 4 || !probe.ok) process.exitCode = 1;
+  console.log(`tool context session id: ${probe.stdout.split("\n").includes("tool context session id: present") ? "present" : "not proven"}`);
+  console.log(`matches chat: ${outcomes[1]}`);
+  console.log(`after resume: ${outcomes[2]}`);
+  const snapshot = pinned("python", [script, "--config-snapshot"]);
+  let actual: Record<string, unknown> | undefined;
+  try { actual = JSON.parse(snapshot.stdout.split("\n").find((line) => line.startsWith("config snapshot: "))?.slice(17) ?? ""); } catch { /* No serialized snapshot. */ }
+  const expected: Record<string, unknown> = { ...baseline, plugins: { enabled: ["qualification"] } };
+  const changed = actual ? [...new Set([...Object.keys(expected), ...Object.keys(actual)])].filter((key) => !isDeepStrictEqual(expected[key], actual?.[key])) : [];
+  const safeKeys = changed.filter((key) => Object.hasOwn(expected, key));
+  const untouched = snapshot.status === 0 && !!actual && changed.length === 0;
+  const changedLabels = [...safeKeys, ...(safeKeys.length === changed.length ? [] : ["additional keys"])];
+  console.log(`other settings touched: ${untouched ? "none" : actual ? changedLabels.join(",") : "not proven"}`);
+  const passed = Number(classified) + outcomes.filter(Boolean).length + Number(untouched);
+  console.log(`COTAL_SMOKE_SENTINEL cells=5 passed=${passed} failed=${5 - passed}`);
+  if (passed !== 5 || !probe.ok) process.exitCode = 1;
 } finally {
   await mock.close();
   rmSync(root, { recursive: true, force: true });

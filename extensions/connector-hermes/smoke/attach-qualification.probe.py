@@ -1,7 +1,19 @@
 """Exercise the stock gateway with only a local fixture platform and tool."""
 import asyncio
+import json
 import os
+import sys
 from pathlib import Path
+
+if sys.argv[1:] == ["--config-snapshot"]:
+    import yaml
+
+    config_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    if not isinstance(config, dict):
+        raise SystemExit(1)
+    print("config snapshot: " + json.dumps(config))
+    raise SystemExit(0)
 
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import MessageEvent, MessageType
@@ -51,8 +63,6 @@ def register(ctx):
 config = GatewayConfig()
 
 async def main():
-    import json
-
     os.environ["QUALIFICATION_ALLOW_ALL_USERS"] = "true"
     runner = GatewayRunner(config)
     try:
@@ -81,6 +91,8 @@ async def main():
                 return False
             native = current()
             rows = [json.loads(line) for line in log.read_text().splitlines()]
+            if any(row.get("native") for row in rows):
+                print("tool context session id: present", flush=True)
             return bool(native and native != "model-argument" and rows == [{"native": native, "args": "model-argument"}])
 
         if not await verify_context():
