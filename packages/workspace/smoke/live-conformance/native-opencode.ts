@@ -508,13 +508,15 @@ function runReadCell(n: number, name: string, run: NativeCell[2]): NativeCell {
 
 export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   [16, "native discovery", (p, ctx) => ctx.nativeExpected === undefined ? Promise.resolve(result(16, "native discovery", "no-evidence", "this harness has no cell implementation here")) : discovery(p, ctx)],
-  runReadCell(17, "native admission and privacy", async (p, ctx) => {
+  runReadCell(17, "owned session title and observer denial", async (p, ctx) => {
+    const name = "owned session title and observer denial";
     const r = await read(p, "sessions");
-    const owned = r.kind === "sessions" && r.items.length === 1 && r.items[0]?.title === "Current session";
-    if (!owned) return result(17, "native admission and privacy", "fail", "the owner reply did not redact the native title");
-    if (!ctx.nativeObserverRefused) return result(17, "native admission and privacy", "no-evidence", "owner view redacts native title; select static auth for a restricted observer");
-    const denied = await ctx.nativeObserverRefused(p.seat, runtime(p));
-    return result(17, "native admission and privacy", denied ? "pass" : "fail", `owner view redacts native title; ordinary observer publish denied: ${denied}`);
+    const row = r.kind === "sessions" && r.items.length === 1 ? r.items[0] : undefined;
+    const owned = row?.current === true && /^[^\p{C}\u2028\u2029]{1,120}$/u.test(row.title);
+    if (!owned) return result(17, name, "fail", "the owner did not receive one current session row with a bounded single-line title");
+    if (!ctx.nativeObserverRefused) return result(17, name, "no-evidence", "owner received a bounded session title; select static auth for a restricted observer");
+    const denied = await ctx.nativeObserverRefused(p.seat, runtime(p), "native-controls", row.title);
+    return result(17, name, denied ? "pass" : "fail", `owner received one current row with a bounded title; ordinary observer denied without title: ${denied}`);
   }),
   runReadCell(18, "native MCP", mcp),
   runReadCell(19, "native extensions", extensions),
