@@ -9727,9 +9727,9 @@ readers and writers that do not understand the person key of §15.1, and MUST re
 while any such process is live. It MUST also refuse this step while any user-mode JWT its callout
 released before the callout wrote connection records (§10) is unexpired, because no record names
 that JWT's connections for eviction. It MUST refuse this step while a live managed row lacks a
-recorded `spawnerChain` (a row written before the authority recorded one), and while the response
-deadline plus 2 seconds plus the broker clock tolerance (§15.5) leaves no time for the eviction
-round trips inside the 3-second target there. Only then may it enable tag
+recorded `spawnerChain` (a row written before the authority recorded one), and while either
+deployment setting of §15.5, the response deadline or the broker clock tolerance, is unset. Only
+then may it enable tag
 and grant writes. Second, as a later step, the authority sets the durable per-space forbid-write
 enable marker. Only the authority can set it, and without it no writer may store a forbid. The
 authority MUST set it only after a complete census confirms support in every issuer and authorizer
@@ -9742,7 +9742,7 @@ that finds incompatible processes or cannot complete the census MUST be refused 
 entry `{ kind: "ai.cotal.access.enable-refused", step, incompatible }`, where `step` is `1` or `2`
 and `incompatible` is the count of incompatible processes found, or `null` when the census was
 incomplete. A step 1 refusal for an unexpired JWT with no connection records, a managed row with no
-recorded chain, or deployment settings that leave no time inside the target takes the same shape
+recorded chain, or an unset deployment setting takes the same shape
 with `incompatible: null`, and its `error.message` says which cause applies.
 The authority MUST serialize enablement with issuer and authorizer admission and enforce the same
 compatibility check on later starts, reconnects, and session renewal, before allowing issuance or
@@ -9969,10 +9969,16 @@ admission comes before that timestamp plus the deadline plus 2 seconds, as measu
 broker's clock. The **broker clock tolerance**
 is a deployment setting bounding the difference between the callout's clock and each broker's. The
 response deadline and the broker clock tolerance are two deployment settings.
-The target is 3 seconds from commit to verified eviction, measured by a conformance cell; stock NATS
-does not guarantee it. A deployment whose response deadline plus 2 seconds plus broker clock
-tolerance leaves no time for the eviction round trips inside the target has its enablement step 1
-refused (§15.3). A verified eviction later than the target is a miss, whatever the deadline.
+The target is 3 seconds from commit until the broker has acknowledged the kick of every
+`{serverId, cid}` pair recorded for the superseded credentials when the revocation was
+acknowledged. It is measured by a conformance cell, and stock NATS does not guarantee it. This is
+the cut. Verified eviction is the confirmation. It is the complete scan above, so it comes no
+earlier than acknowledgement plus the response deadline plus 2 seconds plus the broker clock
+tolerance. That interval bounds the window in which a callout that read the `cred.` row before the
+revocation can still admit a connection, and a connection admitted in that window lives until the
+scan finds it. When the scan finds a recorded pair live, the authority kicks it and scans again.
+Eviction is verified only by a scan that finds none live. A kick acknowledged later than the
+target is a miss.
 On a miss the change is stored, and the authority MUST tell the writer that enforcement was not
 confirmed in time, with the reason. It still releases the replacement only after eviction is
 verified. Revoking an agent or a credential follows the same rule: the authority MUST release
