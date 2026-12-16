@@ -1,5 +1,7 @@
 /** A plugin that names its release is refused by a CLI of another release, with the remedy and
- *  nothing run, so a plugin an update left loaded never runs against a newer CLI quietly.
+ *  nothing run, so a plugin an update left loaded never runs against a newer CLI quietly. The command
+ *  runs in process, and a refusal sets `process.exitCode` as the CLI would exit; each call reads and
+ *  clears it, as app-identity-live.smoke.ts does, so the suite's own exit is its checks'.
  *  Run: tsx implementations/cli/smoke/app-identity-plugin-skew.smoke.ts */
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,13 +18,15 @@ const { cliVersion } = await import("../src/seed/paths.js");
 let pass = 0;
 const check = (name: string, ok: unknown) => { assert.ok(ok, name); pass++; console.log(`  ✓ ${name}`); };
 
-async function run(positionals: string[], values: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function run(positionals: string[], values: Record<string, unknown>): Promise<Record<string, unknown> & { code: number }> {
   const chunks: string[] = [];
   const write = process.stdout.write.bind(process.stdout);
   process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
   try { await appIdentity({ positionals, values, raw: [] } as Parameters<typeof appIdentity>[0]); }
   finally { process.stdout.write = write; }
-  return JSON.parse(chunks.join("").trim().split("\n").at(-1)!) as Record<string, unknown>;
+  const code = Number(process.exitCode ?? 0);
+  process.exitCode = 0;
+  return { ...(JSON.parse(chunks.join("").trim().split("\n").at(-1)!) as Record<string, unknown>), code };
 }
 
 try {
@@ -33,11 +37,11 @@ try {
     !!text && text.includes("Restart OpenCode to finish the Cotal update") && text.includes("restarts every OpenCode chat you have open"));
 
   const refused = await run(["provision"], { name: "oc_chat", session: "ses_skew", "plugin-release": "0.0.1" });
-  check("provision from a skewed plugin is refused before any work, and not retried", refused.ok === false && refused.retryable === false &&
+  check("provision from a skewed plugin is refused before any work, and not retried", refused.ok === false && refused.retryable === false && refused.code === 1 &&
     String(refused.error).includes("Restart OpenCode to finish the Cotal update"));
   for (const verb of ["retire", "retire-session", "saved-approval", "reap"]) {
     const r = await run([verb], { dir: join(home, "none"), session: "ses_skew", "plugin-release": "0.0.1" });
-    check(`${verb} from a skewed plugin is refused the same way`, r.ok === false && String(r.error).includes("Restart OpenCode"));
+    check(`${verb} from a skewed plugin is refused the same way`, r.ok === false && r.code === 1 && String(r.error).includes("Restart OpenCode"));
   }
   const matched = await run([], { "plugin-release": cli });
   check("a matching plugin reaches the command itself", matched.ok === false && String(matched.error).startsWith("usage:"));
