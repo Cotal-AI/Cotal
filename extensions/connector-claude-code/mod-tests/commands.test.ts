@@ -142,8 +142,9 @@ function seat(on: On, options: Options = {}) {
   // The test kit cannot complete a load: its test hooks sit beneath every plugin and beneath them the
   // bottom hook throws, so next() reaches nothing, and "{ id } is core's alone: hand up what next
   // gave" (claude-code.d.ts 2.1.348, :25552-25556 and :7259). The stand-in records each load and
-  // vetoes it, with the cell's reason or its own. A successful restore is covered by
-  // smoke:claude-interactive-native and the live checkpoints cell.
+  // vetoes it, with the cell's reason or its own. A successful restore is checked on the dispatcher
+  // side by smoke:claude-interactive-native, with a stand-in command reader; a restore on a real seat
+  // is not checked here.
   on('session.load', ($, e) => {
     record.loads.push(e)
     return { skip: options.loadSkip ?? 'the test kit binds no session' }
