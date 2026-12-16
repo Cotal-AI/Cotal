@@ -69,6 +69,8 @@ export interface NativeHost {
   readonly supportsCheckpoints?: boolean;
   /** The seat keeps MCP sign-ins in its own home for this lifecycle only (mcp-credentials.ts). */
   readonly mcpSignIn?: boolean;
+  /** A Codex TUI is attached to the seat's thread (host-tui.ts), so its `[tui]` settings are shown. */
+  readonly tuiAttached?: boolean;
   /** Whether this app-server build has the qualified direct-worker inventory. */
   readonly supportsSubagentTasks?: boolean;
   /** The seat's working directory, the thread's cwd. */
@@ -184,7 +186,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return pageOf(hookRows(await ask("hooks/list", { threadId: thread() }), (n) => idOf("hooks", n)), q, snapshot("hooks"));
     },
     async settings(q) {
-      const rows = settingRows(await ask("config/read", { includeLayers: false, cwd: host().cwd }), (n) => idOf("settings", n));
+      const rows = settingRows(await ask("config/read", { includeLayers: false, cwd: host().cwd }), (n) => idOf("settings", n), host().tuiAttached === true);
       return pageOf(rows, q, idOf(snapshot("settings"), JSON.stringify(rows)));
     },
   };
