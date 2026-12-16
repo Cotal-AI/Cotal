@@ -137,7 +137,7 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   }
   const projection = evidence.projectTarget(cut);
   if (projection.visibility === "absent") return { ...position, kind: "stop", reason: "F", phase: "failed-target" };
-  if (projection.visibility === "absent" || projection.visibility === "unknown" || !boundedTagReference(projection.ceiling)) return "unresolved";
+  if (projection.visibility === "unknown" || !boundedTagReference(projection.ceiling)) return "unresolved";
   const projected = { ...position, phase: "projected", ceiling: projection.ceiling } as const;
   const stop = (reason: "P" | "K" | "S" | "Q" | "R") => ({ ...projected, kind: "stop", reason }) as const;
   const effective = evidence.effectiveTags(cut, projection.ceiling);
