@@ -1,5 +1,59 @@
 # @cotal-ai/cli
 
+## 0.207.0
+
+### Patch Changes
+
+- 54b1997: An automatic update that stops on a refusal only a person can clear, such as a damaged mesh record, a permission problem or an unsupported installation, is counted as a failed attempt. The next attempt comes after an hour, and after two failures for the same release automatic installation waits for a newer release or a manual update. The count is kept under systemd and under launchd. Once the update has begun its checks, any other stop that records nothing is tried again after a minute and is not counted. A release that npm's date filter excludes is retried after an hour and is not counted. A manual update is never delayed by these records.
+- 468a21c: Add a target-pinned ephemeral JetStream pause profile, local turn-boundary hold coordinator, and local CLI update cutover caller for pausing an occupied legacy Manager's per-seat durables at idle turn boundaries within a 600 s pre-prepare cap, preserving and resuming seats on the replacement Manager, and lifting holds cleanly without moving when the cap is reached.
+- bcab779: A Claude plugin refresh that cannot run during an update is shown as deferred, with its reason, instead of refreshed. The update still succeeds.
+- 1f4d102: On Linux, `cotal manager seats --stop-held <seat-id>` ends one agent that a background-service Manager handed to its custodian. A Manager that starts after an owner revoked or retired an agent's lifecycle ends that agent at start.
+  
+  `--stop-held` asks for confirmation, or takes `--yes`. It ends the agent's process only and leaves its credentials and authority for that Manager's next start to retire. Until then `cotal manager seats` lists the agent as ended, and its JSON rows carry `instanceId`, `lifecycleUid` and `releasedAt`. `cotal doctor auth` lists held and ended agents and says when it cannot read the custody store.
+- 468a21c: In a source checkout, `cotal update` cuts a local legacy Manager over at a turn boundary under a bounded hold, keeps its seats and resumes them on the replacement Manager, and leaves the Manager on its current version with every hold lifted when the cap is reached.
+- 3c54541: Updating Cotal no longer reloads the plugin a running OpenCode has loaded, so chats connected to Cotal stay connected until you restart OpenCode.
+  
+  The update stages the new plugin beside the loaded one and OpenCode promotes it at its next start. Until then `cotal status` says the update is ready. `cotal app-identity` refuses a plugin of another release with a restart remedy, so a loaded plugin never runs against a newer CLI quietly.
+- fc88dbe: An interrupted update's recovery takes the connector seed lock and the extension writer before it rewrites the update record, so the record is left alone while a process of the failed update is writing connectors. A command that arrives while the recovery is running completes after the recovery.
+- 462f37c: Space registration waits up to 20 seconds per discovery, health or key read, so a rolling restart does not interrupt setup. Each request is sent once. Routine policy refreshes keep their five-second deadline.
+- bb13bb7: A preserved resume refuses a retained agent that has no recorded identity, and a resume document whose agent inventory cannot be read, before it restores or claims anything.
+- abfc6d7: `cotal down --preserve-state` refuses before it stops anything when the folder for the seat checkpoints holds something that is not this cut's own capture, and says to move that folder aside. A seat that cannot be captured after the cut is committed ends the command as a partial result, exit 4, with the way to repeat it, and a refused capture leaves no empty checkpoints folder behind. A capture also removes staging folders an earlier killed capture of the same destination left.
+- abfc6d7: A seat whose working folder is not a git repository is checkpointed as having no repository, and a restore leaves that folder where it is; a missing or unreadable folder, or a git entry git cannot open, is refused with a sentence that says what to fix.
+- 505f3cb: In a source checkout, `cotal update` reads a built-in connector as current when its installed files match the files npm selects for packing from the connector's source folder, and reinstalls it otherwise. If npm cannot be run there, it reinstalls. The check of a published install does not change.
+- f1a1d65: In a source checkout, the offline repair of `cotal update --self` and the same-generation automatic connector reconcile read a built-in connector as current when its installed files match the files npm selects for packing from the connector's source folder, and do not reinstall it. The check of a published install does not change.
+- bd30212: A service installed before an update starts with `cotal service start` after the update. Each connector set in the unit's private store counts against the store's size limit on its own, so the set an update leaves beside the new one fits, and a unit installed from an earlier release is pointed at the stable `cotal` entry its new seed was made for. A start left unknown partway through a reseed finishes that reseed on the next start of the same version. A store with no room for another set is refused before anything is written. `@cotal-ai/workspace` exports `connectorSetKey`, the single source of the folder a connector seed writes under.
+- 842f78d: A `cotal up` that continues an interrupted resume or restore refuses a resume document whose agent inventory cannot be used, before it starts anything.
+- 4c57363: Recovering an interrupted update no longer waits on another update that holds npm's global update lock while it holds the update closure lock. Recovery now takes the global lock first and the closure lock second, the same order every other update uses, so two updates can no longer wait on each other until a timeout.
+- Updated dependencies [f13a693]
+- Updated dependencies [54b1997]
+- Updated dependencies [5cd8aaf]
+- Updated dependencies [468a21c]
+- Updated dependencies [bcab779]
+- Updated dependencies [8f40ec2]
+- Updated dependencies [4d562ac]
+- Updated dependencies [7203267]
+- Updated dependencies [2eb83f3]
+- Updated dependencies [1f4d102]
+- Updated dependencies [1f4d102]
+- Updated dependencies [1f4d102]
+- Updated dependencies [2e29a61]
+- Updated dependencies [d3239b7]
+- Updated dependencies [4545803]
+- Updated dependencies [0fd8187]
+- Updated dependencies [c41bdc4]
+- Updated dependencies [d4176af]
+- Updated dependencies [2f0ad18]
+- Updated dependencies [462f37c]
+- Updated dependencies [bb13bb7]
+- Updated dependencies [abfc6d7]
+- Updated dependencies [b8b8fe5]
+- Updated dependencies [bd30212]
+- Updated dependencies [84257aa]
+  - @cotal-ai/core@0.207.0
+  - @cotal-ai/workspace@0.207.0
+  - @cotal-ai/seat@0.207.0
+  - @cotal-ai/owner-session@0.207.0
+
 ## 0.206.0
 
 ### Patch Changes
