@@ -16,7 +16,7 @@ export const revision = "9007199254740994";
 export const nextRevision = "9007199254740995";
 export const at = 1000;
 export const until = 2000;
-export const owner = ["https://example.test/issuer", "owner"] as const as VerifiedTagOwner;
+export const owner = "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" as VerifiedTagOwner;
 export const target = { kind: "channel", id: "build" } as const as VerifiedTagObject;
 export const person = (id: VerifiedTagOwner): VerifiedTagWriter => ({ kind: "person", id } as TagAssignment["addedBy"]) as VerifiedTagWriter;
 export const writer = person(owner);

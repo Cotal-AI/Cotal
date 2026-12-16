@@ -6,8 +6,8 @@ import { decodeTagHead, encodeTagHead, isTagHeadSuccessor, tagRecordFits, type T
 import type { TagAssignment, VerifiedTagObject, VerifiedTagOwner, VerifiedTagWriter } from "../src/tag-store-records.js";
 
 const suite = createSuite();
-const alice = ["https://idp.example", "alice"] as const as VerifiedTagOwner;
-const bob = ["https://idp.example", "bob"] as const as VerifiedTagOwner;
+const alice = "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" as VerifiedTagOwner;
+const bob = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as VerifiedTagOwner;
 const person = (id: VerifiedTagOwner) => ({ kind: "person", id } as TagAssignment["addedBy"]) as VerifiedTagWriter;
 const agent = { kind: "agent", agentUid: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as VerifiedTagWriter;
 const object = { kind: "channel", id: "Work.release-1" } as VerifiedTagObject;

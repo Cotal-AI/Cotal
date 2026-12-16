@@ -1,10 +1,10 @@
 import { JetStreamApiError, type JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
-import { isCasLoss, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
+import { isCasLoss, isDerivedOwner, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
 import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
-export type PersonId = readonly [issuer: string, sub: string];
+export type PersonId = string;
 export type Standing =
   | { kind: "person"; id: PersonId; interval: string }
   | { kind: "agent"; id: string; lifecycle: string; link: string; member: PersonId; interval: string };
@@ -60,8 +60,7 @@ const integer = (value: unknown): value is number => typeof value === "number" &
 export const nonempty = (value: unknown): value is string => typeof value === "string" && value.length > 0 && isWellFormedUnicode(value);
 
 export function isPersonId(value: unknown): value is PersonId {
-  return Array.isArray(value) && value.length === 2
-    && value.every((part) => nonempty(part) && Buffer.byteLength(part) <= 1024);
+  return typeof value === "string" && isDerivedOwner(value);
 }
 
 export function isAgentId(value: unknown): value is string {

@@ -15,7 +15,7 @@ import { tagAppendHeaders } from "../src/tag-store-broker.js";
 import { transitionHeader } from "../src/channel-tag-log-records.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 
-export const person = { kind: "person", id: ["https://id.example", "alice"] } as const;
+export const person = { kind: "person", id: "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as const;
 export const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
 export const memberKey = JSON.stringify(person.id);
 export const agentLink = { member: person.id, id: `ag_${"a".repeat(26)}`, link: "link-1" };

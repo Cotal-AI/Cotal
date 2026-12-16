@@ -1,12 +1,16 @@
-import { assertValidChannel, isConcreteChannel, isWellFormedUnicode, parseAgentUid } from "@cotal-ai/core";
+import { assertValidChannel, endpointToken, isConcreteChannel, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
 
-type PersonKey = readonly [issuer: string, subject: string];
-export type TagObjectKey = { readonly kind: "channel"; readonly id: string } | { readonly kind: "person"; readonly id: PersonKey };
+type PersonKey = string;
+export type TagObjectKey =
+  | { readonly kind: "channel"; readonly id: string }
+  | { readonly kind: "person"; readonly id: PersonKey }
+  | { readonly kind: "agent"; readonly id: string }
+  | { readonly kind: "endpoint"; readonly id: readonly [name: string, owner: PersonKey] };
 type TagWriter = { readonly kind: "person"; readonly id: PersonKey } | { readonly kind: "agent"; readonly agentUid: string };
 
 /** These brands are supplied by the authority after verification. Shape parsers confer no proof. */
 export type VerifiedTagObject = TagObjectKey & { readonly __verifiedTagObject: unique symbol };
-export type VerifiedTagOwner = PersonKey & { readonly __verifiedTagOwner: unique symbol };
+export type VerifiedTagOwner = string & { readonly __verifiedTagOwner: unique symbol };
 export type VerifiedTagWriter = TagWriter & { readonly __verifiedLiveTagWriter: unique symbol };
 export type VerifiedRetiredTagWriter = string & { readonly __verifiedRetiredTagWriter: unique symbol };
 
@@ -48,24 +52,29 @@ export function closedFields(raw: unknown, ...keys: string[]): raw is Record<str
 }
 
 export function parseTagOwner(id: unknown): PersonKey {
-  if (!Array.isArray(id) || id.length !== 2) throw new Error("tag-person-key: expected [issuer, subject]");
-  const [issuer, subject] = id as unknown[];
-  if (!personComponent(issuer) || !personComponent(subject))
-    throw new Error("tag-person-key: issuer and subject must be nonempty UTF-8 strings of at most 1024 bytes each");
-  return [issuer, subject];
+  if (typeof id !== "string" || !isDerivedOwner(id)) throw new Error("tag-person-key: expected the u_ owner token");
+  return id;
 }
 
-function personComponent(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && isWellFormedUnicode(value) && Buffer.byteLength(value) <= 1024;
+function parseEndpointId(id: unknown): readonly [string, PersonKey] {
+  if (!Array.isArray(id) || id.length !== 2 || typeof id[0] !== "string")
+    throw new Error("tag-endpoint-key: expected [name, owner]");
+  try { endpointToken(id[0]); }
+  catch (cause) { throw new Error("tag-endpoint-key: invalid endpoint name", { cause }); }
+  if (!isDerivedOwner(id[1])) throw new Error("tag-endpoint-key: owner must be the u_ owner token");
+  return [id[0], id[1]];
 }
 
 export function parseTagObjectKey(raw: unknown): TagObjectKey {
   if (typeof raw !== "object" || raw === null || !("kind" in raw)) throw new Error("tag-object-key: expected { kind, id }");
   const { kind } = raw;
-  if (kind !== "channel" && kind !== "person") throw new Error(`tag-object-kind: unsupported kind ${String(kind)}`);
+  if (kind !== "channel" && kind !== "person" && kind !== "agent" && kind !== "endpoint")
+    throw new Error(`tag-object-kind: unsupported kind ${String(kind)}`);
   if (!("id" in raw) || !closedFields(raw, "kind", "id")) throw new Error("tag-object-key: expected only kind and id");
   const id = raw.id;
   if (kind === "person") return { kind, id: parseTagOwner(id) };
+  if (kind === "agent") return { kind, id: parseAgentUid(id) };
+  if (kind === "endpoint") return { kind, id: parseEndpointId(id) };
   if (typeof id !== "string" || /\s/.test(id) || !isConcreteChannel(id))
     throw new Error("tag-channel-key: expected a concrete channel name");
   try { return { kind, id: assertValidChannel(id) }; }
@@ -83,12 +92,11 @@ export function positiveInteger(value: unknown): value is number {
 }
 
 export function sameTagOwner(a: PersonKey, b: PersonKey): boolean {
-  return a[0] === b[0] && a[1] === b[1];
+  return a === b;
 }
 
 export function sameTagObject(a: TagObjectKey, b: TagObjectKey): boolean {
-  if (a.kind === "person" && b.kind === "person") return sameTagOwner(a.id, b.id);
-  return a.kind === "channel" && b.kind === "channel" && a.id === b.id;
+  return a.kind === b.kind && JSON.stringify(a.id) === JSON.stringify(b.id);
 }
 
 export function parseTagAssignment(raw: unknown): TagAssignment {

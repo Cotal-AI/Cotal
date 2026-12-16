@@ -6,9 +6,9 @@ import { jetstream, PubHeaders, type StoredMsg } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { openJoin, provisionJoin } from "../src/channel-tag-join.js";
 import type { JoinCreator, JoinStore } from "../src/channel-tag-join.js";
-import type { VerifiedTagOwner } from "../src/tag-store-records.js";
+import type { VerifiedTagObject } from "../src/tag-store-records.js";
 import {
-  at, defaultMessageSize, discardAck, dupeMs, input, intercept, latch, nextRevision, owner, person, reopen, restart, revision,
+  at, defaultMessageSize, discardAck, dupeMs, input, intercept, latch, nextRevision, owner, reopen, restart, revision,
   setup, snapshot, target, until, using, writer, FixtureWitness, type Fixture,
 } from "./_channel-tag-join.js";
 
@@ -352,8 +352,8 @@ async function gappedRead(f: Fixture, store: JoinStore) {
 }
 
 async function size(f: Fixture, store: JoinStore) {
-  const wide = ["\\\"\u0001".repeat(150), "é".repeat(125)] as const as VerifiedTagOwner;
-  const mutation = { ...input("x").mutation, owner: wide, writer: person(wide) };
+  const wide = { kind: "channel", id: "a".repeat(3500) } as VerifiedTagObject;
+  const mutation = { ...input("x").mutation, object: wide };
   const req = input("wide", { mutation });
   const entry = await store.admit(req, 1);
   assert.equal(entry.status, "admitted");

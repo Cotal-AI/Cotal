@@ -10,7 +10,7 @@ import { at, input, owner, person, reopen, revision, target, using, writer, type
 
 const suite = createSuite();
 const stream = "JOIN_FIXTURE";
-const bob = ["https://example.test/issuer", "bob"] as const as VerifiedTagOwner;
+const bob = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as VerifiedTagOwner;
 const agent = { kind: "agent", agentUid: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as VerifiedTagWriter;
 const rev = (advance: number) => String(BigInt(revision) + BigInt(advance));
 function row(tag: string, writerOwner = owner, addedBy: TagAssignment["addedBy"] = writer, addedAt = at): TagAssignment {
@@ -28,16 +28,16 @@ function grammar() {
 }
 
 function objectKeys() {
-  const exact = { kind: "person", id: ["https://idp.example/Issuer", "subject\u0301"] } as const;
+  const exact = { kind: "person", id: "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as const;
   assert.deepEqual(parseTagObjectKey(exact), exact);
   assert.deepEqual(parseTagObjectKey(target), target);
   for (const id of ["x\ny", "x\n", "x.*", "x.>", "x/1", "x..1", "a".repeat(4097)]) {
     assert.throws(() => parseTagObjectKey({ kind: "channel", id }), /tag-channel-key/);
   }
-  for (const id of [["", "x"], ["a", "é".repeat(513)], ["a", "\ud800"], ["person-only"], "alias"]) {
+  for (const id of [["", "x"], ["https://idp.example", "alice"], "u_aaaaaaaaaaaaaaaaaaaaaaaaa", "p_aaaaaaaaaaaaaaaaaaaaaaaaaa", "alias"]) {
     assert.throws(() => parseTagObjectKey({ kind: "person", id }), /tag-person-key/);
   }
-  for (const kind of ["agent", "endpoint", "role", "template"]) {
+  for (const kind of ["role", "template"]) {
     assert.throws(() => parseTagObjectKey({ kind, id: "alias" }), new RegExp(`tag-object-kind.*${kind}`));
   }
 }

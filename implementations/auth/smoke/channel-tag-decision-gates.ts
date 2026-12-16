@@ -9,7 +9,7 @@ const subject = { kind: "channel", id: "build" } as const;
 const decisionCap = "cap-2";
 const originalId = "first-transport";
 const priorAgent = `ag_${"b".repeat(26)}`;
-const otherOwner = ["https://id.example", "bob"] as const;
+const otherOwner = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as const;
 const allowDelegation = { recordedSideAuthority: true, entireReachAuthority: true, eligibleFutureReachAuthority: true };
 const deniedDelegation = { recordedSideAuthority: false, entireReachAuthority: true, eligibleFutureReachAuthority: true };
 
@@ -29,11 +29,11 @@ const unchanged = (id = originalId, full = true) => ({ kind: "reply", reply: { v
   data: full ? { mutation: "unchanged", enforcement: "not-required", replacement: "not-required" } : { mutation: "unchanged" } } });
 
 function assignment(tag: string, writer = { kind: "agent", id: priorAgent } as { kind: string; id: unknown },
-  writerOwner: readonly [string, string] = owner, legacy = false) {
+  writerOwner: string = owner, legacy = false) {
   return { object: subject, tag, owner: writerOwner, record: JSON.stringify({ v: 1, object: subject, tag,
     ...(legacy ? {} : { writerOwner }), addedBy: writer, addedAt: 850 }, null, 2) };
 }
-function assignments(count: number, writerOwner: readonly [string, string] = owner) {
+function assignments(count: number, writerOwner: string = owner) {
   return Array.from({ length: count }, (_, index) => assignment(`team:t${index}`, undefined, writerOwner));
 }
 

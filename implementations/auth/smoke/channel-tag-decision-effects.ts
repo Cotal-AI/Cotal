@@ -6,7 +6,7 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import { agentLink, decide, fixture, person, pin, reply, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
 export const alice = person;
-export const bob = { kind: "person", id: ["https://id.example", "bob"] } as const;
+export const bob = { kind: "person", id: "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" } as const;
 export const worker = { kind: "agent", id: agentLink.id } as const;
 export const child = { kind: "agent", id: `ag_${"b".repeat(26)}` } as const;
 type Actor = typeof alice | typeof bob | typeof worker | typeof child;

@@ -28,8 +28,8 @@ const policyView = {
   audit: [], charges: [], holds: [], reservations: [], work: [], dispatch: [],
 };
 const policyRevision = await policy.put("state", JSON.stringify(policyView));
-const person = { kind: "person", id: ["https://id.example", "alice"] } as const;
-const other = { kind: "person", id: ["https://id.example", "bob"] } as const;
+const person = { kind: "person", id: "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as const;
+const other = { kind: "person", id: "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" } as const;
 const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
 const successor = { kind: "agent", lifecycle: "b".repeat(26) } as const;
 const agentId = `ag_${"a".repeat(26)}`;
