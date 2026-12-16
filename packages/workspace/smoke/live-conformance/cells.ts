@@ -31,7 +31,7 @@ export interface SeatProbe {
   frames(): readonly SeatFrame[];
   /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
   providerSaw?(since: number): string[];
-  nativeInput?(token: string): ReadonlyArray<{ images: number; last: string }>;
+  nativeInput?(token: string): ReadonlyArray<{ images: number; historyImages: number; last: string }>;
   attachRefused?(): boolean;
   discoveryQuiet?: boolean;
 }
@@ -618,6 +618,28 @@ export const CELLS: [number, string, Cell][] = [
     await until(() => idle(p), 30_000);
     const ok = replaySameId && replayStateOk && settledOk && postSettleOk && sawReceipt && deliveries === 1 && runsAfterSteer === 1 && sentSingle;
     return cell(29, "steer replay", ok ? "pass" : "fail", `sameId=${replaySameId} replayStateOk=${replayStateOk} settled=${settledOk} postSettle=${postSettleOk} deliveries=${deliveries} runs=${runsAfterSteer} sentRows=${sentRows.length}`);
+  }],
+
+  [30, "a text turn after an image turn is not told it saw an image", async (p, ctx) => {
+    const name = "image then text";
+    if (!p.providerSaw || !p.nativeInput) return cell(30, name, "no-evidence", "the operator route has no scripted provider to read the request from");
+    if (!p.mesh.served(p.seat)?.images) return notServed(30, name, "this seat does not serve images");
+    const img = await turnFor(p, p.harness.prompt("What colour is this image? Answer with one word.", "describe"), "IMAGE-SEEN red", ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    await until(() => idle(p), 30_000);
+    if (!img.sent.ok || !img.replied) return cell(30, name, "no-evidence", "the image turn was not named, so the text turn after it proves nothing");
+    const t = token("TEXT-AFTER-IMAGE");
+    const text = await turnFor(p, p.harness.prompt(`Reply with ${t} and nothing else.`, `ECHO:${t}`), t, ctx.turnMs);
+    await until(() => idle(p), 30_000);
+    if (!text.sent.ok) return cell(30, name, "fail", `text turn refused: ${text.sent.code}: ${text.sent.error}`);
+    if (!text.replied) return cell(30, name, "fail", `no reply with the token in ${ctx.turnMs} ms`);
+    const reply = [...runTexts(p, text.at).values()].find((s) => s.includes(t)) ?? "";
+    const seen = p.nativeInput(t);
+    const clean = !reply.includes("IMAGE-SEEN");
+    const textOnly = seen.length > 0 && seen.every((input) => input.images === 0);
+    const kept = seen.some((input) => input.historyImages > 0);
+    const facts = `reply ${JSON.stringify(reply.slice(0, 60))}; requests carrying the token ${seen.length}; last message images ${seen.map((input) => input.images).join(",") || "none"}; earlier image still in the history ${kept}`;
+    if (!clean) return cell(30, name, "fail", `the text turn's reply claims an image: ${facts}`);
+    return cell(30, name, textOnly && kept ? "pass" : "no-evidence", textOnly && kept ? facts : `the request did not show a text-only last message over a history holding the image: ${facts}`);
   }],
 ];
 

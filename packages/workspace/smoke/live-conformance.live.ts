@@ -182,7 +182,7 @@ try {
           ...(provider ? {
             discoveryQuiet: provider.requests().length === providerCount,
             providerSaw: (since: number) => provider.requests().filter((r) => r.at >= since).map((r) => r.text),
-            nativeInput: (token: string) => provider.requests().filter((r) => !r.toolResult && r.last.includes(token) && !r.last.startsWith("User: ")).map((r) => ({ images: r.lastImages, last: r.last })),
+            nativeInput: (token: string) => provider.requests().filter((r) => !r.toolResult && r.last.includes(token) && !r.last.startsWith("User: ")).map((r) => ({ images: r.lastImages, historyImages: r.images, last: r.last })),
           } : {}),
           attachRefused: () => {
             const r = cotal(["attach", "--name", seat.name, "--space", space, "--server", server], env);
