@@ -64,14 +64,41 @@ function checkGate(proven: boolean): void {
   assert.equal(dispatcher.actions?.has("mcp-sign-in"), proven);
 }
 
-function fakeLaunch(home: string, fixture: string) {
+function fakeLaunch(home: string, fixture: string, modelKey = host.OPENAI_API_KEY) {
   writeFileSync(material, JSON.stringify({ userAuth: attestLaunchOwner(identity, owner) }), { mode: 0o600 });
   return spawnSync(process.execPath, [shim], {
     cwd: root, encoding: "utf8", timeout: 15_000,
-    env: { ...host, PATH: process.env.PATH, COTAL_OPENCODE_BIN: fixture,
+    env: { ...host, OPENAI_API_KEY: modelKey, PATH: process.env.PATH, COTAL_OPENCODE_BIN: fixture,
       COTAL_OPENCODE_HOME: dirname(dirname(dirname(home))), COTAL_LIFECYCLE_UID: lifecycle,
       COTAL_SERVE_HEADLESS: "1", [LAUNCH_MATERIAL_ENV]: material },
   });
+}
+
+/** Use OpenCode's session-message storage shape with a disposable user/assistant transcript. */
+function seedHistory(path: string, count: number): void {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`CREATE TABLE session_message (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id), type TEXT NOT NULL,
+      seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id, seq);
+    CREATE INDEX session_message_session_type_seq_idx ON session_message(session_id, type, seq);
+    CREATE INDEX session_message_session_time_created_id_idx ON session_message(session_id, time_created, id);
+    CREATE INDEX session_message_time_created_idx ON session_message(time_created);
+    BEGIN`);
+    const insert = db.prepare("INSERT INTO session_message VALUES (?, 'session-kept', ?, ?, ?, ?, ?)");
+    const text = "Read the selected file and summarize how this fixture verifies the session's transcript. ".repeat(12);
+    for (let seq = 0; seq < count; seq++) {
+      const time = 1700000000000 + seq;
+      const type = seq % 2 === 0 ? "user" : "assistant";
+      const data = type === "user" ? { text, time: { created: time } } : {
+        content: [{ type: "text", text }], time: { created: time, completed: time },
+      };
+      insert.run(`msg_${seq}`, type, seq, time, time, JSON.stringify(data));
+    }
+    db.exec("COMMIT");
+  } finally { db.close(); }
 }
 
 try {
@@ -192,6 +219,14 @@ try {
     assert.equal(readFileSync(target, "utf8"), `${lifecycle}\n`);
     assert.equal(statSync(marker).nlink, 1);
   });
+  cell("lost custody names the reason and the store without starting serve", () => {
+    const refused = fakeLaunch(home, fixture, "");
+    assert.equal(refused.status, 1);
+    assert.ok(refused.stderr.includes("the selected model does not have a supported provider key"));
+    assert.ok(refused.stderr.includes(home));
+    assert.ok(refused.stderr.includes("this discards its local session history"));
+    assert.ok(!refused.stderr.includes("fixture-serve-was-started"));
+  });
   cell("the real shim pins private paths and scrubs credentials after serving exits cleanly", () => {
     const db = new DatabaseSync(path);
     db.exec("INSERT INTO credential VALUES ('new', 'shared_identity', 'exit-fixture')");
@@ -208,6 +243,32 @@ exit 0
     assert.equal(served.status, 0);
     assert.deepEqual(counts(path), [0, 1]);
     assert.throws(() => statSync(marker), { code: "ENOENT" });
+  });
+  cell("clean stop preserves a populated OpenCode session history", () => {
+    const messageCount = 4_000;
+    seedHistory(path, messageCount);
+    claimCredentialStore(home, path, lifecycle, uid);
+    const db = new DatabaseSync(path);
+    db.exec("INSERT INTO credential VALUES ('history', 'mcp_one', 'history-fixture')");
+    db.close();
+    const before = statSync(path).size;
+    const exitTime = join(root, "serve-exit-time");
+    writeFileSync(fixture, `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv[2] === '--version') { console.log('2.4.3'); process.exit(0); }
+console.log('[cotal-session] session-kept');
+fs.writeFileSync(${JSON.stringify(exitTime)}, String(Date.now()));
+`);
+    const stopped = fakeLaunch(home, fixture);
+    const finished = Date.now();
+    assert.equal(stopped.status, 0);
+    const elapsed = finished - Number(readFileSync(exitTime, "utf8"));
+    assert.ok(Number.isInteger(elapsed) && elapsed >= 0);
+    assert.deepEqual(counts(path), [0, 1]);
+    const retained = new DatabaseSync(path, { readOnly: true });
+    try { assert.equal(retained.prepare("SELECT count(*) AS n FROM session_message").get()?.n, messageCount); }
+    finally { retained.close(); }
+    console.log(`INFO OpenCode clean-stop stand-in: ${elapsed} ms; database ${before} bytes before stop, ${statSync(path).size} bytes after stop`);
   });
   console.log(`INFO OpenCode owner credential store: ${assertions} cells passed`);
 } finally {
