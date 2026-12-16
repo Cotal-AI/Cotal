@@ -1,13 +1,14 @@
 /**
- * Re-running the installer replaces the installed package and its manifest incarnation while a
- * retained selection and its published bootstrap can remain. Selection must adopt the
- * installer-placed package (or restore the previous generation under a refreshed descriptor)
- * instead of refusing every command with "its recorded launch route changed", while tampered
- * bootstraps and changed external routes still refuse.
+ * Re-running the installer replaces the installed package with a fresh unmarked bootstrap while
+ * a retained selection and its published bootstrap can remain for an interrupted update's
+ * restore. Restoring that update after a package replacement must keep the previous retained
+ * generation selected under a refreshed descriptor instead of refusing with "its recorded
+ * launch route changed", while an incomplete manifest-only replacement or a tampered bootstrap
+ * still refuses.
  *
  * Run: pnpm smoke:execution-installer-rerun
  */
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,6 +53,7 @@ if (!["linux", "darwin"].includes(process.platform)) {
   };
   const selectedRoot = (value: unknown) => (value as { root?: string } | undefined)?.root;
   const selectedRetained = (value: unknown) => (value as { retained?: boolean } | undefined)?.retained;
+  const real = (path: string) => realpathSync.native(path);
   try {
     {
       const { root, entry } = layout("restore");
@@ -60,7 +62,7 @@ if (!["linux", "darwin"].includes(process.platform)) {
       publishExecutionTransaction(root, journal);
       const published = readFileSync(join(root, "dist/cotal.js"), "utf8");
       check("1 publication selects the retained generation under a published bootstrap",
-        marker.test(published) && selectExecutionProgram(root).root === generation.root && run(entry).stdout === "cotal-ai 0.2.0\n");
+        marker.test(published) && selectedRoot(selectExecutionProgram(root)) === real(generation.root) && run(entry).stdout === "cotal-ai 0.2.0\n");
 
       const next = retainExecutionGeneration(root, sourceAt("restore-next", "0.5.0"));
       const interrupted = journalExecutionTransaction(root, next, entry);
@@ -68,25 +70,23 @@ if (!["linux", "darwin"].includes(process.platform)) {
       packageAt(root, "0.4.0");
       const restored = attempt(() => publishExecutionTransaction(root, interrupted, true));
       check("2 restoring an interrupted update after an installer replacement adopts the package",
-        restored.error === undefined && selectExecutionProgram(root).root === generation.root &&
+        restored.error === undefined && selectedRoot(selectExecutionProgram(root)) === real(generation.root) &&
         (executionRecord(executionDescriptorPath(root)) as ExecutionDescriptor).binding.version === "0.4.0" &&
         run(entry).stdout === "cotal-ai 0.2.0\n", { error: restored.error?.message });
       check("3 the refreshed descriptor keeps selecting the restored generation on the next invocation",
-        selectExecutionProgram(root).root === generation.root && run(entry).status === 0);
+        selectedRoot(selectExecutionProgram(root)) === real(generation.root) && run(entry).status === 0);
     }
     {
       const { root, entry } = layout("replacement");
       const generation = retainExecutionGeneration(root, sourceAt("replacement", "0.2.0"));
       publishExecutionTransaction(root, journalExecutionTransaction(root, generation, entry));
-      const published = readFileSync(join(root, "dist/cotal.js"));
       rmSync(root, { recursive: true, force: true });
       packageAt(root, "0.4.0");
-      writeFileSync(join(root, "dist/cotal.js"), published);
       const selected = attempt(() => selectExecutionProgram(root));
-      check("4 a published selection under an installer-replaced package runs the installed program",
-        selected.error === undefined && selectedRoot(selected.value) === realpathSync.native(root) && selectedRetained(selected.value) === false &&
+      check("4 a real installer replacement with an unmarked bootstrap runs the installed program",
+        selected.error === undefined && selectedRoot(selected.value) === real(root) && selectedRetained(selected.value) === false &&
         run(entry).stdout === "cotal-ai 0.4.0\n", { error: selected.error?.message });
-      check("5 retirement removes the stale descriptor and publication marker",
+      check("5 retirement removes the stale descriptor for the unmarked install",
         retireSupersededExecutionDescriptor(root) === true && !existsSync(executionDescriptorPath(root)) &&
         !marker.test(readFileSync(join(root, "dist/cotal.js"), "utf8")));
       const next = attempt(() => selectExecutionProgram(root));
@@ -97,26 +97,38 @@ if (!["linux", "darwin"].includes(process.platform)) {
       const { root, entry } = layout("same-release");
       const generation = retainExecutionGeneration(root, sourceAt("same-release", "0.2.0"));
       publishExecutionTransaction(root, journalExecutionTransaction(root, generation, entry));
-      const published = readFileSync(join(root, "dist/cotal.js"));
-      const before = readFileSync(join(root, "package.json"), "utf8");
       rmSync(root, { recursive: true, force: true });
       packageAt(root, "0.1.0");
-      writeFileSync(join(root, "dist/cotal.js"), published);
       const selected = attempt(() => selectExecutionProgram(root));
       check("7 a same-release installer replacement runs the installed program",
-        readFileSync(join(root, "package.json"), "utf8") === before && selected.error === undefined &&
+        selected.error === undefined && selectedRoot(selected.value) === real(root) &&
         selectedRetained(selected.value) === false && run(entry).stdout === "cotal-ai 0.1.0\n", { error: selected.error?.message });
+    }
+    {
+      const { root, entry } = layout("manifest-only");
+      const generation = retainExecutionGeneration(root, sourceAt("manifest-only", "0.2.0"));
+      publishExecutionTransaction(root, journalExecutionTransaction(root, generation, entry));
+      const descriptorPath = executionDescriptorPath(root), descriptor = readFileSync(descriptorPath);
+      const bootstrap = readFileSync(join(root, "dist/cotal.js"));
+      const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Record<string, unknown>;
+      writeFileSync(join(root, "package.json.new"), JSON.stringify({ ...manifest, version: "0.1.1" }));
+      renameSync(join(root, "package.json.new"), join(root, "package.json"));
+      const selected = attempt(() => selectExecutionProgram(root));
+      check("8 a manifest-only replacement under a published bootstrap still refuses",
+        selected.error !== undefined && /cannot select the published Cotal program: its recorded launch route changed/.test(selected.error.message), { error: selected.error?.message });
+      const retired = attempt(() => retireSupersededExecutionDescriptor(root));
+      check("9 retirement does not retire or strip a manifest-only published replacement",
+        retired.error !== undefined && readFileSync(descriptorPath).equals(descriptor) &&
+        readFileSync(join(root, "dist/cotal.js")).equals(bootstrap) && marker.test(bootstrap.toString("utf8")), { error: retired.error?.message });
     }
     {
       const { root, entry } = layout("tampered");
       const generation = retainExecutionGeneration(root, sourceAt("tampered", "0.2.0"));
       publishExecutionTransaction(root, journalExecutionTransaction(root, generation, entry));
-      rmSync(root, { recursive: true, force: true });
-      packageAt(root, "0.4.0");
-      writeFileSync(join(root, "dist/cotal.js"), `${readFileSync(join(repo, "bin/dist/cotal.js"), "utf8")}\n// cotal execution publication ${"b".repeat(32)}\n`);
+      writeFileSync(join(root, "dist/cotal.js"), `${readFileSync(join(root, "dist/cotal.js"), "utf8")}\n// cotal execution publication ${"b".repeat(32)}\n`);
       const selected = attempt(() => selectExecutionProgram(root));
-      check("8 an installer replacement with tampered published bootstrap bytes still refuses",
-        selected.error !== undefined && /cannot select the published Cotal program: its recorded launch route changed/.test(selected.error.message), { error: selected.error?.message });
+      check("10 tampering the published bootstrap bytes still refuses",
+        selected.error !== undefined && /cannot select the published Cotal program: it does not match the installed bootstrap and package manifest/.test(selected.error.message), { error: selected.error?.message });
     }
     {
       const { root, entry } = layout("external");
@@ -126,10 +138,10 @@ if (!["linux", "darwin"].includes(process.platform)) {
       symlinkSync(root, route);
       const descriptor = executionRecord(executionDescriptorPath(root)) as ExecutionDescriptor;
       writeExecutionDescriptor(root, { ...descriptor, launch: executionLaunchBinding(root, join(route, "dist/cotal.js")) });
-      check("9 an external route selects the retained generation", selectExecutionProgram(root).root === generation.root);
+      check("11 an external route selects the retained generation", selectedRoot(selectExecutionProgram(root)) === real(generation.root));
       rmSync(route);
       const selected = attempt(() => selectExecutionProgram(root));
-      check("10 a removed external route still refuses under a published bootstrap",
+      check("12 a removed external route still refuses under a published bootstrap",
         selected.error !== undefined && /cannot select the published Cotal program: its recorded launch route is missing/.test(selected.error.message), { error: selected.error?.message });
     }
   } catch (error) {

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, leftGeneration, protectedExecutionEntry, replacedGeneration, selectExecutionProgram, stripPublishedExecutionMarker, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
+import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, leftGeneration, protectedExecutionEntry, replacedGeneration, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
 import { assertWritableExecutionDirectory, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
 
 interface ExecutionTransaction {
@@ -103,7 +103,7 @@ function refreshRestoredDescriptor(installed: string, descriptor: ExecutionDescr
   const currentManifest = readFileSync(manifestPath, "utf8");
   const launch = descriptor.launch, info = lstatSync(manifestPath, { bigint: true });
   const replaced = currentManifest !== manifest || (launch !== undefined && (
-    String(info.dev) !== launch.dev || String(info.ino) !== launch.ino || String(info.birthtimeNs) !== launch.birth));
+    String(info.dev) !== launch.dev || String(info.ino) !== launch.ino));
   if (!replaced) return descriptor;
   const meta = JSON.parse(currentManifest) as { name?: unknown; version?: unknown };
   if (meta.name !== "cotal-ai" || typeof meta.version !== "string" || !meta.version) throw new Error("invalid installed execution manifest");
@@ -169,12 +169,6 @@ export function retireSupersededExecutionDescriptor(installed: string): boolean 
   // bootstrap with no descriptor is refused, and the descriptor is what names the generation to ignore.
   const descriptor = executionRecord(descriptorPath) as ExecutionDescriptor;
   if (leftGeneration(installed, descriptor.generation.id)) return false;
-  // A published bootstrap replaced by the package manager would refuse a missing selection. Its
-  // recorded bootstrap bytes already matched, so return it to the package manager's own bootstrap.
-  const bootstrapPath = join(realpathSync.native(installed), "dist", "cotal.js");
-  const bootstrap = readFileSync(bootstrapPath, "utf8");
-  const stripped = stripPublishedExecutionMarker(bootstrap);
-  if (stripped !== undefined) atomicFile(bootstrapPath, stripped, lstatSync(bootstrapPath).mode & 0o777);
   rmSync(descriptorPath, { force: true });
   return true;
 }

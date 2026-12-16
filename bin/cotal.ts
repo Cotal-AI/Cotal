@@ -119,11 +119,6 @@ export function executionShared(installed: string): boolean {
 
 const PUBLISHED = /\n\/\/ cotal execution publication [a-f0-9]{32}\n$/;
 
-/** The package-manager bootstrap for an installer-replaced package carries no publication marker. */
-export function stripPublishedExecutionMarker(bootstrap: string): string | undefined {
-  return PUBLISHED.test(bootstrap) ? bootstrap.replace(PUBLISHED, "\n") : undefined;
-}
-
 /** 0.164.16 and 0.164.17 kept the store, its records and the published bootstrap private to the
  *  updating account, which locked every other account out of a system-wide installation. The
  *  store's owner opens them for reading here. */
@@ -297,23 +292,13 @@ function executionProgram(root: string, verifyInventory: boolean, warn?: (messag
         throw error;
       }
       // A route removed and recreated within one filesystem timestamp step on a reused inode matches all four fields.
+      // On APFS a timestamp-only touch updates birthtime, so a manifest-backed route compares dev and inode instead.
+      const canonicalManifest = join(installed, "package.json");
       if (currentLaunch.entry !== launch.entry || currentLaunch.path !== launch.path || currentLaunch.dev !== launch.dev ||
-          currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth) {
-        const canonical = join(installed, "package.json");
-        const replaced = launch.path === canonical && currentLaunch.entry === launch.entry && currentLaunch.path === launch.path &&
-          (currentLaunch.dev !== launch.dev || currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth);
-        if (!replaced) return superseded("its recorded launch route changed");
-        // An installer replaced the canonical package while a published selection remains. The package
-        // manager owns this tree, so run its program once the recorded bootstrap bytes still match.
-        if (published()) {
-          if (binding.bootstrapSha256 !== executionSha256(readFileSync(join(installed, "dist", "cotal.js")))) return superseded("its recorded launch route changed");
-          if (warn) warn(`Ignoring the retained Cotal selection because its recorded launch route changed. Running the package manager's installed program.`);
-          return initial();
-        }
+          currentLaunch.ino !== launch.ino || (currentLaunch.path !== canonicalManifest && currentLaunch.birth !== launch.birth))
         return superseded("its recorded launch route changed");
-      }
       // ctime can change on an unchanged npm manifest. Keep it for the symlinked launch route.
-      if (currentLaunch.path !== join(installed, "package.json") && currentLaunch.ctime !== launch.ctime) return superseded("its recorded launch route changed");
+      if (currentLaunch.path !== canonicalManifest && currentLaunch.ctime !== launch.ctime) return superseded("its recorded launch route changed");
     } catch (error) { if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code || "")) return superseded("its recorded launch route is missing"); throw error; }
   }
   const matches = (candidate: Record<string, unknown>): boolean => candidate.name === current.name && candidate.version === current.version && candidate.bootstrapSha256 === current.bootstrapSha256;

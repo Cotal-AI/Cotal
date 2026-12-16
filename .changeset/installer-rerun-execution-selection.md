@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-Running the installer again after a self-update no longer locks the CLI out of its updater with "its recorded launch route changed". The loader adopts the installer-placed package when the canonical installation was replaced, and an interrupted update restore refreshes the descriptor for the restored generation.
+Restoring an interrupted update after the installer replaced the installed package now refreshes the restored descriptor for the new manifest, so the updater no longer locks out with "its recorded launch route changed". A timestamp-only touch of `package.json` also keeps a healthy retained selection on macOS.
