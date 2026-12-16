@@ -1728,6 +1728,12 @@ The owner's words, 1 Dec 2026 unless dated.
   unlike one member's changes. Recommended is to accept that for now." the owner answered "ok", 1 Dec
   2026, relayed on AGTEC-6630.
 
+- A narrowing cuts access at once, like a revocation (16 Dec 2026). The old credential is revoked and
+  its connections are evicted and verified before the replacement is released. A pure widening still
+  applies at once. Durable backlog is never lost, and live copies and replies in flight during the
+  reconnect can be lost. This replaces the earlier choice of about 3 s of overlap with nothing lost. To
+  "Simplify the narrowing rule: a narrowing would cut access at once, like a revocation" the owner
+  answered "Of course". SPEC §15.5 in PR 11280 carries it.
 - Use NATS Server 2.15.3, the latest stable release on 1 Dec 2026, for new DM mediation. To the
   recommendation to target that release for DM mediation and keep the general broker minimum
   unchanged, the owner replied "Yes use the latest".
