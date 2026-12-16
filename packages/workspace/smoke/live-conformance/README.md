@@ -106,9 +106,9 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
-16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
+16. The catalog lists `mcp`, `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
 17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
-18. Jcode refuses native MCP reads.
+18. The seat's own Cotal MCP server reads connected over stdio with its tools, no path or relay token, and MCP writes are refused.
 19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
 20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
 21. On a qualified Jcode release, the managed seat can have a point from its readiness turn. Two fixture turns add two paged points and preserve earlier ids. The view carries no text, file data or actions, and the reads start no inference. Other releases refuse the view.
