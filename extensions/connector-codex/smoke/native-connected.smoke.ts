@@ -4,8 +4,8 @@
  * `codex app-server` that answers from Codex's store as codex-cli 0.172.0 was measured to
  * (fixtures/native-0.172.json).
  *
- * Covered: the catalog names only the store-backed kinds, and only sessions writable; mcp, tasks and
- * hooks are not served. Sessions list the conversation's own session first with no action, an other
+ * Covered: the catalog names only the store-backed kinds, and only sessions writable; mcp, extensions,
+ * tasks and hooks are not served, and neither plugin/installed nor skills/list is ever sent. Sessions list the conversation's own session first with no action, an other
  * saved session with archive, a running one with archive locked, an archived one with unarchive.
  * Archive and unarchive send `thread/archive` / `thread/unarchive` for that session only and read
  * applied on Codex's answer; Codex's error answer is refused; the own session, a wrong list and a
@@ -65,8 +65,8 @@ type Sessions = Extract<NativeControlsOutput, { kind: "sessions" }>;
   const cat = await read("catalog");
   const items = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items : [];
   check("the catalog names the store-backed kinds only, sessions writable",
-    JSON.stringify(items) === JSON.stringify(["extensions", "sessions", "history", "accounts", "limits", "settings"].map((kind) => ({ kind, writable: kind === "sessions" }))), items);
-  for (const kind of ["mcp", "tasks", "hooks", "checkpoints"]) {
+    JSON.stringify(items) === JSON.stringify(["sessions", "history", "accounts", "limits", "settings"].map((kind) => ({ kind, writable: kind === "sessions" }))), items);
+  for (const kind of ["mcp", "extensions", "tasks", "hooks", "checkpoints"]) {
     const r = await read(kind);
     check(`${kind} is not served for a connected conversation`, !r.ok && r.code === "unimplemented", r);
   }
@@ -115,10 +115,11 @@ type Sessions = Extract<NativeControlsOutput, { kind: "sessions" }>;
   const hist = await read("history", { resourceId: p4.data.items.find((x) => x.current)!.id });
   check("history of a listed session reads through thread/items/list", hist.ok && calls.some((c) => c.method === "thread/items/list" && c.params.threadId === THREAD), hist);
 }
-for (const kind of ["extensions", "accounts", "settings"]) {
+for (const kind of ["accounts", "settings"]) {
   const r = await read(kind);
   check(`${kind}: served, and no row offers an action`, r.ok && (r.data as { items: { actions: unknown[] }[] }).items.every((x) => x.actions.length === 0), r);
 }
+check("plugin/installed and skills/list were never sent", calls.every((c) => c.method !== "plugin/installed" && c.method !== "skills/list"));
 check("only the allowed reads and writes reached Codex", calls.every((c) => CONNECTED_READS.has(c.method) || CONNECTED_WRITES.has(c.method)), [...new Set(calls.map((c) => c.method))]);
 check("account/read never asked for a token refresh", calls.filter((c) => c.method === "account/read").every((c) => c.params.refreshToken === false));
 finish();

@@ -6,8 +6,7 @@
  *
  * Reads: only what Codex answers from its store (codex-cli 0.173.0): the conversation's own session
  * and the saved and archived sessions of its directory (`thread/read`, `thread/list`), a listed
- * session's history (`thread/items/list`), installed plugins and skills for the directory
- * (`plugin/installed`, `skills/list`), the account without a token refresh (`account/read`), rate
+ * session's history (`thread/items/list`), the account without a token refresh (`account/read`), rate
  * limits (`account/rateLimits/read`), and settings (`config/read`).
  *
  * Actions: `session-archive` of another saved session of the directory and `session-unarchive` of an
@@ -28,19 +27,25 @@
  *   `update_thread_metadata` takes the store path; thread-store `update_thread_metadata.rs` takes the
  *   writer lock only for a memory-mode or git patch), beside the person's own Codex writing the same
  *   thread, and the second app-server cannot see an in-flight turn. Not shown to be safe.
+ * - `extensions`: `plugin/installed` starts Codex's remote installed-plugin bundle sync, which writes
+ *   plugin files into the person's CODEX_HOME (core-plugins manager.rs
+ *   `maybe_start_remote_installed_plugin_bundle_sync`, called from plugins.rs
+ *   `plugin_installed_response`), and `skills/list` with `forceReload` clears the plugin cache. A read
+ *   must change nothing, so the kind is not served.
  * - Writes into the person's own Codex config (skills, settings, MCP sign-in): never made.
  *
  * The second app-server and the person's CODEX_HOME (codex-cli 0.173.0; the controller is spawned
  * by native-queue.ts `CodexController.start`, unchanged on main): with no thread loaded it starts no
  * MCP server and runs no hook, because both belong to a loaded thread (`McpManager` only resolves
  * config; `mcpServerStatus/list` starts connections only for a thread, mcp_processor.rs; hooks run
- * in a session). At startup it opens Codex's SQLite state (lib.rs
- * `init_sqlite_state_db_with_fresh_start_on_corruption`, which moves a damaged database aside), and
- * with plugins on (the default) it starts the plugin startup tasks: curated plugin repo sync,
- * configured marketplace auto-upgrade, remote installed-plugin cache refresh (core-plugins
- * manager.rs `maybe_start_plugin_startup_tasks_for_config`), and a model catalog refresh every
- * 4.5 min (models_refresh_worker.rs). Those are what the person's own Codex does at every start; the
- * controller has done this since the queue path shipped, and the native controls add no new start.
+ * in a session). At startup it opens Codex's SQLite state, migrating it and waiting for its rollout
+ * backfill (state runtime.rs `init`, rollout state_db.rs `try_init`; app-server lib.rs moves a
+ * damaged database aside), and with plugins on (the default) it starts the plugin startup tasks:
+ * curated plugin repo sync, configured marketplace auto-upgrade, remote installed-plugin cache refresh
+ * (core-plugins manager.rs `maybe_start_plugin_startup_tasks_for_config`), and a model catalog
+ * refresh every 4.5 min (models_refresh_worker.rs). The controller has done this at every connect
+ * since the queue path shipped (native-queue.ts on main); the native controls add no new start and
+ * no read that writes.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
@@ -50,12 +55,12 @@ import { historyRow, sessionRow, type CodexHistoryItem } from "./native-rows.js"
 
 /** The store-backed reads the second app-server answers for a thread it has not loaded. */
 export const CONNECTED_READS: ReadonlySet<string> = new Set([
-  "thread/read", "thread/list", "thread/items/list", "plugin/installed", "skills/list", "account/read", "account/rateLimits/read", "config/read",
+  "thread/read", "thread/list", "thread/items/list", "account/read", "account/rateLimits/read", "config/read",
 ]);
 /** The store-backed writes it may send, never for the conversation's own thread. */
 export const CONNECTED_WRITES: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
 /** The kinds served for a connected conversation. */
-export const CONNECTED_KINDS: ReadonlySet<NativeKind> = new Set(["sessions", "history", "extensions", "accounts", "limits", "settings"]);
+export const CONNECTED_KINDS: ReadonlySet<NativeKind> = new Set(["sessions", "history", "accounts", "limits", "settings"]);
 export const CONNECTED_ACTIONS: ReadonlySet<NativeActionName> = new Set(["session-archive", "session-unarchive"]);
 
 /** What the dispatcher needs: one request to the second app-server. An error answer throws. */
