@@ -862,9 +862,11 @@ describe('rename', () => {
 })
 
 describe('rewind', () => {
-  const user = (text: string): SessionMessage => ({ role: 'user', text, toolUses: [] })
-  const reply = (text: string): SessionMessage => ({ role: 'assistant', text, toolUses: [] })
-  const convo = [user('first'), reply('one'), user('second'), reply('two'), user('third'), reply('three')]
+  // A read by id carries each row's `handle`, and `$.session.load` binds only rows that carry theirs
+  // (SessionMessage.handle, SessionLoadInput): rows without one are refused before any hook runs.
+  const user = (text: string, handle: string): SessionMessage => ({ role: 'user', text, toolUses: [], handle })
+  const reply = (text: string, handle: string): SessionMessage => ({ role: 'assistant', text, toolUses: [], handle })
+  const convo = [user('first', 'h0'), reply('one', 'h1'), user('second', 'h2'), reply('two', 'h3'), user('third', 'h4'), reply('three', 'h5')]
   test('lists every prompt after the first as a point, with a digest and no text', async ($, on) => {
     const { ask } = seat(on, { messages: () => convo })
     await start($)
@@ -880,7 +882,11 @@ describe('rewind', () => {
     expect(await ask({ op: 'rewind', ...point, preview: true })).toEqual({ id: 'r2', op: 'rewind', outcome: 'restorable' })
     expect(record.loads).toHaveLength(0)
     expect(await ask({ op: 'rewind', ...point, preview: false })).toEqual({ id: 'r3', op: 'rewind', outcome: 'loaded' })
-    expect(record.loads).toEqual([{ id: 'sdk-session', messages: convo.slice(0, 4) }])
+    // The engine pins `e` and shows a kept row's `role` and `handle` alone (SessionLoadInput).
+    const loads = record.loads as { id?: string; messages?: { role: string; handle?: string }[] }[]
+    expect(loads.map((l) => [l.id, l.messages?.map((m) => [m.role, m.handle])])).toEqual([
+      ['sdk-session', [['user', 'h0'], ['assistant', 'h1'], ['user', 'h2'], ['assistant', 'h3']]],
+    ])
   })
   test('a point whose prompt changed is refused unloaded', async ($, on) => {
     const { ask, record } = seat(on, { messages: () => convo })

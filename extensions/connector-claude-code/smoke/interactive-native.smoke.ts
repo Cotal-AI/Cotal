@@ -26,7 +26,7 @@ import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { interactiveNative } from "../src/interactive-native.js";
 
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 28;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "interactive-native-"));
 process.env.TMPDIR = scratch;
