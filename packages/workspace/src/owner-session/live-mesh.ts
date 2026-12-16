@@ -20,6 +20,7 @@ import {
   eventPayloadSubject,
   isEventChannel,
   isPermissionDenied,
+  nativeControlsContractFor,
   noLiveInstances,
   parsePrincipalKey,
   principalKey,
@@ -516,7 +517,10 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
   };
   /** One `agent` endpoint call to the process `runtime` names, as the seat's owner. */
   const pinned = async (seat: SeatRef, runtime: string, command: string, args: Record<string, unknown>): Promise<unknown> => {
-    const contract = AGENT_CONTRACTS[command];
+    const observed = command === AGENT_CMD_NATIVE_CONTROLS ? row(seat) : undefined;
+    const contract = command === AGENT_CMD_NATIVE_CONTROLS
+      ? nativeControlsContractFor(observed?.runtime?.id === runtime ? observed : undefined)
+      : AGENT_CONTRACTS[command];
     if (!contract) throw new AgentCallFailed(`the agent endpoint has no command ${command}`, "unimplemented");
     let reply;
     try {
