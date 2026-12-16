@@ -696,6 +696,7 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
 
   const target = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
   const held = await steer.dispatcher.steer(target, { id: "st-1", text: "include token" });
+  if (!held) throw new Error("pi steer dispatcher must return SteerPending");
   check("accepted steer is held pending before turn boundary", steer.pending && sent.length === 0);
   steer.onTurnBoundary(active, "stop", false);
   check("turn boundary dispatches the steered message once",
@@ -705,6 +706,7 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
 
   const target2 = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
   const aborted = await steer.dispatcher.steer(target2, { id: "st-2", text: "must not leak" });
+  if (!aborted) throw new Error("pi steer dispatcher must return SteerPending");
   steer.onTurnBoundary(active, "aborted", true);
   check("aborted turn boundary does not enqueue into pi", sent.length === 1);
   steer.onAgentEnd();
@@ -714,6 +716,7 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   // turn1's RUN_FINISHED (`open` still holds `r1` bound to `turn1`, while `active` is now `turn2`).
   const target3 = steer.dispatcher.steerTarget({ threadId: "t1", runId: "r1" });
   const raced = await steer.dispatcher.steer(target3, { id: "st-3", text: "must drop on turn swap" });
+  if (!raced) throw new Error("pi steer dispatcher must return SteerPending");
   const turn2 = {};
   active = turn2;
   let laggingRefused = false;
@@ -763,6 +766,8 @@ console.log("\n14. session-rename and connected placement (no custody) serve nat
   };
   // Connected placement: no `custody` passed!
   const native = piNativeControls({ host: () => host, context: () => ctx, idle: () => idleNow });
+  if (!native.watchNative || !native.act) throw new Error("piNativeControls must expose watchNative and act");
+  const act = native.act;
   native.watchNative(() => { changes++; });
   native.bind(ctx);
   check("connected pi advertises settings and session-rename action without custody",
@@ -779,7 +784,7 @@ console.log("\n14. session-rename and connected placement (no custody) serve nat
 
   const actCode = async (title: unknown, resourceId = row.id): Promise<string> => {
     try {
-      const res = await native.act!({ action: "session-rename", kind: "sessions", resourceId, args: { title }, key: "k1" }, () => {});
+      const res = await act({ action: "session-rename", kind: "sessions", resourceId, args: { title }, key: "k1" }, () => {});
       return res.status;
     } catch (e) {
       return e instanceof NativeRefused ? `refused/${e.code}` : "unknown";
