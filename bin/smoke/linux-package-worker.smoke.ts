@@ -12,6 +12,8 @@
  * Cells:
  *  C0  control: an unknown mode exits 2 and writes nothing in the state folder;
  *  C1  control: with automatic installs on, a plain install of a newer candidate installs it once;
+ *  C2  control of the stand-in itself: its dpkg selection query answers `cotal<TAB>install` unheld, `cotal<TAB>hold` when cotal is
+ *      the named hold, `cotal<TAB>install` when another package is held, and lists that package as `hold` only when no name is asked;
  *  W1  RED: a check writes `runs/<INVOCATION_ID>.json`, ended, newer-available, changed no;
  *  W2  RED: without INVOCATION_ID the worker refuses, installs nothing and writes no run file;
  *  W3  RED: with automatic installs off, the plain install unit ends `refused opted-out` at stage check and fetches nothing;
@@ -70,7 +72,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 29;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -99,7 +101,19 @@ case $name in
     case $3 in Package) echo cotal; exit 0 ;; Version) echo "$candidate"; exit 0 ;; Replaces*) exit 0 ;; esac ;;
   dpkg)
     case " $* " in
-      *" --get-selections "*) printf '%s\t%s\n' "${"$"}{STANDIN_HELD_PACKAGE:-cotal}" "${"$"}{STANDIN_HELD_PACKAGE:+hold}${"$"}{STANDIN_HELD_PACKAGE:-install}"; exit 0 ;;
+      *" --get-selections "*)
+        # A labelled stand-in fact, not dpkg: the known packages are cotal and the one a cell names as held. Each line is the
+        # package, a tab and exactly hold or install. Named packages restrict the answer to those names; none lists every known one.
+        held=${"$"}{STANDIN_HELD_PACKAGE:-}
+        known=(cotal); [[ -n $held && $held != cotal ]] && known+=("$held")
+        shift; [[ $# -gt 0 ]] && wanted=("$@") || wanted=("${"$"}{known[@]}")
+        for pkg in "${"$"}{wanted[@]}"; do
+          for each in "${"$"}{known[@]}"; do
+            [[ $pkg == "$each" ]] || continue
+            if [[ $each == "$held" ]]; then printf '%s\thold\n' "$each"; else printf '%s\tinstall\n' "$each"; fi
+          done
+        done
+        exit 0 ;;
       *" --install "*)
         printf 'install\n' >> /run/standin.events
         if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
@@ -186,6 +200,7 @@ const ended = (file: Record<string, unknown> | undefined, outcome: string, code:
 const names = {
   c0: "an unknown mode exits 2 and writes nothing in the state folder",
   c1: "with automatic installs on, a plain install of a newer candidate installs it once",
+  c2: "the stand-in dpkg selection answers exactly hold or install, and a query for cotal never reports another package's hold",
   w1: "a check writes its run file, ended, newer-available, changed no",
   w2: "without INVOCATION_ID the worker installs nothing and writes no run file",
   w3: "with automatic installs off, the plain install unit ends refused opted-out at check and fetches nothing",
@@ -230,6 +245,18 @@ try {
     line("unknown_mode", r);
     if (r.status === null) return "unreached";
     return r.status === 2 && shell(box, `[ -z "$(ls -A ${STATE})" ]`).status === 0;
+  });
+  inBox(names.c2, box => {
+    const ask = (held: string | undefined, query: string) => shell(box, `${held ? `STANDIN_HELD_PACKAGE=${held} ` : ""}dpkg --get-selections ${query}`);
+    const answers = [
+      [ask(undefined, "cotal"), "cotal\tinstall\n"],
+      [ask("cotal", "cotal"), "cotal\thold\n"],
+      [ask("libother", "cotal"), "cotal\tinstall\n"],
+      [ask("libother", ""), "cotal\tinstall\nlibother\thold\n"],
+    ] as const;
+    const exact = answers.filter(([got, want]) => got.status === 0 && got.stdout === want).length;
+    console.log(`  COUNT stand_in_selection queries=${answers.length} exact=${exact}`);
+    return exact === answers.length;
   });
   inBox(names.c1, box => {
     const r = work(box, "install", runId());
