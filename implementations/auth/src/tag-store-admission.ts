@@ -38,6 +38,7 @@ function deriveWriter(caller: TagCaller, world: TagWorld): { writer: VerifiedTag
   const identity = world.agents[caller.agentUid];
   if (!identity || identity.state !== "active" || !identity.linked)
     return refusal("15.1", "permission-denied", "the writing agent has no linked active identity record");
+  if (world.members[identity.owner] !== "active") return refusal("15.2", "permission-denied", "the writing agent's owner is not an active member");
   return { writer: { kind: "agent", agentUid: caller.agentUid } as TagAssignment["addedBy"] as VerifiedTagWriter, owner: identity.owner };
 }
 
