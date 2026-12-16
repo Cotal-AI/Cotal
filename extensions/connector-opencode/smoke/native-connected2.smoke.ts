@@ -12,9 +12,9 @@
  * only; the own session, a running session and a row already in that state are refused before
  * anything is written. The agent itself is refused (owner only). History of the chat's own session
  * comes from `session.context` and says so when it starts at a compaction; another session's history
- * is refused. extensions (plugins and skills) and rules are read-only; mcp offers only Sign in, locked
- * with the reason a Manager seat gives a placement with no private credential store, and refused.
- * Other actions are unimplemented.
+ * is refused. extensions (plugins and skills), rules and mcp are read-only: an MCP row offers no action,
+ * Sign in included, which SPEC 13.22 leaves out rather than offering locked. Other actions are
+ * unimplemented.
  *
  * Run: tsx extensions/connector-opencode/smoke/native-connected2.smoke.ts
  */
@@ -85,9 +85,8 @@ const refused = (r: Awaited<ReturnType<typeof act>>) => !r.ok || r.data.state.st
 {
   const cat = await read("catalog");
   const items = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items : [];
-  // mcp lists Sign in, locked, as the Manager seat does for a placement with no private credential store.
-  check("the catalog names the context-backed kinds only, sessions and mcp writable",
-    JSON.stringify(items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "rules"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" }))), items);
+  check("the catalog names the context-backed kinds only, sessions writable and mcp not",
+    JSON.stringify(items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "rules"].map((kind) => ({ kind, writable: kind === "sessions" }))), items);
   for (const kind of ["checkpoints", "tasks", "settings", "accounts", "limits", "hooks"]) {
     const r = await read(kind);
     check(`${kind} is ${kind === "hooks" ? "not applicable" : "not served"} for a connected chat`, !r.ok && r.code === "unimplemented", r);
@@ -168,12 +167,14 @@ for (const kind of ["extensions", "rules"]) {
   type Offer = { action: string; availability: string; reason?: string };
   const items = r.ok ? (r.data as { revision: string; items: { id: string; title: string; actions: Offer[] }[] }).items : [];
   const github = items.find((x) => x.title === "github"), linear = items.find((x) => x.title === "linear");
-  check("mcp: rows pass the schema; a connected server offers nothing; one that needs sign-in shows only Sign in, locked with the placement reason",
-    r.ok && items.every((x) => !nativeRowDefect("mcp", x as never)) && github?.actions.length === 0 && linear?.actions.length === 1
-    && linear.actions[0]?.action === "mcp-sign-in" && linear.actions[0].availability === "locked" && /private credential store/.test(linear.actions[0].reason ?? ""), items);
+  check("mcp: rows pass the schema and carry no action at all, not even a locked Sign in on a server that needs it",
+    r.ok && items.every((x) => !nativeRowDefect("mcp", x as never)) && github?.actions.length === 0 && linear?.actions.length === 0
+    && items.every((x) => !x.actions.some((a) => a.action === "mcp-sign-in")), items);
   const count = writes().length;
+  const before = calls.length;
   const signIn = await act((r as { ok: true; data: { revision: string } }).data.revision, "mcp-sign-in", linear!.id);
-  check("mcp: Sign in is refused as locked, and nothing is written", refused(signIn) && writes().length === count, signIn);
+  check("mcp: a forced Sign in is unimplemented, nothing is written and OpenCode is not called",
+    !signIn.ok && signIn.code === "unimplemented" && writes().length === count && calls.length === before, signIn);
 }
 {
   const ext = await read("extensions");

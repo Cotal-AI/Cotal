@@ -30,8 +30,8 @@
  * - `accounts`, `account-sign-in` and `account-sign-out`: native `/api/credential` and the integration
  *   connect routes; the context has only `credential.activate`, and the person's credentials are theirs.
  * - `mcp-sign-in`: native integration OAuth routes (mcp-sign-in2.ts); the context has only
- *   `credential.activate`. A server that needs it shows Sign in locked with the Manager seat's reason for
- *   a placement with no private credential store, and the action is refused.
+ *   `credential.activate`. It is never offered (SPEC 13.22 leaves out an action the connector does not
+ *   carry out), and a request for it is refused before OpenCode is called.
  * - `limits`: native `GET /api/experimental/usage/limits`; the context has no usage read.
  * - `mcp-enable`, `mcp-disable`, `mcp-reconnect`, `mcp-remove`, `mcp-add`: native
  *   `/api/experimental/mcp/{server}` routes; the context has only `mcp.list`, and each acts on the MCP
@@ -68,10 +68,7 @@ export interface ConnectedOpenCode {
 }
 
 export const CONNECTED_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "rules"]);
-export const CONNECTED_ACTIONS: ReadonlySet<NativeActionName> = new Set(["session-rename", "session-archive", "session-unarchive", "mcp-sign-in"]);
-/** Why an MCP server that needs browser sign-in shows Sign in locked here: the Manager seat's reason for
- *  a placement with no private credential store (native2.ts `PRIVATE_STORE_REQUIRED`). */
-const SIGN_IN_LOCKED = "needs a private credential store, which this placement does not provide";
+export const CONNECTED_ACTIONS: ReadonlySet<NativeActionName> = new Set(["session-rename", "session-archive", "session-unarchive"]);
 /** How many of the directory's other sessions are listed, newest first, in each of saved and archived. */
 const LISTED = 50;
 const TITLE = /^[^\p{C}\u2028\u2029]{1,120}$/u;
@@ -136,8 +133,8 @@ export function connectedOpenCodeNative(oc: ConnectedOpenCode, session: string, 
       switch (q.kind) {
         case "sessions": return page(await sessionRows(), q);
         case "history": return page(await historyRows(q), q);
-        // Rows offer no write; Sign in shows locked on a server that needs it, as on a Manager seat with no private store.
-        case "mcp": return page(mcpRows(header, await oc.mcp.list(location), true, false, SIGN_IN_LOCKED).map((row) => ({ ...row, actions: row.actions.filter((a) => a.action === "mcp-sign-in") })), q);
+        // Rows offer no action: no MCP write is carried out here, and Sign in is left out, never offered locked.
+        case "mcp": return page(mcpRows(header, await oc.mcp.list(location), false, false, undefined, "omitted"), q);
         case "extensions": {
           const [plugins, skills] = await Promise.all([oc.plugin.list(location), oc.skill.list(location)]);
           return page(extensions(header, plugins, skills), q);
@@ -147,7 +144,7 @@ export function connectedOpenCodeNative(oc: ConnectedOpenCode, session: string, 
       }
     },
     async act(req: NativeActRequest): Promise<NativeActResult> {
-      if (req.action === "mcp-sign-in") throw new NativeRefused("OpenCode MCP sign-in is locked.");
+      if (req.action === "mcp-sign-in") throw new NativeRefused("A connected chat does not sign in to MCP servers.", "unimplemented");
       const row = listed.get(req.resourceId);
       if (!row) throw new NativeRefused("the session is not one this chat listed", "not-found");
       if (req.action === "session-rename") {
