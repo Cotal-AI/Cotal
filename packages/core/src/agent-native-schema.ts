@@ -62,9 +62,16 @@ export const AGENT_NATIVE_RECORDS_MAX = 256;
 export const AGENT_NATIVE_COUNT_MAX = 2 ** 31 - 1;
 
 export type NativeScope = "session" | "project" | "profile" | "managed";
-export type NativeActionOffer =
-  | { action: NativeActionName; availability: "enabled" }
-  | { action: NativeActionName; availability: "locked"; reason: string };
+const MCP_PERSISTENCE_ACTIONS = ["mcp-enable", "mcp-disable", "mcp-remove"] as const;
+type McpPersistenceAction = (typeof MCP_PERSISTENCE_ACTIONS)[number];
+const MCP_PERSISTENCE = ["session", "saved"] as const;
+export type NativeActionOffer = (
+  | { action: NativeActionName; persistence?: never }
+  | { action: McpPersistenceAction; persistence: (typeof MCP_PERSISTENCE)[number] }
+) & (
+  | { availability: "enabled" }
+  | { availability: "locked"; reason: string }
+);
 
 interface NativeRowBase {
   /** Opaque, connector-issued, 16 to 96 base64url characters. Never a path or a native id. */
@@ -168,13 +175,23 @@ const BOOL = { type: "boolean" };
 const HISTORY_TEXT = { type: "string", pattern: `^[^\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\p{Cf}\\p{Cs}\\p{Co}\\p{Cn}\\u2028\\u2029]{0,${AGENT_NATIVE_HISTORY_TEXT_MAX}}$` };
 
 const actionsOf = (kind: NativeKind): NativeActionName[] => AGENT_NATIVE_ACTIONS.filter((a) => AGENT_NATIVE_ACTION_KINDS[a] === kind);
+const canReportPersistence = (action: NativeActionName): action is McpPersistenceAction =>
+  (MCP_PERSISTENCE_ACTIONS as readonly NativeActionName[]).includes(action);
 const offers = (names: readonly NativeActionName[]) => {
-  const action = { enum: [...names] };
+  const variants = (actions: readonly NativeActionName[], extra: Record<string, unknown> = {}) => {
+    const action = { enum: [...actions] };
+    return [
+      closed(["action", "availability"], { action, availability: { const: "enabled" }, ...extra }),
+      closed(["action", "availability", "reason"], { action, availability: { const: "locked" }, reason: line(240), ...extra }),
+    ];
+  };
+  const annotated = names.filter(canReportPersistence);
+  const other = names.filter(action => !canReportPersistence(action));
   return {
     type: "array", maxItems: names.length === 0 ? 0 : AGENT_NATIVE_OFFERS_MAX,
     items: { oneOf: [
-      closed(["action", "availability"], { action, availability: { const: "enabled" } }),
-      closed(["action", "availability", "reason"], { action, availability: { const: "locked" }, reason: line(240) }),
+      ...variants(other),
+      ...(annotated.length ? variants(annotated, { persistence: { enum: [...MCP_PERSISTENCE] } }) : []),
     ] },
   };
 };
