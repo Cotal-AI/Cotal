@@ -349,12 +349,13 @@ On an authenticated mesh, the structured seat's `native-controls` catalog lets i
 connection status and selected applied settings without starting a model turn. MCP rows can show the
 reported transport, but omit server configuration, credential data and raw native errors. Context
 token counts and cost remain on `usage`. The structured seat does not report native rate limits.
-An interactive seat on an authenticated mesh serves a narrower `native-controls` catalog through
-the Cotal command mod: the same selected preferences, the permission effects and the hook events
-from your user, project, local and `--settings` sources. Managed policy settings are left out. The
-mods API of Claude Code 2.1.332 reports no MCP status, plugin inventory or session rename to a mod, so
-an interactive seat does not offer MCP, Extensions, Sessions or Tasks. Its catalog is empty while the
-command mod is not running, for example under `--bare` or `disableAllHooks`.
+An interactive seat on an authenticated mesh serves its `native-controls` catalog through the Cotal
+command mod. It shows the same selected preferences, the permission effects and the hook events from
+your user, project, local and `--settings` sources. Managed policy settings are left out. On Claude
+Code 2.1.333 or later it also shows the permission mode, each MCP server's name, scope and connection
+state, and each loaded plugin. Claude Code does not report an MCP server's transport to a mod, so the
+panel leaves it unlabeled. These reads are read-only. The catalog is empty while the command mod is not
+running, for example under `--bare` or `disableAllHooks`.
 
 Use **Refresh** in **MCP servers** after a native registration change. Claude Code 2.1.332 can return
 an updated list on request without sending a change notice. It can also keep reporting **Connected**

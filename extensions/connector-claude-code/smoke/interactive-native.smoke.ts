@@ -9,7 +9,9 @@
  * lists settings, rules and hooks only, and MCP, extensions, sessions and tasks are refused
  * `unimplemented`. Each read asks the mod for `policy` and answers closed rows with no matcher, hook
  * command or private setting. A mod that fails or answers late is `unavailable`, never an empty
- * view. The reader leaving withdraws the flag.
+ * view. A mod on a Claude Code that reports the engine's values adds MCP and extensions to the
+ * catalog, with the mode on settings, and the native counter moves when it does. The reader leaving
+ * withdraws the flag.
  *
  * Run: pnpm smoke:claude-interactive-native
  */
@@ -24,7 +26,7 @@ import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { interactiveNative } from "../src/interactive-native.js";
 
-const EXPECTED_CELLS = 15;
+const EXPECTED_CELLS = 19;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "interactive-native-"));
 process.env.TMPDIR = scratch;
@@ -96,6 +98,9 @@ async function served(reader: ReturnType<typeof startReader>): Promise<void> {
   const before = seq;
   check("a reader saying hello moves the native counter and shows native reads, never native actions",
     await until(() => seq > before && lane.flags().nativeControls) && !lane.flags().nativeActions, { seq, flags: lane.flags() });
+  // The dispatcher asks each new reader once what it serves; an older Claude Code reports no engine values.
+  const probe = await reader.next();
+  await answer(probe!, POLICY);
   const catalog = await read("catalog");
   check("the catalog lists rules, hooks and settings, none writable",
     catalog.ok && catalog.data.kind === "catalog" && JSON.stringify(catalog.data.items) === JSON.stringify([
@@ -145,6 +150,44 @@ async function served(reader: ReturnType<typeof startReader>): Promise<void> {
   check("a policy answer naming a managed source is dropped by the parser, and the read is unavailable", !badRead.ok && badRead.code === "unavailable", badRead);
 }
 
+const ENGINE = {
+  ...POLICY, mode: "plan",
+  servers: [{ name: "cotal", scope: "dynamic", state: "connected" }, { name: "docs", scope: "user", state: "needs-auth" }],
+  plugins: [{ name: "cotal", scope: "session", state: "enabled" }, { name: "off-plugin", scope: "user", state: "disabled" }],
+};
+
+async function engine(): Promise<ReturnType<typeof startReader>> {
+  const reader = startReader("2.1.346");
+  const probe = await reader.next();
+  const before = seq;
+  await answer(probe!, ENGINE);
+  check("a new reader whose probe reports the engine's values moves the native counter", await until(() => seq > before), { seq, before });
+  const settingsRead = read("settings");
+  await answer((await reader.next())!, ENGINE);
+  const settings = await settingsRead;
+  const rows = settings.ok && settings.data.kind === "settings" ? settings.data.items : [];
+  check("settings then carries the permission mode, read-only",
+    rows.some((r) => r.setting === "permission-mode" && r.value === "plan" && !r.editable && !r.actions.length), rows);
+  const catalog = await read("catalog");
+  check("the catalog now lists MCP and extensions too, none writable",
+    catalog.ok && catalog.data.kind === "catalog" && JSON.stringify(catalog.data.items) === JSON.stringify([
+      { kind: "mcp", writable: false }, { kind: "extensions", writable: false }, { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
+  const mcpRead = read("mcp");
+  await answer((await reader.next())!, ENGINE);
+  const mcp = await mcpRead;
+  const servers = mcp.ok && mcp.data.kind === "mcp" ? mcp.data.items : [];
+  const extRead = read("extensions");
+  await answer((await reader.next())!, ENGINE);
+  const ext = await extRead;
+  const plugins = ext.ok && ext.data.kind === "extensions" ? ext.data.items : [];
+  check("MCP rows carry each server's state and scope, and extension rows each plugin's, with no offers",
+    servers.some((r) => r.title === "cotal" && "connection" in r && r.connection === "connected" && r.scope === "session") &&
+    servers.some((r) => r.title === "docs" && "connection" in r && r.connection === "needs-auth" && r.scope === "profile") &&
+    plugins.some((r) => r.title === "off-plugin" && "enabled" in r && r.enabled === false && r.scope === "profile") &&
+    [...servers, ...plugins].every((r) => r.actions.length === 0), { servers, plugins });
+  return reader;
+}
+
 async function leaves(reader: ReturnType<typeof startReader>): Promise<void> {
   const before = seq;
   reader.child.kill("SIGTERM");
@@ -159,7 +202,8 @@ try {
   lane.attach(interactiveNative(() => feed), true, (s) => { seq = s; });
   const reader = startReader("2.1.332");
   await served(reader);
-  await leaves(reader);
+  // A second reader's hello replaces the first, as a reloaded plugin's does.
+  await leaves(await engine());
   feed.close();
 } catch (e) {
   check("the suite ran to its end", false, (e as Error).stack);

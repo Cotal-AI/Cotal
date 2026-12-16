@@ -49,6 +49,10 @@ export interface ModCommand { name: string; description?: string; argumentHint?:
 export type PolicySource = "userSettings" | "projectSettings" | "localSettings" | "flagSettings";
 export interface PolicyRule { behavior: "allow" | "ask" | "deny"; rule: string; source: PolicySource }
 export interface PolicyHook { event: string; source: PolicySource }
+/** One MCP server or plugin from the engine's own values: its name, where it was configured, and its state. */
+export interface EngineRow<State extends string> { name: string; scope: string; state: State }
+export type EngineServer = EngineRow<"connected" | "pending" | "failed" | "needs-auth" | "disabled">;
+export type EnginePlugin = EngineRow<"enabled" | "disabled" | "failed">;
 
 export type ModAnswer =
   | { id: RequestId; op: "list"; commands: ModCommand[] }
@@ -76,7 +80,9 @@ export type ModAnswer =
    *  count saw no turn between them. */
   | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
   /** Each rule and hook names the settings source it came from, as Claude Code's control reply does. */
-  | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[] }
+  /** `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none. */
+  | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[];
+      mode?: string; servers?: EngineServer[]; plugins?: EnginePlugin[] }
   /** Any number of these answer one {@link StreamRequest}. */
   | { id: RequestId; op: "deltas"; deltas: ModDelta[] }
   | { id: RequestId; op: "error"; reason: string };
@@ -154,6 +160,21 @@ const POLICY_SOURCES = ["userSettings", "projectSettings", "localSettings", "fla
 const POLICY_MAX = 512;
 const PREFERENCE = /^[A-Za-z]{1,64}$/;
 const HOOK_EVENT = /^[A-Z][A-Za-z]{0,79}$/;
+const ENGINE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._:@-]{0,119}$/u;
+const ENGINE_SCOPE = /^[a-z]{1,32}$/;
+const MODE = /^[A-Za-z]{1,32}$/;
+
+function engineRows(v: unknown, field: string, states: readonly string[]): void {
+  if (!Array.isArray(v)) refuse(`${field} is not an array`);
+  if (v.length > POLICY_MAX) refuse(`${field} has more than ${POLICY_MAX} entries`);
+  for (const entry of v) {
+    if (!isFields(entry)) refuse(`a ${field} entry is not an object`);
+    only(entry, ["name", "scope", "state"]);
+    matches(entry.name, ENGINE_NAME, "name");
+    matches(entry.scope, ENGINE_SCOPE, "scope");
+    oneOf(entry.state, states, "state");
+  }
+}
 
 function policyList(v: unknown, field: string, each: (f: Fields) => void): void {
   if (!Array.isArray(v)) refuse(`${field} is not an array`);
@@ -180,6 +201,9 @@ function policy(f: Fields): void {
     only(h, ["event", "source"]);
     matches(h.event, HOOK_EVENT, "event");
   });
+  if (Object.hasOwn(f, "mode")) matches(f.mode, MODE, "mode");
+  if (Object.hasOwn(f, "servers")) engineRows(f.servers, "servers", ["connected", "pending", "failed", "needs-auth", "disabled"]);
+  if (Object.hasOwn(f, "plugins")) engineRows(f.plugins, "plugins", ["enabled", "disabled", "failed"]);
 }
 
 /** One check per `op`; each refuses a frame of that op that breaks a rule. */
@@ -258,7 +282,7 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     matches(f.session, SESSION, "session");
   },
   policy(f) {
-    only(f, ["id", "op", "effective", "rules", "hooks"]);
+    only(f, ["id", "op", "effective", "rules", "hooks", "mode", "servers", "plugins"]);
     matches(f.id, ID, "id");
     policy(f);
   },

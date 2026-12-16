@@ -48,6 +48,10 @@ interface Options {
   appendDenied?: string
   /** What `$.settings.read` answers: `merged` with no source, else that source's settings. */
   settings?: { merged?: Record<string, unknown>; sources?: Record<string, Record<string, unknown>> }
+  /** The Claude Code version the session reports. */
+  version?: string
+  /** The engine's own values `$.state.get({ plugin: 'engine', key })` answers. */
+  engine?: Record<string, unknown>
 }
 
 // Stands in for Claude Code under the mod and for the seat server beyond its reader and helper.
@@ -84,7 +88,8 @@ function seat(on: On, options: Options = {}) {
     return {}
   })
   on('session.start', () => ({ cwd: '/work' }))
-  on('session.version', () => ({ value: { version: '2.1.330' } }))
+  on('session.version', () => ({ value: { version: options.version ?? '2.1.330' } }))
+  on('state.get', { plugin: 'engine' }, ($, e) => ({ value: { value: options.engine?.[e.key], version: options.engine ? 1 : 0 } }))
   on('process.spawn', async function* ($, e) {
     if (e.argv.includes('--native')) await new Promise<void>(() => {})
     record.reader.push([...e.argv])
@@ -798,6 +803,24 @@ describe('policy', () => {
     const { ask } = seat(on)
     await start($)
     expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [] })
+  })
+  test('on 2.1.333 or later it adds the engine\'s mode, MCP servers and plugins, each cut to name, scope and state', async ($, on) => {
+    const { ask } = seat(on, { version: '2.1.346', engine: {
+      mode: 'plan',
+      servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected', config: { command: '/private/bin' } }, { name: 'docs', scope: 'user', state: 'needs-auth' }, { name: 'odd', scope: 'user', state: 'weird' }],
+      plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
+    } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({
+      id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], mode: 'plan',
+      servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected' }, { name: 'docs', scope: 'user', state: 'needs-auth' }],
+      plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
+    })
+  })
+  test('an engine that serves no lists leaves them out', async ($, on) => {
+    const { ask } = seat(on, { version: '2.1.346', engine: { mode: 'default' } })
+    await start($)
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], mode: 'default' })
   })
   test('more rules than an answer carries is an error, never a cut list', async ($, on) => {
     const many = Array.from({ length: 513 }, (_, i) => `Bash(x${i})`)

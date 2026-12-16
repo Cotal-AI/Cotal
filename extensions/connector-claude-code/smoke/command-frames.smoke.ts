@@ -95,6 +95,8 @@ const policy = { id: ID, op: "policy", effective: { autoMemoryEnabled: false, au
   rules: [{ behavior: "deny", rule: "Read(./x)", source: "userSettings" }], hooks: [{ event: "PreCompact", source: "localSettings" }] };
 accepts("a policy answer", policy);
 accepts("an empty policy answer", { id: ID, op: "policy", effective: {}, rules: [], hooks: [] });
+accepts("a policy answer with the engine's mode, servers and plugins", { ...policy, mode: "plan",
+  servers: [{ name: "cotal", scope: "dynamic", state: "connected" }], plugins: [{ name: "cotal-skills", scope: "user", state: "failed" }] });
 accepts("a line of exactly 1 MiB", listOfBytes(MAX_LINE_BYTES));
 
 console.log("refused frames");
@@ -170,7 +172,11 @@ refuses("a policy answer whose hook carries a command", { ...policy, hooks: [{ e
 refuses("a policy answer whose preference is an object", { ...policy, effective: { env: { SECRET: "x" } } });
 refuses("a policy answer with 513 rules", { ...policy, rules: Array(513).fill(policy.rules[0]) });
 refuses("a policy answer with an unknown field", { ...policy, settings: {} });
+refuses("a policy answer whose server carries its config", { ...policy, servers: [{ name: "x", scope: "user", state: "connected", config: {} }] });
+refuses("a policy answer whose server state is unknown", { ...policy, servers: [{ name: "x", scope: "user", state: "pending-ish" }] });
+refuses("a policy answer whose plugin name is a path", { ...policy, plugins: [{ name: "/home/me/plugin", scope: "user", state: "enabled" }] });
+refuses("a policy answer whose mode has a space", { ...policy, mode: "accept edits" });
 
-check("ran 34 accepted and 72 refused frames", accepted === 34 && refused === 72, { accepted, refused });
+check("ran 35 accepted and 76 refused frames", accepted === 35 && refused === 76, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

@@ -360,7 +360,38 @@ async function policy($) {
     }
   }
   if (rules.length > POLICY_MAX || hooks.length > POLICY_MAX) return { op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' };
-  return { op: 'policy', effective, rules, hooks };
+  return { op: 'policy', effective, rules, hooks, ...(await engine($)) };
+}
+
+const ENGINE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._:@-]{0,119}$/u;
+const ENGINE_SCOPE = /^[a-z]{1,32}$/;
+// The first Claude Code whose mods API serves the engine's own values.
+const ENGINE_FLOOR = 333;
+
+// One engine list as the policy answer carries it: names Claude Code's own validation would show,
+// with where each came from and its state. Undefined where the engine serves none.
+function engineList(value, states) {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((row) => isObject(row) && typeof row.name === 'string' && ENGINE_NAME.test(row.name) &&
+    typeof row.scope === 'string' && ENGINE_SCOPE.test(row.scope) && states.includes(row.state))
+    .slice(0, POLICY_MAX).map(({ name, scope, state }) => ({ name, scope, state }))
+}
+
+// The engine's own values (`{ plugin: 'engine' }`, Claude Code 2.1.333 and later): the permission
+// mode, the MCP servers and the plugins as the session last loaded them. The keys are literals, as
+// Claude Code requires of a state read.
+async function engine($) {
+  const { version } = await $.session.version();
+  const [major, minor, patch] = String(version).split('.').map(Number);
+  if (!(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= ENGINE_FLOOR))))) return {};
+  const mode = (await $.state.get({ plugin: 'engine', key: 'mode' })).value;
+  const servers = engineList((await $.state.get({ plugin: 'engine', key: 'servers' })).value, ['connected', 'pending', 'failed', 'needs-auth', 'disabled']);
+  const plugins = engineList((await $.state.get({ plugin: 'engine', key: 'plugins' })).value, ['enabled', 'disabled', 'failed']);
+  return {
+    ...(typeof mode === 'string' && /^[A-Za-z]{1,32}$/.test(mode) ? { mode } : {}),
+    ...(servers ? { servers } : {}),
+    ...(plugins ? { plugins } : {}),
+  };
 }
 
 async function answerFor($, request) {
