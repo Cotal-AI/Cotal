@@ -42,6 +42,8 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
+import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT } from "./agent-endpoint-schema.js";
+import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
 // ---- the serve table ---------------------------------------------------------------------------
 
@@ -321,7 +323,7 @@ function encodeReply(reply: EndpointReply): Uint8Array {
 async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D extends ServedCommand<C>>(
   nc: NatsConnection,
   steps: RouteSteps<P, C, D>,
-  pick: (parsed: P) => D | undefined,
+  pick: (parsed: P, env: EndpointRequest) => D | undefined,
   msg: { subject: string; data: Uint8Array },
 ): Promise<void> {
   const receivedAtMonotonicMs = performance.now();
@@ -343,7 +345,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // which can consume a one-use priced proof — the refusal claims nothing ran, so nothing may.
     steps.addressed(env, parsed);
     // A route served by one subscription for every command meets a command it does not serve.
-    const def = pick(parsed);
+    const def = pick(parsed, env);
     if (def === undefined)
       throw new EpEnvelopeError("unimplemented", `command "${parsed.command}" is not served here`);
     assertClassMatches(env, def.class);
@@ -801,6 +803,32 @@ interface PrincipalDef extends ServedCommand<EpPrincipalServeContext> {
   authorities: ReadonlySet<string>;
 }
 
+let legacyNativeOutput: CompiledContract | undefined;
+
+/** Old owners still pin the original closed native-controls output. Strip only persistence, and
+ *  only after validating the current shape, so the legacy projection cannot hide a connector fault. */
+function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, cluster: ClusterDocument): PrincipalDef | undefined {
+  if (endpoint !== AGENT_ENDPOINT || cluster.urn !== AGENT_CLUSTER_URN) return undefined;
+  const current = defs.find(def => def.command === AGENT_CMD_NATIVE_CONTROLS);
+  const digests = current?.digests;
+  if (!current || !digests || digests.output !== singleDocumentClosure(AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA).closureDigest) return undefined;
+  const output = legacyNativeOutput ??= compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA });
+  return {
+    ...current,
+    digests: { input: digests.input, output: output.closureDigest },
+    validate: { args: current.validate.args, output: output.validate },
+    async handler(ctx) {
+      const data = await current.handler(ctx);
+      assertOutputValid(current.validate.output, data);
+      const page = data as NativeControlsOutput;
+      return page.kind === "mcp" ? {
+        ...page,
+        items: page.items.map(row => ({ ...row, actions: row.actions.map(({ persistence: _persistence, ...offer }) => offer) })),
+      } : page;
+    },
+  };
+}
+
 /** One subscription of a process to its own principal-route subject. */
 export interface EpPrincipalServeHandle {
   /** The subject this process serves. */
@@ -903,6 +931,7 @@ export function servePrincipalRoute(
     handler: () => answer,
   });
   const byCommand = new Map(defs.map((d) => [d.command, d]));
+  const legacyNative = legacyNativeControls(defs, serve.endpoint, cluster);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {
@@ -956,7 +985,10 @@ export function servePrincipalRoute(
           return steps.context(a);
         },
       };
-      const run = runRequest(nc, timed, (parsed) => byCommand.get(parsed.command), msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+      const run = runRequest(nc, timed, (parsed, env) => {
+        if (legacyNative && parsed.command === legacyNative.command && env.op.outputDigest === legacyNative.digests?.output) return legacyNative;
+        return byCommand.get(parsed.command);
+      }, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.set(run, entry);
       void run.finally(() => pending.delete(run));
     },

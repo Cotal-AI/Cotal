@@ -7268,7 +7268,7 @@ about the harness commands and skills it runs, about its turns, about what its h
 its usage, about the model it runs, about its display name and label, about what its owner sent
 it, about the turn it is running, about its harness's settings, and about its harness's native
 controls. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 13, every schema closed and frozen, nothing published
+cluster URN `ai.cotal.agent`, revision 14, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
@@ -7284,8 +7284,11 @@ Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, rev
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
 `steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
-`native-action` and `native-action-state`, revision 12 adds `model-choices`, and revision 13 adds `turn-now`. The earlier commands and their digests are
-unchanged, so a caller pinned to an earlier revision still calls them. An agent that serves an earlier
+`native-action` and `native-action-state`, revision 12 adds `model-choices`, revision 13 adds `turn-now`,
+and revision 14 adds optional MCP action persistence to the `native-controls` output. The revision 11
+through 13 `native-controls` output digest remains accepted on the principal route; a call pinning it
+gets the closed reply without persistence. The other command digests are unchanged, so a caller pinned
+to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
 
@@ -7999,6 +8002,13 @@ character, except that history `text` keeps newlines. A timestamp has the one fo
 a count is 0 to 2^31 - 1, a measured number 0 to 2^53 - 1, and a `percent` 0 to 100. An optional
 field is absent when the harness does not know it, never a made-up false or zero. A row carries no
 URL, configuration, header, email, workspace id, credential, command text, raw native id or path.
+
+An `mcp-enable`, `mcp-disable`, or `mcp-remove` action offer MAY include
+`persistence: "session" | "saved"`. `session` means the effect applies to the running harness session
+or process without a saved configuration change. `saved` means the harness writes the effect to its
+configuration so it survives a restart. Absence means the persistence is not known. Other action
+offers omit this field. The field describes the effect if the action is applied; it does not change
+action arguments, admission, or settlement.
 
 `kind: "catalog"` takes no `resourceId`, `cursor` or `limit` and lists the kinds the seat serves, in
 the table's order, as `{ kind, writable }`; `writable` says the connector carries out at least one

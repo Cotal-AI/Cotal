@@ -113,10 +113,10 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 13 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 14 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
-check("the agent cluster is ai.cotal.agent revision 13 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action, native-action-state, model-choices and turn-now",
-  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 13
+check("the agent cluster is ai.cotal.agent revision 14 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action, native-action-state, model-choices and turn-now",
+  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 14
   && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now", agentDoc.commands.map((c) => c.name));
 check("every command is ephemeral, untargeted and without modes",
   agentDoc.commands.every((c) => c.class === "ephemeral" && c.targeted === false && c.modes === undefined));
