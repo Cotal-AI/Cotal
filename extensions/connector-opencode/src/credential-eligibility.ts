@@ -9,22 +9,36 @@ const providerKeys = new Map([
   ["openrouter", "OPENROUTER_API_KEY"],
 ]);
 
+const refusal = {
+  owner: "the seat and its hosted Manager are not proven to have the same owner",
+  openCode: "private credentials require OpenCode 2.4.3",
+  platform: "private credential file ownership is not supported on this platform",
+  node: "private credentials require Node 22.13 or later",
+  provider: "the selected model does not have a supported provider key in the seat's env vars",
+} as const;
+
+export type CredentialCustodyRefusal = (typeof refusal)[keyof typeof refusal];
+
+export function readCredentialCustodyRefusal(raw: string | undefined): CredentialCustodyRefusal | undefined {
+  return Object.values(refusal).find((text) => text === raw);
+}
+
 export function credentialCustodyRefusal(
   userAuth: UserAuthLaunch,
   version: string,
   env: NodeJS.ProcessEnv,
   uid: number | undefined,
   nodeVersion = process.versions.node,
-): string | undefined {
+): CredentialCustodyRefusal | undefined {
   if (userAuth.managerOwnerMatch !== true || !env.COTAL_MANAGER_INSTANCE)
-    return "the seat and its hosted Manager are not proven to have the same owner";
-  if (qualifiedOpenCode2Version(version) !== "2.4.3") return "private credentials require OpenCode 2.4.3";
-  if (uid === undefined) return "private credential file ownership is not supported on this platform";
+    return refusal.owner;
+  if (qualifiedOpenCode2Version(version) !== "2.4.3") return refusal.openCode;
+  if (uid === undefined) return refusal.platform;
   // Node's SQLite built-in requires an experimental flag before 22.13.
   const [major, minor] = nodeVersion.split(".").map(Number);
-  if (!(major > 22 || (major === 22 && minor >= 13))) return "private credentials require Node 22.13 or later";
+  if (!(major > 22 || (major === 22 && minor >= 13))) return refusal.node;
   const [provider, model] = env.COTAL_MODEL?.split("/", 2) ?? [];
   const key = provider && providerKeys.get(provider);
-  if (!model || !key || !env[key]?.trim()) return "the selected model does not have a supported provider key in the seat's env vars";
+  if (!model || !key || !env[key]?.trim()) return refusal.provider;
   return undefined;
 }

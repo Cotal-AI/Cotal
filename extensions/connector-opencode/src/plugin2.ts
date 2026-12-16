@@ -273,6 +273,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
     signal: controller.signal,
     profileOwned: !config.userAuth,
     credentialCustody: launch.credentialCustody,
+    credentialRefusal: launch.credentialRefusal,
     header: launch.header,
     localDirectory: () => createdDirectory,
     // Use the verified launch-owned root, never a session id seen on the event stream.

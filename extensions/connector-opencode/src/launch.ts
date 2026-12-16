@@ -27,7 +27,7 @@ import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readd
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
-import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, withoutCredentialEnv } from "./seat-own-env.js";
+import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, withoutCredentialEnv } from "./seat-own-env.js";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
@@ -313,6 +313,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       OPENCODE_SERVER_PASSWORD: SECRET,
       [SEAT_DB_ENV]: dbPath,
       ...(privateData && { [SEAT_DATA_ENV]: privateData, [SEAT_CREDENTIAL_PROOF_ENV]: lifecycleUid }),
+      ...(refusal && { [SEAT_CREDENTIAL_REFUSAL_ENV]: refusal }),
       ...(tuiControl ? { [TUI_SOCKET_ENV]: tuiControl.path, [TUI_TOKEN_ENV]: tuiControl.token } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,

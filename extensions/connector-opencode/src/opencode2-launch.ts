@@ -7,7 +7,8 @@ import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import { forkApprovedOpenCodeSession, takeApprovedForkSource } from "./approved-fork2.js";
 import { continuationTargetFromEnv, lookupSession, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
-import { SEAT_CREDENTIAL_PROOF_ENV } from "./seat-own-env.js";
+import { SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV } from "./seat-own-env.js";
+import { readCredentialCustodyRefusal } from "./credential-eligibility.js";
 
 export interface ModelRef { providerID: string; id: string; variant?: string }
 
@@ -34,6 +35,9 @@ function readLaunch() {
   delete process.env[SEAT_CREDENTIAL_PROOF_ENV];
   const credentialCustody = Boolean(config.userAuth && path && proof && proof === config.lifecycleUid &&
     readLaunchMaterial(path).userAuth?.managerOwnerMatch === true);
+  const credentialRefusal = config.userAuth && path && !credentialCustody
+    ? readCredentialCustodyRefusal(process.env[SEAT_CREDENTIAL_REFUSAL_ENV]) : undefined;
+  delete process.env[SEAT_CREDENTIAL_REFUSAL_ENV];
   const eventsArmed = eventPlaneArmed(config);
   const control = controlFromEnv();
   const tuiEndpoint = tuiEndpointFromEnv();
@@ -44,7 +48,7 @@ function readLaunch() {
   scrubTuiEndpoint();
   scrubLaunchMaterial();
   config.connector = "opencode";
-  return { config, credentialCustody, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
+  return { config, credentialCustody, credentialRefusal, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
 }
 
 /** A host reload can run setup again in the same process. It reuses the already parsed launch,

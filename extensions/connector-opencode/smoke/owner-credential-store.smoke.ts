@@ -4,13 +4,14 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, syml
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { NativeLane } from "@cotal-ai/connector-core";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-material";
 import { attestLaunchOwner } from "../../../implementations/manager/src/launch-owner-match.js";
-import { credentialCustodyRefusal } from "../src/credential-eligibility.js";
+import { credentialCustodyRefusal, type CredentialCustodyRefusal } from "../src/credential-eligibility.js";
 import { CREDENTIAL_MARKER, claimCredentialStore, clearCredentialStore, prepareCredentialDirectory } from "../src/credential-store.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { clearOpencode2Launch, opencode2Launch } from "../src/opencode2-launch.js";
-import { SEAT_CREDENTIAL_PROOF_ENV } from "../src/seat-own-env.js";
+import { SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV } from "../src/seat-own-env.js";
 import { persistSessionState, sessionWasQuiesced } from "../src/session-continuation.js";
 
 const root = mkdtempSync(join(tmpdir(), "cotal-opencode-credential-store-"));
@@ -62,6 +63,40 @@ function checkGate(proven: boolean): void {
   const dispatcher = gate(proven);
   assert.equal(dispatcher.kinds.has("accounts"), proven);
   assert.equal(dispatcher.actions?.has("mcp-sign-in"), proven);
+}
+
+async function checkLockedCredentialOffers(reason: CredentialCustodyRefusal): Promise<void> {
+  const { dispatcher } = opencodeNative2({
+    version: "2.4.3", credentialRefusal: reason, profileOwned: false,
+    api: async <T>(path: string) => {
+      assert.ok(/^\/api\/mcp\?/.test(path), "a locked credential control reached a harness route");
+      return { location: { directory: root }, data: [
+        { name: "oauth", status: { status: "needs_auth" }, integrationID: "mcp_aaaaaaaaaaaaaaaa" },
+      ] } as T;
+    },
+    signal: new AbortController().signal, localDirectory: () => root,
+    session: () => "session-kept", sessionReady: async () => "session-kept", running: () => false,
+  });
+  const lane = new NativeLane();
+  const detach = lane.attach(dispatcher, true);
+  const caller = { self: false, caller: "u_owner.cli.lifecycle", envelopeId: "fixture", runtimeId: "runtime" };
+  const budget = { receivedAt: performance.now(), deadlineMs: 30_000 };
+  try {
+    const catalog = await lane.read({ runtimeId: caller.runtimeId, kind: "catalog" }, budget, caller);
+    assert.ok(catalog.ok && catalog.data.kind === "catalog");
+    assert.equal(catalog.data.items.some((item) => item.kind === "accounts"), false);
+    const accounts = await lane.read({ runtimeId: caller.runtimeId, kind: "accounts" }, budget, caller);
+    assert.ok(!accounts.ok && accounts.code === "unimplemented");
+    const mcp = await lane.read({ runtimeId: caller.runtimeId, kind: "mcp" }, budget, caller);
+    assert.ok(mcp.ok && mcp.data.kind === "mcp");
+    assert.equal(mcp.data.items.length, 1);
+    const row = mcp.data.items[0];
+    assert.deepEqual(row.actions.find((offer) => offer.action === "mcp-sign-in"), {
+      action: "mcp-sign-in", availability: "locked", reason,
+    });
+    const attempt = await lane.act({ runtimeId: caller.runtimeId, revision: mcp.data.revision, key: "locked", action: "mcp-sign-in", resourceId: row.id, args: {} }, budget, caller);
+    assert.ok(!attempt.ok && attempt.code === "failed-precondition" && attempt.outcome === "not-executed");
+  } finally { detach(); }
 }
 
 function fakeLaunch(home: string, fixture: string, modelKey = host.OPENAI_API_KEY) {
@@ -120,6 +155,17 @@ try {
     assert.match(credentialCustodyRefusal(same, "2.4.3", { ...host, OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "fixture" }, uid)!, /selected model/);
     checkGate(false);
   });
+  await cell("ineligible seats expose only fixed reasons on locked MCP sign-in", async () => {
+    const cases = [
+      credentialCustodyRefusal(attestLaunchOwner(identity, { owner: "u_other" }), "2.4.3", host, uid),
+      credentialCustodyRefusal(same, "2.4.3", host, uid, "22.12.0"),
+      credentialCustodyRefusal(same, "2.4.3", { ...host, COTAL_MODEL: "unlisted/mock-model" }, uid),
+    ];
+    for (const reason of cases) {
+      assert.ok(reason);
+      await checkLockedCredentialOffers(reason);
+    }
+  });
   await cell("launcher imports with SQLite disabled as a stand-in for Node 22.12", () => {
     assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.12.0"), "private credentials require Node 22.13 or later");
     assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.13.0"), undefined);
@@ -169,6 +215,15 @@ try {
       assert.equal(opencode2Launch(url).credentialCustody, true);
       assert.equal(process.env[SEAT_CREDENTIAL_PROOF_ENV], undefined);
       assert.equal(opencode2Launch(url).credentialCustody, true);
+      clearOpencode2Launch();
+      writeFileSync(material, JSON.stringify({ userAuth: identity, servers: "nats://127.0.0.1:4222" }), { mode: 0o600 });
+      const refusal = credentialCustodyRefusal(identity, "2.4.3", host, uid);
+      assert.ok(refusal);
+      process.env[LAUNCH_MATERIAL_ENV] = material;
+      process.env[SEAT_CREDENTIAL_REFUSAL_ENV] = refusal;
+      assert.equal(opencode2Launch(url).credentialRefusal, refusal);
+      assert.equal(process.env[SEAT_CREDENTIAL_REFUSAL_ENV], undefined);
+      assert.equal(opencode2Launch(url).credentialRefusal, refusal);
     } finally {
       clearOpencode2Launch();
       for (const [key, value] of before) {

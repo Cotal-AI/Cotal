@@ -8,6 +8,7 @@ import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
 import { callNativeWrite, mcpOffers, mcpRecords, mcpWrite, openCodeLocation } from "./native-writes2.js";
 import { signInMcp } from "./mcp-sign-in2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
+import type { CredentialCustodyRefusal } from "./credential-eligibility.js";
 
 interface Deps {
   api: OpenCodeApi;
@@ -15,6 +16,7 @@ interface Deps {
   signal: AbortSignal;
   profileOwned: boolean;
   credentialCustody?: boolean;
+  credentialRefusal?: CredentialCustodyRefusal;
   /** Stable row identity for the same launch across a host plugin reload. */
   header?: Header;
   /** Verified default local directory shared by the root session and its native events. */
@@ -55,8 +57,9 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = qualifiedOpenCode2Version(deps.version);
   const credentialsOwned = deps.profileOwned || (version === "2.4.3" && deps.credentialCustody === true);
+  const credentialRefusal = credentialsOwned ? undefined : deps.credentialRefusal;
   const header = deps.header ?? nativeHeaders();
-  const readers = nativeReaders(deps, header, credentialsOwned);
+  const readers = nativeReaders(deps, header, credentialsOwned, credentialRefusal);
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || credentialsOwned) : []);
   if (version) {
     kinds.add("history");
@@ -74,7 +77,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   const writes = new Set<NativeActionName>(stop?.actions);
   if (version) {
     writes.add("session-rename");
-    if (credentialsOwned) writes.add("mcp-sign-in");
+    if (credentialsOwned || credentialRefusal) writes.add("mcp-sign-in");
     for (const action of Object.keys(mcpWrite) as (keyof typeof mcpWrite)[]) writes.add(action);
   }
   return {
@@ -83,6 +86,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       ...(version && { actions: writes, async act(request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult> {
         if (request.action === "task-stop" && stop) return stop.act(request, settle);
         if (!writes.has(request.action)) throw new NativeRefused("OpenCode does not serve this action.", "unimplemented");
+        if (request.action === "mcp-sign-in" && !credentialsOwned) throw new NativeRefused("OpenCode MCP sign-in is locked.");
         try {
           const result = await actOnRoot(deps, header, request, credentialsOwned, (outcome) => { invalidate(); settle(outcome); });
           if (result) return result;
@@ -147,7 +151,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean, credentialRefusal: CredentialCustodyRefusal | undefined): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
     mcp: async (get) => {
       const directory = deps.localDirectory?.();
@@ -156,7 +160,7 @@ function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean): R
       const local = location && typeof location === "object" && !Array.isArray(location) ? object(location) : undefined;
       const writable = directory !== undefined && local?.directory === directory && local.workspaceID === undefined &&
         directory === deps.localDirectory?.() && deps.session() !== undefined;
-      return mcpRows(header, value, writable, credentialsOwned);
+      return mcpRows(header, value, writable, credentialsOwned, credentialRefusal);
     },
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
@@ -209,12 +213,15 @@ function mcpRowKey(name: string, integration: string | undefined) {
   return integration ? JSON.stringify([name, integration]) : name;
 }
 
-function mcpRows(header: Header, value: unknown, writable: boolean, profileOwned: boolean): NativeRows["mcp"][] {
+function mcpRows(header: Header, value: unknown, writable: boolean, credentialsOwned: boolean, credentialRefusal: CredentialCustodyRefusal | undefined): NativeRows["mcp"][] {
   return mcpRecords(value).map(({ name, status, title, integration }): NativeRows["mcp"] => {
     const row = header("mcp", mcpRowKey(name, integration), safeName(name) ?? "MCP server", "profile");
     const connection = mcpState(status);
     const description = connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
-    return { ...row, actions: writable ? mcpOffers(status, profileOwned && integration !== undefined) : [], origin: "configured", transport: "other", connection, ...(description && { description }) };
+    const offers = writable ? mcpOffers(status, integration !== undefined && (credentialsOwned || credentialRefusal !== undefined)) : [];
+    const actions = credentialRefusal ? offers.map((offer) => offer.action === "mcp-sign-in"
+      ? { action: offer.action, availability: "locked" as const, reason: credentialRefusal } : offer) : offers;
+    return { ...row, actions, origin: "configured", transport: "other", connection, ...(description && { description }) };
   }).sort(byTitle);
 }
 

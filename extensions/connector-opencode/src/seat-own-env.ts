@@ -10,6 +10,7 @@ export const SEAT_USERNAME_ENV = "OPENCODE_SERVER_USERNAME";
 export const SEAT_DB_ENV = "OPENCODE_DB";
 export const SEAT_DATA_ENV = "XDG_DATA_HOME";
 export const SEAT_CREDENTIAL_PROOF_ENV = "COTAL_OPENCODE_CREDENTIAL_LIFECYCLE";
+export const SEAT_CREDENTIAL_REFUSAL_ENV = "COTAL_OPENCODE_CREDENTIAL_REFUSAL";
 
 const SEAT_OWN_ENV = [SEAT_CONFIG_ENV, SEAT_USERNAME_ENV, SEAT_DB_ENV];
 
@@ -22,6 +23,6 @@ export function withoutSeatOwnEnv(env: Record<string, string>): Record<string, s
 export function withoutCredentialEnv(env: NodeJS.ProcessEnv, privateData: boolean): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name]) => {
     const key = name.toUpperCase();
-    return key !== SEAT_CREDENTIAL_PROOF_ENV && (!privateData || (key !== SEAT_DATA_ENV && key !== SEAT_DB_ENV));
+    return key !== SEAT_CREDENTIAL_PROOF_ENV && key !== SEAT_CREDENTIAL_REFUSAL_ENV && (!privateData || (key !== SEAT_DATA_ENV && key !== SEAT_DB_ENV));
   }));
 }
