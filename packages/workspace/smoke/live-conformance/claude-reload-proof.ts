@@ -8,9 +8,12 @@ export const claudeReloadProof: Cell = async (p, ctx) => {
   const seed = async (tag: string) => {
     const marker = token(tag);
     const turn = await turnFor(p, p.harness.prompt(`Reply with ${marker}.`, `ECHO:${marker}`), marker, ctx.turnMs);
-    return turn.replied && await until(() => idle(p), 10_000) && p.providerSaw?.(0).some(s => s.includes(marker));
+    const settled = turn.replied && Boolean(await until(() => idle(p), 10_000));
+    const saw = Boolean(p.providerSaw?.(0).some(s => s.includes(marker)));
+    return turn.replied && settled && saw ? undefined : `replied ${turn.replied}; idle ${settled}; provider saw marker ${saw}`;
   };
-  if (!await seed("BEFORE-RELOAD")) return cell(19, name, "fail", "positive-control turn did not finish");
+  const seeded = await seed("BEFORE-RELOAD");
+  if (seeded) return cell(19, name, "fail", `positive-control turn did not finish: ${seeded}`);
   const listed = await call<{ commands: { name: string; target: string }[] }>(p, "commands");
   const before = await nativeRead(p, "extensions", { limit: 32 });
   const mcp = await nativeRead(p, "mcp");
@@ -40,7 +43,8 @@ export const claudeReloadProof: Cell = async (p, ctx) => {
     return cell(19, name, "fail", `listed ${offered}; reload ${applied.state}/${applied.code}; force ${forced.state}/${forced.code}; old snapshot ${after.ok && after.data.revision === before.data.revision}; unchanged bridge ${bridgeUnchanged}; no inference ${quiet}`);
   const afterCatalog = await nativeRead(p, "catalog");
   const hidden = afterCatalog.ok && !afterCatalog.data.items.some(row => row.kind === "extensions");
-  if (!await seed("AFTER-RELOAD")) return cell(19, name, "fail", "same-seat follow-up did not finish");
+  const followUp = await seed("AFTER-RELOAD");
+  if (followUp) return cell(19, name, "fail", `same-seat follow-up did not finish: ${followUp}`);
   const fresh = await nativeRead(p, "extensions", { limit: 32 });
   const refreshed = fresh.ok && fresh.data.runtime.id === before.data.runtime.id && fresh.data.revision !== before.data.revision &&
     fresh.data.items.some(row => row.category === "skill" && row.title === `${plugin}:updated`) && !fresh.data.items.some(row => row.title === `${plugin}:proof`);
