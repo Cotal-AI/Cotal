@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
-import { claudeInteractiveCompactProof, claudeInteractiveNativeProof } from "./claude-interactive-native.js";
+import { claudeInteractiveCompactProof, claudeInteractiveModelChoicesProof, claudeInteractiveNativeProof, claudeInteractiveRenameProof } from "./claude-interactive-native.js";
 import { claudeReloadProof } from "./claude-reload-proof.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
@@ -386,7 +386,10 @@ export function claude(provider: MockProvider | undefined): Harness {
     otherModel: b.mock ? undefined : b.otherModel,
     catalogSecondModel: true,
     supports: { askPermissions: true, reasoningEvents: true },
-    nativeCells: { 16: ["Claude interactive native reads", claudeInteractiveNativeProof], 21: ["Claude interactive Compact", claudeInteractiveCompactProof] },
+    nativeCells: {
+      16: ["Claude interactive native reads", claudeInteractiveNativeProof], 21: ["Claude interactive Compact", claudeInteractiveCompactProof],
+      22: ["Claude interactive model choices", claudeInteractiveModelChoicesProof], 24: ["Claude interactive rename", claudeInteractiveRenameProof],
+    },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) return { env: {} };
       // The user-scope `cotal` entry `cotal setup` registers, which the seat's wake channel binds to;

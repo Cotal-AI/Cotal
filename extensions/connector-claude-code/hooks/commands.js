@@ -360,7 +360,8 @@ async function policy($) {
     }
   }
   if (rules.length > POLICY_MAX || hooks.length > POLICY_MAX) return { op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' };
-  return { op: 'policy', effective, rules, hooks, ...(await engine($)) };
+  const session = await $.session.id();
+  return { op: 'policy', effective, rules, hooks, session, ...((await renamable($)) ? { renamable: true } : {}), ...(await engine($)) };
 }
 
 const ENGINE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._:@-]{0,119}$/u;
@@ -433,8 +434,29 @@ async function rewind($, { index, digest: expected, preview }) {
   return { op: 'rewind', outcome: 'loaded' };
 }
 
+// Whether Claude Code offers its own /rename in this session, as its command list says.
+const renamable = async ($) => (await $.command.list()).some((entry) => entry.name === 'rename' && entry.source === 'builtin');
+const TITLE = /^[^\p{C}\u2028\u2029]{1,120}$/u;
+
+// Renames this session with Claude Code's own /rename, between turns. The title is checked again
+// here: plain words, not a command or a URL. Answers the session it ran in, so the caller can confirm
+// the name in that session's transcript.
+async function rename($, { title }) {
+  if (typeof title !== 'string' || !TITLE.test(title) || title.trim() !== title || title.startsWith('/') || /[a-z][a-z0-9+.-]*:\/\//i.test(title))
+    return { op: 'rename', outcome: 'refused', reason: 'a session title is plain words, not a command or a URL' };
+  if (turnId !== undefined) return { op: 'rename', outcome: 'refused', reason: 'a turn is running' };
+  if (!(await renamable($))) return { op: 'rename', outcome: 'refused', reason: 'Claude Code offers no /rename in this session' };
+  try {
+    await $.command.run({ command: 'rename', args: title });
+  } catch (error) {
+    return { op: 'rename', outcome: 'refused', reason: clip(messageOf(error), MAX_REASON) };
+  }
+  return { op: 'rename', outcome: 'started', session: await $.session.id() };
+}
+
 async function answerFor($, request) {
   try {
+    if (request.op === 'rename') return await rename($, request);
     if (request.op === 'policy') return await policy($);
     if (request.op === 'checkpoints') return await checkpoints($);
     if (request.op === 'rewind') return await rewind($, request);

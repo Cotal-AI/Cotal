@@ -7,7 +7,7 @@
  * Claude's list does not say which entries are skills, so every entry is a `command`.
  */
 import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent, type NativeDispatcher } from "@cotal-ai/connector-core";
-import type { CommandEntry } from "@cotal-ai/core";
+import type { CommandEntry, ModelChoice } from "@cotal-ai/core";
 import type { CommandFeed } from "./command-feed.js";
 import type { ModAnswer } from "./command-frames.js";
 import { switchClaudeModel, type ClaudeModelSwitch } from "./model-switch.js";
@@ -68,6 +68,7 @@ function expect<Op extends ModAnswer["op"]>(answer: ModAnswer, op: Op): Extract<
 
 export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
   const bounds = o.bounds ?? BOUNDS;
+  let choices: Promise<ModelChoice[]> | undefined;
   const unsupported = (): string | undefined => {
     const feed = o.feed();
     return feed ? feed.unsupported() : NO_FEED;
@@ -121,6 +122,18 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
         const late = `the command mod did not take the switch within ${bounds.interruptMs / 1000} s`;
         return expect(await within(served().request(ask), bounds.interruptMs, late), "model");
       }),
+      // The models and efforts `claude` lists for the seat's login: what /model and /effort offer, and
+      // the list a switch is checked against.
+      listModelChoices: async (signal: AbortSignal): Promise<ModelChoice[]> => {
+        // Reading the list starts a headless `claude`, so the seat keeps the first list it read.
+        choices ??= o.models!.catalog().then((catalog) => {
+          if (catalog.unavailable !== undefined) throw new Error(catalog.unavailable);
+          return catalog.models.map((m) => ({ model: m.id, variants: (m.variants ?? []).map((v) => v.name) }));
+        });
+        const listed = await choices.catch((e: unknown) => { choices = undefined; throw e; });
+        signal.throwIfAborted();
+        return listed;
+      },
     } : {}),
     ...(o.steer ? { steer: claudeSteer({ ...o.steer, feed: o.feed }) } : {}),
     ...(o.openTurn ? { running: () => o.openTurn!()?.promptId } : {}),

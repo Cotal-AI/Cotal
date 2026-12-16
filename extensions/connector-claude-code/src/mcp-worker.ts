@@ -20,13 +20,21 @@ import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.j
 import { listClaudeModels } from "./models.js";
 import { CLAUDE_RESOLVED_BIN_ENV, claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { claudeLocalStore } from "./saved-session-record.js";
+import { claudeLocalStore, claudeRecordTitled } from "./saved-session-record.js";
 import { createSessionGate } from "./session-gate.js";
 import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle } from "./seat-surface.js";
 import { TURN_IMAGES_ENV } from "./turn-images.js";
 
 export const WORKER_API_VERSION = 1;
 export { connectorVersion };
+
+/** Confirms a rename in the session's own transcript, read from the seat's Claude store. Undefined
+ *  where the seat has no readable store, so no rename is offered. */
+function titleCheck(env: NodeJS.ProcessEnv) {
+  const cwd = realpathSync(process.cwd());
+  const store = claudeLocalStore(cwd, env);
+  return store ? (id: string, title: string) => claudeRecordTitled(store, cwd, id, title).catch(() => false) : undefined;
+}
 
 function buildWorkerCommands(opts: {
   env: NodeJS.ProcessEnv;
@@ -46,7 +54,7 @@ function buildWorkerCommands(opts: {
     steer: { armed: opts.publishes, openTurn: opts.openTurn },
     ...(opts.armed ? { openTurn: opts.openTurn } : {}),
     imageDir: opts.env[TURN_IMAGES_ENV] || undefined,
-    native: interactiveNative(opts.feed),
+    native: interactiveNative(opts.feed, titleCheck(opts.env)),
     onStop: (stop) => opts.agent().once("stopping", stop),
     models: {
       catalog: () => listClaudeModels({ resolvedBinaries: { claude: opts.env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),

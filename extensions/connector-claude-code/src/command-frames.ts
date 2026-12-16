@@ -31,6 +31,8 @@ export type CommandAsk =
   | { op: "policy" }
   /** The prompts a rewind can return to. */
   | { op: "checkpoints" }
+  /** Rename the session with Claude Code's own /rename. */
+  | { op: "rename"; title: string }
   /** Rewind to just before the prompt at `index`, which must still have `digest`; `preview` only checks. */
   | { op: "rewind"; index: number; digest: string; preview: boolean };
 
@@ -86,11 +88,14 @@ export type ModAnswer =
   /** Each rule and hook names the settings source it came from, as Claude Code's control reply does. */
   /** `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none. */
   | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[];
-      mode?: string; servers?: EngineServer[]; plugins?: EnginePlugin[]; rewind?: true }
+      session: string; renamable?: true; mode?: string; servers?: EngineServer[]; plugins?: EnginePlugin[]; rewind?: true }
   /** Each prompt a rewind can return to, by its place in the conversation and a digest of its text. */
   | { id: RequestId; op: "checkpoints"; points: { index: number; digest: string }[] }
   | { id: RequestId; op: "rewind"; outcome: "restorable" | "loaded" }
   | { id: RequestId; op: "rewind"; outcome: "refused"; reason: string }
+  /** `session` is the session /rename ran in, whose transcript then carries the title. */
+  | { id: RequestId; op: "rename"; outcome: "started"; session: string }
+  | { id: RequestId; op: "rename"; outcome: "refused"; reason: string }
   /** Any number of these answer one {@link StreamRequest}. */
   | { id: RequestId; op: "deltas"; deltas: ModDelta[] }
   | { id: RequestId; op: "error"; reason: string };
@@ -213,6 +218,8 @@ function policy(f: Fields): void {
   });
   if (Object.hasOwn(f, "mode")) matches(f.mode, MODE, "mode");
   if (Object.hasOwn(f, "rewind") && f.rewind !== true) refuse("rewind is not true");
+  matches(f.session, SESSION, "session");
+  if (Object.hasOwn(f, "renamable") && f.renamable !== true) refuse("renamable is not true");
   if (Object.hasOwn(f, "servers")) engineRows(f.servers, "servers", ["connected", "pending", "failed", "needs-auth", "disabled"]);
   if (Object.hasOwn(f, "plugins")) engineRows(f.plugins, "plugins", ["enabled", "disabled", "failed"]);
 }
@@ -303,6 +310,17 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
       matches(p.digest, DIGEST, "digest");
     }
   },
+  rename(f) {
+    if (f.outcome === "started") {
+      only(f, ["id", "op", "outcome", "session"]);
+      matches(f.session, SESSION, "session");
+    } else {
+      only(f, ["id", "op", "outcome", "reason"]);
+      oneOf(f.outcome, ["refused"], "outcome");
+      text(f.reason, "reason", 1, MAX_REASON);
+    }
+    matches(f.id, ID, "id");
+  },
   rewind(f) {
     if (f.outcome === "refused") {
       only(f, ["id", "op", "outcome", "reason"]);
@@ -314,7 +332,7 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     matches(f.id, ID, "id");
   },
   policy(f) {
-    only(f, ["id", "op", "effective", "rules", "hooks", "mode", "servers", "plugins", "rewind"]);
+    only(f, ["id", "op", "effective", "rules", "hooks", "session", "renamable", "mode", "servers", "plugins", "rewind"]);
     matches(f.id, ID, "id");
     policy(f);
   },

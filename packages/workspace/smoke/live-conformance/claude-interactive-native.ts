@@ -1,9 +1,9 @@
-import type { NativeControlsOutput } from "@cotal-ai/core";
+import type { ModelChoicesOutput, NativeActionOutput, NativeControlsOutput } from "@cotal-ai/core";
 import { call, cell, idle, settledItem, steerKey, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 
 /** The interactive Claude Code seat reads its settings, permission rules, hook events, MCP servers,
- *  plugins and conversation points through its command mod. Sessions and tasks are refused, and every
- *  write but a checkpoint's. On the fixture the owner sees the operator's preferences, the mode and
+ *  plugins, its own session and conversation points through its command mod. Tasks are refused, and
+ *  every write but a checkpoint's and a rename. On the fixture the owner sees the operator's preferences, the mode and
  *  policy effects without matchers, commands or private values, and the seat's own server and plugin. */
 export async function claudeInteractiveNativeProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const runtimeId = await until(() => p.mesh.nativeCounter?.(p.seat)?.runtime, 20_000);
@@ -14,7 +14,7 @@ export async function claudeInteractiveNativeProof(p: SeatProbe, ctx: RunCtx): P
   const catalog = await read("catalog");
   if (!catalog.ok || catalog.data.kind !== "catalog") return cell(16, "native discovery", "fail", `native catalog: ${catalog.ok ? "wrong kind" : catalog.code}`);
   const kinds = catalog.data.items.map((i) => `${i.kind}${i.writable ? "+" : ""}`).join(",");
-  const [settings, rules, hooks, mcp, extensions, ...refused] = await Promise.all(["settings", "rules", "hooks", "mcp", "extensions", "sessions", "tasks"].map(read));
+  const [settings, rules, hooks, mcp, extensions, ...refused] = await Promise.all(["settings", "rules", "hooks", "mcp", "extensions", "tasks"].map(read));
   const notServed = refused.every((r) => !r.ok && r.code === "unimplemented");
   const rows = (r: typeof settings) => (r.ok ? (r.data.items as unknown as Record<string, unknown>[]) : []);
   const fixture = Boolean(p.providerSaw);
@@ -42,10 +42,10 @@ export async function claudeInteractiveNativeProof(p: SeatProbe, ctx: RunCtx): P
   const quiet = !fixture || p.providerSaw!(started).length === 0;
   // Cloud offers a Manager live fork only on a seat whose presence publishes native controls with a counter.
   const forkVisible = serves?.nativeControls === true && p.mesh.nativeCounter?.(p.seat)?.runtime === runtimeId;
-  const ok = kinds === "mcp,extensions,checkpoints+,rules,hooks,settings" && serves?.nativeControls === true && serves.nativeActions === true &&
+  const ok = kinds === "mcp,extensions,sessions+,checkpoints+,rules,hooks,settings" && serves?.nativeControls === true && serves.nativeActions === true &&
     forkVisible && notServed && engine && closed && pointsOk && prefs && policy && !leaked && writeRefused && agrees && quiet;
   return cell(16, "native discovery", ok ? "pass" : "fail",
-    `catalog ${kinds}; presence ${serves?.nativeControls}/${serves?.nativeActions}, counter under this runtime (live fork shown) ${forkVisible}; sessions, tasks unimplemented ${notServed}; Cotal server, plugin and mode ${engine}; checkpoints read ${pointsOk}; ` +
+    `catalog ${kinds}; presence ${serves?.nativeControls}/${serves?.nativeActions}, counter under this runtime (live fork shown) ${forkVisible}; tasks unimplemented ${notServed}; Cotal server, plugin and mode ${engine}; checkpoints read ${pointsOk}; ` +
     `rows closed ${closed}; preferences ${fixture ? prefs : "not observed"}; policy ${fixture ? policy : "not observed"}; private values hidden ${!leaked}; ` +
     `write refused ${writeRefused}; second owner ${agrees}; no model request ${fixture ? quiet : "not observed"}`);
 }
@@ -68,4 +68,67 @@ export async function claudeInteractiveCompactProof(p: SeatProbe, ctx: RunCtx): 
   const after = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
   return cell(21, name, offered && started && after.replied ? "pass" : "fail",
     `listed ${offered}; /compact ${sent.ok ? item?.state.kind ?? "unsettled" : sent.code}; next turn replied ${after.replied}`);
+}
+
+/** The interactive seat renames its own session with Claude Code's own /rename, through the native
+ *  `session-rename` action, which applies once the session's transcript carries the title. A command
+ *  title is refused. */
+export async function claudeInteractiveRenameProof(p: SeatProbe): Promise<CellResult> {
+  const name = "Claude interactive rename";
+  const runtimeId = p.mesh.nativeCounter?.(p.seat)?.runtime;
+  if (!runtimeId) return cell(24, name, "fail", "presence shows no native counter");
+  const sessions = async () => {
+    const r = await call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind: "sessions" });
+    return r.ok && r.data.kind === "sessions" ? r.data : undefined;
+  };
+  const rename = (revision: string, resourceId: string, title: string) => call<NativeActionOutput>(p, "native-action",
+    { runtimeId, revision, key: steerKey(), action: "session-rename", resourceId, args: { title } });
+  const view = await sessions();
+  const own = view?.items[0];
+  if (!view || !own) return cell(24, name, "fail", "no session row");
+  const offered = own.actions.some((a) => a.action === "session-rename" && a.availability === "enabled");
+  if (!offered) return cell(24, name, "fail", "the session row offers no rename: the installed Claude Code's command list has no /rename, or the seat cannot read its transcript");
+  const command = await rename(view.revision, own.id, "/clear");
+  const commandRefused = command.ok && command.data.state.status === "refused";
+  await until(() => idle(p), 10_000);
+  const fresh = (await sessions()) ?? view;
+  const title = token("Conformance name");
+  const applied = await rename(fresh.revision, fresh.items[0]!.id, title);
+  const state = async () => {
+    if (!applied.ok) return applied.code;
+    if (applied.data.state.status !== "applying") return applied.data.state.status;
+    for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 500))) {
+      const s = await call<NativeActionOutput>(p, "native-action-state", { runtimeId, key: applied.data.key });
+      if (s.ok && s.data.state.status !== "applying") return s.data.state.status;
+    }
+    return "applying";
+  };
+  const landed = await state();
+  const withheld = !JSON.stringify(await sessions()).includes(title);
+  return cell(24, name, offered && commandRefused && landed === "applied" && withheld ? "pass" : "fail",
+    `rename offered ${offered}; command title refused ${commandRefused}; title applied ${landed}; title withheld from the view ${withheld}`);
+}
+
+/** The interactive seat lists the models and efforts `claude` lists for its login, the choices
+ *  /model and /effort offer, with a search, the same on a second owner connection. */
+export async function claudeInteractiveModelChoicesProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "Claude interactive model choices";
+  const all = await call<ModelChoicesOutput>(p, "model-choices", {});
+  if (!all.ok) return cell(22, name, "fail", `model-choices refused: ${all.code}: ${all.error}`);
+  const first = all.data.items[0];
+  const listed = all.data.items.length > 0 && all.data.items.every((c) => typeof c.model === "string");
+  const efforts = all.data.items.some((c) => c.variants.length > 0);
+  const query = first ? first.model.slice(0, 3).toUpperCase() : "";
+  const search = await call<ModelChoicesOutput>(p, "model-choices", { query: ` ${query} ` });
+  const searched = search.ok && search.data.items.length > 0 && search.data.items.every((c) => c.model.toLowerCase().includes(query.toLowerCase()));
+  const empty = await call<ModelChoicesOutput>(p, "model-choices", { query: "no-such-fixture-model" });
+  const noMatch = empty.ok && empty.data.items.length === 0;
+  const other = await ctx.connectOwner();
+  let same = false;
+  try {
+    const again = await call<ModelChoicesOutput>({ ...p, mesh: other }, "model-choices", {});
+    same = again.ok && JSON.stringify(again.data.items) === JSON.stringify(all.data.items);
+  } finally { await other.close(); }
+  return cell(22, name, listed && efforts && searched && noMatch && same ? "pass" : "fail",
+    `listed ${all.data.items.length} models; efforts listed ${efforts}; search ${searched}; empty search ${noMatch}; second owner ${same}`);
 }

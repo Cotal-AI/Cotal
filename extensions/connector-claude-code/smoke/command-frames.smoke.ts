@@ -91,10 +91,13 @@ accepts("a model answer with no effort and a 256-character id", { id: ID, op: "m
 const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 accepts("an idle state answer", { id: ID, op: "state", running: false, turns: 0, session: SESSION });
 accepts("a running state answer", { id: ID, op: "state", running: true, turns: 12, session: SESSION });
-const policy = { id: ID, op: "policy", effective: { autoMemoryEnabled: false, autoUpdatesChannel: "stable" },
+const policy = { id: ID, op: "policy", session: SESSION, effective: { autoMemoryEnabled: false, autoUpdatesChannel: "stable" },
   rules: [{ behavior: "deny", rule: "Read(./x)", source: "userSettings" }], hooks: [{ event: "PreCompact", source: "localSettings" }] };
 accepts("a policy answer", policy);
-accepts("an empty policy answer", { id: ID, op: "policy", effective: {}, rules: [], hooks: [] });
+accepts("an empty policy answer", { id: ID, op: "policy", session: SESSION, effective: {}, rules: [], hooks: [] });
+accepts("a renamable policy answer", { ...policy, renamable: true });
+accepts("a rename started answer", { id: ID, op: "rename", outcome: "started", session: SESSION });
+accepts("a rename refused answer", { id: ID, op: "rename", outcome: "refused", reason: "a turn is running" });
 accepts("a checkpoints answer", { id: ID, op: "checkpoints", points: [{ index: 2, digest: "0a1b2c3d" }] });
 accepts("a rewind preview answer", { id: ID, op: "rewind", outcome: "restorable" });
 accepts("a rewind refused answer", { id: ID, op: "rewind", outcome: "refused", reason: "a turn is running" });
@@ -183,7 +186,10 @@ refuses("a checkpoints answer whose point carries the prompt", { id: ID, op: "ch
 refuses("a checkpoints answer whose first point is the first row", { id: ID, op: "checkpoints", points: [{ index: 0, digest: "0a1b2c3d" }] });
 refuses("a rewind answer with an unknown outcome", { id: ID, op: "rewind", outcome: "rewound" });
 refuses("a policy answer whose rewind is not true", { ...policy, rewind: "yes" });
+refuses("a policy answer with no session", { id: ID, op: "policy", effective: {}, rules: [], hooks: [] });
+refuses("a rename started answer whose session is not a session id", { id: ID, op: "rename", outcome: "started", session: "sdk-session" });
+refuses("a rename answer carrying the title back", { id: ID, op: "rename", outcome: "started", session: SESSION, title: "x" });
 
-check("ran 38 accepted and 80 refused frames", accepted === 38 && refused === 80, { accepted, refused });
+check("ran 41 accepted and 83 refused frames", accepted === 41 && refused === 83, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

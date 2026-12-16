@@ -26,7 +26,7 @@ import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { interactiveNative } from "../src/interactive-native.js";
 
-const EXPECTED_CELLS = 24;
+const EXPECTED_CELLS = 27;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "interactive-native-"));
 process.env.TMPDIR = scratch;
@@ -62,8 +62,9 @@ function answer(req: Request, frame: Record<string, unknown>): Promise<number | 
   });
 }
 
+const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const POLICY = {
-  op: "policy",
+  op: "policy", session: SESSION,
   effective: { autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable" },
   rules: [
     { behavior: "allow", rule: "Bash(sleep 8)", source: "userSettings" },
@@ -80,7 +81,9 @@ let feed: CommandFeed | undefined;
 const lane = new NativeLane();
 lane.bindRuntime({ id: RUNTIME, startedAt: 1 });
 let seq = 0;
-lane.attach(interactiveNative(() => feed), true, (s) => { seq = s; });
+let titles = new Set<string>();
+const titled = async (id: string, title: string) => id === SESSION && titles.has(title);
+lane.attach(interactiveNative(() => feed, titled), true, (s) => { seq = s; });
 const read = (kind: string) => lane.read({ runtimeId: RUNTIME, kind } as never, budget(), caller);
 
 async function unserved(): Promise<void> {
@@ -102,11 +105,11 @@ async function served(reader: ReturnType<typeof startReader>): Promise<void> {
   const probe = await reader.next();
   await answer(probe!, POLICY);
   const catalog = await read("catalog");
-  check("the catalog lists rules, hooks and settings, none writable",
+  check("the catalog lists the seat's session, rules, hooks and settings, none writable",
     catalog.ok && catalog.data.kind === "catalog" && JSON.stringify(catalog.data.items) === JSON.stringify([
-      { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
-  const refusals = await Promise.all(["mcp", "extensions", "sessions", "tasks"].map(read));
-  check("MCP, extensions, sessions and tasks are unimplemented",
+      { kind: "sessions", writable: false }, { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
+  const refusals = await Promise.all(["mcp", "extensions", "checkpoints", "tasks"].map(read));
+  check("MCP, extensions, checkpoints and tasks are unimplemented",
     refusals.every((r) => !r.ok && r.code === "unimplemented"), refusals);
 
   const settingsRead = read("settings");
@@ -151,7 +154,7 @@ async function served(reader: ReturnType<typeof startReader>): Promise<void> {
 }
 
 const ENGINE = {
-  ...POLICY, mode: "plan", rewind: true,
+  ...POLICY, mode: "plan", rewind: true, renamable: true,
   servers: [{ name: "cotal", scope: "dynamic", state: "connected" }, { name: "docs", scope: "user", state: "needs-auth" }],
   plugins: [{ name: "cotal", scope: "session", state: "enabled" }, { name: "off-plugin", scope: "user", state: "disabled" }],
 };
@@ -169,9 +172,9 @@ async function engine(): Promise<ReturnType<typeof startReader>> {
   check("settings then carries the permission mode, read-only",
     rows.some((r) => r.setting === "permission-mode" && r.value === "plan" && !r.editable && !r.actions.length), rows);
   const catalog = await read("catalog");
-  check("the catalog now lists MCP and extensions read-only and checkpoints writable",
+  check("the catalog now lists MCP and extensions read-only, and sessions and checkpoints writable",
     catalog.ok && catalog.data.kind === "catalog" && JSON.stringify(catalog.data.items) === JSON.stringify([
-      { kind: "mcp", writable: false }, { kind: "extensions", writable: false }, { kind: "checkpoints", writable: true },
+      { kind: "mcp", writable: false }, { kind: "extensions", writable: false }, { kind: "sessions", writable: true }, { kind: "checkpoints", writable: true },
       { kind: "rules", writable: false }, { kind: "hooks", writable: false }, { kind: "settings", writable: false }]), catalog);
   check("...and presence now shows native actions", lane.flags().nativeActions, lane.flags());
   const mcpRead = read("mcp");
@@ -188,7 +191,35 @@ async function engine(): Promise<ReturnType<typeof startReader>> {
     plugins.some((r) => r.title === "off-plugin" && "enabled" in r && r.enabled === false && r.scope === "profile") &&
     [...servers, ...plugins].every((r) => r.actions.length === 0), { servers, plugins });
   await rewinding(reader);
+  await renaming(reader);
   return reader;
+}
+
+async function renaming(reader: ReturnType<typeof startReader>): Promise<void> {
+  const viewRead = read("sessions");
+  await answer((await reader.next())!, ENGINE);
+  const view = await viewRead;
+  const row = view.ok && view.data.kind === "sessions" ? view.data.items[0] : undefined;
+  check("sessions holds the seat's own session, titled generically, offering rename",
+    view.ok && view.data.items.length === 1 && row?.current === true && row.title === "Claude session" &&
+    row.actions.map((a) => a.action).join() === "session-rename", view);
+  const revision = view.ok ? view.data.revision : "";
+  const renaming = act("session-rename", revision, row!.id, { title: "Release notes" });
+  const ask = await reader.next();
+  titles = new Set(["Release notes"]);
+  await answer(ask!, { op: "rename", outcome: "started", session: SESSION });
+  const renamed = await renaming;
+  check("a rename asks the mod for /rename with the title, and applies once the transcript shows it",
+    ask?.op === "rename" && ask.title === "Release notes" && renamed.ok && renamed.data.state.status === "applied", { ask, renamed });
+  const again = read("sessions");
+  await answer((await reader.next())!, ENGINE);
+  const fresh = await again;
+  const freshRow = fresh.ok && fresh.data.kind === "sessions" ? fresh.data.items[0] : undefined;
+  const refusing = act("session-rename", fresh.ok ? fresh.data.revision : "", freshRow!.id, { title: "/clear" });
+  await answer((await reader.next())!, { op: "rename", outcome: "refused", reason: "a session title is plain words, not a command or a URL" });
+  const refused = await refusing;
+  check("a title the mod refuses is refused, failed-precondition, with nothing renamed",
+    refused.ok && refused.data.state.status === "refused" && refused.data.state.code === "failed-precondition", refused);
 }
 
 const act = (action: string, revision: string, resourceId: string, args: Record<string, unknown> = {}, key = `k${Math.random().toString(36).slice(2).padEnd(20, "0")}`) =>
@@ -246,7 +277,7 @@ async function leaves(reader: ReturnType<typeof startReader>): Promise<void> {
 try {
   await unserved();
   feed = await openCommandFeed(process.pid, { warn: () => {} });
-  lane.attach(interactiveNative(() => feed), true, (s) => { seq = s; });
+  lane.attach(interactiveNative(() => feed, titled), true, (s) => { seq = s; });
   const reader = startReader("2.1.332");
   await served(reader);
   // A second reader's hello replaces the first, as a reloaded plugin's does.

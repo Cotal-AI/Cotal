@@ -785,7 +785,7 @@ describe('state', () => {
 
 describe('policy', () => {
   test('reports the selected preferences, each source\'s rules and hook events, and nothing else', async ($, on) => {
-    const { ask } = seat(on, { settings: {
+    const { ask } = seat(on, { list: [...LIST, { name: 'rename', description: 'Rename the conversation', source: 'builtin' }], settings: {
       merged: { autoMemoryEnabled: false, showTurnDuration: true, autoUpdatesChannel: 'stable', env: { SECRET: 'private-value' }, apiKeyHelper: '/private/helper' },
       sources: {
         user: { permissions: { allow: ['Bash(sleep 8)'], deny: ['Read(./private)'] }, hooks: { PreCompact: [{ hooks: [{ type: 'command', command: 'printf private' }] }] } },
@@ -795,7 +795,7 @@ describe('policy', () => {
     } })
     await start($)
     expect(await ask({ op: 'policy' })).toEqual({
-      id: 'r1', op: 'policy',
+      id: 'r1', op: 'policy', session: 'sdk-session', renamable: true,
       effective: { autoMemoryEnabled: false, showTurnDuration: true, autoUpdatesChannel: 'stable' },
       rules: [
         { behavior: 'allow', rule: 'Bash(sleep 8)', source: 'userSettings' },
@@ -808,7 +808,7 @@ describe('policy', () => {
   test('a session with no settings answers empty lists', async ($, on) => {
     const { ask } = seat(on)
     await start($)
-    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [] })
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session' })
   })
   test('on 2.1.333 or later it adds the engine\'s mode, MCP servers and plugins, each cut to name, scope and state', async ($, on) => {
     const { ask } = seat(on, { version: '2.1.346', engine: {
@@ -818,7 +818,7 @@ describe('policy', () => {
     } })
     await start($)
     expect(await ask({ op: 'policy' })).toEqual({
-      id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], rewind: true, mode: 'plan',
+      id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session', rewind: true, mode: 'plan',
       servers: [{ name: 'cotal', scope: 'dynamic', state: 'connected' }, { name: 'docs', scope: 'user', state: 'needs-auth' }],
       plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
     })
@@ -826,13 +826,38 @@ describe('policy', () => {
   test('an engine that serves no lists leaves them out', async ($, on) => {
     const { ask } = seat(on, { version: '2.1.346', engine: { mode: 'default' } })
     await start($)
-    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], rewind: true, mode: 'default' })
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session', rewind: true, mode: 'default' })
   })
   test('more rules than an answer carries is an error, never a cut list', async ($, on) => {
     const many = Array.from({ length: 513 }, (_, i) => `Bash(x${i})`)
     const { ask } = seat(on, { settings: { sources: { user: { permissions: { allow: many } } } } })
     await start($)
     expect(await ask({ op: 'policy' })).toEqual({ id: 'r1', op: 'error', reason: 'the session holds more rules or hooks than a policy answer carries' })
+  })
+})
+
+describe('rename', () => {
+  const RENAME: Entry = { name: 'rename', description: 'Rename the conversation', source: 'builtin' }
+  test('runs Claude Code\'s own /rename with the title and answers the session it ran in', async ($, on) => {
+    const { ask, record } = seat(on, { list: [...LIST, RENAME] })
+    await start($)
+    expect(await ask({ op: 'rename', title: 'Release notes' })).toEqual({ id: 'r1', op: 'rename', outcome: 'started', session: 'sdk-session' })
+    expect(record.runs).toEqual([['rename', 'Release notes']])
+  })
+  test('a title that is a command or a URL is refused unrun', async ($, on) => {
+    const { ask, record } = seat(on, { list: [...LIST, RENAME] })
+    await start($)
+    for (const title of ['/clear', 'see https://example.com']) {
+      expect(await ask({ op: 'rename', title })).toMatchObject({ op: 'rename', outcome: 'refused', reason: 'a session title is plain words, not a command or a URL' })
+    }
+    expect(record.runs).toHaveLength(0)
+  })
+  test('a session whose command list has no /rename refuses it, and its policy is not renamable', async ($, on) => {
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await ask({ op: 'rename', title: 'Release notes' })).toEqual({ id: 'r1', op: 'rename', outcome: 'refused', reason: 'Claude Code offers no /rename in this session' })
+    expect(await ask({ op: 'policy' })).toEqual({ id: 'r2', op: 'policy', effective: {}, rules: [], hooks: [], session: 'sdk-session' })
+    expect(record.runs).toHaveLength(0)
   })
 })
 

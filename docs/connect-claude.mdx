@@ -395,7 +395,13 @@ request for that session, and Claude Code refuses it if the seat has moved to an
 rename counts as applied once the new name is in the session's transcript. A name that starts with
 `/` or contains a URL is refused, and so is the name the session already has. Sessions still lists
 every Claude session as "Claude session", so the new name shows in Claude Code's own session list,
-not in Sessions. Interactive seats do not offer Rename.
+not in Sessions.
+
+An interactive seat lists its own session in Sessions as "Claude session". Where Claude Code's command
+list offers `/rename`, the owner can rename it from there: Cotal runs Claude Code's own `/rename` between
+turns, and the rename counts as applied once the new name is in the session's transcript. The same
+title rules apply. The owner can search the models and effort levels `claude` lists for the seat's
+login with `model-choices`, the same list `/model` and `/effort` offer.
 
 
 ## Resume a session [#resume-a-session]
