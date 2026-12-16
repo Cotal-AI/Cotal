@@ -874,6 +874,44 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const other = await driver.nativeWrite("config/batchWrite", { key: "approval_policy", value: "never" }).then(() => "sent", (e: Error) => e.message);
     check("the driver writes only its listed config keys", other === "a setting names one listed config key and a scalar", other);
   }
+  // ---- layer precedence: a write to the user layer decides a default, never a higher layer ----
+  {
+    // A fresh seat: no layer above Codex's packaged defaults sets the key, so config/read has no
+    // value and no origin for it (it drops packaged-default origins), and Codex runs its default.
+    const s = setup();
+    delete s.config.check_for_update_on_startup;
+    delete s.origins.check_for_update_on_startup;
+    s.origins.model_verbosity = { name: { type: "sessionFlags" } };
+    s.origins.web_search = { name: { type: "system" } };
+    const view = await page(s.lane, "settings");
+    const updates = by(view, "check-updates-on-startup"), verbosity = by(view, "response-verbosity");
+    check("settings: a value from Codex's default reads that default and offers setting-set; a sessionFlags value stays read-only",
+      updates?.value === true && updates.editable && updates.actions[0]?.action === "setting-set" && updates.scope === "profile"
+      && !verbosity.editable && verbosity.actions.length === 0 && view.items.every((r) => !nativeRowDefect("settings", r)), view.items);
+    // The fake records the write as a user-layer value, as Codex does.
+    const write = s.host.nativeWrite.bind(s.host);
+    s.host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      if (method === "config/batchWrite") s.origins[params.key as string] = { name: { type: "user" } };
+      return out;
+    };
+    const r = await act(s.lane, view, updates.id, false);
+    check("settings: the default's write applies once config/read shows the value from the user layer",
+      r.ok && r.data.state.status === "applied" && writes(s.host).length === 1 && JSON.stringify(writes(s.host)[0]!.params) === JSON.stringify({ key: "check_for_update_on_startup", value: false }), { r, w: writes(s.host) });
+  }
+  {
+    // A layer below user (system) offers the write; one above (project, sessionFlags) never does.
+    const s = setup();
+    s.origins.check_for_update_on_startup = { name: { type: "system" } };
+    s.origins.model_verbosity = { name: { type: "project" } };
+    const view = await page(s.lane, "settings");
+    check("settings: a value from the system layer, below user, offers setting-set; a project value does not",
+      by(view, "check-updates-on-startup").editable && !by(view, "response-verbosity").editable, view.items);
+    // Codex takes the write but the value still comes from the system layer: never applied.
+    s.stopApplying();
+    const r = await act(s.lane, view, by(view, "check-updates-on-startup").id, false);
+    check("settings: a write that config/read does not show from the user layer is unknown", r.ok && r.data.state.status === "unknown", r);
+  }
   // ---- TUI settings (a Codex TUI attached to the seat's thread) ----
   const tuiSetup = (tui: Record<string, unknown> = {}, tuiOrigins: Record<string, string> = {}) => {
     const s = setup();

@@ -10,7 +10,7 @@
 import { NativeRefused, type NativeActRequest, type NativeSettlement } from "@cotal-ai/connector-core";
 import { AppServerRpcError } from "./app-server.js";
 import type { NativeWriteMethod, NativeWriteParams } from "./native.js";
-import { settingRows, WRITABLE_SETTINGS, WRITABLE_TUI_SETTINGS } from "./native-rows.js";
+import { settingRows, settingRowsWithLayer, WRITABLE_SETTINGS, WRITABLE_TUI_SETTINGS } from "./native-rows.js";
 
 export interface SettingHost {
   readonly cwd: string;
@@ -39,9 +39,11 @@ export function settingWrites(host: () => SettingHost, idOf: (setting: string) =
       if (e instanceof AppServerRpcError) throw new NativeRefused("Codex refused the setting", "failed-precondition");
       throw e;
     }
-    const after = (await read()).find((r) => r.id === req.resourceId);
-    // Codex took the write, so a row that is gone or reads another value leaves the outcome unknown.
-    if (!after || after.value !== value || !after.editable) throw new Error("Codex wrote the setting but reads another value");
+    const answer = await host().nativeRequest("config/read", { includeLayers: false, cwd: host().cwd });
+    const after = settingRowsWithLayer(answer, idOf, host().tuiAttached === true).find(({ row: r }) => r.id === req.resourceId);
+    // Codex took the write. Applied only when config/read shows the value from the user layer, the
+    // one the write lands in; a row that is gone, another value or another layer is unknown.
+    if (!after || after.row.value !== value || after.layer !== "user") throw new Error("Codex wrote the setting but reads another value");
     return { status: "applied" };
   }
   return { act };

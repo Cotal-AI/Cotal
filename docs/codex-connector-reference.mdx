@@ -344,14 +344,15 @@ It sends `skills/config/write` with the skill's listed path, as Codex's own skil
 Codex answers only once the setting is written, so an answer with the asked state is `applied`, and any other answer is `unknown`.
 An administrator's skill offers neither, and a plugin offers no switch, because Codex's plugin switch writes the shared config.
 The switch applies to turns that start after it.
-Response verbosity and Check for updates on startup offer `setting-set` among Codex's own values when their value comes from the agent's own `config.toml`, in its private Codex home.
+Response verbosity and Check for updates on startup offer `setting-set` among Codex's own values when a write to the agent's own `config.toml`, in its private Codex home, would decide them: when their value comes from that file, from a layer below it, or from Codex's default.
+Codex ranks its config layers from its packaged defaults up through system and managed preferences, your user config, a project's `.codex` folder and the launch's flags, a higher one overriding a lower one.
 It sends `config/batchWrite` of that one key with `reloadUserConfig`, which writes only that file and reloads it into the running thread, and answers `applied` once `config/read` shows the new value.
-A setting whose value comes from another layer, such as a project's `.codex` folder or a launch option, offers nothing, because Codex writes only the agent's own file and the other layer would still win.
+A setting whose value comes from a layer above the user config, such as a project's `.codex` folder or a launch option, offers nothing, because Codex writes only the agent's own file and that layer would still win.
 Web search mode offers nothing, because its `live` value lets Codex fetch from the web, which the launch decides.
 A value Codex does not take is refused as `bad-request`, and the value the setting already has as `failed-precondition`, both before Codex is asked.
-When Codex answers and `config/read` shows another value, the state is `unknown`.
+The state is `applied` only when `config/read` shows the new value from the agent's own file. When Codex answers and `config/read` shows another value or another layer, the state is `unknown`.
 While a Codex TUI is attached to the agent's thread, Settings also lists the TUI's own settings from Codex's `/config` panel that take one of a fixed set of values: Animations, Tips, Status line colors, Notify when, Start in Vim mode, Turn off paste detection, Automatic recaps, Session picker layout, Resume directory (once set), Copy on select, Deselect after copy, Right-click paste and Collapse turn details.
-Each offers `setting-set` among the values Codex's own config takes for it, and reads Codex's default when the agent's config does not set it.
+Each offers `setting-set` among the values Codex's own config takes for it, by the same layer rule, and reads Codex's default when no layer sets it.
 It writes the `[tui]` key in the agent's own `config.toml` with the same rules as above.
 The attached TUI picks some of them up at once and the rest when it starts again, as Codex's own `/config` does.
 Theme, effects, the status line and terminal title, keyboard shortcuts, mouse scroll speed and the notifications switch take values outside a fixed set and are not offered.

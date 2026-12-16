@@ -45,7 +45,7 @@ const CONNECTION: Record<string, NativeMcpConnection> = {
   connected: "connected", starting: "connecting", notStarted: "disconnected", cancelled: "disconnected",
   authenticationRequired: "needs-auth", failed: "failed", disabled: "disabled",
 };
-/** The scope of each Codex config layer, by its source type (codex-cli 0.172.0 `ConfigLayerSource`).
+/** The scope of each Codex config layer, by its source type (codex-cli 0.173.0 `ConfigLayerSource`).
  *  A type not listed here has no scope this seat can name. */
 const LAYER_SCOPE: Record<string, NativeScope> = {
   sessionFlags: "session", project: "project", user: "profile", system: "profile", packagedDefaults: "profile",
@@ -98,11 +98,41 @@ export function privateMcpCredentials(config: unknown): boolean {
   return record(record(config)?.config)?.mcp_oauth_credentials_store === "file";
 }
 
+/** `[field, setting id, title, allowed values, Codex's value when no layer sets it]`. With no
+ *  default, a key no layer sets is not shown: Codex sends nothing for it (codex-cli 0.173.0, core
+ *  `config/mod.rs` builds `model_verbosity` straight from the config at :4953 and resolves
+ *  `web_search` from feature flags at :2904-2914; `check_for_update_on_startup` is `unwrap_or(true)`
+ *  at :4572). */
 const SETTINGS = [
-  ["model_verbosity", "response-verbosity", "Response verbosity", new Set<unknown>(["low", "medium", "high"])],
-  ["check_for_update_on_startup", "check-updates-on-startup", "Check for updates on startup", new Set<unknown>([false, true])],
-  ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
+  ["model_verbosity", "response-verbosity", "Response verbosity", new Set<unknown>(["low", "medium", "high"]), undefined],
+  ["check_for_update_on_startup", "check-updates-on-startup", "Check for updates on startup", new Set<unknown>([false, true]), true],
+  ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"]), undefined],
 ] as const;
+
+/** Codex's config layers by precedence, a higher one overriding a lower one (codex-cli 0.173.0,
+ *  config `config_layer_source.rs:80-98` `ConfigLayerSource::precedence`). A `setting-set` writes
+ *  the user layer (rank 20), so it takes effect only where the value comes from a layer below it.
+ *  `config/read` reports no origin for a key only Codex's packaged defaults set, as it drops that
+ *  layer's origins (app-server `config_manager_service.rs:179-181`). */
+const LAYER_RANK: Record<string, number> = {
+  packagedDefaults: -10, mdm: 0, system: 10, enterpriseManaged: 15, user: 20,
+  project: 25, sessionFlags: 30, legacyManagedConfigTomlFromFile: 40, legacyManagedConfigTomlFromMdm: 50,
+};
+const USER_RANK = 20;
+/** The layer `config/read` names for a set key: its type when this seat knows it, `null` when the
+ *  origin is missing or names a layer this seat cannot place (the row is then left out). */
+function layerOf(origins: Json | undefined, key: string): string | null {
+  const type = record(record(origins?.[key])?.name)?.type;
+  return typeof type === "string" && Object.hasOwn(LAYER_SCOPE, type) ? type : null;
+}
+
+/** Whether a write to the user layer would decide a value whose origin is `layer`: an absent
+ *  origin is a default, below every layer; a user-layer one is the write's own layer. */
+function userWriteWins(layer: string | undefined): boolean {
+  if (layer === undefined) return true;
+  const rank = Object.hasOwn(LAYER_RANK, layer) ? LAYER_RANK[layer] : undefined;
+  return rank !== undefined && rank <= USER_RANK;
+}
 
 /** The TUI settings of Codex's own `/config` panel whose value is one of a closed set (codex-cli
  *  0.173.0): the panel's toggles and choice editors (tui `config_panel/mod.rs` `settings()`), each
@@ -140,49 +170,58 @@ export const WRITABLE_TUI_SETTINGS: ReadonlyMap<string, string> = new Map(TUI_SE
 
 /** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
  *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
- *  private CODEX_HOME) offers `setting-set` among its allowed values; one from any other layer
- *  offers nothing, because Codex writes only that file and a higher layer would still win. */
+ *  private CODEX_HOME) or from a layer below it, Codex's default included, offers `setting-set`
+ *  among its allowed values: a write to that file decides it. One from a layer above (a project's
+ *  `.codex` folder, the launch's flags, managed config) offers nothing, as that layer would still win. */
 export function settingRows(answer: unknown, idOf: (setting: string) => string, tuiAttached = false): NativeSettingRow[] {
+  return settingRowsWithLayer(answer, idOf, tuiAttached).map(({ row }) => row);
+}
+
+/** {@link settingRows}, each row with the config layer its value comes from (undefined: Codex's
+ *  default), for the write's read-back (native-settings.ts). */
+export function settingRowsWithLayer(answer: unknown, idOf: (setting: string) => string, tuiAttached = false): { row: NativeSettingRow; layer: string | undefined }[] {
   const config = record(record(answer)?.config);
   if (!config) throw new Error("config/read answered with no configuration");
   const origins = record(record(answer)?.origins);
-  return SETTINGS.flatMap(([field, setting, title, allowed]): NativeSettingRow[] => {
-    const value = config[field];
-    const layer = record(record(origins?.[field])?.name)?.type;
-    if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
-      (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
-    const base = { id: idOf(setting), title, scope: LAYER_SCOPE[layer]! };
-    if (layer === "user" && WRITABLE_SETTINGS.has(setting)) {
+  return SETTINGS.flatMap(([field, setting, title, allowed, fallback]): { row: NativeSettingRow; layer: string | undefined }[] => {
+    const set = config[field];
+    // No value and no origin: no layer above the packaged defaults sets it, so Codex runs its default.
+    const layer = set === undefined || set === null ? undefined : layerOf(origins, field);
+    if (layer === null) return [];
+    const value: unknown = set === undefined || set === null ? fallback : set;
+    if ((typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
+    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
+    if (userWriteWins(layer) && WRITABLE_SETTINGS.has(setting)) {
       const actions: NativeSettingRow["actions"] = [{ action: "setting-set", availability: "enabled" }];
-      return [typeof value === "boolean"
+      return [{ layer, row: typeof value === "boolean"
         ? { ...base, actions, setting, value, choices: [...allowed].filter((c): c is boolean => typeof c === "boolean"), editable: true }
-        : { ...base, actions, setting, value, choices: [...allowed].filter((c): c is string => typeof c === "string"), editable: true }];
+        : { ...base, actions, setting, value, choices: [...allowed].filter((c): c is string => typeof c === "string"), editable: true } }];
     }
-    return [typeof value === "boolean" ? { ...base, actions: [], setting, value, editable: false } : { ...base, actions: [], setting, value, editable: false }];
+    return [{ layer, row: typeof value === "boolean" ? { ...base, actions: [], setting, value, editable: false } : { ...base, actions: [], setting, value, editable: false } }];
   }).concat(tuiAttached ? tuiSettingRows(config, origins, idOf) : []);
 }
 
 /** The {@link TUI_SETTINGS} rows, shown only while a Codex TUI is attached to the seat's thread,
  *  since only that TUI reads them. A key the effective config sets reads its value and layer; a key
  *  no layer sets reads Codex's default and is profile scope, the seat's own config.toml being where
- *  a write lands. Editable when the value comes from that file or from no layer at all. */
-function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting: string) => string): NativeSettingRow[] {
+ *  a write lands. Editable by the same layer rule as the other settings. */
+function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting: string) => string): { row: NativeSettingRow; layer: string | undefined }[] {
   const tui = record(config.tui) ?? {};
-  return TUI_SETTINGS.flatMap(([field, setting, title, choices, fallback]): NativeSettingRow[] => {
+  return TUI_SETTINGS.flatMap(([field, setting, title, choices, fallback]): { row: NativeSettingRow; layer: string | undefined }[] => {
     const set = tui[field];
     const value: unknown = set === undefined || set === null ? fallback : set;
     if ((typeof value !== "boolean" && typeof value !== "string") || !choices.includes(value)) return [];
-    const layer = record(record(origins?.[`tui.${field}`])?.name)?.type;
-    if (layer !== undefined && (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer))) return [];
-    const writable = layer === undefined || layer === "user";
+    const layer = set === undefined || set === null ? undefined : layerOf(origins, `tui.${field}`);
+    if (layer === null) return [];
+    const writable = userWriteWins(layer);
     const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
     const actions: NativeSettingRow["actions"] = writable ? [{ action: "setting-set", availability: "enabled" }] : [];
     if (typeof value === "boolean") {
       const options = choices.filter((c): c is boolean => typeof c === "boolean");
-      return [writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false }];
+      return [{ layer, row: writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false } }];
     }
     const options = choices.filter((c): c is string => typeof c === "string");
-    return [writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false }];
+    return [{ layer, row: writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false } }];
   });
 }
 
