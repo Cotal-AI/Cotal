@@ -1011,12 +1011,10 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const view = await page(lane, "settings");
     const tuiRows = view.items.filter((row) => row.setting.startsWith("tui-"));
     const otherRows = view.items.filter((row) => !row.setting.startsWith("tui-"));
-    const restartDescription = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts.";
-    const reloadDescription = "Saved to this agent's Codex config. The attached Codex TUI uses it after it restarts or opens another session.";
-    const restart = new Set(["tui-animations", "tui-tips", "tui-disable-paste-detection", "tui-automatic-recaps", "tui-start-in-vim-mode"]);
-    check("tui settings: each row explains whether it needs a restart or can apply on another session, even when read-only",
+    const description = "Saved to this agent's Codex config. Restart the Codex TUI if you still see the old value.";
+    check("tui settings: every row explains what to do if the saved value is not visible, even when read-only",
       tuiRows.length === 13 && by(view, "tui-animations").editable === false &&
-      tuiRows.every((row) => row.description === (restart.has(row.setting) ? restartDescription : reloadDescription)) &&
+      tuiRows.every((row) => row.description === description) &&
       otherRows.length > 0 && otherRows.every((row) => row.description === undefined) && valid(view));
   }
   {
