@@ -221,8 +221,10 @@ const queueTurn = async (lane: CommandLane, text: string) => {
   h.setRunning(undefined);
   const delivered: AgentTurn[] = [];
   const admissions: string[] = [];
+  let promotions = 0;
   const lane = createCommandLane({ ...h.d, images: true, turn: async (t) => { delivered.push(t); } }, () => {}, undefined, {
     admit: ({ id }) => { admissions.push(id); return true; }, state: () => {},
+    reordered: () => { promotions++; }, reorderPublish: () => {}, cursor: () => promotions, canReorder: () => true,
   });
   const images = [{ mimeType: "image/png", data: "iVBORw0KGgo=" }];
   const queued = await call(lane, "turn", { text: "promote me", images });
@@ -247,7 +249,7 @@ const queueTurn = async (lane: CommandLane, text: string) => {
     && already.ok && already.data.ahead === 1 && delivered[0]?.id === earlier.data.id
     && delivered[1]?.id === id && delivered[1].text === "promote me" && same(delivered[1].images, images)
     && delivered[2]?.text === "ordinary" && delivered.filter((t) => t.id === id).length === 1
-    && admissions.length === 8 && admissions.filter((x) => x === id).length === 1,
+    && admissions.length === 8 && admissions.filter((x) => x === id).length === 1 && promotions === 1,
     { r, already, delivered, admissions, log: h.log });
 }
 {
