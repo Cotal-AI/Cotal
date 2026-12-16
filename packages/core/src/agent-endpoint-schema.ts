@@ -21,7 +21,7 @@ export * from "./agent-native-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 13;
+export const AGENT_CLUSTER_REVISION = 14;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -854,7 +854,7 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 13. Every command is untargeted. Only the prompt commands admit
+/** The command rows of revision 14. Every command is untargeted. Only the prompt commands admit
  *  both authority words. All other commands are for the owner's interactive session. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
