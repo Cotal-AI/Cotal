@@ -29,6 +29,18 @@
  *   writer lock only for a memory-mode or git patch), beside the person's own Codex writing the same
  *   thread, and the second app-server cannot see an in-flight turn. Not shown to be safe.
  * - Writes into the person's own Codex config (skills, settings, MCP sign-in): never made.
+ *
+ * The second app-server and the person's CODEX_HOME (codex-cli 0.173.0; the controller is spawned
+ * by native-queue.ts `CodexController.start`, unchanged on main): with no thread loaded it starts no
+ * MCP server and runs no hook, because both belong to a loaded thread (`McpManager` only resolves
+ * config; `mcpServerStatus/list` starts connections only for a thread, mcp_processor.rs; hooks run
+ * in a session). At startup it opens Codex's SQLite state (lib.rs
+ * `init_sqlite_state_db_with_fresh_start_on_corruption`, which moves a damaged database aside), and
+ * with plugins on (the default) it starts the plugin startup tasks: curated plugin repo sync,
+ * configured marketplace auto-upgrade, remote installed-plugin cache refresh (core-plugins
+ * manager.rs `maybe_start_plugin_startup_tasks_for_config`), and a model catalog refresh every
+ * 4.5 min (models_refresh_worker.rs). Those are what the person's own Codex does at every start; the
+ * controller has done this since the queue path shipped, and the native controls add no new start.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";

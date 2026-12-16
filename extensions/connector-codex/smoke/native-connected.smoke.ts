@@ -9,7 +9,10 @@
  * saved session with archive, a running one with archive locked, an archived one with unarchive.
  * Archive and unarchive send `thread/archive` / `thread/unarchive` for that session only and read
  * applied on Codex's answer; Codex's error answer is refused; the own session, a wrong list and a
- * running session are refused before Codex is asked. A rename is unimplemented. Only the allowed
+ * running session are refused before Codex is asked; the connected conversation's own session offers
+ * neither and is refused; the agent itself is refused (owner only: the endpoint declares the native
+ * commands `authorities: ["owner"]`, and the lane refuses the agent's own calls). A rename is
+ * unimplemented. Only the allowed
  * reads and writes reach Codex, and `account/read` never refreshes a token.
  *
  * Run: tsx extensions/connector-codex/smoke/native-connected.smoke.ts
@@ -95,6 +98,17 @@ type Sessions = Extract<NativeControlsOutput, { kind: "sessions" }>;
   const p4 = (await read("sessions")) as { ok: true; data: Sessions };
   const refused = await act(p4.data.revision, "session-archive", p4.data.items.find((x) => x.title === "Saved one")!.id);
   check("archive: Codex's error answer is refused", refused.ok && refused.data.state.status === "refused", refused);
+  const p5 = (await read("sessions")) as { ok: true; data: Sessions };
+  const ownRow = p5.data.items.find((x) => x.current)!;
+  const before = writes().length;
+  const attachedArchive = await act(p5.data.revision, "session-archive", ownRow.id);
+  const attachedUnarchive = await act(p5.data.revision, "session-unarchive", ownRow.id);
+  check("the attached conversation's own session offers neither archive nor unarchive, and both are refused without asking Codex",
+    ownRow.actions.length === 0 && [attachedArchive, attachedUnarchive].every((x) => !x.ok || x.data.state.status === "refused") && writes().length === before, { attachedArchive, attachedUnarchive });
+  const selfCall = await lane.act({ runtimeId: "rt-connected", revision: p5.data.revision, key: "connected-self-0001", action: "session-archive", resourceId: p5.data.items.find((x) => x.title === "Saved one")!.id, args: {} } as never, budget(), { ...caller, self: true, envelopeId: "env-self" });
+  const selfUn = await lane.act({ runtimeId: "rt-connected", revision: p5.data.revision, key: "connected-self-0002", action: "session-unarchive", resourceId: p5.data.items.find((x) => x.state === "archived")!.id, args: {} } as never, budget(), { ...caller, self: true, envelopeId: "env-self-2" });
+  check("archive and unarchive by the agent itself are refused permission-denied without asking Codex",
+    !selfCall.ok && selfCall.code === "permission-denied" && !selfUn.ok && selfUn.code === "permission-denied" && writes().length === before, { selfCall, selfUn });
   writeAnswer = "ok";
   const rename = await act(p4.data.revision, "session-rename", p4.data.items.find((x) => x.current)!.id, { title: "New name" });
   check("rename of the connected conversation is unimplemented", !rename.ok && rename.code === "unimplemented", rename);
