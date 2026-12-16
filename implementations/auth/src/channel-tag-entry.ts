@@ -46,6 +46,7 @@ const errors = {
   U: ["unavailable", "operation result not available"], I: ["bad-request", "invalid policy operation ID"],
   V: ["unavailable", "policy operation service unavailable"], T: ["expired", "policy operation ID expired"],
   M: ["bad-request", "invalid channel tag request"], P: ["permission-denied", "write not authorized; nothing stored"],
+  G: ["bad-request", "invalid channel name or tag; nothing stored"], L: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
   K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
   S: ["conflict", "policy write precondition changed; nothing stored"],
@@ -57,7 +58,7 @@ const errors = {
 type Refusal = keyof typeof errors;
 const silent = { kind: "silent" } as const;
 /** The subsection whose requirement refused the write (SPEC 15.2); transport and lookup refusals name none. */
-const clauses: Partial<Record<Refusal, string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4" };
+const clauses: Partial<Record<Refusal, string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", G: "15.1", L: "15.1", Zs: "15.4", Zt: "15.4" };
 const refusedDetail = (clause: string) => ({ kind: "ai.cotal.access.refused", clause });
 const reply = (id: string, refusal: Refusal): EntryResult => {
   const [code, message] = errors[refusal];
@@ -77,13 +78,13 @@ function admitted(head: RegistrationHead | undefined, requester: Requester): Adm
   return nonempty(interval) ? { member, interval } : undefined;
 }
 
-function identify(head: RegistrationHead, requester: Requester): Standing | "D" | "P" | "V" {
+function identify(head: RegistrationHead, requester: Requester): Standing | "D" | "L" | "V" {
   const admission = admitted(head, requester);
   if (!admission) return "D";
   const { member, interval } = admission;
   if (requester.kind === "person") return { kind: "person", id: member, interval };
   const link = head.agents[requester.lifecycle];
-  if (link?.id === null) return "P";
+  if (link?.id === null) return "L";
   if (!isAgentId(link?.id) || !nonempty(link?.link) || !isLifecycle(requester.lifecycle)) return "V";
   return { kind: "agent", id: link.id, lifecycle: requester.lifecycle, link: link.link, member, interval };
 }
@@ -283,6 +284,7 @@ export async function enterChannelTagWrite(authority: EntryAuthority, request: R
   if (refused) return entry(refused);
   const requestInput = channelTagInput(members);
   if (!requestInput) return entry("M");
+  if (requestInput === "spelling") return entry("G");
   const coordinate = registrationKey(writer, id);
   const row = snapshot.head.registrations[coordinate];
   const { input, form } = requestInput;

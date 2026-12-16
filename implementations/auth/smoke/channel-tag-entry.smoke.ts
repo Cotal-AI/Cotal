@@ -42,9 +42,10 @@ const replies = {
   U: ["unavailable", "operation result not available"], I: ["bad-request", "invalid policy operation ID"],
   V: ["unavailable", "policy operation service unavailable"], T: ["expired", "policy operation ID expired"],
   M: ["bad-request", "invalid channel tag request"], P: ["permission-denied", "write not authorized; nothing stored"],
+  G: ["bad-request", "invalid channel name or tag; nothing stored"], L: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
 } as const;
-const refusedClauses: Partial<Record<keyof typeof replies, string>> = { P: "15.2" };
+const refusedClauses: Partial<Record<keyof typeof replies, string>> = { P: "15.2", G: "15.1", L: "15.1" };
 type Expected = keyof typeof replies | "silent" | "registered";
 function expectedReply(transportId: string, expected: keyof typeof replies) {
   const [code, message] = replies[expected];
@@ -182,9 +183,12 @@ const led = (members: RegistrationHead["members"]) => ({ members });
 
 async function rawCells() {
   await cell("Shape: closed fields, concrete channel, exact revision", async ({ call }) => {
-    for (const overrides of [{ tag: "Team:eng" }, { tag: "x:y:z" }, { tag: "x".repeat(65) }, { expectedRevision: 0 }, { expectedRevision: "01" },
-      { form: "add" }, { extra: "field" }, { channel: "build!test" }, { channel: "build..test" }, { channel: "build.>" },
-      { channel: "build\n" }, { channel: "x".repeat(4097) }, { tag: undefined }, { expectedRevision: undefined }]) {
+    for (const overrides of [{ tag: "Team:eng" }, { tag: "x:y:z" }, { tag: "x".repeat(65) }, { channel: "build!test" }, { channel: "build..test" },
+      { channel: "build.>" }, { channel: "build\n" }, { channel: "x".repeat(4097) }]) {
+      await call(JSON.stringify(args(overrides)), "G", 0);
+    }
+    for (const overrides of [{ expectedRevision: 0 }, { expectedRevision: "01" }, { form: "add" }, { extra: "field" }, { tag: undefined },
+      { expectedRevision: undefined }]) {
       await call(JSON.stringify(args(overrides)), "M", 0);
     }
     await call(JSON.stringify(args()).replace('"tag":', '"t\\u0061g":"x","tag":'), "M", 0);
@@ -223,7 +227,7 @@ async function rawCells() {
   });
   await cell("LinkProof: absent vs unreadable before decoding", async ({ call, edit }) => {
     await edit({ agents: { [agent.lifecycle]: { ...agentLink, id: null, link: null } } });
-    await call("not JSON", "P", 0, agent);
+    await call("not JSON", "L", 0, agent);
     await edit({ agents: { [agent.lifecycle]: { ...agentLink, id: "unknown", link: null } } });
     await call("not JSON", "V", 0, agent);
   });

@@ -72,10 +72,12 @@ export function isChannelTagTuple(value: unknown): value is ChannelTagTuple {
   return action === "add-channel-tag" && isChannelTagName(channel) && isChannelTagValue(tag) && isTagPolicyRevision(revision);
 }
 
-export function channelTagInput(members: Members): { form: "submit" | "observe"; input: ChannelTagTuple } | undefined {
+/** `"spelling"` is a well-formed request whose channel name or tag is not valid; `undefined` is any other shape failure. */
+export function channelTagInput(members: Members): { form: "submit" | "observe"; input: ChannelTagTuple } | "spelling" | undefined {
   if (members.size !== 5) return undefined;
   const form = uniqueString(members, "form");
   if (form !== "submit" && form !== "observe") return undefined;
   const input = ["add-channel-tag", uniqueString(members, "channel"), uniqueString(members, "tag"), uniqueString(members, "expectedRevision")];
-  return isChannelTagTuple(input) ? { form, input } : undefined;
+  if (isChannelTagTuple(input)) return { form, input };
+  return typeof input[1] === "string" && typeof input[2] === "string" && isTagPolicyRevision(input[3]) ? "spelling" : undefined;
 }
