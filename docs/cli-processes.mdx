@@ -324,8 +324,17 @@ A retained native start, stop or reseed action is reported as partial by
 `service status`; it does not authorize another request. Native start and stop
 require the exact owned receipt and current native unit observation. An older
 private store is reseeded while the unit is stopped, with a separate retained
-action and refreshed generation/tree digest before start. An unconfirmed seed
-is never retried. An attributed systemd invocation can be stopped even when
+action and refreshed generation/tree digest before start. Each connector set in
+the store, and the rest of it, is bounded on its own, and the whole store again,
+so the set an update leaves beside the new one fits. A reseed is refused before
+its action exists when the store has no room for another set as large as its
+largest. An unconfirmed seed is not retried, except one case: a reseed left
+unknown for the generation the running CLI has, with no live seed writer in its
+store, is finished on the next start, and its settled stamp is read again before
+the receipt changes. A reseed also points the unit at the stable `cotal` entry its
+new seed was made for, replacing the unit file only while it holds the recorded
+bytes, so a unit installed from an earlier release runs the program its receipt
+names. An attributed systemd invocation can be stopped even when
 systemd started it outside Cotal. `service status` shows a confirmed main-process
 exit without updating the instance record. A control command records a
 confirmed exit before acting on the stopped or failed unit. If the process
@@ -715,6 +724,10 @@ On Windows, `cotal daemon stop --json` reports four scheduled-task failures unde
 
 The app's Background service row in Settings shows the state, version, verified runtime location and agent names. It reads them through `{"op":"service"}` on `cotal daemon desktop`. When the installation cannot be verified, `identityKnown` is false and the runtime location is omitted.
 
+On `cotal daemon desktop`, a plain `{"op":"install"}` reports a conflict if the installed service answers with a different version. An app that handles pending results can send `{"op":"install","acceptsPending":true}` to move its own service to the app's version without selecting a space. The bridge accepts only `true` or an omitted field. It refuses to restart if the service omits its Manager inventory or a running Manager cannot prepare for restart.
+
+A successful reply includes `installed` and the last `status` read. If the versions already matched, `serviceRefresh` is absent. Otherwise its `state` is `refreshed` once the service answers with the app's version, or `pending` with a `reason` of `agents-running`, `generation-pending`, `unconfirmed` or `another-installation`. `unconfirmed` means a restart was requested but the new version was not confirmed. For `another-installation`, the bridge leaves the service alone and reports `serviceOwner.kind` as `app` or `cli`.
+
 **Stop** and **Restart** ask for confirmation even when no agents are running. A bare `stop` or `restart` request reports `needs-confirm` and includes `lines` with stable ids and display names. A confirmation sends `confirm: true` and `agents` with the same ids in the same order, or an empty array. If the list changes, the app asks again. The daemon holds admission for new hosted agents through the native operation. **Start** and a confirmed **Restart** of a stopped service turn automatic start back on. **Stop** leaves the service installed.
 
 **Remove** shows which agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no agents are running. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.
@@ -767,7 +780,9 @@ From a terminal, run `cotal daemon repair` to check a damaged record.
 When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
-installation reports a conflict and leaves the running daemon alone.
+installation reports a conflict and leaves the running daemon alone. That holds with or without
+`acceptsPending`. `cotal daemon install` is not changed by any of this: on a service that is already
+installed it leaves the service as it is.
 
 ### Repair
 
@@ -882,6 +897,8 @@ disconnect's own path. When the removal succeeded but that start or disconnect d
 reply's `repair.state` is `removed-unfinished` and the step fails with cause `CLEANUP_UNFINISHED`,
 saying the old registration was removed and what is left. Any other answer keeps the record. Repair's own request never names the
 current instance. The daemon request is `manager-repair-cleanup {space}`.
+
+A cleanup record can name no instance when its Manager never reached its first request. Disconnect then takes the instance from the Manager identity file, or from the instance the background service holds for that Manager, and asks the space to remove that registration under the same guard.
 
 The desktop app offers Repair as the one button on the error screens whose cause it handles, and in
 the tray menu. One approval names every change it approves. After a step fails, opening the same

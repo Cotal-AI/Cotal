@@ -346,7 +346,7 @@ async function finishCommittedCut(lock: MaintenanceLock, root: string, space: st
     }
   }
   await waitForEndpointUnreachable(stackJournal.server);
-  const captured = await captureSeatCheckpoints(root, space, record.resume, seatCheckpointDir(root, record.cut.attemptId), sessionStores);
+  const captured = await captureSeatCheckpoints(root, space, record.cut.attemptId, record.resume, seatCheckpointDir(root, record.cut.attemptId), sessionStores);
   completeMaintenanceCut(lock, {
     attemptId: record.cut.attemptId, observedAt: new Date().toISOString(),
     managerCommit: { operation: "commitPreservation", attemptId: record.cut.attemptId, state: "preserved" },

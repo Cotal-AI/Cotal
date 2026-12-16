@@ -132,7 +132,7 @@ export function censusCustodians(run?: string): CustodianSighting[] {
  *  identity proves nothing about whatever holds those pid numbers now, and neither does any record
  *  while this host's own `boot` is unknown, so such a record is neither signalled nor reported as
  *  running or gone. */
-function unprovedIdentity(id: string, rec: SeatRecord, boot: string | undefined): string | undefined {
+export function unprovedIdentity(id: string, rec: SeatRecord, boot: string | undefined): string | undefined {
   if (rec.custodianStart === undefined)
     return `seat ${id} record carries no process start identity; refusing to signal pid ${rec.custodianPid}/${rec.childPid} (a bare pid may belong to an unrelated process)`;
   if (rec.bootId === undefined)
@@ -145,7 +145,7 @@ function unprovedIdentity(id: string, rec: SeatRecord, boot: string | undefined)
 /** Whether `rec` was written on an earlier boot than `boot`, this host's. No process outlives a
  *  reboot, so every process it names is gone, and whatever holds those pid numbers now is one of this
  *  boot's and is never signalled. */
-function fromEarlierBoot(rec: SeatRecord, boot: string): boolean {
+export function fromEarlierBoot(rec: SeatRecord, boot: string): boolean {
   return rec.bootId !== boot;
 }
 

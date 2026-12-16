@@ -692,7 +692,7 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
     external: { attempt: 2, askToken: second, deadlineAt: s.bound.deadlineAt },
   } as unknown as JournalEntry;
   c("the discharge ended within its deadline",
-    await withDeadline(h.discharge([entry]).then(() => true), 20_000, "the discharge") === true);
+    await withDeadline(h.discharge([entry], "discharge").then(() => true), 20_000, "the discharge") === true);
   const settled = await readCheckpointSettle(jsm, SPACE, { endpoint: EP, token: second });
   c("the discharge settled the CURRENT attempt's pause, so its timer cannot fire into the run",
     settled !== undefined, settled);

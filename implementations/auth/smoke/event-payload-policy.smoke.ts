@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { grantManagedActor, ledgerAclResolver, newActorToken } from "../src/ledger.js";
+import { NO_AGENT_LINKS } from "../src/agent-link-reader.js";
 import { calloutPermissions } from "../src/permissions.js";
 import type { ValidatedUserToken } from "../src/token.js";
 const bundleArgs = { space: "payload", server: "wss://broker.example", idp: { url: "https://idp.example", issuer: "issuer", audience: "audience" }, sentinelCreds: "fixture" };
@@ -27,9 +28,9 @@ try {
     custody: { kind: "foreground" }, tokenHash: newActorToken().tokenHash, lifecycleUid });
   const token: ValidatedUserToken = { owner, space: "payload", scope: [], act: { owner, actor: "seat", scope: [], lifecycleUid }, ver: 1, exp: Math.floor(Date.now() / 1000) + 60 };
   for (let n = 0; n < 2; n++) {
-    const acl = ledgerAclResolver(dir)(token);
+    const acl = await ledgerAclResolver(dir, NO_AGENT_LINKS)(token);
     assert.equal(acl.eventPayloads, false);
-    const permissions = calloutPermissions(ledgerAclResolver(dir))(token, `payloadprobe${n}`, `payloadreader${n}`) as { pub: { allow: string[] } };
+    const permissions = await calloutPermissions(ledgerAclResolver(dir, NO_AGENT_LINKS))(token, `payloadprobe${n}`, `payloadreader${n}`) as { pub: { allow: string[] } };
     assert.equal(permissions.pub.allow.includes(`cotal.payload.evp.${owner}.seat`), false);
   }
   console.log("PASS durable ledger withholding reaches fresh callout mints");

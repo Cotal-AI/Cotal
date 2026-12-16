@@ -4,7 +4,7 @@ import { parse } from 'parse5';
 // A srcset URL is a run of non-whitespace characters; commas inside it belong to the URL
 // (including data URLs). Trailing commas end a candidate, as do descriptors followed by a comma.
 const SRCSET_CANDIDATE = /([\t\n\f\r ,]*)([^\t\n\f\r ]+)(?<!,)([^,]*)/g;
-const URL_ATTRS = new Set(['href', 'src', 'srcset']);
+const URL_ATTRS = new Set(['href', 'src', 'srcset', 'poster']);
 
 /** Refuse relative link targets in rendered HTML or Markdown, without reading code as links. */
 export function assertPublishedLinks(source, file) {

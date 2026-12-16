@@ -1,5 +1,5 @@
 import {
-  EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken,
+  EpEnvelopeError, assertDerivedOwnerToken, assertIssuedSpace, assertLifecycleToken, assertValidOwnerToken,
   isContractDigest, isLinkOperationId, parseAgentUid,
 } from "@cotal-ai/core";
 
@@ -79,6 +79,25 @@ function ref(value: unknown): string {
   return value as string;
 }
 
+/** The managerInstance prefix the auth service writes when it activates a lifecycle itself. */
+const SERVICE_INSTANCE = "auth-service:";
+
+/** A custody's managerInstance: an opaque reference, or the auth service's own instance, written
+ *  exactly as the service writes it. The space after the prefix must be a canonical space token. */
+function managerInstanceRef(value: unknown): string {
+  const instance = text(value);
+  if (!instance.startsWith(SERVICE_INSTANCE)) return ref(instance);
+  try { assertIssuedSpace(instance.slice(SERVICE_INSTANCE.length)); } catch { return refuseLink("has an invalid opaque reference"); }
+  return instance;
+}
+
+/** A custody naming the auth service names this space's service and no other. */
+export function assertServiceInstanceSpace(managerInstance: string, space: string): void {
+  if (managerInstance.startsWith(SERVICE_INSTANCE) && managerInstance !== `${SERVICE_INSTANCE}${space}`) {
+    refuseLink("custody names another space's auth service");
+  }
+}
+
 function revision(value: unknown, minimum = 1): void {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) refuseLink("has an invalid revision");
 }
@@ -113,7 +132,7 @@ export function linkCustody(value: unknown): LinkCustody {
   const row = exact(value, ["incarnation", "custodianId", "managerInstance", "originalDelegation"], ["launcherRegistrationId"]);
   assertLifecycleToken(text(row.incarnation));
   ref(row.custodianId);
-  ref(row.managerInstance);
+  managerInstanceRef(row.managerInstance);
   if (Object.hasOwn(row, "launcherRegistrationId")) ref(row.launcherRegistrationId);
   if ((row.originalDelegation as { kind?: unknown } | null)?.kind === "independent") {
     exact(row.originalDelegation, ["kind"]);
@@ -147,6 +166,7 @@ export function releasePins(value: unknown): ReleasePins {
 export function linkPlan(value: LinkPlan, space: string): LinkPlan {
   const auth = authorization(value.authorization);
   const custody = linkCustody(value.custody);
+  assertServiceInstanceSpace(custody.managerInstance, space);
   if (auth.kind === "launcher" && auth.principalRef !== custody.launcherRegistrationId) {
     return refuseLink("has mismatched launcher custody");
   }

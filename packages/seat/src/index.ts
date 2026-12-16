@@ -13,6 +13,7 @@ export {
 export { launchSeat, loadSeat, RUN_MARKER_FLAG, runMarker, runMarkerOf, type LaunchSeatOpts, type SeatLaunchSpec } from "./launcher.js";
 export { adoptSeat, adoptSeatSync, type SeatHandle, type SeatAttachSession } from "./handle.js";
 export { assertSeatId, bootToken, processStartToken, processStatFields, readRecord, recordPath, seatId, socketPath, type SeatRecord } from "./record.js";
+export { readHeldSeats, type HeldSeat, type HeldSeatsLimits, type HeldSeatsRead } from "./held-seats.js";
 export { censusCustodians, drainSeats, identityVerdict, reapSeat, type CustodianSighting, type SeatInventoryEntry, type SeatReapEvidence } from "./reap.js";
 export { stopHeldSeat, type StopHeldOutcome } from "./stop-held.js";
 export { SeatClient, type ReleaseOutcome } from "./client.js";

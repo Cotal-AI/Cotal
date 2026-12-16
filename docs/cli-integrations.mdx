@@ -44,6 +44,13 @@ refreshes them before a request is sent. OAuth requests only go to `https://mcp.
 Redirects are refused so the credential is never forwarded. A callback with a missing or wrong
 `state` gets HTTP 400 and leaves the pending login open for the matching callback.
 
+A host embedding `LinearUpstream` can pass `{ name, mode: "readonly", auth: "source", tokenSource, allowedTools }`.
+Use one upstream per installation. It shares an MCP session and a cached inventory across calls.
+The callback can rotate the token for that installation. It returns a string or a promise for one.
+Fresh discovery and dispatch each call it separately. Reading cached inventory skips the callback.
+File and callback tokens must contain only visible ASCII after trimming. A failed callback
+refuses the request without reusing an earlier token. The CLI cannot save a callback as an account.
+
 The existing account record at `<cotal-home>/linear/<name>.json` accepts an optional `allowedTools`
 array. Edit that record to list the upstream tool names this account may call, for example
 `"allowedTools": ["get_issue", "list_issues"]`. Names are case-sensitive literals, not patterns.

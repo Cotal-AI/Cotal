@@ -29,11 +29,11 @@ function approvedExport(bytes: Uint8Array, revision: string, directory: string) 
   }
 }
 
-/** A raw native ID never authorizes a fork. Only launch-internal saved-session approval can stage it. */
+/** Only a Manager-captured snapshot authorizes a fork, whether selected or explicitly named. */
 export function approvedForkLaunch(opts: LaunchOpts): { text: string; revision: string } | undefined {
   const source = opts.resumeSource;
   if (opts.resume === undefined && source?.snapshot === undefined) return undefined;
-  if (process.platform !== "linux" || !opts.resumeFromHandle || (!opts.validateOnly && !opts.lifecycleUid) || !opts.workspaceRoot ||
+  if (process.platform !== "linux" || (!opts.validateOnly && !opts.lifecycleUid) || !opts.workspaceRoot ||
     !opts.cwd || !isAbsolute(opts.cwd) || source?.cwd !== opts.cwd || !(source.snapshot instanceof Uint8Array)) throw new Error(INVALID);
   const snapshot = approvedExport(source.snapshot, source.revision, opts.cwd);
   if (snapshot.id !== opts.resume) throw new Error(INVALID);

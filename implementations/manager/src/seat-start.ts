@@ -183,9 +183,9 @@ export class SeatStart {
   /** Why this launch cannot run its variant or modes: a runtime that starts seats elsewhere carries no
    *  modes, and the connector's catalog, read with the harness files and spawn.env names the launch
    *  receives, must list both for the launched model. */
-  private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
+  private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
     if (choice.modes && runtime.spawnDelegated) return `runtime "${runtime.kind}" starts seats outside this host and carries no modes (modes)`;
-    return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice);
+    return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice, launch.resolvedPath);
   }
   private spawnerName(...args: Parameters<SeatLaunch["spawnerName"]>): ReturnType<SeatLaunch["spawnerName"]> { return this.launch.spawnerName(...args); }
   private spawnPersona(...args: Parameters<SeatLaunch["spawnPersona"]>): ReturnType<SeatLaunch["spawnPersona"]> { return this.launch.spawnPersona(...args); }
@@ -249,8 +249,8 @@ export class SeatStart {
     const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
       space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
     }) : undefined;
-    if (resumeFromHandle && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, resumeFromHandle: true, reopenSession,
+    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
+      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
         prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
     }
     return reopenSession;
@@ -623,9 +623,10 @@ export class SeatStart {
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
     try {
-      reopenSession = await this.prepareResume(connector, agent, { ...hostFields, name: identityName, role, configPath, model, variant,
+      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant,
         modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
+        ...hostFields,
       }, exact, resumeFromHandle);
     } catch (error) { return { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
@@ -986,7 +987,6 @@ export class SeatStart {
         : undefined;
       const manifestSha256 = manifestPath ? this.fileDigest(manifestPath) : undefined;
       const launchOpts: LaunchOpts = {
-        ...hostFields,
         name,
         role,
         // User mode: the principal IS the identity (the endpoint derives card.id from owner+actor);
@@ -1033,6 +1033,8 @@ export class SeatStart {
         ...optInLaunchFields(opts),
         ...launchFixedOptions(opts),
         cwd,
+        // The host fields come last, so nothing a request, persona or record carries can stand in for them.
+        ...hostFields,
       };
       // A delegated seat gets no local launch at all: no launch-material file, control token or
       // manager path is produced for it, only the handoff its runtime writes into the child.

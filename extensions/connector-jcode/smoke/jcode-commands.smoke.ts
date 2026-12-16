@@ -19,9 +19,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError, JcodeClient } from "@1jehuang/jcode-sdk";
-import { CommandRefused, type AgentCommand } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
+import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { jcodeCommands } from "../src/commands.js";
+import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
+import { JCODE_STEER_UNSUPPORTED } from "../src/steer.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
 let passed = 0;
@@ -38,18 +40,32 @@ let compactAnswer: () => Promise<string> = async () => "compaction scheduled";
 let modelAnswer: () => Promise<void> = async () => {};
 let effortAnswer: () => Promise<void> = async () => {};
 let runtime: Record<string, unknown> = {};
+let runtimeCommandsEnabled = false;
+let fastReply: (args?: string[]) => Promise<Record<string, unknown>> = async (args) => ({
+  v: 1,
+  ev: "runtime_command_result",
+  session_id: "session_1",
+  command: "fast",
+  data: { service_tier: args?.[0] === "off" ? null : args?.[0] === "ultra" ? "ultrafast" : "priority", provider: "fake" },
+});
+const ownerTurns: AgentTurn[] = [];
 const session = {
+  supports: (cap: string) => cap === "runtime_commands" && runtimeCommandsEnabled,
   cancel: async (id: string) => { calls.push(["cancel", id]); },
   compact: async (id: string) => { calls.push(["compact", id]); return compactAnswer(); },
   rewind: async (id: string, index: number) => { calls.push(["rewind", id, index]); },
   renameSession: async (...a: [string, string?]) => { calls.push(["renameSession", ...a]); },
   setModel: async (id: string, model: string) => { calls.push(["setModel", id, model]); return modelAnswer(); },
   setReasoningEffort: async (id: string, effort: string) => { calls.push(["setReasoningEffort", id, effort]); return effortAnswer(); },
-  request: async (req: { req: string; session_id?: string }) => { calls.push([req.req, req.session_id]); return { v: 1, ...runtime }; },
+  request: async (req: { req: string; session_id?: string; command?: string; args?: string[] }) => {
+    calls.push([req.req, req.session_id, ...(req.command ? [req.command, req.args ?? []] : [])]);
+    if (req.req === "runtime_command" && req.command === "fast") return fastReply(req.args);
+    return { v: 1, ...runtime };
+  },
 };
 type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">;
 const host = { client: session, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
-const commands = jcodeCommands(host, async () => { throw new Error("no turn in this smoke"); });
+const commands = jcodeCommands(host, async (turn) => { ownerTurns.push(turn); });
 const run = (name: string, args = "") => commands.dispatch({ target: "command", name, args } satisfies AgentCommand);
 const failure = (e: unknown): string => (e instanceof CommandRefused ? `${e.code}: ${e.message}` : `unknown: ${(e as Error).message}`);
 async function outcome(work: Promise<unknown>): Promise<string> {
@@ -69,10 +85,17 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 console.log("Jcode commands");
 {
   const listed = await commands.list();
-  check("lists compact, rewind and rename, each described", JSON.stringify(listed.map((c) => c.name)) === JSON.stringify(["compact", "rewind", "rename"]) &&
+  check("lists compact, rewind, rename and plan without runtime_commands", JSON.stringify(listed.map((c) => c.name)) === JSON.stringify(["compact", "rewind", "rename", "plan"]) &&
     listed.every((c) => c.target === "command" && (c.description ?? "").length > 0), listed);
-  check("rewind and rename name the argument they take", listed.find((c) => c.name === "rewind")?.inputHint === "message number" &&
-    listed.find((c) => c.name === "rename")?.inputHint === "session name or --clear" && listed.find((c) => c.name === "compact")?.inputHint === undefined, listed);
+  check("rewind, rename and plan name the argument they take", listed.find((c) => c.name === "rewind")?.inputHint === "message number" &&
+    listed.find((c) => c.name === "rename")?.inputHint === "session name or --clear" &&
+    listed.find((c) => c.name === "plan")?.inputHint === "optional goal" &&
+    listed.find((c) => c.name === "compact")?.inputHint === undefined, listed);
+  runtimeCommandsEnabled = true;
+  const listedWithFast = await commands.list();
+  check("lists fast when the bridge advertises runtime_commands",
+    JSON.stringify(listedWithFast.map((c) => c.name)) === JSON.stringify(["compact", "rewind", "rename", "plan", "fast"]), listedWithFast);
+  runtimeCommandsEnabled = false;
   check("runs commands only, no skills", [...commands.targets].join() === "command");
 
   fresh();
@@ -90,6 +113,50 @@ console.log("Jcode commands");
   check("a failure that is not a refusal leaves the outcome unknown", (await outcome(run("compact"))).startsWith("unknown:"));
   fresh();
   check("compact with arguments is refused before Jcode sees it", (await outcome(run("compact", "now"))) === "failed-precondition: Jcode's compact takes no arguments" && calls.length === 0, calls);
+  check("compact mode is refused truthfully as internal to Jcode's TUI",
+    (await outcome(run("compact", "mode"))) .includes("/compact mode") &&
+    (await outcome(run("compact", "mode proactive"))).includes("SetCompactionMode") && calls.length === 0, calls);
+
+  ownerTurns.length = 0;
+  check("plan without goal starts a plan-only turn for the task in focus",
+    (await outcome(run("plan"))) === "started" && ownerTurns.length === 1 &&
+      ownerTurns[0]!.text.includes("currently in focus in this session") &&
+      ownerTurns[0]!.text.includes("```plan") && ownerTurns[0]!.images.length === 0, ownerTurns);
+  ownerTurns.length = 0;
+  check("plan with goal carries the named goal into the planning turn",
+    (await outcome(run("plan", "  add MCP read  "))) === "started" && ownerTurns.length === 1 &&
+      ownerTurns[0]!.text.includes("Goal: add MCP read") && ownerTurns[0]!.text.includes("Do NOT implement anything yet"), ownerTurns);
+
+  fresh();
+  check("fast without runtime_commands is refused before Jcode sees it",
+    (await outcome(run("fast", "on"))) === "failed-precondition: this Jcode bridge runs no runtime commands" && calls.length === 0, calls);
+  runtimeCommandsEnabled = true;
+  fresh();
+  const fastOn = await run("fast", "on");
+  check("fast on sends runtime_command fast and reports the active service tier",
+    JSON.stringify(fastOn) === JSON.stringify({ output: "Fast mode: priority" }) &&
+      same(calls, [["runtime_command", "session_1", "fast", ["on"]]]), { fastOn, calls });
+  fresh();
+  const fastUltra = await run("fast", "ultra");
+  const fastOff = await run("fast", "off");
+  const fastToggle = await run("fast");
+  check("fast supports ultra, off and bare toggle",
+    JSON.stringify(fastUltra) === JSON.stringify({ output: "Fast mode: ultrafast" }) &&
+      JSON.stringify(fastOff) === JSON.stringify({ output: "Fast mode: off" }) &&
+      JSON.stringify(fastToggle) === JSON.stringify({ output: "Fast mode: priority" }) &&
+      same(calls, [["runtime_command", "session_1", "fast", ["ultra"]], ["runtime_command", "session_1", "fast", ["off"]], ["runtime_command", "session_1", "fast", []]]),
+    calls);
+  fresh();
+  check("fast refuses invalid or global-default arguments before Jcode sees them",
+    (await outcome(run("fast", "default on"))) === "failed-precondition: fast takes on, ultra, off, priority, flex, auto, or status" && calls.length === 0, calls);
+  host.turnActive = true;
+  check("fast during a turn is refused before Jcode sees it",
+    (await outcome(run("fast", "status"))) === "failed-precondition: Jcode changes fast mode between turns; ask again when this turn ends" && calls.length === 0, calls);
+  host.turnActive = false;
+  fastReply = async () => ({ v: 1, ev: "error", code: "internal", message: "service tier 'ultrafast' is not supported" });
+  check("a provider refusal on fast is reported as failed-precondition",
+    (await outcome(run("fast", "ultra"))) === "failed-precondition: service tier 'ultrafast' is not supported");
+  runtimeCommandsEnabled = false;
 
   fresh();
   check("rewind N keeps the first N messages", (await outcome(run("rewind", " 3 "))) === "started" && JSON.stringify(calls) === JSON.stringify([["rewind", "session_1", 3]]), calls);
@@ -228,14 +295,47 @@ console.log("Jcode set-model");
   host.reconnecting = false;
 }
 
-console.log("Jcode set-model over the Harness API");
+console.log("Jcode options, agent mode and owner steer refusals");
+{
+  check("presence flags advertise neither options nor setOption", same(optionFlags(commands.options), { options: false, setOption: false }));
+  const optLane = new OptionLane({ runtime: { id: "rt-jcode-opts", startedAt: 1 } });
+  optLane.attach(commands.options);
+  const readOpt = await optLane.options({ deadlineMs: 20_000, receivedAt: performance.now() });
+  const writeOpt = await optLane.setOption("mode", "plan", { deadlineMs: 20_000, receivedAt: performance.now() });
+  check("options and set-option answer unimplemented truthfully with Jcode's reason",
+    !readOpt.ok && readOpt.code === "unimplemented" && readOpt.outcome === "not-executed" && readOpt.message.includes(JCODE_OPTIONS_UNSUPPORTED) &&
+    !writeOpt.ok && writeOpt.code === "unimplemented" && writeOpt.outcome === "not-executed" && writeOpt.message.includes(JCODE_OPTIONS_UNSUPPORTED),
+    { readOpt, writeOpt });
+
+  const steerLane = new SteerLane();
+  const attachment = steerLane.attach(commands.steer);
+  const steerAns = await attachment.steer(
+    { text: "also check tests", run: { threadId: "session_1", runId: "run_1" }, key: "steer-key-no-guard01", envelopeId: "env-steer-1" },
+    { deadlineMs: 25_000, receivedAt: performance.now() },
+  );
+  check("steer is not advertised in presence and answers unimplemented naming the missing expected-turn guard",
+    !attachment.served() && attachment.reach() === undefined && attachment.as() === undefined &&
+      !steerAns.ok && steerAns.code === "unimplemented" && steerAns.outcome === "not-executed" &&
+      steerAns.message.includes(JCODE_STEER_UNSUPPORTED) && calls.length === 0,
+    { served: attachment.served(), steerAns });
+}
+
+console.log("Jcode set-model and fast over the Harness API");
 {
   const dir = mkdtempSync(join("/tmp", "jcsm-"));
   const socketPath = join(dir, "api.sock");
   const logPath = join(dir, "fake.jsonl");
   const ambient = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COTAL|JCODE|FAKE_JCODE)_/.test(key)));
   const bridge = spawn(process.execPath, [fileURLToPath(new URL("./fake-jcode.mjs", import.meta.url)), "api-bridge", "--api-socket", socketPath], {
-    env: { ...ambient, FAKE_JCODE_LOG: logPath, FAKE_JCODE_DEFAULT_MODEL: "model-a", FAKE_JCODE_REFUSE_MODEL: "model-refused", FAKE_JCODE_REFUSE_EFFORT: "max" },
+    env: {
+      ...ambient,
+      FAKE_JCODE_LOG: logPath,
+      FAKE_JCODE_DEFAULT_MODEL: "model-a",
+      FAKE_JCODE_REFUSE_MODEL: "model-refused",
+      FAKE_JCODE_REFUSE_EFFORT: "max",
+      FAKE_JCODE_CAPABILITIES: "runtime_commands,mcp_ready",
+      FAKE_JCODE_REFUSE_FAST: "ultra",
+    },
     stdio: "ignore",
   });
   const release = teardownOnSignal(bridge, dir);
@@ -278,6 +378,11 @@ console.log("Jcode set-model over the Harness API");
       halfway.startsWith(`unknown: Jcode switched to model "model-d", then did not take variant "max": invalid_request: `), halfway);
     check("and the next turn runs on the switched model with the effort Jcode kept",
       same(await ranOn("turn after a refused effort"), { model: "model-d", effort: "low" }));
+
+    const fastOut = await live.dispatch({ target: "command", name: "fast", args: "on" });
+    const fastRefused = await outcome(live.dispatch({ target: "command", name: "fast", args: "ultra" }));
+    check("fast runs over the Harness API and surfaces provider refusals cleanly",
+      same(fastOut, { output: "Fast mode: priority" }) && fastRefused.startsWith("failed-precondition: service tier 'ultra'"), { fastOut, fastRefused });
   } catch (e) {
     check("the fake Harness answered the switch", false, (e as Error).message);
   } finally {

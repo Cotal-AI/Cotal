@@ -88,7 +88,7 @@ export async function describeEndpoint(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; signal?: AbortSignal } = {},
+  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; minEpoch?: number; signal?: AbortSignal } = {},
 ): Promise<{ answer: DescribeAnswer; responder: { instanceId: string; epoch: number } }> {
   opts.signal?.throwIfAborted();
   if (opts.classInstanceId !== undefined) {
@@ -153,6 +153,7 @@ export async function describeEndpoint(
           // select a replacement for their launching manager. The existing read-only retry
           // stays inside the original deadline and never retries a command here.
           if (opts.classInstanceId !== undefined && parsed.instanceId !== opts.classInstanceId) return;
+          if (opts.minEpoch !== undefined && parsed.epoch < opts.minEpoch) return;
           resolve({ body: reply as unknown as Record<string, unknown>, responder: { instanceId: parsed.instanceId, epoch: parsed.epoch } });
         },
       });
@@ -243,6 +244,8 @@ export async function invokeCommand(
     caller?: IssuedCaller;
     /** Stay on the class rail even if the broker refuses the publish. */
     noInstanceRepair?: boolean;
+    /** Ignore reply subjects from epochs strictly below this floor while waiting for the addressed incarnation. */
+    minEpoch?: number;
     /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
     fitArgs?: EpArgsFit;
   },
@@ -314,6 +317,7 @@ export async function invokeCommand(
   }, {
     deadlineMs: deadline - Date.now(),
     signal: opts.signal,
+    ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
     currentEpoch: opts.currentEpoch ?? describeBound,
     // What the currency hook returns decides how a stale-epoch refusal is worded and marked: the

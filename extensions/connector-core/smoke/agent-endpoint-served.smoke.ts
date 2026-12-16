@@ -12,7 +12,7 @@
  *
  * Run: pnpm smoke:agent-endpoint-served
  */
-import { EpEnvelopeError, type PresenceAgentEndpoint } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, EpEnvelopeError, type PresenceAgentEndpoint } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createCommandLane, servedCommands, type CommandDispatcher } from "../src/agent-commands.js";
 import { openAgentEndpoint } from "../src/agent-endpoint.js";
@@ -40,6 +40,41 @@ function dispatcher(o: { interrupt?: boolean; turn?: boolean; images?: boolean; 
 }
 
 const PI_LIKE = { interrupt: true, turn: true, images: true, usage: true, setModel: true };
+
+// Must run before creating a command lane: the first read compiles each contract for the whole process.
+{
+  const commands = Object.keys(AGENT_CONTRACTS).sort();
+  let turns = 0, longest = 0, elapsed = 0, registrations = 0, complete = false;
+  const ep = {
+    maxPayload: 1 << 20, runtimeId: "rt-cold-start", on() {}, off() {}, nextPromptsSeq: () => 0,
+    setPromptsPresence: async () => {}, setAgentEndpointPresence: async () => {},
+    setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {}, setSentPresence: async () => {},
+    servePrincipal({ handlers }: { handlers: { command: string; contract: unknown }[] }) {
+      const now = performance.now();
+      elapsed = now - start;
+      longest = Math.max(longest, now - last);
+      clearImmediate(next);
+      registrations++;
+      complete = same(handlers.map(h => h.command).sort(), commands) && handlers.every(h => h.contract === AGENT_CONTRACTS[h.command]);
+      return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} };
+    },
+  };
+  const beat = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+    turns++;
+    next = setImmediate(beat);
+  };
+  const start = performance.now();
+  let last = start, next = setImmediate(beat);
+  const endpoint = await openAgentEndpoint(ep as never, { warn: () => {} }).finally(() => clearImmediate(next));
+  await endpoint.close();
+  console.log(`cold endpoint: turns ${turns}, longest us ${Math.round(longest * 1000)}, total us ${Math.round(elapsed * 1000)}, commands ${commands.length}`);
+  // The longest slice stayed below 49% of setup in 12 runs. Allow 26 more percentage points for host variation.
+  check("unrelated callbacks progress throughout cold endpoint setup", turns >= 2 && longest < elapsed * 0.75);
+  check("the first serve registers every compiled command together", registrations === 1 && complete && commands.length > 0);
+}
 
 console.log("\nthe derivation");
 check("no dispatcher serves nothing", same(servedCommands(undefined), served(false, false, false, false)));

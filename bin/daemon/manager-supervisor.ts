@@ -2,7 +2,7 @@ import { processBirth } from "./lifetime.js";
 import type { ManagerHost, ManagerPeer, SupervisorAttestation } from "./manager-host.js";
 
 const ATTEMPT = /^[A-Za-z0-9-]{1,64}$/;
-const GENERATION_OPS = ["inspect", "hold-workflows", "hold-service", "prepare", "abort"];
+const GENERATION_OPS = ["inspect", "hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"];
 
 /** The external frame a hosted Manager unit accepts, rebuilt from only the fields it supports, or
  *  undefined for anything else: an unknown kind or op, a malformed attempt id, or a notice the unit
@@ -19,7 +19,7 @@ export function decodeExternalFrame(raw: Record<string, unknown>): Record<string
 /** Frames that change a hosted Manager's state. Only the supervisor the service manager attests may send them. */
 export function guardedFrame(frame: { kind?: unknown; op?: unknown }): boolean {
   if (frame.kind === "stop") return true;
-  return frame.kind === "machine-generation" && ["hold-workflows", "hold-service", "prepare", "abort"].includes(String(frame.op));
+  return frame.kind === "machine-generation" && ["hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"].includes(String(frame.op));
 }
 
 /** The daemon service and invocation a hosted Manager unit is launched under. Carried on its argv; verified by the unit. */

@@ -189,9 +189,9 @@ export async function interruptedSnapshotCopy(input: { installed: string; config
     const { root } = selectExecutionProgram(${JSON.stringify(input.installed)});
     Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), { value: Object.freeze({ logicalEntry: ${JSON.stringify(logical)}, loadedEntry: root + '/dist/cotal.js' }) });
     const { claimUpdateClosureAccess } = await import(root + '/node_modules/@cotal-ai/workspace/dist/index.js');
-    const { snapshotUpdateClosure } = await import(root + '/node_modules/@cotal-ai/cli/dist/lib/update-snapshot.js');
+    const { claimSnapshotLocks, snapshotUpdateClosure } = await import(root + '/node_modules/@cotal-ai/cli/dist/lib/update-snapshot.js');
     const release = claimUpdateClosureAccess();
-    try { snapshotUpdateClosure(); } finally { release(); }
+    try { snapshotUpdateClosure(claimSnapshotLocks()); } finally { release(); }
   `;
   const source = join(input.config, "seed", "interrupted-copy-fixture");
   mkdirSync(source, { mode: 0o700 });

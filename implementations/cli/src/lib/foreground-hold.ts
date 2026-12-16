@@ -25,6 +25,14 @@ export function foregroundHolder(root: string): number | undefined {
   return assertRecordIdentity(read.record).kind === "match" ? read.record.pid : undefined;
 }
 
+/** Whether this process is the recorded foreground holder of `root`'s stack, by pid and start token. */
+export function heldByThisProcess(root: string): boolean {
+  let raw: string;
+  try { raw = readFileSync(foregroundHoldPath(root), "utf8"); } catch { return false; }
+  const read = parseRecord(raw);
+  return read.kind === "record" && read.record.pid === process.pid && assertRecordIdentity(read.record).kind === "match";
+}
+
 /** Record this process as the foreground holder of `root`'s stack. A host that cannot pin a process
  *  start records nothing, so no later `up` refuses on a pid that may have been reused. */
 export function claimForegroundHold(root: string): void {

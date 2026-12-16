@@ -35,6 +35,11 @@ function shownParticipant(name: string, id: string): string {
   return ident.trim() ? ident : "(unnamed)";
 }
 
+function rosterDescription(value: unknown): string {
+  const description = typeof value === "string" ? value.trim() : "";
+  return description ? ` · description: ${presenceText(description)}` : "";
+}
+
 /** nats.js refuses a frame over the broker's `max_payload` before writing any of it. */
 function payloadRefused(error: unknown): boolean {
   for (let e: unknown = error; e instanceof Error; e = e.cause) {
@@ -548,7 +553,7 @@ export function cotalToolSpecs(
       name: "cotal_roster",
       title: "Cotal: who's present",
       description:
-        "List the agents currently present in your Cotal space, with their role, status, and current activity. A name that is only whitespace is shown as that participant's id.",
+        "List the agents in your Cotal space with their role, status, current activity and any description they publish. A name that is only whitespace is shown as that participant's id.",
       async run(agent) {
         if (!agent.connected) return ok(`Not connected to the mesh yet (${config.servers}).`);
         // #1229: rendering never refuses, but it must not present a last-known roster as a
@@ -588,7 +593,7 @@ export function cotalToolSpecs(
           const condition = (p.condition ? ` (${presenceText(p.condition.code)}${age.conditionSince === undefined ? "" : ` for ${formatAge(age.conditionSince)}`})` : "") + unchanged + active;
           const progress = p.status === "working" ? `working${condition} · progress unknown` : `${p.status}${condition}`;
           const activity = p.activity ? `: ${presenceText(p.activity)}${age.activitySince === undefined ? "" : ` (set ${formatAge(age.activitySince)} ago)`}` : "";
-          return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}`;
+          return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`;
         });
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
       },

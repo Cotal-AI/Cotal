@@ -14,6 +14,7 @@ import {
 } from "@cotal-ai/seat";
 import { preparePtyLaunch } from "./windows-launch.js";
 import { WindowsSeatStop } from "./windows-stop.js";
+import { LinuxSeatStop, type RecordedStopHandle } from "./linux-stop.js";
 import { spawnHeadless } from "./headless.js";
 
 /**
@@ -71,7 +72,7 @@ export class LegacyPtyRuntime implements Runtime {
 
     const dataSubs = new Set<(c: Buffer) => void>();
     const exitSubs = new Set<() => void>();
-    const windowsStop = process.platform === "win32" ? new WindowsSeatStop(() => proc.pid) : undefined;
+    const seatStop = process.platform === "win32" ? new WindowsSeatStop(() => proc.pid) : process.platform === "linux" ? new LinuxSeatStop(() => proc.pid) : undefined;
     let stopRequested = false;
     let stopProof: Promise<void> | undefined;
     let stopVerified = false;
@@ -115,7 +116,7 @@ export class LegacyPtyRuntime implements Runtime {
     const diagnostic = new ConnectorDiagnosticReader();
 
     proc.onData((d) => {
-      windowsStop?.capture();
+      seatStop?.capture();
       term.write(d); // mirror into the screen model for attach-time reconstruction
       diagnostic.push(d);
       const b = Buffer.from(d, "utf8");
@@ -124,7 +125,7 @@ export class LegacyPtyRuntime implements Runtime {
     });
     proc.onExit(({ exitCode, signal }) => {
       alive = false;
-      windowsStop?.onProcessExit();
+      seatStop?.onProcessExit();
       // `signal` is absent on an ordinary exit and 0 is a real exit code, so both are recorded as
       // present-or-absent rather than coalesced into one number.
       const last = diagnostic.read();
@@ -132,7 +133,7 @@ export class LegacyPtyRuntime implements Runtime {
       confirmGate?.disarm();
       for (const fn of rawExitSubs) fn();
       if (!stopRequested) {
-        windowsStop?.close();
+        seatStop?.close();
         for (const w of [...exitWaiters]) {
           exitWaiters.delete(w);
           w.resolve();
@@ -141,7 +142,7 @@ export class LegacyPtyRuntime implements Runtime {
       }
     });
 
-    const handle: AgentHandle = {
+    const handle: RecordedStopHandle = {
       name,
       kind: "pty",
       // Read when asked: node-pty's ConPTY backend creates the child after `spawn` returns and
@@ -151,22 +152,23 @@ export class LegacyPtyRuntime implements Runtime {
       },
       status: () => (alive || (stopRequested && !stopVerified) ? "running" : "exited"),
       exitInfo: () => exit,
+      unendedRecorded: () => (seatStop instanceof LinuxSeatStop ? seatStop.recordedStillRunning() : undefined),
       startupOutcome: () => confirmGate?.outcome ?? "pending",
       stop: (opts) => {
-        if (windowsStop) {
+        if (seatStop) {
           if (stopVerified || (!alive && !stopRequested)) {
-            windowsStop.close();
+            seatStop.close();
             return;
           }
           stopRequested = true;
-          const next = windowsStop.stop(opts?.graceful === false ? 0 : GRACE_MS, 9_000, rawExit);
+          const next = seatStop.stop(opts?.graceful === false ? 0 : GRACE_MS, 9_000, rawExit);
           if (stopProof !== next) {
             stopProof = next;
             void next.then(
               () => {
                 if (stopVerified) return;
                 stopVerified = true;
-                windowsStop.close();
+                seatStop.close();
                 for (const w of [...exitWaiters]) {
                   exitWaiters.delete(w);
                   w.resolve();
@@ -196,7 +198,7 @@ export class LegacyPtyRuntime implements Runtime {
         setTimeout(() => alive && proc.kill("SIGKILL"), GRACE_MS);
       },
       waitForExit: () => {
-        if (!windowsStop) return rawExit();
+        if (!seatStop) return rawExit();
         if (stopVerified || (!alive && !stopRequested)) return Promise.resolve();
         if (stopProof) return stopProof;
         return new Promise<void>((resolve, reject) => {

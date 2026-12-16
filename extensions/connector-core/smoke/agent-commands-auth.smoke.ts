@@ -103,6 +103,7 @@ interface Who { name: string; owner: string; actor: string; kind: "interactive" 
 const who = (owner: string, actor: string, kind: Who["kind"]): Who =>
   ({ name: `${owner === A ? "alice" : "bob"}.${actor}`, owner, actor, kind, uid: mintLifecycleUid() });
 const W = {
+  coldStop: who(A, "coldstop", "managed-agent"),
   withDispatcher: who(A, "coder", "managed-agent"),
   noDispatcher: who(A, "plain", "managed-agent"),
   byHand: who(A, "lane", "managed-agent"),
@@ -275,6 +276,28 @@ try {
     permissionsFor: mintFor,
     log: (l) => { if (/denied|drop|fail/i.test(l)) console.log("  [callout]", l); },
   });
+
+  // Stop at the last possible point in the first cold open. The connection is still live,
+  // but stop has already taken its snapshot of the serves it will close.
+  {
+    const ep = await userEndpoint(W.coldStop);
+    const register = ep.servePrincipal.bind(ep);
+    let stopping: Promise<void> | undefined, cleanup: Promise<void> | undefined;
+    let attempts = 0, registrations = 0;
+    ep.servePrincipal = (spec) => {
+      attempts++;
+      stopping = ep.stop();
+      const late = register(spec);
+      registrations++;
+      cleanup = late.stop();
+      return late;
+    };
+    const result = await settled(openAgentEndpoint(ep, { warn: () => {} }));
+    await Promise.all([stopping, cleanup]);
+    if (result.ok) await result.value.close();
+    check("a stop that starts during cold setup registers nothing", attempts === 1 && registrations === 0 && !result.ok,
+      { attempts, registrations });
+  }
 
   const webEp = await userEndpoint(W.ownerSession, { watchPresence: true });
   const coder2Ep = await userEndpoint(W.sibling);

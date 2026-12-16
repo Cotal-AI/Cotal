@@ -105,7 +105,7 @@ try {
     authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed },
     dataAccount, space, token: { key: issuer.localKeySet(), issuer: ISS },
     authorizeActor: plane.authorizeConnect,
-    permissionsFor: calloutPermissions(ledgerAclResolver(dir)),
+    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links)),
     log: quiet,
   };
   let threw = "";

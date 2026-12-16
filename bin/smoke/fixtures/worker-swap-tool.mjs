@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 const [configFile, tool, ...rest] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(configFile, "utf8"));
 const args = rest.filter(arg => arg !== "--user" && arg !== "--no-ask-password");

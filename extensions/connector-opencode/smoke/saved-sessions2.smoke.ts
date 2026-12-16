@@ -7,7 +7,7 @@
  * running, a session recorded for exactly the launch directory is listed under a fixed title at the
  * digest of its export, and another directory's session is not. The store is stable across reads.
  * The capture returns those exact bytes and refuses another store. A launch carrying them stages
- * them, and a raw session id is refused. A second, standalone server forks the snapshot into its own
+ * them, and a raw ID needs an authorized capture. A second, standalone server forks the snapshot into its own
  * store, and the fork holds the source's history while the source is unchanged. After the source
  * takes another turn, a capture at its old revision is refused. A state file that names another
  * address or is readable by others is refused. After the service stops, the listing is unsupported.
@@ -26,7 +26,7 @@ import type { LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { approvedForkLaunch, forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
-import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "../src/saved-sessions2.js";
+import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "../src/saved-sessions2.js";
 import { opencodeConnector } from "../src/extension.js";
 
 if (process.platform !== "linux") skipSuite("OpenCode saved sessions are offered on Linux only");
@@ -116,7 +116,13 @@ try {
   check("a launch carrying the snapshot stages its exact bytes", staged?.revision === row?.revision && sha(staged?.text ?? "") === row?.revision);
   let raw = "accepted";
   try { approvedForkLaunch({ space: "s", name: "raw", cwd, workspaceRoot: root, lifecycleUid: "lc1", resume: row!.id } as LaunchOpts); } catch (e) { raw = (e as Error).message; }
-  check("a raw session id is refused", raw.includes("does not match this launch"), raw);
+  check("a raw session id without a capture is refused", raw.includes("does not match this launch"), raw);
+  const resumeSource = await captureOpenCodeResume({ cwd, id: row!.id });
+  const resumed = approvedForkLaunch({ ...launch, resumeFromHandle: undefined, resumeSource });
+  check("a named local session stages the same fork export as the saved-session picker",
+    resumed?.revision === staged?.revision && resumed?.text === staged?.text);
+  check("a named local session cannot be read from another launch folder",
+    await captureOpenCodeResume({ cwd: root, id: row!.id }).then(() => false, () => true));
 
   // The destination: a standalone server with its own store, as a new seat runs.
   const password = "destination-smoke-password";

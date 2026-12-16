@@ -126,10 +126,12 @@ function createSupervisorDriver(o: {
 async function probeCodexAccount(driver: AppServerDriver, log: (msg: string) => void): Promise<void> {
   try {
     const acct = await driver.readAccount();
-    if (acct.requiresOpenaiAuth !== false && !acct.account && !process.env.OPENAI_API_KEY) {
+    // Codex's app-server reads no API key from the environment; only a saved login counts.
+    if (acct.requiresOpenaiAuth !== false && !acct.account) {
       throw new Error(
-        "codex reports no credentials (account/read: none) and OPENAI_API_KEY is not set — " +
-        "run `codex login` (file-backed store) or provide OPENAI_API_KEY; refusing to join the mesh unauthenticated",
+        "codex reports no credentials (account/read: none) — run `codex login` (file-backed store), " +
+        "or save an API key with `printenv OPENAI_API_KEY | codex login --with-api-key`; " +
+        "refusing to join the mesh unauthenticated",
       );
     }
   } catch (e) {

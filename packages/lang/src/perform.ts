@@ -255,6 +255,19 @@ export async function enterStep(
       await host.journal.settle(key, { status: "cancelled" }, host.options.handler.now());
       throw new Cancelled(frame.signal.reason ?? "cancelled");
     }
+    const stopAfterBegin = host.options.shouldStop?.();
+    if (stopAfterBegin !== undefined) {
+      try {
+        await host.journal.settle(
+          key,
+          { status: "refused", error: { code: "L5025", kind: "refused", message: stopAfterBegin } },
+          host.options.handler.now(),
+        );
+      } catch (err) {
+        if (!(err instanceof JournalAppendRejected)) throw err;
+      }
+      throw new RunReleased(stopAfterBegin);
+    }
   }
 
   const ctx: EffectContext = {
@@ -353,6 +366,20 @@ export async function settleDispatchThrown(host: EffectHost, key: StepKey, frame
   // settled `failed`, and a run started before the durable-action surface landed could never
   // heal). The entry settles `refused` under the handler's own code, and the run halts with
   // the uncatchable L5025: a capable host's resume finds the refusal and performs the step.
+  if (e instanceof RunReleased) {
+    if (!e.pending) {
+      try {
+        await host.journal.settle(
+          key,
+          { status: "refused", error: { code: "L5025", kind: "refused", message: e.message } },
+          endedAt,
+        );
+      } catch (err) {
+        if (!(err instanceof JournalAppendRejected)) throw err;
+      }
+    }
+    throw e;
+  }
   if (e instanceof EffectRefused) {
     await host.journal.settle(
       key,

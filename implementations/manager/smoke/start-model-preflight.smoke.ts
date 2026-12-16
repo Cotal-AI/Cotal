@@ -349,7 +349,7 @@ registry.register(recNoResumeCon);
     check("hermes: buildLaunch({resume}) builds the fork launch", spec?.env?.COTAL_HERMES_RESUME === "sess-1", err ?? spec?.env?.COTAL_HERMES_RESUME);
     check("hermes: fork record path rides the spec and the env", !!spec?.resumeRecordPath && spec.env?.COTAL_HERMES_RESUME_RECORD === spec.resumeRecordPath, spec?.resumeRecordPath);
   }
-  // opencode THROWS on resume and produces NO command (fail loud, never spawn fresh silently).
+  // OpenCode refuses an uncaptured resume ID and produces no command.
   const unsupportedResume = [opencodeConnector];
   for (const con of unsupportedResume) {
     let threw = false;
@@ -377,7 +377,7 @@ registry.register(recNoResumeCon);
 // mint, no buildLaunch) — mirrors the harness preflight; the buildLaunch throw stays the backstop.
 {
   check("claude supportsResume === true", claudeConnector.supportsResume === true);
-  check("opencode supportsResume falsy", !opencodeConnector.supportsResume, opencodeConnector.supportsResume);
+  check("opencode supports an owner-managed resume on Linux", Boolean(opencodeConnector.supportsResume) === (process.platform === "linux"), opencodeConnector.supportsResume);
   check("hermes supportsResume === true", hermesConnector.supportsResume === true, hermesConnector.supportsResume);
 
   // REJECT: smoke-norsm passes the node PATH check but declares no resume support.

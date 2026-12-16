@@ -10,7 +10,7 @@ export interface PiRpcResponse {
   type?: unknown;
   success?: unknown;
   error?: unknown;
-  data?: { models?: unknown; commands?: unknown; levels?: unknown };
+  data?: { models?: unknown; commands?: unknown };
 }
 
 export interface PiRpcAsk {

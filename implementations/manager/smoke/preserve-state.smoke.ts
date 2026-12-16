@@ -150,6 +150,27 @@ const inventoryOf = (...agents: ManagerResumeAgent[]): ManagerResumeInventory =>
   createdAt: new Date().toISOString(),
   agents,
 });
+/** A launch config file the seat's entry names, with the digest of the bytes it holds, so the checkpoint and the inventory record the same revision. */
+const launchConfigOf = (folder: string): { configPath: string; configSha256: string } => {
+  const configPath = join(folder, "seat-launch-config.md");
+  writeFileSync(configPath, "seat launch config\n");
+  return { configPath, configSha256: digest(configPath) };
+};
+/** The inventory a resume reads for one retained seat, complete enough for the shared parser. */
+const retainedSeatInventory = (space: string, cwd: string, lifecycleUid: string, config: { configPath: string; configSha256: string }): ManagerResumeInventory => ({
+  version: "cotal-manager-resume/v2",
+  space,
+  createdAt: new Date().toISOString(),
+  agents: [{
+    space,
+    name: "seat",
+    identity: { mode: "open", id: "seat_one", lifecycleUid },
+    launch: { connector: "preserve-connector", runtime: "fake", cwd, source: { kind: "persona", ref: "worker", ...config }, allowSubscribe: [], events: false },
+    dependencies: [],
+    spawner: "local.manager",
+    startedAt: new Date().toISOString(),
+  }],
+});
 
 function managerWith(
   runtimeSpawn: (name: string, spec: LaunchSpec, cwd: string) => AgentHandle,
@@ -2304,12 +2325,14 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
         !sealedRestore.session.pointer!.restore!.path.startsWith("/"),
       [sealedRestore.session.pointer?.restore, sealedRestore.session.store[0]?.restore],
     );
+    // The status is a member of the repository shape only; a seat whose folder is no repository records none.
+    const recordedStatus = "status" in sealedRestore.repository ? sealedRestore.repository.status : undefined;
     // The status travels under the SAME selection rule the untracked set was produced under, or
     // every restore of a seat whose cwd is a mesh root would refuse on the control directory.
     check(
       "the recorded status excludes the control directory the capture excludes",
-      sealedRestore.repository.status === "MM tracked.txt\n?? untracked.txt\n",
-      JSON.stringify(sealedRestore.repository.status),
+      recordedStatus === "MM tracked.txt\n?? untracked.txt\n",
+      JSON.stringify(recordedStatus),
     );
 
     const restoreAt = (attempt: string, seatName = "seat") => {
@@ -2325,7 +2348,7 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
     const restoredStatus = execFileSync("git", ["status", "--porcelain"], { cwd: seatCwd, encoding: "utf8" });
     check(
       "the restored tree reproduces the source's staging state, not just its file contents",
-      restoredStatus === sealedRestore.repository.status, JSON.stringify(restoredStatus),
+      restoredStatus === recordedStatus, JSON.stringify(restoredStatus),
     );
     check(
       "the staged content is restored to the index, not only to the worktree",
@@ -2494,15 +2517,14 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
       writeFileSync(join(parent, ".gitignore"), "/nested/\n");
       execFileSync("git", ["add", ".gitignore"], { cwd: parent });
       execFileSync("git", ["-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "-qm", "base"], { cwd: parent });
+      const config = launchConfigOf(destRoot);
       captureSeatCheckpoint(directory, { name: "seat" }, {
         cwd: parent, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
-        workspaceRoot: workspace, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+        workspaceRoot: workspace, profile: { configSha256: config.configSha256 }, connector: undefined,
       });
       let message = "";
       try {
-        admitAndRestoreSeatCheckpoints(workspace, "restore-space", "nested-cut", {}, {
-          agents: [{ name: "seat", identity: { lifecycleUid: uid }, launch: { cwd: parent } }],
-        });
+        admitAndRestoreSeatCheckpoints(workspace, "restore-space", "nested-cut", {}, retainedSeatInventory("restore-space", parent, uid, config));
       } catch (error) { message = (error as Error).message; }
       check("a seat whose cwd contains the active workspace names its nested control directory",
         message.includes(`holds a control directory at ${join(canonicalRoot(workspace), ".cotal")}`), message);
@@ -2522,15 +2544,14 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
       mkdirSync(mismatchCwd, { recursive: true });
       writeFileSync(join(mismatchCwd, "LIVE.txt"), "the live tree\n");
       const other = mintLifecycleUid();
+      const config = launchConfigOf(mismatchRoot);
       captureSeatCheckpoint(join(seatCheckpointDir(mismatchRoot, "uid-1"), "seat"), { name: "seat" }, {
         cwd, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
-        workspaceRoot: mismatchRoot, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+        workspaceRoot: mismatchRoot, profile: { configSha256: config.configSha256 }, connector: undefined,
       });
       check("a checkpoint naming another incarnation than the inventory refuses the resume", (() => {
         try {
-          admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-1", {}, {
-            agents: [{ name: "seat", identity: { lifecycleUid: other }, launch: { cwd: mismatchCwd } }],
-          });
+          admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-1", {}, retainedSeatInventory("restore-space", mismatchCwd, other, config));
           return false;
         } catch (e) { return /checkpoint records lifecycle .*the retained inventory says/.test((e as Error).message); }
       })());
@@ -2545,14 +2566,12 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
       // rather than a helper that always throws.
       captureSeatCheckpoint(join(seatCheckpointDir(mismatchRoot, "uid-2"), "seat"), { name: "seat" }, {
         cwd, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
-        workspaceRoot: mismatchRoot, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+        workspaceRoot: mismatchRoot, profile: { configSha256: config.configSha256 }, connector: undefined,
       });
-      admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-2", {}, {
-        agents: [{ name: "seat", identity: { lifecycleUid: uid }, launch: { cwd: mismatchCwd } }],
-      });
+      admitAndRestoreSeatCheckpoints(mismatchRoot, "restore-space", "uid-2", {}, retainedSeatInventory("restore-space", mismatchCwd, uid, config));
       check(
         "a matching incarnation restores the tree and claims the successor generation",
-        execFileSync("git", ["status", "--porcelain"], { cwd: mismatchCwd, encoding: "utf8" }) === sealedRestore.repository.status &&
+        execFileSync("git", ["status", "--porcelain"], { cwd: mismatchCwd, encoding: "utf8" }) === recordedStatus &&
           loadSeatWriterGeneration(mismatchRoot, "restore-space", "seat")?.generation === 1,
       );
       rmSync(mismatchRoot, { recursive: true, force: true });

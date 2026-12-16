@@ -99,8 +99,18 @@ export interface RunHostDrive {
   /** The internal recovery hint is not part of the public outcome in a cancellation receipt. */
   readonly done: Promise<RunHostOutcome & { readonly brokerInterrupted?: true }>;
   release(reason: string): void;
+  /** Handover release invoked only by release-custody: checks attemptId against the armed attempt, stops post-release pause consumption, and keeps status running for the successor. */
+  releaseForHandover?(reason: string, attemptId: string): boolean;
+  /** Attempt id currently armed on this drive's handover gate, or undefined when unarmed. */
+  handoverArmedAttempt?(): string | undefined;
   /** Cooperatively cancel the root and in-flight effect contexts after the host establishes authority. */
   cancel(reason: string): void;
+  /** True while any unjournaled effect or pre-park write is in flight on this drive. */
+  effectInFlight?(): boolean;
+  /** Synchronously park or unpark new effects at dispatch entry without interrupting in-flight ones. */
+  gateEffects?(gated: boolean, attemptId?: string): void;
+  /** Subscribe to the transition to zero in-flight effects; returns an unsubscribe callback. */
+  onEffectsIdle?(fn: () => void): () => void;
 }
 
 /** The READ half of an answer: which pause, addressed by its step. */

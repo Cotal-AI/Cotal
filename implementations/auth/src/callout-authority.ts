@@ -21,6 +21,7 @@ import { authorizeConnectCredential, authorizeNativeCredential, type ConnectRead
 import type { ConnectLimiter } from "./connect-limit.js";
 import type { UserTokenIssuer } from "./issuer.js";
 import { ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
+import { registryLinkReader, type LinkReader } from "./agent-link-reader.js";
 import { observeGate, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { recordSessionConnection } from "./session-connections.js";
 import { makeNativeIssuanceRecorder, type NativeIssuanceRecorder } from "./native-issuance.js";
@@ -84,6 +85,9 @@ export function managerGateReads(deps: {
 /** The callout's hooks, as `startAuthCallout` and `calloutPermissions` take them. */
 export interface CalloutAuthority {
   authorizeConnect: (t: ValidatedUserToken) => Promise<void>;
+  /** The permanent agent link reader the callout, the connect arm and the mint read on every
+   *  linked bearer and linked grant. */
+  links: LinkReader;
   resolvePluginChannelState: (space: string) => Promise<{ enabled: boolean }>;
   /** The callout's required native-key issuance recorder (SPEC 13.1 `natkey.`): create-only, then
    *  the same connect authority re-read before the minted JWT may leave. */
@@ -140,13 +144,13 @@ export function pluginChannelStateResolver(recordsJsm: JetStreamManager, space: 
 }
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
-  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps;
-  const fileArm = ledgerAuthorizeConnect(dir);
+  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry);
+  const fileArm = ledgerAuthorizeConnect(dir, links);
   // A chat principal (its alias is in the chat row space) is checked by the chat arm: its active
   // row, its parent pin and its holder index. Every other principal by the grant-file arm.
   const connectArm = async (t: ValidatedUserToken): Promise<void> => {
     if (chat.isChatPrincipal(t.owner, t.act.actor)) await chat.authorizeConnect(t);
-    else fileArm(t);
+    else await fileArm(t);
   };
   // The callout's issuance evidence: create-only natkey row, then the connect authority re-read
   // in the same stream before the minted JWT may leave. For a chat session this re-read is the
@@ -167,7 +171,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     }
   });
   return {
-    resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
+    links, resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
     resolveEndpointCaller: async (t) => {
       refuse();
       // A chat session is not an actor grant, so no caller policy can name it: it is minted no
@@ -308,7 +312,7 @@ export function serveCallout(nc: CalloutConnection, args: {
   connectLimiter?: ConnectLimiter;
 }): { done: Promise<void>; drain(): Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
-  const resolveLedgerAcl = ledgerAclResolver(dir);
+  const resolveLedgerAcl = ledgerAclResolver(dir, hooks.links);
   const resolveAcl = chatAwareAclResolver(dir, resolveLedgerAcl);
   const resolveRoutedAcl = chatAwareAclResolver(dir, (token) => resolveLedgerAcl(token, true));
   return startAuthCallout(nc, {
@@ -319,13 +323,14 @@ export function serveCallout(nc: CalloutConnection, args: {
     space,
     token: { key: issuer.localKeySet(), issuer: issuer.issuer },
     authorizeActor: hooks.authorizeConnect,
+    links: hooks.links,
     recordIssuance: hooks.recordIssuance,
     ...(args.beforeRelease ? { beforeRelease: args.beforeRelease } : {}),
     // A chat principal resolves from its closed row (the agent leaf, no role); every other
     // principal from the grant ledger.
     permissionsFor: calloutPermissions(
-      (token, enabled) => {
-        const acl = (enabled ? resolveRoutedAcl : resolveAcl)(token);
+      async (token, enabled) => {
+        const acl = await (enabled ? resolveRoutedAcl : resolveAcl)(token);
         if (enabled && acl.kind === undefined)
           assertChatListsContained(readChatParentRow(dir, token.owner), { read: acl.allowSubscribe ?? [], post: acl.allowPublish ?? [] }, true);
         return args.eventPayloadsWithheld === true ? { ...acl, eventPayloads: false } : acl;

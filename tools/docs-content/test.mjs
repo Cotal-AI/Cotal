@@ -203,3 +203,14 @@ test('keeps Mermaid source complete in Markdown exports', async t => {
   const doc = await readDocument(await fixture(t, chart));
   assert(doc.markdown.includes(chart));
 });
+
+test('exports Video components as plain Markdown links and rejects invalid props', async t => {
+  const doc = await readDocument(await fixture(t, '<Video src="../assets/demo.mp4" poster="../assets/demo.webp" title="Console walkthrough" caption="Browse roster and tabs." />'));
+  assert(doc.markdown.includes('[Video: Console walkthrough](../assets/demo.mp4)'));
+  assert(doc.markdown.includes('*Browse roster and tabs.*'));
+  assert.doesNotMatch(doc.markdown, /<\/?Video\b/);
+  await assert.rejects(readDocument(await fixture(t, '<Video src="" title="Empty" />')), /static src/);
+  await assert.rejects(readDocument(await fixture(t, '<Video src="../assets/demo.mp4" title="" />')), /static title/);
+  await assert.rejects(readDocument(await fixture(t, '<Video src="../assets/demo.mp4" poster="" title="Bad poster" />')), /static poster/);
+  await assert.rejects(readDocument(await fixture(t, '<Video src="../assets/demo.mp4" title="Child">No</Video>')), /children/);
+});

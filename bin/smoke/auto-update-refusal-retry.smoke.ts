@@ -22,9 +22,7 @@ const savedXdg = process.env.XDG_CONFIG_HOME;
 const savedHome = process.env.HOME;
 const savedCotalHome = process.env.COTAL_HOME;
 
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("COTAL_")) delete process.env[key];
-}
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 Object.assign(process.env, smokeTelemetryOff);
 process.env.NO_COLOR = "1";
 process.env.COTAL_SKIP_CONNECTOR_SEED = "1";

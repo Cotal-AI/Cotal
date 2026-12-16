@@ -39,6 +39,7 @@ import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugi
 import { authDir, meshFile, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { authServiceKeysKey, createCalloutAuth, calloutPermissions, cotalAuthProvider, deriveOwnerToken, ensureCalloutAuth, saveServiceKeys, startAuthCallout, USER_TOKEN_VER } from "../dist/index.js";
 import { findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeConnect, newActorToken } from "../dist/ledger.js";
+import { NO_AGENT_LINKS } from "../dist/agent-link-reader.js";
 import { pluginChannelStateResolver } from "../dist/callout-authority.js";
 import { managedAgentAuthority } from "../dist/service-managed-agents.js";
 import { handleExchange, LOOPBACK_POLICY } from "../dist/service-exchange-routes.js";
@@ -502,10 +503,10 @@ try {
     space,
     token: { key: publicKey as never, issuer: ISS },
     recordIssuance: async () => {},
-    authorizeActor: (t) => { if (!t.act.view) ledgerAuthorizeConnect(dir)(t); },
+    authorizeActor: async (t) => { if (!t.act.view) await ledgerAuthorizeConnect(dir, NO_AGENT_LINKS)(t); },
     permissionsFor: calloutPermissions((t, enabled) => t.act.view
       ? { allowSubscribe: ["general"], allowPublish: [], lifecycleUid: smokeUid, scope: ["admin"] }
-      : ledgerAclResolver(dir)(t, enabled), undefined, undefined, undefined, undefined, undefined, resolveRouting),
+      : ledgerAclResolver(dir, NO_AGENT_LINKS)(t, enabled), undefined, undefined, undefined, undefined, undefined, resolveRouting),
     log: (l) => {
       if (routed && l.includes("outcome=denied")) calloutDenials.push(l);
       if (/denied|drop|fail/i.test(l)) console.log("  [callout]", l);

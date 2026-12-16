@@ -37,7 +37,7 @@
 
 import type { MessagePort } from "node:worker_threads";
 import type { EffectContext, EffectHandler } from "../effects.js";
-import { Cancelled, EffectError, EffectRefused } from "../effects.js";
+import { Cancelled, EffectError, EffectRefused, RunReleased } from "../effects.js";
 import type { EntryState, JournalEntry, JournalStore } from "../journal.js";
 import { EffectResultTooLarge, JournalAppendRejected } from "../journal.js";
 import type { StepKey } from "../keys.js";
@@ -77,6 +77,10 @@ type WireError = { readonly name: string; readonly message: string } & (
   // Flattened to a plain Error it would settle `failed` for a branch that lost a race, which is the
   // journal recording a failure the program never had.
   | { readonly class: "cancelled"; readonly reason: string }
+  // A host release raised from the effect host (dispatch gate or post-release pause guard):
+  // graded on class by perform.ts, which settles unattempted entries `refused` and leaves armed
+  // pending entries untouched instead of settling `failed` with L5012.
+  | { readonly class: "released"; readonly reason: string; readonly pending: boolean; readonly handover: boolean }
   // The durability failures: graded on class by perform.ts, which lets them leave uncatchable with
   // nothing settled. Flattened to a plain Error, a host handler rethrowing its refused `ctx.bind`
   // would settle the step `failed`, recording an outcome for an append the store refused.
@@ -128,6 +132,7 @@ function flatten(e: unknown): WireError {
   // A cancellation is graded on class the same way (perform.ts settles it `cancelled`), and a
   // handler that observes its signal throws one from the host side of this port (#532).
   if (e instanceof Cancelled) return { class: "cancelled", name: e.name, message: e.message, reason: e.reason };
+  if (e instanceof RunReleased) return { class: "released", name: e.name, message: e.message, reason: e.reason, pending: e.pending, handover: e.handover };
   // Ahead of `JournalAppendRejected`, which it extends.
   if (e instanceof EffectResultTooLarge) {
     return { class: "too-large", name: e.name, message: e.message, stepKey: e.stepKey, bytes: e.bytes, bound: e.bound };
@@ -162,6 +167,8 @@ function rehydrate(w: WireError): Error {
       return new EffectRefused(w.code, w.message);
     case "cancelled":
       return new Cancelled(w.reason);
+    case "released":
+      return new RunReleased(w.reason, w.pending, w.handover);
     case "too-large":
       return new EffectResultTooLarge(w.stepKey, w.bytes, w.bound);
     case "rejected": {
@@ -175,6 +182,10 @@ function rehydrate(w: WireError): Error {
       if (w.code !== undefined) (e as Error & { code?: string }).code = w.code;
       if (w.indeterminate === true) (e as Error & { indeterminate?: boolean }).indeterminate = true;
       return e;
+    }
+    default: {
+      const fallback = w as { message?: unknown };
+      return new Error(typeof fallback?.message === "string" ? fallback.message : "unknown worker error");
     }
   }
 }

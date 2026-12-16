@@ -114,7 +114,7 @@ try {
   startAuthCallout(calloutNc as never, {
     xkeySeed: callout.xkey.seed, authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed }, dataAccount, space,
     token: { key: issuer.localKeySet(), issuer: ISS }, authorizeActor: plane.authorizeConnect, recordIssuance: plane.recordIssuance,
-    permissionsFor: calloutPermissions(ledgerAclResolver(dir)), log: quiet,
+    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links)), log: quiet,
   });
   await calloutNc.flush();
 

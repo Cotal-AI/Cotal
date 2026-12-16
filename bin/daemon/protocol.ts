@@ -22,9 +22,11 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status"] as const;
+const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
+/** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
+export const DAEMON_ACK_WINDOW_MS = 5_000;
 type DaemonOp = (typeof DAEMON_OPS)[number];
 
 /** The prefix of a hosted Manager's `reason` when its connector setup failed. Repair matches it. */
@@ -64,6 +66,19 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "service-connect": { required: ["space"], optional: [] },
   "service-disconnect": { required: ["space"], optional: [] },
   "service-status": { required: ["space"], optional: [] },
+  "daemon-handoff": { required: [], optional: [] },
+  ack: { required: ["of"], optional: [] },
+};
+
+/** Whether each op may ask to acknowledge its final result. Every op is named, so a new op is a choice its writer makes. */
+const TAKES_ACK: Record<DaemonOp, boolean> = {
+  "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "update-settings": true, "update-check": true, name: true,
+  "daemon-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
+  "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
+  "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
+  "managers-abort-restart": true, "connectors-repair": true, "login-start": true, "login-cancel": false, logout: true,
+  "connect-check": false, register: true, "register-again": true, "service-connect": true, "service-disconnect": true,
+  "service-status": false, "daemon-handoff": false, ack: false,
 };
 
 export type LogoutChange =
@@ -116,7 +131,10 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register-again"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-connect"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-disconnect"; readonly space: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-status"; readonly space: string };
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-status"; readonly space: string }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-handoff" }
+  /** `of` names the request on this connection whose final result was read. */
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "ack"; readonly of: string };
 
 type ProtocolErrorCode =
   | "BAD_JSON" | "NOT_OBJECT" | "BAD_VERSION" | "UNKNOWN_FIELD" | "BAD_ID" | "UNKNOWN_OP" | "LINE_TOO_LONG"
@@ -138,10 +156,22 @@ export interface DaemonUpdateStatus {
   readonly fallback?: { readonly version: string; readonly to?: string; readonly reason: string; readonly at: string };
 }
 
+/** Closed host-side activation state words emitted by the daemon. Bridge-only `"not-confirmed"` never appears on daemon frames. */
+export type DaemonGenerationState = "preparing" | "switching" | "retry-pending" | "attempt-failed" | "worker-restarting";
+
+export interface DaemonGenerationMeta {
+  readonly state?: DaemonGenerationState;
+  readonly agentsWaiting?: true;
+}
+
 export interface DaemonStatus {
   readonly logoutCleanupProgress?: true;
   readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
+  /** This daemon serves the acknowledgement of a final result. */
+  readonly acknowledgement?: 1;
+  /** Requests that asked for an acknowledgement: still awaiting one, and ended without one. Counts only. */
+  readonly handoff?: { readonly unsettled: number; readonly unacknowledged: number };
   readonly runtimeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager/vitals").ComputerVitals;
   readonly vitalsError?: string;
@@ -154,7 +184,13 @@ export interface DaemonStatus {
   readonly update?: DaemonUpdateStatus;
   readonly account?: AccountComputerStatus;
   readonly reconnectNotSaved?: readonly string[];
-  readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string };
+  readonly generation?: {
+    readonly installed: string;
+    readonly running: string;
+    readonly waiting: string;
+    readonly state?: DaemonGenerationState;
+    readonly agentsWaiting?: true;
+  };
   readonly managers?: readonly HostedManager[];
   readonly agents?: readonly HostedAgents[];
   /** The local control listener is bound and verified. It does NOT mean connected to a mesh or Cloud. */
@@ -301,8 +337,10 @@ export interface DaemonSpaces {
 }
 
 type Envelope = { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string | null };
+/** The reply to `service-hold-admission`: the status snapshot plus the hold's token, which only the holder ever receives. */
+export type ServiceHoldResult = DaemonStatus & { readonly holdToken: string };
 export type DaemonResponse =
-  | (Envelope & { readonly ok: true; readonly result: AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | LogoutResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
+  | (Envelope & { readonly ok: true; readonly result: AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown> } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
@@ -310,7 +348,7 @@ export type DaemonResponse =
   | (Envelope & { readonly ok: true; readonly event: "logout-cleanup" })
   | (Envelope & { readonly ok: true; readonly event: "status"; readonly result: DaemonStatus });
 
-const ENVELOPE_KEYS = new Set(["v", "id", "op"]);
+const ENVELOPE_KEYS = new Set(["v", "id", "op", "ack"]);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 /** An attempt id is daemon-minted: 22 characters of base64url. */
 const ATTEMPT_PATTERN = /^[A-Za-z0-9_-]{22}$/;
@@ -323,7 +361,9 @@ export function isDaemonSpaceName(space: unknown): space is string {
   return typeof space === "string" && SPACE_PATTERN.test(space);
 }
 
-type ParsedRequest = { readonly ok: true; readonly request: DaemonRequest } | { readonly ok: false; readonly id: string | null; readonly code: ProtocolErrorCode; readonly message: string };
+/** A parsed request, with `ack` when the requester asked to acknowledge its final result. */
+export type ParsedDaemonRequest = DaemonRequest & { readonly ack?: true };
+type ParsedRequest = { readonly ok: true; readonly request: ParsedDaemonRequest } | { readonly ok: false; readonly id: string | null; readonly code: ProtocolErrorCode; readonly message: string };
 
 const bad = (id: string | null, message: string): ParsedRequest => ({ ok: false, id, code: "BAD_FIELD", message });
 
@@ -347,6 +387,22 @@ export function parseRequest(line: string): ParsedRequest {
   if (obj.v !== DAEMON_PROTOCOL_VERSION) return { ok: false, id, code: "BAD_VERSION", message: `unsupported protocol version ${JSON.stringify(obj.v)}; this daemon speaks ${DAEMON_PROTOCOL_VERSION}` };
   if (id === null) return { ok: false, id: null, code: "BAD_ID", message: "request id must be 1-64 characters of [A-Za-z0-9_-]" };
   if (!op) return { ok: false, id, code: "UNKNOWN_OP", message: `unknown op ${JSON.stringify(obj.op)}` };
+  const ackRefusal = ackFieldRefusal(obj, op);
+  if (ackRefusal) return bad(id, ackRefusal);
+  const parsed = parseOp(obj, op, id);
+  return parsed.ok && obj.ack === true ? { ok: true, request: { ...parsed.request, ack: true } } : parsed;
+}
+
+/** Why an `ack` field is refused, or nothing when it may stand. Only `true` on an op that takes an acknowledgement. */
+function ackFieldRefusal(obj: Record<string, unknown>, op: DaemonOp): string | undefined {
+  if (obj.ack === undefined) return undefined;
+  if (obj.ack !== true) return "ack must be true when present";
+  // `name` without a name reads the status back, so it is a read.
+  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined)) return `${op} does not acknowledge its result`;
+  return undefined;
+}
+
+function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): ParsedRequest {
   const v = DAEMON_PROTOCOL_VERSION;
   const appVersion = typeof obj.appVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(obj.appVersion) ? obj.appVersion : undefined;
   if (op === "agent-apps") {
@@ -398,6 +454,11 @@ export function parseRequest(line: string): ParsedRequest {
     if (obj.holdWorkflowsOnly !== undefined && (obj.holdWorkflowsOnly !== true || obj.checkWorkflowsOnly)) return bad(id, "holdWorkflowsOnly must be true and cannot be combined with checkWorkflowsOnly");
     if (obj.checkHostedHandoff !== undefined && (obj.checkHostedHandoff !== true || obj.checkWorkflowsOnly || obj.holdWorkflowsOnly)) return bad(id, "checkHostedHandoff must be true and cannot be combined with workflow checks");
     return { ok: true, request: { v, id, op, ...(obj.checkWorkflowsOnly ? { checkWorkflowsOnly: true } : {}), ...(obj.holdWorkflowsOnly ? { holdWorkflowsOnly: true } : {}), ...(obj.checkHostedHandoff ? { checkHostedHandoff: true } : {}) } };
+  }
+  if (op === "daemon-handoff") return { ok: true, request: { v, id, op } };
+  if (op === "ack") {
+    if (typeof obj.of !== "string" || !ID_PATTERN.test(obj.of) || obj.of === id) return bad(id, "of must name another request on this connection");
+    return { ok: true, request: { v, id, op, of: obj.of } };
   }
   if (op === "status" || op === "status-watch" || op === "restore-lifetime" || op === "service-hold-admission" || op === "managers-stop" || op === "managers-abort-restart") return { ok: true, request: { v, id, op } };
   if (op === "login-cancel") {

@@ -268,8 +268,9 @@ and hash when it creates the fork.
 
 A `MeshAgent` serves its own `agent` endpoint once it joined the mesh, on every mesh mode: the prompt desk and the agent's commands.
 `openAgentEndpoint(ep, { warn, dispatcher, onQueued })` is that one serve in the process, and a connector built on `MeshAgent` does not call it.
-It resolves once the broker accepted the subscription.
-It rejects without a lifecycle UID, when the broker refuses the subscription, and when the connection's `max_payload` is under 524288 bytes.
+The first open prepares the command validators between turns of the event loop so other requests can run. Concurrent opens share that work.
+It registers the commands together and resolves once the broker accepts the subscription.
+It rejects after shutdown begins, without a lifecycle UID, when the broker refuses the subscription, or when the connection's `max_payload` is under 524288 bytes.
 The broker refuses it for a credential minted before the serve rows existed. On a static space a renewal keeps that credential's rows, so the refusal says to respawn the agent.
 Then nothing is served: the harness's own dialogs answer every prompt, presence shows neither the `prompts` nor the `agentEndpoint` field, and a caller gets `unavailable`.
 The same checks run on every replaced connection, and a failure there closes the endpoint and warns.
@@ -357,7 +358,7 @@ A connector opts in with a `native` dispatcher on its `commands` option:
 - `kinds` names the kinds it reads, and `actions` the actions it carries out. A row may offer only an action of its own kind that `actions` lists.
 - `read({ kind, resourceId?, position?, limit })` returns one page, `{ snapshot, items, next? }`. `snapshot` names the native view the page came from, and `next` is the connector's own position for the following page. The runtime turns them into the wire's revision and cursor, and refuses a page whose rows break the row schema as `internal`. A rejection reaches the caller as `unavailable`, never as an empty page.
 - `act(request, settle)`, optional, carries out one action on a row of the latest revision. It resolves `applied`, `applying`, `authorizing` with a sign-in link, or `preview` for `checkpoint-preview`. It throws `NativeRefused` when the harness proved nothing changed. Any other throw leaves the outcome `unknown`. For `applying`, `authorizing` or an unknown outcome, it later calls `settle` once with `applied` or a typed refusal. A sign-in link must match `AGENT_NATIVE_SIGN_IN_URL_PATTERN`: lowercase `https`, a plain host, printable ASCII, no fragment.
-- `unsupported()`, optional, gives the caller a reason the connector serves no native controls now.
+- `unsupported()`, optional, names why the connector serves no native controls now. The reason stays with the connector: the caller gets a fixed refusal.
 - `watchNative(changed)`, optional, is called once. The connector calls `changed` after each native change it can detect. Every earlier revision is then stale.
 
 The runtime checks the runtime pin, the latest revision, the row and its offer before it calls `act`, and runs one action per seat at a time.
@@ -366,7 +367,7 @@ The connector owes the projection of native data into rows: no path, secret, acc
 No text the connector gives (a `NativeRefused` message, an error, an `unsupported()` cause) reaches a caller or the log; a refusal carries its typed code.
 An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
-Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3 and 2.5.1, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves session, history and skill reads and a session rename.
+Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3 and 2.5.1, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves MCP, session, history, checkpoint, skill, task and settings reads and a session rename.
 
 ## Commands before launch [#commands-before-launch]
 

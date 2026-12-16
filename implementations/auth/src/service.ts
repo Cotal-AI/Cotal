@@ -90,7 +90,7 @@ import { authorityBarrierGrants, authorityWriterGrants, openAuthorityClient, ope
 import { createNativeServiceCalloutAuthority, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import { openChatSessionAuthority } from "./chat-session-authority.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
-import { CorruptNativeIssuanceEvidence, pruneNativeIssuance } from "./native-issuance.js";
+import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
 import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -638,12 +638,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     return jitteredBackoffMs(pruneFailures++, Math.min(pruneMs, 1_000), 60_000);
   };
   const pruneAbort = new AbortController();
-  let pruneSeq = 1;
+  const walk = new NativeIssuanceWalk();
   const pruneBatch = async (maxRows: number): Promise<number> => {
     const result = await pruneNativeIssuance(registry, Math.floor(Date.now() / 1000), {
-      seq: pruneSeq, maxRows, signal: pruneAbort.signal,
+      walk, maxRows, signal: pruneAbort.signal,
     });
-    pruneSeq = result.nextSeq ?? 1;
     return result.nextSeq === undefined ? pruneMs : 0;
   };
   let firstPruneMs: number;

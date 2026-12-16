@@ -136,8 +136,13 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
   }
   try {
     if (await rt.reportRunningManager(target) === "legacy") {
-      if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
-      return false;
+      const eligible = rt.cutoverLegacyManagers
+        ? (rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true)
+        : false;
+      if (!eligible) {
+        if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
+        return false;
+      }
     }
   } catch (e) {
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "waiting for agents to stop", e);

@@ -34,7 +34,7 @@
  * live grant from the operator).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, type Stats } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   acquireLock,
@@ -62,11 +62,13 @@ import { grantCommandLine } from "./grant-command.js";
 import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { grantReadFailure, GrantUnreadable } from "./grant-unreadable.js";
 import { writeRevocationTombstone } from "./managed-revocations.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
 import { isAgentUid } from "./agent-uid-check.js";
+import { assertLinkHolds, type LinkReader } from "./agent-link-reader.js";
 
 const ACTORS_DIR = "actors";
 const MANAGED_DIR = "managed-actors";
@@ -151,10 +153,11 @@ function spaceDir(dir: string, kind: ActorKind): string {
 
 function assertRowSpaceDirectory(dir: string, kind: ActorKind): string | undefined {
   const path = spaceDir(dir, kind);
-  const stat = lstatSync(path, { throwIfNoEntry: false });
+  let stat: Stats | undefined;
+  try { stat = lstatSync(path, { throwIfNoEntry: false }); } catch (e) { throw grantReadFailure(e); }
   if (!stat) return undefined;
   if (stat.isSymbolicLink() || !stat.isDirectory())
-    throw new Error(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
+    throw new GrantUnreadable(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
   return path;
 }
 
@@ -208,27 +211,27 @@ function readRow(path: string, kind: ActorKind): ActorRow {
       assertLifecycleToken(parsed.lifecycleUid);
     }
   } catch (e) {
-    throw new Error(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`);
+    throw new GrantUnreadable(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
   if (parsed === null || typeof parsed !== "object" || (parsed.ver !== LEDGER_VER && parsed.ver !== LINKED_LEDGER_VER))
-    throw new Error(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER} or ${LINKED_LEDGER_VER}) - refusing to guess at an authorization row`);
+    throw new GrantUnreadable(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER} or ${LINKED_LEDGER_VER}) - refusing to guess at an authorization row`);
   assertDerivedOwnerToken(parsed.owner);
   if (parsed.eventPayloads !== undefined && parsed.eventPayloads !== false)
-    throw new Error(`${path}: eventPayloads restriction must be false`);
+    throw new GrantUnreadable(`${path}: eventPayloads restriction must be false`);
   assertValidOwnerToken(parsed.actor);
   if (!Array.isArray(parsed.scope) || !Array.isArray(parsed.allowSubscribe) || !Array.isArray(parsed.allowPublish))
-    throw new Error(`${path}: actor grant is missing explicit scope/allowSubscribe/allowPublish lists`);
+    throw new GrantUnreadable(`${path}: actor grant is missing explicit scope/allowSubscribe/allowPublish lists`);
   if (kind === "interactive" && parsed.tokenHash !== undefined)
-    throw new Error(`${path}: an interactive grant must not carry an agent token hash - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
+    throw new GrantUnreadable(`${path}: an interactive grant must not carry an agent token hash - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
   if (kind === "managed-agent" && !(typeof parsed.tokenHash === "string" && /^[0-9a-f]{64}$/.test(parsed.tokenHash)))
-    throw new Error(`${path}: managed-agent grant has a missing/corrupted secret hash - respawn the agent (\`cotal spawn\`) to rewrite it`);
+    throw new GrantUnreadable(`${path}: managed-agent grant has a missing/corrupted secret hash - respawn the agent (\`cotal spawn\`) to rewrite it`);
   if (kind === "interactive" && parsed.custody !== undefined)
-    throw new Error(`${path}: an interactive grant must not carry managed custody - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
+    throw new GrantUnreadable(`${path}: an interactive grant must not carry managed custody - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
   if (kind === "managed-agent" && parsed.custody !== undefined) {
     try { assertManagedGrantCustody(parsed.custody); }
-    catch (e) { throw new Error(`${path}: managed-agent grant has a malformed custody record (${e instanceof Error ? e.message : String(e)}) - respawn the agent to rewrite it`); }
+    catch (e) { throw new GrantUnreadable(`${path}: managed-agent grant has a malformed custody record (${e instanceof Error ? e.message : String(e)}) - respawn the agent to rewrite it`); }
   }
   if (Object.hasOwn(parsed, "originalDelegation")) {
     if (kind !== "managed-agent" || parsed.custody?.kind !== "remote-manager")
@@ -248,7 +251,9 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
   for (const kind of ["interactive", "managed-agent"] as const) {
     const d = assertRowSpaceDirectory(dir, kind);
     if (!d) continue;
-    for (const f of readdirSync(d).filter((f) => f.endsWith(".json")).sort()) {
+    let names: string[];
+    try { names = readdirSync(d); } catch (e) { throw grantReadFailure(e); }
+    for (const f of names.filter((f) => f.endsWith(".json")).sort()) {
       const row = readRow(join(d, f), kind);
       const expected = ledgerRowFilename(row.owner, row.actor);
       if (f !== expected)
@@ -268,10 +273,12 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
 function findIn(dir: string, kind: ActorKind, owner: string, actor: string): ActorRow | undefined {
   const p = rowPath(dir, kind, owner, actor);
   if (!assertRowSpaceDirectory(dir, kind)) return undefined;
-  if (!lstatSync(p, { throwIfNoEntry: false })) return undefined;
+  let present: Stats | undefined;
+  try { present = lstatSync(p, { throwIfNoEntry: false }); } catch (e) { throw grantReadFailure(e); }
+  if (!present) return undefined;
   const row = readRow(p, kind);
   if (row.owner !== owner || row.actor !== actor)
-    throw new Error(
+    throw new GrantUnreadable(
       `${p}: actor grant principal "${row.owner}.${row.actor}" does not match requested canonical principal "${owner}.${actor}" - refusing to authenticate one row as another`,
     );
   return row;
@@ -295,11 +302,11 @@ export function findActorUnified(dir: string, owner: string, actor: string): (Ac
   // broken ledger and denies. A chat row is never returned here: it is not an actor grant, and its
   // connect authority is the chat arm's closed reader plus the holder index (chat-session-row.ts).
   if ((interactive || managed) && chatSessionAliasPresent(dir, owner, actor))
-    throw new Error(
+    throw new GrantUnreadable(
       `actor "${actor}" is present in BOTH the chat-session row space and a grant row space - a broken ledger denies; a chat alias is never an interactive or managed grant`,
     );
   if (interactive && managed)
-    throw new Error(
+    throw new GrantUnreadable(
       `actor "${actor}" is granted in BOTH the interactive and managed row spaces - a broken ledger denies; remove one of ${rowPath(dir, "interactive", owner, actor)} / ${rowPath(dir, "managed-agent", owner, actor)}`,
     );
   if (interactive) return { ...interactive, kind: "interactive" };
@@ -815,9 +822,10 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
 /** The callout's `authorizeActor` hook (CONNECT boundary): the row must still exist — in EITHER
  *  space (bearers from both exchange paths connect here) — and the bearer's `act.scope` must sit
  *  within the row's CURRENT scope — a bearer minted before a scope narrowing is refused at
- *  connect, not honored until expiry. */
-export function ledgerAuthorizeConnect(dir: string): (t: ValidatedUserToken) => void {
-  return (t) => {
+ *  connect, not honored until expiry. A linked grant connects only a bearer naming the same agent ID,
+ *  and only while `links` reads that link as current. */
+export function ledgerAuthorizeConnect(dir: string, links: LinkReader): (t: ValidatedUserToken) => Promise<void> {
+  return async (t) => {
     const row = findActorUnified(dir, t.owner, t.act.actor);
     if (!row) throw new Error(`actor "${t.act.actor}" is not (or no longer) granted for this owner`);
     const granted = new Set(row.scope);
@@ -837,17 +845,25 @@ export function ledgerAuthorizeConnect(dir: string): (t: ValidatedUserToken) => 
       throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
     if (t.act.lifecycleUid !== row.lifecycleUid)
       throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - the alias was respawned; re-exchange for a fresh bearer`);
-    if (row.agentUid !== undefined)
-      throw new Error("callout: permanent agent link verification is unavailable");
+    await assertLinkedGrant(links, row, t);
   };
+}
+
+/** A grant and a bearer are linked together or not at all, and a linked pair holds only while its
+ *  link is the current one. */
+async function assertLinkedGrant(links: LinkReader, row: ActorRow, t: ValidatedUserToken): Promise<void> {
+  if (row.agentUid === undefined && t.act.agentUid === undefined) return;
+  if (row.agentUid !== t.act.agentUid)
+    throw new Error("callout: the bearer's permanent agent link is not its grant's");
+  await assertLinkHolds(links, { owner: t.owner, actor: t.act.actor, lifecycleUid: row.lifecycleUid! }, row.agentUid!);
 }
 
 /** The channel-ACL resolver over this ledger — the ONE resolver both the callout permission
  *  supplier uses today and the IdP bridge shares when it needs channel authority (gate 4's "shared
  *  by both"). Serves bearers from both spaces (unified read). A missing row throws (the callout
  *  turns it into a signed deny). */
-export function ledgerAclResolver(dir: string): AclResolver {
-  return (t, pluginChannelsEnabled = false) => {
+export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
+  return async (t, pluginChannelsEnabled = false) => {
     const occurrence = t.act.lifecycleUid && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: t.act.lifecycleUid });
     const row = findActorUnified(dir, t.owner, t.act.actor);
     if (!row) throw new Error(`actor "${t.act.actor}" has no ledger row - no channel ACL to mint`);
@@ -864,8 +880,8 @@ export function ledgerAclResolver(dir: string): AclResolver {
       throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
     if (t.act.lifecycleUid !== row.lifecycleUid)
       throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
-    if (row.agentUid !== undefined)
-      throw new Error("callout: permanent agent link verification is unavailable");
+    // The link is read again here, at the mint, so a link that ended after the connect check mints nothing.
+    await assertLinkedGrant(links, row, t);
     if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.

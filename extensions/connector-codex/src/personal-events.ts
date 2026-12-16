@@ -9,15 +9,13 @@ import { watch, type FSWatcher } from "node:fs";
 import { principalKey } from "@cotal-ai/core";
 import {
   AguiEmitter, AguiEmitterHolder, BoundStartSource, EventWal, FileSubjectFrontier, JsonlFileSource, ensureEventWalDir,
-  eventPlaneStopped, resolveEventsStateRoot, type AgentConfig, type MeshAgent,
+  eventPlaneStopped, resolveEventsStateRoot, type AgentConfig, type CodexPersonalEvents, type MeshAgent,
 } from "@cotal-ai/connector-core";
 import { createCodexMapper, type CodexMapper, type CodexRecord } from "./agui-map.js";
 
 const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
-export interface CodexPersonalEvents {
-  stop(): Promise<void>;
-}
+export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 
 /** Publish the thread's rollout from `start`, a position taken from the file itself. Codex appends
  *  to the rollout, so a change to the file is what asks the emitter to read. */

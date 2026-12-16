@@ -24,6 +24,9 @@ export interface ConnectorSetupInput {
   readonly machineHost?: boolean;
   /** Absolute harness paths that the machine Manager already resolved and pinned. */
   readonly resolvedBinaries?: Readonly<Record<string, string>>;
+  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
+   *  no application PATH was read; a run then keeps its own PATH. */
+  readonly resolvedPath?: string;
   /** Current authored skills for refreshing an already installed skills integration. */
   readonly skills?: ConnectorSkillsSetupInput;
   /** The space setup is for, when its members sign in. */
@@ -116,6 +119,12 @@ export interface ConnectorSetupProvider extends Extension {
   /** Read-only health of what this provider installs, for `cotal status` and the setup card. A
    * property so a narrowed `input` fails to compile, as {@link ConnectorSetupAction.run} explains. */
   readonly status?: (input: ConnectorStatusInput) => readonly ConnectorStatusRow[];
+  /** Whether {@link refresh} has work to do: `true` when an installed integration is stale or its installed files are
+   * missing, `false` when every one is current or none is installed, `undefined` when it cannot tell. An automatic
+   * update or service start runs the refresh only on `true`; `undefined` starts nothing and writes nothing. Read-only and
+   * synchronous: it starts no process, writes nothing, takes no lock, never throws and never waits. A property for the
+   * reason {@link status} is one. */
+  readonly refreshOwed?: (input: ConnectorStatusInput) => boolean | undefined;
 }
 
 /** The setup surface of an application people drive Cotal agents from, such as an ACP client, rather

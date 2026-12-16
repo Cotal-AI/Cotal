@@ -509,7 +509,7 @@ async function resolveWakeLaunchSpec(
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
   if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
   const modeRefusal = deps.m["capabilityRefusal"](connector, { ...wakeEntry.launch, exact })
-    ?? await seatModeRefusal(connector, runtime, launchOptions, harness.binaries)
+    ?? await seatModeRefusal(connector, runtime, launchOptions, harness.binaries, harness.path)
     ?? deps.m["eventsRefusal"](connector, wakeEntry.launch.events);
   if (modeRefusal) return { ok: false as const, error: modeRefusal };
   const authority = await deps.m["validateRetainedAuthority"](record.agent);
@@ -517,7 +517,6 @@ async function resolveWakeLaunchSpec(
   const retainedSession = wakeEntry.launch.sessionId;
   const useReopen = retainedSession !== undefined && (exact || persistedSession);
   const launchOpts: LaunchOpts = {
-    ...deps.m["hostLaunchFields"](config, wakeEntry.launch.connector, wakeEntry.launch.shareTools, harness),
     name: wakeEntry.name,
     displayName: wakeEntry.displayName,
     role: wakeEntry.role,
@@ -544,6 +543,8 @@ async function resolveWakeLaunchSpec(
     ...optInLaunchFields(wakeEntry.launch),
     ...launchFixedOptions(wakeEntry.launch),
     cwd: wakeEntry.launch.cwd,
+    // The host fields come last, so nothing a request, persona or record carries can stand in for them.
+    ...deps.m["hostLaunchFields"](config, wakeEntry.launch.connector, wakeEntry.launch.shareTools, harness),
   };
   const spec = await connector.buildLaunch(launchOpts);
   return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession, config };
