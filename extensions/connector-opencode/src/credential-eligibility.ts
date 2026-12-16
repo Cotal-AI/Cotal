@@ -17,13 +17,17 @@ const refusal = {
   provider: "the selected model does not have a supported provider key in the seat's env vars",
 } as const;
 
-export type CredentialCustodyRefusal = (typeof refusal)[keyof typeof refusal];
+export type CredentialCustodyRefusal = keyof typeof refusal;
 
-export function readCredentialCustodyRefusal(raw: string | undefined): CredentialCustodyRefusal | undefined {
-  return Object.values(refusal).find((text) => text === raw);
+export function credentialCustodyRefusalText(cause: CredentialCustodyRefusal): string {
+  return refusal[cause];
 }
 
-export function credentialCustodyRefusal(
+export function readCredentialCustodyRefusal(raw: string | undefined): CredentialCustodyRefusal | undefined {
+  return raw !== undefined && Object.hasOwn(refusal, raw) ? raw as CredentialCustodyRefusal : undefined;
+}
+
+export function credentialCustodyCause(
   userAuth: UserAuthLaunch,
   version: string,
   env: NodeJS.ProcessEnv,
@@ -31,14 +35,14 @@ export function credentialCustodyRefusal(
   nodeVersion = process.versions.node,
 ): CredentialCustodyRefusal | undefined {
   if (userAuth.managerOwnerMatch !== true || !env.COTAL_MANAGER_INSTANCE)
-    return refusal.owner;
-  if (qualifiedOpenCode2Version(version) !== "2.4.3") return refusal.openCode;
-  if (uid === undefined) return refusal.platform;
+    return "owner";
+  if (qualifiedOpenCode2Version(version) !== "2.4.3") return "openCode";
+  if (uid === undefined) return "platform";
   // Node's SQLite built-in requires an experimental flag before 22.13.
   const [major, minor] = nodeVersion.split(".").map(Number);
-  if (!(major > 22 || (major === 22 && minor >= 13))) return refusal.node;
+  if (!(major > 22 || (major === 22 && minor >= 13))) return "node";
   const [provider, model] = env.COTAL_MODEL?.split("/", 2) ?? [];
   const key = provider && providerKeys.get(provider);
-  if (!model || !key || !env[key]?.trim()) return refusal.provider;
+  if (!model || !key || !env[key]?.trim()) return "provider";
   return undefined;
 }

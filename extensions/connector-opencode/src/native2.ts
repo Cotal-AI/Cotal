@@ -49,6 +49,14 @@ const TASK_JOBS = {
 type TaskJobKind = keyof typeof TASK_JOBS;
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const PRIVATE_STORE_REQUIRED = "needs a private credential store, which this placement does not provide";
+const CREDENTIAL_LOCK_REASONS: Record<CredentialCustodyRefusal, string> = {
+  owner: PRIVATE_STORE_REQUIRED,
+  openCode: PRIVATE_STORE_REQUIRED,
+  platform: PRIVATE_STORE_REQUIRED,
+  node: "needs Node 22.13 or later",
+  provider: "isn't available for this model provider",
+};
 
 function taskJobPath(sessionID: string, kind: TaskJobKind): string {
   return `${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`;
@@ -59,7 +67,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   const credentialsOwned = deps.profileOwned || (version === "2.4.3" && deps.credentialCustody === true);
   const credentialRefusal = credentialsOwned ? undefined : deps.credentialRefusal;
   const header = deps.header ?? nativeHeaders();
-  const readers = nativeReaders(deps, header, credentialsOwned, credentialRefusal);
+  const readers = nativeReaders(deps, header, credentialsOwned, credentialRefusal && CREDENTIAL_LOCK_REASONS[credentialRefusal]);
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || credentialsOwned) : []);
   if (version) {
     kinds.add("history");
@@ -151,7 +159,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean, credentialRefusal: CredentialCustodyRefusal | undefined): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean, credentialRefusal: string | undefined): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
     mcp: async (get) => {
       const directory = deps.localDirectory?.();
@@ -213,7 +221,7 @@ function mcpRowKey(name: string, integration: string | undefined) {
   return integration ? JSON.stringify([name, integration]) : name;
 }
 
-function mcpRows(header: Header, value: unknown, writable: boolean, credentialsOwned: boolean, credentialRefusal: CredentialCustodyRefusal | undefined): NativeRows["mcp"][] {
+function mcpRows(header: Header, value: unknown, writable: boolean, credentialsOwned: boolean, credentialRefusal: string | undefined): NativeRows["mcp"][] {
   return mcpRecords(value).map(({ name, status, title, integration }): NativeRows["mcp"] => {
     const row = header("mcp", mcpRowKey(name, integration), safeName(name) ?? "MCP server", "profile");
     const connection = mcpState(status);

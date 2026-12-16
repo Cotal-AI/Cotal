@@ -35,8 +35,8 @@ function readLaunch() {
   delete process.env[SEAT_CREDENTIAL_PROOF_ENV];
   const credentialCustody = Boolean(config.userAuth && path && proof && proof === config.lifecycleUid &&
     readLaunchMaterial(path).userAuth?.managerOwnerMatch === true);
-  const credentialRefusal = config.userAuth && path && !credentialCustody
-    ? readCredentialCustodyRefusal(process.env[SEAT_CREDENTIAL_REFUSAL_ENV]) : undefined;
+  const credentialRefusal = config.userAuth && !credentialCustody
+    ? readCredentialCustodyRefusal(path ? process.env[SEAT_CREDENTIAL_REFUSAL_ENV] : undefined) ?? "owner" : undefined;
   delete process.env[SEAT_CREDENTIAL_REFUSAL_ENV];
   const eventsArmed = eventPlaneArmed(config);
   const control = controlFromEnv();

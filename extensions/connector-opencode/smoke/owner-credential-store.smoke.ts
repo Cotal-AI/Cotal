@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { NativeLane } from "@cotal-ai/connector-core";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-material";
 import { attestLaunchOwner } from "../../../implementations/manager/src/launch-owner-match.js";
-import { credentialCustodyRefusal, type CredentialCustodyRefusal } from "../src/credential-eligibility.js";
+import { credentialCustodyCause, type CredentialCustodyRefusal } from "../src/credential-eligibility.js";
 import { CREDENTIAL_MARKER, claimCredentialStore, clearCredentialStore, prepareCredentialDirectory } from "../src/credential-store.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { clearOpencode2Launch, opencode2Launch } from "../src/opencode2-launch.js";
@@ -65,9 +65,9 @@ function checkGate(proven: boolean): void {
   assert.equal(dispatcher.actions?.has("mcp-sign-in"), proven);
 }
 
-async function checkLockedCredentialOffers(reason: CredentialCustodyRefusal): Promise<void> {
+async function checkLockedCredentialOffers(cause: CredentialCustodyRefusal, reason: string): Promise<void> {
   const { dispatcher } = opencodeNative2({
-    version: "2.4.3", credentialRefusal: reason, profileOwned: false,
+    version: "2.4.3", credentialRefusal: cause, profileOwned: false,
     api: async <T>(path: string) => {
       assert.ok(/^\/api\/mcp\?/.test(path), "a locked credential control reached a harness route");
       return { location: { directory: root }, data: [
@@ -140,35 +140,39 @@ try {
   const same = attestLaunchOwner(identity, owner);
   await cell("hosted same owner is eligible", () => {
     assert.equal(same.managerOwnerMatch, true);
-    assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid), undefined);
+    assert.equal(credentialCustodyCause(same, "2.4.3", host, uid), undefined);
     checkGate(true);
   });
   await cell("hosted other owner and local user mode do not get custody", () => {
     for (const authority of [{ owner: "u_other" }, undefined]) {
       const launch = attestLaunchOwner(same, authority);
       assert.equal(launch.managerOwnerMatch, undefined);
-      assert.match(credentialCustodyRefusal(launch, "2.4.3", host, uid)!, /same owner/);
+      assert.equal(credentialCustodyCause(launch, "2.4.3", host, uid), "owner");
       checkGate(false);
     }
   });
   await cell("DB-only provider and unrelated provider key do not get custody", () => {
-    assert.match(credentialCustodyRefusal(same, "2.4.3", { ...host, OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "fixture" }, uid)!, /selected model/);
+    assert.equal(credentialCustodyCause(same, "2.4.3", { ...host, OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "fixture" }, uid), "provider");
     checkGate(false);
   });
-  await cell("ineligible seats expose only fixed reasons on locked MCP sign-in", async () => {
-    const cases = [
-      credentialCustodyRefusal(attestLaunchOwner(identity, { owner: "u_other" }), "2.4.3", host, uid),
-      credentialCustodyRefusal(same, "2.4.3", host, uid, "22.12.0"),
-      credentialCustodyRefusal(same, "2.4.3", { ...host, COTAL_MODEL: "unlisted/mock-model" }, uid),
-    ];
-    for (const reason of cases) {
-      assert.ok(reason);
-      await checkLockedCredentialOffers(reason);
-    }
+  await cell("different owner sees the private-store reason on locked MCP sign-in", async () => {
+    const cause = credentialCustodyCause(attestLaunchOwner(identity, { owner: "u_other" }), "2.4.3", host, uid);
+    assert.equal(cause, "owner");
+    await checkLockedCredentialOffers(cause, "needs a private credential store, which this placement does not provide");
+  });
+  await cell("older Node sees the version reason on locked MCP sign-in", async () => {
+    const cause = credentialCustodyCause(same, "2.4.3", host, uid, "22.12.0");
+    assert.equal(cause, "node");
+    await checkLockedCredentialOffers(cause, "needs Node 22.13 or later");
+  });
+  await cell("unlisted provider sees the model provider reason on locked MCP sign-in", async () => {
+    const cause = credentialCustodyCause(same, "2.4.3", { ...host, COTAL_MODEL: "unlisted/mock-model" }, uid);
+    assert.equal(cause, "provider");
+    await checkLockedCredentialOffers(cause, "isn't available for this model provider");
   });
   await cell("launcher imports with SQLite disabled as a stand-in for Node 22.12", () => {
-    assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.12.0"), "private credentials require Node 22.13 or later");
-    assert.equal(credentialCustodyRefusal(same, "2.4.3", host, uid, "22.13.0"), undefined);
+    assert.equal(credentialCustodyCause(same, "2.4.3", host, uid, "22.12.0"), "node");
+    assert.equal(credentialCustodyCause(same, "2.4.3", host, uid, "22.13.0"), undefined);
     const script = `import { pathToFileURL } from 'node:url';
       try {
         const target = process.argv[1];
@@ -217,13 +221,31 @@ try {
       assert.equal(opencode2Launch(url).credentialCustody, true);
       clearOpencode2Launch();
       writeFileSync(material, JSON.stringify({ userAuth: identity, servers: "nats://127.0.0.1:4222" }), { mode: 0o600 });
-      const refusal = credentialCustodyRefusal(identity, "2.4.3", host, uid);
+      const refusal = credentialCustodyCause(identity, "2.4.3", host, uid);
       assert.ok(refusal);
       process.env[LAUNCH_MATERIAL_ENV] = material;
       process.env[SEAT_CREDENTIAL_REFUSAL_ENV] = refusal;
       assert.equal(opencode2Launch(url).credentialRefusal, refusal);
       assert.equal(process.env[SEAT_CREDENTIAL_REFUSAL_ENV], undefined);
       assert.equal(opencode2Launch(url).credentialRefusal, refusal);
+    } finally {
+      clearOpencode2Launch();
+      for (const [key, value] of before) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+  await cell("unrecognized refusal text never becomes a locked row reason", async () => {
+    writeFileSync(material, JSON.stringify({ userAuth: identity, servers: "nats://127.0.0.1:4222" }), { mode: 0o600 });
+    const env = { ...host, COTAL_SPACE: "store", COTAL_NAME: "seat", COTAL_LIFECYCLE_UID: lifecycle,
+      COTAL_OPENCODE_VERSION: "2.4.3", [LAUNCH_MATERIAL_ENV]: material, [SEAT_CREDENTIAL_REFUSAL_ENV]: "/fixture/private" };
+    const before = new Map(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    try {
+      const launch = opencode2Launch("http://127.0.0.1:12345");
+      assert.equal(launch.credentialRefusal, "owner");
+      await checkLockedCredentialOffers(launch.credentialRefusal, "needs a private credential store, which this placement does not provide");
     } finally {
       clearOpencode2Launch();
       for (const [key, value] of before) {

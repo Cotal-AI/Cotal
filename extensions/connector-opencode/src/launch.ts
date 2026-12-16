@@ -37,7 +37,7 @@ import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snaps
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-material";
-import { credentialCustodyRefusal } from "./credential-eligibility.js";
+import { credentialCustodyCause, credentialCustodyRefusalText } from "./credential-eligibility.js";
 import { claimCredentialStore, clearCredentialStore, credentialStorePresent, prepareCredentialDirectory } from "./credential-store.js";
 import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuation.js";
 
@@ -271,15 +271,16 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   const uid = process.getuid?.();
-  const refusal = userAuth && credentialCustodyRefusal(userAuth, versionRaw, process.env, uid);
+  const refusal = userAuth && credentialCustodyCause(userAuth, versionRaw, process.env, uid);
+  const refusalText = refusal && credentialCustodyRefusalText(refusal);
   const custody = userAuth !== undefined && refusal === undefined && uid !== undefined && lifecycleUid !== undefined;
   if (custody) prepareCredentialDirectory(agentHome, uid);
   lockLaunch(agentHome, name);
   if (userAuth && !custody) {
-    process.stderr.write(`[cotal-connector] Accounts and MCP sign-in unavailable: ${refusal ?? "this seat has no lifecycle"}.\n`);
+    process.stderr.write(`[cotal-connector] Accounts and MCP sign-in unavailable: ${refusalText ?? "this seat has no lifecycle"}.\n`);
   }
   if (!custody && lifecycleUid && credentialStorePresent(agentHome))
-    throw new Error(`OpenCode cannot reopen the private credential store: ${refusal ?? "this launch has no proven owner and lifecycle"}. Restore custody to retain the session, or remove the store at ${agentHome} to start fresh (this discards its local session history).`);
+    throw new Error(`OpenCode cannot reopen the private credential store: ${refusalText ?? "this launch has no proven owner and lifecycle"}. Restore custody to retain the session, or remove the store at ${agentHome} to start fresh (this discards its local session history).`);
   mkdirSync(agentHome, { recursive: true });
   mkdirSync(bootDir, { recursive: true });
   reserveForkDatabase(versionRaw, dbPath);
