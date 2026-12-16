@@ -23,6 +23,7 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_VARIANT_<HARNESS>` | On the real route, the variant (reasoning effort) cell 11's seat launches with, as `cotal spawn --variant` takes it. Some models return reasoning only at a higher effort, and a seat launched without one runs the model's default. The cell's detail names the variant. |
 | `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
+| `pnpm smoke:live-conformance:live codex pi --cells=1,3,15` | The same two choices as arguments, for a runner that cannot set environment variables. An argument wins over its variable, and an unknown harness name exits 1. |
 | `COTAL_LIVE_OPEN_MESH=1` | Use an open mesh instead of the default static-auth mesh to verify native control refusals. |
 | `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
 | `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and check native owner admission against a restricted observer. |
