@@ -198,8 +198,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
         && (offered[1] as { state?: string }).state === "archived" && JSON.stringify(offered[1]!.actions) === JSON.stringify([{ action: "session-unarchive", availability: "enabled" }])
       : kind === "extensions"
         ? offered.length > 0 && offered.every((r) => (r as { category?: string }).category === "skill" && JSON.stringify(r.actions) === JSON.stringify([{ action: "extension-disable", availability: "enabled" }]))
-        : kind === "settings"
-          ? JSON.stringify(out.items.map((r) => [r.setting, (r as { value?: unknown }).value, r.actions])) === JSON.stringify([
+        : out.kind === "settings"
+          ? JSON.stringify(out.items.map((r) => [r.setting, r.value, r.actions])) === JSON.stringify([
             ["check-updates-on-startup", true, [{ action: "setting-set", availability: "enabled" }]],
           ])
           : offered.length === 0;
