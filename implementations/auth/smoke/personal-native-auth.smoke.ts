@@ -233,12 +233,18 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       const { provisionUserApp } = await import("../../cli/src/lib/app-user-identity.js");
       const { resolveTargetOrThrow } = await import("@cotal-ai/workspace");
       const { cliVersion } = await import("../../cli/src/lib/version.js");
+      const { getCACertificates, setDefaultCACertificates } = await import("node:tls");
       const profile = join(home, "hermes");
       const journals = join(profile, "journals");
       mkdirSync(journals, { recursive: true });
-      const target = await resolveTargetOrThrow({ space });
       const priorRequests = authority.counts.posts;
-      await assert.rejects(provisionUserApp(target, "hermes_fixture", "fixture-hermes", false), /real native conversation event source/);
+      // The unarmed control calls the identity client in this process, as the conversation identity smoke does.
+      const defaults = getCACertificates("default");
+      setDefaultCACertificates([...defaults, readFileSync(authority.caFile, "utf8")]);
+      try {
+        const target = await resolveTargetOrThrow({ space });
+        await assert.rejects(provisionUserApp(target, "hermes_fixture", "fixture-hermes", false), /real native conversation event source/);
+      } finally { setDefaultCACertificates(defaults); }
       check("an events-required user-auth mesh refuses an unarmed Hermes identity before approval", authority.counts.posts === priorRequests);
       const connected = connectedHermesHost({ home: profile, journalDir: journals, argv: [process.execPath, ...process.execArgv, import.meta.filename],
         release: cliVersion() }, async (id, request) => {

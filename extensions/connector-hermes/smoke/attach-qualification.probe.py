@@ -21,22 +21,11 @@ from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 
-if sys.argv[1:] == ["--stock-startup"]:
-    async def stock():
-        runner = GatewayRunner(GatewayConfig())
-        try:
-            await runner.start()
-        finally:
-            await runner.stop()
-
-    asyncio.run(stock())
-    raise SystemExit(0)
+stock_arm = sys.argv[1:] == ["--stock-startup"]
 
 home = Path(os.environ["HERMES_HOME"])
 plugin = home / "plugins" / "qualification"
-plugin.mkdir(parents=True)
-(plugin / "plugin.yaml").write_text("name: qualification\nkind: platform\nversion: 1.0.0\n")
-(plugin / "__init__.py").write_text('''
+fixture_module = '''
 import json
 from pathlib import Path
 from gateway.config import Platform
@@ -73,9 +62,26 @@ def register(ctx):
     config.platforms[Platform("qualification")] = PlatformConfig(enabled=True)
     from __main__ import home, event_hooks, journals
     event_hooks.register_events(ctx, home, journals)
-''')
+'''
+if not stock_arm:
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: qualification\nkind: platform\nversion: 1.0.0\n")
+    (plugin / "__init__.py").write_text(fixture_module)
+
+if stock_arm:
+    from gateway.config import PlatformConfig
+    from gateway.platform_registry import PlatformEntry, platform_registry
+
+    # Match the fixture's loopback transport without plugin discovery or hooks.
+    fixture = {}
+    exec(fixture_module, fixture)
+    platform_registry.register(PlatformEntry(name="qualification", label="Qualification",
+        adapter_factory=lambda cfg: fixture["Adapter"](cfg, Platform("qualification")),
+        check_fn=lambda: True, allow_all_env="QUALIFICATION_ALLOW_ALL_USERS"))
 
 config = GatewayConfig()
+if stock_arm:
+    config.platforms[Platform("qualification")] = PlatformConfig(enabled=True)
 module = Path(__file__).parent.parent / "plugin" / "cotal" / "connected_plugin.py"
 spec = importlib.util.spec_from_file_location("qualification_connected_hooks", module)
 event_hooks = importlib.util.module_from_spec(spec)
@@ -88,9 +94,10 @@ async def main():
     runner = GatewayRunner(config)
     try:
         started = await runner.start()
-        if not Path("plugin-registered").exists():
+        if not stock_arm and not Path("plugin-registered").exists():
             return False
-        print("plugin registration: passed", flush=True)
+        if not stock_arm:
+            print("plugin registration: passed", flush=True)
         platform = Platform("qualification")
         adapter = runner.adapters.get(platform)
         if not started or adapter is None:
@@ -103,6 +110,17 @@ async def main():
 
         def current():
             return getattr(runner.session_store._entries.get(key), "session_id", None)
+
+        if stock_arm:
+            await message("ECHO:qualification-bound-reply")
+            first = current()
+            await message("/new")
+            second = current()
+            if not first or not second or first == second:
+                return False
+            await message(f"/resume {first}")
+            await message("ECHO:qualification-withheld-canary")
+            return current() == first
 
         async def verify_context():
             log = Path("tool-context.jsonl")
