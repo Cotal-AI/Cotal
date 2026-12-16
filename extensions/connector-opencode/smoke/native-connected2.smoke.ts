@@ -4,8 +4,8 @@
  * OpenCode 2.4.3 hands the connected plugin. The stand-in throws on any call the dispatcher must
  * never make, so a config read, an MCP write, a credential call or a plugin update fails the suite.
  *
- * Covered: the catalog names only the context-backed kinds; checkpoints, tasks, settings, accounts,
- * limits and hooks are not served (unimplemented). Sessions list the chat's own session first with
+ * Covered: the catalog names only the context-backed kinds; checkpoints, tasks, settings, accounts
+ * and limits are not served, and hooks do not apply (both unimplemented). Sessions list the chat's own session first with
  * rename, a saved one with archive, a running one with archive locked, an archived one with unarchive,
  * all in the chat's directory. Rename sends one `session.update` with the title for the chat's own
  * session and refuses an empty title; archive and unarchive send one `session.update` for that session
@@ -90,7 +90,7 @@ const refused = (r: Awaited<ReturnType<typeof act>>) => !r.ok || r.data.state.st
     JSON.stringify(items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "rules"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" }))), items);
   for (const kind of ["checkpoints", "tasks", "settings", "accounts", "limits", "hooks"]) {
     const r = await read(kind);
-    check(`${kind} is not served for a connected chat`, !r.ok && r.code === "unimplemented", r);
+    check(`${kind} is ${kind === "hooks" ? "not applicable" : "not served"} for a connected chat`, !r.ok && r.code === "unimplemented", r);
   }
 }
 {

@@ -33,8 +33,6 @@
  *   `credential.activate`. A server that needs it shows Sign in locked with the Manager seat's reason for
  *   a placement with no private credential store, and the action is refused.
  * - `limits`: native `GET /api/experimental/usage/limits`; the context has no usage read.
- * - `hooks` and `hook-*`: OpenCode runs plugin hooks (the session, tool and command hooks this
- *   connector installs), and no route or context call lists the configured hooks.
  * - `mcp-enable`, `mcp-disable`, `mcp-reconnect`, `mcp-remove`, `mcp-add`: native
  *   `/api/experimental/mcp/{server}` routes; the context has only `mcp.list`, and each acts on the MCP
  *   servers every session of the person's server shares.
@@ -43,6 +41,11 @@
  * - `rule-remove`, `rule-set-effect`: `session.update` with `permissions` replaces the whole ruleset,
  *   which races a rule the person's own client adds.
  * - `session-rename` of another session: it may be open in another client of the person's server.
+ *
+ * Not applicable: `hooks` and `hook-*`. The kind describes user-configured hooks, and OpenCode 2.4.3
+ * has none: its config schema (`schema/src/config.ts` `Config.Info`, and `config/experimental.ts`
+ * `ConfigExperimental.Info`) has no hook key, the 1.x `experimental.hook` is gone, and its hooks are
+ * plugin code registered at runtime (`plugin/src/promise/registration.ts` `Hooks`).
  */
 import { createHmac, randomBytes } from "node:crypto";
 import type { NativeActionName, NativeActionOffer, NativeKind, NativeRows } from "@cotal-ai/core";
