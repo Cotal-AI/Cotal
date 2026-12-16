@@ -7,14 +7,15 @@ import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { AGENT_CLUSTER, AGENT_CLUSTER_URN, AGENT_CONTRACTS, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT, nativeControlsContractFor } from "./agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CLUSTER_URN, AGENT_CONTRACTS, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT,
+  NATIVE_CONTROLS_NEGOTIATION, nativeControlsContractFor, type NativeControlsNegotiationReason } from "./agent-endpoint.js";
 import { assertDeadline, epPrincipalCall } from "./endpoint-call.js";
 import { EpEnvelopeError, type EndpointReply } from "./endpoint-envelope.js";
 import type { PrincipalServe, PrincipalServeIntent } from "./endpoint-options.js";
 import { servePrincipalRoute, describeContracts, type EpPrincipalCommandDef, type EpPrincipalServeHandle } from "./endpoint-serve.js";
 import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { processRuntime } from "./process-runtime.js";
-import type { CompiledContract } from "./schema-profile.js";
+import { singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
 import { parseClusterDocument, type DescribeDescriptor } from "./endpoint-cluster.js";
 import { spacePrefix } from "./subjects.js";
 import type { PresenceAgentEndpoint, PresenceNativeControls, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
@@ -38,6 +39,12 @@ const STEER_AS: readonly string[] = ["user", "note"];
 /** The principal endpoint each `{space, runtime id, endpoint}` is served by in this process. Two
  *  would subscribe the same subject and both answer one request (SPEC 13.21). */
 const principalServers = new Map<string, PrincipalServeIntent>();
+const NATIVE_DESCRIBE_MS = 2_000;
+
+function nativeReadUnavailable(reason: NativeControlsNegotiationReason): EpEnvelopeError {
+  return new EpEnvelopeError("unavailable", `native-controls contract negotiation: ${reason}`,
+    [{ kind: NATIVE_CONTROLS_NEGOTIATION, reason }], "not-executed");
+}
 
 /** What the principal-serve component reads from its endpoint. State is read when it is used, never
  *  copied, a field it reassigns is written back through its setter, and every method is looked up on the
@@ -439,9 +446,13 @@ export class EndpointPrincipalServe {
     if (!contract) {
       assertDeadline(deadlineMs);
       const began = performance.now();
-      contract = await this.defaultContract(call);
-      deadlineMs -= Math.floor(performance.now() - began);
-      if (deadlineMs <= 0) throw new EpEnvelopeError("deadline-exceeded", "contract discovery used the request budget", undefined, "not-executed");
+      if (call.endpoint === AGENT_ENDPOINT && call.command === AGENT_CMD_NATIVE_CONTROLS) {
+        contract = await this.nativeReadContract(call);
+        deadlineMs -= Math.floor(performance.now() - began);
+        if (deadlineMs <= 0) throw nativeReadUnavailable("deadline");
+      } else {
+        contract = call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined;
+      }
     }
     if (contract === undefined)
       throw new EpEnvelopeError("bad-request", `no contract is built in for ${call.endpoint}.${call.command}; pass one`, undefined, "not-executed");
@@ -452,35 +463,44 @@ export class EndpointPrincipalServe {
     }, { deadlineMs, ...(call.signal ? { signal: call.signal } : {}) });
   }
 
-  private async defaultContract(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]) {
-    if (call.command === "describe") return describeContracts();
-    if (call.endpoint !== AGENT_ENDPOINT) return undefined;
-    if (call.command !== AGENT_CMD_NATIVE_CONTROLS) return AGENT_CONTRACTS[call.command];
-    const current = AGENT_CONTRACTS[AGENT_CMD_NATIVE_CONTROLS]!.output.closureDigest;
-    if (!call.readerAccepts?.includes(current)) return nativeControlsContractFor();
-    const key = JSON.stringify([call.principal.owner, call.principal.actor, call.principal.uid, call.principal.runtimeId, call.authority]);
-    let seatOutputDigest = this.nativeReadPins.get(key);
-    if (seatOutputDigest === undefined) {
-      seatOutputDigest = await this.describeNativeReadPin(call);
+  private async nativeReadContract(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]) {
+    if (call.readerAccepts === undefined) return nativeControlsContractFor();
+    const key = JSON.stringify([this.identity.space, call.principal.owner, call.principal.actor, call.principal.uid, call.principal.runtimeId, call.authority]);
+    const held = this.nativeReadPins.get(key);
+    const seatOutputDigest = held ?? await this.describeNativeReadPin(call);
+    const contract = nativeControlsContractFor({ seatOutputDigest, readerAccepts: call.readerAccepts });
+    if (!contract) throw nativeReadUnavailable("no-common");
+    if (held === undefined) {
       if (this.nativeReadPins.size >= 256) this.nativeReadPins.delete(this.nativeReadPins.keys().next().value!);
       this.nativeReadPins.set(key, seatOutputDigest);
     }
-    return nativeControlsContractFor({ seatOutputDigest, readerAccepts: call.readerAccepts });
+    return contract;
   }
 
   private async describeNativeReadPin(call: Parameters<EndpointPrincipalServe["callPrincipal"]>[0]): Promise<string> {
-    const reply = await this.callPrincipal({ endpoint: call.endpoint, principal: call.principal, authority: call.authority,
-      command: "describe", deadlineMs: call.deadlineMs, signal: call.signal });
-    if (!reply.ok) throw new EpEnvelopeError(reply.error.code, reply.error.message, reply.error.details, "not-executed");
+    const deadlineMs = Math.min(NATIVE_DESCRIBE_MS, call.deadlineMs);
+    let reply: EndpointReply;
+    try {
+      reply = await this.callPrincipal({ endpoint: call.endpoint, principal: call.principal, authority: call.authority,
+        command: "describe", deadlineMs, signal: call.signal });
+    } catch (error) {
+      const code = error instanceof EpEnvelopeError ? error.code : undefined;
+      throw nativeReadUnavailable(code === "deadline-exceeded" ? "deadline" : code === "permission-denied" ? "refused" : "unreadable");
+    }
+    if (!reply.ok) throw nativeReadUnavailable("refused");
     const descriptor = (reply.data as { descriptor: DescribeDescriptor }).descriptor;
     if (descriptor.endpoint !== call.endpoint || descriptor.owner !== call.principal.owner)
-      throw new EpEnvelopeError("internal", "the principal description did not match the addressed runtime", undefined, "not-executed");
-    for (const artifact of descriptor.clusters) {
-      if (!artifact.document) continue;
-      const cluster = parseClusterDocument(artifact.document);
-      if (cluster.urn === AGENT_CLUSTER_URN)
-        return cluster.commands.find(row => row.name === AGENT_CMD_NATIVE_CONTROLS)?.outputDigest ?? "";
+      throw nativeReadUnavailable("unreadable");
+    try {
+      for (const artifact of descriptor.clusters) {
+        if (!artifact.document || singleDocumentClosure(artifact.document).closureDigest !== artifact.digest) continue;
+        const cluster = parseClusterDocument(artifact.document);
+        const digest = cluster.urn === AGENT_CLUSTER_URN && cluster.commands.find(row => row.name === AGENT_CMD_NATIVE_CONTROLS)?.outputDigest;
+        if (digest) return digest;
+      }
+    } catch {
+      throw nativeReadUnavailable("unreadable");
     }
-    return "";
+    throw nativeReadUnavailable("unreadable");
   }
 }

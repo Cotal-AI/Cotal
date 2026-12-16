@@ -20,6 +20,7 @@ import {
   eventPayloadSubject,
   isEventChannel,
   isPermissionDenied,
+  nativeControlsContractFor,
   noLiveInstances,
   parsePrincipalKey,
   principalKey,
@@ -527,7 +528,9 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
         authority: "owner",
         args,
         deadlineMs: AGENT_CALL_MS,
-        ...(command === AGENT_CMD_NATIVE_CONTROLS ? { readerAccepts: [contract.output.closureDigest] } : { contract }),
+        ...(command === AGENT_CMD_NATIVE_CONTROLS
+          ? { readerAccepts: [contract.output.closureDigest, nativeControlsContractFor().output.closureDigest] }
+          : { contract }),
       });
     } catch (e) {
       const code = (e as { code?: unknown }).code;

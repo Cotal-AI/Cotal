@@ -7289,9 +7289,13 @@ and revision 14 adds optional MCP action persistence to the `native-controls` ou
 through 13 `native-controls` output digest remains accepted on the principal route; a call pinning it
 gets the closed reply without persistence. A caller uses the revision 14 output pin only if the
 inline cluster returned by principal `describe` on the addressed runtime declares that digest and the
-downstream reader accepts it. Otherwise it pins the legacy output; a reader that declares no support
-gets the legacy shape on every page, including pages returned from a cache. A caller can cache the
-description by runtime; it never retries a refused native read to negotiate a pin. The other command digests are unchanged, so a caller pinned
+downstream reader accepts it. A reader that sends no opt-in deliberately pins legacy without discovery
+on every page, including pages returned from a cache. An opting-in reader with no verified common
+digest gets `unavailable`, `not-executed`, with detail `{ kind: "ai.cotal.agent.native-controls-negotiation", reason }`.
+The reason is `unreadable` for a missing or invalid description, `no-common` for no shared digest,
+`refused` for a discovery refusal, or `deadline` when discovery exceeds its budget. The caller may
+cache only verified results for the addressed space, principal, lifecycle and runtime; it never retries
+a refused native read to negotiate a pin. The other command digests are unchanged, so a caller pinned
 to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.

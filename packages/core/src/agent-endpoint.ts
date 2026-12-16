@@ -55,12 +55,20 @@ const LEGACY_NATIVE_CONTROLS = serviceContractTable([{
 }]).contracts;
 
 /** Legacy is the common contract. The current pin needs both runtime discovery and reader opt-in. */
+export function nativeControlsContractFor(opts?: { seatOutputDigest?: string; readerAccepts?: undefined }):
+  Readonly<{ input: CompiledContract; output: CompiledContract }>;
+export function nativeControlsContractFor(opts: { seatOutputDigest?: string; readerAccepts?: readonly string[] }):
+  Readonly<{ input: CompiledContract; output: CompiledContract }> | undefined;
 export function nativeControlsContractFor(opts: { seatOutputDigest?: string; readerAccepts?: readonly string[] } = {}):
-  Readonly<{ input: CompiledContract; output: CompiledContract }> {
+  Readonly<{ input: CompiledContract; output: CompiledContract }> | undefined {
   const current = AGENT_CONTRACTS["native-controls"]!;
-  const digest = current.output.closureDigest;
-  return opts.seatOutputDigest === digest && opts.readerAccepts?.includes(digest)
-    ? current : LEGACY_NATIVE_CONTROLS["native-controls"]!;
+  const legacy = LEGACY_NATIVE_CONTROLS["native-controls"]!;
+  if (opts.readerAccepts === undefined) return legacy;
+  if (opts.seatOutputDigest === current.output.closureDigest && opts.readerAccepts.includes(opts.seatOutputDigest)) return current;
+  // A revision 14 seat also explicitly serves the legacy pin. An older seat only serves legacy.
+  if ((opts.seatOutputDigest === current.output.closureDigest || opts.seatOutputDigest === legacy.output.closureDigest) &&
+      opts.readerAccepts.includes(legacy.output.closureDigest)) return legacy;
+  return undefined;
 }
 
 /** The cluster document of the current revision, deep-frozen. */
