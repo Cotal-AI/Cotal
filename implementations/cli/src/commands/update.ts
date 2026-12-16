@@ -60,6 +60,7 @@ import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConf
 import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
 import { collectUpdateCaches } from "./update-caches.js";
+import { packageInstall, updateThroughSystemUpdater, workerAbsent } from "./update-linux-package.js";
 import { repairOwnedModes } from "./update-modes.js";
 import { reconcileOfflineSkew, repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
@@ -394,6 +395,9 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
 }
 
 async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<string | undefined> {
+  const packaged = args.values.self === true || args.values.check === true ? packageInstall() : undefined;
+  if (packaged?.kind === "package") updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "install", packaged.worker);
+  if (packaged?.kind === "worker-absent" && args.values.self === true) throw workerAbsent();
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
   if (args.values.self === true && existsSync(join(cliPackageRoot(), "desktop-runtime.json"))) {
     throw new CommandFailure("refused", "UNSUPPORTED", "this Cotal runtime belongs to the desktop app; npm self-update would separate it from its bundled runtime", {
