@@ -144,6 +144,7 @@ function MermaidModal({
   onClose: () => void;
 }) {
   const [zoom, setZoom] = useState(1);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const baseWidth = parseSvgWidth(svg);
 
@@ -153,7 +154,17 @@ function MermaidModal({
     closeRef.current?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Tab') {
+        const dialog = dialogRef.current;
+        const first = dialog?.querySelector<HTMLButtonElement>('button:enabled');
+        const last = closeRef.current;
+        if (!dialog || !first || !last) return;
+        const edge = event.shiftKey ? first : last;
+        if (document.activeElement === edge || !dialog.contains(document.activeElement)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      } else if (event.key === 'Escape') {
         event.preventDefault();
         onClose();
       } else if (event.key === '+' || event.key === '=') {
@@ -180,6 +191,7 @@ function MermaidModal({
 
   return createPortal(
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -274,12 +286,12 @@ export function Mermaid({ chart }: { chart: string }) {
     };
   }, [chart, id, resolvedTheme]);
 
-  if (diagram.kind === 'error') throw diagram.error;
-
   const closeModal = useCallback(() => {
     setExpanded(false);
     expandButtonRef.current?.focus();
   }, []);
+
+  if (diagram.kind === 'error') throw diagram.error;
 
   return (
     <figure
