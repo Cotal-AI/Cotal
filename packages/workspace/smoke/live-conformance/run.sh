@@ -113,7 +113,7 @@ fi
 command -v nats-server > /dev/null || { echo "nats-server is not on PATH"; exit 1; }
 # Hermes runs through `uv run --project`, whose first run resolves and installs Hermes: do that once
 # here, so a seat's first start is not spent installing past the Manager's join wait.
-if command -v uv > /dev/null; then
+if want hermes && command -v uv > /dev/null; then
   (cd extensions/connector-hermes && uv sync --quiet > /dev/null 2>&1 && uv run --quiet hermes --version 2>/dev/null | head -1) || echo "hermes: uv could not prepare the connector's Hermes"
 fi
 
