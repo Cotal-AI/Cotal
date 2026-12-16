@@ -119,7 +119,8 @@ On a space that permits opting out, add `--no-events` to disable publication.
 
 ## Check the limits [#limits]
 
-- Operator `cotal spawn --resume <id>` with a raw session ID is unsupported. On Linux, Cotal's saved-session launch picker lists your OpenCode 2.4.3 or 2.5.1 sessions for the launch folder while OpenCode's background service is running (`opencode service start`), and forks the one you choose into a new agent. See [Session lifecycle](opencode-connector-reference.mdx#session-lifecycle).
+- On Linux, `cotal spawn --detach --resume <id>` through a Manager registered to you forks the named idle OpenCode 2.4.3 or 2.5.1 session into a new agent in the same folder. The saved-session picker can also select the source. Both use a running OpenCode background service (`opencode service start`) and leave the source unchanged. See [Session lifecycle](opencode-connector-reference.mdx#session-lifecycle).
+- On 2.4.3 and 2.5.1, the owner can rename the seat's session and enable, disable, reconnect, or remove configured MCP servers in the seat's running OpenCode server. MCP changes are temporary; OpenCode reloads its configured servers on restart.
 - After connector 0.192.0, OpenCode 1.x and 2.x support continuing or reopening a recorded session and pausing and resuming mesh delivery. Sleeping or waking the seat's process also requires a manager with sleep and wake support. The checkpoint lives under `<workspace>/.cotal/opencode-sessions/`. On 1.x a `/new` cutover updates it. Continuing or reopening does not run the boot prompt again.
 - `connectors.opencode.mcpServers` is unsupported. Agents inherit the operator's MCP servers through the config merge, without a Cotal filter for selecting a subset.
 - Spawned agents use `permission: "allow"` unless the launch sets `askPermissions`. Without it, tool calls do not wait for human approval.

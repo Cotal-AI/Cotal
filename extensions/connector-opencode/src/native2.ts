@@ -1,10 +1,12 @@
-import type { NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
-import { oneLine, type NativeDispatcher, type NativeReadQuery } from "@cotal-ai/connector-core";
+import type { NativeActionName, NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
+import { NativeRefused, oneLine, type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
+import { callNativeWrite, mcpOffers, mcpRecords, mcpWrite, openCodeLocation } from "./native-writes2.js";
+import { signInMcp } from "./mcp-sign-in2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 
 interface Deps {
@@ -66,10 +68,32 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   }) : undefined;
   let generation = 0;
   let changed: (() => void) | undefined;
+  const invalidate = () => { generation++; changed?.(); };
+  const writes = new Set<NativeActionName>(stop?.actions);
+  if (version) {
+    writes.add("session-rename");
+    if (deps.profileOwned) writes.add("mcp-sign-in");
+    for (const action of Object.keys(mcpWrite) as (keyof typeof mcpWrite)[]) writes.add(action);
+  }
   return {
     dispatcher: {
       kinds,
-      ...(stop ? { actions: stop.actions, act: stop.act } : {}),
+      ...(version && { actions: writes, async act(request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult> {
+        if (request.action === "task-stop" && stop) return stop.act(request, settle);
+        if (!writes.has(request.action)) throw new NativeRefused("OpenCode does not serve this action.", "unimplemented");
+        try {
+          const result = await actOnRoot(deps, header, request, (outcome) => { invalidate(); settle(outcome); });
+          if (result) return result;
+        } catch (error) {
+          if (error instanceof NativeRefused) throw error;
+          invalidate();
+          throw error;
+        }
+        invalidate();
+        // The native lane can settle this key even when the acknowledgement arrives late.
+        settle({ status: "applied" });
+        return { status: "applied" };
+      } }),
       unsupported: () => version ? undefined : unqualifiedOpenCode2(deps.version),
       watchNative: (watch) => { changed = watch; },
       async read(query) {
@@ -113,10 +137,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
           (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session))));
       const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
         ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
-      if (sessionChanged || viewChanged || jobChanged) {
-        generation++;
-        changed?.();
-      }
+      if (sessionChanged || viewChanged || jobChanged) invalidate();
     },
   };
 }
@@ -125,7 +146,15 @@ type Get = (path: string) => Promise<unknown>;
 
 function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
-    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
+    mcp: async (get) => {
+      const directory = deps.localDirectory?.();
+      const value = await get(directory ? openCodeLocation(ROUTES.mcp[0], directory) : ROUTES.mcp[0]);
+      const location = object(value).location;
+      const local = location && typeof location === "object" && !Array.isArray(location) ? object(location) : undefined;
+      const writable = directory !== undefined && local?.directory === directory && local.workspaceID === undefined &&
+        directory === deps.localDirectory?.() && deps.session() !== undefined;
+      return mcpRows(header, value, writable, deps.profileOwned);
+    },
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
       return extensions(header, plugins, skills);
@@ -173,15 +202,16 @@ function jobRecords(header: Header, sessionID: string, kind: TaskJobKind, value:
 
 const PLAIN_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
 
-function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
-  return array(object(value).data).map((value): NativeRows["mcp"] => {
-    const entry = object(value);
-    const name = identity(entry.name);
-    const row = header("mcp", name, safeName(name) ?? "MCP server", "profile");
-    const connection = mcpState(object(entry.status).status);
-    const title = entry.title;
+function mcpRowKey(name: string, integration: string | undefined) {
+  return integration ? JSON.stringify([name, integration]) : name;
+}
+
+function mcpRows(header: Header, value: unknown, writable: boolean, profileOwned: boolean): NativeRows["mcp"][] {
+  return mcpRecords(value).map(({ name, status, title, integration }): NativeRows["mcp"] => {
+    const row = header("mcp", mcpRowKey(name, integration), safeName(name) ?? "MCP server", "profile");
+    const connection = mcpState(status);
     const description = connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
-    return { ...row, origin: "configured", transport: "other", connection, ...(description && { description }) };
+    return { ...row, actions: writable ? mcpOffers(status, profileOwned && integration !== undefined) : [], origin: "configured", transport: "other", connection, ...(description && { description }) };
   }).sort(byTitle);
 }
 
@@ -232,6 +262,7 @@ async function sessionRows(header: Header, deps: Deps, get: Get): Promise<Native
   const title = typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
   return [{
     ...sessionHeader(header, identity(row.id), title || undefined), current: true,
+    actions: [{ action: "session-rename", availability: "enabled" }],
     state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",
     ...(updatedAt !== undefined && { updatedAt }),
   }];
@@ -265,10 +296,51 @@ async function ownedSession(deps: Deps, get: Get, route: string) {
   const directory = deps.localDirectory?.();
   if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id) || !directory) throw new Error("OpenCode has not confirmed the seat's session and launch directory");
   const row = object(object(await get(route.replace("{id}", encodeURIComponent(id)))).data);
-  if (row.id !== id || deps.session() !== id || object(row.location).directory !== directory || deps.localDirectory?.() !== directory) {
+  const location = object(row.location);
+  if (row.id !== id || deps.session() !== id || location.directory !== directory || location.workspaceID !== undefined || deps.localDirectory?.() !== directory) {
     throw new Error("OpenCode did not confirm the seat's session at its launch directory");
   }
   return row;
+}
+
+async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult | undefined> {
+  const id = deps.session(), directory = deps.localDirectory?.();
+  if (!id || !directory || deps.signal.aborted) throw new NativeRefused("The session is not ready.");
+  const call = callNativeWrite(deps.api, deps.signal);
+  const path = `/api/session/${encodeURIComponent(id)}`;
+  let write: { path: string; init: RequestInit } | undefined;
+  let oauth: string | undefined;
+  try {
+    await ownedSession(deps, call, ROUTES.sessions[0]);
+    if (request.action === "session-rename") {
+      if (sessionHeader(header, id).id !== request.resourceId) throw new NativeRefused("The session is not listed.", "not-found");
+      const { title } = request.args;
+      if (typeof title !== "string" || !title.trim() || !/^[^\p{C}\u2028\u2029]{1,120}$/u.test(title))
+        throw new NativeRefused("The title must be a non-empty single line.", "bad-request");
+      write = { path, init: { method: "PATCH", body: JSON.stringify({ title }) } };
+    } else {
+      const response = await call(openCodeLocation(ROUTES.mcp[0], directory));
+      const location = object(object(response).location);
+      if (location.directory !== directory || location.workspaceID !== undefined) throw new Error("OpenCode did not confirm the launch location");
+      const records = mcpRecords(response);
+      const target = records.filter(({ name, integration }) => header("mcp", mcpRowKey(name, integration), "MCP server", "profile").id === request.resourceId);
+      if (target.length !== 1) throw new NativeRefused("The selected MCP server is no longer listed.", "not-found");
+      const { name, status, integration } = target[0]!;
+      if (!mcpOffers(status, deps.profileOwned && integration !== undefined).some(offer => offer.action === request.action))
+        throw new NativeRefused("The MCP server no longer offers this action.");
+      if (request.action === "mcp-sign-in" && integration) oauth = integration;
+      else write = mcpWrite[request.action as keyof typeof mcpWrite](directory, name);
+    }
+  } catch (error) {
+    if (error instanceof NativeRefused) throw error;
+    throw new NativeRefused("OpenCode could not confirm the selected resource.", "unavailable");
+  }
+  const ownsRoot = () => !deps.signal.aborted && deps.session() === id && deps.localDirectory?.() === directory;
+  if (!ownsRoot()) throw new NativeRefused("The seat no longer owns the selected location.");
+  if (oauth) return signInMcp(deps.api, deps.signal, directory, oauth, ownsRoot, settle);
+  if (!write) throw new NativeRefused("The action is not supported.", "unimplemented");
+  await call(write.path, write.init);
+  return undefined;
 }
 
 function rules(header: Header, session: Record<string, unknown>): NativeRows["rules"][] {

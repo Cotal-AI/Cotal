@@ -71,11 +71,11 @@ cannot show it, with the reason).
 
 OpenCode uses the same native cell numbers:
 
-16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. On 2.4.3 only Tasks advertises an action. An open mesh or an unqualified binary refuses discovery.
-17. The owner's native session read redacts the native title, and the restricted observer cannot call the read. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
-18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
+16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. MCP and Sessions are writable on qualified builds; Tasks is writable on 2.4.3. An open mesh or an unqualified binary refuses discovery.
+17. The owner reads one current session row with a single-line native title of up to 120 code points. A restricted observer is denied without seeing the title. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
+18. OpenCode reads the connection state of connected and failed MCP servers. The owner disconnects the failed fixture and reads back its disabled state.
 19. OpenCode pages its plugins and skills with stable, distinct row IDs.
-20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
+20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. The owner renames the disposable seat and a write on the old revision is refused.
 21. On 2.4.3 the owner can run Compact with no arguments. The empty session reports no change, the seeded session confirms the delayed native summary in `sent-item`, and the next turn replies. The stock 2.0.20 command list omits Compact.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
 23. OpenCode 2.4.3 offers Stop for a real background command. The action confirms the exact process exit on its original key, retires the offer, and refuses a stale stop. A direct subagent stays read-only and settles or disappears. The goal keeps its ID when paused and advances the owner counter when cleared. Tasks returns no command text, prompts or output. OpenCode 2.0.20 refuses Tasks.
