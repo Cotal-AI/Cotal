@@ -50,7 +50,7 @@ function need(name: string): string {
  *  Reads `COTAL_CONTROL_SOCKET`, `COTAL_BRIDGE_SOCKET`, and `COTAL_TOOLS_FILE` from the env, and the
  *  control key and version from the launch material (see controlFromEnv). `managedProfile` is set by
  *  the launcher when the gateway runs the profile it wrote, which `set-model` may rewrite. */
-export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenBridgePipe }, opts: { managedProfile?: boolean } = {}): Sidecar {
+export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenBridgePipe }, opts: { managedProfile?: boolean; adoptedProfile?: boolean } = {}): Sidecar {
   const config = configFromEnv();
   config.connector = "hermes"; // advertise the host harness on our AgentCard (meta.connector)
   // The gateway posts every turn's output, and its own busy notices, back to the channel as a reply
@@ -58,7 +58,7 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
   config.channelRepliesPullOnly = true;
   let bridge: BridgeServer | undefined;
   const agent = new MeshAgent(config, undefined, {
-    commands: { ...hermesCommands(() => bridge, { managedProfile: opts.managedProfile }), native: hermesNative(() => bridge, { managedProfile: opts.managedProfile }) },
+    commands: { ...hermesCommands(() => bridge, opts), native: hermesNative(() => bridge, opts) },
   });
   // The launcher names the turn journal only for an armed event plane; an armed plane without one
   // (a standalone sidecar) has nothing to publish from, so it is refused.

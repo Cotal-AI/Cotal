@@ -13,7 +13,9 @@ anything is written. The functions used are Hermes's own across the supported 0.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -136,3 +138,52 @@ def switch(runner: Any, model: Optional[str], variant: Optional[str], *, catalog
     runs = str(h["model"](written) or "")
     effort = effort_name(h["effort"](written, runs))
     return {"model": runs, **({"variant": effort} if effort is not None else {})}
+
+
+async def switch_session(runner: Any, source: Any, model: Optional[str], variant: Optional[str]) -> dict:
+    """Use Hermes's session-scoped model and reasoning overrides on an adopted profile."""
+    from gateway.platforms.base import MessageEvent, MessageType
+    from hermes_constants import VALID_REASONING_EFFORTS, parse_reasoning_effort
+    from tools import slash_confirm
+    from .commands import operator_commands
+
+    if variant is not None and variant not in ("none", *VALID_REASONING_EFFORTS):
+        raise SwitchRefused("failed-precondition", "Hermes does not take that reasoning effort")
+    if model is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+\-]*", model):
+        raise SwitchRefused("failed-precondition", "use a plain Hermes model ID")
+    offered = {row["name"] for row in operator_commands(runner.config, source) if row["target"] == "command"}
+    if (model is not None and "model" not in offered) or (variant is not None and "reasoning" not in offered):
+        raise SwitchRefused("failed-precondition", "Hermes does not allow that switch in the operator chat")
+    key = runner._session_key_for_source(source)
+
+    def effective_model() -> str:
+        return runner._resolve_session_agent_runtime(source=source, session_key=key)[0]
+
+    if model is not None:
+        # Explicit --session keeps the operator's profile defaults and other chats intact.
+        slash_confirm.clear_if_stale(key)
+        if slash_confirm.get_pending(key):
+            raise SwitchRefused("failed-precondition", "finish the operator chat's pending Hermes confirmation first")
+        before = runner._session_model_overrides.get(key)
+        event = MessageEvent(text=f"/model {model} --session", message_type=MessageType.TEXT, source=source)
+        await runner._handle_model_command(event)
+        if slash_confirm.get_pending(key):
+            slash_confirm.clear(key)
+            raise SwitchRefused("failed-precondition", "Hermes requires its native confirmation; use the operator chat's /model command")
+        after = runner._session_model_overrides.get(key)
+        if after is before:
+            raise SwitchRefused("failed-precondition", "Hermes declined the operator model switch")
+        selected = (after or {}).get("model")
+        if not selected or await asyncio.to_thread(effective_model) != selected:
+            raise RuntimeError("Hermes did not confirm the requested model switch")
+    else:
+        selected = await asyncio.to_thread(effective_model)
+    if not selected:
+        raise RuntimeError("Hermes did not resolve an operator model")
+    if variant is not None:
+        runner._set_session_reasoning_override(key, parse_reasoning_effort(variant))
+        runner._evict_cached_agent(key)
+    effect = effort_name(runner._resolve_session_reasoning_config(source=source, session_key=key, model=selected))
+    if variant is not None and effect != variant:
+        raise RuntimeError("Hermes did not confirm the requested reasoning effort")
+    return {"model": selected, **({"variant": effect} if effect is not None else {})}
