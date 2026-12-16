@@ -32,7 +32,8 @@
  * `unknown` until Codex reports `thread/archived` or `thread/unarchived` for that thread.
  * `mcp-sign-in` is offered on an HTTP MCP server Codex reports not signed in (see native-mcp.ts).
  * A skill row offers `extension-enable` or `extension-disable` (see native-skills.ts), and a setting
- * from the seat's own Codex config `setting-set` (see native-settings.ts). Resource ids are HMACs of the
+ * from the seat's own Codex config `setting-set` (see native-settings.ts), and a background terminal
+ * `task-stop` (see native-tasks.ts). Resource ids are HMACs of the
  * native id under a key this process draws, so a session keeps its id across reads and nothing
  * outside this process can turn one back into a Codex thread id.
  */
@@ -44,6 +45,7 @@ import { checkpointPage } from "./checkpoints.js";
 import { mcpSignIn } from "./native-mcp.js";
 import { settingWrites } from "./native-settings.js";
 import { skillSwitch } from "./native-skills.js";
+import { taskStop } from "./native-tasks.js";
 import { activeSubagentRows } from "./native-subagents.js";
 import { accountRows, extensionInventory, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
@@ -53,11 +55,11 @@ const WITH_CHECKPOINTS: ReadonlySet<NativeKind> = new Set([...CODEX_NATIVE_KINDS
 const MAX_MCP_SERVERS = 256;
 /** The actions the Codex seat carries out. */
 export const CODEX_NATIVE_ACTIONS: ReadonlySet<NativeActionName> =
-  new Set(["session-rename", "session-archive", "session-unarchive", "mcp-sign-in", "extension-enable", "extension-disable", "setting-set"]);
+  new Set(["session-rename", "session-archive", "session-unarchive", "mcp-sign-in", "extension-enable", "extension-disable", "setting-set", "task-stop"]);
 
 /** The native writes, as `AppServerDriver.nativeWrite` sends them. */
-export type NativeWriteMethod = "thread/archive" | "thread/unarchive" | "mcpServer/oauth/login" | "skills/config/write" | "config/batchWrite";
-export interface NativeWriteParams { threadId?: string; name?: string; timeoutSecs?: number; path?: string; enabled?: boolean; key?: string; value?: string | boolean }
+export type NativeWriteMethod = "thread/archive" | "thread/unarchive" | "mcpServer/oauth/login" | "skills/config/write" | "config/batchWrite" | "thread/backgroundTerminals/terminate";
+export interface NativeWriteParams { threadId?: string; name?: string; timeoutSecs?: number; path?: string; enabled?: boolean; key?: string; value?: string | boolean; processId?: string }
 
 /** What the native reads need from the seat's app-server client. */
 export interface NativeHost {
@@ -106,6 +108,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
   const signIn = mcpSignIn(host);
   const switches = skillSwitch(host);
   const settings = settingWrites(host, (n) => idOf("settings", n));
+  const stops = taskStop(host);
   let generation = 0;
   const snapshot = (kind: string): string => `${kind}:${generation}`;
   const thread = (): string => {
@@ -169,6 +172,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       ]);
       if (host() !== live || live.thread !== t) throw new Error("the Codex thread changed during the tasks read");
       const rows = [...taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n)), ...subagents];
+      stops.listed(t, terminals, rows, (n) => idOf("tasks:terminal", n));
       // A background process or worker can end without a native view notification. Bind pages to the rows.
       return pageOf(rows, q, idOf(snapshot("tasks"), JSON.stringify([t, rows])));
     },
@@ -185,7 +189,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     },
   };
 
-  const acts = nativeActions(host, threads, archivedRows, { signIn, switches, settings });
+  const acts = nativeActions(host, threads, archivedRows, { signIn, switches, settings, stops });
   return {
     get kinds() { return host().supportsCheckpoints ? WITH_CHECKPOINTS : CODEX_NATIVE_KINDS; },
     actions: CODEX_NATIVE_ACTIONS,
@@ -213,9 +217,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
 
 /** The native actions, and the notifications that settle one whose answer was lost or came later. */
 function nativeActions(host: () => NativeHost, threads: ReadonlyMap<string, string>, archivedRows: ReadonlyMap<string, boolean>, more: {
-  signIn: ReturnType<typeof mcpSignIn>; switches: ReturnType<typeof skillSwitch>; settings: ReturnType<typeof settingWrites>;
+  signIn: ReturnType<typeof mcpSignIn>; switches: ReturnType<typeof skillSwitch>; settings: ReturnType<typeof settingWrites>; stops: ReturnType<typeof taskStop>;
 }) {
-  const { signIn, switches, settings } = more;
+  const { signIn, switches, settings, stops } = more;
   const naming = sessionNaming(host, threads);
   const archiving = sessionArchiving(host, threads, archivedRows);
   return {
@@ -225,12 +229,14 @@ function nativeActions(host: () => NativeHost, threads: ReadonlyMap<string, stri
       if (req.action === "mcp-sign-in") return signIn.act(req, settle);
       if (req.action === "extension-enable" || req.action === "extension-disable") return switches.act(req, settle);
       if (req.action === "setting-set") return settings.act(req, settle);
+      if (req.action === "task-stop") return stops.act(req, settle);
       throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
     },
     observe(method: string, params?: Record<string, unknown>): void {
       if (method === "thread/name/updated") naming.observe(params);
       if (method === "thread/archived" || method === "thread/unarchived") archiving.observe(method, params);
       signIn.observe(method, params);
+      stops.observe(method, params);
     },
   };
 }

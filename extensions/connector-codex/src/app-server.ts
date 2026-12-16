@@ -123,8 +123,9 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
  *  before it archives it (codex-cli 0.173.0). `mcpServer/oauth/login` starts a sign-in to one MCP
  *  server of the seat's own thread. `skills/config/write` turns one listed skill on or off in the
  *  config of the seat's own CODEX_HOME. `config/batchWrite` sets one listed scalar in the seat's
- *  own config.toml, which is the only file Codex writes, and reloads it into the thread. */
-export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive", "mcpServer/oauth/login", "skills/config/write", "config/batchWrite"]);
+ *  own config.toml, which is the only file Codex writes, and reloads it into the thread.
+ *  `thread/backgroundTerminals/terminate` stops one background process of the seat's own thread. */
+export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive", "mcpServer/oauth/login", "skills/config/write", "config/batchWrite", "thread/backgroundTerminals/terminate"]);
 /** The config keys `config/batchWrite` may set, each one scalar of the seat's own config.toml. */
 const WRITABLE_CONFIG_KEYS: ReadonlySet<string> = new Set(["model_verbosity", "check_for_update_on_startup"]);
 const THREAD_WRITES: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
@@ -465,8 +466,13 @@ export class AppServerDriver extends EventEmitter {
    *  {@link NATIVE_WRITE_METHODS} is sent, and never for the seat's own thread. It has the native
    *  deadline and does not count toward the consecutive timeouts. An error answer throws
    *  {@link AppServerRpcError} and Codex changed nothing; a write that timed out may have landed. */
-  nativeWrite(method: string, params: { threadId?: string; name?: string; timeoutSecs?: number; path?: string; enabled?: boolean; key?: string; value?: string | boolean }): Promise<unknown> {
+  nativeWrite(method: string, params: { threadId?: string; name?: string; timeoutSecs?: number; path?: string; enabled?: boolean; key?: string; value?: string | boolean; processId?: string }): Promise<unknown> {
     if (!NATIVE_WRITE_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native action`));
+    if (method === "thread/backgroundTerminals/terminate") {
+      if (!this.threadId || params.threadId !== this.threadId || typeof params.processId !== "string" || !/^[0-9]{1,10}$/.test(params.processId))
+        return Promise.reject(new Error("a terminal stop names one process of the seat's own thread"));
+      return this.request(method, { threadId: params.threadId, processId: params.processId }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+    }
     if (method === "config/batchWrite") {
       if (typeof params.key !== "string" || !WRITABLE_CONFIG_KEYS.has(params.key) || (typeof params.value !== "string" && typeof params.value !== "boolean"))
         return Promise.reject(new Error("a setting names one listed config key and a scalar"));

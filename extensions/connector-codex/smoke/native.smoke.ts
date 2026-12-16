@@ -5,7 +5,7 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: mcp, extensions, sessions and settings are writable. The measured build adds read-only conversation points;
+ * Covered: mcp, extensions, sessions, tasks and settings are writable. The measured build adds read-only conversation points;
  * otherwise `checkpoints` is unimplemented. Rules are never served. Pages use the wire row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
@@ -59,6 +59,8 @@ class FakeHost extends EventEmitter implements NativeHost {
   writeAnswer: "ok" | "rpc-error" | "lost" = "ok";
   /** The state `skills/config/write` reports, when it reports another than asked. */
   skillAnswer: boolean | undefined;
+  /** What `thread/backgroundTerminals/terminate` answers. */
+  terminateAnswer: unknown = { terminated: true };
   /** What `mcpServer/oauth/login` answers when it answers. */
   loginAnswer: unknown = { authorizationUrl: "https://auth.example.test/authorize?client_id=c&state=s", loginId: "login-1" };
   constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
@@ -67,6 +69,7 @@ class FakeHost extends EventEmitter implements NativeHost {
     if (this.writeAnswer === "rpc-error") throw new AppServerRpcError(-32600, "no rollout found for thread id private-detail");
     if (this.writeAnswer === "lost") throw new Error(`${method} timed out after 10000ms`);
     if (method === "skills/config/write") return { effectiveEnabled: this.skillAnswer ?? params.enabled };
+    if (method === "thread/backgroundTerminals/terminate") return structuredClone(this.terminateAnswer);
     return method === "mcpServer/oauth/login" ? structuredClone(this.loginAnswer) : {};
   }
   async nameThread(threadId: string, name: string): Promise<void> {
@@ -119,8 +122,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the nine kinds Codex reads, in schema order, mcp, extensions, sessions and settings writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind === "sessions" || kind === "mcp" || kind === "extensions" || kind === "settings" }))),
+  check("the catalog lists the nine kinds Codex reads, in schema order, mcp, extensions, sessions, tasks and settings writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"].map((kind) => ({ kind, writable: kind !== "history" && kind !== "accounts" && kind !== "limits" && kind !== "hooks" }))),
     cat.ok ? cat.data : cat);
   check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
   for (const kind of ["checkpoints", "rules"]) {
@@ -412,8 +415,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   });
   const lane = laneFor(host);
   const withoutGoals = await page(lane, "tasks");
-  check("tasks: a native Goals-disabled reply omits only the goal", valid(withoutGoals) && withoutGoals.items.length === 1 &&
-    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 0, withoutGoals.items);
+  check("tasks: a native Goals-disabled reply omits only the goal; a terminal with no command item offers the stop locked", valid(withoutGoals) && withoutGoals.items.length === 1 &&
+    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 1 && withoutGoals.items[0].actions[0]!.availability === "locked", withoutGoals.items);
   for (const [label, error] of [
     ["another invalid request", new AppServerRpcError(-32600, "thread not found")],
     ["the same message with a different RPC code", new AppServerRpcError(-32601, message)],
@@ -710,6 +713,66 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   }
 }
 
+// ---- task-stop --------------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-task-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-task-${++n}`; })();
+  const setup = () => {
+    const host = new FakeHost({ ...base(), "thread/goal/get": () => ({ goal: null }),
+      "thread/backgroundTerminals/list": () => ({ data: [
+        { itemId: "cmd-done", processId: "4101", command: "npm run dev", cwd: CWD, osPid: 9001, cpuPercent: null, rssKb: null },
+        { itemId: "cmd-live", processId: "4102", command: "make test", cwd: CWD, osPid: 9002, cpuPercent: null, rssKb: null },
+      ], nextCursor: null }) });
+    host.emit("native", "item/completed", { threadId: THREAD, turnId: "t1", item: { type: "commandExecution", id: "cmd-done" } });
+    return { host, lane: laneFor(host) };
+  };
+  const act = (lane: NativeLane, view: Page<"tasks">, resourceId: string) =>
+    lane.act({ runtimeId: "rt-codex", revision: view.revision, key: key(), action: "task-stop", resourceId, args: {} }, budget(), { ...caller, envelopeId: env() });
+  const stops = (h: FakeHost) => h.calls.filter((c) => c.method === "thread/backgroundTerminals/terminate");
+  const terminalsOf = (v: Page<"tasks">) => v.items.filter((r) => r.taskType === "terminal");
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "tasks");
+    const [done, live] = terminalsOf(view);
+    check("task-stop: a terminal whose command completed offers it; the running turn's command offers it locked; no command or pid on the wire",
+      JSON.stringify(done?.actions) === JSON.stringify([{ action: "task-stop", availability: "enabled" }]) && live?.actions[0]?.availability === "locked"
+      && valid(view) && view.items.every((r) => !nativeRowDefect("tasks", r)) && !/npm run dev|make test|9001|4101/.test(JSON.stringify(view)), view.items);
+    const r = await act(lane, view, done!.id);
+    check("task-stop: thread/backgroundTerminals/terminate of that process on the seat's thread, applied on terminated true",
+      r.ok && r.data.state.status === "applied" && stops(host).length === 1 && JSON.stringify(stops(host)[0]!.params) === JSON.stringify({ threadId: THREAD, processId: "4101" }), { r, s: stops(host) });
+    const locked = await act(lane, await page(lane, "tasks"), live!.id);
+    check("task-stop: the running turn's command is refused before Codex is asked", (!locked.ok || locked.data.state.status === "refused") && stops(host).length === 1, locked);
+  }
+  {
+    const { host, lane } = setup();
+    let view = await page(lane, "tasks");
+    host.terminateAnswer = { terminated: false };
+    const gone = await act(lane, view, terminalsOf(view)[0]!.id);
+    check("task-stop: Codex answering terminated false is refused", gone.ok && gone.data.state.status === "refused", gone);
+    host.writeAnswer = "rpc-error";
+    view = await page(lane, "tasks");
+    const refused = await act(lane, view, terminalsOf(view)[0]!.id);
+    check("task-stop: Codex's error answer is refused, with none of Codex's words", refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("private-detail"), refused);
+    host.writeAnswer = "lost";
+    view = await page(lane, "tasks");
+    const lost = await act(lane, view, terminalsOf(view)[0]!.id);
+    check("task-stop: a lost answer is unknown", lost.ok && lost.data.state.status === "unknown", lost);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "tasks");
+    host.thread = "01a230c0-0000-7000-8000-00000000ffff";
+    const swapped = await act(lane, view, terminalsOf(view)[0]!.id);
+    host.thread = THREAD;
+    check("task-stop: after the seat's thread changed, the old row is refused", (!swapped.ok || swapped.data.state.status === "refused") && stops(host).length === 0, swapped);
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const bad = await driver.nativeWrite("thread/backgroundTerminals/terminate", { threadId: THREAD, processId: "4101" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver stops terminals only on its own running thread", bad === "a terminal stop names one process of the seat's own thread", bad);
+  }
+}
+
 // ---- setting-set ------------------------------------------------------------------------------------
 {
   const key = (() => { let n = 0; return () => `codex-setting-key-${String(++n).padStart(4, "0")}`; })();
@@ -934,7 +997,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
       && !own.actions.some((a) => a.action === "session-archive" || a.action === "session-unarchive"), view.items);
     const cat = await read(lane, "catalog");
     const writable = cat.ok ? (cat.data as { items: { kind: string; writable: boolean }[] }).items.filter((r) => r.writable).map((r) => r.kind) : undefined;
-    check("the catalog says mcp, extensions, sessions and settings are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "extensions", "sessions", "settings"]), cat);
+    check("the catalog says mcp, extensions, sessions, tasks and settings are writable", JSON.stringify(writable) === JSON.stringify(["mcp", "extensions", "sessions", "tasks", "settings"]), cat);
     const r = await act(lane, view, "session-archive", saved.id);
     check("archive: thread/archive for that thread only, and Codex's answer reads applied",
       r.ok && r.data.state.status === "applied" && writes(host).length === 1 && writes(host)[0]!.method === "thread/archive" && writes(host)[0]!.params.threadId === SAVED, { r, w: writes(host) });
