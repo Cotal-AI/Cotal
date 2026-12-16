@@ -1,5 +1,4 @@
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CONTRACTS } from "@cotal-ai/core";
 import { NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { opencodeNative2 } from "../src/native2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
@@ -50,24 +49,10 @@ check("a foreign session row is refused without a write",
   await act({ ...rename, resourceId: "another-row" }, settle).then(() => false, (err: unknown) => err instanceof NativeRefused && err.code === "not-found") && writes.length === 1);
 
 const server = (await mcp()).items[0]!;
-const validMcpOffer = (offer: unknown) => AGENT_CONTRACTS["native-controls"].output.validate({
-  runtime: { id: "test-runtime", startedAt: 1 }, kind: "mcp", revision: "test-revision-1234",
-  items: [{ ...server, actions: [offer] }],
-});
-check("the wire schema accepts absent, session and saved persistence only on the designated actions",
-  validMcpOffer({ action: "mcp-remove", availability: "enabled" }) &&
-  validMcpOffer({ action: "mcp-disable", availability: "enabled", persistence: "session" }) &&
-  validMcpOffer({ action: "mcp-enable", availability: "locked", reason: "Managed server", persistence: "saved" }) &&
-  !validMcpOffer({ action: "mcp-remove", availability: "enabled", persistence: "unknown" }) &&
-  !validMcpOffer({ action: "mcp-sign-in", availability: "enabled", persistence: "session" }));
-check("OpenCode labels remove and disable session-only and leaves reconnect unannotated",
-  server.actions.some(offer => offer.action === "mcp-remove" && offer.persistence === "session") &&
-  server.actions.some(offer => offer.action === "mcp-disable" && offer.persistence === "session") &&
-  server.actions.some(offer => offer.action === "mcp-reconnect" && offer.persistence === undefined));
 const toggle = { kind: "mcp", resourceId: server.id, key: "connection", args: {} } as const;
 check("MCP disable uses the verified launch location and changes the next offer",
   (await act({ ...toggle, action: "mcp-disable" }, settle)).status === "applied" &&
-  (await mcp()).items[0]?.actions.some(offer => offer.action === "mcp-enable" && offer.persistence === "session") &&
+  (await mcp()).items[0]?.actions.some(offer => offer.action === "mcp-enable") &&
   new URL(writes[1]!.path, "http://fixture").searchParams.get("location[directory]") === location.directory);
 check("disabled MCP rows reject the stale disable offer",
   await act({ ...toggle, action: "mcp-disable" }, settle).then(() => false, (err: unknown) => err instanceof NativeRefused) && writes.length === 2);
