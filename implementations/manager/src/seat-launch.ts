@@ -733,6 +733,7 @@ export class SeatLaunch {
     const id = opts.resume;
     if (!isSessionHandle(opts.resume)) {
       if (!id || !connector.sessions?.captureResume) return undefined;
+      if (opts.resumeClaim !== undefined) return "resume: a local session ID does not take a carried transcript";
       const source = await this.harnessSessions.resolveResume(id, { caller, connector, cwd, ...harness });
       if ("refusal" in source) return source.refusal;
       harness.resumeSource = source;

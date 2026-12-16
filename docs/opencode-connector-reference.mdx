@@ -36,7 +36,7 @@ Browser skill on 2.4.3 when it is listed. A project skill with the same name doe
 Skill descriptions appear on one line, up to 240 Unicode code points. The view omits descriptions
 with path or address syntax and does not show skill paths or bodies.
 
-This dispatcher does not serve limits or hooks. Stop for a running background command is its only action.
+This dispatcher does not serve limits or hooks. On 2.4.3 it also offers Stop for running background commands.
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
@@ -469,6 +469,9 @@ A message queued behind a running turn does not start a run of its own while it 
 steers a native prompt into a running execution, the connector closes the current run when OpenCode
 delivers that prompt. The next run starts with the next step's output. If OpenCode records an end
 without output, the connector publishes the start with that end.
+OpenCode 2.x's [`prompt` endpoint](https://opencode.ai/docs/build/api#tag-session) can steer the
+session's inbox. It has no expected execution ID, so Cotal cannot offer steering pinned to a
+displayed turn.
 On 2.x the connector reads the session it launched
 through OpenCode's message list, `GET /api/session/:id/message`, from its first record, and publishes
 each item once it is final. Text and reasoning are final when their model step has finished

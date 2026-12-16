@@ -767,7 +767,7 @@ const oc = createServer((req, res) => {
       return json(res, 200, { data: [{ key: "cotal-persona", value: instructionValue }] });
     }
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
-    if (req.method === "GET" && req.url?.split("?")[0] === "/api/mcp") return json(res, 200, { data: [] });
+    if (req.method === "GET" && req.url?.split("?")[0] === "/api/mcp") return json(res, 200, { location, data: [] });
     if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
     if (req.method === "GET" && req.url === "/api/skill") {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });

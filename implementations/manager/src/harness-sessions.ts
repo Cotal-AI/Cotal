@@ -203,7 +203,7 @@ export class HarnessSessions {
       if (source.cwd !== opts.cwd || !nativeKey(source.store) || !nativeKey(source.revision) ||
           !(source.snapshot instanceof Uint8Array) || source.snapshot.byteLength < 1 || source.snapshot.byteLength > LOCAL_FORK_SNAPSHOT_MAX_BYTES)
         throw new Error("the connector did not capture a bounded snapshot for this launch directory");
-      return source;
+      return Object.freeze({ cwd: source.cwd, store: source.store, revision: source.revision, snapshot: source.snapshot });
     } catch (error) {
       logLocal(opts.connector.name, "capture for resume failed", error);
       return { refusal: `resume: ${opts.connector.name} could not read an idle saved session with that ID in the launch directory; see the Manager log` };

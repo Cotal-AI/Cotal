@@ -48,7 +48,6 @@ import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
-import { opencodeSteer2 } from "./steer2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
@@ -234,12 +233,6 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
   const controller = new AbortController(); // aborted when teardown begins
   let stopping: Promise<void> | undefined;
   let quiescing = false;
-  const steer = eventsArmed && qualifiedOpenCode2Version(version) ? opencodeSteer2(opencodeApi, controller.signal, () => {
-    const runId = events?.openRunId;
-    if (!runId || !createdSession || sessionID !== createdSession || execution !== "running" ||
-        started?.aggregateID !== createdSession || quiescing || agent.quiesced) return undefined;
-    return { threadId: createdSession, runId, execution: started.seq };
-  }, () => execution === "running" ? started?.seq : undefined) : undefined;
   let activeNativeHooks = 0;
   // The session's mode, served when the launch installed the cotal agents (options2.ts).
   const modes = process.env.COTAL_OPENCODE_MODES === "1" ? opencodeOptions({ api: opencodeApi, ensureSession, session: () => sessionID }) : undefined;
@@ -270,7 +263,6 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
       ...commands.dispatcher,
       ...(modes && { options: modes.dispatcher }),
       native: native.dispatcher,
-      ...(steer && { steer: steer.dispatcher }),
       ...(qualifiedOpenCode2Version(version) ? {
         listModelChoices: (signal: AbortSignal) => listOpenCode2ModelChoices(opencodeApi,
           () => createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
@@ -591,7 +583,6 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
       return;
     }
     execution = undefined;
-    if (sessionID) steer?.ended(sessionID);
     asks.turnEnded();
     // OpenCode records no `idle` for an execution a rejected permission or a dismissed question
     // interrupted (measured on 2.0.24), so its run closes here, after a flush maps its last records.
@@ -732,8 +723,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
   // events to presence and turn-end/ack the same way plugin.ts's own event switch does, trimmed to
   // this adapter's single-session scope (no swap, no `/new` reset), and wakes the event plane.
   const loopSeat = {
-    agent, commands, modes, plane, asks, events, safeStatus, completeTurn,
-    native: { event(ev: OpenCode2Event) { native.event(ev); steer?.event(ev); } },
+    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn,
     ack: () => batch.ack(), abandon: () => batch.abandon(),
     state: {
       get sessionID() { return sessionID; }, set sessionID(v) { sessionID = v; },

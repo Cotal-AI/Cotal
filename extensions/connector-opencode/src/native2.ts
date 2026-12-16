@@ -121,7 +121,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     event(ev) {
       stop?.event(ev);
       const session = deps.session();
-      const sessionChanged = session && ev.durable?.aggregateID === session &&
+    const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
           (version !== undefined && ev.data?.sessionID === session &&
             (ev.type === "session.renamed" || ev.type === "session.permissions" || REVERT_EVENT.test(ev.type) ||
@@ -146,7 +146,11 @@ function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => P
     mcp: async (get) => {
       const directory = deps.localDirectory?.();
       const value = await get(directory ? openCodeLocation(ROUTES.mcp[0], directory) : ROUTES.mcp[0]);
-      return mcpRows(header, value, directory !== undefined && directory === deps.localDirectory?.() && deps.session() !== undefined);
+      const location = object(value).location;
+      const local = location && typeof location === "object" && !Array.isArray(location) ? object(location) : undefined;
+      const writable = directory !== undefined && local?.directory === directory && local.workspaceID === undefined &&
+        directory === deps.localDirectory?.() && deps.session() !== undefined;
+      return mcpRows(header, value, writable);
     },
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
@@ -307,7 +311,10 @@ async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest):
         throw new NativeRefused("The title must be a non-empty single line.", "bad-request");
       write = { path, init: { method: "PATCH", body: JSON.stringify({ title }) } };
     } else {
-      const records = mcpRecords(await call(openCodeLocation(ROUTES.mcp[0], directory)));
+      const response = await call(openCodeLocation(ROUTES.mcp[0], directory));
+      const location = object(object(response).location);
+      if (location.directory !== directory || location.workspaceID !== undefined) throw new Error("OpenCode did not confirm the launch location");
+      const records = mcpRecords(response);
       const target = records.filter(({ name }) => header("mcp", name, "MCP server", "profile").id === request.resourceId);
       if (target.length !== 1) throw new NativeRefused("The selected MCP server is no longer listed.", "not-found");
       const { name, status } = target[0]!;
