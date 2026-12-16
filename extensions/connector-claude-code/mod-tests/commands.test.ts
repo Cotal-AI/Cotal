@@ -139,11 +139,12 @@ function seat(on: On, options: Options = {}) {
     record.aborts.push(e.turnId)
     return options.abort?.(e.turnId) ?? { value: undefined }
   })
-  // A session.load hook vetoes with { skip } ahead of next, or hands up the { id } next(e) resolved:
-  // "{ id } is core's alone: hand up what next gave" (SessionLoadResult).
-  on('session.load', ($, e, next) => {
+  // The test's hooks sit beneath every plugin and nothing answers beneath them, so the mod's
+  // $.session.load is answered here as a call on $, with { value }; { skip } is the veto. The event
+  // carries the calling plugin's name, so the hook names every plugin.
+  on('session.load', { plugin: '*' }, ($, e) => {
     record.loads.push(e)
-    return options.loadSkip !== undefined ? { skip: options.loadSkip } : next(e)
+    return options.loadSkip !== undefined ? { skip: options.loadSkip } : { value: { id: 'sdk-session' } }
   })
   on('session.messages', () => {
     if (typeof options.messages === 'function') return { value: [...options.messages()] }
