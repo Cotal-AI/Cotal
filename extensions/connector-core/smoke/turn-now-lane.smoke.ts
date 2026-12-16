@@ -1,5 +1,5 @@
 /**
- * `turn-now` on the command lane (SPEC 13.22, contract revision 13), with a fake dispatcher and fake
+ * `turn-now` on the command lane (SPEC 13.22), with a fake dispatcher and fake
  * timers. Each block is one rule: nothing starts until the stop has answered, so a stop that names no
  * turn can at worst find the turn already ended and stop nothing; the words go ahead of every queued
  * command and turn; a stop that did not take leaves the words queued, and `command-cancel` removes
@@ -11,7 +11,7 @@
  */
 import { mock } from "node:test";
 import { performance } from "node:perf_hooks";
-import type { CommandState } from "@cotal-ai/core";
+import { AGENT_COMMAND_STATE_DETAIL, type CommandState } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { CommandRefused, createCommandLane, servedCommands, type AgentTurn, type CommandDispatcher, type CommandLane } from "../src/agent-commands.js";
 
@@ -206,6 +206,118 @@ for (const deadlineMs of [11_000, 20_000, undefined]) {
   const bare = createCommandLane(noHandle as unknown as CommandDispatcher, () => {});
   const u = await now(bare, "x");
   check("T4 and turn-now is unimplemented", !u.ok && u.error.code === "unimplemented", u);
+}
+
+// ── promote an existing turn in place ──
+const promote = (lane: CommandLane, id: string, key = KEY(), envelopeId?: string) =>
+  call(lane, "turn-now", { id, key }, { deadlineMs: 20_000, id: envelopeId });
+const queueTurn = async (lane: CommandLane, text: string) => {
+  const r = await call(lane, "turn", { text });
+  if (!r.ok) throw new Error(`could not queue ${text}: ${r.error.code}`);
+  return r.data.id;
+};
+{
+  const h = harness();
+  h.setRunning(undefined);
+  const delivered: AgentTurn[] = [];
+  const admissions: string[] = [];
+  const lane = createCommandLane({ ...h.d, images: true, turn: async (t) => { delivered.push(t); } }, () => {}, undefined, {
+    admit: ({ id }) => { admissions.push(id); return true; }, state: () => {},
+  });
+  const images = [{ mimeType: "image/png", data: "iVBORw0KGgo=" }];
+  const queued = await call(lane, "turn", { text: "promote me", images });
+  if (!queued.ok) throw new Error("could not queue the turn with an image");
+  const id = queued.data.id;
+  await queueTurn(lane, "ordinary");
+  const earlier = await now(lane, "earlier turn-now");
+  for (let i = 0; i < 5; i++) await queueTurn(lane, `waiting ${i}`);
+  h.setRunning("turn-1");
+  const pending = promote(lane, id);
+  const take = lane.dispatchNext();
+  const held = delivered.length === 0;
+  h.stops[0]?.answer("interrupted");
+  const r = await pending;
+  await take;
+  h.setRunning(undefined);
+  const already = await promote(lane, id);
+  while (lane.queued) await lane.dispatchNext();
+  check("queued id: promotion at capacity keeps the id, image and read-back admission, stays behind earlier turn-now work, and stops once before dispatch",
+    held && h.stops.length === 1 && h.stops[0]?.handle === "turn-1" && earlier.ok
+    && r.ok && same(r.data, { id, stopped: "interrupted", where: "queued", ahead: 1, as: "user" })
+    && already.ok && already.data.ahead === 1 && delivered[0]?.id === earlier.data.id
+    && delivered[1]?.id === id && delivered[1].text === "promote me" && same(delivered[1].images, images)
+    && delivered[2]?.text === "ordinary" && delivered.filter((t) => t.id === id).length === 1
+    && admissions.length === 8 && admissions.filter((x) => x === id).length === 1,
+    { r, already, delivered, admissions, log: h.log });
+}
+{
+  const h = harness();
+  let accept!: () => void;
+  const dispatched: (string | undefined)[] = [];
+  const lane = createCommandLane({ ...h.d, turn: (t) => {
+    dispatched.push(t.id);
+    return dispatched.length === 1 ? new Promise<void>((resolve) => { accept = resolve; }) : Promise.resolve();
+  } }, () => {});
+  const id = await queueTurn(lane, "dispatching");
+  const first = await queueTurn(lane, "first waiting");
+  const second = await queueTurn(lane, "second waiting");
+  const cancelled = await queueTurn(lane, "cancelled");
+  await call(lane, "command-cancel", { id: cancelled });
+  const taking = lane.dispatchNext();
+  const taken = await promote(lane, id);
+  accept();
+  await taking;
+  const started = await promote(lane, id);
+  const ended = await promote(lane, cancelled);
+  const command = await call(lane, "command", { target: "command", name: "review" });
+  if (!command.ok) throw new Error("could not queue a command");
+  const notTurn = await promote(lane, command.data.id);
+  await lane.dispatchNext();
+  await lane.dispatchNext();
+  check("queued id: taken, started and cancelled report their state without moving work or stopping the harness; a queued command is refused",
+    ([[taken, "taken"], [started, "started"], [ended, "cancelled"]] as const).every(([r, kind]) =>
+      !r.ok && r.error.code === "conflict" && r.error.outcome === "not-executed"
+      && same(r.error.details, [{ kind: AGENT_COMMAND_STATE_DETAIL, state: { kind } }]))
+    && !notTurn.ok && notTurn.error.code === "failed-precondition" && notTurn.error.outcome === "not-executed"
+    && h.stops.length === 0 && !lane.ownerFirst && same(dispatched, [id, first, second]), { taken, started, ended, notTurn, dispatched, log: h.log });
+}
+{
+  const h = harness();
+  const lane = createCommandLane(h.d, () => {});
+  await queueTurn(lane, "untouched");
+  const r = await promote(lane, "a".repeat(26));
+  check("queued id: an unknown id is not-found and not-executed", !r.ok && r.error.code === "not-found" && r.error.outcome === "not-executed"
+    && h.stops.length === 0 && lane.queued === 1 && !lane.ownerFirst, r);
+}
+{
+  const h = harness();
+  const lane = createCommandLane(h.d, () => {});
+  const id = await queueTurn(lane, "once");
+  const other = await queueTurn(lane, "other");
+  const key = KEY();
+  const pending = promote(lane, id, key, "promote-replay");
+  const inFlight = promote(lane, id, key);
+  h.stops[0]?.answer("interrupted");
+  const first = await pending;
+  const concurrent = await inFlight;
+  await lane.dispatchNext();
+  const repeated = await promote(lane, id, key);
+  const replayed = await promote(lane, other, KEY(), "promote-replay");
+  const otherId = await promote(lane, other, key);
+  const text = await now(lane, "once", { key });
+  check("queued id: a matching key or envelope replay returns the first receipt; another item or input form cannot reuse the key",
+    first.ok && [concurrent, repeated, replayed].every((r) => r.ok && same(r.data, first.data)) && h.stops.length === 1 && lane.queued === 1
+    && [otherId, text].every((r) => !r.ok && r.error.code === "bad-request" && r.error.outcome === "not-executed"
+      && same(r.error.details, [{ kind: "ai.cotal.agent.turn-now-key-conflict", heldId: id }])), { first, concurrent, repeated, replayed, otherId, text });
+}
+{
+  const h = harness();
+  h.setRunning(undefined);
+  const lane = createCommandLane(h.d, () => {});
+  const id = await queueTurn(lane, "original");
+  const r = await call(lane, "turn-now", { id, text: "other words", key: KEY() });
+  check("queued id: id with text is bad-request and not-executed", !r.ok && r.error.code === "bad-request" && r.error.outcome === "not-executed"
+    && lane.queued === 1 && !lane.ownerFirst && h.stops.length === 0, r);
 }
 
 finish();

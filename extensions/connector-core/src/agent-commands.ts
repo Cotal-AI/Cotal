@@ -165,8 +165,6 @@ interface Entry {
   readonly id: string;
   readonly job: { readonly command: AgentCommand } | { readonly turn: AgentTurn };
   state: CommandState;
-  /** A `turn-now` item: it goes ahead of every other queued one. */
-  readonly now?: true;
 }
 
 const B32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -302,35 +300,49 @@ export interface LaneObserver {
   output?(id: string, output: string): void;
 }
 
-const frontFirst = (q: Entry[]): Entry[] => [...q.filter((e) => e.now), ...q.filter((e) => !e.now)];
-
-/** The `turn-now` step over this lane's dispatcher. */
-function turnNowStep(dispatcher: CommandDispatcher | undefined, enqueue: TurnNowLane["enqueue"], place: TurnNowLane["place"], answered: () => void): TurnNowStep {
-  return new TurnNowStep({
-    running: () => dispatcher!.running!(),
-    stop: (handle) => dispatcher!.interrupt!(handle),
-    isRefusal: (e) => e instanceof CommandRefused,
-    enqueue, place, answered,
-  });
-}
-
 /** Where a `turn-now` item stands, and how many `turn-now` items start before it while it is queued. */
-function placeOf(e: Entry | undefined, queued: Entry[]): { where: TurnNowOutput["where"]; ahead: number } {
+function placeOf(e: Entry | undefined, priority: Set<Entry>): ReturnType<TurnNowLane["place"]> {
   const kind = e?.state.kind;
-  return { where: kind === "started" || kind === "taken" ? kind : "queued", ahead: e ? Math.max(0, queued.filter((x) => x.now).indexOf(e)) : 0 };
+  return { where: kind === "started" || kind === "taken" ? kind : "queued", ahead: e ? Math.max(0, [...priority].indexOf(e)) : 0 };
 }
 
 function turnNow(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, closed: boolean, step: TurnNowStep): Promise<TurnNowOutput> {
   notSelf(ctx, "gives itself a turn");
-  const input = ctx.request.args as unknown as TurnNowInput;
+  const args = ctx.request.args!;
   const cause = dispatcher?.unsupported?.();
   if (!servedCommands(dispatcher).turnNow)
     throw refused("unimplemented", `this agent's connector cannot stop its running turn for the owner's words now${cause !== undefined ? `: ${cause}` : ""}`);
-  const images = input.images ?? [];
-  if (images.length && !dispatcher!.images) throw refused("unimplemented", "this agent's harness takes no images");
-  if (input.text === "" && !images.length) throw refused("bad-request", "a turn needs text or an image");
+  if (args.id !== undefined) {
+    if (args.text !== undefined || args.images !== undefined) throw refused("bad-request", "turn-now takes an id or text and images");
+  } else {
+    const hasImages = Array.isArray(args.images) && args.images.length > 0;
+    if (hasImages && !dispatcher!.images) throw refused("unimplemented", "this agent's harness takes no images");
+    if (args.text === "" && !hasImages) throw refused("bad-request", "a turn needs text or an image");
+  }
   if (closed) throw refused("unavailable", "this agent is stopping");
-  return step.take({ envelopeId: ctx.request.id, key: input.key, text: input.text, images, deadlineMs: ctx.request.deadlineMs, receivedAt: ctx.receivedAtMonotonicMs });
+  return step.take({ envelopeId: ctx.request.id, input: args as unknown as TurnNowInput, deadlineMs: ctx.request.deadlineMs, receivedAt: ctx.receivedAtMonotonicMs });
+}
+
+function runCommand(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, enqueue: (job: Entry["job"]) => CommandOutput): CommandOutput {
+  notSelf(ctx, "runs a command on itself");
+  const input = ctx.request.args as unknown as CommandInput;
+  if (!dispatcher || dispatcher.targets.size === 0) throw refused("unimplemented", "this agent's connector runs no commands or skills");
+  const cause = dispatcher.unsupported?.();
+  if (cause !== undefined) throw refused("unimplemented", `this agent's connector runs no commands now: ${cause}`);
+  if (!dispatcher.targets.has(input.target)) throw refused("unimplemented", `this agent's connector runs no ${input.target}s`);
+  return enqueue({ command: { target: input.target, name: input.name, args: input.args ?? "" } });
+}
+
+function queueTurn(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, enqueue: (job: Entry["job"]) => CommandOutput): CommandOutput {
+  notSelf(ctx, "gives itself a turn");
+  const input = ctx.request.args as unknown as TurnInput;
+  if (!dispatcher?.turn) throw refused("unimplemented", "this agent's connector takes no turn from its owner");
+  const cause = dispatcher.unsupported?.();
+  if (cause !== undefined) throw refused("unimplemented", `this agent's connector takes no turn now: ${cause}`);
+  const images = input.images ?? [];
+  if (images.length && !dispatcher.images) throw refused("unimplemented", "this agent's harness takes no images");
+  if (input.text === "" && !images.length) throw refused("bad-request", "a turn needs text or an image");
+  return enqueue({ turn: { text: input.text, images } });
 }
 
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
@@ -338,6 +350,7 @@ function turnNow(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | u
 export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
   // Every command not yet forgotten, in the order it was queued, so the first queued entry is the oldest.
   const entries = new Map<string, Entry>();
+  const priority = new Set<Entry>();
   const ended: string[] = [];
   let closed = false;
   // The first command while the harness runs no commands yet. It reads as queued, and the connector
@@ -345,7 +358,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   let held: Entry | undefined;
 
   // `turn-now` items first, in the order they came, then the rest in theirs.
-  const queued = (): Entry[] => frontFirst([...entries.values()].filter((e) => e.state.kind === "queued" && e !== held));
+  const queued = (): Entry[] => [...priority, ...[...entries.values()].filter((e) => e.state.kind === "queued" && e !== held && !priority.has(e))];
   // What the cap counts: every entry waiting, the held first command included.
   const waiting = (): number => [...entries.values()].filter((e) => e.state.kind === "queued").length;
   const known = (id: string): Entry => {
@@ -354,12 +367,14 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     return e;
   };
   function end(e: Entry, state: CommandState): void {
+    priority.delete(e);
     e.state = state;
     observer?.state(e.id, state);
     ended.push(e.id);
     while (ended.length > ENDED_COMMANDS_KEPT) entries.delete(ended.shift()!);
   }
   function taken(e: Entry): void {
+    priority.delete(e);
     e.state = { kind: "taken" };
     observer?.state(e.id, e.state);
   }
@@ -400,34 +415,31 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     // heard about is still listed.
     if (observer && !observer.admit(admission(id, job)))
       throw refused("resource-exhausted", "this agent's read-back store has used its sequence numbers; it takes nothing more until it restarts");
-    entries.set(id, { id, job, state: { kind: "queued" }, ...(now ? { now: true as const } : {}) });
-    onQueued();
+    const entry: Entry = { id, job, state: { kind: "queued" } };
+    entries.set(id, entry);
+    if (now) priority.add(entry);
+    else onQueued();
     return { id };
   }
 
-  function run(ctx: EpPrincipalServeContext): CommandOutput {
-    notSelf(ctx, "runs a command on itself");
-    const input = ctx.request.args as unknown as CommandInput;
-    if (!dispatcher || dispatcher.targets.size === 0) throw refused("unimplemented", "this agent's connector runs no commands or skills");
-    const cause = dispatcher.unsupported?.();
-    if (cause !== undefined) throw refused("unimplemented", `this agent's connector runs no commands now: ${cause}`);
-    if (!dispatcher.targets.has(input.target)) throw refused("unimplemented", `this agent's connector runs no ${input.target}s`);
-    return enqueue({ command: { target: input.target, name: input.name, args: input.args ?? "" } });
+  function promote(id: string): void {
+    const e = known(id);
+    if (e.state.kind !== "queued")
+      throw new EpEnvelopeError("conflict", `item ${id} is ${e.state.kind}, so it cannot be moved in the queue`,
+        [{ kind: AGENT_COMMAND_STATE_DETAIL, state: e.state }], "not-executed");
+    if (!("turn" in e.job)) throw refused("failed-precondition", `item ${id} is a command; turn-now takes a queued turn`);
+    priority.add(e);
   }
 
-  function turn(ctx: EpPrincipalServeContext): CommandOutput {
-    notSelf(ctx, "gives itself a turn");
-    const input = ctx.request.args as unknown as TurnInput;
-    if (!dispatcher?.turn) throw refused("unimplemented", "this agent's connector takes no turn from its owner");
-    const cause = dispatcher.unsupported?.();
-    if (cause !== undefined) throw refused("unimplemented", `this agent's connector takes no turn now: ${cause}`);
-    const images = input.images ?? [];
-    if (images.length && !dispatcher.images) throw refused("unimplemented", "this agent's harness takes no images");
-    if (input.text === "" && !images.length) throw refused("bad-request", "a turn needs text or an image");
-    return enqueue({ turn: { text: input.text, images } });
-  }
-
-  const step = turnNowStep(dispatcher, (text, images) => enqueue({ turn: { text, images } }, true).id, (id) => placeOf(entries.get(id), queued()), onQueued);
+  const step = new TurnNowStep({
+    running: () => dispatcher!.running!(),
+    stop: (handle) => dispatcher!.interrupt!(handle),
+    isRefusal: (e) => e instanceof CommandRefused,
+    enqueue: (text, images) => enqueue({ turn: { text, images } }, true).id,
+    promote,
+    place: (id) => placeOf(entries.get(id), priority),
+    answered: onQueued,
+  });
   async function interrupt(ctx: EpPrincipalServeContext): Promise<InterruptOutput> {
     notSelf(ctx, "interrupts its own turn");
     if (!dispatcher?.interrupt) throw refused("unimplemented", "this agent's connector cannot interrupt a turn");
@@ -460,10 +472,10 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   return {
     handlers: [
       { command: "commands", contract: AGENT_CONTRACTS.commands, handler: () => listCommands(dispatcher) },
-      { command: "command", contract: AGENT_CONTRACTS.command, handler: (ctx) => run(ctx) },
+      { command: "command", contract: AGENT_CONTRACTS.command, handler: (ctx) => runCommand(ctx, dispatcher, enqueue) },
       { command: "command-cancel", contract: AGENT_CONTRACTS["command-cancel"], handler: (ctx) => cancel(ctx.request.args as unknown as CommandIdInput) },
       { command: "command-state", contract: AGENT_CONTRACTS["command-state"], handler: (ctx) => ({ state: known((ctx.request.args as unknown as CommandIdInput).id).state }) },
-      { command: "turn", contract: AGENT_CONTRACTS.turn, handler: (ctx) => turn(ctx) },
+      { command: "turn", contract: AGENT_CONTRACTS.turn, handler: (ctx) => queueTurn(ctx, dispatcher, enqueue) },
       { command: "turn-now", contract: AGENT_CONTRACTS["turn-now"], handler: (ctx) => turnNow(ctx, dispatcher, closed, step) },
       { command: "interrupt", contract: AGENT_CONTRACTS.interrupt, handler: (ctx) => interrupt(ctx) },
       { command: "usage", contract: AGENT_CONTRACTS.usage, handler: () => readUsage(dispatcher) },
@@ -472,7 +484,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
       return queued().length;
     },
     get ownerFirst() {
-      return queued()[0]?.now === true;
+      return priority.size > 0;
     },
     dispatchNext: gate,
     close() {
