@@ -96,8 +96,8 @@ function mcpRows(data: Raw, id: Id, scope: NativeScope, writable: boolean): Nati
 function mcpOffers(enabled: boolean, connection: NativeRows["mcp"]["connection"]): NativeRows["mcp"]["actions"] {
   if (connection === "connecting") return [];
   return [
-    { action: enabled ? "mcp-disable" : "mcp-enable", availability: "enabled" },
-    { action: "mcp-remove", availability: "enabled" },
+    { action: enabled ? "mcp-disable" : "mcp-enable", availability: "enabled", persistence: "saved" },
+    { action: "mcp-remove", availability: "enabled", persistence: "saved" },
     ...(connection === "connected" ? [{ action: "mcp-reconnect", availability: "enabled" } as const] : []),
   ];
 }

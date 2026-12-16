@@ -132,6 +132,16 @@ const writableMcp = laneFor(true);
 store.nativeMcpWrites = true;
 const writableView = await read(writableMcp, "mcp");
 const files = writableView.items.find((row) => row.title === "files")!;
+const off = writableView.items.find((row) => row.title === "off")!;
+check("managed MCP offers mark config writes saved and leave live reconnect unannotated",
+  JSON.stringify(files.actions) === JSON.stringify([
+    { action: "mcp-disable", availability: "enabled", persistence: "saved" },
+    { action: "mcp-remove", availability: "enabled", persistence: "saved" },
+    { action: "mcp-reconnect", availability: "enabled" },
+  ]) && JSON.stringify(off.actions) === JSON.stringify([
+    { action: "mcp-enable", availability: "enabled", persistence: "saved" },
+    { action: "mcp-remove", availability: "enabled", persistence: "saved" },
+  ]), { files: files.actions, off: off.actions });
 const mcpInput = { action: "mcp-disable", revision: writableView.revision, resourceId: files.id as string, args: {} } as const;
 const catalogRefusal = await writeMcp(bridge, { ...mcpInput, kind: "mcp", key: keyOf() }, () => {
   throw new Error("a catalog row must be refused before resolving native coordinates");
