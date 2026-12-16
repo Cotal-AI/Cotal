@@ -116,7 +116,6 @@ export function createPiSteer(host: PiSteerHost): PiSteer {
       if (!turn || aborted || stopReason === "error" || stopReason === "aborted") return;
       for (const entry of [...held]) {
         if (entry.dispatched) continue;
-        entry.dispatched = true;
         try {
           host.send({
             customType: PI_STEER_CUSTOM_TYPE,
@@ -124,6 +123,7 @@ export function createPiSteer(host: PiSteerHost): PiSteer {
             display: true,
             details: { version: 1, steerId: entry.id, runId: entry.runId },
           });
+          entry.dispatched = true;
         } catch {
           endWhere((candidate) => candidate.id === entry.id);
         }

@@ -676,11 +676,18 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   let open: { threadId: string; runId: string; turn: object } | undefined;
   const unarmed = createPiSteer({ armed: false, openRun: () => open, activeTurn: () => active, send: () => {} });
   check("unarmed event plane names steer unsupported", typeof unarmed.dispatcher.unsupported?.() === "string");
+  let throwOnSend = false;
   const steer = createPiSteer({
     armed: true,
     openRun: () => open,
     activeTurn: () => active,
-    send: (msg) => { sent.push({ content: msg.content, details: msg.details }); },
+    send: (msg) => {
+      if (throwOnSend) {
+        throwOnSend = false;
+        throw new Error("pi host is not bound");
+      }
+      sent.push({ content: msg.content, details: msg.details });
+    },
   });
   check("armed seat advertises tool-boundary note steer", steer.dispatcher.unsupported?.() === undefined && steer.dispatcher.reach === "tool-boundary" && steer.dispatcher.as === "note");
   let idleRefused = false;
@@ -743,6 +750,13 @@ console.log("\n13. owner steer guards the displayed run, dispatches at turn boun
   steer.onMessageStart({ role: "custom", customType: PI_STEER_CUSTOM_TYPE, details: { version: 1, steerId: "st-5", runId: "r2" } }, undefined);
   check("a dispatched steer dequeued after abort (undefined activeTurn) rejects as unknown without resending",
     await settlesRejected(dispatchedAbort.pending) && !steer.pending && sent.filter((m) => m.details.steerId === "st-5").length === 1);
+
+  const syncThrow = await steer.dispatcher.steer(steer.dispatcher.steerTarget({ threadId: "t1", runId: "r2" }), { id: "st-6", text: "throw before enqueue" });
+  if (!syncThrow) throw new Error("pi steer dispatcher must return SteerPending");
+  throwOnSend = true;
+  steer.onTurnBoundary(turn2, "stop", false);
+  check("synchronous host.send throw settles dropped rather than unknown",
+    same(await syncThrow.pending, { outcome: "dropped" }) && !steer.pending && sent.filter((m) => m.details.steerId === "st-6").length === 0);
 }
 
 console.log("\n14. session-rename and connected placement (no custody) serve native controls and model choices");

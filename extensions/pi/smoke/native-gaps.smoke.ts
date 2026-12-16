@@ -196,12 +196,19 @@ try {
   });
   const connectedManager = SessionManager.create(cwd, sessionDir);
   const steerSendsById = new Map<string, number>();
+  let throwBeforeSend = false;
   const connectedAdapter = (pi: ExtensionAPI) => {
     const rawSendMessage = pi.sendMessage.bind(pi);
     pi.sendMessage = ((message, options) => {
       const custom = message as { customType?: unknown; details?: { steerId?: unknown } };
-      if (custom?.customType === "cotal-steer" && typeof custom.details?.steerId === "string") {
-        steerSendsById.set(custom.details.steerId, (steerSendsById.get(custom.details.steerId) ?? 0) + 1);
+      if (custom?.customType === "cotal-steer") {
+        if (throwBeforeSend) {
+          throwBeforeSend = false;
+          throw new Error("simulated synchronous send failure before agent.steer");
+        }
+        if (typeof custom.details?.steerId === "string") {
+          steerSendsById.set(custom.details.steerId, (steerSendsById.get(custom.details.steerId) ?? 0) + 1);
+        }
       }
       return rawSendMessage(message, options);
     }) as typeof pi.sendMessage;
@@ -584,6 +591,41 @@ try {
         `hooks=${postSendHookRuns - hooksBeforeAbort}; unknown=${settledAwaitAbort?.state.kind === "unknown" ? 1 : 0}; replayUnknown=${replayAbortState === "unknown" ? 1 : 0}; nextDone=${nextAfterAbortDone ? 1 : 0}; wordCount=${nextPromptWordCount}; sends=${steerSendCount}`);
     } else {
       check("post-send turn_end abort settles steer unknown while pi carries the words once into the next prompt without resend", false, "started=0");
+    }
+
+    // Synchronous throw in host.send before agent.steer: words never reached pi, so outcome is dropped/refused
+    // and pi's steering queue remains untouched.
+    const throwAt = connectedFrames.length;
+    faux.setResponses([fauxAssistantMessage("Streaming before synchronous send throw ".repeat(25))]);
+    const throwTurn = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Run synchronous send throw check." });
+    const sawThrowStart = Boolean(throwTurn.ok && await until(() =>
+      connectedFrames.slice(throwAt).some((f) => f.events.some((e) => e.type === "RUN_STARTED"))));
+    const throwFrame = connectedFrames.slice(throwAt).find((f) => f.events.some((e) => e.type === "RUN_STARTED"));
+    if (sawThrowStart && throwFrame) {
+      throwBeforeSend = true;
+      const throwArgs = {
+        text: "NEVER-QUEUED-WORDS",
+        run: { threadId: throwFrame.threadId, runId: throwFrame.runId },
+        key: keyOf("syncsendthrow"),
+      };
+      const firstThrow = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", throwArgs);
+      const throwId = !firstThrow.ok ? (firstThrow.details?.[0] as { id?: string } | undefined)?.id : undefined;
+      const settledThrow = typeof throwId === "string" ? await waitSentSettled(cPrincipal, throwId) : undefined;
+      await until(() =>
+        connectedFrames.slice(throwAt).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) &&
+        findPresence(connectedId.id)?.status === "idle");
+      const queueUntouched = !connectedSession.agent.hasQueuedMessages() && connectedSession.pendingMessageCount === 0;
+      const throwSends = typeof throwId === "string" ? (steerSendsById.get(throwId) ?? 0) : 0;
+      const replayThrow = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", throwArgs);
+      const replayThrowState = !replayThrow.ok
+        ? (replayThrow.details?.[0] as { state?: string } | undefined)?.state : undefined;
+      check("synchronous host.send throw before agent.steer settles dropped/refused and leaves pi queue empty",
+        settledThrow?.state.kind === "refused" && settledThrow.state.code === "failed-precondition" &&
+        !replayThrow.ok && replayThrow.code === "failed-precondition" && replayThrowState === "refused" &&
+        queueUntouched && throwSends === 0,
+        `refused=${settledThrow?.state.kind === "refused" ? 1 : 0}; replayRefused=${replayThrowState === "refused" ? 1 : 0}; queueEmpty=${queueUntouched ? 1 : 0}; sends=${throwSends}`);
+    } else {
+      check("synchronous host.send throw before agent.steer settles dropped/refused and leaves pi queue empty", false, "started=0");
     }
   }
 
