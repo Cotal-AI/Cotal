@@ -152,6 +152,8 @@ try {
   const connectedCreds = await provisionAgent(mgr, spaceAuth, connectedId, {
     subscribe: [], allowSubscribe: [], allowPublish: [connectedEvents], lifecycleUid: connectedUid, durableMembership: false,
   });
+  const connectedCredsPath = join(dir, "connected.creds");
+  writeFileSync(connectedCredsPath, connectedCreds, { mode: 0o600 });
   const watcherId = newIdentity();
   const watcherUid = mintLifecycleUid();
   const watcherCreds = await provisionAgent(mgr, spaceAuth, watcherId, {
@@ -192,10 +194,13 @@ try {
   Object.assign(process.env, {
     COTAL_SPACE: space, COTAL_NAME: "pi-connected", COTAL_ID: connectedId.id,
     COTAL_LIFECYCLE_UID: connectedUid, COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: dir,
-    ...materialEnv({ creds: connectedCreds, servers }, artifacts),
+    COTAL_ALLOW_PUBLISH: connectedEvents,
+    ...materialEnv({ creds: connectedCredsPath, servers }, artifacts),
   });
   const connectedResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter] });
   await connectedResources.reload();
+  check("connected pi extension loaded without errors",
+    connectedResources.getExtensions().errors.length === 0, connectedResources.getExtensions().errors);
   const { session: connectedSession } = await createAgentSession({
     cwd, agentDir: dir, model: faux.getModel(), resourceLoader: connectedResources,
     authStorage, modelRegistry, sessionManager: connectedManager, settingsManager: settings, noTools: "all",
@@ -204,203 +209,220 @@ try {
 
   const findPresence = (actor: string): Presence | undefined =>
     observer.getRoster().find((p) => p.card.actor === actor && p.agentEndpoint !== undefined && p.runtime !== undefined);
-  check("connected pi joins and advertises steer, nativeControls and nativeActions",
-    await until(() => {
-      const p = findPresence(connectedId.id);
-      return p?.status === "idle" && p.agentEndpoint?.steer === true &&
-        p.agentEndpoint.steerReach === "tool-boundary" && p.agentEndpoint.steerAs === "note" &&
-        p.agentEndpoint.nativeControls === true && p.agentEndpoint.nativeActions === true;
-    }), findPresence(connectedId.id)?.agentEndpoint);
-
-  const cPres = findPresence(connectedId.id)!;
-  const cPrincipal: EpPrincipal = { owner: DEV_OWNER, actor: connectedId.id, uid: connectedUid, runtimeId: cPres.runtime!.id };
-
-  // Negative auth case: restricted observer cannot invoke native-controls or model-choices.
-  const obsNative = await settled(observer.callPrincipal({
-    endpoint: AGENT_ENDPOINT, principal: cPrincipal, command: "native-controls", authority: "owner",
-    args: { runtimeId: cPrincipal.runtimeId, kind: "catalog" }, deadlineMs: 5_000,
-  }));
-  const obsModels = await settled(observer.callPrincipal({
-    endpoint: AGENT_ENDPOINT, principal: cPrincipal, command: "model-choices", authority: "owner",
-    args: {}, deadlineMs: 5_000,
-  }));
-  check("restricted observer is broker-denied on native-controls and model-choices", !obsNative.ok && !obsModels.ok);
-
-  // Native catalog + MCP unimplemented
-  const catalog = await callOwner<NativeControlsOutput>(cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "catalog" });
-  check("connected catalog lists extensions, writable sessions, history, checkpoints and read-only settings",
-    catalog.ok && catalog.data.kind === "catalog" &&
-    JSON.stringify(catalog.data.items) === JSON.stringify([
-      { kind: "extensions", writable: false },
-      { kind: "sessions", writable: true },
-      { kind: "history", writable: false },
-      { kind: "checkpoints", writable: false },
-      { kind: "settings", writable: false },
-    ]), catalog);
-  const mcpRefused = await callOwner(cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "mcp" });
-  check("MCP read is truthfully unimplemented", !mcpRefused.ok && mcpRefused.code === "unimplemented", mcpRefused);
-
-  // Connected saved sessions + saved history + settings + model-choices
-  const sessions1 = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
-  );
-  const activeRow1 = sessions1.ok ? sessions1.data.items.find((r) => r.current) : undefined;
-  const savedRow1 = sessions1.ok ? sessions1.data.items.find((r) => !r.current) : undefined;
-  check("connected sessions lists active session (with rename) and prior saved session (read-only, private id withheld)",
-    Boolean(sessions1.ok && sessions1.data.items.length === 2 && activeRow1 && savedRow1 &&
-      activeRow1.actions[0]?.action === "session-rename" && savedRow1.state === "saved" &&
-      savedRow1.title === "Earlier saved work" && savedRow1.actions.length === 0 &&
-      !JSON.stringify(sessions1.data).includes(savedNativeId) && !JSON.stringify(sessions1.data).includes(cwd)),
-    sessions1);
-
-  const savedHistory = await callOwner<Extract<NativeControlsOutput, { kind: "history" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "history", resourceId: savedRow1!.id },
-  );
-  check("connected host pages saved session history without starting a turn",
-    savedHistory.ok && savedHistory.data.items.map((r) => `${r.role}:${r.text}`).join("|") === "user:SAVED-PROMPT-1|assistant:SAVED-ANSWER-1",
-    savedHistory);
-
-  const settingsRead = await callOwner<Extract<NativeControlsOutput, { kind: "settings" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "settings" },
-  );
-  check("connected host serves read-only settings",
-    settingsRead.ok && settingsRead.data.items.length === 2 && settingsRead.data.items.every((r) => !r.editable && r.actions.length === 0));
-
-  const modelsRead = await callOwner<ModelChoicesOutput>(cPrincipal, "model-choices", { query: faux.getModel().id.toUpperCase() });
-  check("connected host serves live model-choices search",
-    modelsRead.ok && modelsRead.data.items.some((m) => m.model === `pi-gaps-faux/${faux.getModel().id}`), modelsRead);
-
-  // Typed compact: argument refusal, empty no-op, then real compaction after a turn
-  const cmdList = await callOwner<{ supported: boolean; commands?: { name: string; target: string }[] }>(cPrincipal, "commands");
-  check("commands lists typed compact", Boolean(cmdList.ok && cmdList.data.commands?.some((c) => c.name === "compact" && c.target === "command")));
-
-  const badCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact", args: "extra" });
-  const badCompactItem = badCompact.ok ? await waitSentSettled(cPrincipal, badCompact.data.id) : undefined;
-  check("compact with arguments settles refused failed-precondition",
-    badCompactItem?.state.kind === "refused" && badCompactItem.state.code === "failed-precondition", badCompactItem);
-
-  const emptyCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact" });
-  const emptyCompactItem = emptyCompact.ok ? await waitSentSettled(cPrincipal, emptyCompact.data.id) : undefined;
-  check("compact on empty session confirms no-op without failing",
-    emptyCompactItem?.state.kind === "started" && emptyCompactItem.output === "Pi did not compact this conversation.", emptyCompactItem);
-
-  // Run two real turns so compaction has history beyond keepRecentTokens: 1, then run typed compact
-  faux.setResponses([fauxAssistantMessage("First seeded answer for compaction ".repeat(12))]);
-  const seed1 = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Seed conversation one ".repeat(12) });
-  check("first seed turn accepted and finished", Boolean(seed1.ok && await until(() =>
-    connectedFrames.some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) && findPresence(connectedId.id)?.status === "idle")));
-
-  faux.setResponses([fauxAssistantMessage("Second seeded answer for compaction.")]);
-  const framesBeforeSeed2 = connectedFrames.length;
-  const seed2 = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Seed conversation two." });
-  check("second seed turn finished", Boolean(seed2.ok && await until(() =>
-    connectedFrames.slice(framesBeforeSeed2).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) && findPresence(connectedId.id)?.status === "idle")));
-
-  const framesBeforeCompact = connectedFrames.length;
-  faux.setResponses([fauxAssistantMessage("Structured summary of the conversation.")]);
-  const realCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact" });
-  const realCompactItem = realCompact.ok ? await waitSentSettled(cPrincipal, realCompact.data.id) : undefined;
-  check("typed compact summarizes conversation privately and reports Conversation compacted.",
-    realCompactItem?.state.kind === "started" && realCompactItem.output === "Conversation compacted." &&
-    connectedFrames.slice(framesBeforeCompact).length === 0, realCompactItem);
-
-  const checkpointsAfterCompact = await callOwner<Extract<NativeControlsOutput, { kind: "checkpoints" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "checkpoints" },
-  );
-  check("checkpoints view includes the new Compaction entry",
-    Boolean(checkpointsAfterCompact.ok && checkpointsAfterCompact.data.items.some((r) => r.title === "Compaction")),
-    checkpointsAfterCompact);
-
-  // Session rename on connected placement
-  const sessionsBeforeRename = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
-  );
-  const currentBeforeRename = sessionsBeforeRename.ok ? sessionsBeforeRename.data.items.find((r) => r.current)! : undefined!;
-  const badRename = await callOwner<NativeActionOutput>(cPrincipal, "native-action", {
-    runtimeId: cPrincipal.runtimeId, revision: sessionsBeforeRename.ok ? sessionsBeforeRename.data.revision : "",
-    key: keyOf("badrename"), action: "session-rename", resourceId: currentBeforeRename.id, args: { title: "/compact" },
-  });
-  check("slash-command session title is refused bad-request",
-    badRename.ok && badRename.data.state.status === "refused" && badRename.data.state.code === "bad-request", badRename);
-
-  const sessionsForRename = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
-  );
-  const currentForRename = sessionsForRename.ok ? sessionsForRename.data.items.find((r) => r.current)! : undefined!;
-  const renameKey = keyOf("rename");
-  const appliedRename = await callOwner<NativeActionOutput>(cPrincipal, "native-action", {
-    runtimeId: cPrincipal.runtimeId, revision: sessionsForRename.ok ? sessionsForRename.data.revision : "",
-    key: renameKey, action: "session-rename", resourceId: currentForRename.id, args: { title: "Connected workspace chat" },
-  });
-  const renameState = await callOwner<NativeActionOutput>(cPrincipal, "native-action-state", {
-    runtimeId: cPrincipal.runtimeId, key: renameKey,
-  });
-  const sessionsAfterRename = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
-    cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
-  );
-  const staleRename = await callOwner<NativeActionOutput>(cPrincipal, "native-action", {
-    runtimeId: cPrincipal.runtimeId, revision: sessionsForRename.ok ? sessionsForRename.data.revision : "",
-    key: keyOf("stalerename"), action: "session-rename", resourceId: currentForRename.id, args: { title: "Stale title" },
-  });
-  const journalText = readFileSync(connectedManager.getSessionFile()!, "utf8");
-  check("session-rename applies, persists session_info, reads back, and invalidates the prior revision",
-    appliedRename.ok && appliedRename.data.state.status === "applied" &&
-    renameState.ok && renameState.data.state.status === "applied" &&
-    sessionsAfterRename.ok && sessionsAfterRename.data.items.find((r) => r.current)?.title === "Connected workspace chat" &&
-    journalText.includes('"Connected workspace chat"') &&
-    !staleRename.ok && staleRename.code === "failed-precondition",
-    { appliedRename, staleRename });
-
-  // Owner steer: idle refusal, active pending -> appended continuation under one runId, replay, stale refusal
-  const idleSteer = await callOwner(cPrincipal, "steer", {
-    text: "idle steer", run: { threadId: connectedManager.getSessionId(), runId: "no-run" }, key: keyOf("idlesteer"),
-  });
-  check("idle steer is refused failed-precondition", !idleSteer.ok && idleSteer.code === "failed-precondition", idleSteer);
-
-  const steerAt = connectedFrames.length;
-  faux.setResponses([
-    fauxAssistantMessage("Streaming initial response ".repeat(25)),
-    fauxAssistantMessage("STEERED-TOKEN-CONFIRMED"),
-  ]);
-  const longTurn = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Write a long streaming response." });
-  check("long turn accepted", longTurn.ok);
-  const sawRunStart = await until(() =>
-    connectedFrames.slice(steerAt).some((f) => f.events.some((e) => e.type === "RUN_STARTED")));
-  const runFrame = connectedFrames.slice(steerAt).find((f) => f.events.some((e) => e.type === "RUN_STARTED"))!;
-  check("event plane opened RUN_STARTED while streaming", sawRunStart && Boolean(runFrame));
-
-  const steerKey = keyOf("livesteer");
-  const steerArgs = {
-    text: "Include STEERED-TOKEN-CONFIRMED",
-    run: { threadId: runFrame.threadId, runId: runFrame.runId },
-    key: steerKey,
+  const describePresence = (actor: string) => {
+    const p = observer.getRoster().find((entry) => entry.card.actor === actor);
+    if (!p) return { missing: actor, rosterActors: observer.getRoster().map((r) => r.card.actor) };
+    const ep = p.agentEndpoint;
+    return {
+      status: p.status, runtime: p.runtime?.id,
+      steer: ep?.steer, steerReach: ep?.steerReach, steerAs: ep?.steerAs,
+      nativeControls: ep?.nativeControls, nativeActions: ep?.nativeActions,
+    };
   };
-  const firstSteer = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", steerArgs);
-  const firstSteerDetail = !firstSteer.ok ? (firstSteer.details?.[0] as { id?: string; state?: string } | undefined) : undefined;
-  const replayPending = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", steerArgs);
-  const replayDetail = !replayPending.ok ? (replayPending.details?.[0] as { id?: string; state?: string } | undefined) : undefined;
-  check("mid-turn steer answers unavailable/pending and same-key replay returns the same steer id",
-    !firstSteer.ok && firstSteer.code === "unavailable" && firstSteerDetail?.state === "pending" &&
-    typeof firstSteerDetail.id === "string" && !replayPending.ok && replayDetail?.id === firstSteerDetail.id,
-    { firstSteer, replayPending });
-
-  const settledSteerItem = await waitSentSettled(cPrincipal, firstSteerDetail!.id!);
-  const sawSteeredReply = await until(() =>
-    connectedFrames.slice(steerAt).flatMap((f) => f.events)
-      .some((e) => e.type === "TEXT_MESSAGE_CONTENT" && String((e as { delta?: string }).delta ?? "").includes("STEERED-TOKEN-CONFIRMED")));
-  await until(() => findPresence(connectedId.id)?.status === "idle");
-  const replayDelivered = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", steerArgs);
-  const runStartedIds = new Set(
-    connectedFrames.slice(steerAt).filter((f) => f.events.some((e) => e.type === "RUN_STARTED")).map((f) => f.runId),
-  );
-  const staleSteer = await callOwner(cPrincipal, "steer", {
-    text: "late steer", run: { threadId: runFrame.threadId, runId: runFrame.runId }, key: keyOf("stalesteer"),
+  const connectedJoined = await until(() => {
+    const p = findPresence(connectedId.id);
+    return p?.status === "idle" && p.agentEndpoint?.steer === true &&
+      p.agentEndpoint.steerReach === "tool-boundary" && p.agentEndpoint.steerAs === "note" &&
+      p.agentEndpoint.nativeControls === true && p.agentEndpoint.nativeActions === true;
   });
-  check("steered continuation lands in the same single AG-UI run, settles started, answers delivered on replay, and refuses stale steer",
-    settledSteerItem?.state.kind === "started" && sawSteeredReply && runStartedIds.size === 1 &&
-    replayDelivered.ok && replayDelivered.data.id === firstSteerDetail!.id && replayDelivered.data.delivered === "running-turn" &&
-    !staleSteer.ok && staleSteer.code === "failed-precondition",
-    { settledSteerItem, sawSteeredReply, runs: [...runStartedIds], replayDelivered, staleSteer });
+  check("connected pi joins and advertises steer, nativeControls and nativeActions",
+    connectedJoined, describePresence(connectedId.id));
+
+  const cPres = findPresence(connectedId.id);
+  if (cPres?.runtime) {
+    const cPrincipal: EpPrincipal = { owner: DEV_OWNER, actor: connectedId.id, uid: connectedUid, runtimeId: cPres.runtime.id };
+
+    // Negative auth case: restricted observer cannot invoke native-controls or model-choices.
+    const obsNative = await settled(observer.callPrincipal({
+      endpoint: AGENT_ENDPOINT, principal: cPrincipal, command: "native-controls", authority: "owner",
+      args: { runtimeId: cPrincipal.runtimeId, kind: "catalog" }, deadlineMs: 5_000,
+    }));
+    const obsModels = await settled(observer.callPrincipal({
+      endpoint: AGENT_ENDPOINT, principal: cPrincipal, command: "model-choices", authority: "owner",
+      args: {}, deadlineMs: 5_000,
+    }));
+    check("restricted observer is broker-denied on native-controls and model-choices", !obsNative.ok && !obsModels.ok);
+
+    // Native catalog + MCP unimplemented
+    const catalog = await callOwner<NativeControlsOutput>(cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "catalog" });
+    check("connected catalog lists extensions, writable sessions, history, checkpoints and read-only settings",
+      catalog.ok && catalog.data.kind === "catalog" &&
+      JSON.stringify(catalog.data.items) === JSON.stringify([
+        { kind: "extensions", writable: false },
+        { kind: "sessions", writable: true },
+        { kind: "history", writable: false },
+        { kind: "checkpoints", writable: false },
+        { kind: "settings", writable: false },
+      ]), catalog);
+    const mcpRefused = await callOwner(cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "mcp" });
+    check("MCP read is truthfully unimplemented", !mcpRefused.ok && mcpRefused.code === "unimplemented", mcpRefused);
+
+    // Connected saved sessions + saved history + settings + model-choices
+    const sessions1 = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
+    );
+    const activeRow1 = sessions1.ok ? sessions1.data.items.find((r) => r.current) : undefined;
+    const savedRow1 = sessions1.ok ? sessions1.data.items.find((r) => !r.current) : undefined;
+    check("connected sessions lists active session (with rename) and prior saved session (read-only, private id withheld)",
+      Boolean(sessions1.ok && sessions1.data.items.length === 2 && activeRow1 && savedRow1 &&
+        activeRow1.actions[0]?.action === "session-rename" && savedRow1.state === "saved" &&
+        savedRow1.title === "Earlier saved work" && savedRow1.actions.length === 0 &&
+        !JSON.stringify(sessions1.data).includes(savedNativeId) && !JSON.stringify(sessions1.data).includes(cwd)),
+      sessions1);
+
+    const savedHistory = savedRow1 ? await callOwner<Extract<NativeControlsOutput, { kind: "history" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "history", resourceId: savedRow1.id },
+    ) : undefined;
+    check("connected host pages saved session history without starting a turn",
+      Boolean(savedHistory?.ok && savedHistory.data.items.map((r) => `${r.role}:${r.text}`).join("|") === "user:SAVED-PROMPT-1|assistant:SAVED-ANSWER-1"),
+      savedHistory);
+
+    const settingsRead = await callOwner<Extract<NativeControlsOutput, { kind: "settings" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "settings" },
+    );
+    check("connected host serves read-only settings",
+      settingsRead.ok && settingsRead.data.items.length === 2 && settingsRead.data.items.every((r) => !r.editable && r.actions.length === 0));
+
+    const modelsRead = await callOwner<ModelChoicesOutput>(cPrincipal, "model-choices", { query: faux.getModel().id.toUpperCase() });
+    check("connected host serves live model-choices search",
+      modelsRead.ok && modelsRead.data.items.some((m) => m.model === `pi-gaps-faux/${faux.getModel().id}`), modelsRead);
+
+    // Typed compact: argument refusal, empty no-op, then real compaction after a turn
+    const cmdList = await callOwner<{ supported: boolean; commands?: { name: string; target: string }[] }>(cPrincipal, "commands");
+    check("commands lists typed compact", Boolean(cmdList.ok && cmdList.data.commands?.some((c) => c.name === "compact" && c.target === "command")));
+
+    const badCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact", args: "extra" });
+    const badCompactItem = badCompact.ok ? await waitSentSettled(cPrincipal, badCompact.data.id) : undefined;
+    check("compact with arguments settles refused failed-precondition",
+      badCompactItem?.state.kind === "refused" && badCompactItem.state.code === "failed-precondition", badCompactItem);
+
+    const emptyCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact" });
+    const emptyCompactItem = emptyCompact.ok ? await waitSentSettled(cPrincipal, emptyCompact.data.id) : undefined;
+    check("compact on empty session confirms no-op without failing",
+      emptyCompactItem?.state.kind === "started" && emptyCompactItem.output === "Pi did not compact this conversation.", emptyCompactItem);
+
+    // Run two real turns so compaction has history beyond keepRecentTokens: 1, then run typed compact
+    faux.setResponses([fauxAssistantMessage("First seeded answer for compaction ".repeat(12))]);
+    const seed1 = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Seed conversation one ".repeat(12) });
+    check("first seed turn accepted and finished", Boolean(seed1.ok && await until(() =>
+      connectedFrames.some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) && findPresence(connectedId.id)?.status === "idle")));
+
+    faux.setResponses([fauxAssistantMessage("Second seeded answer for compaction.")]);
+    const framesBeforeSeed2 = connectedFrames.length;
+    const seed2 = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Seed conversation two." });
+    check("second seed turn finished", Boolean(seed2.ok && await until(() =>
+      connectedFrames.slice(framesBeforeSeed2).some((f) => f.events.some((e) => e.type === "RUN_FINISHED")) && findPresence(connectedId.id)?.status === "idle")));
+
+    const framesBeforeCompact = connectedFrames.length;
+    faux.setResponses([fauxAssistantMessage("Structured summary of the conversation.")]);
+    const realCompact = await callOwner<{ id: string }>(cPrincipal, "command", { target: "command", name: "compact" });
+    const realCompactItem = realCompact.ok ? await waitSentSettled(cPrincipal, realCompact.data.id) : undefined;
+    check("typed compact summarizes conversation privately and reports Conversation compacted.",
+      realCompactItem?.state.kind === "started" && realCompactItem.output === "Conversation compacted." &&
+      connectedFrames.slice(framesBeforeCompact).length === 0, realCompactItem);
+
+    const checkpointsAfterCompact = await callOwner<Extract<NativeControlsOutput, { kind: "checkpoints" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "checkpoints" },
+    );
+    check("checkpoints view includes the new Compaction entry",
+      Boolean(checkpointsAfterCompact.ok && checkpointsAfterCompact.data.items.some((r) => r.title === "Compaction")),
+      checkpointsAfterCompact);
+
+    // Session rename on connected placement
+    const sessionsBeforeRename = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
+    );
+    const currentBeforeRename = sessionsBeforeRename.ok ? sessionsBeforeRename.data.items.find((r) => r.current) : undefined;
+    const badRename = await callOwner<NativeActionOutput>(cPrincipal, "native-action", {
+      runtimeId: cPrincipal.runtimeId, revision: sessionsBeforeRename.ok ? sessionsBeforeRename.data.revision : "",
+      key: keyOf("badrename"), action: "session-rename", resourceId: currentBeforeRename?.id ?? "", args: { title: "/compact" },
+    });
+    check("slash-command session title is refused bad-request",
+      badRename.ok && badRename.data.state.status === "refused" && badRename.data.state.code === "bad-request", badRename);
+
+    const sessionsForRename = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
+    );
+    const currentForRename = sessionsForRename.ok ? sessionsForRename.data.items.find((r) => r.current) : undefined;
+    const renameKey = keyOf("rename");
+    const appliedRename = await callOwner<NativeActionOutput>(cPrincipal, "native-action", {
+      runtimeId: cPrincipal.runtimeId, revision: sessionsForRename.ok ? sessionsForRename.data.revision : "",
+      key: renameKey, action: "session-rename", resourceId: currentForRename?.id ?? "", args: { title: "Connected workspace chat" },
+    });
+    const renameState = await callOwner<NativeActionOutput>(cPrincipal, "native-action-state", {
+      runtimeId: cPrincipal.runtimeId, key: renameKey,
+    });
+    const sessionsAfterRename = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
+      cPrincipal, "native-controls", { runtimeId: cPrincipal.runtimeId, kind: "sessions" },
+    );
+    const staleRename = await callOwner<NativeActionOutput>(cPrincipal, "native-action", {
+      runtimeId: cPrincipal.runtimeId, revision: sessionsForRename.ok ? sessionsForRename.data.revision : "",
+      key: keyOf("stalerename"), action: "session-rename", resourceId: currentForRename?.id ?? "", args: { title: "Stale title" },
+    });
+    const sessionFile = connectedManager.getSessionFile();
+    const journalText = sessionFile ? readFileSync(sessionFile, "utf8") : "";
+    check("session-rename applies, persists session_info, reads back, and invalidates the prior revision",
+      appliedRename.ok && appliedRename.data.state.status === "applied" &&
+      renameState.ok && renameState.data.state.status === "applied" &&
+      sessionsAfterRename.ok && sessionsAfterRename.data.items.find((r) => r.current)?.title === "Connected workspace chat" &&
+      journalText.includes('"Connected workspace chat"') &&
+      !staleRename.ok && staleRename.code === "failed-precondition",
+      { appliedRename, staleRename });
+
+    // Owner steer: idle refusal, active pending -> appended continuation under one runId, replay, stale refusal
+    const idleSteer = await callOwner(cPrincipal, "steer", {
+      text: "idle steer", run: { threadId: connectedManager.getSessionId(), runId: "no-run" }, key: keyOf("idlesteer"),
+    });
+    check("idle steer is refused failed-precondition", !idleSteer.ok && idleSteer.code === "failed-precondition", idleSteer);
+
+    const steerAt = connectedFrames.length;
+    faux.setResponses([
+      fauxAssistantMessage("Streaming initial response ".repeat(25)),
+      fauxAssistantMessage("STEERED-TOKEN-CONFIRMED"),
+    ]);
+    const longTurn = await callOwner<{ id: string }>(cPrincipal, "turn", { text: "Write a long streaming response." });
+    check("long turn accepted", longTurn.ok);
+    const sawRunStart = await until(() =>
+      connectedFrames.slice(steerAt).some((f) => f.events.some((e) => e.type === "RUN_STARTED")));
+    const runFrame = connectedFrames.slice(steerAt).find((f) => f.events.some((e) => e.type === "RUN_STARTED"));
+    check("event plane opened RUN_STARTED while streaming", sawRunStart && Boolean(runFrame));
+
+    if (runFrame) {
+      const steerKey = keyOf("livesteer");
+      const steerArgs = {
+        text: "Include STEERED-TOKEN-CONFIRMED",
+        run: { threadId: runFrame.threadId, runId: runFrame.runId },
+        key: steerKey,
+      };
+      const firstSteer = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", steerArgs);
+      const firstSteerDetail = !firstSteer.ok ? (firstSteer.details?.[0] as { id?: string; state?: string } | undefined) : undefined;
+      const replayPending = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", steerArgs);
+      const replayDetail = !replayPending.ok ? (replayPending.details?.[0] as { id?: string; state?: string } | undefined) : undefined;
+      check("mid-turn steer answers unavailable/pending and same-key replay returns the same steer id",
+        !firstSteer.ok && firstSteer.code === "unavailable" && firstSteerDetail?.state === "pending" &&
+        typeof firstSteerDetail.id === "string" && !replayPending.ok && replayDetail?.id === firstSteerDetail.id,
+        { firstSteer, replayPending });
+
+      const settledSteerItem = typeof firstSteerDetail?.id === "string"
+        ? await waitSentSettled(cPrincipal, firstSteerDetail.id) : undefined;
+      const sawSteeredReply = await until(() =>
+        connectedFrames.slice(steerAt).flatMap((f) => f.events)
+          .some((e) => e.type === "TEXT_MESSAGE_CONTENT" && String((e as { delta?: string }).delta ?? "").includes("STEERED-TOKEN-CONFIRMED")));
+      await until(() => findPresence(connectedId.id)?.status === "idle");
+      const replayDelivered = await callOwner<{ id: string; delivered: string }>(cPrincipal, "steer", steerArgs);
+      const runStartedIds = new Set(
+        connectedFrames.slice(steerAt).filter((f) => f.events.some((e) => e.type === "RUN_STARTED")).map((f) => f.runId),
+      );
+      const staleSteer = await callOwner(cPrincipal, "steer", {
+        text: "late steer", run: { threadId: runFrame.threadId, runId: runFrame.runId }, key: keyOf("stalesteer"),
+      });
+      check("steered continuation lands in the same single AG-UI run, settles started, answers delivered on replay, and refuses stale steer",
+        settledSteerItem?.state.kind === "started" && sawSteeredReply && runStartedIds.size === 1 &&
+        replayDelivered.ok && replayDelivered.data.id === firstSteerDetail?.id && replayDelivered.data.delivered === "running-turn" &&
+        !staleSteer.ok && staleSteer.code === "failed-precondition",
+        { settledSteerItem, sawSteeredReply, runs: [...runStartedIds], replayDelivered, staleSteer });
+    }
+  }
 
   await (connectedSession as unknown as { _extensionRunner: { emit(e: unknown): Promise<void> } })._extensionRunner.emit({
     type: "session_shutdown", reason: "quit",
@@ -413,6 +435,8 @@ try {
   const managedCreds = await provisionAgent(mgr, spaceAuth, managedId, {
     subscribe: [], allowSubscribe: [], allowPublish: [managedEvents], lifecycleUid: managedUid, durableMembership: false,
   });
+  const managedCredsPath = join(dir, "managed.creds");
+  writeFileSync(managedCredsPath, managedCreds, { mode: 0o600 });
   const control = controlEndpoint(space, "pi-managed", artifacts);
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
   Object.assign(process.env, {
@@ -420,43 +444,50 @@ try {
     COTAL_LIFECYCLE_UID: managedUid, COTAL_PI_SUPERVISED_CWD: cwd,
     COTAL_PI_EXPECTED_SESSION: managedSessionId, COTAL_PI_FRESH_SESSION: "1",
     COTAL_CONTROL_SOCKET: control.path, COTAL_WORKSPACE_ROOT: dir,
-    ...materialEnv({ creds: managedCreds, servers, control }, artifacts),
+    COTAL_ALLOW_PUBLISH: managedEvents,
+    ...materialEnv({ creds: managedCredsPath, servers, control }, artifacts),
   });
   const managedManager = SessionManager.create(cwd, sessionDir, { id: managedSessionId });
   const managedResources = new DefaultResourceLoader({ cwd, agentDir: dir, extensionFactories: [connectedAdapter] });
   await managedResources.reload();
+  check("managed pi extension loaded without errors",
+    managedResources.getExtensions().errors.length === 0, managedResources.getExtensions().errors);
   const { session: managedSession } = await createAgentSession({
     cwd, agentDir: dir, model: faux.getModel(), resourceLoader: managedResources,
     authStorage, modelRegistry, sessionManager: managedManager, settingsManager: settings, noTools: "all",
   });
   await managedSession.bindExtensions({ mode: "print", onError: (err) => { throw new Error(String(err)); } });
 
-  check("managed pi seat joins with nativeControls and nativeActions",
-    await until(() => {
-      const p = findPresence(managedId.id);
-      return p?.status === "idle" && p.agentEndpoint?.nativeControls === true && p.agentEndpoint.nativeActions === true;
-    }));
-  const mPres = findPresence(managedId.id)!;
-  const mPrincipal: EpPrincipal = { owner: DEV_OWNER, actor: managedId.id, uid: managedUid, runtimeId: mPres.runtime!.id };
-  const managedSessions = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
-    mPrincipal, "native-controls", { runtimeId: mPrincipal.runtimeId, kind: "sessions" },
-  );
-  check("managed seat isolates sessions view to its 1 launch-pinned session and offers session-rename",
-    Boolean(managedSessions.ok && managedSessions.data.items.length === 1 && managedSessions.data.items[0]?.current === true &&
-      managedSessions.data.items[0].actions[0]?.action === "session-rename"),
-    managedSessions);
-  const managedRename = await callOwner<NativeActionOutput>(mPrincipal, "native-action", {
-    runtimeId: mPrincipal.runtimeId, revision: managedSessions.ok ? managedSessions.data.revision : "",
-    key: keyOf("mrename"), action: "session-rename", resourceId: managedSessions.ok ? managedSessions.data.items[0]!.id : "",
-    args: { title: "Managed seat title" },
+  const managedJoined = await until(() => {
+    const p = findPresence(managedId.id);
+    return p?.status === "idle" && p.agentEndpoint?.nativeControls === true && p.agentEndpoint.nativeActions === true;
   });
-  const managedAfter = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
-    mPrincipal, "native-controls", { runtimeId: mPrincipal.runtimeId, kind: "sessions" },
-  );
-  check("managed seat applies session-rename before first file flush and reads it back",
-    managedRename.ok && managedRename.data.state.status === "applied" &&
-    managedAfter.ok && managedAfter.data.items[0]?.title === "Managed seat title",
-    { managedRename, managedAfter });
+  check("managed pi seat joins with nativeControls and nativeActions",
+    managedJoined, describePresence(managedId.id));
+  const mPres = findPresence(managedId.id);
+  if (mPres?.runtime) {
+    const mPrincipal: EpPrincipal = { owner: DEV_OWNER, actor: managedId.id, uid: managedUid, runtimeId: mPres.runtime.id };
+    const managedSessions = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
+      mPrincipal, "native-controls", { runtimeId: mPrincipal.runtimeId, kind: "sessions" },
+    );
+    check("managed seat isolates sessions view to its 1 launch-pinned session and offers session-rename",
+      Boolean(managedSessions.ok && managedSessions.data.items.length === 1 && managedSessions.data.items[0]?.current === true &&
+        managedSessions.data.items[0].actions[0]?.action === "session-rename"),
+      managedSessions);
+    const managedRowId = managedSessions.ok ? (managedSessions.data.items[0]?.id ?? "") : "";
+    const managedRename = await callOwner<NativeActionOutput>(mPrincipal, "native-action", {
+      runtimeId: mPrincipal.runtimeId, revision: managedSessions.ok ? managedSessions.data.revision : "",
+      key: keyOf("mrename"), action: "session-rename", resourceId: managedRowId,
+      args: { title: "Managed seat title" },
+    });
+    const managedAfter = await callOwner<Extract<NativeControlsOutput, { kind: "sessions" }>>(
+      mPrincipal, "native-controls", { runtimeId: mPrincipal.runtimeId, kind: "sessions" },
+    );
+    check("managed seat applies session-rename before first file flush and reads it back",
+      managedRename.ok && managedRename.data.state.status === "applied" &&
+      managedAfter.ok && managedAfter.data.items[0]?.title === "Managed seat title",
+      { managedRename, managedAfter });
+  }
 
   await (managedSession as unknown as { _extensionRunner: { emit(e: unknown): Promise<void> } })._extensionRunner.emit({
     type: "session_shutdown", reason: "quit",
