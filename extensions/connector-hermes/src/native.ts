@@ -102,7 +102,7 @@ function mcpOffers(enabled: boolean, connection: NativeRows["mcp"]["connection"]
   ];
 }
 
-export async function writeMcp(live: BridgeServer, request: NativeActRequest, id: Id, held: NativeRows["mcp"] | undefined): Promise<void> {
+export async function writeMcp(live: NativeBridge, request: NativeActRequest, id: Id, held: NativeRows["mcp"] | undefined): Promise<void> {
   if (!held) throw new NativeRefused("the latest MCP view has no such server; read MCP again", "not-found");
   if (held.origin !== "configured") throw new NativeRefused("only a configured Hermes MCP server can be changed");
   const data = await live.ask("native", { kind: "mcp" });
@@ -110,7 +110,7 @@ export async function writeMcp(live: BridgeServer, request: NativeActRequest, id
   const raw = list(data, "MCP server").find((server) => id("mcp", String(server.key)) === request.resourceId);
   if (!raw || typeof raw.key !== "string" || !row || row.origin !== "configured" || digest(row) !== digest(held) || !row.actions.some((o) => o.action === request.action))
     throw new NativeRefused("the MCP server changed; read it again");
-  if (!live.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
+  if (!live.idle?.()) throw new NativeRefused("wait for the gateway to finish its turn");
   let answer: Raw;
   try {
     answer = await live.ask("native_act", { action: request.action, key: raw.key, enabled: row.enabled });
@@ -198,7 +198,7 @@ function tasksPage(query: NativeReadQuery, data: Raw, id: Id): NativeReadPage {
   return page(query, digest(["tasks", id("session", session), sorted]), sorted);
 }
 
-function mcpControl(bridge: () => BridgeServer | undefined, id: Id, scope: NativeScope) {
+function mcpControl(bridge: () => NativeBridge | undefined, id: Id, scope: NativeScope) {
   let latest = new Map<string, NativeRows["mcp"]>();
   return {
     async read(query: NativeReadQuery): Promise<NativeReadPage> {
@@ -208,7 +208,7 @@ function mcpControl(bridge: () => BridgeServer | undefined, id: Id, scope: Nativ
       latest = new Map(rows.map((row) => [row.id, row]));
       return page(query, digest(["mcp", rows]), rows);
     },
-    async act(live: BridgeServer, request: NativeActRequest): Promise<void> {
+    async act(live: NativeBridge, request: NativeActRequest): Promise<void> {
       await writeMcp(live, request, id, latest.get(request.resourceId));
     },
   };
@@ -216,7 +216,7 @@ function mcpControl(bridge: () => BridgeServer | undefined, id: Id, scope: Nativ
 
 /** The seat's native dispatcher. `bridge` is read at each call. `managedProfile` says the gateway runs
  *  the profile the launch wrote, the only one whose sessions the owner may rename or archive. */
-type NativeBridge = Pick<BridgeServer, "ask"> & Partial<Pick<BridgeServer, "idle" | "nativeCheckpoints" | "nativeTasks" | "watchCheckpoints">>;
+type NativeBridge = Pick<BridgeServer, "ask"> & Partial<Pick<BridgeServer, "idle" | "nativeCheckpoints" | "nativeTasks" | "nativeMcpWrites" | "watchCheckpoints">>;
 
 export function hermesNative(bridge: () => NativeBridge | undefined, opts: { managedProfile?: boolean; connected?: boolean } = {}): NativeDispatcher {
   const salt = randomBytes(32);
@@ -309,7 +309,7 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
   async function act(request: NativeActRequest): Promise<{ status: "applied" }> {
     const live = bridge();
     if (opts.managedProfile && live?.nativeMcpWrites && MCP_WRITES.has(request.action)) {
-      if (!live.idle()) throw new NativeRefused("wait for the gateway to finish its turn");
+      if (!live.idle?.()) throw new NativeRefused("wait for the gateway to finish its turn");
       await mcp.act(live, request);
       notify?.();
       return { status: "applied" };
