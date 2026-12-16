@@ -56,10 +56,14 @@ check("/yolo, and a plugin command named after its alias, are never listed, with
 check("each skill command is a skill, named without its slash", names(out.open, "skill") === "blank,release-notes" && out.open.find((e) => e.name === "release-notes")?.description === "Write release notes", out.open);
 check("with slash access on, only the known commands the operator may run stay", names(out.gated, "command") === "status,deploy", names(out.gated, "command"));
 check("slash access does not remove available skills, as the gateway does not check it for them", names(out.gated, "skill") === "blank,release-notes", names(out.gated, "skill"));
-check("the adapter binds both skill reads to the operator platform and does not invent an undiscovered row",
-  out.skillPlatforms.join() === "cotal,cotal,cotal" && out.extensions.every(r => r.category === "skill") &&
-  out.extensions.map(r => r.name).join() === "blank,cotal-only,release-notes" && out.extensions[1]?.enabled === false &&
-  out.extensions[0]?.enabled === undefined && out.extensions[2]?.enabled === undefined, out.extensions);
+check("the command lists and native skill inventory read skills for the operator platform",
+  out.skillPlatforms.join() === "cotal,cotal,cotal", out.skillPlatforms);
+check("the native inventory lists only discovered skills",
+  out.extensions.every((row) => row.category === "skill") && out.extensions.map((row) => row.name).join() === "blank,cotal-only,release-notes",
+  out.extensions.map(({ category, name }) => ({ category, name })));
+check("only the platform-disabled skill carries enabled false",
+  out.extensions[1]?.enabled === false && out.extensions[0]?.enabled === undefined && out.extensions[2]?.enabled === undefined,
+  out.extensions.map(({ name, enabled }) => ({ name, enabled })));
 check("access is read for the operator chat with the gateway's config", out.seen.length === 2 && out.seen.every((s) => s.config === "the-gateway-config" && s.user === "operator" && s.chat === "operator"), out.seen);
 check("typed Compact and Resume invoke the native handlers in the operator chat", out.compact.output === "/compress" && out.resume.output === "/resume First chat", out);
 check("typed Compact rejects flags and Resume rejects cross-chat overrides", out.cross_room.code === "bad-request" && out.bad_compact.code === "bad-request", out);
