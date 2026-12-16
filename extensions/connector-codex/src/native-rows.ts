@@ -116,17 +116,19 @@ export function settingRows(answer: unknown, idOf: (setting: string) => string):
   const config = record(record(answer)?.config);
   if (!config) throw new Error("config/read answered with no configuration");
   const origins = record(record(answer)?.origins);
-  return SETTINGS.flatMap(([field, setting, title, allowed]) => {
+  return SETTINGS.flatMap(([field, setting, title, allowed]): NativeSettingRow[] => {
     const value = config[field];
     const layer = record(record(origins?.[field])?.name)?.type;
     if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
       (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
     const base = { id: idOf(setting), title, scope: LAYER_SCOPE[layer]! };
     if (layer === "user" && WRITABLE_SETTINGS.has(setting)) {
-      const choices = [...allowed] as (typeof value)[];
-      return [{ ...base, actions: [{ action: "setting-set", availability: "enabled" }], setting, value, choices, editable: true } as NativeSettingRow];
+      const actions: NativeSettingRow["actions"] = [{ action: "setting-set", availability: "enabled" }];
+      return [typeof value === "boolean"
+        ? { ...base, actions, setting, value, choices: [...allowed].filter((c): c is boolean => typeof c === "boolean"), editable: true }
+        : { ...base, actions, setting, value, choices: [...allowed].filter((c): c is string => typeof c === "string"), editable: true }];
     }
-    return [{ ...base, actions: [], setting, value, editable: false }];
+    return [typeof value === "boolean" ? { ...base, actions: [], setting, value, editable: false } : { ...base, actions: [], setting, value, editable: false }];
   });
 }
 
