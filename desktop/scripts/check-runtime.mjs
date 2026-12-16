@@ -134,7 +134,8 @@ function checkNpmManualPagesAbsent() {
 
 try {
   const cli = join(relocated, 'dist/cotal.js');
-  const run = (args, input, customEnv = env) => spawnSync(node, [cli, ...args], { cwd: scratch, env: customEnv, input, encoding: 'utf8', timeout: 30000 });
+  // `cotal docs spec` prints about 1 MB, near spawnSync's default 1 MiB output limit.
+  const run = (args, input, customEnv = env) => spawnSync(node, [cli, ...args], { cwd: scratch, env: customEnv, input, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
   const version = run(['--version']); assert.equal(version.status, 0); assert.equal(version.stdout.trim(), `cotal-ai ${manifest.version}`);
   console.log('PASS relocated stock CLI reports its pinned version');
   const about = run(['daemon', 'desktop'], '{"op":"about"}\n'); assert.equal(about.status, 0); assert.equal(JSON.parse(about.stdout).result.version, manifest.version);
@@ -208,7 +209,7 @@ try {
   for (const rel of lazyRuntimeFiles) {
     assert.equal(existsSync(join(relocated, rel)), true, `missing lazily read runtime file: ${rel}`);
   }
-  const docsSpec = run(['docs', 'spec']); assert.equal(docsSpec.status, 0, `cotal docs spec failed: ${docsSpec.stderr}`); assert.ok(docsSpec.stdout.length > 1000);
+  const docsSpec = run(['docs', 'spec']); assert.equal(docsSpec.status, 0, `cotal docs spec failed: ${docsSpec.error?.code ?? docsSpec.signal ?? ''} ${docsSpec.stderr}`); assert.ok(docsSpec.stdout.length > 1000);
   const docsSchema = run(['docs', 'schema']); assert.equal(docsSchema.status, 0, `cotal docs schema failed: ${docsSchema.stderr}`); assert.ok(docsSchema.stdout.includes('"$schema"'));
   const docsLang = run(['docs', 'lang']); assert.equal(docsLang.status, 0, `cotal docs lang failed: ${docsLang.stderr}`); assert.ok(docsLang.stdout.length > 1000);
   const corpusCheck = spawnSync(
