@@ -24,7 +24,9 @@
  *  W10 RED: with 40 ended runs already recorded, a check leaves at most 38 run files, its own among them;
  *  W11 RED: a dependency simulation that would change another package ends `failed metadata` at stage verify with changed no:
  *      nothing is installed, the installed version stays, and the run never reaches stage install;
- *  W12 RED: the same on an rpm package, where the requirements check is `rpm -F --test`.
+ *  W12 RED: the same on an rpm package, where the requirements check is `rpm -F --test`;
+ *  W13 RED: when the system's APT configuration cannot be read (`apt-config dump` exits non-zero), a check ends `failed metadata`
+ *      at stage check with changed no, and nothing is fetched or installed.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -44,7 +46,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 14;
+const EXPECTED_CELLS = 15;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -58,7 +60,7 @@ installed=$(cat /run/standin-installed 2>/dev/null || echo "${"$"}{STANDIN_INSTA
 candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 case $name in
   dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
-  apt-config) exit 0 ;;
+  apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache) [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
   apt-get)
     case " $* " in
@@ -167,6 +169,7 @@ const names = {
   w10: "with 40 ended runs recorded, a check leaves at most 38 run files, its own among them",
   w11: "a simulation that would change another package ends failed metadata at verify, installs nothing and never reaches install",
   w12: "on an rpm package, a failed requirements check ends failed metadata at verify and installs nothing",
+  w13: "an APT configuration that cannot be read ends failed metadata at check, and nothing is fetched or installed",
 };
 
 /** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
@@ -290,6 +293,13 @@ try {
     const installed = shell(box, "rpm -q --queryformat '%{VERSION}' cotal").stdout.trim();
     return r.status === 1 && count(r.events, "install") === 0 && installed === "0.206.0" && ended(runFile(box, id), "failed", "metadata", "verify", "no");
   }, "rpm");
+  inBox(names.w13, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_APT_CONFIG_EXIT: "100" });
+    line("install_apt_config_unreadable", r);
+    if (r.status === null) return "unreached";
+    return r.status === 1 && count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+  });
 } catch {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");
