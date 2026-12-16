@@ -8,22 +8,23 @@ import { hermesNative } from "../src/native.js";
 import { createHermesMapper } from "../src/agui-map.js";
 
 const { check, finish } = createSuite();
+const eventsOf = (result: ReturnType<ReturnType<typeof createHermesMapper>>) => result && "events" in result ? result.events : [];
 const mapper = createHermesMapper({ threadId: "fixture", mintRunId: () => "run" });
 mapper({ harness: { k: "start", rid: "1", key: "turn", ts: 1 } });
-const user = mapper({ harness: { k: "user", rid: "2", key: "turn", ts: 1, content: "person message" } });
-const reply = mapper({ harness: { k: "assistant", rid: "3", key: "turn", ts: 2, content: "Hermes reply" } });
-const end = mapper({ harness: { k: "done", rid: "4", key: "turn", ts: 2, outcome: "success" } });
-check("completed connected turns publish paired user and assistant messages", user?.events.some((event) => event.type === "RUN_STARTED") === true &&
-  user.events.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "user") &&
-  reply?.events.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "assistant") === true &&
-  end?.events.some((event) => event.type === "RUN_FINISHED") === true);
+const user = eventsOf(mapper({ harness: { k: "user", rid: "2", key: "turn", ts: 1, content: "person message" } }));
+const reply = eventsOf(mapper({ harness: { k: "assistant", rid: "3", key: "turn", ts: 2, content: "Hermes reply" } }));
+const end = eventsOf(mapper({ harness: { k: "done", rid: "4", key: "turn", ts: 2, outcome: "success" } }));
+check("completed connected turns publish paired user and assistant messages", user.some((event) => event.type === "RUN_STARTED") &&
+  user.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "user") &&
+  reply.some((event) => event.type === "TEXT_MESSAGE_START" && event.role === "assistant") &&
+  end.some((event) => event.type === "RUN_FINISHED"));
 const withheld = createHermesMapper({ threadId: "fixture", mintRunId: () => "run", withholdText: true });
 withheld({ harness: { k: "start", rid: "1", key: "turn", ts: 1 } });
 const privateUser = withheld({ harness: { k: "user", rid: "2", key: "turn", ts: 1, content: "withheld-user" } });
 const privateReply = withheld({ harness: { k: "assistant", rid: "3", key: "turn", ts: 2, content: "withheld-reply" } });
 const privateEnd = withheld({ harness: { k: "done", rid: "4", key: "turn", ts: 2, outcome: "success" } });
-check("withheld policy retains run status without message text", privateUser?.events.some((event) => event.type === "RUN_STARTED") === true &&
-  privateEnd?.events.some((event) => event.type === "RUN_FINISHED") === true && !JSON.stringify([privateUser, privateReply, privateEnd]).includes("withheld-"));
+check("withheld policy retains run status without message text", eventsOf(privateUser).some((event) => event.type === "RUN_STARTED") &&
+  eventsOf(privateEnd).some((event) => event.type === "RUN_FINISHED") && !JSON.stringify([privateUser, privateReply, privateEnd]).includes("withheld-"));
 const original = "# Keep this setting\nmodel: example # Keep inline\nplugins:\n  enabled:\n    - existing # Keep plugin\n  entries: {}\n";
 const home = mkdtempSync(join(tmpdir(), "hermes-connected-"));
 try {
