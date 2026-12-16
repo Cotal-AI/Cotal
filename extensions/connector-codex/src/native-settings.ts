@@ -10,22 +10,24 @@
 import { NativeRefused, type NativeActRequest, type NativeSettlement } from "@cotal-ai/connector-core";
 import { AppServerRpcError } from "./app-server.js";
 import type { NativeWriteMethod, NativeWriteParams } from "./native.js";
-import { settingRows, WRITABLE_SETTINGS } from "./native-rows.js";
+import { settingRows, WRITABLE_SETTINGS, WRITABLE_TUI_SETTINGS } from "./native-rows.js";
 
 export interface SettingHost {
   readonly cwd: string;
+  /** A Codex TUI is attached to the seat's thread, so its `[tui]` settings are shown and offered. */
+  readonly tuiAttached?: boolean;
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
   nativeWrite(method: NativeWriteMethod, params: NativeWriteParams): Promise<unknown>;
 }
 
 export function settingWrites(host: () => SettingHost, idOf: (setting: string) => string) {
-  const read = async () => settingRows(await host().nativeRequest("config/read", { includeLayers: false, cwd: host().cwd }), idOf);
+  const read = async () => settingRows(await host().nativeRequest("config/read", { includeLayers: false, cwd: host().cwd }), idOf, host().tuiAttached === true);
 
   async function act(req: NativeActRequest, _settle: (o: NativeSettlement) => void): Promise<{ status: "applied" }> {
     // The row is checked again against what Codex reports now.
     const row = (await read()).find((r) => r.id === req.resourceId);
     if (!row) throw new NativeRefused("the setting is not one this seat lists", "not-found");
-    const key = WRITABLE_SETTINGS.get(row.setting);
+    const key = WRITABLE_SETTINGS.get(row.setting) ?? WRITABLE_TUI_SETTINGS.get(row.setting);
     const choices = (row as { choices?: unknown[] }).choices;
     if (!key || !row.editable || !choices) throw new NativeRefused("the setting does not come from the seat's own Codex config", "failed-precondition");
     const value = req.args.value;

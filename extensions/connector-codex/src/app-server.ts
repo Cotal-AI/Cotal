@@ -41,6 +41,7 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import type { PresenceCondition, TurnImage } from "@cotal-ai/core";
 import { codexCondition } from "./agui-map.js";
+import { WRITABLE_TUI_SETTINGS } from "./native-rows.js";
 
 /** Non-secret launch attribution variables a seat's shell needs for `cotal stop --self` and
  *  other CLI control commands that need to identify the calling seat. */
@@ -126,8 +127,9 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
  *  own config.toml, which is the only file Codex writes, and reloads it into the thread.
  *  `thread/backgroundTerminals/terminate` stops one background process of the seat's own thread. */
 export const NATIVE_WRITE_METHODS: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive", "mcpServer/oauth/login", "skills/config/write", "config/batchWrite", "thread/backgroundTerminals/terminate"]);
-/** The config keys `config/batchWrite` may set, each one scalar of the seat's own config.toml. */
-const WRITABLE_CONFIG_KEYS: ReadonlySet<string> = new Set(["model_verbosity", "check_for_update_on_startup"]);
+/** The config keys `config/batchWrite` may set, each one scalar of the seat's own config.toml: the
+ *  two served settings, and the `[tui]` keys of the TUI settings (native-rows.ts `TUI_SETTINGS`). */
+const WRITABLE_CONFIG_KEYS: ReadonlySet<string> = new Set(["model_verbosity", "check_for_update_on_startup", ...WRITABLE_TUI_SETTINGS.values()]);
 const THREAD_WRITES: ReadonlySet<string> = new Set(["thread/archive", "thread/unarchive"]);
 /** Codex's own compaction of a thread, the request its `/compact` sends. */
 const COMPACT = "thread/compact/start";

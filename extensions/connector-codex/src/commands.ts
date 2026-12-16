@@ -30,6 +30,24 @@ export const CODEX_COMPACT: CommandEntry = {
   target: "command", name: "compact", description: "Compact the conversation in Codex, as its /compact does. No arguments. Runs while no turn runs.",
 };
 
+/** The native host as `host`, with `tuiAttached` read from the seat. Each member reads the host at
+ *  the time it is used, so the driver's getters stay live. */
+function withTui(host: ThreadHost, tuiAttached: boolean): NativeHost {
+  return {
+    get thread() { return host.thread; },
+    get supportsCheckpoints() { return host.supportsCheckpoints; },
+    get supportsSubagentTasks() { return host.supportsSubagentTasks; },
+    get mcpSignIn() { return host.mcpSignIn; },
+    get cwd() { return host.cwd; },
+    get busy() { return host.busy; },
+    tuiAttached,
+    nativeRequest: (method, params) => host.nativeRequest(method, params),
+    nameThread: (threadId, name) => host.nameThread(threadId, name),
+    nativeWrite: (method, params) => host.nativeWrite(method, params),
+    on: (event, listener) => host.on(event, listener),
+  };
+}
+
 /** Start a turn. An error answer means Codex refused it; a request it never answered may have
  *  started one. Resolves with what `start` resolved with. */
 async function started<T>(start: () => Promise<T>): Promise<T> {
@@ -46,8 +64,9 @@ async function started<T>(start: () => Promise<T>): Promise<T> {
  *  owner turn's store id with the Codex turn it started (see sent-runs.ts). `policy` is what the
  *  seat's launch allows for its approval policy and sandbox (see fixed-options.ts). `compactBlocked`
  *  names why Compact is refused now, such as a Codex TUI attached to the thread, which can start a
- *  turn between the idle check and the request, and Codex's compaction would replace that turn. */
-export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined): CommandDispatcher {
+ *  turn between the idle check and the request, and Codex's compaction would replace that turn.
+ *  `tuiAttached` says whether a Codex TUI is attached to the thread, which shows its `[tui]` settings. */
+export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHost, "driver">, turnStarted?: (id: string, turnId: string) => void, policy: FixedPolicy = { fixed: undefined }, compactBlocked: () => string | undefined = () => undefined, tuiAttached: () => boolean = () => false): CommandDispatcher {
   const skills = async (): Promise<Map<string, CodexSkill>> => enabledSkills(await host().listSkills());
   return {
     targets: new Set(["skill", "command"]),
@@ -94,6 +113,7 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
     listModelChoices: signal => listModelChoices(host(), signal),
     ...(steer ? { steer: codexSteer({ ...steer, driver: host }) } : {}),
     options: codexOptionDispatcher(host, policy),
-    native: codexNative(host),
+    // The native host is the driver, seen with whether a Codex TUI is attached to its thread.
+    native: codexNative(() => withTui(host(), tuiAttached())),
   };
 }

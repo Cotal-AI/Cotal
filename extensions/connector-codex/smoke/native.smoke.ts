@@ -34,6 +34,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, as the agent endpoint runs it.
 import { NativeLane } from "../../connector-core/dist/native-lane.js";
 import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS, NATIVE_WRITE_METHODS } from "../src/app-server.js";
+import { TUI_SETTINGS } from "../src/native-rows.js";
 import { codexNative, CODEX_NATIVE_KINDS, type NativeHost, type NativeWriteMethod, type NativeWriteParams } from "../src/native.js";
 
 const { check, finish } = createSuite();
@@ -52,6 +53,8 @@ class FakeHost extends EventEmitter implements NativeHost {
   supportsSubagentTasks = false;
   /** The seat cleared other lifecycles' MCP sign-ins at start (mcp-credentials.ts). */
   mcpSignIn = true;
+  /** A Codex TUI is attached to the seat's thread. */
+  tuiAttached = false;
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
@@ -870,6 +873,74 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
     const other = await driver.nativeWrite("config/batchWrite", { key: "approval_policy", value: "never" }).then(() => "sent", (e: Error) => e.message);
     check("the driver writes only its listed config keys", other === "a setting names one listed config key and a scalar", other);
+  }
+  // ---- TUI settings (a Codex TUI attached to the seat's thread) ----
+  const tuiSetup = (tui: Record<string, unknown> = {}, tuiOrigins: Record<string, string> = {}) => {
+    const s = setup();
+    s.config.tui = { ...tui };
+    for (const [k, layer] of Object.entries(tuiOrigins)) s.origins[`tui.${k}`] = { name: { type: layer } };
+    // Codex writes `tui.<key>` into the [tui] table; the fake mirrors that for the read-back.
+    const write = s.host.nativeWrite.bind(s.host);
+    s.host.nativeWrite = async (method, params) => {
+      const out = await write(method, params);
+      const key = params.key as string | undefined;
+      if (method === "config/batchWrite" && key?.startsWith("tui.")) {
+        delete s.config[key];
+        (s.config.tui as Record<string, unknown>)[key.slice(4)] = params.value;
+        s.origins[key] = { name: { type: "user" } };
+      }
+      return out;
+    };
+    s.host.tuiAttached = true;
+    return s;
+  };
+  {
+    const { host, lane } = tuiSetup({}, {});
+    host.tuiAttached = false;
+    const none = await page(lane, "settings");
+    check("tui settings: without an attached Codex TUI none is listed", none.items.every((r) => !r.setting.startsWith("tui-")), none.items.map((r) => r.setting));
+    host.tuiAttached = true;
+    const view = await page(lane, "settings");
+    const tuiRows = view.items.filter((r) => r.setting.startsWith("tui-"));
+    // Every key but Resume directory has a default; Resume directory shows once set.
+    const expected = TUI_SETTINGS.filter(([, , , , fallback]) => fallback !== undefined);
+    const readsChoices = expected.every(([, setting, , choices, fallback]) => {
+      const row = tuiRows.find((r) => r.setting === setting) as { value?: unknown; choices?: unknown[]; editable?: boolean; actions: { action: string }[] } | undefined;
+      return row?.value === fallback && JSON.stringify(row.choices) === JSON.stringify(choices) && row.editable === true && row.actions[0]?.action === "setting-set";
+    });
+    check("tui settings: with a TUI attached, each fixed-choice /config setting reads Codex's default and offers setting-set among Codex's own choices",
+      readsChoices && tuiRows.length === expected.length && view.items.every((r) => !nativeRowDefect("settings", r)) && valid(view), tuiRows);
+  }
+  {
+    const { host, lane } = tuiSetup({ copy_on_select: "always" }, { copy_on_select: "user" });
+    const view = await page(lane, "settings");
+    const row = by(view, "tui-copy-on-select");
+    const r = await act(lane, view, row.id, "never");
+    check("tui settings: a write sends config/batchWrite of tui.copy_on_select and reads applied once config/read shows it",
+      row.value === "always" && r.ok && r.data.state.status === "applied" && writes(host).length === 1 && JSON.stringify(writes(host)[0]!.params) === JSON.stringify({ key: "tui.copy_on_select", value: "never" }), { r, w: writes(host) });
+    const again = await page(lane, "settings");
+    check("tui settings: the next read shows the new value", by(again, "tui-copy-on-select").value === "never", by(again, "tui-copy-on-select"));
+  }
+  {
+    const { host, lane } = tuiSetup({}, {});
+    const view = await page(lane, "settings");
+    const bad = await act(lane, view, by(view, "tui-copy-on-select").id, "sometimes");
+    const view2 = await page(lane, "settings");
+    const boolBad = await act(lane, view2, by(view2, "tui-animations").id, "yes");
+    check("tui settings: a value outside Codex's choices is refused bad-request, and no config/batchWrite is sent",
+      [bad, boolBad].every((x) => !x.ok && x.code === "bad-request") && writes(host).length === 0, { bad, boolBad });
+  }
+  {
+    const { host, lane } = tuiSetup({ animations: false }, { animations: "project" });
+    const view = await page(lane, "settings");
+    const animations = by(view, "tui-animations");
+    const web = by(view, "web-search");
+    const viaWeb = await act(lane, view, web.id, "live");
+    check("tui settings: a key a project layer sets offers nothing, and a non-tui key (web search) is still refused, with nothing sent",
+      !animations.editable && animations.actions.length === 0 && (!viaWeb.ok || viaWeb.data.state.status === "refused") && writes(host).length === 0, { animations, viaWeb });
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const unlisted = await driver.nativeWrite("config/batchWrite", { key: "tui.theme", value: "dark" }).then(() => "sent", (e: Error) => e.message);
+    check("the driver writes only the listed [tui] keys, not tui.theme", unlisted === "a setting names one listed config key and a scalar", unlisted);
   }
 }
 

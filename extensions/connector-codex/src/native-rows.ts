@@ -104,15 +104,45 @@ const SETTINGS = [
   ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
 ] as const;
 
+/** The TUI settings of Codex's own `/config` panel whose value is one of a closed set (codex-cli
+ *  0.173.0): the panel's toggles and choice editors (tui `config_panel/mod.rs` `settings()`), each
+ *  written to the `[tui]` key its editor writes (tui `config_panel/toggle.rs`
+ *  `ConfigPreference::edit` and `ConfigToggle::edit`), with the choices and the default of its
+ *  `config/src/types.rs` field. A key the seat's config does not set reads its default. Theme,
+ *  effects, the status line and terminal title, keyboard shortcuts, mouse scroll speed and the
+ *  notification switch take free-form or composite values, so they are not offered here.
+ *  `[field, setting id, title, choices, default]`. */
+export const TUI_SETTINGS: readonly TuiSetting[] = [
+  ["animations", "tui-animations", "Animations", [false, true], true], // types.rs:933, default_true
+  ["show_tooltips", "tui-tips", "Tips", [false, true], true], // types.rs:949, default_true
+  ["status_line_use_colors", "tui-status-line-colors", "Status line colors", [false, true], true], // types.rs:1041, default_true
+  ["notification_condition", "tui-notify-when", "Notify when", ["unfocused", "always"], "unfocused"], // types.rs:787-793, 855-856
+  ["vim_mode_default", "tui-start-in-vim-mode", "Start in Vim mode", [false, true], false], // types.rs:970
+  ["disable_paste_burst", "tui-disable-paste-detection", "Turn off paste detection", [false, true], false], // types.rs:965; toggle.rs writes !enabled
+  ["auto_recap", "tui-automatic-recaps", "Automatic recaps", [false, true], true], // types.rs:959, default_true
+  ["session_picker_view", "tui-session-picker-layout", "Session picker layout", ["dense", "comfortable"], "dense"], // types.rs:96-100, 1073
+  // Unset means "ask each time", which Codex writes by clearing the key (toggle.rs ResumeDirectory(None)): shown once set.
+  ["resume_cwd", "tui-resume-directory", "Resume directory", ["current", "session"], undefined], // types.rs:120-125, 1082
+  ["copy_on_select", "tui-copy-on-select", "Copy on select", ["auto", "always", "never"], "auto"], // types.rs:830-838, 1006
+  ["copy_on_select_clear_selection", "tui-deselect-after-copy", "Deselect after copy", [false, true], false], // types.rs:1012
+  ["right_click_paste", "tui-right-click-paste", "Right-click paste", ["auto", "on", "off"], "auto"], // types.rs:817-825, 1018
+  ["collapse_turn_details", "tui-collapse-turn-details", "Collapse turn details", [false, true], false], // types.rs:988
+];
+/** One TUI setting: its `[tui]` field, setting id, title, Codex's choices and Codex's default. */
+export type TuiSetting = readonly [field: string, setting: string, title: string, choices: readonly (string | boolean)[], fallback: string | boolean | undefined];
+
 /** The settings an owner may change, by setting id, with the config key Codex writes. Web search
  *  mode is not among them: `live` lets Codex fetch from the web, a reach the launch decides. */
 export const WRITABLE_SETTINGS: ReadonlyMap<string, string> = new Map([["response-verbosity", "model_verbosity"], ["check-updates-on-startup", "check_for_update_on_startup"]]);
+/** The TUI settings an owner may change while a Codex TUI is attached to the seat's thread, by
+ *  setting id, with the `[tui]` key Codex writes. */
+export const WRITABLE_TUI_SETTINGS: ReadonlyMap<string, string> = new Map(TUI_SETTINGS.map(([field, setting]) => [setting, `tui.${field}`]));
 
 /** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump.
  *  A setting whose value comes from the seat's own `config.toml` (the `user` layer, in the seat's
  *  private CODEX_HOME) offers `setting-set` among its allowed values; one from any other layer
  *  offers nothing, because Codex writes only that file and a higher layer would still win. */
-export function settingRows(answer: unknown, idOf: (setting: string) => string): NativeSettingRow[] {
+export function settingRows(answer: unknown, idOf: (setting: string) => string, tuiAttached = false): NativeSettingRow[] {
   const config = record(record(answer)?.config);
   if (!config) throw new Error("config/read answered with no configuration");
   const origins = record(record(answer)?.origins);
@@ -129,6 +159,30 @@ export function settingRows(answer: unknown, idOf: (setting: string) => string):
         : { ...base, actions, setting, value, choices: [...allowed].filter((c): c is string => typeof c === "string"), editable: true }];
     }
     return [typeof value === "boolean" ? { ...base, actions: [], setting, value, editable: false } : { ...base, actions: [], setting, value, editable: false }];
+  }).concat(tuiAttached ? tuiSettingRows(config, origins, idOf) : []);
+}
+
+/** The {@link TUI_SETTINGS} rows, shown only while a Codex TUI is attached to the seat's thread,
+ *  since only that TUI reads them. A key the effective config sets reads its value and layer; a key
+ *  no layer sets reads Codex's default and is profile scope, the seat's own config.toml being where
+ *  a write lands. Editable when the value comes from that file or from no layer at all. */
+function tuiSettingRows(config: Json, origins: Json | undefined, idOf: (setting: string) => string): NativeSettingRow[] {
+  const tui = record(config.tui) ?? {};
+  return TUI_SETTINGS.flatMap(([field, setting, title, choices, fallback]): NativeSettingRow[] => {
+    const set = tui[field];
+    const value: unknown = set === undefined || set === null ? fallback : set;
+    if ((typeof value !== "boolean" && typeof value !== "string") || !choices.includes(value)) return [];
+    const layer = record(record(origins?.[`tui.${field}`])?.name)?.type;
+    if (layer !== undefined && (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer))) return [];
+    const writable = layer === undefined || layer === "user";
+    const base = { id: idOf(setting), title, scope: layer === undefined ? "profile" as const : LAYER_SCOPE[layer]! };
+    const actions: NativeSettingRow["actions"] = writable ? [{ action: "setting-set", availability: "enabled" }] : [];
+    if (typeof value === "boolean") {
+      const options = choices.filter((c): c is boolean => typeof c === "boolean");
+      return [writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false }];
+    }
+    const options = choices.filter((c): c is string => typeof c === "string");
+    return [writable ? { ...base, actions, setting, value, choices: options, editable: true } : { ...base, actions, setting, value, editable: false }];
   });
 }
 

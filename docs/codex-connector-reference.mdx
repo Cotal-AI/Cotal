@@ -350,6 +350,12 @@ A setting whose value comes from another layer, such as a project's `.codex` fol
 Web search mode offers nothing, because its `live` value lets Codex fetch from the web, which the launch decides.
 A value Codex does not take is refused as `bad-request`, and the value the setting already has as `failed-precondition`, both before Codex is asked.
 When Codex answers and `config/read` shows another value, the state is `unknown`.
+While a Codex TUI is attached to the agent's thread, Settings also lists the TUI's own settings from Codex's `/config` panel that take one of a fixed set of values: Animations, Tips, Status line colors, Notify when, Start in Vim mode, Turn off paste detection, Automatic recaps, Session picker layout, Resume directory (once set), Copy on select, Deselect after copy, Right-click paste and Collapse turn details.
+Each offers `setting-set` among the values Codex's own config takes for it, and reads Codex's default when the agent's config does not set it.
+It writes the `[tui]` key in the agent's own `config.toml` with the same rules as above.
+The attached TUI picks some of them up at once and the rest when it starts again, as Codex's own `/config` does.
+Theme, effects, the status line and terminal title, keyboard shortcuts, mouse scroll speed and the notifications switch take values outside a fixed set and are not offered.
+Without an attached TUI, none of these settings is listed.
 A background terminal in Tasks offers `task-stop`, as Codex's own background-terminal view stops one.
 It sends `thread/backgroundTerminals/terminate` with that terminal's process, which ends that one process and nothing else of the conversation, and answers `applied` when Codex reports it stopped.
 A terminal whose command has not finished its first run is still part of the running turn, so it offers the stop locked and is refused; interrupt the turn instead.
