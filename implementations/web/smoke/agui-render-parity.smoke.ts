@@ -159,6 +159,19 @@ const CORPUS: { name: string; part: unknown }[] = [
     { type: T.CUSTOM, name: "cotal.toolResult", value: { toolCallId: "c12", isError: false, content: "x" } },
     { type: T.CUSTOM, name: "cotal.toolResult", value: { isError: false } }) },
 
+  // THE RUN REFERENCE. Both sides draw a well-formed `cotal.runStarted` as the run it names and any
+  // other shape as the plain custom line, so this rule is also written twice and compared here.
+  { name: "a cotal_run call with a run reference", part: frame(
+    { type: T.TOOL_CALL_START, toolCallId: "c20", toolCallName: "cotal_run" },
+    { type: T.TOOL_CALL_END, toolCallId: "c20" },
+    { type: T.CUSTOM, name: "cotal.runStarted", value: { toolCallId: "c20", runId: "run-0123456789abcdef0123456789abcdef" } },
+    { type: T.CUSTOM, name: "cotal.toolResult", value: { toolCallId: "c20", isError: false } }) },
+
+  { name: "malformed run references (an extra key, a bad run id, no call id)", part: frame(
+    { type: T.CUSTOM, name: "cotal.runStarted", value: { toolCallId: "c21", runId: "run-0123456789abcdef0123456789abcdef", instanceId: "m" } },
+    { type: T.CUSTOM, name: "cotal.runStarted", value: { toolCallId: "c21", runId: "run-XYZ" } },
+    { type: T.CUSTOM, name: "cotal.runStarted", value: { runId: "run-0123456789abcdef0123456789abcdef" } }) },
+
   { name: "CUSTOM, named and unnamed", part: frame(
     { type: T.CUSTOM, name: "checkpoint" }, { type: T.CUSTOM }) },
 

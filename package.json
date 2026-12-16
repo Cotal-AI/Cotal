@@ -942,6 +942,7 @@
     "smoke:spawn-env-e2e": "tsx bin/smoke/spawn-env-e2e.smoke.ts",
     "smoke:agui-emitter": "tsx extensions/connector-core/smoke/agui-emitter.smoke.ts",
     "smoke:agui-tool-result": "tsx extensions/connector-core/smoke/agui-tool-result.smoke.ts",
+    "smoke:run-started-ref": "tsx extensions/connector-core/smoke/run-started-ref.smoke.ts",
     "smoke:delta-merge": "tsx extensions/connector-core/smoke/delta-merge.smoke.ts",
     "smoke:agui-egress-acl:auth": "tsx extensions/connector-core/smoke/agui-egress-acl-auth.smoke.ts",
     "smoke:agui-egress-closed-schema": "tsx extensions/connector-core/smoke/agui-egress-closed-schema.smoke.ts",

@@ -73,6 +73,8 @@ export interface WalPending {
   /** v4 freezes the sibling publication before either rail can advance. */
   payload?: WalPayload;
   payloadCalls?: Record<string, boolean>;
+  /** The open `cotal_run` calls, classified at their start, whose result names the run started. */
+  runCalls?: string[];
   state: "sent_unacked" | "acked";
   /** Frozen at transition 1 and NEVER re-minted — a retry must carry the same id. */
   id: string;
@@ -108,6 +110,7 @@ export interface WalPending {
 
 export interface WalDoc {
   payloadCalls?: Record<string, boolean>;
+  runCalls?: string[];
   v: number;
   /**
    * How many durable replaces this document has been through (v3).
@@ -318,6 +321,16 @@ function parsePayloadCalls(path: string, value: unknown): Record<string, boolean
   return { ...value } as Record<string, boolean>;
 }
 
+// Optional and additive: an emitter that predates it ignores the key, and one that finds it absent
+// starts with no open `cotal_run` call, so a start already published before an upgrade only misses
+// its run reference.
+function parseRunCalls(path: string, value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 4096 || value.some((id) => typeof id !== "string" || !id))
+    throw new WalCorruptError(path, "runCalls is a bounded list of call ids", "invalid run call classification");
+  return [...value] as string[];
+}
+
 function parseDoc(path: string, raw: string, space: string, threadId: string, principal: string): WalDoc {
   let d: unknown;
   try {
@@ -463,6 +476,7 @@ function parseDoc(path: string, raw: string, space: string, threadId: string, pr
       }
     }
     p.payloadCalls = parsePayloadCalls(path, p.payloadCalls);
+    p.runCalls = parseRunCalls(path, p.runCalls);
     pending = p as WalPending;
     assertPendingVintage(path, pending, f as WalFrontier);
   }
@@ -484,6 +498,7 @@ function parseDoc(path: string, raw: string, space: string, threadId: string, pr
     frontier: f as WalFrontier,
     pending,
     payloadCalls: parsePayloadCalls(path, doc.payloadCalls),
+    runCalls: parseRunCalls(path, doc.runCalls),
     brackets,
   };
 }
@@ -521,6 +536,7 @@ export class EventWal {
   ) {}
 
   get payloadCalls(): Record<string, boolean> { return { ...(this.doc.pending?.payloadCalls ?? this.doc.payloadCalls ?? {}) }; }
+  get runCalls(): string[] { return [...(this.doc.pending?.runCalls ?? this.doc.runCalls ?? [])]; }
   get epoch(): string { return this.doc.epoch; }
   /** The validated space this log belongs to. */
   get space(): string { return this.doc.space; }
@@ -710,6 +726,7 @@ export class EventWal {
   /** Transition 1 — record the frame, with `id` and `E` frozen, BEFORE any publish. */
   async beginSend(frame: {
     payloadCalls?: Record<string, boolean>;
+    runCalls?: string[];
     payload?: WalPayload;
     id: string;
     E: number;
@@ -738,6 +755,7 @@ export class EventWal {
     if (!Array.isArray(frame.body) || frame.body.length === 0)
       throw new Error(`event WAL ${this.path}: a frame body must be a non-empty array of parts`);
     parsePayloadCalls(this.path, frame.payloadCalls);
+    parseRunCalls(this.path, frame.runCalls);
     if (frame.payload) {
       assertIdToken(frame.payload.id, "event WAL payload id");
       if (!isSafeNonNegInt(frame.payload.E) || !Array.isArray(frame.payload.body) || frame.payload.body.length === 0 || frame.payload.ackSeq !== undefined)
@@ -829,6 +847,7 @@ export class EventWal {
       // events that are PUBLISHED AND FOLDED — never a batch that was validated and not yet sent.
       brackets: p.brackets,
       payloadCalls: p.payloadCalls ?? this.doc.payloadCalls,
+      runCalls: p.runCalls ?? this.doc.runCalls,
     });
     });
   }
