@@ -8,7 +8,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
  */
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { EpEnvelopeError, LOCAL_FORK_SNAPSHOT_MAX_BYTES, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type ControlEndpoint, type EpCaller, type SavedSessionInfo, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
+import { EpEnvelopeError, LOCAL_FORK_SNAPSHOT_MAX_BYTES, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type ControlEndpoint, type EpCaller, type SavedSessionInfo, type SavedSessionListOpts, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
 import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ExecutionRuntime } from "./runtime/index.js";
@@ -190,6 +190,24 @@ export class HarnessSessions {
     const runtime = this.host.runtime();
     if (runtime.spawnDelegated)
       throw new EpEnvelopeError("unimplemented", `runtime "${runtime.kind}" starts seats outside this host, so this Manager lists no saved sessions (harness-sessions)`, undefined, "not-executed");
+  }
+
+  /** A direct resume ID reads the same private store as the picker, under the same owner gate. */
+  async resolveResume(id: string, opts: { caller: EpCaller | undefined; connector: ExecutionConnector; cwd: string } &
+    Pick<SavedSessionListOpts, "resolvedBinaries" | "resolvedPath" | "envAllow">): Promise<SavedSessionSource | { refusal: string }> {
+    const capture = opts.connector.sessions?.captureResume;
+    if (!capture || !opts.caller) return { refusal: "resume: the Manager requires the authenticated host owner to read a native session ID" };
+    this.admit(opts.caller);
+    try {
+      const source = await capture({ id, cwd: opts.cwd, resolvedBinaries: opts.resolvedBinaries, resolvedPath: opts.resolvedPath, envAllow: opts.envAllow });
+      if (source.cwd !== opts.cwd || !nativeKey(source.store) || !nativeKey(source.revision) ||
+          !(source.snapshot instanceof Uint8Array) || source.snapshot.byteLength < 1 || source.snapshot.byteLength > LOCAL_FORK_SNAPSHOT_MAX_BYTES)
+        throw new Error("the connector did not capture a bounded snapshot for this launch directory");
+      return source;
+    } catch (error) {
+      logLocal(opts.connector.name, "capture for resume failed", error);
+      return { refusal: `resume: ${opts.connector.name} could not read an idle saved session with that ID in the launch directory; see the Manager log` };
+    }
   }
 
   /** Serve one `harness-sessions` request. */

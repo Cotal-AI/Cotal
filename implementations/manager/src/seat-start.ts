@@ -223,8 +223,8 @@ export class SeatStart {
     const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
       space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
     }) : undefined;
-    if (resumeFromHandle && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, resumeFromHandle: true, reopenSession,
+    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
+      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
         prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
     }
     return reopenSession;

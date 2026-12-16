@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
 import { approvedForkLaunch } from "./approved-fork2.js";
-import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
+import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
@@ -169,10 +169,12 @@ export const opencodeConnector: Connector = {
   // The mappers publish reasoning as REASONING_* when the launch material asks (agui-map.ts, agui-map2.ts).
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
-  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
-  // The operator's saved sessions, read through their running OpenCode service and forked through
-  // the same approved path as a live source (saved-sessions2.ts). A raw session id is still refused.
-  sessions: { list: listOpenCodeSavedSessions, capture: captureOpenCodeSavedSession },
+  ...(process.platform === "linux" && { supportsResume: true, supportsSnapshotFork: true as const }),
+  // The operator's saved sessions are read through their running OpenCode service and forked
+  // through the same snapshot path as a live source.
+  sessions: { list: listOpenCodeSavedSessions, capture: captureOpenCodeSavedSession,
+    ...(process.platform === "linux" && { captureResume: captureOpenCodeResume }) },
+  launchUnavailable: (opts) => opts?.resume && !opts.cwd ? "OpenCode --resume requires an owner-managed launch" : undefined,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.

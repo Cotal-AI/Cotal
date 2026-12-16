@@ -226,6 +226,11 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     return this.boundPath;
   }
 
+  /** The run committed to the event plane, while this holder can still publish. */
+  get openRunId(): string | undefined {
+    return this.running && !this.shut ? this.emitter?.openRunId : undefined;
+  }
+
   /**
    * Adopt a transcript path, starting the emitter if this is the first one.
    *
