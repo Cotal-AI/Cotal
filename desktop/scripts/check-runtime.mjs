@@ -243,8 +243,9 @@ try {
     const pkgJson = JSON.parse(readFileSync(join(cotalScope, pkg, 'package.json'), 'utf8'));
     specs.push(`@cotal-ai/${pkg}`);
     if (pkgJson.exports && typeof pkgJson.exports === 'object') {
-      for (const key of Object.keys(pkgJson.exports)) {
-        if (key === '.' || key === './package.json' || key === './engine/worker-entry' || key.includes('*')) continue;
+      for (const [key, target] of Object.entries(pkgJson.exports)) {
+        // An export that names a data file, such as a .bin, is not a module.
+        if (key === '.' || key === './package.json' || key === './engine/worker-entry' || key.includes('*') || (typeof target === 'string' && !/\.(?:js|mjs|cjs)$/.test(target))) continue;
         specs.push(`@cotal-ai/${pkg}/${key.slice(2)}`);
       }
     }
