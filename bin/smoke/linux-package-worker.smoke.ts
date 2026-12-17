@@ -71,9 +71,9 @@
  *  W55 control: newest newer and APT's candidate the same version installs it once;
  *  W56 RED: newest newer and APT's candidate kept at the installed version (a pin) ends `refused held` at check, nothing fetched;
  *  W57 RED: newest newer and APT's candidate an intermediate version (a pin to it) ends `refused held` at check, nothing fetched;
- *  W51 RED: `dnf` resolving to dnf-3, which reports CentOS Stream 10's DNF 4.20.0, ends `failed unsupported` at check, changed no,
- *      after the version read and before any other dnf call: no lookup, no decision, nothing fetched;
- *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way;
+ *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
+ *      call: no version read, no lookup, no decision, nothing fetched;
+ *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
  *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
  *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
@@ -581,12 +581,12 @@ try {
   notReached(names.w19, pinUnreached);
   notReached(names.w20, pinUnreached);
   /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
-  const unsupportedBeforeLookup = (box: Box, id: string, r: Run): boolean => {
-    const at = r.events.indexOf("version");
-    return r.status === 1 && at !== -1 && r.events.slice(at + 1).every(event => event !== "dnf-call" && !event.startsWith("decision "))
-      && !r.events.includes("dnf-call") && count(r.events, "download") === 0 && count(r.events, "install") === 0
+  /** Unsupported at check with exactly `versionReads` version reads and no other dnf call: no lookup, no decision, nothing
+   *  fetched or installed. A dnf that is not named dnf5 is refused before its version is read; a dnf5 is read once. */
+  const unsupportedBeforeLookup = (box: Box, id: string, r: Run, versionReads: number): boolean =>
+    r.status === 1 && count(r.events, "version") === versionReads && !r.events.includes("dnf-call")
+      && !r.events.some(event => event.startsWith("decision ")) && count(r.events, "download") === 0 && count(r.events, "install") === 0
       && ended(runFile(box, id), "failed", "unsupported", "check", "no");
-  };
   for (const [name, newest, candidate, expect, label] of [
     [names.w53, "0.206.0", "0.206.0", "none", "install_apt_newest_equal"],
     [names.w54, "0.205.0", "0.206.0", "older", "install_apt_newest_older"],
@@ -612,14 +612,14 @@ try {
     const r = work(box, "install", id);
     line("install_rpm_dnf4", r);
     if (r.status === null) return "unreached";
-    return unsupportedBeforeLookup(box, id, r);
+    return unsupportedBeforeLookup(box, id, r, 0);
   }, "rpm");
   inBox(names.w52, box => {
     const id = runId();
     const r = work(box, "install", id, { STANDIN_DNF_VERSION: "bad" });
     line("install_rpm_dnf5_bad_version", r);
     if (r.status === null) return "unreached";
-    return unsupportedBeforeLookup(box, id, r);
+    return unsupportedBeforeLookup(box, id, r, 1);
   }, "rpm");
   inBox(names.w50, box => {
     const id = runId();
