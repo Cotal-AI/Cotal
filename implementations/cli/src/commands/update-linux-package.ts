@@ -191,9 +191,13 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
   const owner = unitOwner(rt, worker, mode);
   if (owner === "other") throw notThisInstallation();
   if (owner === "unreadable") throw notStarted();
-  const names = runNames();
   const unit = unitState(rt, mode);
-  if (names === undefined || unit === undefined) throw notStarted();
+  if (unit === undefined) throw notStarted();
+  const names = runNames();
+  // An unread listing before a fresh start refuses with nothing started; while a run of this unit is already in progress, the
+  // reading of that run is unknown, never a refusal.
+  if (names === undefined && unit.activeState === "activating") return report(presentation, mode, { reading: "unknown" }, resultOf({ reading: "unknown" }));
+  if (names === undefined) throw notStarted();
   // A run of this unit is already in progress: it is joined and reported, and nothing is started (v8 §9 B).
   const prompts = mayPrompt(mode);
   const startExit = unit.activeState === "activating" ? 0

@@ -44,6 +44,8 @@
  *  C1-C4  a new ended check run that found nothing ends no-op (exit 0) and one that found a newer version ends ok (exit 0), each
  *      without the registry check or npm; a check unit already activating is joined with no start and its run reported; a check
  *      start that leaves no run ends unknown (exit 3);
+ *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
+ *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
  *  A1, A2  the only units started are the install and check instances with `--system --no-ask-password` and the administrator
  *      instance with `--system`; the unit's definition was read before every start. NOT REACHED while no run made a start;
@@ -53,7 +55,7 @@
  * Needs the CLI built (`bin/dist`). Run: tsx bin/smoke/update-linux-package.smoke.ts
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
@@ -67,7 +69,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 25;
+const EXPECTED_CELLS = 26;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -214,6 +216,7 @@ const names = {
   c2: "a new ended check run that found a newer version ends ok, without the registry check or npm",
   c3: "a check unit already activating is joined with no start, and its ended run is reported",
   c4: "a check start that leaves no new run ends unknown",
+  j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
   r8: "no run calls a package manager",
@@ -381,6 +384,22 @@ try {
     line(`check_${key}`, stateRun);
     if (stateRun.status === null) notReached(name, "the run did not end");
     else cell(name, holds(stateRun));
+  }
+
+  if (needState(names.j1)) {
+    setState(false);
+    // The suite created runs/ itself, so it may take read access away from its own folder for this one cell; the CLI, as the same
+    // ordinary user, then fails the listing. Access is restored even if the cell throws, before cleanup removes the written files.
+    const mode = statSync(RUNS_DIRECTORY).mode & 0o7777;
+    chmodSync(RUNS_DIRECTORY, 0o000);
+    const unlisted = ((): Run => {
+      try { return run(bundleEntry, ["update", "--check"], 0, false, "valid", { active: true, invocation: "9".repeat(32) }); }
+      finally { chmodSync(RUNS_DIRECTORY, mode); }
+    })();
+    allRuns.push(unlisted);
+    line("check_j1", unlisted);
+    if (unlisted.status === null) notReached(names.j1, "the run did not end");
+    else cell(names.j1, starts(unlisted) === 0 && unlisted.status === 3 && unlisted.output.includes(UNCONFIRMED) && stayedInPackage(unlisted));
   }
 
   // The two properties an access review reads, over every run above. Both are NOT REACHED while no run made a start, so they never
