@@ -1,11 +1,27 @@
-import { realpathSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/workspace";
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
+import { attributeStart, resultOf, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { parseRunFile, type RunFile } from "./update-linux-runs.js";
+import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
-/** The system updater's units, one instance per mode. The CLI starts only these two. */
-const UNIT = (mode: "install" | "check") => `cotal-package-update@${mode}.service`;
+/** The system updater's state folder, its run records and their bounds (result record v8 §3 and §9). */
+const STATE = "/var/lib/cotal-package-update";
+const RUNS = join(STATE, "runs");
+const RUN_NAME = /^[0-9a-f]{32}\.json$/;
+const MAX_BYTES = 4096;
+/** At most this many run files are read; above it nothing is graded (v8 §9 bounds). */
+const MAX_RUNS = 64;
+/** How long one systemctl read may take. The start has no such bound: it may wait for a run, or for an administrator's approval. */
+const READ_MS = 5_000;
+/** How many times the runs are read after the start, one second apart, while the attributed run has not ended. */
+const READS = 10;
+
+/** The system updater's units, one instance per mode. */
+const UNIT = (mode: PackageUpdateMode) => `cotal-package-update@${mode}.service`;
 
 /** What `cotal update` finds about the installation it runs from. */
 export type PackageInstall =
@@ -46,10 +62,16 @@ interface UpdaterRuntime {
   readonly env: NodeJS.ProcessEnv;
 }
 
-/** Whose updater the unit is, from its own effective definition, which a drop-in can change where the unit file does not. */
-function unitOwner(rt: UpdaterRuntime, worker: string): "this" | "other" | "unreadable" {
-  const shown = rt.spawn("systemctl", ["--system", "--no-pager", "show", "--property=ExecStart", "--value", UNIT("install")], rt.env);
-  const named = shown.status === 0 ? workerOf(shown.stdout) : undefined;
+/** One systemctl read of the selected unit, bounded by {@link READ_MS}; undefined when it fails or times out. */
+function readUnit(rt: UpdaterRuntime, args: readonly string[], mode: PackageUpdateMode): string | undefined {
+  const shown = spawnSync("systemctl", ["--system", "--no-pager", "show", ...args, UNIT(mode)], { env: rt.env, encoding: "utf8", timeout: READ_MS, killSignal: "SIGKILL" });
+  return shown.status === 0 && !shown.error ? shown.stdout : undefined;
+}
+
+/** Whose updater the selected unit is, from its own effective definition, which a drop-in can change where the unit file does not. */
+function unitOwner(rt: UpdaterRuntime, worker: string, mode: PackageUpdateMode): "this" | "other" | "unreadable" {
+  const shown = readUnit(rt, ["--property=ExecStart", "--value"], mode);
+  const named = shown === undefined ? undefined : workerOf(shown);
   return named === undefined ? "unreadable" : named === worker ? "this" : "other";
 }
 
@@ -70,21 +92,112 @@ export function workerAbsent(): CommandFailure {
   return new CommandFailure("refused", "UNSUPPORTED", "this Cotal package is missing its system updater", { remedy: "install the Cotal package again" });
 }
 
-/** The unit was started and its result is not read. This ends every accepted start until the receipt is read, and no released build
- *  reaches it: the entry ships with that reading, which replaces this outcome. */
-function startedResultNotRead(): CommandFailure {
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", "the system updater was started; its result was not read");
+/** The machine's automatic-install setting could not be read, so no unit is chosen and none is started. */
+function settingUnread(): CommandFailure {
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the system updater's automatic-install setting could not be read", { remedy: noUpdateStarted });
+}
+
+/** The selected unit's state and invocation from one read, so both belong to the same moment; undefined when the read fails. */
+function unitState(rt: UpdaterRuntime, mode: PackageUpdateMode): UnitRead | undefined {
+  const shown = readUnit(rt, ["--property=ActiveState", "--property=InvocationID"], mode);
+  if (shown === undefined) return undefined;
+  const value = (key: string) => shown.split("\n").find(line => line.startsWith(`${key}=`))?.slice(key.length + 1).trim();
+  const activeState = value("ActiveState"), invocationId = value("InvocationID");
+  if (!activeState || invocationId === undefined) return undefined;
+  return { activeState, ...(invocationId === "" ? {} : { invocationId }) };
+}
+
+/** The run files' names; none when the folder is absent, and undefined when it cannot be listed or holds more than {@link MAX_RUNS}. */
+function runNames(): string[] | undefined {
+  let names: string[];
+  try { names = readdirSync(RUNS).filter(name => RUN_NAME.test(name)); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined; }
+  return names.length > MAX_RUNS ? undefined : names;
+}
+
+/** One run file's text, or undefined unless it is a regular file of at most 4096 bytes that reads. Opened non-blocking, so a FIFO or
+ *  other special entry is never waited on, and without following a link; its type is read from the open descriptor. */
+function runText(name: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(join(RUNS, name), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    if (!fstatSync(fd).isFile()) return undefined;
+    const buffer = Buffer.alloc(MAX_BYTES + 1);
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    return length > MAX_BYTES ? undefined : buffer.subarray(0, length).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** The runs as they read now: each file that parses, and the name of each that does not, or undefined when they cannot be listed. */
+function runsNow(): StartObservation["after"] | undefined {
+  const names = runNames();
+  if (names === undefined) return undefined;
+  const files: unknown[] = [], unreadableNames: string[] = [];
+  for (const name of names) {
+    const text = runText(name);
+    if (text === undefined || parseRunFile(name, text).reading === "unreadable") unreadableNames.push(name);
+    else files.push(JSON.parse(text));
+  }
+  return { files, unreadableNames };
+}
+
+const isRun = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
+
+/** Whether a run the start could be waiting on, the joined invocation's or a new one of this mode, has not ended yet. */
+function awaitingRun(after: StartObservation["after"], before: StartObservation["before"], mode: PackageUpdateMode): boolean {
+  const listed = new Set(before.names);
+  const joined = before.unit.activeState === "activating" ? before.unit.invocationId : undefined;
+  return after.files.some(file => isRun(file) && file.state !== "ended" && (file.run === joined || (!listed.has(`${file.run}.json`) && file.mode === mode)));
+}
+
+/** Which run the start produced, by name (v8 §9), read up to {@link READS} times while that run has not ended. */
+function attributed(mode: PackageUpdateMode, before: StartObservation["before"], startExit: number): { reading: LinuxUpdateReading; file?: RunFile } {
+  for (let read = 1; ; read++) {
+    const after = runsNow();
+    if (after === undefined) return { reading: { reading: "unknown" } };
+    const reading = attributeStart({ mode, before, after, startExit });
+    if (reading.reading !== "unproven" || read >= READS || !awaitingRun(after, before, mode)) {
+      const file = after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === reading.run);
+      return { reading, ...(file ? { file } : {}) };
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+  }
+}
+
+/** A result that changed nothing it cannot prove is written; every other result is the run's failure. */
+function report(presentation: Presentation, mode: PackageUpdateMode, reading: LinuxUpdateReading, result: LinuxUpdateResult): void {
+  if (result.outcome !== "ok" && result.outcome !== "no-op")
+    throw new CommandFailure(result.outcome, result.code ?? "OPERATION_UNKNOWN", result.message, result.remedy === undefined ? {} : { remedy: result.remedy });
+  writeResult(presentation, {
+    command: "update", target: null, result: { kind: "update-package", mode, reading: reading.reading, message: result.message },
+    noOp: result.outcome === "no-op",
+  }, (r) => ({ sections: [{ blocks: [{ kind: "lines", lines: [r.message] }] }] }));
 }
 
 /**
- * Update through the system updater the desktop's Update button uses. The unit's own definition is read before any start, and only the
- * install and check instances are started, with `--system --no-ask-password`. The start's exit status is not the result. Nothing is
- * written, and none of the CLI's locks is taken.
+ * Update through the system updater the desktop's Update button uses, and report the run it produced. A check starts the check unit;
+ * an update starts the unit the machine's automatic-install setting picks, and none while the setting is unread. The selected unit's
+ * own definition is read before any start, and a unit already running is joined rather than started. Only the administrator unit
+ * may ask for approval. The start's exit status is not the result: the run record is, attributed by name. Every systemctl read is
+ * bounded; one that fails or times out starts nothing. Nothing is written, and none of the CLI's locks is taken.
  */
-export function updateThroughSystemUpdater(rt: UpdaterRuntime, mode: "install" | "check", worker: string): never {
-  const owner = unitOwner(rt, worker);
+export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): void {
+  const mode = request === "check" ? "check" : installMode(installPolicy(STATE));
+  if (mode === undefined) throw settingUnread();
+  const owner = unitOwner(rt, worker, mode);
   if (owner === "other") throw notThisInstallation();
   if (owner === "unreadable") throw notStarted();
-  const started = rt.spawn("systemctl", ["--system", "--no-ask-password", "start", UNIT(mode)], rt.env);
-  throw started.status === 0 ? startedResultNotRead() : notStarted();
+  const names = runNames();
+  const unit = unitState(rt, mode);
+  if (names === undefined || unit === undefined) throw notStarted();
+  // A run of this unit is already in progress: it is joined and reported, and nothing is started (v8 §9 B).
+  const prompts = mayPrompt(mode);
+  const startExit = unit.activeState === "activating" ? 0
+    : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
+  const { reading, file } = attributed(mode, { names, unit }, startExit);
+  report(presentation, mode, reading, resultOf(reading, file));
 }

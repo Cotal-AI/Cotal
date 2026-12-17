@@ -1,52 +1,53 @@
 /**
- * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file. The start half's cells (K0 to A2, P5) read
- * green since the start half; R7 and R9 read RED until the result half, and the file moves into the gate with that commit.
+ * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file.
  *
- * On a Linux install that came from the desktop package, `cotal update --self` updates that installation through the system updater
- * the desktop's Update button and the automatic trigger use, and does not refuse.
- *
- * Today `update --self` meets `desktop-runtime.json` at the CLI's package root and ends in a refusal (update.ts, the `if` after the
- * `--check` line). So on a package-owned layout it never calls `systemctl`.
+ * On a Linux install that came from the desktop package with its system updater, `cotal update --self` and `cotal update --check`
+ * go to that system updater and report the run it left. The update starts the unit the machine's automatic-install setting picks
+ * (on: `@install`; off: `@admin-install`, with the system's own approval; unread: none), and a check starts `@check`.
  *
  * Every claim here is made through the real `cotal.js` of the built CLI, in a process of its own, over a scratch tree. The tree has
  * three layouts: a package-owned one (the bundled runtime with `desktop-runtime.json`, and beside it `package-format` and
- * `package-update`, as `/usr/lib/Cotal` holds them), a desktop bundle with no `package-update`, and an npm install. `systemctl` is a
- * stand-in found first on PATH. It records every call, answers `ActiveState` with `inactive`, ends a `start` with the exit status the
- * cell chose, and exits 1 for any other call. At a `start` it also writes what the Cotal home held at that moment.
+ * `package-update`, as `/usr/lib/Cotal` holds them), a desktop bundle with no `package-update`, and an npm install. `systemctl` and
+ * npm are stand-ins found first on PATH. `systemctl` records every call, answers the unit's ExecStart and its one ActiveState and
+ * InvocationID read as the cell chooses, ends a `start` with the exit status the cell chose, and exits 1 for any other call. At a
+ * `start` it writes what the Cotal home held, and may copy a run file into the state folder as the worker would.
  *
- * What this file does NOT put to the code: the receipt. The receipt is read from a fixed system path that an unprivileged account
- * cannot create, so the cells that need a receipt run as root in a container and are not here. With no receipt on this host, a start
- * that exits 0 is a start that wrote nothing (the `not-started` outcome).
+ * Every cell runs the CLI as the ordinary user. Two hosts:
+ *  - with no `/var/lib/cotal-package-update`, the update's setting is unread, so `--self` starts nothing; only the check reaches a
+ *    start there;
+ *  - with a TEST-OWNED state folder: `/var/lib/cotal-package-update` exists, is writable by this account, and
+ *    COTAL_SMOKE_TEST_OWNED_STATE=1. Root only creates that folder for this account in a disposable container; the CLI never runs
+ *    as root. The suite writes only `runs/` and `automatic-off` there, and removes what it wrote. The administrator's approval is not
+ *    modelled: the stand-in's start never prompts.
+ * A cell its host cannot reach reads NOT REACHED with the reason, and the suite exits 1 then. Every printed line is a fixed label or
+ * a count: nothing the CLI printed, no path.
  *
- * Cells:
+ * Cells, on any host:
  *  K0  control: an npm layout never starts the unit;
- *  K1  control: a desktop bundle with no `package-update` never starts the unit;
- *  P1  RED: a package-owned layout starts the unit once, in install mode, with exactly `--system --no-ask-password start
- *      cotal-package-update@install.service`, as the first call that names the updater's unit (the CLI's own reads of the user instance
- *      reach the same stand-in, and are counted apart);
- *  P2  at that first start the Cotal home holds no update-attempt, update-recovery or recovery-observation record. It reads NOT
- *      REACHED while no start is made, so it is not a second reading of the refusal; it turns red only if a start is made after one of
- *      the records was written;
- *  P3  a refused start (exit 1) ends in failure and writes none of the three records. NOT REACHED while no start is made, for the
- *      same reason; it turns red only if a start is made and then a record is written or the run ends in success;
- *  P4  a start that exits 0 on a host with no receipt ends in failure and writes none of the three records. NOT REACHED while no
- *      start is made, or where this host has the system updater's state directory;
- *  V1-V3 the unit's own definition decides whether this installation is the one the unit updates: the entry reads the unit's ExecStart
- *      through systemctl and requires its worker path to equal the realpath of its sibling package-update. A different path, an empty
- *      answer and a failed read each mean no start, a non-zero exit and no update record. They read NOT REACHED while the entry never
- *      reads the unit's definition (today it refuses before any call), and turn red only if a start is made after such an answer;
- *  A1, A2  the two properties an access review reads, over every run: the only units started are the system updater's install and check
- *      instances, always with `--system --no-ask-password`; and the unit's definition was read before any start. Both read NOT REACHED
- *      while no run made a start;
- *  P5  `update --check` on a package-owned layout starts the unit once, in check mode;
- *  R7  RED: when the system updater's install unit is already activating, `update --self` starts nothing, says once that an update is
- *      installing, and waits for that run to leave activating. The stand-in answers activating for its first reads of the unit;
- *  R8  over every run, the entry never calls a package manager (dpkg, apt, apt-get, rpm, dnf): each is a stand-in first on PATH
- *      that records its call. It guards the result half, which reads the worker's record and asks no package manager;
- *  R9  RED: over every run, the start half's placeholder ("its result was not read") is never said. The entry's output is read
- *      for that one fixed phrase and is never printed.
- * A cell whose run did not reach its end, or whose precondition did not hold, is NOT REACHED, counts as neither passed nor failed, and
- * makes the suite exit 1. Every printed line is a fixed label or a count: nothing the CLI printed, no path.
+ *  K1  control: a desktop bundle with no `package-update` never starts the unit, and is refused;
+ *  U0  with no state folder, `update --self` on a package-owned layout starts nothing, reads no unit, calls no npm and is refused;
+ *  P5  `update --check` on a package-owned layout reads the check unit's definition, then starts it once;
+ *  C0  that check, with no state folder, ends unknown (exit 3) with the unconfirmed sentence, without the registry check or npm;
+ *  C5  a check unit that names another installation's worker: no start, refused, no npm;
+ *  C6  a check unit whose state read fails: no start, refused, no npm;
+ *  S1  a check unit whose state read hangs: no start, refused within the read's bound, no npm;
+ * Cells with a test-owned state folder (automatic installs on unless the cell says otherwise):
+ *  P1  `update --self` reads the install unit's definition, then starts it once, with `--system --no-ask-password`;
+ *  P2  at that start the Cotal home holds no update-attempt, update-recovery or recovery-observation record;
+ *  P3  a refused start ends in failure and writes no update record;
+ *  P4  a start that leaves no run ends unknown (exit 3) and writes no update record;
+ *  O1  automatic installs off: `update --self` starts `@admin-install` once, without `--no-ask-password`, and the install unit never;
+ *  V1-V3  an install unit whose definition names another worker, reads as empty, or cannot be read: no start, a non-zero exit and no
+ *      update record;
+ *  R7  an install unit already activating, whose run has ended: no start, no installing line, and that run's result (exit 0);
+ *  C1-C4  a new ended check run that found nothing ends no-op (exit 0) and one that found a newer version ends ok (exit 0), each
+ *      without the registry check or npm; a check unit already activating is joined with no start and its run reported; a check
+ *      start that leaves no run ends unknown (exit 3);
+ * Over every run:
+ *  A1, A2  the only units started are the install and check instances with `--system --no-ask-password` and the administrator
+ *      instance with `--system`; the unit's definition was read before every start. NOT REACHED while no run made a start;
+ *  R8  no run calls a package manager (dpkg, apt, apt-get, rpm, dnf);
+ *  R9  no run says the start half's placeholder ("its result was not read").
  *
  * Needs the CLI built (`bin/dist`). Run: tsx bin/smoke/update-linux-package.smoke.ts
  */
@@ -65,14 +66,20 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 15;
+const EXPECTED_CELLS = 25;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
+const READY = "Cotal 0.207.0 is installed.";
 const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
+const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
+const OFF_MARKER = join(STATE_DIRECTORY, "automatic-off");
+const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished.";
+const REGISTRY_CHECK = "Registry latest";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
+const START_ADMIN = "--system start cotal-package-update@admin-install.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
 let passed = 0, failed = 0, unreached = 0;
 const allRuns: Run[] = [];
@@ -104,11 +111,15 @@ writeFileSync(join(tools, "systemctl"), [
   "#!/bin/sh",
   "printf '%s\\n' \"$*\" >> \"$STAND_IN_LOG\"",
   "case \"$*\" in",
-  "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1; exit \"${STAND_IN_START_EXIT:-0}\" ;;",
+  "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1",
+  "    [ -z \"$STAND_IN_RUN_SOURCE\" ] || cp \"$STAND_IN_RUN_SOURCE\" \"$STAND_IN_RUN_TARGET\"",
+  "    exit \"${STAND_IN_START_EXIT:-0}\" ;;",
   "  *ExecStart*) [ \"${STAND_IN_SHOW_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_SHOW_EXIT\"; printf '%s\\n' \"$STAND_IN_EXECSTART\"; exit 0 ;;",
-  "  *\"show --property=ActiveState\"*cotal-package-update*)",
-  "    n=$(cat \"$STAND_IN_ACTIVE_COUNT\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$STAND_IN_ACTIVE_COUNT\"",
-  "    if [ \"$n\" -lt \"${STAND_IN_ACTIVE_READS:-0}\" ]; then echo activating; else echo inactive; fi; exit 0 ;;",
+  "  *\"--property=ActiveState --property=InvocationID\"*cotal-package-update*)",
+  "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
+  "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
+  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; else echo ActiveState=inactive; fi",
+  "    printf 'InvocationID=%s\\n' \"$STAND_IN_INVOCATION\"; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
   "exit 1",
@@ -119,8 +130,11 @@ for (const name of PACKAGE_MANAGERS) {
   writeFileSync(join(tools, name), `#!/bin/sh\nprintf '%s\\n' "${name}" >> "$STAND_IN_PACKAGE_LOG"\nexit 1\n`);
   chmodSync(join(tools, name), 0o755);
 }
+// npm is a stand-in too, so a packaged check that went on to the CLI's own registry check is seen by its call.
+writeFileSync(join(tools, "npm"), `#!/bin/sh\nprintf 'npm\\n' >> "$STAND_IN_NPM_LOG"\nexit 1\n`);
+chmodSync(join(tools, "npm"), 0o755);
 
-interface Run { readonly status: number | null; readonly calls: readonly string[]; readonly atStart: readonly string[] | undefined; readonly recordsAfter: number; readonly packageCalls: number; readonly output: string }
+interface Run { readonly status: number | null; readonly calls: readonly string[]; readonly atStart: readonly string[] | undefined; readonly recordsAfter: number; readonly packageCalls: number; readonly npmCalls: number; readonly output: string }
 let runs = 0;
 type Show = "valid" | "other" | "empty" | "fails";
 /** What the stand-in prints for a show of the unit's ExecStart. The row is systemctl's property form as remembered, NOT as read from a manual (the D-Bus page types the property `a(sasbttttuii)` and does not print the text form), and it is the one place these cells hold a guess about real output: the worker's path is in it as its own word, and the cells that use it say so. The hosted run, which has the real systemctl, reads the real text and decides whether the entry's reading of it holds. */
@@ -130,18 +144,29 @@ const execStart = (show: Show): { readonly text: string; readonly exit: number }
   if (show === "other") return { text: row("/opt/elsewhere/package-update"), exit: 0 };
   return { text: "", exit: show === "fails" ? 1 : 0 };
 };
-function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", activeReads = 0): Run {
+/** What a cell asks of the stand-in beyond the defaults: the invocation it answers, and a run file it writes into the state folder
+ *  at the start, as the worker would. */
+interface Extra {
+  readonly active?: boolean; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean;
+  readonly runFile?: { readonly name: string; readonly text: string };
+}
+function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
   const dir = join(root, `run${++runs}`);
   const home = join(dir, "home"), config = join(dir, "config"), cotal = join(dir, "cotal"), runtime = join(dir, "runtime");
   for (const path of [home, config, cotal, runtime]) mkdirSync(path, { recursive: true, mode: 0o700 });
-  const log = join(dir, "calls.log"), atStartFile = join(dir, "home-at-start.log"), packageLog = join(dir, "package-calls.log");
+  const log = join(dir, "calls.log"), atStartFile = join(dir, "home-at-start.log"), packageLog = join(dir, "package-calls.log"), npmLog = join(dir, "npm-calls.log");
   writeFileSync(log, "");
   writeFileSync(packageLog, "");
+  writeFileSync(npmLog, "");
+  const runSource = extra.runFile ? join(dir, "run-file.json") : "";
+  if (extra.runFile) writeFileSync(runSource, extra.runFile.text);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|(?:https?_proxy|all_proxy|proxy|no_proxy|npm_config_(?:https?_)?proxy)$)/i.test(key)));
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
-    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE_COUNT: join(dir, "active-reads"), STAND_IN_ACTIVE_READS: String(activeReads),
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0",
+    STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
+    STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? join(RUNS_DIRECTORY, extra.runFile.name) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
     npm_config_registry: "http://127.0.0.1:1", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "1000",
     ...(npm ? { npm_config_prefix: npmPrefix } : {}),
@@ -151,7 +176,8 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   const atStart = existsSync(atStartFile) ? readFileSync(atStartFile, "utf8").split("\n").filter(line => line !== "") : undefined;
   const recordsAfter = readdirSync(cotal).filter(name => RECORDS.includes(name)).length;
   const packageCalls = readFileSync(packageLog, "utf8").split("\n").filter(line => line !== "").length;
-  return { status: result.status, calls, atStart, recordsAfter, packageCalls, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
+  const npmCalls = readFileSync(npmLog, "utf8").split("\n").filter(line => line !== "").length;
+  return { status: result.status, calls, atStart, recordsAfter, packageCalls, npmCalls, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 }
 /** The calls that name the system updater's unit. The CLI's own reads of the user instance reach the same stand-in and are not the updater's. */
 const updaterCalls = (r: Run): readonly string[] => r.calls.filter(call => call.includes("cotal-package-update"));
@@ -167,21 +193,64 @@ const line = (name: string, r: Run): void => console.log(`  COUNT ${name} exit=$
 
 const names = {
   k0: "an npm install never starts the system updater",
-  k1: "a desktop bundle with no package-update never starts the system updater",
-  p1: "on a package-owned install, update --self reads the unit's definition, then starts the system updater once, in install mode",
+  k1: "a desktop bundle with no package-update never starts the system updater, and is refused",
+  u0: "with no state folder, update --self on a package-owned install starts nothing, reads no unit, calls no npm and is refused",
+  p5: "on a package-owned install, update --check reads the unit's definition, then starts the system updater once, in check mode",
+  c0: "with no state folder, update --check starts the check unit once and ends unknown, without the registry check or npm",
+  c5: "update --check on a check unit that names another installation's worker starts nothing and is refused",
+  c6: "update --check whose check unit's state cannot be read starts nothing and is refused",
+  s1: "update --check whose check unit's state read hangs starts nothing and is refused within the read's bound",
+  p1: "with automatic installs on, update --self reads the install unit's definition, then starts it once, in install mode",
   p2: "at that start the Cotal home holds no update-attempt, update-recovery or recovery-observation record",
   p3: "a refused start ends in failure and writes no update record",
-  p4: "a start that exits 0 on a host with no receipt ends in failure and writes no update record",
+  p4: "a start that leaves no run ends unknown and writes no update record",
+  o1: "with automatic installs off, update --self starts the administrator unit once, never the install unit",
   v1: "a unit whose worker is another path than this installation's package-update is not this installation's updater: no start",
   v2: "a unit whose definition reads as empty is not this installation's updater: no start",
   v3: "a unit whose definition cannot be read is not this installation's updater: no start",
-  a1: "the only units the entry starts are the system updater's install and check instances, with --system --no-ask-password, in every run",
+  r7: "an install unit already activating gets no start and no installing line, and its ended run is reported",
+  c1: "a new ended check run that found nothing ends no-op, without the registry check or npm",
+  c2: "a new ended check run that found a newer version ends ok, without the registry check or npm",
+  c3: "a check unit already activating is joined with no start, and its ended run is reported",
+  c4: "a check start that leaves no new run ends unknown",
+  a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
-  p5: "on a package-owned install, update --check reads the unit's definition, then starts the system updater once, in check mode",
-  r7: "an install unit already activating gets no start, one installing line, and is waited for",
   r8: "no run calls a package manager",
   r9: "no run says the start half's placeholder",
 };
+
+/** An install run file as the worker writes it, ended after a verified install. */
+const installRun = (id: string): string => JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started: 1000, state: "ended", stage: "install",
+  outcome: "installed", code: null, changed: "yes", installedBefore: "0.206.0", candidate: "0.207.0", installedAfter: "0.207.0",
+  resolvedBy: null, ended: 2000,
+});
+/** A check run file as the worker writes it, ended at the check stage with `outcome`. */
+const checkRun = (id: string, outcome: "none" | "newer-available"): string => JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "check", started: 1000, state: "ended", stage: "check", outcome,
+  code: null, changed: "no", installedBefore: "0.206.0", candidate: outcome === "newer-available" ? "0.207.0" : null, installedAfter: null,
+  resolvedBy: null, ended: 2000,
+});
+/** Whether the packaged run stopped short of the CLI's own registry check and of npm. */
+const stayedInPackage = (r: Run): boolean => r.npmCalls === 0 && !r.output.includes(REGISTRY_CHECK);
+/** The state folder is this suite's only when root made it for this account in a disposable container and said so. */
+function testOwnedState(): boolean {
+  if (process.env.COTAL_SMOKE_TEST_OWNED_STATE !== "1" || !existsSync(STATE_DIRECTORY) || existsSync(OFF_MARKER)) return false;
+  try {
+    mkdirSync(RUNS_DIRECTORY, { recursive: true });
+    writeFileSync(join(RUNS_DIRECTORY, ".probe"), ""); rmSync(join(RUNS_DIRECTORY, ".probe"));
+    writeFileSync(OFF_MARKER, ""); rmSync(OFF_MARKER);
+    return true;
+  } catch { return false; }
+}
+/** The state as a cell needs it: no run files, automatic installs on or off, and any run files already there. */
+function setState(off: boolean, files: readonly { readonly name: string; readonly text: string }[] = []): void {
+  for (const name of readdirSync(RUNS_DIRECTORY)) rmSync(join(RUNS_DIRECTORY, name), { force: true });
+  rmSync(OFF_MARKER, { force: true });
+  if (off) writeFileSync(OFF_MARKER, "");
+  for (const file of files) writeFileSync(join(RUNS_DIRECTORY, file.name), file.text);
+}
+const updaterRead = (r: Run): boolean => updaterCalls(r).length > 0;
 
 try {
   const npmRun = run(npmEntry, ["update", "--self"], 0, true);
@@ -191,33 +260,82 @@ try {
   const noWorker = run(bundleEntry, ["update", "--self"], 0);
   line("bundle_without_worker", noWorker);
   if (noWorker.status === null) notReached(names.k1, "the run did not end"); else cell(names.k1, updaterCalls(noWorker).length === 0 && noWorker.status !== 0);
+  allRuns.push(npmRun, noWorker);
 
   writeFileSync(worker, "#!/bin/bash\n", { mode: 0o755 });
-  const owned = run(bundleEntry, ["update", "--self"], 0);
-  line("package_owned_start_ok", owned);
-  if (owned.status === null) { notReached(names.p1, "the run did not end"); notReached(names.p2, "the run did not end"); }
-  else {
-    cell(names.p1, starts(owned) === 1 && startCalls(owned)[0] === START_INSTALL && unitReadFirst(owned));
-    // Absent a start there is nothing to read: the cell is NOT REACHED then, so it never reads red for the refusal that P1 already names.
-    if (owned.atStart === undefined) notReached(names.p2, "no start of the system updater was made, so the Cotal home was never read at one");
-    else cell(names.p2, owned.atStart.filter(name => RECORDS.includes(name)).length === 0);
+  const stateOwned = testOwnedState();
+
+  const unread = run(bundleEntry, ["update", "--self"], 0);
+  allRuns.push(unread);
+  line("package_owned_setting_unread", unread);
+  if (unread.status === null) notReached(names.u0, "the run did not end");
+  else if (existsSync(STATE_DIRECTORY)) notReached(names.u0, "this host has a system updater state folder, so the setting may read");
+  else cell(names.u0, !updaterRead(unread) && unread.status === 2 && stayedInPackage(unread));
+
+  const check = run(bundleEntry, ["update", "--check"], 0);
+  allRuns.push(check);
+  line("package_owned_check", check);
+  if (check.status === null) notReached(names.p5, "the run did not end");
+  else cell(names.p5, starts(check) === 1 && startCalls(check)[0] === START_CHECK && unitReadFirst(check));
+  if (check.status === null) notReached(names.c0, "the run did not end");
+  else if (existsSync(STATE_DIRECTORY)) notReached(names.c0, "this host has a system updater state folder, so a run may be read");
+  else cell(names.c0, starts(check) === 1 && check.status === 3 && check.output.includes(UNCONFIRMED) && stayedInPackage(check));
+
+  const checkStarted = check.status !== null && starts(check) === 1;
+  for (const [key, show, extra] of [["c5", "other", {}], ["c6", "valid", { stateExit: 1 }], ["s1", "valid", { stateStuck: true }]] as const) {
+    const began = Date.now();
+    const refusedCheck = run(bundleEntry, ["update", "--check"], 0, false, show, extra);
+    const tookMs = Date.now() - began;
+    allRuns.push(refusedCheck);
+    line(`check_${key}`, refusedCheck);
+    const name = names[key];
+    if (refusedCheck.status === null) notReached(name, "the run did not end");
+    else if (!checkStarted) notReached(name, "the valid check did not start the check unit in this run of the suite, so no start here says nothing");
+    else cell(name, starts(refusedCheck) === 0 && refusedCheck.status === 2 && stayedInPackage(refusedCheck) && (key !== "s1" || tookMs < 30_000));
   }
-  if (owned.status === null) notReached(names.p4, "the run did not end");
-  else if (existsSync(STATE_DIRECTORY)) notReached(names.p4, "this host has a system updater state directory, so a receipt may exist");
-  else if (starts(owned) !== 1) notReached(names.p4, "no start of the system updater was made, so no result of a start was read");
-  else cell(names.p4, owned.status !== 0 && owned.recordsAfter === 0);
 
-  const refused = run(bundleEntry, ["update", "--self"], 1);
-  line("package_owned_start_refused", refused);
-  if (refused.status === null) notReached(names.p3, "the run did not end");
-  else if (starts(refused) !== 1) notReached(names.p3, "no start of the system updater was made, so no refusal of a start was read");
-  else cell(names.p3, refused.status !== 0 && refused.recordsAfter === 0);
-
-  // A different answer is a reason not to start only when the VALID answer is read and starts the unit: otherwise "no start" could be
-  // the entry failing to read any answer at all, and the cell would pass for the wrong reason.
-  const validStarted = owned.status !== null && starts(owned) === 1 && unitReadFirst(owned);
-  allRuns.push(npmRun, noWorker, owned, refused);
+  // The cells below need the test-owned state folder; without it each reads NOT REACHED with that reason.
+  const needState = (name: string): boolean => {
+    if (!stateOwned) notReached(name, "no test-owned system updater state folder on this host");
+    return stateOwned;
+  };
+  let validStarted = false;
+  if (!stateOwned) for (const name of [names.p1, names.p2, names.p4]) needState(name);
+  else {
+    setState(false);
+    const owned = run(bundleEntry, ["update", "--self"], 0);
+    allRuns.push(owned);
+    line("package_owned_start_ok", owned);
+    validStarted = owned.status !== null && starts(owned) === 1 && unitReadFirst(owned);
+    if (owned.status === null) { notReached(names.p1, "the run did not end"); notReached(names.p2, "the run did not end"); notReached(names.p4, "the run did not end"); }
+    else {
+      cell(names.p1, starts(owned) === 1 && startCalls(owned)[0] === START_INSTALL && unitReadFirst(owned));
+      if (owned.atStart === undefined) notReached(names.p2, "no start of the system updater was made, so the Cotal home was never read at one");
+      else cell(names.p2, owned.atStart.filter(name => RECORDS.includes(name)).length === 0);
+      cell(names.p4, starts(owned) === 1 && owned.status === 3 && owned.output.includes(UNCONFIRMED) && owned.recordsAfter === 0);
+    }
+  }
+  if (needState(names.p3)) {
+    setState(false);
+    const refused = run(bundleEntry, ["update", "--self"], 1);
+    allRuns.push(refused);
+    line("package_owned_start_refused", refused);
+    if (refused.status === null) notReached(names.p3, "the run did not end");
+    else if (starts(refused) !== 1) notReached(names.p3, "no start of the system updater was made, so no refusal of a start was read");
+    else cell(names.p3, refused.status !== 0 && refused.recordsAfter === 0);
+  }
+  if (needState(names.o1)) {
+    setState(true);
+    const off = run(bundleEntry, ["update", "--self"], 0);
+    allRuns.push(off);
+    line("package_owned_automatic_off", off);
+    if (off.status === null) notReached(names.o1, "the run did not end");
+    else cell(names.o1, starts(off) === 1 && startCalls(off)[0] === START_ADMIN && unitReadFirst(off) && !startCalls(off).includes(START_INSTALL));
+  }
+  // A different answer is a reason not to start only when the VALID answer is read and starts the unit.
   for (const [show, name] of [["other", names.v1], ["empty", names.v2], ["fails", names.v3]] as const) {
+    if (!needState(name)) continue;
+    setState(false);
     const answered = run(bundleEntry, ["update", "--self"], 0, false, show);
     allRuns.push(answered);
     line(`unit_definition_${show}`, answered);
@@ -226,23 +344,35 @@ try {
     else if (!answered.calls.some(call => call.includes("ExecStart"))) notReached(name, "the unit's definition was never read, so the answer was never put to the code");
     else cell(name, starts(answered) === 0 && answered.status !== 0 && answered.recordsAfter === 0);
   }
+  if (needState(names.r7)) {
+    const id = "f".repeat(32);
+    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(alreadyActive);
+    line("package_owned_unit_activating", alreadyActive);
+    const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating installing_lines=${installingLines}`);
+    if (alreadyActive.status === null) notReached(names.r7, "the run did not end");
+    else cell(names.r7, starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY));
+  }
 
-  const check = run(bundleEntry, ["update", "--check"], 0);
-  allRuns.push(check);
-  line("package_owned_check", check);
-  if (check.status === null) notReached(names.p5, "the run did not end");
-  else cell(names.p5, starts(check) === 1 && startCalls(check)[0] === START_CHECK && unitReadFirst(check));
-
-  // An install already running: the stand-in answers activating for the unit's first two state reads, then inactive.
-  const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", 2);
-  allRuns.push(alreadyActive);
-  line("package_owned_unit_activating", alreadyActive);
-  const stateReads = alreadyActive.calls.filter(call => call.includes("--property=ActiveState") && call.includes("cotal-package-update")).length;
-  const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
-  console.log(`  COUNT unit_activating state_reads=${stateReads} installing_lines=${installingLines}`);
-  if (alreadyActive.status === null) notReached(names.r7, "the run did not end");
-  else if (!validStarted) notReached(names.r7, "the valid answer did not read and start the unit in this run of the suite, so no start here says nothing about the running unit");
-  else cell(names.r7, starts(alreadyActive) === 0 && installingLines === 1 && stateReads >= 3);
+  const stateCells: [keyof typeof names, Extra, readonly { readonly name: string; readonly text: string }[], (r: Run) => boolean][] = [
+    ["c1", { runFile: { name: `${"c".repeat(32)}.json`, text: checkRun("c".repeat(32), "none") } }, [], r => starts(r) === 1 && r.status === 0 && stayedInPackage(r)],
+    ["c2", { runFile: { name: `${"d".repeat(32)}.json`, text: checkRun("d".repeat(32), "newer-available") } }, [], r => starts(r) === 1 && r.status === 0 && stayedInPackage(r)],
+    ["c3", { active: true, invocation: "e".repeat(32) }, [{ name: `${"e".repeat(32)}.json`, text: checkRun("e".repeat(32), "none") }], r => starts(r) === 0 && r.status === 0],
+    ["c4", {}, [], r => starts(r) === 1 && r.status === 3 && r.output.includes(UNCONFIRMED)],
+  ];
+  for (const [key, extra, files, holds] of stateCells) {
+    const name = names[key];
+    if (!needState(name)) continue;
+    setState(false, files);
+    const stateRun = run(bundleEntry, ["update", "--check"], 0, false, "valid", extra);
+    allRuns.push(stateRun);
+    line(`check_${key}`, stateRun);
+    if (stateRun.status === null) notReached(name, "the run did not end");
+    else cell(name, holds(stateRun));
+  }
+  if (stateOwned) setState(false);
 
   // The two properties an access review reads, over every run above. Both are NOT REACHED while no run made a start, so they never
   // pass for want of anything to look at.
@@ -250,8 +380,9 @@ try {
   if (started.length === 0) { notReached(names.a1, "no run started the system updater, so there is no start to read"); notReached(names.a2, "no run started the system updater, so there is no start to read"); }
   else {
     const everyStart = started.flatMap(r => startCalls(r));
-    console.log(`  COUNT starts_over_all_runs runs_with_a_start=${started.length} starts=${everyStart.length} install_starts=${everyStart.filter(call => call === START_INSTALL).length} check_starts=${everyStart.filter(call => call === START_CHECK).length} other_starts=${everyStart.filter(call => call !== START_INSTALL && call !== START_CHECK).length} runs_with_a_start_before_the_unit_was_read=${started.filter(r => !unitReadFirst(r)).length}`);
-    cell(names.a1, everyStart.every(call => call === START_INSTALL || call === START_CHECK));
+    const allowed = [START_INSTALL, START_CHECK, START_ADMIN];
+    console.log(`  COUNT starts_over_all_runs runs_with_a_start=${started.length} starts=${everyStart.length} install_starts=${everyStart.filter(call => call === START_INSTALL).length} check_starts=${everyStart.filter(call => call === START_CHECK).length} admin_starts=${everyStart.filter(call => call === START_ADMIN).length} other_starts=${everyStart.filter(call => !allowed.includes(call)).length} runs_with_a_start_before_the_unit_was_read=${started.filter(r => !unitReadFirst(r)).length}`);
+    cell(names.a1, everyStart.every(call => allowed.includes(call)));
     cell(names.a2, started.every(r => unitReadFirst(r)));
   }
 
