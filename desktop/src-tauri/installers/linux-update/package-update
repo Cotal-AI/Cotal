@@ -175,14 +175,37 @@ rpm_candidate() {
   arch=$(rpm -E '%{_arch}')
   mkdir "$work/repos"
   ln -s "$app/cotal.repo" "$work/repos/cotal.repo"
-  dnf_opts=(-qy --setopt="reposdir=$work/repos" --setopt="cachedir=$work/cache" --setopt="system_cachedir=$work/cache"
+  dnf_base=(--setopt="reposdir=$work/repos" --setopt="cachedir=$work/cache" --setopt="system_cachedir=$work/cache"
     --setopt=plugins=0 --repo=cotal-desktop)
+  dnf_opts=(-qy "${dnf_base[@]}")
   failure=network
-  run timeout -k 15 120 dnf "${dnf_opts[@]}" --refresh repoquery --upgrades --latest-limit=1 --arch="$arch" --queryformat '%{version}' cotal
+  # The newest signed version with every exclude lifted, so a held version is still known. It only names the version: whether
+  # it may be installed is the decision below, under the system's own policy.
+  run timeout -k 15 120 dnf "${dnf_opts[@]}" --refresh --setopt=disable_excludes='*' repoquery --available --latest-limit=1 \
+    --arch="$arch" --queryformat '%{version}' cotal
   candidate=$(cat "$work/output")
-  candidate=${candidate:-$from}
   version "$candidate" || fail metadata
   target=$candidate candidate_version=$candidate
+  [[ $candidate == "$from" ]] || newer "$candidate" "$from" || fail metadata
+}
+
+newer() { [[ $1 != "$2" && $(printf '%s\n' "$2" "$1" | sort -V | tail -n 1) == "$1" ]]; }
+
+# DNF's own transaction decision for the exact target under the system's policy (locks, excludes), answered no, so nothing is
+# downloaded or changed. Read from the output and the exit together, as one of a closed set: positive (the transaction lists
+# cotal at the target and nothing is excluded), held (DNF says the target is only excluded, and lists no transaction), or
+# unknown for every other answer. An exit status alone is never read as a decision.
+rpm_decision() {
+  local out status=0 offered=0 excluded=0
+  # The untranslated messages, whatever locale the unit was given: LANGUAGE would otherwise outrank LC_ALL for some messages.
+  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C dnf "${dnf_base[@]}" --assumeno upgrade "cotal-$target" 2>&1) || status=$?
+  # A transaction row: cotal, the arch, then the version-release (an epoch 0 may be shown) equal to the target.
+  awk -v arch="$arch" -v target="$target" '$1 == "cotal" && $2 == arch { v = $3; sub(/^0:/, "", v); sub(/-[^-]*$/, "", v); if (v == target) found = 1 }
+    END { exit !found }' <<< "$out" && offered=1
+  grep -Eq 'only (packages excluded by versionlock|excluded packages)' <<< "$out" && excluded=1
+  if (( status == 1 && offered == 1 )) && ! grep -qi 'exclude' <<< "$out"; then echo positive
+  elif (( status == 1 && excluded == 1 && offered == 0 )); then echo held
+  else echo unknown; fi
 }
 
 install_deb() {
@@ -221,6 +244,8 @@ install_rpm() {
   # The test transaction changes nothing, so its failure is the update's requirements, recorded before the install stage.
   failure=metadata
   run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
+  # The policy is read again just before the install: anything but the same positive decision installs nothing.
+  [[ $(rpm_decision) == positive ]] || fail metadata
   before_install
   pointer last-install.json
   at_stage install maybe
@@ -241,6 +266,15 @@ if [[ $from == "$target" ]]; then
   after=$from
   record ended none '' no
   exit 0
+fi
+# A newer rpm is reported or installed only when DNF's decision under the system's policy offers it; a version that policy
+# excludes is held, in every mode, and fetches nothing.
+if [[ $kind == rpm ]]; then
+  case $(rpm_decision) in
+    positive) ;;
+    held) record ended refused held no; exit 0 ;;
+    *) fail metadata ;;
+  esac
 fi
 if [[ $mode == check || ( $mode == scheduled && -e $state/automatic-off ) ]]; then
   receipt installing available

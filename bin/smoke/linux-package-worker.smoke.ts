@@ -64,15 +64,18 @@
  *  W48 RED: under pressure (P plus 40 ended runs started after it, then a check) at least one eligible run is pruned. This is the
  *      independent control: a worker that prunes nothing is not counted as keeping anything;
  *  W49 the files the pointers name (P) and the current run survive that pressure. NOT REACHED when W48's pressure pruned nothing.
+ *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
+ *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
  *  - dpkg hold (W5, W6, W15, W25): a STAND-IN fact. The stand-in `dpkg --get-selections` answers `<package>\thold` for the package
  *    a cell names (STANDIN_HOLD), and `install` otherwise.
- *  - rpm versionlock and exclude (W21, W22, W23, W26): inert FIXTURE FILES the worker is expected to read itself (its dnf runs with
- *    plugins off). The versionlock file is DNF4's default plugin list, `/etc/dnf/plugins/versionlock.list`, an ASSUMED fixture
- *    only: DNF4's lock list is configurable, DNF5 keeps its locks in `/etc/dnf/versionlock.toml`, and neither applies locks to
- *    repoquery.
+ *  - rpm versionlock and exclude (W21, W22, W23, W26): inert FIXTURE FILES that the stand-in dnf reads, never the worker. The
+ *    worker reads no lock or exclude file: it asks DNF's own decision for the exact target (`--assumeno upgrade cotal-<version>`),
+ *    and the stand-in answers that with the words DNF5 5.2.17 printed in the real control (a transaction listing cotal, "only
+ *    packages excluded by versionlock", "only excluded packages", or "Nothing to do."). The files' paths and forms are only the
+ *    stand-in's inputs; the real policy is proven on real DNF5 by the separate control.
  *  - APT pin (W19, W20): NOT REACHED. apt applies a pin when it chooses the candidate, and this rig's apt-cache is a stand-in with
  *    no repository, so apt's own reading cannot be reached here; that part of the product stays held.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
@@ -94,7 +97,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 53;
+const EXPECTED_CELLS = 54;
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -167,6 +170,22 @@ case $name in
     case " $* " in
       *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
       *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
+      *" --assumeno upgrade cotal-"*)
+        # DNF5 5.2.17's measured answers (control v2) to the exact-target decision, chosen from the labelled fixture facts: a
+        # lock or an exclude naming cotal, the same package already installed, or none. A non-C locale answers in another
+        # language, as a translated DNF would, so a worker that does not force the C locale reads no known answer.
+        printf 'decision %s\n' "${"$"}{LC_ALL:-unset}" >> /run/standin.events
+        if [[ ${"$"}{LC_ALL:-} != C && ${"$"}{LC_ALL:-} != C.UTF-8 ]]; then echo 'Transaktionszusammenfassung'; exit 1; fi
+        locked=0 excluded=0
+        grep -qs '^cotal-' /etc/dnf/plugins/versionlock.list && locked=1
+        grep -Eqs '^excludepkgs=(.*[ ,])?cotal([ ,].*)?$' /etc/dnf/dnf.conf && excluded=1
+        if [[ $installed == "$candidate" ]]; then echo 'Nothing to do.'; exit 0
+        elif (( excluded )); then echo 'Failed to resolve the transaction:'; echo 'only excluded packages'; exit 1
+        elif (( locked )); then echo 'Failed to resolve the transaction:'; echo 'only packages excluded by versionlock'; exit 1
+        else
+          printf 'Package                Arch    Version                Repository          Size\nUpgrading:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n Upgrading:          1 package\nOperation aborted by the user.\n' "$candidate" "$installed"
+          exit 1
+        fi ;;
     esac ;;
 esac
 printf 'unrecognized\n' >> /run/standin.events
@@ -285,6 +304,7 @@ const names = {
   w47: "an up-to-date run after P changes no pointer",
   w48: "under pressure from 40 newer ended runs, at least one eligible run is pruned",
   w49: "under that pressure, the run the pointers name and the current run survive",
+  w50: "a German locale in the unit's environment does not change how DNF's decision is read",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -525,6 +545,14 @@ try {
   const pinUnreached = "apt applies a pin when it chooses the candidate; this rig's apt-cache is a stand-in with no repository (no network, no signed index), so apt's own reading of the pin cannot be reached here and the pin part of the product stays held";
   notReached(names.w19, pinUnreached);
   notReached(names.w20, pinUnreached);
+  inBox(names.w50, box => {
+    const id = runId();
+    const r = work(box, "check", id, { LANG: "de_DE.UTF-8", LANGUAGE: "de", LC_ALL: "de_DE.UTF-8" });
+    line("check_rpm_german_locale", r);
+    if (r.status === null) return "unreached";
+    const asked = r.events.filter(event => event.startsWith("decision "));
+    return asked.length >= 1 && asked.every(event => event === "decision C") && count(r.events, "download") === 0 && ended(runFile(box, id), "newer-available", null, "check", "no");
+  }, "rpm");
   for (const [name, setup, expect, format, label] of [
     [names.w21, versionlock("cotal"), "held", "rpm", "install_rpm_versionlock_cotal"],
     [names.w22, "install -d /etc/dnf && printf '[main]\\nexcludepkgs=cotal\\n' > /etc/dnf/dnf.conf", "held", "rpm", "install_rpm_exclude_cotal"],
