@@ -12,7 +12,7 @@ const suite = createSuite();
 const stream = "JOIN_FIXTURE";
 const bob = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as VerifiedTagOwner;
 const agentId = "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa";
-const agent = { kind: "agent", id: agentId } as unknown as VerifiedTagWriter;
+const agent = { kind: "agent", id: agentId } as VerifiedTagWriter;
 const rev = (advance: number) => String(BigInt(revision) + BigInt(advance));
 function row(tag: string, writerOwner = owner, addedBy: TagAssignment["addedBy"] = writer, addedAt = at): TagAssignment {
   return { v: 1, object: target, tag, writerOwner, addedBy, addedAt };

@@ -6,7 +6,7 @@ export type TagObjectKey =
   | { readonly kind: "person"; readonly id: PersonKey }
   | { readonly kind: "agent"; readonly id: string }
   | { readonly kind: "endpoint"; readonly id: readonly [name: string, owner: PersonKey] };
-type TagWriter = { readonly kind: "person"; readonly id: PersonKey } | { readonly kind: "agent"; readonly agentUid: string };
+type TagWriter = { readonly kind: "person"; readonly id: PersonKey } | { readonly kind: "agent"; readonly id: string };
 
 /** These brands are supplied by the authority after verification. Shape parsers confer no proof. */
 export type VerifiedTagObject = TagObjectKey & { readonly __verifiedTagObject: unique symbol };
@@ -82,8 +82,10 @@ export function parseTagObjectKey(raw: unknown): TagObjectKey {
 }
 
 export function parseTagWriter(raw: unknown): TagWriter {
-  if (closedFields(raw, "kind", "id") && raw.kind === "person") return { kind: "person", id: parseTagOwner(raw.id) };
-  if (closedFields(raw, "kind", "agentUid") && raw.kind === "agent") return { kind: "agent", agentUid: parseAgentUid(raw.agentUid) };
+  if (closedFields(raw, "kind", "id")) {
+    if (raw.kind === "person") return { kind: "person", id: parseTagOwner(raw.id) };
+    if (raw.kind === "agent") return { kind: "agent", id: parseAgentUid(raw.id) };
+  }
   throw new Error("tag-writer: expected a person key or permanent agent ID");
 }
 

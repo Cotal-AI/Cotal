@@ -69,7 +69,7 @@ export function isAgentId(value: unknown): value is string {
   catch { return false; }
 }
 
-/** The actor a stored assignment names. The tag store spells an agent `agentUid`; rows the channel path wrote spell it `id`. */
+/** The actor a stored assignment names. The tag store spells an agent `id`; this reader still accepts the `agentUid` spelling of earlier channel rows. */
 export function recordedTagActor(value: unknown): TagActor | undefined {
   if (!object(value) || Object.keys(value).length !== 2) return undefined;
   if (value.kind === "person") return isPersonId(value.id) ? { kind: "person", id: value.id } : undefined;

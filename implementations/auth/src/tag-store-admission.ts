@@ -39,7 +39,7 @@ function deriveWriter(caller: TagCaller, world: TagWorld): { writer: VerifiedTag
   if (!identity || identity.state !== "active" || !identity.linked)
     return refusal("15.1", "permission-denied", "the writing agent has no linked active identity record");
   if (world.members[identity.owner] !== "active") return refusal("15.2", "permission-denied", "the writing agent's owner is not an active member");
-  return { writer: { kind: "agent", agentUid: caller.agentUid } as TagAssignment["addedBy"] as VerifiedTagWriter, owner: identity.owner };
+  return { writer: { kind: "agent", id: caller.agentUid } as TagAssignment["addedBy"] as VerifiedTagWriter, owner: identity.owner };
 }
 
 function missingObject(object: TagObjectKey, world: TagWorld): string | undefined {
@@ -102,7 +102,7 @@ function ownedRow(store: TagStore, { object, owner, tag }: Context): TagAssignme
 
 function retiredRecordedWriter(row: TagAssignment | undefined, world: TagWorld): VerifiedRetiredTagWriter | undefined {
   const by = row?.addedBy;
-  return by?.kind === "agent" && world.agents[by.agentUid]?.state === "revoked" ? by.agentUid as VerifiedRetiredTagWriter : undefined;
+  return by?.kind === "agent" && world.agents[by.id]?.state === "revoked" ? by.id as VerifiedRetiredTagWriter : undefined;
 }
 
 function propose(store: TagStore, request: TagRequest, context: Context, world: TagWorld) {

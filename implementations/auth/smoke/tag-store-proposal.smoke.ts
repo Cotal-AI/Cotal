@@ -9,7 +9,7 @@ const suite = createSuite();
 const alice = "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" as VerifiedTagOwner;
 const bob = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as VerifiedTagOwner;
 const person = (id: VerifiedTagOwner) => ({ kind: "person", id } as TagAssignment["addedBy"]) as VerifiedTagWriter;
-const agent = { kind: "agent", id: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as unknown as VerifiedTagWriter;
+const agent = { kind: "agent", id: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as VerifiedTagWriter;
 const object = { kind: "channel", id: "Work.release-1" } as VerifiedTagObject;
 const genesis: TagHead = { v: 2, revision: 0, auditSeq: 0, assignments: [], change: null };
 const limits = { subject: "$KV.cotal_tags_test.head.v1", maxMessageSize: 196_608, maxPayload: 262_144 };

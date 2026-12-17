@@ -47,7 +47,7 @@ export function proposeTagSave(head: RegistrationHead, row: Registration, at: nu
   if (projection.some(item => item === undefined)) return undefined;
   const proposal = proposeTagMutation(projection as TagAssignment[], head.auditSeq ?? 0, prepareTagWrite({
     op: "add", object: object as VerifiedTagObject, owner: owner as VerifiedTagOwner,
-    writer: (actor.kind === "person" ? actor : { kind: "agent", agentUid: actor.id }) as VerifiedTagWriter,
+    writer: actor as VerifiedTagWriter,
     tag, fixtureTimeMs: at, operationRef: row.attempt, retiredWriter: retired as VerifiedRetiredTagWriter | undefined,
   }));
   if (proposal.status !== "stored" || !proposal.assignment || proposal.change.entries.length !== 1) return undefined;
@@ -63,8 +63,7 @@ function readDonorAssignment(item: AssignmentRecord, owner: PersonId): TagAssign
   const actor = recordedTagActor(raw.addedBy);
   if (raw.v !== 1 || !Number.isSafeInteger(raw.addedAt) || raw.addedAt < 0 || !actor
     || raw.writerOwner !== undefined && !isDeepStrictEqual(owner, raw.writerOwner) || item.object.kind !== "channel") return undefined;
-  const addedBy = actor.kind === "agent" ? { kind: "agent" as const, agentUid: actor.id } : actor;
-  return { v: 1, object: { kind: "channel", id: item.object.id }, tag: item.tag, addedBy, addedAt: raw.addedAt, writerOwner: owner };
+  return { v: 1, object: { kind: "channel", id: item.object.id }, tag: item.tag, addedBy: actor, addedAt: raw.addedAt, writerOwner: owner };
 }
 
 export function tagSaveHead(previous: RegistrationHead, key: string, terminal: StoredTagTerminal) {
