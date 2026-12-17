@@ -156,7 +156,8 @@ Before a signed Linux desktop release, run `bash desktop/scripts/check-linux-pac
 in a disposable Debian LXD systemd container and `bash desktop/scripts/check-linux-package-lifecycle.sh rpm desktop`
 in a disposable Fedora LXD systemd container. CI does not run this step. Do not set
 `COTAL_LINUX_REPOSITORY_URL` until the signed HTTPS repository and its metadata are reachable.
-The workflow does not enforce that publication check.
+The workflow does not enforce that publication check. When the repository is configured, the `repository-publish` job
+publishes it on each tag; see `desktop/README.md`.
 
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps

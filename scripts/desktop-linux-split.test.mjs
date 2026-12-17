@@ -253,6 +253,43 @@ test('the Linux package carries the system updater only when a repository addres
   assert.match(build.run, /\} else \{\s+\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args\s+\}/, 'with no repository the build line is the one it was');
 });
 
+test('the Linux repository is published only on a tag, after the stage job, by one writer, with no repository configured a skip', { skip: !posix }, () => {
+  const job = workflow.jobs['repository-publish'];
+  assert.equal(job.if, "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");
+  assert.deepEqual([...job.needs].sort(), ['linux-package', 'linux-stage']);
+  assert.deepEqual(job.concurrency, { group: 'cotal-linux-repository', 'cancel-in-progress': false });
+  const [gate, ...rest] = job.steps;
+  assert.equal(gate.name, 'Choose whether the Linux repository is published');
+  for (const step of rest) assert.equal(step.if, "steps.gate.outputs.publish == 'true'", `${step.name ?? step.uses} runs only when the repository is configured`);
+  const names = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'BUCKET', 'ENDPOINT', 'SIGNING_SUBKEY', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'];
+  assert.deepEqual(Object.keys(gate.env).sort(), names.map(name => `HAS_${name}`).sort());
+  for (const name of names)
+    assert.match(gate.env[`HAS_${name}`], new RegExp(`^\\$\\{\\{ (vars|secrets)\\.COTAL_LINUX_REPOSITORY_${name} != '' \\}\\}$`), name);
+  const gateRun = values => {
+    const env = { ...process.env, GITHUB_OUTPUT: join(mkdtempSync(join(tmpdir(), 'cotal-gate-')), 'output') };
+    names.forEach((name, i) => { env[`HAS_${name}`] = values[i] ? 'true' : 'false'; });
+    const result = spawnSync('bash', ['-c', gate.run], { env, encoding: 'utf8' });
+    const output = existsSync(env.GITHUB_OUTPUT) ? readFileSync(env.GITHUB_OUTPUT, 'utf8') : '';
+    rmSync(dirname(env.GITHUB_OUTPUT), { recursive: true, force: true });
+    return { status: result.status, stdout: result.stdout, output };
+  };
+  const none = gateRun(names.map(() => false));
+  assert.deepEqual([none.status, none.output, none.stdout.trim().split('\n').length], [0, 'publish=false\n', 1], 'unconfigured: one line, then a skip');
+  const all = gateRun(names.map(() => true));
+  assert.deepEqual([all.status, all.output], [0, 'publish=true\n']);
+  const part = gateRun(names.map((_, i) => i !== 3 && i !== 6));
+  assert.equal(part.status, 1);
+  assert.match(part.stdout, /missing: COTAL_LINUX_REPOSITORY_BUCKET COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID$/m, 'partly configured fails, naming each missing name');
+  const text = JSON.stringify(job);
+  for (const absent of ['TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', 'contents: write']) assert.ok(!text.includes(absent), `no ${absent}`);
+  assert.equal(job.permissions, undefined, 'the workflow\'s read-only token');
+  const sign = job.steps.find(step => step.name === 'Sign the Linux repository with the signing subkey only');
+  assert.match(sign.run, /check-linux-signing-subkey\.sh "\$RUNNER_TEMP\/linux-repository-public\.asc"[\s\S]*build-linux-repository\.sh/, 'the subkey is checked against the pinned key before it signs');
+  assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/, 'the temporary keyring is removed');
+  assert.match(sign.run, /printf '%s\\n' "\$PUBLIC_KEY" > "\$RUNNER_TEMP\/linux-repository-public\.asc"/, 'the pinned key file is written in this job');
+  assert.ok(!workflow.jobs.release.steps.some(step => (step.run ?? '').includes('repository-publish')), 'the release job\'s wait is unchanged');
+});
+
 test('promotion waits for every Linux job, and the macOS and Windows build keeps its signing steps', () => {
   assert.deepEqual([...workflow.jobs['promote-release'].needs].sort(), ['native-build', 'release', ...MAC, ...LINUX].sort());
   const native = stepsOf('native-build').map(step => step.name);
@@ -513,6 +550,7 @@ const RECORDED = {
   'control-feedback': undefined,
   'mac-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
   'linux-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+  'repository-publish': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
   'updater-arm': "inputs.updater_apply",
   'updater-followup': "inputs.updater_apply",
   'updater-closed-window': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window",
