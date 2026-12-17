@@ -63,7 +63,8 @@ export interface OpenCode2ToolContext {
 }
 
 export interface OpenCode2ToolEditor {
-  add(def: { name: string; description: string; input: unknown; execute(input: unknown, context?: OpenCode2ToolContext): Promise<{ content: string }> }): void;
+  remove?(id: string): void;
+  add(def: { name: string; options?: { codemode: boolean }; description: string; input: unknown; execute(input: unknown, context?: OpenCode2ToolContext): Promise<{ content: string }> }): void;
   list(): Array<{ id: string }>;
 }
 

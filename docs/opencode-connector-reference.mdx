@@ -21,10 +21,14 @@ the Manager's same-owner attestation. The group uses one model and accepts no ex
 capabilities, approval prompts or event publication. It cannot attach a terminal or
 import a private seat.
 
-Shared seats can use `execute` and their Cotal tools. They have no native file or
+Shared seats use direct Cotal tools only. They have no Code Mode, native file or
 shell tools. Give them self-contained assignments. Place work that needs a checkout
 on a private Manager. A turn can end without an answer, so check the returned note
 before counting the work as complete.
+
+A slow seat does not delay another seat's events. If a seat loses its event connection,
+its controller exits without marking the conversation as cleanly stopped. If the native
+server exits, all its controllers exit. Check the original session before resuming work.
 
 ### Installed Manager
 

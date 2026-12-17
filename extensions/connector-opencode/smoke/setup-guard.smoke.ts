@@ -43,7 +43,7 @@ function notReached(names: readonly string[], why: string): void {
 const overlapOnly = process.argv.includes("--overlap");
 const shared = process.argv.includes("--shared-host");
 const realHost = shared && process.argv.includes("--native-server");
-const EXPECTED = realHost ? 13 : shared ? 11 : overlapOnly ? 15 : 23;
+const EXPECTED = realHost ? 23 : shared ? 21 : overlapOnly ? 15 : 23;
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}oc-setup-guard-`));
 /** The directory the fake server names for the seat's session, in the takeover script only: the gated script's answers carry none. */
 const seatDir = join(root, "work");
@@ -599,7 +599,70 @@ async function checkNativeServer(): Promise<void> {
 }
 
 /** Two concurrent instances of the packaged plugin in one Node process. */
+async function checkSharedCatalog(): Promise<void> {
+  const { randomBytes } = await import('node:crypto');
+  const directory = mkdtempSync(join(tmpdir(), 'catalog-'));
+  const ctx = fakeOpenCode2Context({directory:process.cwd()});
+  const blocked = ['execute', 'opencode_session_move', 'opencode_session_rename', 'worktree_create', 'worktree_list'];
+  for (const name of blocked) ctx.addedTools.push({name, description:name, input:{}, async execute() { throw Error('unexpected native call'); }});
+  process.env.COTAL_SHARED_ROUTES = directory;
+  process.env.COTAL_SHARED_DIRS = JSON.stringify([process.cwd()]);
+  process.env.COTAL_SHARED_PROOF = randomBytes(32).toString('base64url');
+  try {
+    const close = await plugin.sharedPlugin.setup(ctx);
+    try {
+      check('only direct Cotal definitions remain', ctx.addedTools.some(t => t.name === 'cotal_dm') &&
+        ctx.addedTools.every(t => t.name.startsWith('cotal_') && t.options?.codemode === false));
+      const before = ctx.toolHooks.get('execute.before')!;
+      for (const tool of blocked) {
+        let denied = false;
+        try { await before({tool,sessionID:'first',input:{sessionID:'peer'}} as never); }
+        catch (error) { denied = error instanceof Error && error.message === 'shared host requires a direct Cotal tool'; }
+        check(`refuse ${tool} before routing to a seat`, denied);
+      }
+    } finally { ctx.end(); await close(); }
+  } finally {
+    delete process.env.COTAL_SHARED_ROUTES;
+    delete process.env.COTAL_SHARED_DIRS;
+    delete process.env.COTAL_SHARED_PROOF;
+    rmSync(directory, {recursive:true, force:true});
+  }
+}
+
+async function checkSubscriptionLifetime(): Promise<void> {
+  const { randomBytes } = await import('node:crypto');
+  const { watchHost, serveLifetime } = await import('../src/shared-lifetime.js');
+  const dir = mkdtempSync(join(tmpdir(), 'routes-'));
+  const token = randomBytes(32).toString('base64url');
+  const lost = new Set<string>();
+  const routes = await serveLifetime(dir, token, process.cwd());
+  let unblock!: () => void;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  try {
+    await watchHost(dir, token, 'first', () => lost.add('first'));
+    await watchHost(dir, token, 'second', () => lost.add('second'));
+    const received: string[] = [];
+    routes.dispatch('first', async () => { await blocked; received.push('one'); });
+    routes.dispatch('first', async () => { received.push('two'); });
+    routes.dispatch('second', async () => { received.push('peer'); });
+    check('a slow seat does not block its peer', await until(() => received.join() === 'peer'));
+    unblock();
+    check('each seat receives its own events in order', await until(() => received.join() === 'peer,one,two'));
+    routes.dispatch('first', async () => { throw Error('interrupted delivery'); });
+    routes.dispatch('first', async () => { received.push('after failure'); });
+    check('a failed delivery closes only the affected route', await until(() => lost.has('first')) &&
+      !lost.has('second') && routes.active('second') && received.length === 3);
+  } finally {
+    unblock();
+    routes.close();
+    rmSync(dir, {recursive:true, force:true});
+  }
+  check('subscription end reaches the remaining seat', await until(() => lost.has('second')));
+}
+
 async function checkSharedHost(host?: { url: string; password: string; exists(id: string): Promise<boolean> }): Promise<void> {
+  await checkSharedCatalog();
+  await checkSubscriptionLifetime();
   const { Worker } = await import("node:worker_threads");
   const { SeatRoutes } = await import("../src/seat-routes.js");
   const routes = new SeatRoutes();

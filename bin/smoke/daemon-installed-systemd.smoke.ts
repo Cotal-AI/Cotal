@@ -220,15 +220,12 @@ async function runCell(label: Cell, registry: string) {
         const pending = new Map<string, (uid?: string) => void>();
         let closing = false;
         const provider = await startMockProvider(['gpt-6.2-sol'], sharedOpenCode ? async r => {
-          if (closing || r.toolResult || !r.tools.includes('execute')) return;
+          if (closing || r.toolResult || !r.tools.includes('cotal_orientation') || r.tools.some(t => !t.startsWith('cotal_'))) return;
           const worker = ['alpha', 'bravo'].find(key => r.last.includes(`shared-job-${key}`));
           if (!worker || pending.has(worker)) return;
           const uid = await new Promise<string | undefined>(resolve => pending.set(worker, resolve));
           if (!uid) return;
-          const code = `const card = JSON.stringify(await tools.cotal_orientation({})); ` +
-            `if (!card.includes(${JSON.stringify(`lifecycle UID: ${uid}`)})) throw Error('wrong worker'); ` +
-            `return 'verified-${worker}-' + (${worker === 'alpha' ? 17 : 19} * 13);`;
-          return { name: 'execute', args: JSON.stringify({code}) };
+          return { name: 'cotal_orientation', args: '{}' };
         } : undefined);
         const model = 'mock/gpt-6.2-sol';
         const config = join(home, '.config', 'cotal', 'config.json');
@@ -291,11 +288,11 @@ async function runCell(label: Cell, registry: string) {
               const seat = seats.find(s => s.name === worker);
               assert.ok(seat?.lifecycleUid && seat.cwd === directories[i], 'worker directory or lifecycle mismatch');
               pending.get(worker)!(seat.lifecycleUid);
-              const output = `verified-${worker}-${i === 0 ? 221 : 247}`;
+              const output = `lifecycle UID: ${seat.lifecycleUid}`;
               const results = () => provider.requests().filter(r => r.toolResult && r.last.includes(`shared-job-${worker}`));
               for (let j=0; j<240 && !results().length; j++) await delay(125);
               assert.equal(results().length, 1, `tool result count: ${worker}`);
-              assert.ok(results()[0]!.text.includes(output), `wrong computed result: ${worker}`);
+              assert.ok(results()[0]!.text.includes(output), `wrong worker identity: ${worker}`);
               assert.deepEqual(nativePids(), server);
               const stopped = await call('stop', {name:worker, graceful:true});
               assert.ok(stopped.ok && (stopped.data as {stopped?:boolean})?.stopped, 'shared stop unconfirmed');

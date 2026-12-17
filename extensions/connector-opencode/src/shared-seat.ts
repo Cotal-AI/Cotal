@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { CONTROL_PROTOCOL_VERSION, serverExchange } from '@cotal-ai/core/control-exchange';
 import { setupSeat } from './plugin2.js';
 import type { OpenCode2Context, OpenCode2Event, OpenCode2ToolEditor } from './opencode2-types.js';
+import { watchHost } from './shared-lifetime.js';
 import { SeatRoutes } from './seat-routes.js';
 
 type Tool = Parameters<OpenCode2ToolEditor['add']>[0];
@@ -53,6 +54,7 @@ export async function serveSharedSeat(directory: string, token: string) {
       }
       return reply;
   }
+  let detach: (() => void) | undefined;
   const stop = await setupSeat(ctx, async (id, cwd) => {
     if (root || cwd !== process.cwd()) throw Error('shared root location mismatch');
     routes.register(id, event => events.emit('native', event), tools);
@@ -60,10 +62,15 @@ export async function serveSharedSeat(directory: string, token: string) {
     const path = routePath(directory, id,process.cwd());
     listener.listen(path);
     await once(listener, 'listening');
+    detach = await watchHost(directory, token, id, () => {
+      // Do not turn an interrupted subscription into a clean quit receipt.
+      console.error('shared OpenCode event connection lost');
+      process.exit(1);
+    });
     process.once('exit', () => { if (listener.listening) { try { unlinkSync(path); } catch {} } });
   });
   if (!stop) throw Error('shared seat did not acquire its connector');
-  const shutdown = () => { listener.close(); void stop().then(() => process.exit(0), () => process.exit(1)); };
+  const shutdown = () => { detach?.(); listener.close(); void stop().then(() => process.exit(0), () => process.exit(1)); };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 }

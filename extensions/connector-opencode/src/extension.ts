@@ -3,8 +3,9 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort, withPrivateServe } from './private-serve.js';
+import { openCodeLocation } from './native-writes2.js';
 import { privateOpenCodeApi } from './opencode2-http.js';
-import { readSettledModels } from './settled-models.js';
+import { awaitOpenCode2Plugins, readSettledModels } from './settled-models.js';
 import { qualifiedOpenCode2Version } from './opencode-line.js';
 import { seatStoreDir } from '@cotal-ai/core/seat-store';
 import { requirePrivateSeat } from './shared-store.js';
@@ -292,15 +293,22 @@ export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run:
       COTAL_SHARED_DIRS: JSON.stringify(directories), COTAL_SHARED_ROUTES: routes, COTAL_SHARED_PROOF: routeToken,
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
         plugin: [fileURLToPath(new URL('./shared', import.meta.url))],
-        permission: {'*':'deny',execute:'allow','cotal_*':'allow'}, experimental:{location_idle_timeout:false},
+        permission: {'*':'deny',execute:'deny','cotal_*':'allow'},
+        policies: [{action:'tool.use',resource:'execute:*',effect:'deny'}], experimental:{location_idle_timeout:false},
       }),
     });
     const scope = {workspace, space, owner};
     return await withPrivateServe({bin,cwd,env,port:String(await freePort())}, async host => {
       await readSettledModels(host.url, host.auth, CATALOG_MODELS_TIMEOUT_MS);
       const api = privateOpenCodeApi(host.url, host.auth);
-      const plugins = await api<{data:{id?:string}[]}>('/api/plugin');
-      if (host.signal.aborted || !plugins.data.some(p => p.id === 'cotal-shared')) throw Error('shared OpenCode plugin unavailable');
+      // OpenCode loads each location lazily. Its subscription must exist before a seat can join.
+      await Promise.all(directories.map(async directory => {
+        const signal = AbortSignal.any([host.signal, AbortSignal.timeout(CATALOG_MODELS_TIMEOUT_MS)]);
+        const read = (path: string) => api<{data:{id?:string}[]}>(openCodeLocation(path, directory), {signal});
+        await awaitOpenCode2Plugins(read, signal);
+        const plugins = await read('/api/plugin');
+        if (host.signal.aborted || !plugins.data.some(p => p.id === 'cotal-shared')) throw Error('shared OpenCode plugin unavailable');
+      }));
       const shim = fileURLToPath(new URL('./plugin/shared-seat.mjs',import.meta.url));
       hosts.set(workspace, sharedLaunch(buildLaunch, {...host,...scope,directories,routes,routeToken,model,bin,version,shim,admitting:()=>admitting}));
       try {
