@@ -157,7 +157,7 @@ try {
   check(!gone.ok && gone.error?.code === "TARGET_NOT_FOUND", `after the record is gone the request is refused, never run as local: ${JSON.stringify(gone)}`);
   const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
   check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
-  check(ran().length === 1, "a refused request never runs the provider");
+  check(ran().length === 2, "a refused request never runs the provider: only the first run and the signed-in run happened");
   console.log(`daemon-desktop-agent-app-setup: ${checks} checks passed`);
 } catch (error) {
   console.log(`FAILED: ${String(error instanceof Error ? error.message : error).split("\n")[0]}`);
