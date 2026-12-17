@@ -900,7 +900,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
   connector: {
     name: "claude-plugin",
     title: "Install the Claude Code plugin",
-    explain: "Installs Cotal messaging for Claude Code, including supported local sessions in Desktop's Code tab. Reopen Claude after setup.",
+    explain: "Installs Cotal messaging for Claude Code, including supported local sessions in Desktop's Code tab. For spaces without user sign-in, setup can also add Cotal to Claude Desktop chat. Reopen Claude after setup.",
     context: [DOCS_URL],
     run({ cotal, signedIn, machineHost, resolvedBinaries, resolvedPath }) {
       if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
@@ -1026,7 +1026,12 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
   status(input) {
     const plugins = pluginList();
     const app = desktopRow(input.signedIn);
-    return [pluginRow(plugins, input), userServerRow(plugins?.some((entry) => entry.id === `cotal@${MARKETPLACE}`) ?? false), ...(app ? [app] : []), skillsRow(plugins, input)];
+    const installed = plugins?.some((entry) => entry.id === `cotal@${MARKETPLACE}`) ?? false;
+    return [
+      { ...pluginRow(plugins, input), action: "connector" },
+      { ...userServerRow(installed), action: "connector" },
+      ...(app ? [app] : []), skillsRow(plugins, input),
+    ];
   },
 };
 

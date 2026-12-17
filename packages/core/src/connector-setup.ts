@@ -89,6 +89,8 @@ export interface ConnectorStatusInput {
 /** One machine-status row a provider reports for its harness. `ok` renders green, `warn` yellow,
  * `error` red and `off` dim. */
 export interface ConnectorStatusRow {
+  /** Rows required for personal chat setup. Unmarked diagnostics do not establish readiness. */
+  readonly action?: "connector";
   readonly label: string;
   readonly state: "ok" | "warn" | "error" | "off";
   readonly text: string;
