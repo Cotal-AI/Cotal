@@ -1177,9 +1177,9 @@ test("interrupted setup shows installer recovery without offering Start service"
     assert.equal(a.node("connection-title").textContent, "Setup was interrupted");
     assert.equal(a.node("connection-description").textContent, "This copy of Cotal did not finish installing. Download the installer and run it again.");
     assert.equal(a.node("recover").textContent, "Download installer");
-    assert.equal(a.node("setup-installer").hidden, true, "one button: the installer link is the recovery button itself");
+    assert.deepEqual([...a.doc.querySelectorAll("#recovery-panel :is(button, a)")].map(item => item.id), ["recover"]);
     await a.click("recover");
-    assert.equal(a.urls.at(-1), "https://github.com/Cotal-AI/Cotal/releases/latest");
+    assert.deepEqual(a.urls, ["https://github.com/Cotal-AI/Cotal/releases/latest"], "one press opens the installer page once");
     assert.equal(a.calls.some(call => call.op === "install"), false);
   } finally { a.dom.window.close(); }
 });
@@ -1951,7 +1951,54 @@ test("a record for another version is not shown, and no record keeps the update 
   } finally { none.dom.window.close(); }
 });
 
-test("an update that waits for running agents says Your agents keep running. and no waiting sentence, on Home and in Settings", async () => {
+for (const ready of [false, true]) for (const receipt of ["none", "installed", "code-23"]) {
+  test(`activation preserves ${ready ? "ready" : "starting"} space controls with ${receipt} receipt`, async () => {
+    const target = "0.198.0", older = "0.197.1", unknown = "Cotal couldn't confirm the new version is running.";
+    const homeStatus: Record<string, unknown> = {
+      state: "ready", version: older, agents: [{ space: "team", state: "unreadable" }],
+      managers: [ready ? { space: "team", state: "answering", instanceId: "manager", connectors: [{ agent: "codex", state: "available" }] } : { space: "team", state: "starting" }],
+      account: { mode: "account", idpUrl: COTAL_CLOUD_IDP, sub: "user-1", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: ready ? "connected" : "starting" }] },
+    };
+    const a = await app({ installed: true, platform: "win32", homeStatus, appVersion: target,
+      appUpdate: { phase: "current" }, appReceipt: receipt === "none" ? undefined : { schema: 1, from: older, target, phase: "installed", reopen: true,
+        ...(receipt === "code-23" ? { code: 23, outcome: "started-unconfirmed" as const, continuity: { state: "unconfirmed" as const } } : {}) } });
+    try {
+      const states = [
+        ["preparing", "Preparing the Cotal update…"], ["switching", "Switching to the new version of Cotal…"],
+        ["worker-restarting", "Restarting the background service…"], ["retry-pending", "Cotal will try switching versions again."],
+        ["attempt-failed", "Cotal couldn't switch to the new version."], ["future-state", unknown], [undefined, unknown],
+      ] as const;
+      for (const [state, line] of states) {
+        homeStatus.generation = { installed: target, running: older, ...(state ? { state } : {}), waiting: "activation failed: obsolete", reason: "not evidence" };
+        await a.push();
+        assert.equal(a.node("sidebar-status-word").textContent, ready ? "Working" : "Reconnecting", state);
+        assert.equal(a.doc.querySelector("#connected-spaces .space-word")?.textContent, ready ? "Working" : "Reconnecting", state);
+        assert.equal(a.node("connected-panel").hidden, false);
+        for (const id of ["another-space", "dashboard"]) {
+          assert.equal(a.node(id).hidden, !ready, `${state}: ${id}`);
+          if (ready) assert.equal(a.node<HTMLButtonElement>(id).disabled, false, id);
+        }
+        assert.equal(a.node("applied-update").hidden, false);
+        assert.equal(a.node("applied-update").textContent, line);
+        assert.equal(a.node("recovery-panel").hidden, true);
+        await a.click("view-settings");
+        assert.equal(a.node("settings-update-summary").textContent, line);
+        await a.click("view-connection");
+      }
+      delete homeStatus.generation;
+      await a.push();
+      assert.equal(a.node("applied-update").hidden, receipt === "none");
+      if (receipt !== "none") {
+        assert.equal(a.node("applied-update").textContent, unknown);
+        await a.click("view-settings");
+        assert.equal(a.node("settings-update-summary").textContent, unknown);
+      }
+      assert.deepEqual(a.calls.filter(call => ["setup", "install", "space-intent", "service-disconnect", "restart"].includes(call.op)), []);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("legacy wait text proves neither activation nor continuity on Home or in Settings", async () => {
   // Each wait is graded on its own, so a failure in one still runs the other.
   const failures: string[] = [];
   for (const waiting of ["1 seat(s) in team", "workflow run run-11111111111111111111111111111111 in space team"]) {
@@ -1961,12 +2008,12 @@ test("an update that waits for running agents says Your agents keep running. and
     const a = await app({ appVersion: "0.197.1", installed: true, homeStatus, appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
     try {
       assert.equal(a.node("sidebar-status-word").textContent, "Working", waiting);
-      assert.equal(a.node("connection-title").textContent, "Cotal is updating", waiting);
-      assert.equal(a.node("connection-description").textContent, "Your agents keep running.", waiting);
+      assert.equal(a.node("connection-title").textContent, "This computer is connected", waiting);
+      assert.equal(a.node("applied-update").textContent, "Cotal couldn't confirm the new version is running.", waiting);
       assert.doesNotMatch(a.doc.querySelector(".connection-card")?.textContent ?? "", /Waiting for (running agents|a workflow)/, `${waiting}: Home has no waiting sentence`);
       await a.click("view-settings");
       assert.doesNotMatch(a.node("settings-update-summary").textContent ?? "", /Waiting for/, `${waiting}: nor has Settings`);
-      assert.equal(a.node("settings-update-summary").textContent, "Your agents keep running.", `${waiting}: Settings says what Home says`);
+      assert.equal(a.node("settings-update-summary").textContent, "Cotal couldn't confirm the new version is running.", `${waiting}: Settings says what Home says`);
     } catch (error) { failures.push(error instanceof Error ? error.message : String(error)); }
     finally { a.dom.window.close(); }
   }
@@ -1994,15 +2041,16 @@ test("while an update downloads, Home says Cotal is updating with the download l
   } finally { a.dom.window.close(); }
 });
 
-test("while the agent apps are checked after an update, Home says Cotal is updating with that line and no sentence about agents", async () => {
+test("while the agent apps are checked after an update, Home keeps the connected space and names the check", async () => {
   const homeStatus = { state: "ready", version: "0.197.1", agents: [{ space: "team", state: "unreadable" }],
     managers: [{ space: "team", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }] }],
     account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } };
   const a = await app({ appVersion: "0.197.1", installed: true, homeStatus, appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
   try {
     assert.equal(a.node("sidebar-status-word").textContent, "Working");
-    assert.equal(a.node("connection-title").textContent, "Cotal is updating");
-    assert.equal(a.node("connection-description").textContent, "Checking agent apps…");
+    assert.equal(a.node("connection-title").textContent, "This computer is connected");
+    assert.equal(a.node("applied-update").hidden, false);
+    assert.equal(a.node("applied-update").textContent, "Checking agent apps…");
     assert.equal(a.node("recovery-panel").hidden, true);
   } finally { a.dom.window.close(); }
 });
@@ -2014,7 +2062,7 @@ test("the elapsed-time line is hidden while the word is Working and still shows 
   const updating = await app({ appVersion: "0.197.1", installed: true, homeStatus, appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
   try {
     assert.equal(updating.node("sidebar-status-word").textContent, "Working");
-    assert.equal(updating.node("connection-title").textContent, "Cotal is updating");
+    assert.equal(updating.node("connection-title").textContent, "This computer is connected");
     updating.advance(5_000); await updating.tick();
     assert.equal(updating.node("connection-wait-time").hidden, true, "an update that is Working shows no timer after 5 s");
   } finally { updating.dom.window.close(); }
@@ -2717,6 +2765,32 @@ test("Home closes the chooser and the tray dashboard retains the verified target
   } finally { a.dom.window.close(); }
 });
 
+test("the tray uses only the current catalog address, even when Home retains a connected row", async () => {
+  const options = { installed: true, connected: true, count: 1 };
+  const a = await app(options);
+  try {
+    const url = new URL("/machines?space=sp_team&machine=instance", COTAL_CLOUD_IDP).href;
+    await a.emit("desktop-open-dashboard");
+    assert.deepEqual(a.urls, [url]);
+    for (const count of [0, 1]) {
+      options.count = count;
+      await a.click("another-space");
+      await a.click("change-space");
+      const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]');
+      assert.ok(row && !row.closest("[hidden]"));
+      assert.match(row.textContent!, /My team/);
+      await a.emit("desktop-open-dashboard");
+      if (!count) {
+        assert.deepEqual(a.urls, [url], "no old address after the catalog drops this space");
+        assert.equal(a.node("settings-panel").hidden, false);
+        await a.click("view-connection");
+      }
+    }
+    assert.deepEqual(a.urls, [url, url], "the target is usable again after a fresh catalog read");
+    assert.equal(a.calls.filter(r => ["setup", "space-intent", "service-disconnect"].includes(r.op)).length, 0);
+  } finally { a.dom.window.close(); }
+});
+
 test("tray Settings before setup preserves explicit onboarding consent", async () => {
   const a = await app();
   try {
@@ -2894,7 +2968,9 @@ test("unlinked accounts choose among spaces but skip a single space", async () =
       if (count === 2) {
         a.node<HTMLSelectElement>("space").value = "other";
         a.node("space").dispatchEvent(new a.dom.window.Event("change")); await settle();
-        await a.click("choose-space"); assert.equal(a.node("connect-panel").hidden, false);
+        assert.equal(a.node("connect").closest("[hidden]"), null);
+        assert.equal(a.node<HTMLButtonElement>("connect").disabled, false);
+        assert.equal(a.calls.filter(r => r.op === "setup").length, 0, "choosing a space is not consent to connect");
       }
     } finally { a.dom.window.close(); }
   }
@@ -2949,8 +3025,11 @@ test("later open shows connection and secondary controls, never sign-in or space
     assert.equal(a.node("sign-in-panel").hidden, true); assert.equal(a.node("space-panel").hidden, true);
     assert.ok(a.doc.querySelector(".app.later-open"));
     await a.click("another-space"); assert.equal(a.node("space-panel").hidden, false);
-    await a.click("choose-space"); assert.equal(a.node("connected-panel").hidden, false);
-    await a.click("sign-in-again"); assert.equal(a.node("sign-in-panel").hidden, false);
+    await a.click("change-space"); assert.equal(a.node("connected-panel").hidden, false);
+    assert.equal(a.node("space-panel").hidden, true);
+    assert.equal(a.doc.activeElement, a.node("another-space"));
+    assert.equal(a.node("sign-in-panel").hidden, true);
+    assert.equal(a.node("sign-in-again").hidden, true);
   } finally { a.dom.window.close(); }
 });
 
@@ -2960,7 +3039,9 @@ test("personal space is selected without a chooser and still requires consent", 
     await a.click("login"); await a.login();
     assert.equal(a.node<HTMLSelectElement>("space").value, "team");
     assert.equal(a.node("space-panel").hidden, true);
-    assert.match(a.node("selected-space").textContent!, /your personal space, My team/);
+    assert.equal(a.node("selected-space").hidden, true);
+    assert.equal(a.node("connection-description").closest("[hidden]"), null);
+    assert.match(a.node("connection-description").textContent!, /your personal space, My team/);
     assert.equal(a.calls.filter(r => r.op === "setup").length, 0);
   } finally { a.dom.window.close(); }
 });
@@ -3007,11 +3088,13 @@ test("an incomplete live space removal keeps its row", async () => {
   let attempts = 0;
   const a = await app({ installed: true, connected: true,
     serviceControl: request => request.op === "service-disconnect" ? (++attempts === 1 ? disconnected : repaired) : undefined });
-  const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
+  const row = () => a.doc.querySelector(':is(#connected-spaces, #review-spaces) [data-space="team"]');
   try {
     row()?.querySelector("button")?.click(); await settle();
     removeQuestion(a).part("remove")!.click(); await settle();
     assert.ok(a.calls.some(request => request.op === "service-disconnect"));
+    assert.equal(row()?.parentElement?.id, "review-spaces");
+    assert.equal(row()?.querySelectorAll("button").length, 1);
     assert.equal(row()?.querySelector("button")?.textContent, "Repair");
     row()?.querySelector("button")?.click(); await settle();
     assert.equal(attempts, 2);
@@ -3104,7 +3187,7 @@ test("a stale registration blocking removal offers Repair for that space", async
     repairPlan: { digest: DIGEST, steps: [step] }, repairApply: { repaired: true, remaining: [], steps: [{ ...step, changed: "The old registration in team was removed and the space stays disconnected from this computer." }] } },
     [{ space: "team", state: "refused", hostingIntent: false, lastRefusal: reason }]);
   try {
-    const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+    const row = a.doc.querySelector('#review-spaces [data-space="team"]');
     assert.match(row?.textContent ?? "", /Removing this space from this computer didn't finish\. Choose Repair to finish it\./);
     const button = row?.querySelector("button");
     assert.equal(button?.textContent, "Repair");
@@ -3122,13 +3205,13 @@ test("automatic removal shows progress and offers Repair only after failure", as
     { ...space, removal: { state: "running" } },
   ] } };
   const a = await app(options);
-  const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
+  const row = () => a.doc.querySelector('#review-spaces [data-space="team"]');
   try {
     assert.equal(row()?.querySelector('[role="status"]')?.textContent, "Removing this space…");
     assert.equal(row()?.querySelector("button"), null);
     options.account.spaces = [{ ...space, removal: { state: "failed" } }];
     await a.push();
-    assert.deepEqual([...row()!.querySelectorAll("button")].map(button => button.textContent), ["Repair", "Remove"]);
+    assert.deepEqual([...row()!.querySelectorAll("button")].map(button => button.textContent), ["Repair"]);
     assert.match(row()?.textContent ?? "", /Removing this space from this computer didn't finish\. Choose Repair to finish it\./);
     options.account.spaces = [];
     await a.push();
@@ -3146,11 +3229,11 @@ test("a wanted space offers one scoped Repair for a blocked host or a refused lo
       { space: "team", state: "refused", hostingIntent: !removed, startupFailure: "manager-cleanup-repair-required" },
     ]);
     try {
-      const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+      const row = a.doc.querySelector(`${removed ? "#review-spaces" : "#connected-spaces"} [data-space="team"]`);
       assert.ok(row);
       assert.match(row.textContent ?? "", removed ? /Removing this space from this computer didn't finish/ : /This space's agent host can't start until Repair removes an old registration\./);
       const buttons = row.querySelectorAll("button");
-      assert.deepEqual([...buttons].map(button => button.textContent), ["Repair", "Remove"]);
+      assert.deepEqual([...buttons].map(button => button.textContent), removed ? ["Repair"] : ["Repair", "Remove"]);
       buttons[0]!.click(); await settle();
       assert.equal(a.calls.filter(call => call.op === "repair-plan").at(-1)?.space, "team");
     } finally { a.dom.window.close(); }
@@ -3825,7 +3908,9 @@ test("polling preserves each step, entered host, focus and progress node identit
     await a.click("login"); a.node("copy-code").focus(); await unchanged();
     await a.login(); a.node("space").focus(); await unchanged();
     a.node<HTMLSelectElement>("space").value = "team";
-    await a.click("choose-space"); a.node("retry-login").focus(); await unchanged();
+    a.node("space").dispatchEvent(new a.dom.window.Event("change")); await settle();
+    assert.equal(a.node("retry-login").closest("[hidden]"), null);
+    a.node("retry-login").focus(); await unchanged();
     await a.click("connect"); await a.click("connect"); await unchanged();
     assert.equal(a.calls.filter(r => r.op === "setup").length, 1);
     await a.setup(); a.node("dashboard").focus(); await unchanged();
@@ -4234,7 +4319,8 @@ for (const fault of ["approval", "remove", "headline", "inventory"] as const) {
       if (fault === "approval") {
         assert.doesNotMatch(row.textContent!, /Can't connect/);
         assert.ok(labels.includes("Ask again"), row.textContent!);
-        assert.match(row.textContent!, /Your agents in this space keep running\. The request to approve this computer's background service expired\./);
+        assert.match(row.textContent!, /The request to approve this computer's background service expired\./);
+        assert.doesNotMatch(row.textContent!, /agents in this space keep running/i);
         assert.equal(row.querySelector(".space-word")?.textContent, "Needs you", "the row asks for the person");
         assert.ok(row.querySelector(".dot.error"));
         assert.equal(a.node("sidebar-status-word").textContent, "Reconnecting", "the computer does not go red beside a working agent host");
@@ -4244,7 +4330,7 @@ for (const fault of ["approval", "remove", "headline", "inventory"] as const) {
       } else if (fault === "headline") {
         assert.equal(a.node("connection-title").textContent, "This computer is starting");
       } else {
-        assert.equal(a.node("agents-heading").textContent, "Running on this computer (3)", a.node("agents-unavailable").textContent!);
+        assert.equal(a.node("agents-heading").textContent, "Running in visible spaces (3)", a.node("agents-unavailable").textContent!);
         assert.equal(a.node("agents-unavailable").hidden, true);
         assert.deepEqual([...a.doc.querySelectorAll(".agent-space")].map(el => el.textContent), ["· business", "· cotal_cloud", "· longbow"]);
       }
@@ -4267,7 +4353,7 @@ test("Ask again sends one fresh approval request and keeps the working space", a
     assert.equal(a.calls.filter(call => call.op === "register-again").length, 0);
     button.click(); await settle();
     assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "register-again"))), [{ op: "register-again", space: "cotal_cloud" }]);
-    assert.match(space().textContent!, /Waiting for the space owner to approve this computer\./);
+    assert.match(space().textContent!, /Connected\. Sharing computer status needs owner approval\./);
     assert.ok(space().querySelector(".dot.connected"));
     assert.deepEqual([...space().querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
     assert.equal(a.node("connection-title").textContent, "This computer is starting");
@@ -4281,6 +4367,7 @@ for (const [code, label] of [["not-signed-in", "Sign in"], ["local-state-error",
       const buttons = () => [...a.doc.querySelectorAll<HTMLButtonElement>('[data-space="cotal_cloud"] button')];
       buttons().find(button => button.textContent === "Ask again")!.click(); await settle();
       assert.match(a.doc.querySelector('[data-space="cotal_cloud"]')!.textContent!, /The approval request could not be sent\./);
+      assert.doesNotMatch(a.doc.querySelector('[data-space="cotal_cloud"]')!.textContent!, /agents in this space keep running/i);
       assert.deepEqual(buttons().map(button => button.textContent), label === "Remove" ? ["Remove"] : [label, "Remove"]);
       if (label === "Repair" || label === "Sign in") {
         buttons()[0]!.click(); await settle();
@@ -4529,7 +4616,7 @@ test("the agent list says a starting space shows its agents once it has started 
   const agents = [{ space: "team", state: "read", agents: [{ name: "writer", application: "codex", cwd: "/work", startedAt: "2026-12-01T00:00:00Z", state: "running" }] }, { space: "slow", state: "unreadable", starting: true }];
   const a = await app({ installed: true, appVersion: "0.197.1", homeStatus: { state: "ready", version: "0.197.1", managers: [{ space: "slow", state: "restarting", restarts: 4, hostingIntent: true, exitsInARow: 3 }], account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", ...account }, agents } });
   try {
-    assert.equal(a.node("agents-heading").textContent, "Running on this computer (1 so far)");
+    assert.equal(a.node("agents-heading").textContent, "Running in visible spaces (1 so far)");
     assert.equal(a.node("agents-unavailable").textContent, "Agents in slow show here once it has started.");
   } finally { a.dom.window.close(); }
 });

@@ -8,16 +8,11 @@ type Part = "title" | "cancel" | "remove";
 interface Pending { readonly space: string; readonly shown: string; readonly onRemove: (space: string) => void; region?: HTMLElement }
 let pending: Pending | undefined;
 
-function rowOf(space: string): HTMLElement | undefined {
-  for (const row of document.querySelectorAll<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")) {
-    if (row.dataset.space === space) return row;
-  }
-  return undefined;
-}
-
-/** The row's own Remove. A row whose fix replaced it, or that is removing already, has none. */
+/** Find the row action, not the equally named confirmation or a button with similar text. */
 function rowRemove(space: string): HTMLButtonElement | undefined {
-  return [...rowOf(space)?.querySelectorAll<HTMLButtonElement>(".space-actions > button") ?? []].find(button => button.textContent === copy.remove);
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.space-actions > button[data-action="remove"]')) {
+    if (button.closest<HTMLElement>("[data-space]")?.dataset.space === space) return button;
+  }
 }
 
 function part(tag: "h3" | "button", name: Part, text: string): HTMLElement {

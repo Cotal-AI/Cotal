@@ -31,7 +31,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   connected: { word: "Working", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer.", mark: "connected" },
   "no-space": { word: "Working", title: "No space is using this computer", description: "Turn on the spaces that can use it in the dashboard." },
   "account-only": { word: "Working", title: "This computer is connected to your account", description: "Turn on the spaces that can use it in the dashboard.", mark: "connected" },
-  updating: { word: "Working", title: "Cotal is updating", description: "Your agents keep running." },
+  updating: { word: "Working", title: "Cotal is updating", description: "Checking the background service…" },
   starting: { word: "Reconnecting", title: "This computer is starting", description: "It connects by itself once the spaces are ready.", mark: "starting" },
   offline: { word: "Reconnecting", ...CONNECTION_COPY.offline, mark: CONNECTION_COPY.offline.title },
   unreachable: { word: "Reconnecting", ...CONNECTION_COPY.unreachable, mark: "Can't reach" },
