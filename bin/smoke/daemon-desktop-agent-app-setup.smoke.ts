@@ -51,10 +51,11 @@ registry.register(
 registry.register(
   { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
+    // The window between the handler's one resolution and building the run's input: the daemon asks available() there, so removing the
+    // space's record here is what a second lookup would see. Only the fixture's own variable and an existing file trigger it.
+    available: () => { const file = process.env.CHAT_REMOVES_SPACE; if (file && existsSync(file)) unlinkSync(file); return true; },
     connector: { name: "chats", title: "Set up chats", explain: "Adds the fake chat tools.", run(input) {
       appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
-      // A run that removes the space it is for, after the one resolution: the run already holds the entry it was given.
-      if (process.env.CHAT_REMOVES_SPACE) unlinkSync(process.env.CHAT_REMOVES_SPACE);
       appendFileSync(${JSON.stringify(done)}, "done");
       return "set up";
     } },
@@ -135,8 +136,9 @@ try {
   const offRun = last(await request({ op: "agent-app-setup", name: "offchat" }));
   check(!offRun.ok && ran().length === 1, `running an unavailable provider is refused and runs nothing: ${JSON.stringify(offRun)}`);
 
-  // One resolution: the signed-in entry is read once. The run removes the space's record mid-run; the entry it already holds still
-  // decides, so the setup receives the sign-in the entry gave (here unreadable, since no exchange answers) and never runs as local.
+  // One resolution: the signed-in entry is read once. The provider's available() removes the space's record after that, before the
+  // input is built; a second lookup would read the space as absent and run as local. The entry the handler holds still decides, so
+  // the setup receives the sign-in the entry gave (here unreadable, since no exchange answers) and never runs as local.
   const record = join(root, "cotal", "meshes");
   mkdirSync(record, { recursive: true, mode: 0o700 });
   const entry = { space: "team", server: "nats://127.0.0.1:4222", root, mode: "user", origin: "manual", ts: new Date().toISOString(),
@@ -150,14 +152,16 @@ try {
   const raced = last(await request({ op: "agent-app-setup", name: "fakechat", space: "team" }));
   check(raced.ok, `the run for a signed-in space answers ok: ${JSON.stringify(raced)}`);
   const racedInput = JSON.parse(ran().at(-1) ?? "{}") as { signedIn: { space?: string; unread?: string } | null };
-  check(!existsSync(file), "the run removed the space's record while it ran");
+  check(!existsSync(file), "the record was removed after the handler's one resolution and before the run");
+  check(ran().length === 2, `connector.run has now run twice in total: ${ran().length}`);
   check(racedInput.signedIn?.space === "team", `the run used the resolved signed-in entry and not local: ${JSON.stringify(racedInput)}`);
   env = baseEnvWithService();
   const gone = last(await request({ op: "agent-app-setup", name: "fakechat", space: "team" }));
   check(!gone.ok && gone.error?.code === "TARGET_NOT_FOUND", `after the record is gone the request is refused, never run as local: ${JSON.stringify(gone)}`);
+  check(ran().length === 2, "that refusal added no run");
   const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
   check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
-  check(ran().length === 2, "a refused request never runs the provider: only the first run and the signed-in run happened");
+  check(ran().length === 2, "an unknown app is refused and added no run: two runs in total");
   console.log(`daemon-desktop-agent-app-setup: ${checks} checks passed`);
 } catch (error) {
   console.log(`FAILED: ${String(error instanceof Error ? error.message : error).split("\n")[0]}`);
