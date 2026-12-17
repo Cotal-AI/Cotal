@@ -1368,8 +1368,13 @@ async function rowAction(space: string, change: SpaceChange): Promise<void> {
       } else {
         await request(restore ? { op: "space-intent", space, enabled: true } : { op: "space-recover", space, ...change.move });
         if (rowOperation !== operation) return;
+        if (restore && !deferredStatus) {
+          await refresh("check-add");
+          hold?.();
+          if (ready && serviceStatus?.version) adds.observe(computerRows, connections, serviceStatus.managers);
+          return;
+        }
         hold?.();
-        if (restore && !deferredStatus) { await refresh("check-add"); return; }
       }
       refreshAfterRow = !watchActive;
     });
