@@ -1098,7 +1098,10 @@ export class Manager {
 
   start(): Promise<void> {
     if (this.startTask) return this.startTask;
-    const task = this.bootComponent.runStart().then(() => this.idleExit?.arm());
+    const task = this.bootComponent.runStart().then(() => this.idleExit?.arm()).catch(async error => {
+      await this.connectorInventory.stopConfiguredHost();
+      throw error;
+    });
     let wrapped!: Promise<void>;
     wrapped = task.finally(() => {
       if (this.startTask === wrapped) this.startTask = undefined;
@@ -1335,6 +1338,7 @@ export class Manager {
       await step("deregister service", () => this.deregisterServiceOnStop(registrationRevision));
     await step("stop goal writer", () => this.goalWriterComponent.stopGoalWriter());
     if (!local) await step("stop session plane", () => this.servePlane.stopSessionPlane());
+    await step("stop connector host", () => this.connectorInventory.stopConfiguredHost());
     await step("stop endpoint", () => this.ep.stop());
     await step("stop attach endpoint", () => this.attach.stop());
     const also = failures.length ? `; teardown also failed: ${failures.join("; ")}` : "";

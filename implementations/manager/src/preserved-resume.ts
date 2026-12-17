@@ -1097,7 +1097,8 @@ export class PreservedResume {
             const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
           }
-          prepared?.set(entry.name, value);
+          // A deferred lookup needs the post-exit pass. Caching now would launch a fresh chat.
+          if (!session.deferred) prepared?.set(entry.name, value);
           return { ok: true, data: { name: entry.name, preflight: true } };
         }
         return this.launchPreparedResume(entry, await this.materializeResume(connector, value, config), batchReserved, supervised);
@@ -1114,9 +1115,9 @@ export class PreservedResume {
     connector: ExecutionConnector,
     preflightOnly: boolean,
     resolvedBinary?: string,
-  ): Promise<{ sessionId?: string } | { error: string }> {
+  ): Promise<{ sessionId?: string; deferred?: true } | { error: string }> {
     if (preflightOnly && connector.name === "opencode" && !entry.launch.sessionId && !entry.launch.sessionStatePath) {
-      return {};
+      return { deferred: true };
     }
     try {
       const resolved = await this.retainedSessionId(entry, connector, {

@@ -5,9 +5,59 @@ kind: "Reference"
 audience: "integrators"
 ---
 
-The `opencode` connector runs the Cotal bridge as a native plugin inside an OpenCode server.
+The installed `opencode` connector runs a native plugin in a private server for each seat.
 An attached OpenCode TUI uses the session that the plugin drives.
 [Connect OpenCode](connect-opencode.mdx) covers launch procedures.
+
+## Private headless workers
+
+On a dedicated Linux Manager using the built-in PTY runtime, set `managerHost` in
+the [operator config](config-reference.mdx). Use static authentication or a signed-in
+Manager registered to one owner. Use canonical absolute paths for the workspace and
+trusted working directories. Start with an empty Manager. Keep existing Managers running.
+
+```json
+{
+  "connectors": {
+    "opencode": {
+      "managerHost": {
+        "workspace": "/srv/team",
+        "space": "team",
+        "settings": {
+          "headless": true,
+          "mode": "private",
+          "model": "provider/model",
+          "directories": ["/srv/team/one", "/srv/team/two"]
+        }
+      }
+    }
+  }
+}
+```
+
+The Manager reads this setting at startup. It uses its installed connector and the
+OpenCode executable it found on PATH. The workspace and space must both match.
+Launch workers with the configured model. Open spaces and pooled Managers cannot use
+headless mode. A signed-in Manager accepts only its owner's seats.
+
+Each worker starts its own OpenCode 2
+server with its private store and ordinary tool permissions. It has no terminal
+viewer. Launches that request approval prompts are refused. Leave `managerHost`
+unset on Managers that need interactive terminals.
+
+A remote v1 authority omits the credential expiry required for [sleep](embedding-manager.mdx).
+Headless seats stop with the Manager. An ordinary daemon restart does not preserve them.
+An embedding can save the inventory with `preserveState` and restore it with `resumePreserved`
+after the old Manager and server exit. A running session record alone cannot prove exit.
+Use a separate Manager for new work and keep existing private conversations on their host.
+
+## Restoring an older private seat
+
+If a preserved seat has no recorded session ID or session file, the Manager waits
+for proof that the old process exited before it checks the old OpenCode store.
+Resume on a private Manager. If the Manager cannot identify one conversation,
+it refuses to start the seat. Keep the original store and preservation inventory.
+Starting another seat with the same name creates a new conversation.
 
 ## Native controls [#native-controls]
 

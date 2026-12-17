@@ -29,6 +29,10 @@ The files merge per connector and server name. A space-local server replaces the
 entry with the same name. Connectors and servers present in only one file remain. A missing file
 means no settings. Invalid JSON, a non-object top level, or an invalid shared server causes an error.
 
+An installed Manager reads `connectors.<name>.managerHost` only from the operator file
+at startup. A project file cannot enable or override it. See [private headless workers](opencode-connector-reference.mdx)
+for the supported settings and restrictions.
+
 ### Trusted project folders [#trusted-project-folders]
 
 A project folder's own `.cotal` may declare these only when the folder is trusted:
