@@ -1,7 +1,8 @@
 /**
  * A published `cotal-ai` ships the docs data every connector bundle reads (`docs-bundle.bin`,
- * `docs-index.bin`) once, in `seeded-connectors/_shared/`, with a `placements.json` naming every path
- * the prepack removed it from. `sharedPlacements` is the one reader of that manifest: the seed store
+ * `docs-index.bin`) once, in its `@cotal-ai/connector-core`, with a version 2 `seeded-connectors/_shared/placements.json`
+ * naming every path the prepack removed it from. A version 1 package holds the files in `_shared`
+ * instead. `sharedPlacements` is the one reader of that manifest: the seed store
  * restores each placement from it and `cotal update` compares each installed copy with it. These cells
  * drive it over a published layout written here, including read-only payload staging and repair,
  * then over each way the manifest or a shared file can be wrong. Requires the CLI built. The packed
@@ -117,8 +118,8 @@ try {
 
   const refusals: [string, () => void, string][] = [
     ["a missing manifest", () => rmSync(join(shared, "placements.json")), "is unreadable"],
-    ["a manifest of another version", () => manifest({ claude: [] }, { v: 2 }), "is not a version 1 manifest"],
-    ["a manifest with no file digests", () => manifest({ claude: [] }, { files: undefined }), "is not a version 1 manifest"],
+    ["a manifest of another version", () => manifest({ claude: [] }, { v: 3 }), "is not a version 1 or 2 manifest"],
+    ["a manifest with no file digests", () => manifest({ claude: [] }, { files: undefined }), "is not a version 1 or 2 manifest"],
     ["paths that are not a list", () => manifest({ claude: "dist/docs-bundle.bin" }), "lists no paths for claude"],
     ["a path climbing out of the payload", () => manifest({ claude: ["../web/docs-bundle.bin"] }), "outside the claude payload"],
     ["an absolute path", () => manifest({ claude: [join(base, "docs-bundle.bin")] }), "outside the claude payload"],
@@ -135,6 +136,65 @@ try {
     const message = refusal(() => sharedPlacements("claude", payload));
     check(`refuses ${name}`, message.includes(expected) && message.endsWith("- reinstall cotal-ai"), message);
   }
+
+  // Version 2: the manifest records digests and paths only; the one copy is the dist of the connector-core
+  // that the cotal-ai owning the payload depends on. Each layout an install can have is written here.
+  const placeCore = (modules: string, bytes = { bundle, index }): string => {
+    const dist = join(modules, "@cotal-ai", "connector-core", "dist");
+    mkdirSync(dist, { recursive: true });
+    writeFileSync(join(dist, "docs-bundle.bin"), bytes.bundle);
+    writeFileSync(join(dist, "docs-index.bin"), bytes.index);
+    return dist;
+  };
+  const publish = (realPackage: string, placements: Record<string, unknown> = { claude: ["dist/docs-bundle.bin", "dist/docs-index.bin"] }): string => {
+    const shared2 = join(realPackage, "seeded-connectors", "_shared");
+    mkdirSync(shared2, { recursive: true });
+    mkdirSync(join(realPackage, "seeded-connectors", "claude"), { recursive: true });
+    writeFileSync(join(realPackage, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.42.0" }));
+    writeFileSync(join(shared2, "placements.json"), JSON.stringify({ v: 2, files, placements }));
+    return join(realPackage, "seeded-connectors", "claude");
+  };
+  const sources = (payloadDir: string) => sharedPlacements("claude", payloadDir).map((p) => p.source);
+
+  const npmRoot = join(base, "npm", "node_modules");
+  const npmPayload = publish(join(npmRoot, "cotal-ai"));
+  const npmCore = placeCore(npmRoot);
+  check("an npm install reads the connector-core beside cotal-ai", sources(npmPayload).join(" ") === `${join(npmCore, "docs-bundle.bin")} ${join(npmCore, "docs-index.bin")}`, sources(npmPayload));
+  check("a version 2 manifest places the same paths as version 1", sharedPlacements("claude", npmPayload).map((p) => p.rel).join(" ") === "dist/docs-bundle.bin dist/docs-index.bin");
+  check("a built-in a version 2 manifest does not list gets none", sharedPlacements("codex", join(npmRoot, "cotal-ai", "seeded-connectors", "codex")).length === 0);
+
+  const nested = publish(join(base, "nested", "node_modules", "cotal-ai"));
+  const nestedCore = placeCore(join(base, "nested", "node_modules", "cotal-ai", "node_modules"));
+  check("a connector-core inside cotal-ai's own node_modules is found", sources(nested)[0] === join(nestedCore, "docs-bundle.bin"), sources(nested));
+
+  const store = join(base, "pnpm", "store", "cotal-ai@0.42.0", "node_modules");
+  const pnpmReal = publish(join(store, "cotal-ai"));
+  const pnpmCore = placeCore(store);
+  mkdirSync(join(base, "pnpm", "global", "node_modules"), { recursive: true });
+  symlinkSync(join(store, "cotal-ai"), join(base, "pnpm", "global", "node_modules", "cotal-ai"), "junction");
+  check("a pnpm install finds the sibling of its real folder, entered through the link", sources(join(base, "pnpm", "global", "node_modules", "cotal-ai", "seeded-connectors", "claude"))[0] === join(pnpmCore, "docs-bundle.bin") && pnpmReal !== "", sources(join(base, "pnpm", "global", "node_modules", "cotal-ai", "seeded-connectors", "claude")));
+
+  const lone = publish(join(base, "lone", "node_modules", "cotal-ai"));
+  const decoy = join(base, "decoy");
+  placeCore(join(decoy, "node_modules"));
+  const here = process.cwd();
+  process.chdir(decoy);
+  const noCore = refusal(() => sharedPlacements("claude", lone));
+  process.chdir(here);
+  check("a connector-core elsewhere, even in the working directory, is never read", noCore.includes("is not installed beside cotal-ai") && noCore.endsWith("- reinstall cotal-ai"), noCore);
+
+  const wrong = publish(join(base, "wrong", "node_modules", "cotal-ai"));
+  placeCore(join(base, "wrong", "node_modules"), { bundle: `${bundle}!`, index });
+  const wrongMessage = refusal(() => sharedPlacements("claude", wrong));
+  check("a connector-core whose docs data is not the recorded bytes is refused", wrongMessage.includes("but the shipped copy is") && wrongMessage.endsWith("- reinstall cotal-ai"), wrongMessage);
+
+  // An upgrade from a version 1 package: the old layout still seeds, from its own _shared copies.
+  const upgraded = publish(join(base, "upgrade", "node_modules", "cotal-ai"));
+  const oldShared = join(base, "upgrade", "node_modules", "cotal-ai", "seeded-connectors", "_shared");
+  writeFileSync(join(oldShared, "docs-bundle.bin"), bundle);
+  writeFileSync(join(oldShared, "docs-index.bin"), index);
+  writeFileSync(join(oldShared, "placements.json"), JSON.stringify({ v: 1, files, placements: { claude: ["dist/docs-bundle.bin"] } }));
+  check("a version 1 package still reads its own _shared copies", sources(upgraded).join(" ") === join(oldShared, "docs-bundle.bin"), sources(upgraded));
 } finally {
   rmSync(base, { recursive: true, force: true });
 }

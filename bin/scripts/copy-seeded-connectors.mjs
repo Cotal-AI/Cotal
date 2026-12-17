@@ -11,7 +11,7 @@
 // fail loud rather than silently ship an empty payload.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -70,12 +70,15 @@ for (const [name, { pkg, srcDir: srcSubdir }] of Object.entries(SEEDED_EXTENSION
 }
 
 // Every connector bundle reads the same docs corpus and index from beside itself, so the payloads above
-// hold identical copies of each. Ship one copy of each file and the paths it was removed from; the seed
-// store puts a copy back at each path (implementations/cli/src/seed/shared.ts).
+// hold identical copies of each, and `cotal-ai` already ships the same bytes in the connector-core it
+// depends on. Remove the payload copies and record their digests and paths; the seed store reads the one
+// copy from that connector-core and puts it back at each path (implementations/cli/src/seed/shared.ts).
 if (Object.hasOwn(SEEDED_EXTENSIONS, SEEDED_SHARED_DIR)) throw new Error(`"${SEEDED_SHARED_DIR}" is a seeded extension name and the shared-files directory`);
 const sharedRoot = join(outRoot, SEEDED_SHARED_DIR);
 mkdirSync(sharedRoot);
+const coreDist = dirname(fileURLToPath(import.meta.resolve("@cotal-ai/connector-core")));
 const files = {};
+for (const file of SEEDED_SHARED_FILES) files[file] = createHash("sha256").update(readFileSync(join(coreDist, file))).digest("hex");
 const placements = {};
 for (const name of Object.keys(SEEDED_EXTENSIONS)) {
   const payload = join(outRoot, name);
@@ -83,17 +86,13 @@ for (const name of Object.keys(SEEDED_EXTENSIONS)) {
     const path = join(payload, rel);
     const file = basename(rel);
     if (!SEEDED_SHARED_FILES.includes(file) || !statSync(path).isFile()) continue;
-    const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
-    if (files[file] === undefined) {
-      files[file] = digest;
-      copyFileSync(path, join(sharedRoot, file));
-    } else if (files[file] !== digest) {
-      throw new Error(`seeded-connectors/${name}/${rel} differs from the other copies of ${file} - every connector must ship the docs data built with this release`);
+    if (createHash("sha256").update(readFileSync(path)).digest("hex") !== files[file]) {
+      throw new Error(`seeded-connectors/${name}/${rel} differs from ${file} in @cotal-ai/connector-core - every connector must ship the docs data built with this release`);
     }
     rmSync(path);
     (placements[name] ??= []).push(rel.split(sep).join("/"));
   }
 }
-writeFileSync(join(sharedRoot, "placements.json"), `${JSON.stringify({ v: 1, files, placements }, null, 2)}\n`);
+writeFileSync(join(sharedRoot, "placements.json"), `${JSON.stringify({ v: 2, files, placements }, null, 2)}\n`);
 const placed = Object.values(placements).flat().length;
 console.log(`seeded-connectors/${SEEDED_SHARED_DIR}  <-  ${Object.keys(files).length} shared files for ${placed} placements`);
