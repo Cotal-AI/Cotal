@@ -182,6 +182,9 @@ const ISSUABLE_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["agent", "cont
 /** The operator instruments: the only profiles issued with no source and no presence key of their own. */
 const INSTRUMENT_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["control-caller-privileged", "control-caller-admin", "deployer"]);
 
+/** The channel policy inputs of MintOpts. Only the `agent` arm lowers them to rows (SPEC 15.4). */
+const AGENT_CHANNEL_POLICY = ["denySubscribe", "denyPublish", "literalSubscribe", "literalPublish", "eventActors"] as const;
+
 /** An `agent` credential's principal-route rows (SPEC 13.21): serve its own `agent` endpoint under
  *  its own principal and lifecycle, the runtime spanned. A callout mint serves for a ledger row of
  *  either kind, and an interactive row also calls its owner's agents with the `owner` word. A static
@@ -256,6 +259,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   }
   if (opts.principalServe !== undefined && (profile !== "agent" || pr.readerId !== undefined))
     throw new Error(`permissionsFor: principalServe decides a static agent mint's serve rows; a ${profile === "agent" ? "callout" : `"${profile}"`} mint refuses it (SPEC 13.21)`);
+  if (profile !== "agent")
+    for (const input of AGENT_CHANNEL_POLICY)
+      if (opts[input] !== undefined)
+        throw new Error(`permissionsFor: ${input} is agent channel policy and "${profile}" mints no channel rows, so it would be dropped (SPEC 15.4)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
   if (opts.environmentManager) throw new Error(`permissionsFor: environmentManager pins cannot ride ${profile}`);
   if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled); // scoped server-side Plane-3 infra

@@ -12,12 +12,12 @@ import type { MintOpts } from "./provision-jwt.js";
 
 const OWNER_TOKEN = /^[A-Za-z0-9_]+$/;
 
-/** The `evp` subjects a `read` deny on `channel` (a name or a pattern) also denies (SPEC 15.4). */
+/** The `evp` subjects a `read` deny on `channel` (a name or a pattern) also denies: those of the event channel names it covers (SPEC 15.4). */
 function payloadDenySubjects(space: string, channel: string): string[] {
+  if (!subjectsOverlap(channel, `${EVENT_CHANNEL_PREFIX}*.*`)) return [];
   const evp = `${spacePrefix(space)}.evp`;
-  if (channel === ">" || channel === `${EVENT_CHANNEL_PREFIX}>`) return [`${evp}.>`];
-  const [root, owner, actor, ...deeper] = channel.split(".");
-  if (`${root}.` !== EVENT_CHANNEL_PREFIX || owner === undefined || actor === undefined || deeper.length > 0) return [];
+  const [, owner, actor] = channel.split(".");
+  if (owner === undefined || owner === ">" || actor === undefined) return [`${evp}.>`];
   const actorToken = actor === ">" ? "*" : actor;
   const fits = (token: string): boolean => token === "*" || OWNER_TOKEN.test(token);
   return fits(owner) && fits(actorToken) ? [`${evp}.${owner}.${actorToken}`] : [];
