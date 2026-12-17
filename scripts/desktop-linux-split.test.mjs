@@ -3,7 +3,7 @@
 // They need bash, jq and node, and run on POSIX only.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -288,6 +288,56 @@ test('the Linux repository is published only on a tag, after the stage job, by o
   assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/, 'the temporary keyring is removed');
   assert.match(sign.run, /printf '%s\\n' "\$PUBLIC_KEY" > "\$RUNNER_TEMP\/linux-repository-public\.asc"/, 'the pinned key file is written in this job');
   assert.ok(!workflow.jobs.release.steps.some(step => (step.run ?? '').includes('repository-publish')), 'the release job\'s wait is unchanged');
+});
+
+// Every workflow file, read as the repository holds them, so a job is found by what it references and not by its name.
+const WORKFLOWS = new URL('../.github/workflows/', import.meta.url);
+const allJobs = readdirSync(WORKFLOWS).filter(name => /\.ya?ml$/.test(name))
+  .flatMap(file => Object.entries(parse(readFileSync(new URL(file, WORKFLOWS), 'utf8')).jobs ?? {}).map(([name, job]) => ({ file, name, job })));
+
+test('only the publish job and the refresh job hold the Linux repository secrets, in every workflow', () => {
+  const holders = allJobs.filter(({ job }) => /secrets\.COTAL_LINUX_REPOSITORY_/.test(JSON.stringify(job))).map(({ file, name }) => `${file}:${name}`).sort();
+  assert.deepEqual(holders, ['desktop.yml:repository-publish', 'linux-repository-refresh.yml:repository-refresh']);
+  for (const { file, name, job } of allJobs) {
+    if (!/COTAL_LINUX_REPOSITORY_(SIGNING_SUBKEY|ACCESS_KEY_ID|SECRET_ACCESS_KEY|ESCALATION_URL)/.test(JSON.stringify(job))) continue;
+    assert.ok(holders.includes(`${file}:${name}`), `${file}:${name} names a repository secret`);
+  }
+});
+
+test('the refresh runs twice a week and on dispatch, by one writer, and a scheduled run does nothing until it is activated', () => {
+  const refresh = parse(readFileSync(new URL('linux-repository-refresh.yml', WORKFLOWS), 'utf8'));
+  assert.deepEqual(refresh.on.schedule, [{ cron: '29 7 * * 2,5' }]);
+  assert.ok('workflow_dispatch' in refresh.on);
+  assert.equal(refresh.on.pull_request, undefined);
+  assert.deepEqual(refresh.permissions, { contents: 'read' });
+  assert.deepEqual(Object.keys(refresh.jobs), ['repository-refresh']);
+  const job = refresh.jobs['repository-refresh'];
+  assert.deepEqual(job.concurrency, workflow.jobs['repository-publish'].concurrency, 'the refresh and the publication share one group that never cancels');
+  const [gate] = job.steps;
+  assert.equal(gate.env.ACTIVE, "${{ vars.COTAL_LINUX_REPOSITORY_REFRESH == 'true' }}");
+  assert.equal(gate.env.SCHEDULED, "${{ github.event_name == 'schedule' }}");
+  assert.match(gate.run, /^if \[\[ \$SCHEDULED == true && \$ACTIVE != true \]\]; then\n {2}echo '[^'\n]+'\n {2}echo 'refresh=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\n/m,
+    'an inactive schedule prints one line and stops before reading anything');
+  const publishGate = workflow.jobs['repository-publish'].steps[0];
+  const flags = env => Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('HAS_')));
+  assert.deepEqual(flags(gate.env), flags(publishGate.env), 'the same eight names as the publication');
+  assert.match(gate.run, /missing: \$\{missing\[\*\]\}"\n {2}exit 1/, 'partly configured fails, naming what is missing');
+  const names = job.steps.map(step => step.name ?? step.uses);
+  const at = name => names.indexOf(name);
+  assert.ok(at('Check the published repository against the release') < at('Re-sign the APT metadata with the signing subkey only'));
+  const sign = job.steps[at('Re-sign the APT metadata with the signing subkey only')];
+  assert.equal(sign.if, "steps.check.outputs.refresh == 'true'", 'nothing is re-signed unless the check passed and the margin is reached');
+  assert.match(sign.run, /check-linux-signing-subkey\.sh[\s\S]*refresh-linux-repository\.sh extend/);
+  assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/);
+  const escalate = job.steps.at(-1);
+  assert.equal(escalate.if, 'failure()');
+  assert.equal(escalate.env.ESCALATION_URL, '${{ secrets.COTAL_LINUX_REPOSITORY_ESCALATION_URL }}');
+  assert.match(escalate.run, /if \[\[ -z \$ESCALATION_URL \]\]; then echo '[^']+'; exit 0; fi/, 'skipped when no private address is set');
+  assert.ok(!/discord/i.test(JSON.stringify(refresh)), 'nothing goes to Discord');
+  const script = readFileSync(new URL('../desktop/scripts/refresh-linux-repository.sh', import.meta.url), 'utf8');
+  assert.match(script, /^VALIDITY_SECONDS=\$\(\( 14 \* 86400 \)\)$/m);
+  assert.match(script, /^MARGIN_SECONDS=\$\(\( 13 \* 86400 \)\)$/m, 'refresh at the second run after a refresh at the latest');
+  assert.ok(!/\b(delete-object|s3 rm)\b/.test(script), 'the refresh deletes nothing');
 });
 
 test('promotion waits for every Linux job, and the macOS and Windows build keeps its signing steps', () => {

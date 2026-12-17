@@ -1,0 +1,122 @@
+name: Linux repository refresh
+
+# Keeps the published Linux repository's APT metadata valid between releases. Each run checks that the bucket still serves
+# exactly the last released packages, signed with the pinned key, and re-signs the metadata only when less than the margin
+# of its 14 days is left (see refresh-linux-repository.sh for the margin and the twice-weekly schedule). A scheduled run does
+# nothing until COTAL_LINUX_REPOSITORY_REFRESH is set to true.
+on:
+  schedule:
+    - cron: '29 7 * * 2,5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repository-refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: cotal-linux-repository
+      cancel-in-progress: false
+    steps:
+      - name: Choose whether the Linux repository is refreshed
+        id: gate
+        env:
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
+          ACTIVE: ${{ vars.COTAL_LINUX_REPOSITORY_REFRESH == 'true' }}
+          HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
+          HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
+          HAS_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT != '' }}
+          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
+          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
+          HAS_SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY != '' }}
+          HAS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID != '' }}
+          HAS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ $SCHEDULED == true && $ACTIVE != true ]]; then
+            echo 'The scheduled Linux repository refresh is not active; nothing is checked.'
+            echo 'refresh=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          missing=()
+          for name in URL PUBLIC_KEY SIGNING_FINGERPRINT BUCKET ENDPOINT SIGNING_SUBKEY ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+            flag=HAS_$name
+            [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
+          done
+          if (( ${#missing[@]} == 8 )); then
+            echo 'No Linux repository is configured; nothing is refreshed.'
+            echo 'refresh=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::The Linux repository is partly configured; missing: ${missing[*]}"
+            exit 1
+          fi
+          echo 'refresh=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.gate.outputs.refresh == 'true'
+        with:
+          persist-credentials: false
+      - name: Download the last released Linux packages
+        if: steps.gate.outputs.refresh == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The latest release tag is not a version: $tag"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/released"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*_amd64.deb' --pattern '*.x86_64.rpm' --dir "$RUNNER_TEMP/released"
+          (( $(find "$RUNNER_TEMP/released" -name '*.deb' | wc -l) == 1 && $(find "$RUNNER_TEMP/released" -name '*.rpm' | wc -l) == 1 )) \
+            || { echo "::error::Release $tag does not hold exactly one Linux deb and one rpm."; exit 1; }
+          echo "Checking the repository against release $tag."
+      - name: Check the published repository against the release
+        id: check
+        if: steps.gate.outputs.refresh == 'true'
+        env:
+          PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
+          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+          mkdir -p "$RUNNER_TEMP/refresh"
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/linux-repository-public.asc"
+          bash desktop/scripts/refresh-linux-repository.sh check "$RUNNER_TEMP/refresh" "$RUNNER_TEMP/linux-repository-public.asc" \
+            "$RUNNER_TEMP"/released/*.deb "$RUNNER_TEMP"/released/*.rpm | tee "$RUNNER_TEMP/check.txt"
+          tail -n 1 "$RUNNER_TEMP/check.txt" >> "$GITHUB_OUTPUT"
+      - name: Re-sign the APT metadata with the signing subkey only
+        if: steps.check.outputs.refresh == 'true'
+        env:
+          COTAL_LINUX_REPO_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
+          SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY }}
+          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
+          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/linux-repository-gnupg"
+          trap 'gpgconf --kill all || :; rm -rf -- "$GNUPGHOME"' EXIT
+          mkdir -m 700 "$GNUPGHOME"
+          bash desktop/scripts/check-linux-signing-subkey.sh "$RUNNER_TEMP/linux-repository-public.asc" "$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" <<< "$SIGNING_SUBKEY"
+          bash desktop/scripts/refresh-linux-repository.sh extend "$RUNNER_TEMP/refresh" "$RUNNER_TEMP/linux-repository-public.asc"
+      # A failed run fails the job, which sends GitHub's own failure notice. The operator's private channel is told as well
+      # when its address is set; nothing goes to a public channel.
+      - name: Tell the operator privately that the refresh failed
+        if: failure()
+        env:
+          ESCALATION_URL: ${{ secrets.COTAL_LINUX_REPOSITORY_ESCALATION_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ -z $ESCALATION_URL ]]; then echo 'No private escalation address is set.'; exit 0; fi
+          payload=$(jq -cn --arg text "The Linux repository refresh failed: $RUN_URL" '{text: $text}')
+          curl -fsS --max-time 30 -H 'Content-Type: application/json' --data "$payload" "$ESCALATION_URL" > /dev/null
