@@ -7,7 +7,7 @@ import {
   type EpAttributedReply, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
-  parseCommaList, CommandFailure, brokerAddressForDisplay, canonicalRoot, isCommandFailure, isConnectRefusal, presentationOf,
+  parseCommaList, CommandFailure, brokerAddressForDisplay, canonicalRoot, isCommandFailure, isConnectRefusal, isWorkspaceTargetError, presentationOf,
   readLocalRecordSource, writeResult, type OutputWarning, type Report,
   recordOperationSpace,
   nativeEndpointRefusal,
@@ -183,7 +183,7 @@ export async function remotePersona(args: ParsedArgs): Promise<void> {
       }
     }
   } catch (error) {
-    if (isCommandFailure(error)) fatal = error;
+    if (isCommandFailure(error) || (!connection && isWorkspaceTargetError(error))) fatal = error;
     else if (isConnectRefusal(error)) fatal = error.failure();
     else if (error instanceof EpEnvelopeError && (!submitted || error.outcome === "not-executed") && nativeEndpointRefusal(error.code)) fatal = new CommandFailure("refused", nativeEndpointRefusal(error.code)!, "the selected manager's native persona boundary refused the operation", { target, native: { code: error.code, outcome: error.outcome } });
     else fatal = new CommandFailure(submitted ? "unknown" : "failed", submitted ? "OPERATION_UNKNOWN" : "OPERATION_FAILED", submitted ? "the remote persona write outcome is unconfirmed; its original request was retained and not retried" : "the remote persona view or announcement preparation could not be established; no local catalog was used", { target });
