@@ -36,8 +36,16 @@ pub(crate) struct Run {
     pub ended: Option<u64>,
 }
 
+/// Why a run file was refused. An unknown code is `unrecognized`; every other refusal is `unreadable` (result record v8 §9).
+/// Neither is attributed to any run, and both leave the latest result unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal { Unreadable, Unrecognized }
+
+const CODES: [&str; 7] = ["opted-out", "held", "unsupported", "network", "metadata", "signature", "install"];
+
 impl Run {
-    fn valid(&self, name: &str) -> bool {
+    /// The file's own fields, each in its closed set (v8 §3).
+    fn fields_closed(&self, name: &str) -> bool {
         let ended = self.state == "ended";
         self.kind == RUN_KIND && self.schema == 1 && id(&self.run) && self.run == name
             && one_of(&self.mode, &["scheduled", "check", "install", "admin-install"])
@@ -47,9 +55,57 @@ impl Run {
             && self.outcome.as_deref().map_or(!ended, |outcome| ended
                 && one_of(outcome, &["none", "newer-available", "installed", "refused", "failed", "interrupted"]))
             && self.ended.is_some() == ended
-            && self.code.as_deref().map_or(true, |code| one_of(code, &["opted-out", "held", "unsupported", "network", "metadata", "signature", "install"]))
             && [&self.installed_before, &self.candidate, &self.installed_after].iter().all(|value| value.as_deref().map_or(true, version))
             && self.resolved_by.as_deref().map_or(true, id)
+    }
+
+    /// The cross-field rules of a run file (result record v8a rules 1 to 12, with v8d's `metadata` at `verify`).
+    fn rules_hold(&self) -> bool {
+        let (state, stage, changed) = (self.state.as_str(), self.stage.as_str(), self.changed.as_str());
+        let code = self.code.as_deref();
+        // 2 and 3: a waiting file is at lock with nothing changed; a running one is never at lock, and maybe only at install.
+        let unended = match state {
+            "waiting" => stage == "lock" && changed == "no",
+            "running" => stage != "lock" && changed == if stage == "install" { "maybe" } else { "no" },
+            _ => true,
+        };
+        // 4: a code iff refused or failed. 5: opted-out and held only with refused, and refused only with them. 6: each code
+        // only at its stage.
+        let at_stage = code.map_or(true, |code| match code {
+            "opted-out" | "held" | "unsupported" => stage == "check",
+            "network" => one_of(stage, &["check", "download"]),
+            "metadata" => one_of(stage, &["check", "download", "verify"]),
+            "signature" => one_of(stage, &["check", "verify"]),
+            _ => stage == "install",
+        });
+        let by_outcome = match self.outcome.as_deref() {
+            None => code.is_none(),
+            // 5 and 9.
+            Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held"]) && stage == "check" && changed == "no",
+            // 4, 5 and 7.
+            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held"]))
+                && changed == if stage == "install" { "maybe" } else { "no" },
+            // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
+            Some("installed") => code.is_none() && stage == "install" && changed == "yes" && self.mode != "check"
+                && self.installed_after.is_some() && self.installed_after == self.candidate,
+            // 9.
+            Some("none" | "newer-available") => code.is_none() && stage == "check" && changed == "no",
+            // 11.
+            Some("interrupted") => code.is_none() && stage == "install" && changed == "maybe",
+            Some(_) => false,
+        };
+        // 10: resolvedBy iff interrupted, and never this run.
+        let resolved = (self.resolved_by.is_some() == (self.outcome.as_deref() == Some("interrupted")))
+            && self.resolved_by.as_deref() != Some(self.run.as_str());
+        unended && at_stage && by_outcome && resolved
+    }
+
+    /// The file's reading: a file whose fields read but whose code is not one of the closed codes is `unrecognized`; any
+    /// other refusal is `unreadable`.
+    fn check(&self, name: &str) -> Result<(), Refusal> {
+        if !self.fields_closed(name) { return Err(Refusal::Unreadable); }
+        if self.code.as_deref().is_some_and(|code| !one_of(code, &CODES)) { return Err(Refusal::Unrecognized); }
+        if self.rules_hold() { Ok(()) } else { Err(Refusal::Unreadable) }
     }
 
     /// Whether this run ended installed with both versions read: the only run a last-installed pointer may prove.
@@ -115,25 +171,25 @@ pub(crate) fn read_pointer(path: &Path) -> Pointer {
 }
 
 /// The run `runs/<id>.json`. A missing, refused or mismatched file is an error.
-pub(crate) fn read_run(state: &Path, run: &str) -> Result<Run, ()> {
-    let bytes = bounded(&state.join("runs").join(format!("{run}.json")))?.ok_or(())?;
-    let record: Run = serde_json::from_slice(&bytes).map_err(drop)?;
-    if record.valid(run) { Ok(record) } else { Err(()) }
+pub(crate) fn read_run(state: &Path, run: &str) -> Result<Run, Refusal> {
+    let bytes = bounded(&state.join("runs").join(format!("{run}.json"))).map_err(|()| Refusal::Unreadable)?.ok_or(Refusal::Unreadable)?;
+    let record: Run = serde_json::from_slice(&bytes).map_err(|_| Refusal::Unreadable)?;
+    record.check(run).map(|()| record)
 }
 
 /// Every run file in `runs/`, by its exact name. Any file that does not read, more than 64 files, or a folder that cannot be
 /// listed makes the set unknown. A missing folder holds no runs.
-pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, ()> {
+pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, Refusal> {
     let entries = match fs::read_dir(state.join("runs")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(()),
+        Err(_) => return Err(Refusal::Unreadable),
     };
     let mut runs = Vec::new();
     for entry in entries {
-        let name = entry.map_err(drop)?.file_name();
+        let name = entry.map_err(|_| Refusal::Unreadable)?.file_name();
         let Some(run) = name.to_str().and_then(|name| name.strip_suffix(".json")).filter(|run| id(run)) else { continue };
-        if runs.len() == MAX_RUNS { return Err(()); }
+        if runs.len() == MAX_RUNS { return Err(Refusal::Unreadable); }
         runs.push(read_run(state, run)?);
     }
     Ok(runs)
@@ -143,7 +199,7 @@ pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, ()> {
 mod tests {
     //! The shared contract, run through the reader the window uses. Every `parse` case of the fixture the CLI also grades is
     //! written as a run file and read by `read_run`, and its reading is compared with the case's expected one.
-    use super::read_run;
+    use super::{read_run, Refusal};
     use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
     const RESULT_CASES: &str = include_str!("../installers/linux-update/test/result-cases.json");
@@ -161,13 +217,13 @@ mod tests {
         State(dir)
     }
 
-    /// The reading the window's reader gives one file: `valid` when `read_run` accepts it, `unreadable` when it refuses it.
+    /// The reading the window's reader gives one file: `valid` when `read_run` accepts it, else its refusal's reading.
     fn reading(name: &str, file: &serde_json::Value) -> &'static str {
         let state = state();
         let bytes = serde_json::to_vec(file).unwrap();
         fs::write(state.0.join("runs").join(name), bytes).unwrap();
         let run = name.strip_suffix(".json").unwrap_or(name);
-        if read_run(&state.0, run).is_ok() { "valid" } else { "unreadable" }
+        match read_run(&state.0, run) { Ok(_) => "valid", Err(Refusal::Unreadable) => "unreadable", Err(Refusal::Unrecognized) => "unrecognized" }
     }
 
     #[test]
