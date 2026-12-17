@@ -1,7 +1,7 @@
 /**
  * `cotal setup` for OpenCode chats the person opens: write the plugin into a folder Cotal owns under
- * the Cotal home, beside the record of the CLI that serves its identities, and tell the person the
- * one entry their own OpenCode config needs. The person's config is theirs: setup never writes it.
+ * the Cotal home. Only explicit setup installs a discovery entry, and only while OpenCode is stopped.
+ * Existing personal entries in the person's own JSON or JSONC stay in place.
  *
  * The folder holds a small fixed entry (`index.js`, see personal-loader.ts), the plugin in
  * `current/`, and, after an update a running OpenCode still holds, the next plugin in `next/`.
@@ -9,10 +9,13 @@
  * imports changes, so nothing it may have loaded is ever rewritten: an update stages `next/`, and
  * the entry promotes it when OpenCode next starts.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parse, type ParseError } from "jsonc-parser";
+import { opencodeLine } from "./opencode-line.js";
 import { registry, type ConnectorSetupInput, type ConnectorSetupProvider, type ConnectorStatusInput, type ConnectorStatusRow } from "@cotal-ai/core";
 
 const PLUGIN = fileURLToPath(new URL("./plugin", import.meta.url));
@@ -126,23 +129,83 @@ function place(cotal: readonly string[], wrote?: ConnectorSetupInput["wrote"], l
   return { state: "written", changed: true };
 }
 
-/** The person's global OpenCode config: `opencode.jsonc` or `opencode.json`, whichever exists,
- *  under the OpenCode config folder. `opencode.json` when neither does. */
-export function openCodeConfigFile(): string {
-  const dir = join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "opencode");
-  for (const name of ["opencode.jsonc", "opencode.json"]) if (existsSync(join(dir, name))) return join(dir, name);
-  return join(dir, "opencode.json");
+function configDir(): string {
+  const dir = process.env.OPENCODE_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
+  if (!isAbsolute(dir)) throw new Error("OpenCode setup needs an absolute configuration directory");
+  return dir;
 }
 
-/** Whether the person's config names this folder with the personal option on. Read only, and a text
- *  match, because the file is JSONC the person owns. */
+/** Read legacy opt-ins without mistaking comments or another plugin's options for consent. */
+function configured(text: string, dir: string): "enabled" | "conflict" | "absent" {
+  const errors: ParseError[] = [];
+  const config = parse(text, errors, { allowTrailingComma: true, allowEmptyContent: true });
+  const plugins = config?.plugins ?? [];
+  if (errors.length || !Array.isArray(plugins)) return "conflict";
+  for (const item of plugins) {
+    const target = typeof item === "string" ? item : Array.isArray(item) ? item[0] : item?.package;
+    if (typeof target !== "string" || resolve(configDir(), target) !== resolve(dir)) continue;
+    return item?.options?.personal === true ? "enabled" : "conflict";
+  }
+  return "absent";
+}
+
 export function entryPresent(text: string, dir = personalPluginDir()): boolean {
-  return text.includes(JSON.stringify(dir)) && /"personal"\s*:\s*true/.test(text);
+  return configured(text, dir) === "enabled";
 }
 
-function configHasEntry(): boolean | undefined {
-  try { return entryPresent(readFileSync(openCodeConfigFile(), "utf8")); }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined; }
+/** OpenCode discovers this file with empty options. Keep its ID distinct from the managed plugin. */
+function discovery() {
+  const entry = pathToFileURL(join(personalPluginDir(), "index.js")).href;
+  const source = `export default {
+  id: "cotal-personal",
+  async setup(ctx) {
+    if (process.env.COTAL_OPENCODE_LINE) return;
+    const plugin = await import(${JSON.stringify(entry)});
+    return plugin.default.setup({ ...ctx, options: { personal: true } });
+  }
+};
+`;
+  const path = join(configDir(), "plugins", "cotal-personal.js");
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (file && (!file.isFile() || readFileSync(path, "utf8") !== source)) throw new Error(`OpenCode setup cannot replace ${path}`);
+  let enabled = !!file;
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const config = join(configDir(), name);
+    if (!existsSync(config)) continue;
+    const state = configured(readFileSync(config, "utf8"), personalPluginDir());
+    if (state === "absent") continue;
+    if (enabled || state === "conflict") throw new Error(`Check the OpenCode plugin settings in ${config} before running setup again`);
+    enabled = true;
+  }
+  return { path, source, enabled };
+}
+
+/** A service probe alone misses independent servers, including managed launches. Read process names only. */
+function requireStopped(bin: string): void {
+  const run = (command: string, args: string[]) => {
+    const result = spawnSync(command, args, { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    if (result.status !== 0) throw new Error("Could not check whether OpenCode 2 is stopped. Close OpenCode and run setup again.");
+    return result.stdout.trim();
+  };
+  if (opencodeLine(run(bin, ["--version"]), bin) !== 2) throw new Error("Personal OpenCode chats require OpenCode 2");
+  const windows = process.platform === "win32";
+  const names = windows ? run("tasklist.exe", ["/FO", "CSV", "/NH"]) : run("ps", ["-A", "-o", "comm="]);
+  const running = names.split(/\r?\n/).some(line => /^opencode(?:[-.].*)?$/i.test(basename(windows ? line.split('"')[1] ?? "" : line.trim())));
+  if (!names || running || run(bin, ["service", "status"]) !== "stopped")
+    throw new Error("Finish or pause your chats, close OpenCode and its servers, then run setup again. Cotal did not restart OpenCode.");
+}
+
+function install({ cotal, machineHost, resolvedBinaries, wrote }: ConnectorSetupInput): string {
+  if (machineHost) return "Personal OpenCode setup is for local chats only";
+  const entry = discovery();
+  if (!entry.enabled) requireStopped(process.env.COTAL_OPENCODE_BIN?.trim() || resolvedBinaries?.opencode || "opencode");
+  const placed = place(cotal, wrote);
+  if (!entry.enabled) {
+    mkdirSync(dirname(entry.path), { recursive: true, mode: 0o700 });
+    writeFileSync(entry.path, entry.source, { flag: "wx", mode: 0o600 });
+    wrote?.("OpenCode personal plugin", entry.path);
+  }
+  return applyText(placed);
 }
 
 const readRelease = (path: string): string | undefined => { try { return readFileSync(path, "utf8").trim(); } catch { return undefined; } };
@@ -155,19 +218,15 @@ function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
   if (running === undefined) return row("off", "not installed · run `cotal setup` in a terminal to connect OpenCode chats you open yourself");
   if (readRelease(join(dir, "next", "release")) === version) return row("warn", UPDATE_READY);
   if (running !== version) return row("warn", "stale · run `cotal update`");
-  const entry = configHasEntry();
-  if (entry === undefined) return row("warn", `plugin directory ready; ${openCodeConfigFile()} could not be read`);
-  return entry ? row("ok", "current") : row("warn", `plugin directory ready; config entry not found · add ${configEntry()} to "plugins" in ${openCodeConfigFile()}`);
+  try {
+    return discovery().enabled ? row("ok", "current") : row("warn", "plugin disabled · run `cotal setup` to enable it");
+  } catch { return row("warn", "check the OpenCode plugin settings and run `cotal setup`"); }
 }
 
-/** What the person does to turn the plugin on. Setup never writes their config. */
 function applyText(placed: Placed): string {
   const dir = personalPluginDir();
-  const file = openCodeConfigFile();
   if (placed.state === "staged") return `${release()} staged in ${join(dir, "next")}; ${UPDATE_READY}`;
-  if (configHasEntry() === true) return `${release()} at ${dir}. ${file} already names it.`;
-  return `${release()} at ${dir}. Setup did not edit your OpenCode config. To turn it on, add this entry to the "plugins" list in ${file}: ${configEntry(dir)}. ` +
-    `OpenCode loads it when it reads that change. If it does not, run \`opencode service restart\`. ${RESTART_WARNING}`;
+  return `${release()} at ${dir}. ${discovery().enabled ? "Open your OpenCode chat and ask it to connect to Cotal." : "Run `cotal setup` to enable the plugin."}`;
 }
 
 export const opencodeSetupProvider: ConnectorSetupProvider = {
@@ -178,9 +237,9 @@ export const opencodeSetupProvider: ConnectorSetupProvider = {
     name: "opencode-plugin",
     title: "Install the OpenCode plugin",
     explain: "Installs Cotal for OpenCode chats you open yourself: a chat asks to connect with cotal_connect, and you approve its permissions in Cotal. " +
-      "Setup does not edit your OpenCode config; it prints the one plugins entry to add.",
+      "Close OpenCode and its servers before first setup. Your JSON settings stay unchanged.",
     context: [DOCS_URL],
-    run: ({ cotal, wrote }: ConnectorSetupInput) => applyText(place(cotal, wrote)),
+    run: install,
   },
   refresh: {
     name: "opencode-plugin-refresh",
@@ -193,7 +252,7 @@ export const opencodeSetupProvider: ConnectorSetupProvider = {
       return placed.state === "current" ? `${release()} at ${personalPluginDir()}; already current` : applyText(placed);
     },
   },
-  status: (input) => [statusRow(input)],
+  status: (input) => [{ ...statusRow(input), action: "connector" }],
   refreshOwed: ({ version }) => {
     const dir = personalPluginDir();
     const running = readRelease(join(dir, "current", "release"));

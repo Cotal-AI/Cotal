@@ -483,7 +483,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
       });
     },
   },
-  status: (input) => [statusRow(input)],
+  status: (input) => [{ ...statusRow(input), action: "connector" }],
 };
 
 registry.register(codexSetupProvider);

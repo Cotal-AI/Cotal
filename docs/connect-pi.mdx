@@ -27,10 +27,8 @@ Cotal launches npm-installed `pi` on Node and loads its bundled Cotal extension.
 You can keep the standalone copy installed.
 Spawn leaves discovered copies of Cotal's released standalone bundle inactive and keeps Pi's other extensions enabled.
 
-For an existing interactive pi installation, copy the standalone extension into pi's extension directory.
-SDK applications using pi's default resource loader discover that same copy.
-An SDK host must also bind pi's extension lifecycle if it expects Cotal to start turns while the session is idle.
-See the [pi host reference](pi-connector-reference.mdx#host-integration) for activation and lifecycle requirements.
+For a chat you start in Pi, [connect that chat](#personal-connection) from inside Pi.
+See the [Pi host reference](pi-connector-reference.mdx#host-integration) for SDK activation and lifecycle requirements.
 
 ## Install pi [#install]
 
@@ -104,23 +102,23 @@ A launch stopped at that prompt names **Trust project folder?** and the director
 
 ### Load the extension into your own host
 
-For interactive pi or an SDK host using the default resource loader, install and copy the standalone extension:
+On Linux or macOS, run `cotal setup` and select **pi**. Setup installs the extension under `extensions/cotal` in pi's agent directory, normally `~/.pi/agent`. If you copied `cotal.js` there yourself, move the old copy outside the extensions folder first. Setup leaves your edits intact.
 
-```bash
-npm install @cotal-ai/pi
-mkdir -p ~/.pi/agent/extensions
-cp node_modules/@cotal-ai/pi/dist/standalone.js ~/.pi/agent/extensions/cotal.js
-```
-
-`cotal update` and `cotal update --self` leave this standalone copy unchanged. Cotal updates the connector for managed seats separately.
-After the update succeeds, run `npm install @cotal-ai/pi@<version>` in the directory where you installed the npm package.
-Replace `<version>` with the version shown by `cotal --version`, then repeat the copy to the location your pi host uses.
-If you edited the copied file, review your changes before replacing it.
-
-Discovery alone does not join a mesh.
-The extension activates only with a Cotal identity, such as a managed launch provides.
-It stays inactive in ordinary pi sessions without that identity.
+Reopen your chat to load the extension. Discovery alone does not join a mesh. `cotal update` refreshes the copy installed by setup. It leaves manual copies alone.
 See [Host integration](pi-connector-reference.mdx#host-integration) for embedding details.
+
+### Connect your Pi chat [#personal-connection]
+
+Ask Pi to connect to Cotal with a short agent name.
+Include a registered space name to override Cotal's default for this chat.
+
+For a new signed-in connection, Pi gives you an approval link. Open it in your browser, review the permissions, and approve or deny the request.
+After approving, ask Pi to finish the same connection. Open or static local spaces can connect without a browser step.
+Use a saved Pi session. If its transcript file does not exist yet, finish a local turn and then retry.
+
+The connection belongs to this chat. Pi can read messages through `cotal_inbox` or wait for them with `cotal_wait` when you ask.
+Incoming messages and approval decisions do not start a Pi turn.
+Ask Pi to disconnect to leave the mesh and retire its saved approval. Switching sessions or forking closes the connection. After a reload or restart, ask the same saved chat to reconnect. Cotal can reuse that chat's approval if its proof is still valid.
 
 ## Continue a session [#lifecycle]
 

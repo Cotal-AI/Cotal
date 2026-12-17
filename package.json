@@ -10,6 +10,7 @@
   },
   "scripts": {
     "smoke:hermes-connected-auth": "tsx implementations/auth/smoke/personal-native-auth.smoke.ts --hermes-connected",
+    "smoke:hermes-connected-setup": "pnpm --filter @cotal-ai/connector-hermes... build && tsx extensions/connector-hermes/smoke/connected-setup.smoke.ts",
     "smoke:session-connection-guards": "tsx implementations/auth/smoke/session-connection-guards.smoke.ts",
     "smoke:connection-records": "pnpm --filter @cotal-ai/auth... build && tsx implementations/auth/smoke/connection-records.smoke.ts",
     "smoke:session-caller-eviction": "tsx implementations/auth/smoke/session-caller-eviction.smoke.ts",
@@ -180,6 +181,7 @@
     "smoke:disarm-delete-timeout": "tsx packages/core/smoke/disarm-delete-timeout.smoke.ts",
     "smoke:pi": "tsx extensions/pi/pi.smoke.ts && tsx extensions/pi/pi-sdk.smoke.ts",
     "smoke:pi-sdk": "tsx extensions/pi/pi-sdk.smoke.ts",
+    "smoke:pi-setup": "pnpm --filter @cotal-ai/pi... build && tsx extensions/pi/smoke/setup.smoke.ts",
     "smoke:pi-standalone-spawn:live": "tsx bin/smoke/pi-standalone-spawn-live.smoke.ts",
     "smoke:pi-once": "tsx extensions/pi/smoke/once-handoff.smoke.ts",
     "smoke:codex-args": "tsx extensions/connector-codex/smoke/codex-args.smoke.ts",
@@ -1604,6 +1606,7 @@
     "smoke:pi-events-reestablish": "pnpm --filter @cotal-ai/connector-core build && tsx extensions/pi/smoke/events-reestablish.smoke.ts",
     "smoke:pi-agui-payloads": "tsx extensions/pi/smoke/agui-payloads.smoke.ts",
     "smoke:pi-approvals": "tsx extensions/pi/smoke/approvals.smoke.ts",
+    "smoke:pi-personal": "tsx extensions/pi/smoke/personal.smoke.ts",
     "smoke:pi-events-stream": "tsx extensions/pi/smoke/events-stream.smoke.ts",
     "smoke:pi-event-plane-port": "tsx extensions/pi/smoke/event-plane-port.smoke.ts",
     "smoke:hermes-tool-closed": "tsx extensions/connector-hermes/smoke/tool-input-closed.smoke.ts",
