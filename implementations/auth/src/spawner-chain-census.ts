@@ -1,8 +1,6 @@
 import { EpEnvelopeError, type EpError } from "@cotal-ai/core";
 import { loadActorLedger } from "./ledger.js";
 
-const SHOWN = 5;
-
 /** The census of enablement step 1 for managed rows (SPEC 15.3): the step is refused while a live managed row lacks a recorded `spawnerChain`. */
 export type SpawnerChainCensus = { ok: true } | { ok: false; error: EpError };
 
@@ -12,14 +10,11 @@ export type SpawnerChainCensus = { ok: true } | { ok: false; error: EpError };
  * `incompatible: null`.
  */
 export function spawnerChainCensus(dir: string): SpawnerChainCensus {
-  const missing = loadActorLedger(dir)
-    .filter((row) => row.kind === "managed-agent" && row.spawnerChain === undefined)
-    .map((row) => `${row.owner}.${row.actor}`);
-  if (missing.length === 0) return { ok: true };
-  const named = missing.slice(0, SHOWN).join(", ") + (missing.length > SHOWN ? `, and ${missing.length - SHOWN} more` : "");
+  const missing = loadActorLedger(dir).filter((row) => row.kind === "managed-agent" && row.spawnerChain === undefined).length;
+  if (missing === 0) return { ok: true };
   const refusal = new EpEnvelopeError(
     "failed-precondition",
-    `enabling access is refused: ${missing.length} live managed row${missing.length === 1 ? " has" : "s have"} no recorded spawnerChain (${named}); respawn each one or retire it, then enable again`,
+    `a live managed row has no recorded spawnerChain (${missing} row${missing === 1 ? "" : "s"})`,
     [{ kind: "ai.cotal.access.enable-refused", step: 1, incompatible: null }],
     "not-executed",
   );
