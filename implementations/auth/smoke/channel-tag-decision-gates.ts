@@ -449,7 +449,9 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
     await f.editFixtureHead((head) => ({ ...head, members: { [memberKey]: "interval-2" } }));
     f.routeTo(person);
     const readmitted = await f.read();
-    assert.deepEqual(await f.call(person, "observe", "readmitted"), reply("readmitted", "D"));
+    const refused = await f.call(person, "observe", "readmitted");
+    assert.deepEqual(refused, reply("readmitted", "D"));
+    assertRefusedClause(refused, "D");
     assert.deepEqual(await f.read(), readmitted);
   });
 }

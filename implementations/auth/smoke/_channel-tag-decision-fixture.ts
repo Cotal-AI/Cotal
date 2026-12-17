@@ -47,9 +47,9 @@ const errors = {
   Zs: ["failed-precondition", "signed credential does not fit; nothing stored"],
   Zt: ["failed-precondition", "credential transport does not fit; nothing stored"],
 };
-const clauses: Partial<Record<keyof typeof errors | "W", string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
+const clauses: Partial<Record<keyof typeof errors | "W", string>> = { D: "15.2", P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
 export const refusedDetail = (clause: string) => ({ kind: "ai.cotal.access.refused", clause });
-const literalClauses: Record<string, string> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
+const literalClauses: Record<string, string> = { D: "15.2", P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", Zs: "15.4", Zt: "15.4", W: "15.5" };
 export function assertRefusedClause(application: unknown, reason: string) {
   const want = literalClauses[reason];
   if (want === undefined) return;

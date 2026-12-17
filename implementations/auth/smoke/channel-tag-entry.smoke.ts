@@ -45,7 +45,7 @@ const replies = {
   G: ["bad-request", "invalid channel name or tag; nothing stored"], L: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
 } as const;
-const refusedClauses: Partial<Record<keyof typeof replies, string>> = { P: "15.2", G: "15.1", L: "15.1" };
+const refusedClauses: Partial<Record<keyof typeof replies, string>> = { D: "15.2", P: "15.2", G: "15.1", L: "15.1" };
 type Expected = keyof typeof replies | "silent" | "registered";
 function expectedReply(transportId: string, expected: keyof typeof replies) {
   const [code, message] = replies[expected];
@@ -219,25 +219,25 @@ async function rawCells() {
   });
   await cell("AdmissionFirst: unadmitted and unreadable proofs before decoding", async ({ call, edit, route }) => {
     await edit(led({ [key(person)]: null }));
-    await call("not JSON", "P", 0);
+    await call("not JSON", "D", 0);
     await edit(led({}));
-    await call("not JSON", "P", 0);
+    await call("not JSON", "D", 0);
     route(false);
     await call("not JSON", "silent", 0);
   });
-  await cell("EndedAtHandoff: a requester whose membership ended before the entry handoff is refused P (15.2) and nothing is registered", async ({ call, edit, beforeHandoff }) => {
+  await cell("EndedAtHandoff: a requester whose membership ended before the entry handoff is refused D (15.2) and nothing is registered", async ({ call, edit, beforeHandoff }) => {
     beforeHandoff(() => edit(led({ [key(person)]: null })));
-    await call("bad", "P", 0);
+    await call("bad", "D", 0);
   });
-  await cell("EndedMember: a member whose standing ended submits at entry and is refused P (15.2); nothing is registered", async ({ call, edit }) => {
+  await cell("EndedMember: a member whose standing ended submits at entry and is refused D (15.2); nothing is registered", async ({ call, edit }) => {
     await call(args(), "registered", 1);
     await edit(led({ [key(person)]: null }));
-    await call(args({ operationId: uuid(1000, 1) }), "P", 1);
+    await call(args({ operationId: uuid(1000, 1) }), "D", 1);
   });
-  await cell("EndedMemberAgent: an agent whose acting member's standing ended submits at entry and is refused P (15.2)", async ({ call, edit }) => {
+  await cell("EndedMemberAgent: an agent whose acting member's standing ended submits at entry and is refused D (15.2)", async ({ call, edit }) => {
     await call(args(), "registered", 1);
     await edit(led({ [key(person)]: null }));
-    await call(args({ operationId: uuid(1000, 1) }), "P", 1, agent);
+    await call(args({ operationId: uuid(1000, 1) }), "D", 1, agent);
   });
   await cell("LinkProof: absent vs unreadable before decoding", async ({ call, edit }) => {
     await edit({ agents: { [agent.lifecycle]: { ...agentLink, id: null, link: null } } });
@@ -314,7 +314,7 @@ async function boundCells() {
     await call(args(), "registered", 1);
     await call(observe(), "U", 1);
     await edit(led({ [key(person)]: null }));
-    await call(observe(), "P", 1);
+    await call(observe(), "D", 1);
     await edit(led({ [key(person)]: "interval-2" }));
     await call(observe(), "D", 1);
     await call(args({ tag: "team:ops" }), "D", 1);
@@ -457,7 +457,7 @@ async function orderingCells() {
     assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original), { kind: "silent" });
     await store.recoverChannelTagEntries(authority.store, { owner: "owner-1" });
     assert.equal(Object.values((await read()).head.registrations)[0]?.stop, "A");
-    await call(observe(), "P", 1, person, 1);
+    await call(observe(), "D", 1, person, 1);
     await edit(led({ [key(person)]: "interval-2" }));
     await call(args(), "D", 1, person, 1);
   });
@@ -709,7 +709,7 @@ async function rulingProofCells() {
     assert.deepEqual(projections, ["entry:release:cap-1", "entry:build:cap-1", "handoff:release:cap-1", "handoff:build:cap-1"]);
     assert.deepEqual(await read(), saved);
   });
-  await cell("Ruling6: an unadmitted entry answers P (15.2) on a newly proved safe route", async ({ call, authority, edit, route, beforeHandoff, read, projections }) => {
+  await cell("Ruling6: an unadmitted entry answers D (15.2) on a newly proved safe route", async ({ call, authority, edit, route, beforeHandoff, read, projections }) => {
     await call(args(), "registered", 1);
     const store = authority.store;
     authority.store = {
@@ -729,7 +729,7 @@ async function rulingProofCells() {
         await edit(led({ [key(person)]: "interval-1" }));
         route(true, safe ? person : other);
       });
-      await call(args(), safe ? "P" : "silent", 1);
+      await call(args(), safe ? "D" : "silent", 1);
       assert.deepEqual(await read(), { revision: before.revision + 1, head: { ...before.head, members: { [key(person)]: "interval-1" } } });
     }
     assert.deepEqual(projections, []);

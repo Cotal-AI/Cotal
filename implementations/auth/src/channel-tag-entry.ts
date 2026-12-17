@@ -58,7 +58,7 @@ const errors = {
 type Refusal = keyof typeof errors;
 const silent = { kind: "silent" } as const;
 /** The subsection whose requirement refused the write (SPEC 15.2); transport and lookup refusals name none. */
-const clauses: Partial<Record<Refusal, string>> = { P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", G: "15.1", L: "15.1", Zs: "15.4", Zt: "15.4" };
+const clauses: Partial<Record<Refusal, string>> = { D: "15.2", P: "15.2", K: "15.2", S: "15.2", R: "15.2", Q: "15.1", G: "15.1", L: "15.1", Zs: "15.4", Zt: "15.4" };
 const refusedDetail = (clause: string) => ({ kind: "ai.cotal.access.refused", clause });
 const reply = (id: string, refusal: Refusal): EntryResult => {
   const [code, message] = errors[refusal];
@@ -78,9 +78,9 @@ function admitted(head: RegistrationHead | undefined, requester: Requester): Adm
   return nonempty(interval) ? { member, interval } : undefined;
 }
 
-function identify(head: RegistrationHead, requester: Requester): Standing | "P" | "L" | "V" {
+function identify(head: RegistrationHead, requester: Requester): Standing | "D" | "L" | "V" {
   const admission = admitted(head, requester);
-  if (!admission) return "P";
+  if (!admission) return "D";
   const { member, interval } = admission;
   if (requester.kind === "person") return { kind: "person", id: member, interval };
   const link = head.agents[requester.lifecycle];
@@ -121,8 +121,7 @@ async function handoff(authority: EntryAuthority, request: Scope, phase: Handoff
     });
     if (snapshot) onSnapshot?.(snapshot);
     if (phase.phase === "entry") {
-      if (!snapshot) return reply(request.transportId, "D");
-      if (!admitted(snapshot.head, request.requester)) return reply(request.transportId, "P");
+      if (!snapshot || !admitted(snapshot.head, request.requester)) return reply(request.transportId, "D");
     } else if (!snapshot || !continuous(snapshot.head, request, phase.writer)) {
       return phase.phase === "observe" ? reply(request.transportId, "D") : silent;
     }
