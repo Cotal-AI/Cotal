@@ -1,5 +1,6 @@
 /** @module index */
 export * from "./config.js";
+export { setupCommandEnv } from "./setup-command-env.js";
 export { controlFromEnv, hasIdentity } from "./session-env.js";
 export * from "./agent.js";
 export type { EventPlanePort } from "./agent-owner-events.js";
@@ -33,6 +34,8 @@ export * from "./docs.js";
 export * from "./connector-version.js";
 export * from "./tools.js";
 export * from "./gateway.js";
+export { inProcessGatewayTools, type InProcessGatewayTool } from "./gateway-inproc.js";
+export { createCodexPersonalHost, type ApprovalNotice, type CodexPersonalEvents, type CodexPersonalHost, type CodexPersonalHostOptions, type CodexThreadFacts } from "./personal-host.js";
 export * from "./control.js";
 export * from "./relay.js";
 export { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";

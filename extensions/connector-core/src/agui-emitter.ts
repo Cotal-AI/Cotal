@@ -27,6 +27,7 @@ import {
   runFinished,
   parseAguiFrame,
   payloadToolView,
+  runStartedReference,
   withoutToolView,
   type AguiEvent,
   type AguiFrame,
@@ -35,7 +36,8 @@ import {
 import type { DurableSource, SourceGap, SourceRead } from "./durable-source.js";
 import { WalCorruptError, type EventWal } from "./event-wal.js";
 import { eventChannelForSession } from "./launch.js";
-import { isCotalPayloadExcludedTool } from "./event-payload-policy.js";
+import { isCotalPayloadExcludedTool, isCotalRunTool } from "./event-payload-policy.js";
+import { runStartedIn } from "./run-started.js";
 import { FileSubjectFrontier, type SubjectFrontier } from "./subject-frontier.js";
 import { haltCause } from "./agui-halt-cause.js";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
@@ -57,6 +59,8 @@ export interface EmitUnit {
   events: AguiEvent[];
   payloadEvents?: AguiEvent[];
   payloadCalls?: Record<string, boolean>;
+  /** The open `cotal_run` calls after this unit, persisted with it like {@link payloadCalls}. */
+  runCalls?: string[];
   cursor: string;
   /** The turns the source began at or just before this unit, and by the dropped records whose
    *  cursor folded onto it after, in source order: the run each one opened, or `null` for a turn
@@ -555,6 +559,7 @@ export class AguiEmitter<T> {
     // consumes the record, as its cursor is.
     let turns: (string | null)[] = [];
     const payloadCalls = this.wal.payloadCalls;
+    const runCalls = new Set(this.wal.runCalls);
     const fold = (rec: SourceRead<T>["records"][number]) => {
       const last = units[units.length - 1];
       if (!last) return;
@@ -587,16 +592,7 @@ export class AguiEmitter<T> {
       // WRITE-PATH POLICY, before packing and therefore before beginSend. Disk and wire then agree.
       // A record that mapped only to forbidden kinds becomes a drop: its cursor folds forward like
       // any other drop, and packUnits never sees an empty unit.
-      const raw = owedUnit ? owedUnit.rest : m.events;
-      const payloadEvents: AguiEvent[] = [];
-      for (const event of raw) {
-        if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) payloadCalls[event.toolCallId] = !isCotalPayloadExcludedTool(event.toolCallName);
-        if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS || event.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT) {
-          if (payloadCalls[event.toolCallId] === undefined) throw new Error(`tool payload ${event.toolCallId} has no persisted start classification`);
-          if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(payloadToolView(event));
-          if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT) delete payloadCalls[event.toolCallId];
-        }
-      }
+      const { raw, payloadEvents } = this.classifyToolEvents(owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls);
       const events = applyAguiEgressPolicy(raw);
       for (const e of m.events) if (e.type === AGUI_EVENT_TYPE.RUN_STARTED) turns.push(e.runId);
       if (events.length === 0) {
@@ -606,11 +602,12 @@ export class AguiEmitter<T> {
             throw new Error("a payload-only source observation requires a preceding public unit of the same run");
           (previous.payloadEvents ??= []).push(...payloadEvents);
           previous.payloadCalls = { ...payloadCalls };
+          previous.runCalls = [...runCalls];
         }
         fold(rec);
         continue;
       }
-      units.push({ runId: m.runId, events, payloadCalls: { ...payloadCalls }, ...(payloadEvents.length ? { payloadEvents } : {}), cursor: rec.cursor, ...(turns.length > 0 ? { turns } : {}) });
+      units.push({ runId: m.runId, events, payloadCalls: { ...payloadCalls }, runCalls: [...runCalls], ...(payloadEvents.length ? { payloadEvents } : {}), cursor: rec.cursor, ...(turns.length > 0 ? { turns } : {}) });
       turns = [];
     }
 
@@ -665,7 +662,7 @@ export class AguiEmitter<T> {
     for (let k = 0; k < frames.length; k++) {
       const { frame, cursor, unitFrom } = frames[k]!;
       const to = k + 1 < frames.length ? frames[k + 1]!.unitFrom : units.length;
-      await this.publish(frame, cursor, () => this.committed(units.slice(unitFrom, to), []), units.slice(unitFrom, to).flatMap(u => u.payloadEvents ?? []), units[to - 1]?.payloadCalls);
+      await this.publish(frame, cursor, () => this.committed(units.slice(unitFrom, to), []), units.slice(unitFrom, to).flatMap(u => u.payloadEvents ?? []), units[to - 1]?.payloadCalls, units[to - 1]?.runCalls);
       events += frame.events.length;
     }
 
@@ -1081,9 +1078,36 @@ export class AguiEmitter<T> {
     return { id: randomUUID(), E: frontier.tip, body: [sibling as unknown as Part] };
   }
 
+  /**
+   * One record's events with each tool call classified at its start and its payload split off.
+   * `payloadCalls` and `runCalls` are the persisted classifications, updated in place. A `cotal_run`
+   * result that names the run it started gains the run reference after it (SPEC 13.19): the call is
+   * known by its tool identity, and the run id is the only thing read from the result, which the
+   * egress policy then drops as for any tool.
+   */
+  private classifyToolEvents(events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
+    const raw: AguiEvent[] = [];
+    const payloadEvents: AguiEvent[] = [];
+    for (const event of events) {
+      raw.push(event);
+      if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
+        payloadCalls[event.toolCallId] = !isCotalPayloadExcludedTool(event.toolCallName);
+        if (isCotalRunTool(event.toolCallName)) runCalls.add(event.toolCallId);
+      }
+      if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_ARGS && event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) continue;
+      if (payloadCalls[event.toolCallId] === undefined) throw new Error(`tool payload ${event.toolCallId} has no persisted start classification`);
+      if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(payloadToolView(event));
+      if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) continue;
+      delete payloadCalls[event.toolCallId];
+      const runId = runCalls.delete(event.toolCallId) ? runStartedIn(event.content) : undefined;
+      if (runId !== undefined) raw.push(runStartedReference({ toolCallId: event.toolCallId, runId, ...(event.timestamp !== undefined ? { timestamp: event.timestamp } : {}) }));
+    }
+    return { raw, payloadEvents };
+  }
+
   /** Transition 1 then the first network attempt. `frozen` runs once the frame is frozen on disk,
    *  before the wire is tried: the commit of what the frame carries, for state the frame settles. */
-  private async publish(frame: AguiFrame, cursor: string, frozen: () => void, payloadEvents: AguiEvent[] = [], payloadCalls?: Record<string, boolean>): Promise<void> {
+  private async publish(frame: AguiFrame, cursor: string, frozen: () => void, payloadEvents: AguiEvent[] = [], payloadCalls?: Record<string, boolean>, runCalls?: string[]): Promise<void> {
     // Advance a copy of the machine by exactly this frame. It cannot throw: the identical sequence
     // was already accepted by a clone starting from this same state, in this same order. It is not
     // wrapped in a diagnosis for that reason — a throw here would be a bug in this file, not a
@@ -1105,7 +1129,7 @@ export class AguiEmitter<T> {
     // Durable BEFORE the wire. The order is the whole state machine: a crash between this line and
     // the next is recoverable precisely because the id and `E` are already frozen on disk.
     const payload = payloadEvents.length ? this.preparePayload(frame, payloadEvents) : undefined;
-    await this.wal.beginSend({ id, E, seq: frame.seq, sourceCursor: cursor, body, brackets, ...(payloadCalls ? { payloadCalls } : {}), ...(payload ? { payload } : {}) });
+    await this.wal.beginSend({ id, E, seq: frame.seq, sourceCursor: cursor, body, brackets, ...(payloadCalls ? { payloadCalls } : {}), ...(runCalls ? { runCalls } : {}), ...(payload ? { payload } : {}) });
     this.brackets = next;
     frozen();
     await this.attempt({ id, E, body, retry: false });

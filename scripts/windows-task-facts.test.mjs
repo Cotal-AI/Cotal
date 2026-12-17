@@ -70,7 +70,7 @@ test('PowerShell syntax parses if pwsh is available, without native execution', 
   if (probe.error?.code === 'ENOENT') { t.skip('pwsh unavailable, no syntax or native acceptance claimed'); return; }
   assert.equal(probe.status, 0, probe.stderr?.toString());
   const parsed = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command',
-    '$tokens=$null; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env.COTAL_FACTS_SOURCE,[ref]$tokens,[ref]$errors); if($errors.Count){$errors | Out-String | Write-Error; exit 1}'],
+    '$tokens=$null; $errors=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:COTAL_FACTS_SOURCE,[ref]$tokens,[ref]$errors); if($errors.Count){$errors | Out-String | Write-Error; exit 1}'],
   { env: { ...process.env, COTAL_FACTS_SOURCE: fileURLToPath(path) } });
   assert.equal(parsed.status, 0, parsed.stderr?.toString());
 });

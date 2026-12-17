@@ -791,6 +791,7 @@ launched under a different display name.
 ### Personas on an exact manager [#personas-on-an-exact-manager]
 
 `persona --on <full-manager-instance>` lists that manager's authorized catalog.
+`--on` selects a manager within a space. If the current folder targets a stopped space, the command reports the space refusal. Use `--space <space>` to name the intended registered space.
 `persona show <name> --on <id>` reads a card only when its native ownership policy allows it.
 A name-only row does not grant access to its instructions or permission to redefine it.
 These operations never substitute the local catalog or another manager. If the manager ID is malformed, the suggested read keeps the original space, broker and output format.

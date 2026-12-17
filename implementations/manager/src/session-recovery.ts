@@ -13,6 +13,7 @@ import { writeContinuityAssignment } from "./launch.js";
 import { formatRecoveryOutcome, recoverPreContinuationSession, type LegacyRecoveryContext, type RetainedSessionResult } from "./legacy-session-recovery.js";
 import { controlSession, controlSessionBy } from "./control-session.js";
 import { launchPinOf, pinsSession } from "./launch-pin.js";
+import { attestLaunchOwner } from "./launch-owner-match.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -402,8 +403,13 @@ export class SessionRecovery {
         // The seat starts again under the name it last showed, which `set-name` may have changed since
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
-        const named = { ...restart.opts, ...(harness.binaries ? { resolvedBinaries: harness.binaries } : {}), displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
-        const opts: LaunchOpts = continueSession !== undefined ? { ...named, continueSession } : named;
+        // The host fields are this read's, never the ones the record kept: a read that has none removes them.
+        const named = { ...restart.opts, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+        const opts: LaunchOpts = {
+          ...named,
+          ...(named.userAuth && { userAuth: attestLaunchOwner(named.userAuth, this.config.remoteAuthority) }),
+          ...(continueSession !== undefined && { continueSession }),
+        };
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
         const spec = await connector.buildLaunch(opts);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {

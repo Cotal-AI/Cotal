@@ -41,7 +41,7 @@
  * the part kind and not on a guess about shape.
  */
 import { AGUI_EVENT_TYPE, AGUI_FRAME_KIND, isAguiFramePart, registry, type Part, type PartRenderer } from "@cotal-ai/core";
-import { TOOL_RESULT_EVENT, toolResultValue } from "./agui.js";
+import { RUN_STARTED_EVENT, TOOL_RESULT_EVENT, runStartedValue, toolResultValue } from "./agui.js";
 
 /** One event, as untrusted input. Every read is guarded; nothing here trusts a producer. */
 type LooseEvent = Record<string, unknown>;
@@ -223,8 +223,12 @@ function renderEvents(events: readonly LooseEvent[]): string[] {
         // done. Its shape is read through `toolResultValue`, the rule the closed schema applies, so a
         // marker of any other shape is drawn as the plain custom line. The browser's `toolResult.ts`
         // restates that rule, and the parity suite compares the two.
+        // The run reference names the run a `cotal_run` call started, read through `runStartedValue`
+        // the same way; any other shape is the plain custom line too.
         const marker = e.name === TOOL_RESULT_EVENT ? toolResultValue(e.value) : undefined;
+        const started = e.name === RUN_STARTED_EVENT ? runStartedValue(e.value) : undefined;
         if (marker !== undefined) emit(RESULT_PREFIX, CONT, marker.isError ? "failed" : "done");
+        else if (started !== undefined) emit(RESULT_PREFIX, CONT, `started run ${started.runId}`);
         else emit("• ", CONT, `custom ${str(e.name) ?? "(unnamed)"}`);
         break;
       }

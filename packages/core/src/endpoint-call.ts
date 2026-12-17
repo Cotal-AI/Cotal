@@ -436,7 +436,7 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; signal?: AbortSignal; fitArgs?: EpArgsFit },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
@@ -465,6 +465,7 @@ export async function epCall(
     sentinel: noRespondersReplyTo(space, op.caller, req.n),
     what: `${op.endpoint}.${op.command}`,
     unanswered: unansweredDetail(op),
+    ...(opts.minEpoch !== undefined ? { accepts: (subject: string) => { const p = parseEpSubject(subject); return p !== null && p.plane === "reply" && p.epoch >= opts.minEpoch!; } } : {}),
     // The broker dropped the publish, so no responder received the command: `not-executed` (§13.3).
     refusal: () => new EpEnvelopeError("permission-denied",
       `the call for ${op.endpoint}.${op.command} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${req.subject}"${route.mode === "inst" ? ` (the instance rail for ${route.instanceId})` : ""}. The responder may be perfectly healthy. The current credential did not authorize this route, command or target, and the broker does not say which; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"),

@@ -387,11 +387,14 @@ syncBuiltinESMExports();\n`);
   checkRetiredConnectorRecovery();
   chmodSync(installed, 0o755);
   writeFileSync(join(installed, "desktop-runtime.json"), "{}");
-  const desktop = run();
-  writeFileSync(join(root, "desktop.stderr.log"), desktop.stderr ?? "");
-  check.equal(desktop.status, 2, desktop.stderr);
-  check.match(desktop.stderr, /UNSUPPORTED/);
-  check.match(desktop.stderr, /no npm self-update was attempted/);
+  // The Linux app packages have no updater. macOS and Windows hand the update to the app (update-desktop-app smoke).
+  if (process.platform === "linux") {
+    const desktop = run();
+    writeFileSync(join(root, "desktop.stderr.log"), desktop.stderr ?? "");
+    check.equal(desktop.status, 2, desktop.stderr);
+    check.match(desktop.stderr, /UNSUPPORTED/);
+    check.match(desktop.stderr, /no npm self-update was attempted/);
+  }
   check.equal(existsSync(join(prefix, "lib/.cotal-generations")), false);
   console.log(`Retained installed-entry evidence: ${root}`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${counted.cells()} passed=${counted.cells()} failed=0`);

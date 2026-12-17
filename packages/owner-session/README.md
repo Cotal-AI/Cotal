@@ -13,7 +13,9 @@ sent.
 
 The parts are exported too: `decodeFrame` and `FrameLog` decode, order, deduplicate and pair the
 frames of one seat's event channel and payload rail; `PromptList` and `promptRefusal` apply the
-prompt reader rules of SPEC 13.22; `SentTracker` and `SentList` follow what the owner sent;
+prompt reader rules of SPEC 13.22; `SentTracker` and `SentList` follow what the owner sent, and a
+refusal the read-back list ended carries `detail` (`pending`, `loaded`, `conflict` or `unavailable`)
+while the session reads the agent's own reason once;
 `OptionList` keeps the agent's settings; `toolViews` reads each tool call's view, keyed per call by
 `toolCallKey` (thread, run and call id) and looked up with `toolViewFor`.
 

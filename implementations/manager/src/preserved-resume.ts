@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { sameStrings } from "./credential-renewal.js";
+import { attestLaunchOwner } from "./launch-owner-match.js";
 import { launchSpecForRun } from "./launch.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
@@ -845,7 +846,7 @@ export class PreservedResume {
           adopted.role !== entry.role || adopted.parent !== entry.authorityParent)
         throw new Error(`retained user authority for ${entry.identity.owner}.${entry.identity.actor} no longer matches the inventory`);
       return {
-        userAuth: {
+        userAuth: attestLaunchOwner({
           owner: entry.identity.owner,
           actor: entry.identity.actor,
           sentinelCredsPath: entry.identity.sentinelCredential.path,
@@ -861,7 +862,7 @@ export class PreservedResume {
             "--token-file", entry.identity.actorToken.path,
             "--health-file", entry.identity.health.path,
           ],
-        },
+        }, this.remoteAuthority),
       };
     } catch (e) {
       throw new Error(`retained user principal ${entry.identity.owner}.${entry.identity.actor} could not be reused: ${rejectionText(e)}`);
@@ -920,7 +921,7 @@ export class PreservedResume {
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
     try {
-      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries) ?? connector;
+      return await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries, harness.path) ?? connector;
     } catch (e) {
       return rejectionText(e);
     }
@@ -1040,7 +1041,7 @@ export class PreservedResume {
       // Asked once `exact` is known: an exact seat reopens its retained session or fails, like its
       // manifest launch, so the connector must honor reopenSession before the batch starts any child.
       const unsupported = this.capabilityRefusal(connector, { ...entry.launch, exact })
-        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries);
+        ?? await seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), launchOptions, harness.binaries, harness.path);
       if (unsupported) return { ok: false, error: unsupported };
       const eventsRefused = this.eventsRefusal(connector, entry.launch.events);
       if (eventsRefused) return { ok: false, error: eventsRefused };
@@ -1055,7 +1056,6 @@ export class PreservedResume {
       try {
         const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
         const launchOpts: LaunchOpts = {
-          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
           name: entry.name,
           displayName: entry.displayName,
           role: entry.role,
@@ -1088,6 +1088,8 @@ export class PreservedResume {
           ...optInLaunchFields(entry.launch),
           ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
+          // The host fields come last, so nothing a request, persona or record carries can stand in for them.
+          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
         };
         const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
         if (preflightOnly) {
@@ -1095,7 +1097,8 @@ export class PreservedResume {
             const preflightSpec = await connector.buildLaunch({ ...launchOpts, validateOnly: true });
             discardLaunchArtifacts(preflightSpec.artifacts);
           }
-          prepared?.set(entry.name, value);
+          // A deferred lookup needs the post-exit pass. Caching now would launch a fresh chat.
+          if (!session.deferred) prepared?.set(entry.name, value);
           return { ok: true, data: { name: entry.name, preflight: true } };
         }
         return this.launchPreparedResume(entry, await this.materializeResume(connector, value, config), batchReserved, supervised);
@@ -1112,9 +1115,9 @@ export class PreservedResume {
     connector: ExecutionConnector,
     preflightOnly: boolean,
     resolvedBinary?: string,
-  ): Promise<{ sessionId?: string } | { error: string }> {
+  ): Promise<{ sessionId?: string; deferred?: true } | { error: string }> {
     if (preflightOnly && connector.name === "opencode" && !entry.launch.sessionId && !entry.launch.sessionStatePath) {
-      return {};
+      return { deferred: true };
     }
     try {
       const resolved = await this.retainedSessionId(entry, connector, {

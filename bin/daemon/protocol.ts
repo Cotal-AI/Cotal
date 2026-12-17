@@ -22,7 +22,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -37,6 +37,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-apps": { required: ["appVersion"], optional: ["refresh"] },
   "agent-app-install": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
   "update-check": { required: [], optional: [] },
   "daemon-stop": { required: [], optional: ["commit"] },
@@ -72,7 +73,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 
 /** Whether each op may ask to acknowledge its final result. Every op is named, so a new op is a choice its writer makes. */
 const TAKES_ACK: Record<DaemonOp, boolean> = {
-  "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "update-settings": true, "update-check": true, name: true,
+  "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
   "daemon-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
@@ -156,6 +157,14 @@ export interface DaemonUpdateStatus {
   readonly fallback?: { readonly version: string; readonly to?: string; readonly reason: string; readonly at: string };
 }
 
+/** Closed host-side activation state words emitted by the daemon. Bridge-only `"not-confirmed"` never appears on daemon frames. */
+export type DaemonGenerationState = "preparing" | "switching" | "retry-pending" | "attempt-failed" | "worker-restarting";
+
+export interface DaemonGenerationMeta {
+  readonly state?: DaemonGenerationState;
+  readonly agentsWaiting?: true;
+}
+
 export interface DaemonStatus {
   readonly logoutCleanupProgress?: true;
   readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
@@ -176,7 +185,13 @@ export interface DaemonStatus {
   readonly update?: DaemonUpdateStatus;
   readonly account?: AccountComputerStatus;
   readonly reconnectNotSaved?: readonly string[];
-  readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string };
+  readonly generation?: {
+    readonly installed: string;
+    readonly running: string;
+    readonly waiting: string;
+    readonly state?: DaemonGenerationState;
+    readonly agentsWaiting?: true;
+  };
   readonly managers?: readonly HostedManager[];
   readonly agents?: readonly HostedAgents[];
   /** The local control listener is bound and verified. It does NOT mean connected to a mesh or Cloud. */
@@ -399,6 +414,11 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   if (op === "agent-app-install" || op === "agent-app-sign-in") {
     if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name)) return bad(id, "invalid desktop version or application name");
     return { ok: true, request: { v, id, op, appVersion, name: obj.name } };
+  }
+  if (op === "agent-app-setup") {
+    const space = obj.space === undefined ? undefined : isDaemonSpaceName(obj.space) ? obj.space : null;
+    if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name) || space === null) return bad(id, "invalid desktop version, application name or space");
+    return { ok: true, request: { v, id, op, appVersion, name: obj.name, ...(space !== undefined ? { space } : {}) } };
   }
   if (op === "update-settings") {
     if ([obj.auto, obj.notify].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "auto and notify must be booleans");

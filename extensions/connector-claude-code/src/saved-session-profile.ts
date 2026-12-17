@@ -26,7 +26,7 @@ function readerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /** Read the launch profile through a connector-owned child. Neither its path nor the profile's
  * store identity is a public option. */
 export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, reader: string, source?: NodeJS.ProcessEnv): Promise<SavedSessionList> {
-  const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow }, source);
+  const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath }, source);
   const bin = opts.resolvedBinaries?.claude;
   if (process.platform !== "linux" || !bin || !isAbsolute(bin) || !isAbsolute(reader))
     return { supported: false as const, reason: "Saved sessions need a resolved Claude Code binary and reader on Linux" };

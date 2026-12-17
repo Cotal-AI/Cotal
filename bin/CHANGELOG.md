@@ -1,5 +1,132 @@
 # cotal-ai
 
+## 0.207.0
+
+### Patch Changes
+
+- c6c1288: When an app asks you to sign in after installation, Cotal now tells you to open your browser instead of saying the app is still installing.
+- bc298a6: An agent app's Install or Sign in button in the desktop app names and acts for the app as the latest list describes it, after its title, install source or package changes.
+- 49955d0: On Windows, Agent apps retires Codex's replace prompt or failed update when a newer list shows the copy the update chose, or a verification waiting in another folder. The row then shows that state and its action.
+- f8fc9c6: After a Codex update in Agent apps, the next check shows Codex as it is now, with Install, Check again or Try again when one is needed.
+- e516e1d: When an agent app install or sign-in fails while another app's setup is open in the desktop app, that setup shows a short notice with a button to open the failed app's setup.
+- 60ace2c: In the desktop app, a failed agent app install or sign-in leaves the app's row when a newer list drops that app or holds another package under its name.
+- 8d6653e: After a failed install or sign-in, an agent app's row follows the next list. Once the list says the app is installed, signed in, missing or waiting on a Codex update to verify, the row shows that state and its action. Try again stays while the list still offers the same action.
+- 0c6d976: In the desktop app, Fix in Connection on Agent apps opens Connection with the reason Cotal can't manage agent apps and Repair. When the reason is another copy of Cotal, it first checks which copy runs the background service, and says this computer is connected when this copy runs it.
+- 575409c: While an agent app installs, the desktop app's progress line names the app being installed.
+- 41984c7: In the desktop app's Agent apps panel, a success notice such as "pi is installed." or "Claude Code is ready." stays tied to the app it names, by name and package. A list that shows another package under that name clears the notice, and it stays cleared when the first package returns.
+- be7dfe1: When an install finds another copy of Cotal running the background service, Agent apps stops saying the app is installed once a newer list shows it missing, absent or replaced. The notice about the other copy stays.
+- 35701a4: In the desktop app, a sign-in that succeeds before the background service has picked up that app's install reads as signed in with the pickup pending, not as ready. A pending pickup belongs to the app it was recorded for, by name and package: a list that shows that app gone, missing or under another package ends it, and so does an install that replaces it or hands the service to another copy.
+- 005374c: Agent apps keeps an installation's progress and its sign-in instructions visible while Cotal updates the background service.
+- 5f65bf6: In Agent apps, select any app to see its setup and available actions. Installed apps no longer show as ready when Cotal can’t check sign-in.
+- c8814d6: In the desktop app, a sign-in that finishes with the app signed out, or with a sign-in state Cotal cannot read, is announced to a screen reader and shown on another app's open setup.
+- 8f1c413: The background service now reports an unknown sign-in state when it cannot check an agent app's account. A failed status command alone no longer means signed out. The Claude Code check excludes the provider variables listed by its connector.
+- 6df5ff9: In the desktop app's Agent apps panel, when one install's outcome is unknown while the background service waits on an earlier install, Check again shows the service's wait for the earlier install in its current words.
+- 6bbc3be: A hosted Manager whose seats are all asleep hands its active workflows over to the updated runtime when it moves.
+- 5d2768d: Under systemd, an automatic update whose updater is ended by a signal or by a kill for lack of memory, with nothing recorded by the updater, is not counted as a failed attempt and is tried again after an hour.
+- 54b1997: An automatic update that stops on a refusal only a person can clear, such as a damaged mesh record, a permission problem or an unsupported installation, is counted as a failed attempt. The next attempt comes after an hour, and after two failures for the same release automatic installation waits for a newer release or a manual update. The count is kept under systemd and under launchd. Once the update has begun its checks, any other stop that records nothing is tried again after a minute and is not counted. A release that npm's date filter excludes is retried after an hour and is not counted. A manual update is never delayed by these records.
+- 5cd8aaf: An automatic update that is refused because the install location cannot be written is tried again after an hour, so a computer whose folder permissions are fixed gets its updates back without a manual update. A computer whose update record an earlier release marked as never to be tried again is tried once on its first check and then follows the same hour.
+- 7203267: A hosted Manager that holds custodied seats or sleeping seats moves onto an updated runtime together with its active workflows, without ending a seat or losing workflow progress.
+  
+  The machine daemon checks the replacement's installed entry and its sign-in before it releases anything. Custodied seats are released to the replacement, which adopts them and retries in the background. An active workflow is handed over between two effects and resumes on the replacement at its next step.
+- 544d66d: A request to the background service can ask for its final result to be acknowledged. The connection that sent it confirms the result after reading it, and the service's status counts the requests that await that confirmation and the ones that ended without it. The service does not serve the handoff request.
+- bf73aef: The background service and the desktop bridge report update activation as closed state words. A frame's `generation.state` is one of preparing, switching, retry-pending, attempt-failed or worker-restarting and carries no raw diagnostic text. On Linux, the bridge reports not-confirmed when the versions differ and the host gave no state, and `serviceActivationPending` is reported separately on every platform. A failed-closed recovery stays attempt-failed until a restart, a reverted install clears the earlier failure, and a worker that only disconnected is not reported as worker-restarting.
+- 6d80ece: The background service's request parser accepts the handoff request and the acknowledgement of a final result, and refuses an acknowledgement on a read. The service answers both requests, and any request that asks for an acknowledgement, as not served.
+- 59ee56f: The background service gives the connection that holds it for a stop or restart a token that no other reader receives. The hold's reply carries the full service status.
+- 6c381a9: If the background service stays on an older version after an update, Cotal now waits at least ten minutes before trying again automatically.
+- ad151d8: While the app's automatic setup of the background service is between attempts, Home and Settings read 'Checking the background service…'.
+- 65e095d: In the desktop app, Settings and the Restart and Remove questions say how many agents keep running while the background service is stopped, and say so when Cotal could not check.
+- 362b6cb: A desktop window opened while Windows setup is running shows that setup's result once setup ends, and never acts on a result it learned that way. While a later setup runs, the window says the update is in progress.
+- 2eb83f3: Cotal now flushes its private records, such as sign-in and update state files, to disk when it saves them, so a power cut right after a save is less likely to leave one empty or missing.
+- b257cf6: A foreground `cotal up --user-auth` starts its auth service again when that service stops by itself. A later `cotal up` starts it again when it finds the service ended by itself beside a running broker and delivery. The foreground up waits longer between tries and makes up to 5 tries in 10 minutes, and only while the broker and delivery are running and no stop is pending. If the service stops again after the 5th try, the foreground up says so, exits 5, and makes no further try for 10 minutes. A stop you request is never undone.
+- 59d7787: After an update, a hosted Manager that has no agents and is running a workflow moves to the installed version, when the Manager that is running is from the version that carries this change or a later one. New steps are held while it moves, a step that is already running finishes first, and the workflow carries on from its last recorded step.
+- 86f12d9: An app that accepts pending results can ask its own installation to bring an older background service to the app’s version. This request does not select a space. The result names the reason if the switch is pending or another installation owns the service.
+- 468a21c: In a source checkout, `cotal update` cuts a local legacy Manager over at a turn boundary under a bounded hold, keeps its seats and resumes them on the replacement Manager, and leaves the Manager on its current version with every hold lifted when the cap is reached.
+- 6611555: A local sign-out of a space whose hosted Manager record names no instance reports that the registration may stay at the space authority.
+- fc88dbe: An interrupted update's recovery takes the connector seed lock and the extension writer before it rewrites the update record, so the record is left alone while a process of the failed update is writing connectors. A command that arrives while the recovery is running completes after the recovery.
+- 6611555: Removing a space whose hosted Manager record names no instance asks the space to remove the registration of the instance the Manager identity file names, or, when that file is absent, the instance the background service holds for that Manager. The removal completes when the space reports the registration removed or already absent.
+- bb13bb7: A preserved resume refuses a retained agent that has no recorded identity, and a resume document whose agent inventory cannot be read, before it restores or claims anything.
+- 1632d62: The desktop app keeps an agent and its controls visible when it returns on the next refresh. The running count excludes exited agents and duplicates, and keyboard focus moves to the heading when a control disappears.
+- 505f3cb: In a source checkout, `cotal update` reads a built-in connector as current when its installed files match the files npm selects for packing from the connector's source folder, and reinstalls it otherwise. If npm cannot be run there, it reinstalls. The check of a published install does not change.
+- f1a1d65: In a source checkout, the offline repair of `cotal update --self` and the same-generation automatic connector reconcile read a built-in connector as current when its installed files match the files npm selects for packing from the connector's source folder, and do not reinstall it. The check of a published install does not change.
+- 7ad4db5: The desktop app's Restart and Stop confirmations say that work in progress can be interrupted and that some agents may lose their conversation history.
+- 7ad4db5: The Stop and Restart confirmations open with their question and buttons in view, and a list taller than the window keeps its question at the top.
+- c815282: In the desktop app's Settings, cancelling a restart or remove question keeps the list of agents the question showed when an earlier read of the background service answers around it. The service status and held agents from that read are kept, and a read that says the service cannot be managed is shown as it is.
+- 9b610e6: Cancelling the desktop app's Remove background service question returns focus to the Remove button.
+- aa6aa8f: The desktop app's Remove background service confirmation opens with its question and buttons in view, also when a changed list asks again.
+- 02e3afe: After Remove, the desktop app's Settings says only that the background service is removed.
+- 265bca6: In the desktop app's Settings, after a restart succeeds, the background service shows Checking the background service… and offers no new Restart, Remove or Stop until a read made after the restart answers, and an answer to an older read is not shown.
+- da2bc90: Desktop Settings now says the latest version is unknown when the updater has no check time. A completed check still shows the result and time.
+- f7ea066: After sign-in, Desktop reports an agent app as ready for the background service only when the service confirms it can use that app. If confirmation is pending, Desktop says so and points to Check again when available.
+- 84257aa: A stopped background service reports how many agents a custodian holds for it, and Remove asks before it removes a service that holds any.
+  
+  The count comes from a bounded, read-only look at the custody store, and it reads unknown, never a lower number, when anything cannot be read or the count passes 120.
+- 470ab2c: The machine daemon sends no workflow gate request to a hosted Manager on 0.206.0, which does not know that request, and does not mark such a Manager as stopping for it.
+- 842f78d: A `cotal up` that continues an interrupted resume or restore refuses a resume document whose agent inventory cannot be used, before it starts anything.
+- 4c57363: Recovering an interrupted update no longer waits on another update that holds npm's global update lock while it holds the update closure lock. Recovery now takes the global lock first and the closure lock second, the same order every other update uses, so two updates can no longer wait on each other until a timeout.
+- 06cefc6: On Windows, a setup that starts while another setup is running leaves that setup's result and message alone and reports its own reason. A setup that could not create its lock says "Cotal couldn't start setup. No files were replaced."
+- Updated dependencies [85792b6]
+- Updated dependencies [a2bd344]
+- Updated dependencies [ed93c35]
+- Updated dependencies [f13a693]
+- Updated dependencies [3ebb9b0]
+- Updated dependencies [54b1997]
+- Updated dependencies [5cd8aaf]
+- Updated dependencies [468a21c]
+- Updated dependencies [bdb42dd]
+- Updated dependencies [34053f8]
+- Updated dependencies [bcab779]
+- Updated dependencies [8f40ec2]
+- Updated dependencies [4d562ac]
+- Updated dependencies [7203267]
+- Updated dependencies [3aecfad]
+- Updated dependencies [ed93c35]
+- Updated dependencies [2eb83f3]
+- Updated dependencies [1f4d102]
+- Updated dependencies [1f4d102]
+- Updated dependencies [1f4d102]
+- Updated dependencies [ba24fcd]
+- Updated dependencies [2e29a61]
+- Updated dependencies [d3239b7]
+- Updated dependencies [f09ab1c]
+- Updated dependencies [468a21c]
+- Updated dependencies [e1332fa]
+- Updated dependencies [4545803]
+- Updated dependencies [3c54541]
+- Updated dependencies [3c54541]
+- Updated dependencies [0fd8187]
+- Updated dependencies [c41bdc4]
+- Updated dependencies [d4176af]
+- Updated dependencies [286727a]
+- Updated dependencies [3c54541]
+- Updated dependencies [2f0ad18]
+- Updated dependencies [fc88dbe]
+- Updated dependencies [dd97371]
+- Updated dependencies [462f37c]
+- Updated dependencies [13b2d8f]
+- Updated dependencies [bb13bb7]
+- Updated dependencies [6c22fe6]
+- Updated dependencies [abfc6d7]
+- Updated dependencies [abfc6d7]
+- Updated dependencies [505f3cb]
+- Updated dependencies [f1a1d65]
+- Updated dependencies [b8b8fe5]
+- Updated dependencies [bd30212]
+- Updated dependencies [97c112d]
+- Updated dependencies [84257aa]
+- Updated dependencies [842f78d]
+- Updated dependencies [4c57363]
+  - @cotal-ai/auth@0.207.0
+  - @cotal-ai/manager@0.207.0
+  - @cotal-ai/runtime@0.207.0
+  - @cotal-ai/connector-core@0.207.0
+  - @cotal-ai/core@0.207.0
+  - @cotal-ai/cli@0.207.0
+  - @cotal-ai/workspace@0.207.0
+  - @cotal-ai/seat@0.207.0
+  - @cotal-ai/owner-session@0.207.0
+  - @cotal-ai/delivery@0.207.0
+  - @cotal-ai/registry@0.207.0
+
 ## 0.206.0
 
 ### Minor Changes

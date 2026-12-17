@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -32,6 +32,7 @@ assert.equal(process.platform, "linux", "this smoke requires Linux systemd");
 assert.ok(process.getuid!() > 0, "run the smoke as the user whose service is being tested");
 assert.ok(process.argv.includes("--real-systemd"), "explicitly pass --real-systemd on a systemd test machine");
 const expectRootNode = process.argv.includes("--expect-root-node");
+const testOpenCode = process.argv.includes("--opencode-private");
 if (expectRootNode) assert.equal(statSync(process.execPath).uid, 0, "hosted CI needs a root-owned Node binary");
 const pnpmExecutable = process.env.SMOKE_PNPM_BIN ?? "pnpm";
 
@@ -205,6 +206,74 @@ async function runCell(label: Cell, registry: string) {
         assert.equal(units.length, 1, `${manager} active rolling workers`);
         return Promise.all(units.map(async worker => Number(await systemctl(["show", worker, "--property=MainPID", "--value"]))));
       };
+      if (testOpenCode) {
+        const { startMockProvider } = await import('../../packages/workspace/smoke/live-conformance/mock-provider.js');
+        const { resolveControlTarget } = await import('@cotal-ai/workspace');
+        const { askManager } = await import('@cotal-ai/workspace/control');
+        const { withIdpSessionDir } = await import('@cotal-ai/auth');
+        const cwd = join(root, 'assignment'), workspace = daemonManagerRoot(name, daemonHome);
+        const directories = [cwd];
+        const provider = await startMockProvider(['gpt-6.2-sol']);
+        const model = 'mock/gpt-6.2-sol';
+        const config = join(home, '.config', 'cotal', 'config.json');
+        const binary = realpathSync(join(userInfo().homedir, '.opencode/bin/opencode'));
+        const nativePids = () => readdirSync('/proc').filter(p => {
+          if (!/^\d+$/.test(p)) return false;
+          try { return directories.includes(readlinkSync(`/proc/${p}/cwd`)) && readlinkSync(`/proc/${p}/exe`) === binary; }
+          catch (e) { if (['ENOENT','EACCES','EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) return false; throw e; }
+        });
+        const native = () => nativePids().length;
+        try {
+          assert.match((await exec(binary, ['--version'])).stdout.trim(), /^(opencode )?v?2\.4\.3$/);
+          // The unit has a disposable HOME. Let its normal installer lookup find the guest binary there.
+          const installerBin = join(home, '.opencode', 'bin');
+          mkdirSync(installerBin, { recursive: true, mode: 0o700 });
+          symlinkSync(binary, join(installerBin, 'opencode'));
+          mkdirSync(dirname(config), { recursive: true, mode: 0o700 });
+          const settings = {headless:true, model, directories, mode:'private'};
+          writeFileSync(config, JSON.stringify({connectors:{opencode:{managerHost:{workspace,space:name,settings}}}}), {flag:'wx',mode:0o600});
+          const providerConfig = JSON.stringify({autoupdate:false,model,small_model:model,enabled_providers:['mock'],
+            provider:{mock:{npm:'@ai-sdk/openai-compatible',name:'Mock',options:{baseURL:provider.url,apiKey:'fixture-only'},
+              models:{'gpt-6.2-sol':{name:'Mock',tool_call:true,limit:{context:65536,output:2048}}}}}});
+          for (const dir of directories) {
+            mkdirSync(dir, { mode: 0o700 });
+            writeFileSync(join(dir,'opencode.json'), providerConfig, {flag:'wx'});
+          }
+          const file = join(cwd,'result.mjs');
+          writeFileSync(file, 'export const total = 0;\n', {flag:'wx'});
+          const hosted = await start();
+          const instanceId = hosted.instanceId;
+          assert.ok(instanceId && hosted.pid);
+          assert.equal(hosted.managerVersion, versions[0]);
+          console.log('PASS installed service and pinned Manager unit active');
+          const target = await withIdpSessionDir(daemonHome, () => resolveControlTarget({space:name},'control-caller-privileged',instanceId,{onRefusal:'throw',readOnly:true}));
+          const call = (op:string, args?:Record<string,unknown>) => askManager({versionSkew:s=>s,roster:async()=>[]},name,target.server,op,args,target.auth,'owner',60_000,{instanceId});
+          const patchText = '*** Begin Patch\n*** Update File: result.mjs\n@@\n-export const total = 0;\n+export const total = 221;\n*** End Patch';
+          const launched = await call('start',{name:'alpha',agent:'opencode',cwd,model,events:false,
+            persona:{prompt:'Disposable module task.',subscribe:[],allowSubscribe:[],allowPublish:[],capabilities:[]},
+            prompt:`module-check\nTOOL:patch:${JSON.stringify({patchText})}\n`});
+          if (!launched.ok) console.log('SPAWN refused',['model','permission','scope','unavailable','connector','binary','directory','persona','role','incompatible','not found','trusted','denied'].filter(s=>launched.error?.toLowerCase().includes(s)).join(','));
+          assert.ok(launched.ok, 'worker launch refused');
+          for (let i=0;i<240 && readFileSync(file,'utf8')!=='export const total = 221;\n';i++) await delay(125);
+          assert.equal(readFileSync(file,'utf8'),'export const total = 221;\n');
+          assert.equal(provider.requests().filter(r=>!r.toolResult && r.last.includes('module-check') && r.tools.includes('patch')).length,1);
+          assert.equal(native(),1);
+          console.log('PASS one native OpenCode 2.4.3 process and one verified module edit');
+          const stopped = await call('stop',{name:'alpha',graceful:true});
+          assert.ok(stopped.ok && (stopped.data as {stopped?:boolean})?.stopped, 'worker stop unconfirmed');
+          // Check native exit before Manager teardown, independently of the stop acknowledgement.
+          const stopDeadline = Date.now() + 30_000;
+          while (native() > 0 && Date.now() < stopDeadline) await delay(125);
+          assert.equal(native(), 0, 'OpenCode remained after the worker stop');
+          assert.ok(existsSync(`/proc/${hosted.pid}`), 'Manager exited before the worker stop check');
+          console.log('PASS native worker stopped');
+        } finally {
+          try {
+            await managerViaDaemon({paths},{op:'managers-stop'});
+          } finally { await provider.close(); }
+        }
+        return;
+      }
       if (scriptsBlocked) {
         const seat = await installFixtureSeat({ root, runtime: npmPackage(prefix), node: process.execPath, env, cwd: root, space: name });
         const hosted = await start();
@@ -235,7 +304,7 @@ async function runCell(label: Cell, registry: string) {
       assert.notEqual(before.manager, after.manager, `${manager} Manager was replaced`);
       assert.notEqual(before.workers[0], after.workers[0], `${manager} worker was replaced`);
       await managerViaDaemon({ paths }, { op: "managers-stop" });
-    }, env.COTAL_HOME, scriptsBlocked ? env.COTAL_HOME : undefined);
+    }, env.COTAL_HOME, scriptsBlocked || testOpenCode ? env.COTAL_HOME : undefined);
   } catch (error) {
     const journal = await exec("/usr/bin/journalctl", ["--user", "--unit", unit, "--lines", "30", "--no-pager", "--output", "cat"], { env: systemEnv, timeout: 5000 })
       .then(result => result.stdout, () => "");
@@ -256,7 +325,7 @@ async function runCell(label: Cell, registry: string) {
         const stages = [...log.matchAll(/manager startup: (requesting remote authority|activating registered instance|binding the service endpoint|reconciling predecessor goals)/g)];
         const last = stages.at(-1)?.[0];
         if (last) console.error(`${manager} Manager last startup stage: ${last}`);
-        for (const diagnostic of ["AUTHORIZATION_VIOLATION", "ERR_MODULE_NOT_FOUND", "permission denied", "ECONNREFUSED", "failed-precondition", "ENOTDIR", "ENOENT", "invalid user-auth", "has no sign-in"]) {
+        for (const diagnostic of ["AUTHORIZATION_VIOLATION", "ERR_MODULE_NOT_FOUND", "permission denied", "ECONNREFUSED", "failed-precondition", "ENOTDIR", "ENOENT", "invalid user-auth", "has no sign-in", "opencode harness needs opencode on PATH", "managerHost requires", "does not provide managerHost"]) {
           if (log.includes(diagnostic)) console.error(`${manager} Manager log: ${diagnostic}`);
         }
       }
@@ -276,7 +345,8 @@ async function runCell(label: Cell, registry: string) {
     if (paths.dir) rmSync(paths.dir, { recursive: true, force: true });
     cleanupConfirmed = true;
   }
-  if (!scriptsBlocked) console.log(superviseOnly ? `PASS ${label}: readiness refusal names the missing scope`
+  if (testOpenCode) console.log('PASS isolated service removed');
+  else if (!scriptsBlocked) console.log(superviseOnly ? `PASS ${label}: readiness refusal names the missing scope`
     : `PASS ${manager} global: systemd active, expected runtime, Manager answering, ${versions.join(" → ")}`);
 }
 
@@ -290,12 +360,12 @@ try {
   process.env.PATH = `${tools}:${baseEnv.PATH}`;
   const packEnv = { ...baseEnv, HOME: join(scratch, "pack-home") };
   mkdirSync(packEnv.HOME, { mode: 0o700 });
-  console.log("Packing both private service builds from this checkout");
-  const packs = await packInstalledServiceBuilds(repo, scratch, packEnv, [...versions]);
+  console.log("Packing private service builds from this checkout");
+  const packs = await packInstalledServiceBuilds(repo, scratch, packEnv, testOpenCode ? [versions[0]] : [...versions]);
   const registry = await installedServiceRegistry(packs);
   try {
     const failures: unknown[] = [];
-    const cells: Cell[] = process.argv.includes("--script-blocked-only") ? ["npm-scripts-blocked"] : ["npm", "pnpm", "pnpm-supervise-only", "npm-scripts-blocked"];
+    const cells: Cell[] = testOpenCode ? ["npm"] : process.argv.includes("--script-blocked-only") ? ["npm-scripts-blocked"] : ["npm", "pnpm", "pnpm-supervise-only", "npm-scripts-blocked"];
     for (const label of cells) {
       try {
         await runCell(label, registry.url);

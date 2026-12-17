@@ -8,6 +8,7 @@ const native = process.env.COTAL_DESKTOP_NATIVE_DIR || fileURLToPath(new URL('..
 const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
+// The connectors share the docs data with the runtime, so the ceilings are back at their 0.206.0 values.
 const CEILINGS = {
   installedFileMB: 220,
   installed4kMB: 235,

@@ -523,6 +523,7 @@ try {
       scanBysrc: async () => [],
       scanStageFamily: async () => [],
       scanSessions: async () => [],
+      scanConnectionRecords: async () => [],
       close: async () => {},
     };
     await rejects("a HAND-ASSEMBLED structural scanner is rejected at registry open (an empty-family enumeration would let a barrier advance over live holders)",

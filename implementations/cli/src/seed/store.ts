@@ -1,9 +1,9 @@
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extensionsDir, isExtensionPathSpec, oneLine, provenance } from "@cotal-ai/workspace";
 import { assertReleasedSeedWriter, seedStoreDir, seedStorePath, shippedSourceDir } from "./paths.js";
-import { sharedPlacements } from "./shared.js";
+import { restoreShared, sharedPlacements } from "./shared.js";
 
 /**
  * The durable seed store: a stable, per-generation copy of each shipped connector payload that
@@ -54,12 +54,7 @@ export function stageSeedPayload(generation: string, name: string, opts: { force
   cpSync(src, staging, { recursive: true, filter: (from) => payloadFilter(src, from) });
   writableDirectories(staging);
   // A published payload's docs data ships once for every connector; put a copy back where it was packed.
-  for (const { rel, source } of shared) {
-    const to = join(staging, ...rel.split("/"));
-    if (existsSync(to)) throw new Error(`the shipped payload for "${name}" holds ${rel} and also ships it shared - reinstall cotal-ai`);
-    mkdirSync(dirname(to), { recursive: true });
-    copyFileSync(source, to);
-  }
+  restoreShared(staging, name, shared);
   renameSync(staging, dest); // atomic within the store: the final path only ever holds a complete payload
   if (opts.quiet) return dest;
   // Announce the write on the provenance channel. This store is operator-global (a sibling of the

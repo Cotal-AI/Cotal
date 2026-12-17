@@ -23,7 +23,6 @@ import {
   controlFromEnv,
   GATEWAY_CONNECTING,
   GATEWAY_LISTENING,
-  NATIVE_GATEWAY_TOOLS,
   serveGatewayStdio,
   DOCS_VERSION,
   registerOnceExit,
@@ -31,7 +30,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { homedir } from "node:os";
 import { dirname, join, parse } from "node:path";
-import { createAppHost } from "./app-host.js";
+import { CODE_GATEWAY_TOOLS, createAppHost } from "./app-host.js";
 import { readCliRecord } from "./cli-record.js";
 import { openWakeFeed } from "./wake-feed.js";
 import { openCommandFeed } from "./command-feed.js";
@@ -126,7 +125,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
     connectContext: !desktop,
     space: !desktop,
     // A signed-in Code conversation asks for its own grant and calls with it; see the host.
-    ...(desktop ? {} : { tools: NATIVE_GATEWAY_TOOLS, selection: true }),
+    ...(desktop ? {} : { tools: CODE_GATEWAY_TOOLS, selection: true }),
     ...(feed
       ? {
           instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${CODE_LISTENING}`,

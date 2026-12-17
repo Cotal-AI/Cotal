@@ -123,7 +123,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   // The seat's command mod runs every listed entry as a `command` (commands.ts). Windows seats run
   // none yet (command-feed.ts).
   ...(process.platform === "win32" ? {} : {
-    commands: { targets: ["command"] as const, list: (o: CommandListOpts) => claudeCommandCatalog(o, launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: o.envAllow })) },
+    commands: { targets: ["command"] as const, list: (o: CommandListOpts) => claudeCommandCatalog(o, launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: o.envAllow, path: o.resolvedPath })) },
   }),
   pluginRoot: PLUGIN_ROOT,
   requires: ["claude"],

@@ -1,4 +1,5 @@
 import type { ComputerAccount } from "./model";
+import { revealInScroller } from "./reveal";
 import { updateScrollThumb } from "./scrollbars";
 
 /** Pure view model for the daemon's local, public agent observations. */
@@ -21,92 +22,126 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
   return { agents, unreadable, starting, available: true };
 }
 export type AgentAction = "agent-stop" | "agent-terminal";
-export function renderAgents(status: Record<string, unknown>, root: HTMLElement, controls?: { pending: ReadonlyMap<string, AgentAction>; act: (agent: LocalAgent, op: AgentAction) => void }): void {
+export type PendingAgentAction = { op: AgentAction; space: string; name: string; end: () => void } | null;
+type Controls = { pending: ReadonlyMap<string, PendingAgentAction>; act: (key: string, agent: LocalAgent, op: AgentAction) => void };
+
+function span(parent: Element, className: string): HTMLElement {
+  const node = document.createElement("span");
+  node.className = className;
+  parent.append(node);
+  return node;
+}
+
+function createRow(key: string, agent: LocalAgent, controls?: Controls): HTMLLIElement {
+  const row = document.createElement("li");
+  row.className = "agent-row";
+  row.dataset.key = key;
+  const name = span(row, "agent-name"), shown = shownAgentName(agent.name);
+  name.textContent = shortFolder(shown, 28);
+  name.title = shown;
+  name.setAttribute("aria-label", shown);
+  span(row, "agent-meta application-chip");
+  const folder = span(row, "agent-folder"), path = span(folder, "agent-path");
+  span(path, "agent-path-head");
+  span(path, "agent-path-tail");
+  span(folder, "agent-space").textContent = `· ${agent.space}`;
+  span(row, "agent-time");
+  if (agent.lifecycleUid && controls) {
+    const actions = span(row, "agent-actions");
+    for (const op of ["agent-stop", "agent-terminal"] as const) {
+      const button = document.createElement("button");
+      button.className = "text-button"; button.type = "button"; button.dataset.op = op;
+      button.textContent = op === "agent-stop" ? "Stop" : "Open in Terminal";
+      button.setAttribute("aria-label", `${button.textContent} ${shown}`);
+      button.addEventListener("click", () => {
+        if (button.isConnected && !button.disabled && !button.closest("[hidden]")) controls.act(key, agent, op);
+      });
+      actions.append(button);
+    }
+  }
+  return row;
+}
+
+function label(node: HTMLElement, text: string, title = text): void {
+  if (node.textContent !== text) node.textContent = text;
+  node.title = title;
+}
+
+function updateRow(row: HTMLElement, agent: LocalAgent, terminal: boolean, pending?: PendingAgentAction): void {
+  const [head, tail] = splitPath(agent.cwd);
+  const folder = row.querySelector<HTMLElement>(".agent-folder")!;
+  label(row.querySelector(".agent-meta")!, agent.model ? `${agent.application} · ${agent.model}` : agent.application);
+  label(folder.querySelector(".agent-path-head")!, head);
+  label(folder.querySelector(".agent-path-tail")!, tail);
+  folder.title = agent.cwd;
+  folder.setAttribute("aria-label", agent.cwd);
+  label(row.querySelector(".agent-time")!, agent.state === "running" ? `Running · ${runningFor(agent.startedAt)}` : "Exited", `Started ${agent.startedAt}`);
+  row.title = `${shownAgentName(agent.name)} · ${agent.application}${agent.model ? ` · Model: ${agent.model}` : ""}`;
+  row.setAttribute("aria-label", `${row.title} · ${agent.cwd} · ${agent.space}`);
+  if (agent.lifecycleUid) row.setAttribute("aria-busy", String(pending !== undefined));
+  for (const button of row.querySelectorAll("button")) {
+    button.hidden = pending?.op !== button.dataset.op && (agent.state !== "running" || button.dataset.op === "agent-terminal" && !terminal);
+    button.disabled = pending !== undefined;
+  }
+}
+
+export function renderAgents(status: Record<string, unknown>, root: HTMLElement, controls?: Controls): void {
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
   const removing = new Set((account?.accounts ?? (account ? [account] : [])).filter(item => item.mode === "account").flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
   const inventory = agentInventory({ ...status, agents: Array.isArray(status.agents) ? status.agents.filter(row => !removing.has(row?.space)) : status.agents });
+  const rows = new Map<string, LocalAgent>();
+  for (const agent of inventory.agents) rows.set(JSON.stringify([agent.space, agent.name, agent.lifecycleUid ?? agent.startedAt]), agent);
+  const running = [...rows].filter(([, agent]) => agent.state === "running");
+  const exited = [...rows].filter(([, agent]) => agent.state === "exited");
   root.dataset.available = String(inventory.available);
-  root.closest(".connection-card")?.classList.toggle("has-running-agents", inventory.agents.length > 0);
-  const heading = root.querySelector("#agents-heading")!;
+  const heading = root.querySelector<HTMLElement>("#agents-heading")!;
   let count = heading.querySelector<HTMLElement>(".agent-count");
-  if (!count) { count = document.createElement("span"); count.className = "agent-count"; heading.replaceChildren(document.createTextNode("Running on this computer "), count); }
+  if (!count) { count = document.createElement("span"); count.className = "agent-count"; heading.append(" ", count); }
   const unanswered = inventory.unreadable.filter(space => !inventory.starting.includes(space));
   // A total is never claimed while a space is unknown: agents started before its host stopped may still be running.
-  count.textContent = unanswered.length || !inventory.available ? "(could not read)" : inventory.starting.length ? `(${inventory.agents.length || "none"} so far)` : `(${inventory.agents.length})`;
+  count.textContent = unanswered.length || !inventory.available ? "(could not read)" : inventory.starting.length ? `(${running.length || "none"} so far)` : `(${running.length})`;
   const list = root.querySelector<HTMLElement>("#agent-list")!;
-  list.classList.toggle("agent-list-with-controls", !!controls && (controls.pending.size > 0 || inventory.agents.some(agent => agent.lifecycleUid)));
-  const empty = root.querySelector<HTMLElement>("#agents-empty")!;
   const warning = root.querySelector<HTMLElement>("#agents-unavailable")!;
-  empty.hidden = inventory.agents.length > 0 || inventory.unreadable.length > 0 || !inventory.available;
   warning.hidden = inventory.available && !inventory.unreadable.length;
-  warning.textContent = inventory.available ? [unanswered.length ? `Could not read agents in ${unanswered.join(", ")}.` : "", ...inventory.starting.map(space => `Agents in ${space} show here once it has started.`)].filter(Boolean).join(" ") : "Agent inventory is unavailable. Update the background service to read it.";
-  const keys = new Set<string>();
-  if (inventory.agents.length > 6) list.tabIndex = 0;
-  else list.removeAttribute("tabindex");
-  for (const agent of inventory.agents) {
-    const key = JSON.stringify([agent.space, agent.name, agent.lifecycleUid ?? agent.startedAt]);
-    keys.add(key);
-    let row = Array.from(list.children).find(node => (node as HTMLElement).dataset.key === key) as HTMLElement | undefined;
-    if (!row) {
-      row = document.createElement("li"); row.className = "agent-row"; row.dataset.key = key;
-      for (const name of ["agent-name", "agent-meta application-chip", "agent-folder", "agent-time"]) {
-        const span = document.createElement("span"); span.className = name; row.append(span);
-        if (name === "agent-folder") {
-          const path = document.createElement("span"); path.className = "agent-path";
-          for (const part of ["agent-path-head", "agent-path-tail"]) { const piece = document.createElement("span"); piece.className = part; path.append(piece); }
-          const space = document.createElement("span"); space.className = "agent-space"; span.append(path, space);
-        }
-      }
-      if (agent.lifecycleUid && controls) {
-        const actions = document.createElement("div"); actions.className = "agent-actions";
-        for (const op of ["agent-stop", "agent-terminal"] as const) {
-          const button = document.createElement("button"); button.className = "text-button"; button.type = "button"; button.dataset.op = op;
-          button.addEventListener("click", () => controls.act(agent, op)); actions.append(button);
-        }
-        row.append(actions);
-      }
-      list.append(row);
-    }
-    const shown = shownAgentName(agent.name);
-    const folder = row.children[2] as HTMLElement;
-    const [head, tail] = splitPath(agent.cwd);
-    const [headEl, tailEl] = Array.from(folder.children[0]!.children) as HTMLElement[];
-    const values = new Map<Element, string>([
-      [row.children[0]!, shortFolder(shown, 28)],
-      [row.children[1]!, agent.model ? `${agent.application} · ${agent.model}` : agent.application],
-      [headEl!, head],
-      [tailEl!, tail],
-      [folder.children[1]!, `· ${agent.space}`],
-      [row.children[3]!, agent.state === "running" ? `Running · ${runningFor(agent.startedAt)}` : "Exited"],
-    ]);
-    for (const [el, value] of values) if (el.textContent !== value) el.textContent = value;
+  warning.textContent = inventory.available ? [unanswered.length ? `Could not read agents in ${unanswered.join(", ")}.` : "", ...inventory.starting.map(space => `Agents in ${space} show here once it has started.`)].filter(Boolean).join(" ") : "Agent list unavailable.";
+
+  const focused = list.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+  const box = focused?.getBoundingClientRect();
+  const inView = box && box.height > 0 && box.top >= 0 && box.bottom <= document.documentElement.clientHeight;
+  const previous = new Map(Array.from(list.children as HTMLCollectionOf<HTMLElement>, row => [row.dataset.key!, row]));
+  // Retire missing rows before positioning survivors so removing a neighbour doesn't move the focused node.
+  for (const [key, row] of previous) {
+    if (rows.has(key)) continue;
     const pending = controls?.pending.get(key);
-    for (const button of row.querySelectorAll<HTMLButtonElement>(".agent-actions button")) {
-      const terminal = button.dataset.op === "agent-terminal";
-      button.hidden = pending !== button.dataset.op && (agent.state !== "running" || terminal && status.agentTerminal !== true);
-      button.disabled = pending !== undefined;
-      button.textContent = terminal ? "Open in Terminal" : "Stop";
-      button.setAttribute("aria-label", `${button.textContent} ${shown}`);
+    if (pending && warning.hidden) {
+      const { space, name } = pending;
+      if (!removing.has(space) && !inventory.agents.some(a => a.space === space && a.name === name)) {
+        row.querySelector(".agent-time")!.textContent = pending.op === "agent-stop" ? "Stopping…" : "Opening…";
+        continue;
+      }
     }
-    if (agent.lifecycleUid) row.setAttribute("aria-busy", String(pending !== undefined));
-    (row.children[0] as HTMLElement).title = shown;
-    row.children[0]!.setAttribute("aria-label", shown);
-    row.title = `${shown} · ${agent.application}${agent.model ? ` · Model: ${agent.model}` : ""}`;
-    row.setAttribute("aria-label", `${row.title} · ${agent.cwd} · ${agent.space}`);
-    (row.children[1] as HTMLElement).title = values.get(row.children[1]!)!;
-    headEl!.title = head; tailEl!.title = tail;
-    folder.title = agent.cwd; folder.setAttribute("aria-label", agent.cwd);
-    (row.children[3] as HTMLElement).title = `Started ${agent.startedAt}`;
+    row.remove();
   }
-  for (const row of Array.from(list.children)) if (!keys.has((row as HTMLElement).dataset.key!)) {
-    if (controls?.pending.has((row as HTMLElement).dataset.key!)) continue;
-    const remove = () => {
-      row.remove();
-      if (controls) updateScrollThumb(list, "agent-list");
-    };
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches || typeof row.animate !== "function") remove();
-    else { const animation = row.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120 }); animation.onfinish = remove; }
+  let index = 0;
+  for (const [key, agent] of [...running, ...exited]) {
+    const row = previous.get(key) ?? createRow(key, agent, controls);
+    updateRow(row, agent, status.agentTerminal === true, controls?.pending.get(key));
+    const current = list.children.item(index);
+    // Moving a focused row detaches its button. Move the rows it overtook instead.
+    if (row.contains(focused)) {
+      while (list.children[index] !== row) list.append(list.children[index]!);
+    } else if (row !== current) list.insertBefore(row, current);
+    index++;
   }
+  if (focused && (!focused.isConnected || focused.hidden)) {
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: !inView });
+  } else if (focused && inView) revealInScroller(focused);
+  root.querySelector<HTMLElement>("#agents-empty")!.hidden = !!list.childElementCount || !warning.hidden;
+  list.classList.toggle("agent-list-with-controls", !!list.querySelector("button:not([hidden])"));
+  if (list.childElementCount > 6) list.tabIndex = 0;
+  else list.removeAttribute("tabindex");
+  if (controls && list.childElementCount !== previous.size) updateScrollThumb(list, "agent-list");
 }
 
 /** The name a running-agent row shows. A missing or whitespace-only name is not one. This inventory

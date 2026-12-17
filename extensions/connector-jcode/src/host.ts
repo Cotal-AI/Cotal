@@ -35,6 +35,7 @@ import {
   MeshAgent,
   configFromEnv,
   controlFromEnv,
+  cotalToolSpecs,
   envFlag,
   eventPlaneArmed,
   fmtChannel,
@@ -179,6 +180,7 @@ export async function runJcodeHost(): Promise<void> {
     if (key.startsWith("COTAL_")) delete process.env[key];
   }
 
+  hostState.jcodeHome = jcodeHome;
   // The card reports the captured event-plane decision because COTAL_EVENTS is stripped above.
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
   // Bound once drive exists: a model switch that released the session drives what waited for it.
@@ -574,7 +576,7 @@ export async function runJcodeHost(): Promise<void> {
       clearTimeout(hostState.fallbackTimer);
       hostState.fallbackTimer = undefined;
     }
-    await retireRelay(relayServer, relay);
+    hostState.cotalMcpTools = undefined; await retireRelay(relayServer, relay);
     try {
       closeEventRun();
       await events?.settled();
@@ -1081,6 +1083,7 @@ export async function runJcodeHost(): Promise<void> {
         "jcode connector: the cotal MCP bridge did not become callable during its two mandatory readiness turns — refusing to join a mesh seat without its tool surface",
       );
     }
+    hostState.cotalMcpTools = cotalToolSpecs(config, "jcode").length;
     writeJcodeDiagnostic(
       bootPrompt
         ? `[cotal-jcode] pre-join readiness outcome: orientation proved; joining, then submitting the spawn --prompt\n`
@@ -1143,7 +1146,7 @@ export async function runJcodeHost(): Promise<void> {
     // process exit code instead of racing it to process.exit with a failure report.
     if (hostState.stopping) return;
     startControl?.close();
-    await retireRelay(relayServer, relay);
+    hostState.cotalMcpTools = undefined; await retireRelay(relayServer, relay);
     // The refusal is only safe once the launch it abandons is provably dead: returning non-zero
     // hands the manager a retired seat while an unverified daemon would keep running (#839). The
     // TUI started before readiness goes first, so it cannot start a replacement server.

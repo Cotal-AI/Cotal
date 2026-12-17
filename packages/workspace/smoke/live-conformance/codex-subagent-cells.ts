@@ -5,7 +5,7 @@ const name = "native direct subagents";
 const fail = (reason: string) => cell(23, name, "fail", reason);
 
 export async function codexSubagentProof(peer: SeatProbe, ctx: RunCtx): Promise<CellResult> {
-  const p = await ctx.respawn({ name: "codex-subagent-proof", launchOptions: { features: "{ multi_agent_v2 = true, goals = false }" } });
+  const p = await ctx.respawn({ name: "codex_subagent_proof", launchOptions: { features: "{ multi_agent_v2 = true, goals = false }" } });
   const privateText = token("CODEX-DELEGATION");
   try {
     const first = await nativeRead(p, "tasks");

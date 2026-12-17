@@ -1,17 +1,23 @@
-import type { NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
-import { oneLine, type NativeDispatcher, type NativeReadQuery } from "@cotal-ai/connector-core";
+import type { NativeActionName, NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
+import { NativeRefused, oneLine, type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
-import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
+import { array, byTitle, identity, nativeHeaders, object, page, time } from "./native-rows2.js";
+import { extensions, mcpRowKey, mcpRows, rules } from "./native-views2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
+import { callNativeWrite, mcpOffers, mcpRecords, mcpWrite, openCodeLocation } from "./native-writes2.js";
+import { signInMcp } from "./mcp-sign-in2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
+import type { CredentialCustodyRefusal } from "./credential-eligibility.js";
 
 interface Deps {
   api: OpenCodeApi;
   version?: string;
   signal: AbortSignal;
   profileOwned: boolean;
+  credentialCustody?: boolean;
+  credentialRefusal?: CredentialCustodyRefusal;
   /** Stable row identity for the same launch across a host plugin reload. */
   header?: Header;
   /** Verified default local directory shared by the root session and its native events. */
@@ -44,6 +50,14 @@ const TASK_JOBS = {
 type TaskJobKind = keyof typeof TASK_JOBS;
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const PRIVATE_STORE_REQUIRED = "needs a private credential store, which this placement does not provide";
+const CREDENTIAL_LOCK_REASONS: Record<CredentialCustodyRefusal, string> = {
+  owner: PRIVATE_STORE_REQUIRED,
+  openCode: "needs OpenCode 2.4.3",
+  platform: "isn't available on this platform",
+  node: "needs Node 22.13 or later",
+  provider: "isn't available for this model provider",
+};
 
 function taskJobPath(sessionID: string, kind: TaskJobKind): string {
   return `${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`;
@@ -51,9 +65,11 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = qualifiedOpenCode2Version(deps.version);
+  const credentialsOwned = deps.profileOwned || (version === "2.4.3" && deps.credentialCustody === true);
+  const credentialRefusal = credentialsOwned ? undefined : deps.credentialRefusal;
   const header = deps.header ?? nativeHeaders();
-  const readers = nativeReaders(deps, header);
-  const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
+  const readers = nativeReaders(deps, header, credentialsOwned, credentialRefusal && CREDENTIAL_LOCK_REASONS[credentialRefusal]);
+  const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || credentialsOwned) : []);
   if (version) {
     kinds.add("history");
     kinds.add("checkpoints");
@@ -66,10 +82,33 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   }) : undefined;
   let generation = 0;
   let changed: (() => void) | undefined;
+  const invalidate = () => { generation++; changed?.(); };
+  const writes = new Set<NativeActionName>(stop?.actions);
+  if (version) {
+    writes.add("session-rename");
+    if (credentialsOwned || credentialRefusal) writes.add("mcp-sign-in");
+    for (const action of Object.keys(mcpWrite) as (keyof typeof mcpWrite)[]) writes.add(action);
+  }
   return {
     dispatcher: {
       kinds,
-      ...(stop ? { actions: stop.actions, act: stop.act } : {}),
+      ...(version && { actions: writes, async act(request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult> {
+        if (request.action === "task-stop" && stop) return stop.act(request, settle);
+        if (!writes.has(request.action)) throw new NativeRefused("OpenCode does not serve this action.", "unimplemented");
+        if (request.action === "mcp-sign-in" && !credentialsOwned) throw new NativeRefused("OpenCode MCP sign-in is locked.");
+        try {
+          const result = await actOnRoot(deps, header, request, credentialsOwned, (outcome) => { invalidate(); settle(outcome); });
+          if (result) return result;
+        } catch (error) {
+          if (error instanceof NativeRefused) throw error;
+          invalidate();
+          throw error;
+        }
+        invalidate();
+        // The native lane can settle this key even when the acknowledgement arrives late.
+        settle({ status: "applied" });
+        return { status: "applied" };
+      } }),
       unsupported: () => version ? undefined : unqualifiedOpenCode2(deps.version),
       watchNative: (watch) => { changed = watch; },
       async read(query) {
@@ -113,19 +152,25 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
           (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session))));
       const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
         ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
-      if (sessionChanged || viewChanged || jobChanged) {
-        generation++;
-        changed?.();
-      }
+      const credentialChanged = deps.credentialCustody === true && (ev.type === "credential.updated" || ev.type === "credential.switched");
+      if (sessionChanged || viewChanged || jobChanged || credentialChanged) invalidate();
     },
   };
 }
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header, credentialsOwned: boolean, credentialRefusal: string | undefined): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
-    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
+    mcp: async (get) => {
+      const directory = deps.localDirectory?.();
+      const value = await get(directory ? openCodeLocation(ROUTES.mcp[0], directory) : ROUTES.mcp[0]);
+      const location = object(value).location;
+      const local = location && typeof location === "object" && !Array.isArray(location) ? object(location) : undefined;
+      const writable = directory !== undefined && local?.directory === directory && local.workspaceID === undefined &&
+        directory === deps.localDirectory?.() && deps.session() !== undefined;
+      return mcpRows(header, value, writable, credentialsOwned, credentialRefusal);
+    },
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
       return extensions(header, plugins, skills);
@@ -171,60 +216,6 @@ function jobRecords(header: Header, sessionID: string, kind: TaskJobKind, value:
   }).sort((a, b) => byTitle(a.row, b.row));
 }
 
-const PLAIN_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
-
-function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
-  return array(object(value).data).map((value): NativeRows["mcp"] => {
-    const entry = object(value);
-    const name = identity(entry.name);
-    const row = header("mcp", name, safeName(name) ?? "MCP server", "profile");
-    const connection = mcpState(object(entry.status).status);
-    const title = entry.title;
-    const description = connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
-    return { ...row, origin: "configured", transport: "other", connection, ...(description && { description }) };
-  }).sort(byTitle);
-}
-
-function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
-  switch (value) {
-    case "connected": case "disabled": case "failed": case "disconnected": return value;
-    case "pending": case "connecting": return "connecting";
-    case "needs_auth": case "needs-auth": return "needs-auth";
-    default: return "unknown";
-  }
-}
-
-const SKILL_ADDRESS_SYNTAX = /[/\\@]|\b[A-Za-z][A-Za-z0-9+.-]*:\S/u;
-
-function extensions(header: Header, plugins: unknown, skills: unknown): NativeRows["extensions"][] {
-  const skillRows = array(object(skills).data).map((value): NativeRows["extensions"] => {
-    const { id, name, path, description } = object(value);
-    const key = identity(id);
-    const title = typeof name === "string" && PLAIN_LABEL.test(name) ? name : safeName(key) ?? "Skill";
-    const summary = typeof description === "string" && !SKILL_ADDRESS_SYNTAX.test(description)
-      ? oneLine(description.replace(/\p{C}+/gu, " "), 240) : "";
-    // Identify bundled skills by their native registration coordinates.
-    const builtin = (key === "opencode" || key === "report" || key === "browser") && path === `skill://${key}/SKILL.md`;
-    return { ...header("extensions", `skill:${key}`, title, builtin ? "managed" : "project"), category: "skill",
-      ...(builtin && { origin: "builtin" }), ...(summary && { description: summary }) };
-  });
-  const runtime = array(object(plugins).data).map((value): NativeRows["extensions"] => {
-    const { id, state, source } = object(value);
-    const origin = object(source);
-    const key = identity(id ?? origin.target ?? origin.path ?? origin.type);
-    const status = object(state).status;
-    if (status !== "active" && status !== "failed") throw new Error("OpenCode returned an invalid plugin state");
-    const version = typeof origin.version === "string" && origin.version.length <= 80 && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(origin.version) ? origin.version : undefined;
-    const scope = origin.type === "builtin" ? "managed" : origin.type === "local" ? "project" : "profile";
-    return {
-      ...header("extensions", `plugin:${key}`, safeName(id) ?? "Plugin", scope), category: "plugin",
-      origin: origin.type === "builtin" ? "builtin" : "installed",
-      ...(status === "active" ? { enabled: true } : { description: "Failed to load" }), ...(version && { version }),
-    };
-  });
-  return [...runtime, ...skillRows].sort(byTitle);
-}
-
 async function sessionRows(header: Header, deps: Deps, get: Get): Promise<NativeRows["sessions"][]> {
   const row = await ownedSession(deps, get, ROUTES.sessions[0]);
   const clock = object(row.time);
@@ -232,6 +223,7 @@ async function sessionRows(header: Header, deps: Deps, get: Get): Promise<Native
   const title = typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
   return [{
     ...sessionHeader(header, identity(row.id), title || undefined), current: true,
+    actions: [{ action: "session-rename", availability: "enabled" }],
     state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",
     ...(updatedAt !== undefined && { updatedAt }),
   }];
@@ -265,23 +257,51 @@ async function ownedSession(deps: Deps, get: Get, route: string) {
   const directory = deps.localDirectory?.();
   if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id) || !directory) throw new Error("OpenCode has not confirmed the seat's session and launch directory");
   const row = object(object(await get(route.replace("{id}", encodeURIComponent(id)))).data);
-  if (row.id !== id || deps.session() !== id || object(row.location).directory !== directory || deps.localDirectory?.() !== directory) {
+  const location = object(row.location);
+  if (row.id !== id || deps.session() !== id || location.directory !== directory || location.workspaceID !== undefined || deps.localDirectory?.() !== directory) {
     throw new Error("OpenCode did not confirm the seat's session at its launch directory");
   }
   return row;
 }
 
-function rules(header: Header, session: Record<string, unknown>): NativeRows["rules"][] {
-  if (session.permissions === undefined) return [];
-  return array(session.permissions).map((raw, index): NativeRows["rules"] => {
-    const rule = object(raw);
-    const action = identity(rule.action);
-    const resource = identity(rule.resource);
-    const effect = rule.effect;
-    if (effect !== "allow" && effect !== "ask" && effect !== "deny") throw new Error("OpenCode returned an invalid permission effect");
-    const subject = safeName(action, 80) ?? "Permission rule";
-    return { ...header("rules", JSON.stringify([session.id, action, resource, effect, index]), subject, "session"), effect, subject, editable: false };
-  }).sort(byTitle);
+async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest, credentialsOwned: boolean, settle: (result: NativeSettlement) => void): Promise<NativeActResult | undefined> {
+  const id = deps.session(), directory = deps.localDirectory?.();
+  if (!id || !directory || deps.signal.aborted) throw new NativeRefused("The session is not ready.");
+  const call = callNativeWrite(deps.api, deps.signal);
+  const path = `/api/session/${encodeURIComponent(id)}`;
+  let write: { path: string; init: RequestInit } | undefined;
+  let oauth: string | undefined;
+  try {
+    await ownedSession(deps, call, ROUTES.sessions[0]);
+    if (request.action === "session-rename") {
+      if (sessionHeader(header, id).id !== request.resourceId) throw new NativeRefused("The session is not listed.", "not-found");
+      const { title } = request.args;
+      if (typeof title !== "string" || !title.trim() || !/^[^\p{C}\u2028\u2029]{1,120}$/u.test(title))
+        throw new NativeRefused("The title must be a non-empty single line.", "bad-request");
+      write = { path, init: { method: "PATCH", body: JSON.stringify({ title }) } };
+    } else {
+      const response = await call(openCodeLocation(ROUTES.mcp[0], directory));
+      const location = object(object(response).location);
+      if (location.directory !== directory || location.workspaceID !== undefined) throw new Error("OpenCode did not confirm the launch location");
+      const records = mcpRecords(response);
+      const target = records.filter(({ name, integration }) => header("mcp", mcpRowKey(name, integration), "MCP server", "profile").id === request.resourceId);
+      if (target.length !== 1) throw new NativeRefused("The selected MCP server is no longer listed.", "not-found");
+      const { name, status, integration } = target[0]!;
+      if (!mcpOffers(status, credentialsOwned && integration !== undefined).some(offer => offer.action === request.action))
+        throw new NativeRefused("The MCP server no longer offers this action.");
+      if (request.action === "mcp-sign-in" && integration) oauth = integration;
+      else write = mcpWrite[request.action as keyof typeof mcpWrite](directory, name);
+    }
+  } catch (error) {
+    if (error instanceof NativeRefused) throw error;
+    throw new NativeRefused("OpenCode could not confirm the selected resource.", "unavailable");
+  }
+  const ownsRoot = () => !deps.signal.aborted && deps.session() === id && deps.localDirectory?.() === directory;
+  if (!ownsRoot()) throw new NativeRefused("The seat no longer owns the selected location.");
+  if (oauth) return signInMcp(deps.api, deps.signal, directory, oauth, ownsRoot, settle);
+  if (!write) throw new NativeRefused("The action is not supported.", "unimplemented");
+  await call(write.path, write.init);
+  return undefined;
 }
 
 function settings(header: Header, value: unknown): NativeRows["settings"][] {

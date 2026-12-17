@@ -10,7 +10,7 @@ import { managerStartupCode } from "./manager-start-failure.js";
 import type { Live } from "./manager.js";
 import type { MoverDeps, QuietPeriod } from "./manager-move.js";
 import { ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
-import { GenerationRefusalError } from "./manager-children.js";
+import { GenerationRefusalError, type HostedGenerationWork } from "./manager-children.js";
 
 const STATUS_READ = 1;
 const MOVE_RETRY_MS = 300_000;
@@ -25,6 +25,8 @@ const PENDING_WORK = ["reservedLaunches", "retirementsPending", "deprovisioningI
 
 const isTransitionCustodyChild = (child: ManagerChild): boolean =>
   child instanceof ManagerUnit && child.version === TRANSITION_CUSTODY_VERSION;
+
+const lacksGateOps = (child: ManagerChild, work: HostedGenerationWork): boolean => isTransitionCustodyChild(child) || work.knowsGate !== true;
 
 type BlockingSleepers = "none" | "waking" | "unreadable";
 type Eligibility =
@@ -112,7 +114,7 @@ async function readCustodiedEligibility(
       }
       const work = await d.generationCall(child, randomUUID(), "inspect");
       if (!work || work.seats !== 0) return { kind: "defer" };
-      if (work.workflowsActive && isTransitionCustodyChild(child)) return { kind: "transition-workflow-active" };
+      if (work.workflowsActive && lacksGateOps(child, work)) return { kind: "transition-workflow-active" };
       if (work.workflowsActive && work.workflowEffectInFlight) return { kind: "workflow-effect-in-flight" };
       return { kind: "ready", uids: [], workflowsActive: work.workflowsActive };
     }
@@ -272,9 +274,9 @@ export function createCustodiedMover(
     }
     if (state.kind === "transition-workflow-active") {
       l.quiet = undefined;
-      if (!reportedTransitionWorkflow.has(child)) {
+      if (child instanceof ManagerUnit && !reportedTransitionWorkflow.has(child)) {
         reportedTransitionWorkflow.add(child);
-        console.log(`machine daemon: hosted Manager for ${space} runs 0.206.0 with an active workflow; no move was started`);
+        console.log(`machine daemon: hosted Manager for ${space} runs ${child.version} with an active workflow; no move was started`);
       }
       return;
     }

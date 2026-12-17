@@ -4,33 +4,20 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
-import type { ComputerSpace, Frame, Request } from "../src/model.ts";
+import { refusalView, serviceSilence, serviceSilenceSurface, spacePresentation, spaceRowRefusal, spaceStateKnown, startOutcome, surfaceState, surfaceInputs, type ComputerSpace, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 type Word = "Working" | "Reconnecting" | "Needs you";
 type Dot = "ok" | "waiting" | "problem";
 interface Surface { word: Word; dot: Dot; title: string; description: string; openRow?: string }
-interface SurfaceInput { rows: ComputerSpace[]; anyConnected: boolean; readySpaces?: ReadonlySet<string>; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signedOut?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; updating?: boolean; diskFull?: boolean; repairNeeded?: boolean }
-interface Button { text: string; action: string; label: string }
-interface ModelApi {
-  surfaceState(input: SurfaceInput): Surface;
-  spaceWord(row: ComputerSpace, ready?: boolean, updating?: boolean): Word | undefined;
-  computerSpaceState(row: ComputerSpace, ready?: boolean, updating?: boolean): string;
-  spaceRowRefusal(row: ComputerSpace): Button;
-  refusalView(code: string): { title: string; description: string; action: string; label: string };
-  spaceStateKnown(observed: string): boolean;
-  rowFix(row: ComputerSpace, ready?: boolean, updating?: boolean): Button | undefined;
-  serviceSilence(error: { code?: string; native?: string; detail?: Record<string, unknown> } | undefined): boolean;
-  serviceSilenceSurface(expired: boolean): Surface & { fix?: { action: string; label: string } };
-}
+type SurfaceInput = Parameters<typeof surfaceState>[0];
 interface HoldApi {
   SILENCE_MS: number;
   observeSilence(memory: object | undefined, silent: boolean, now: number): { expired: boolean; memory: object | undefined };
   HOLD_MS: number;
   holdSurface<T extends { word: Word }>(memory: object | undefined, raw: T, now: number, manual?: boolean): { surface: T; memory: object };
 }
-const model = () => import("../src/model.ts") as unknown as Promise<ModelApi>;
 // A variable path: the typecheck does not resolve it, so it stays green while the module is absent.
 const HOLD_MODULE = "../src/surface-hold.ts";
 const holdModule = () => import(HOLD_MODULE) as Promise<HoldApi>;
@@ -40,8 +27,6 @@ const WORDS: Word[] = ["Working", "Reconnecting", "Needs you"];
 const DOT: Record<Word, Dot> = { Working: "ok", Reconnecting: "waiting", "Needs you": "problem" };
 const INTERNAL = ["Starting", "Updating", "Offline", "Can't connect", "Service stopped", "Repair needed", "Not set up", "Disk full", "Sign in required"];
 const BANNED = /\bbusy\b|waiting to update|will update when idle|cannot update because/i;
-const UPDATE_TITLE = "Cotal is updating";
-const UPDATE_SENTENCE = "Your agents keep running.";
 const OWNER_SENTENCE = "Waiting for the space owner to approve this computer.";
 const SPAWN_SCOPE = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 
@@ -51,8 +36,13 @@ const noneReady = new Set<string>();
 const afterExits = (exitsInARow: number): ComputerSpace => ({ space: "slow", desired: true, observed: "starting", machineService: "approval-pending", lastRefusal: "Manager is not answering", exitsInARow });
 const seen = (observed: string): ComputerSpace => ({ space: "team", desired: true, observed });
 /** One computer reading with the given rows. `ready` names the spaces whose Manager is launch-ready. */
-const reading = (rows: ComputerSpace[], ready: ReadonlySet<string> = noneReady, more: Partial<SurfaceInput> = {}): SurfaceInput =>
-  ({ rows, anyConnected: ready.size > 0, verified: ready.size > 0, accountKnown: true, readySpaces: ready, ...more });
+const reading = (rows: ComputerSpace[], ready: ReadonlySet<string> = noneReady, more: Partial<SurfaceInput> & { updating?: boolean } = {}): SurfaceInput => {
+  const { updating, ...fields } = more;
+  const connected = ready.size > 0;
+  const base = updating ? surfaceInputs({ generation: { state: "preparing" } }, rows, connected, true, false, connected)
+    : { rows, anyConnected: connected, verified: connected, accountKnown: true };
+  return { ...base, readySpaces: ready, ...fields };
+};
 
 test("SurfaceWord has exactly three values, and the tray and its tooltip use only those", () => {
   const declared = /export type SurfaceWord =([^;]+);/.exec(source("../src/model.ts"))?.[1] ?? "";
@@ -82,8 +72,8 @@ const COMPUTER: { name: string; input: SurfaceInput; word: Word; act: boolean }[
   { name: "an agent host that keeps stopping", input: reading([afterExits(3)]), word: "Reconnecting", act: false },
   { name: "waiting for the space owner", input: reading([seen("approval-pending")]), word: "Reconnecting", act: false },
   { name: "an update beside a connected space", input: reading([team], readyTeam, { updating: true }), word: "Working", act: false },
-  { name: "an update while a space is starting", input: reading([seen("starting")], noneReady, { updating: true }), word: "Working", act: false },
-  { name: "an update while a Manager restarts", input: reading([seen("restarting")], noneReady, { updating: true }), word: "Working", act: false },
+  { name: "an update while a space is starting", input: reading([seen("starting")], noneReady, { updating: true }), word: "Reconnecting", act: false },
+  { name: "an update while a Manager restarts", input: reading([seen("restarting")], noneReady, { updating: true }), word: "Reconnecting", act: false },
   { name: "sign-in is required", input: { rows: [], anyConnected: false, signInRequired: true }, word: "Needs you", act: true },
   { name: "the computer was removed", input: { rows: [], anyConnected: false, signInRequired: true, computerRemoved: true }, word: "Needs you", act: true },
   { name: "the person stopped the service", input: { rows: [], anyConnected: false, service: "stopped" }, word: "Needs you", act: true },
@@ -113,7 +103,6 @@ const COMPUTER: { name: string; input: SurfaceInput; word: Word; act: boolean }[
 ];
 
 test("every input the computer word takes today maps to one of the three words and its dot", async () => {
-  const { surfaceState } = await model();
   for (const item of COMPUTER) {
     const state = surfaceState(item.input);
     assert.equal(state.word, item.word, item.name);
@@ -124,18 +113,18 @@ test("every input the computer word takes today maps to one of the three words a
   }
 });
 
-test("an update in progress is Working, with one sentence that says nothing about waiting", async () => {
-  const { surfaceState } = await model();
-  for (const input of [reading([team], readyTeam, { updating: true }), reading([seen("starting")], noneReady, { updating: true }), reading([seen("connecting")], noneReady, { updating: true })]) {
-    const state = surfaceState(input);
-    assert.equal(state.word, "Working");
-    assert.equal(state.title, UPDATE_TITLE);
-    assert.equal(state.description, UPDATE_SENTENCE);
+test("an activation frame cannot change the space's readiness or its actions", async () => {
+  for (const row of [team, seen("starting"), seen("connecting")]) {
+    const ready = row === team;
+    const plain = surfaceState(surfaceInputs({}, [row], ready));
+    const during = surfaceState(surfaceInputs({ generation: { state: "switching" } }, [row], ready));
+    assert.deepEqual(during, plain);
+    assert.equal(during.word, ready ? "Working" : "Reconnecting");
+    assert.doesNotMatch(during.description, /agents keep running/);
   }
 });
 
 test("a request beside a working Manager leaves the computer Working and the same request with no working Manager turns it to Needs you", async () => {
-  const { surfaceState, spaceWord } = await model();
   const requests: ComputerSpace[] = [
     { ...team, lastRefusal: "proposal-expired" },
     { ...team, lastRefusal: "proposal-refused" },
@@ -144,7 +133,7 @@ test("a request beside a working Manager leaves the computer Working and the sam
   ];
   for (const row of requests) {
     const label = JSON.stringify(row);
-    assert.equal(spaceWord(row, true), "Needs you", `${label}: the row asks for the person`);
+    assert.equal(spacePresentation(row, true).word, "Needs you", `${label}: the row asks for the person`);
     assert.equal(surfaceState(reading([row], readyTeam)).word, "Working", `${label}: beside a working Manager`);
     assert.equal(surfaceState(reading([team, { ...row, space: "second" }], new Set(["team", "second"]))).word, "Working", `${label}: a second space with a working Manager`);
     assert.equal(surfaceState(reading([row])).word, "Needs you", `${label}: with no working Manager`);
@@ -153,7 +142,6 @@ test("a request beside a working Manager leaves the computer Working and the sam
 });
 
 test("a computer-wide fix is Needs you whatever the spaces say", async () => {
-  const { surfaceState } = await model();
   for (const more of [{ diskFull: true }, { signInRequired: true }, { signInRequired: true, computerRemoved: true }, { service: "stopped" as const }, { service: "not-set-up" as const }, { repairNeeded: true }]) {
     assert.equal(surfaceState(reading([team], readyTeam, more)).word, "Needs you", JSON.stringify(more));
   }
@@ -192,7 +180,6 @@ const ROW_STATES: RowCase[] = [
 ];
 
 test("every space state the daemon reports has a row word, and the computer takes its word from the rows", async () => {
-  const { spaceWord, surfaceState } = await model();
   const protocol = source("../../bin/daemon/protocol.ts");
   const members = (declaration: RegExp) => [...(declaration.exec(protocol)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map(match => match[1]!);
   const reported = new Set([
@@ -207,7 +194,7 @@ test("every space state the daemon reports has a row word, and the computer take
   for (const item of ROW_STATES) {
     const row = seen(item.observed);
     const label = `${item.observed}${item.ready ? " (ready)" : ""}`;
-    const word = spaceWord(row, item.ready === true);
+    const word = spacePresentation(row, item.ready === true).word;
     assert.equal(word, item.word, `${label}: row word`);
     const ready = item.ready ? readyTeam : noneReady;
     assert.equal(surfaceState(reading([row], ready)).word, item.computer, `${label}: computer word`);
@@ -215,7 +202,6 @@ test("every space state the daemon reports has a row word, and the computer take
 });
 
 test("a row that only Remove can fix leaves the computer Working beside a working space and turns it to Needs you when it is the only kind of row", async () => {
-  const { surfaceState } = await model();
   for (const observed of ["ended", "disconnected", "stopped", "unsupported"]) {
     const gone = { ...seen(observed), space: "gone" };
     assert.equal(surfaceState(reading([team, gone], readyTeam)).word, "Working", `${observed} beside a working space`);
@@ -225,7 +211,6 @@ test("a row that only Remove can fix leaves the computer Working beside a workin
 });
 
 test("when no row is Working or Reconnecting and a row needs the person, the computer needs the person and its one button opens that row", async () => {
-  const { surfaceState, spaceWord } = await model();
   const gone: ComputerSpace = { ...seen("ended"), space: "gone" };
   const refused: ComputerSpace = { ...seen("refused"), space: "refused" };
   const open = (rows: ComputerSpace[], ready: ReadonlySet<string> = noneReady, more: Partial<SurfaceInput> = {}) => {
@@ -246,7 +231,7 @@ test("when no row is Working or Reconnecting and a row needs the person, the com
   const asked = REFUSALS.filter(item => item.word === "Needs you" && item.ready !== true && item.row.desired);
   assert.ok(asked.length >= 15, "the table lists the rows");
   for (const item of asked) {
-    assert.equal(spaceWord(item.row), "Needs you", item.name);
+    assert.equal(spacePresentation(item.row).word, "Needs you", item.name);
     assert.deepEqual(open([item.row]), ["Needs you", item.row.space], item.name);
   }
   for (const state of [open([team], readyTeam), open([]), open([seen("starting")])]) assert.equal(state[1], undefined, "a computer that is not Needs you opens no row");
@@ -286,47 +271,42 @@ const REFUSALS: { name: string; row: ComputerSpace; word: Word; ready?: boolean;
 ];
 
 test("each saved refusal and repair flag has its row word and keeps its one button", async () => {
-  const { spaceWord, spaceRowRefusal } = await model();
   for (const item of REFUSALS) {
-    assert.equal(spaceWord(item.row, item.ready === true), item.word, `${item.name}: row word`);
-    assert.equal(spaceRowRefusal(item.row).label, item.label, `${item.name}: its one button`);
+    assert.equal(spacePresentation(item.row, item.ready === true).word, item.word, `${item.name}: row word`);
+    assert.equal(spaceRowRefusal(item.row)?.label, item.label, `${item.name}: its one button`);
   }
 });
 
 test("a space whose removal is running is Reconnecting and a space taken off this computer has no word", async () => {
-  const { spaceWord } = await model();
-  assert.equal(spaceWord({ ...seen("connected"), desired: false, removal: { state: "running" } }, true), "Reconnecting");
-  assert.equal(spaceWord(seen("removed on this computer")), undefined);
+  assert.equal(spacePresentation({ ...seen("connected"), desired: false, removal: { state: "running" } }, true).word, "Reconnecting");
+  assert.equal(spacePresentation(seen("removed on this computer")).word, undefined);
 });
 
 const DEFERRED = "The installed release takes effect the next time the background service starts.";
 const ROW_UPDATING = "Cotal is updating. This space is connected.";
 
 test("a deferred marker alone never makes a row Working: the Manager serving the space must be confirmed", async () => {
-  const { spaceWord, computerSpaceState } = await model();
   // What the service reports: the attempted start was refused and carries the marker (bin/daemon/manager.ts, refuse and status).
   const refused: ComputerSpace = { ...team, observed: "refused", lastRefusal: DEFERRED, windowsActivationDeferred: true };
   const connectedLooking: ComputerSpace = { ...team, lastRefusal: DEFERRED, windowsActivationDeferred: true };
   for (const [name, row] of [["refused", refused], ["connected-looking", connectedLooking]] as const) {
-    assert.equal(spaceWord(row, false), "Reconnecting", `${name}: the marker alone`);
-    assert.equal(spaceWord(row, false, true), "Reconnecting", `${name}: the marker with an update in progress`);
-    assert.equal(computerSpaceState(row, false), "Cotal is updating this space. It connects again by itself.", `${name}: the owner's sentence`);
-    assert.doesNotMatch(computerSpaceState(row, false), /agents keep running|takes effect|next time|starting|is connected/i, `${name}: it claims nothing about agents, a start or a connection`);
+    assert.equal(spacePresentation(row, false).word, "Reconnecting", `${name}: the marker alone`);
+    assert.equal(surfaceState(reading([row], noneReady, { updating: true })).word, "Reconnecting", `${name}: the marker with an update in progress`);
+    assert.equal(spacePresentation(row, false).text, "Cotal is updating this space. It connects again by itself.", `${name}: the owner's sentence`);
+    assert.doesNotMatch(spacePresentation(row, false).text, /agents keep running|takes effect|next time|starting|is connected/i, `${name}: it claims nothing about agents, a start or a connection`);
   }
 });
 
 test("a deferred row is Working only when the Manager serving the space is confirmed now, and then its row says so with no button", async () => {
-  const { spaceWord, computerSpaceState, rowFix, surfaceState } = await model();
   const row: ComputerSpace = { ...team, windowsActivationDeferred: true };
-  assert.equal(spaceWord(row, true), "Working");
-  assert.equal(computerSpaceState(row, true), ROW_UPDATING);
-  assert.equal(rowFix(row, true), undefined, "no Restart on the row; Settings keeps it");
+  assert.equal(spacePresentation(row, true).word, "Working");
+  assert.equal(spacePresentation(row, true).text, ROW_UPDATING);
+  assert.equal(spacePresentation(row, true).fix, undefined, "no Restart on the row; Settings keeps it");
   assert.equal(surfaceState(reading([row], readyTeam)).word, "Working");
   assert.equal(surfaceState(reading([row], readyTeam)).description, "Your spaces can use the agent applications on this computer.", "the computer sentence is the one the owner set, unchanged here");
 });
 
 test("evidence that is not the serving Manager's own current answer never makes a deferred row Working", async () => {
-  const { spaceWord, surfaceState } = await model();
   const refused: ComputerSpace = { ...team, observed: "refused", lastRefusal: DEFERRED, windowsActivationDeferred: true };
   // Readiness cached from before the update: the space is still listed as ready, the current row is the refused start.
   assert.equal(surfaceState(reading([refused], readyTeam)).word, "Reconnecting", "cached readiness beside a refused row");
@@ -334,54 +314,47 @@ test("evidence that is not the serving Manager's own current answer never makes 
   // Another space's reply: its readiness does not carry over.
   const other: ComputerSpace = { ...team, space: "other" };
   assert.equal(surfaceState(reading([{ ...refused, space: "deferred" }, other], new Set(["other"]))).word, "Reconnecting", "another space's reply");
-  assert.equal(spaceWord({ ...refused, space: "deferred" }, false), "Reconnecting");
+  assert.equal(spacePresentation({ ...refused, space: "deferred" }, false).word, "Reconnecting");
   // The update itself, and the installation's success, are not readiness either.
-  assert.equal(surfaceState(reading([{ ...refused }], noneReady, { updating: false, anyConnected: true, verified: true })).word, "Reconnecting", "an installation that went through, nothing answering");
+  assert.equal(surfaceState(reading([{ ...refused }], noneReady, { anyConnected: true, verified: true })).word, "Reconnecting", "an installation that went through, nothing answering");
 });
 
-test("a space that is only passing through a state while the Manager moves to a new version is Working", async () => {
-  const { spaceWord } = await model();
-  for (const observed of ["starting", "restarting", "connecting"]) assert.equal(spaceWord(seen(observed), false, true), "Working", observed);
-  assert.equal(spaceWord(team, false, true), "Working", "connected, Manager not ready yet");
-  for (const observed of ["offline", "unreachable"]) assert.equal(spaceWord(seen(observed), false, true), "Reconnecting", `${observed} stays Reconnecting`);
-  assert.equal(spaceWord(seen("refused"), false, true), "Needs you");
-  assert.equal(spaceWord({ ...seen("starting"), lastRefusal: "proposal-expired" }, false, true), "Needs you");
+test("a space still starting while the service updates is Reconnecting", async () => {
+  for (const observed of ["starting", "restarting", "connecting"]) assert.equal(spacePresentation(seen(observed), false).word, "Reconnecting", observed);
+  assert.equal(spacePresentation(team, false).word, "Reconnecting", "connected, Manager not ready yet");
+  for (const observed of ["offline", "unreachable"]) assert.equal(spacePresentation(seen(observed), false).word, "Reconnecting", `${observed} stays Reconnecting`);
+  assert.equal(spacePresentation(seen("refused"), false).word, "Needs you");
+  assert.equal(spacePresentation({ ...seen("starting"), lastRefusal: "proposal-expired" }, false).word, "Needs you");
 });
 
 test("a space the service reports as unavailable says it keeps trying, and a lost connection keeps its own sentence", async () => {
-  const { computerSpaceState } = await model();
-  assert.equal(computerSpaceState(seen("unavailable")), "Can't reach this space. Cotal keeps trying by itself.");
-  assert.equal(computerSpaceState(seen("unreachable")), "Can't reach this space", "unchanged");
+  assert.equal(spacePresentation(seen("unavailable")).text, "Can't reach this space. Cotal keeps trying by itself.");
+  assert.equal(spacePresentation(seen("unreachable")).text, "Can't reach this space", "unchanged");
 });
 
 test("a space waiting for its owner says so in one true sentence, and a working space beside that request stays Working", async () => {
-  const { spaceWord, computerSpaceState } = await model();
-  assert.equal(computerSpaceState(seen("approval-pending")), OWNER_SENTENCE);
-  assert.equal(computerSpaceState({ ...seen("starting"), machineService: "approval-pending" }), OWNER_SENTENCE);
+  assert.equal(spacePresentation(seen("approval-pending")).text, OWNER_SENTENCE);
+  assert.equal(spacePresentation({ ...seen("starting"), machineService: "approval-pending" }).text, OWNER_SENTENCE);
   const working: ComputerSpace = { ...team, machineService: "approval-pending" };
-  assert.equal(spaceWord(working, true), "Working");
-  assert.ok(computerSpaceState(working, true).includes(OWNER_SENTENCE));
+  assert.equal(spacePresentation(working, true).word, "Working");
+  assert.equal(spacePresentation(working, true).text, "Connected. Sharing computer status needs owner approval.");
+  assert.equal(spacePresentation(working, false).text, OWNER_SENTENCE);
 });
 
 test("no space row ever claims that the agents kept running", async () => {
-  const { computerSpaceState } = await model();
-  const rows: [ComputerSpace, boolean, boolean][] = [
-    [seen("starting"), false, true], [seen("restarting"), false, true], [seen("connecting"), false, true], [team, false, true], [team, true, true],
-    [{ ...team, windowsActivationDeferred: true }, true, false], [{ ...team, windowsActivationDeferred: true }, false, false], [{ ...team, windowsActivationDeferred: true }, false, true],
-  ];
-  for (const [row, ready, updating] of rows) assert.doesNotMatch(computerSpaceState(row, ready, updating), /agents keep running/i, JSON.stringify([row.observed, ready, updating]));
   const deferred = { ...team, windowsActivationDeferred: true as const };
-  assert.equal(computerSpaceState(deferred, true, true), ROW_UPDATING, "a row while the service updates and its Manager is confirmed");
-  assert.equal(computerSpaceState(deferred, false, true), "Cotal is updating this space. It connects again by itself.", "and when it is not confirmed");
-  assert.equal(computerSpaceState(seen("starting"), false, true), "Cotal is updating this space. It connects again by itself.", "a passing row while the service updates");
-  assert.equal(computerSpaceState(team, false, true), "Cotal is updating this space. It connects again by itself.");
+  for (const row of [seen("starting"), seen("restarting"), seen("connecting"), team, deferred]) {
+    for (const ready of [false, true]) assert.doesNotMatch(spacePresentation(row, ready).text, /agents keep running/i, JSON.stringify([row.observed, ready]));
+  }
+  assert.equal(spacePresentation(deferred, true).text, ROW_UPDATING, "a row while the service updates and its Manager is confirmed");
+  assert.equal(spacePresentation(deferred, false).text, "Cotal is updating this space. It connects again by itself.", "and when it is not confirmed");
+  for (const row of [seen("starting"), team]) assert.equal(spacePresentation(row, false).text, "Starting this space. Cotal keeps trying by itself.");
 });
 
 test("no sentence a person reads is one of the internal words", async () => {
-  const { computerSpaceState } = await model();
   const rows = [...ROW_STATES.map(item => [seen(item.observed), item.ready === true] as const), ...REFUSALS.map(item => [item.row, item.ready === true] as const)];
   for (const [row, ready] of rows) {
-    const sentence = computerSpaceState(row, ready);
+    const sentence = spacePresentation(row, ready).text;
     assert.equal(INTERNAL.includes(sentence), false, `${JSON.stringify(row)} reads "${sentence}"`);
     assert.doesNotMatch(sentence, /registering/i, JSON.stringify(row));
     assert.doesNotMatch(sentence, BANNED, JSON.stringify(row));
@@ -390,7 +363,6 @@ test("no sentence a person reads is one of the internal words", async () => {
 });
 
 test("no sentence on the recovery screen says that an update waits for agents", async () => {
-  const { refusalView } = await model();
   const view = refusalView("VERSION_MISMATCH");
   assert.doesNotMatch(`${view.title} ${view.description}`, /\bwait|\buntil\b|\bidle\b|\bbusy\b|\bbecause\b|\bwill update\b/i);
   assert.deepEqual([view.action, view.label], ["connect", "Restart background service"], "its one button stays");
@@ -406,32 +378,29 @@ test("a service that does not answer is Reconnecting, and its sentence says Cota
 });
 
 test("a Reconnecting row offers no fix button, and the other words keep the one button they have", async () => {
-  const { rowFix, spaceWord, spaceRowRefusal } = await model();
   for (const item of REFUSALS) {
-    const fix = rowFix(item.row, item.ready === true);
+    const fix = spacePresentation(item.row, item.ready === true).fix;
     if (item.word === "Reconnecting") assert.equal(fix, undefined, `${item.name}: Reconnecting shows no button`);
     else assert.equal(fix?.label, item.label, `${item.name}: its one button`);
   }
   for (const observed of ["starting", "restarting", "connecting", "offline", "unreachable", "approval-pending", "stopping"]) {
-    assert.equal(spaceWord(seen(observed)), "Reconnecting", observed);
-    assert.equal(rowFix(seen(observed)), undefined, `${observed}: no button`);
+    assert.equal(spacePresentation(seen(observed)).word, "Reconnecting", observed);
+    assert.equal(spacePresentation(seen(observed)).fix, undefined, `${observed}: no button`);
   }
-  assert.equal(spaceRowRefusal({ ...seen("not-requested"), lastRefusal: "Manager is not answering" }).label, "Check again", "the label table itself is unchanged");
+  assert.equal(spaceRowRefusal({ ...seen("not-requested"), lastRefusal: "Manager is not answering" })?.label, "Check again", "the label table itself is unchanged");
 });
 
 const SPAWN_SENTENCE = "The space owner needs to allow this computer to start agents in this space. Cotal starts it as soon as they do.";
 const SPAWN_ROW: ComputerSpace = { space: "owner", desired: true, observed: "refused", lastRefusal: SPAWN_SCOPE };
 
 test("a space the space owner must allow is Needs you on its row, with Check again and the Manager-start retry", async () => {
-  const { spaceWord, rowFix, spaceRowRefusal, computerSpaceState } = await model();
-  assert.equal(spaceWord(SPAWN_ROW, false), "Needs you");
-  assert.equal(computerSpaceState(SPAWN_ROW, false), SPAWN_SENTENCE);
+  assert.equal(spacePresentation(SPAWN_ROW, false).word, "Needs you");
+  assert.equal(spacePresentation(SPAWN_ROW, false).text, SPAWN_SENTENCE);
   assert.deepEqual(spaceRowRefusal(SPAWN_ROW), { text: SPAWN_SENTENCE, action: "retry-manager", label: "Check again" });
-  assert.deepEqual(rowFix(SPAWN_ROW, false), { text: SPAWN_SENTENCE, action: "retry-manager", label: "Check again" }, "its one button stays, and it is the retry that starts the Manager");
+  assert.deepEqual(spacePresentation(SPAWN_ROW, false).fix, { text: SPAWN_SENTENCE, action: "retry-manager", label: "Check again" }, "its one button stays, and it is the retry that starts the Manager");
 });
 
 test("the computer word for a space the space owner must allow follows the general rule, alone and mixed", async () => {
-  const { surfaceState } = await model();
   const alone = surfaceState(reading([SPAWN_ROW]));
   assert.equal(alone.word, "Needs you", "alone: no row is Working or Reconnecting");
   assert.equal(alone.openRow, "owner", "its button opens that row");
@@ -443,7 +412,6 @@ test("the computer word for a space the space owner must allow follows the gener
 });
 
 test("a Manager start that outlasts its bound needs the person unless its cause is the network", async () => {
-  const { startOutcome } = await model() as unknown as { startOutcome(manager: { state: string; observedAt?: string; connection?: { state: "offline" | "unreachable"; reason: string } }, now: number): { word: Word; fix?: string } };
   const now = Date.parse("2026-12-10T12:00:00Z");
   const startedAgo = (ms: number) => new Date(now - ms).toISOString();
   assert.deepEqual(startOutcome({ state: "starting", observedAt: startedAgo(1_000) }, now), { word: "Reconnecting" }, "inside its bound");
@@ -458,7 +426,6 @@ test("a Manager start that outlasts its bound needs the person unless its cause 
 });
 
 test("a Reconnecting row keeps Remove as its constant action and nothing else, whatever the cause", async () => {
-  const { rowFix, spaceWord } = await model();
   const rows: ComputerSpace[] = [
     seen("starting"), seen("offline"), seen("unreachable"), seen("approval-pending"), afterExits(3),
     { ...seen("not-requested"), lastRefusal: "Manager is not answering" },
@@ -467,8 +434,8 @@ test("a Reconnecting row keeps Remove as its constant action and nothing else, w
     { ...team, lastRefusal: DEFERRED, windowsActivationDeferred: true },
   ];
   for (const row of rows) {
-    assert.equal(spaceWord(row, false), "Reconnecting", JSON.stringify(row));
-    assert.equal(rowFix(row, false), undefined, `${JSON.stringify(row)}: no fix button, so the row shows Remove only`);
+    assert.equal(spacePresentation(row, false).word, "Reconnecting", JSON.stringify(row));
+    assert.equal(spacePresentation(row, false).fix, undefined, `${JSON.stringify(row)}: no fix button, so the row shows Remove only`);
   }
 });
 
@@ -495,7 +462,6 @@ test("the local service's silence counts from its first silent reading, lasts 2 
 });
 
 test("only the local service's own silence counts, and nothing else starts the 2 minutes", async () => {
-  const { serviceSilence } = await model();
   for (const error of [{ code: "NOT_ANSWERING" }, { code: "DAEMON_LOST" }, { code: "NOT_RUNNING", detail: { installed: true } }, { code: "OPERATION_UNKNOWN", native: "NOT_ANSWERING" }]) assert.equal(serviceSilence(error), true, JSON.stringify(error));
   for (const error of [undefined, {}, { code: "NOT_RUNNING", detail: { installed: true, stopped: "by-you" } }, { code: "NOT_RUNNING", detail: { installed: false } }, { code: "NOT_RUNNING" }, { code: "VERSION_MISMATCH" }, { code: "DISK_FULL" }, { code: "OFFLINE" }, { code: "SPACE_UNREACHABLE" }, { code: "CONFLICT" }]) {
     assert.equal(serviceSilence(error), false, JSON.stringify(error));
@@ -503,7 +469,6 @@ test("only the local service's own silence counts, and nothing else starts the 2
 });
 
 test("a silent service is Reconnecting with no button until 2 minutes, then Needs you with Repair", async () => {
-  const { serviceSilenceSurface } = await model();
   const quiet = serviceSilenceSurface(false);
   assert.equal(quiet.word, "Reconnecting");
   assert.equal(quiet.dot, "waiting");
@@ -521,7 +486,6 @@ test("a silent service is Reconnecting with no button until 2 minutes, then Need
 });
 
 test("a service older than the app: the word still follows the spaces' own confirmed readiness", async () => {
-  const { surfaceState } = await model();
   // The app is newer than the running service. surfaceState is told nothing about it: only the spaces decide.
   const older = (rows: ComputerSpace[], ready: ReadonlySet<string>, more: Partial<SurfaceInput> = {}) => surfaceState(reading(rows, ready, more));
   assert.equal(older([team], readyTeam).word, "Working", "spaces Working");
@@ -530,10 +494,10 @@ test("a service older than the app: the word still follows the spaces' own confi
   assert.equal(older([{ ...team, lastRefusal: "The connector could not start." }], noneReady, { anyConnected: true }).word, "Needs you", "a space that needs the person");
   assert.equal(older([team, { ...seen("refused"), space: "second" }], readyTeam).word, "Needs you", "a space with no working Manager of its own that needs the person turns the computer, as without an older service");
   assert.equal(older([team, { ...seen("ended"), space: "second" }], readyTeam).word, "Working", "a space only Remove helps stays on its row beside a working Manager");
-  assert.equal(older([team], readyTeam, { updating: true }).word, "Working");
+  assert.equal(surfaceState(reading([team], readyTeam, { updating: true })).word, "Working");
 });
 
-test("the window: an app newer than the running service says Cotal is updating with no card, only when the spaces are Working", async () => {
+test("the window: an app newer than the running service keeps space readiness without claiming activation", async () => {
   const output = await build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } });
   assert.ok(!Array.isArray(output) && "output" in output);
   const bundle = output.output.find((file) => file.type === "chunk" && file.isEntry);
@@ -579,8 +543,9 @@ test("the window: an app newer than the running service says Cotal is updating w
       assert.equal(doc.getElementById("sidebar-status-word")!.textContent, item.word, item.name);
       assert.equal(doc.getElementById("recovery-panel")!.hidden, true, `${item.name}: the main screen never asks a person to act for an update`);
       if (item.word === "Working") {
-        assert.equal(doc.getElementById("connection-title")!.textContent, "Cotal is updating", item.name);
-        assert.equal(doc.getElementById("connection-description")!.textContent, "Your agents keep running.", item.name);
+        assert.equal(doc.getElementById("connection-title")!.textContent, "This computer is connected", item.name);
+        assert.equal(doc.getElementById("applied-update")!.hidden, true, item.name);
+        assert.doesNotMatch(doc.getElementById("connection-description")!.textContent!, /agents keep running/, item.name);
       } else {
         assert.notEqual(doc.getElementById("connection-title")!.textContent, "Cotal is updating", `${item.name}: the normal rules decide`);
       }
@@ -593,7 +558,6 @@ test("the window: an app newer than the running service says Cotal is updating w
 });
 
 test("unknown or unconfirmed access is never Working", async () => {
-  const { surfaceState, spaceWord, computerSpaceState, spaceStateKnown } = await model();
   assert.equal(spaceStateKnown("a state added later"), false);
   const refusedTeam: ComputerSpace = { ...team, lastRefusal: "The connector could not start." };
   // `confirmed` is what the window passes for the row: its Manager is launch-ready.
@@ -606,10 +570,10 @@ test("unknown or unconfirmed access is never Working", async () => {
     { name: "an unknown state beside a confirmed space", row: seen("a state added later"), confirmed: false, input: reading([{ ...team, space: "good" }, { ...seen("a state added later"), space: "odd" }], new Set(["good"])) },
   ];
   for (const item of cases) {
-    const word = spaceWord(item.row, item.confirmed);
+    const word = spacePresentation(item.row, item.confirmed).word;
     assert.ok(word === undefined || WORDS.includes(word), `${item.name}: the row has one of the three words`);
     assert.notEqual(word, "Working", `${item.name}: row`);
-    assert.notEqual(computerSpaceState(item.row, item.confirmed), "Connected", `${item.name}: sentence`);
+    assert.notEqual(spacePresentation(item.row, item.confirmed).text, "Connected", `${item.name}: sentence`);
     const state = surfaceState(item.input);
     assert.ok(WORDS.includes(state.word), `${item.name}: the computer has one of the three words`);
     assert.notEqual(state.word, "Working", `${item.name}: computer`);
@@ -680,7 +644,6 @@ test("a manual check shows the current state at once, and the state it shows sta
 });
 
 test("an outage longer than 10 minutes stays Reconnecting and never becomes Needs you", async () => {
-  const { surfaceState } = await model();
   for (const observed of ["offline", "unreachable"]) {
     const outage = surfaceState(reading([seen(observed)]));
     assert.equal(outage.word, "Reconnecting", observed);
@@ -701,10 +664,9 @@ test("an outage longer than 10 minutes stays Reconnecting and never becomes Need
 
 test("each space row is held on its own clock", async () => {
   const { holdSurface } = await holdModule();
-  const { spaceWord } = await model();
   const memories = new Map<string, object>();
   const show = (space: string, observed: string, now: number) => {
-    const word = spaceWord(seen(observed), observed === "connected") ?? "Working";
+    const word = spacePresentation(seen(observed), observed === "connected").word ?? "Working";
     const out = holdSurface(memories.get(space), { word, space }, now);
     memories.set(space, out.memory);
     return out.surface.word;

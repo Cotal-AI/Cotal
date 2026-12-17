@@ -4,6 +4,8 @@
 # on PATH first still winning, and deleting the app.
 # The app and every shell run with a throwaway HOME, so the account's own startup files and app
 # settings are never touched. It installs to /Applications/Cotal.app and refuses if that exists.
+# With COTAL_CHECK_SERVICE_MACOS=1, which the native build sets on its hosted runners outside a version tag, it also runs
+# check-service-macos.sh once after the first open, while that app is still installed.
 #
 #   check-command-line-macos.sh [--expect present|absent] <Cotal.dmg> [<update Cotal.app.tar.gz or .dmg>]
 #
@@ -102,6 +104,10 @@ installed() {
   check "the startup files name the app's bin folder once after $1" "$(lines)" "$( [ "$(basename "$shell")" = bash ] && echo 2 || echo 1)"
 }
 installed "opening the app once"
+if [ "${COTAL_CHECK_SERVICE_MACOS:-}" = 1 ]; then
+  echo "== one installation, one service"
+  bash "$(dirname "$0")/check-service-macos.sh" "$app" "$home" "$shell"
+fi
 open_once again
 check "opening the app again adds nothing" "$(lines)" "$( [ "$(basename "$shell")" = bash ] && echo 2 || echo 1)"
 

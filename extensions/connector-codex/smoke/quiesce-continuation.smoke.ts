@@ -24,6 +24,10 @@ const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
 const nativeBin = process.env.SMOKE_NATIVE_CODEX_BIN;
 const bin = nativeBin ?? join(dir, "fake-codex");
 if (!nativeBin) writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
+// A saved placeholder API-key login, the only kind Codex's app-server reads. No cell starts a model turn.
+const operatorHome = join(dir, "placeholder-login");
+mkdirSync(operatorHome, { mode: 0o700 });
+writeFileSync(join(operatorHome, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "test-placeholder" }), { mode: 0o600 });
 const opts = { space: "codexsleep", name: "sleeper", id: "sleeper", lifecycleUid: mintLifecycleUid(), workspaceRoot: dir, servers, events: false } satisfies LaunchOpts;
 const artifacts: string[] = [];
 const log = join(dir, "codex.jsonl");
@@ -66,7 +70,7 @@ function launch(target: LaunchOpts = opts, extra: NodeJS.ProcessEnv = {}, termin
     cwd: dir,
     env: {
       ...spec.env, COTAL_CODEX_BIN: bin, COTAL_CODEX_TUI: "0", COTAL_HOME: join(dir, "mesh-home"),
-      CODEX_HOME: join(dir, "no-operator-auth"), OPENAI_API_KEY: "test-placeholder", OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
+      CODEX_HOME: operatorHome, OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
       FAKE_CODEX_ROLLOUT: "1", FAKE_CODEX_LOG: log, FAKE_CODEX_END_MARK: turnEnd, FAKE_CODEX_SLEEP_TEST: "1",
       ...(terminal ? { TERM: "xterm-256color", COTAL_CODEX_TUI: "1" } : {}), ...extra,
     },

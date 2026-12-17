@@ -27,6 +27,7 @@ type Out = Record<string, unknown> & {
   bad_effort: Attempt; unlisted: Attempt; unreadable: Attempt; both: Attempt; variant_only: Attempt; model_only: Attempt; block: Attempt; no_effort: Attempt;
   overrides_after_both: { model: object; reasoning: object; stored: Record<string, unknown> };
   adapter_answers: { id: string; data: unknown; error: string | null; code: string | null }[];
+  adopted: { switched: unknown; unchanged: boolean; confirmation: string | null; cleared: boolean; reasoning: string };
 };
 
 for (const mode of ["full", "floor"] as const) {
@@ -62,6 +63,10 @@ for (const mode of ["full", "floor"] as const) {
   check(at("the adapter's model request answers the switch's result"), r1?.id === "r1" && isDeepStrictEqual(r1.data, { model: "m-one" }) && r1.error === null, r1);
   check(at("a refusal reaches the sidecar with its code"), r2?.code === "failed-precondition" && /bogus/.test(r2.error ?? ""), r2);
   check(at("without the gateway's runner the request fails with no refusal code"), r3?.code === null && /no runner/.test(r3.error ?? ""), r3);
+  check(at("adopted model and effort affect only the operator chat"),
+    isDeepStrictEqual(out.adopted.switched, { model: "m-one", variant: "low" }) && out.adopted.unchanged, out.adopted);
+  check(at("an expensive model requiring native confirmation never leaves a deferred typed mutation"),
+    out.adopted.confirmation === "failed-precondition" && out.adopted.cleared && out.adopted.reasoning === "low", out.adopted);
 }
 
 finish();

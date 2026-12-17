@@ -48,6 +48,9 @@ def operator_commands(gateway_config: Any, source: Any) -> list[dict]:
         if not (policy.enabled and is_gateway_known_command(name) and not policy.can_run(source.user_id, name))
         and widening_name(name) is None
     ]
+    # Compact is the owner's typed name for Hermes's compress alias. Use the same slash policy.
+    if any(entry["name"] == "compress" for entry in entries) and not any(entry["name"] == "compact" for entry in entries):
+        entries.append({"name": "compact", "target": "command", "description": "Compact the conversation context"})
     for slash, description, disabled in operator_skills(source):
         if not disabled:
             entries.append({"name": slash.lstrip("/"), "target": "skill", "description": description})

@@ -246,6 +246,30 @@ Manager. A read that ends without the target fails the cell as not reached, and 
 is not sent.
 The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
 
+A separate dispatch-only workflow, `0.206.0 transition reading`, runs the same cell from source
+0.206.0 to a dispatched candidate twice: once with a sleeping workflow run on the hosted Manager and
+once without. It takes the commit and the Upgrade matrix run that packed its candidate, and checks
+that the downloaded candidate names that commit. Each run records fixed words: how the update was
+admitted, what the background service did to the Manager as read from its own log lines, the
+Manager version and the workflow and seat state before and after. The control passes when the
+Manager moved and the seat answered once. The workflow run is a measurement of what main does and is
+never graded as an update pass. It is not part of the release matrix.
+
+A second dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
+0.175.3, against a loopback stand-in model, and updates it to the published release by one route
+per job: the update left waiting for the seat, a stop and start of the user service, and an update
+that stops the seat and starts it again. Each job writes one receipt of fixed words and counts: the
+daemon, Manager and connector versions before and after, how many times a message sent during the
+route reached the model, how long the seat could not be reached and what happened to a turn in
+flight. The chat is read two ways. The primary reading is the Manager asking the seat for its
+session, the only source a run on a real machine may use. A 0.175.3 OpenCode seat does not answer
+that question, so the primary reading is `unread` and the run stops there. A cross-check opens the
+stand-in seat's own disposable session store through a second OpenCode server, and the receipt
+states that this reading licenses nothing. Chat and seat ids stay on the runner. The secret
+count runs over every captured output before the job reads it and again before the receipt is
+uploaded. The receipt names the source and connector it read, and licenses nothing for another
+version or connector. It is a measurement and is never graded as an update pass.
+
 Every cell that installs a native daemon collects evidence before updating and again before any
 cleanup, including when the update fails or times out. It retains the service's own log, and on
 Linux the cell-scoped user journal and selected `systemctl --user show` properties. The final

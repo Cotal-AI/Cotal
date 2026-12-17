@@ -661,6 +661,12 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux" && !bounded, spawnGlobal: spawnWithWindowsDeferral,
+    async desktopServiceVersion() {
+      try {
+        const answer = await queryDaemon({ paths: daemonPaths(), timeoutMs: 5_000 });
+        return answer.ok ? answer.result.version : undefined;
+      } catch { return undefined; }
+    },
     finishDeferredActivation(version: string) {
       const entry = logicalExecutionEntry();
       if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);

@@ -18,7 +18,6 @@ export const progressCopy = {
   checkDisk: "Checking free space…",
   openBrowser: "Opening your browser…",
   renameComputer: "Saving the name…",
-  disconnectSpace: (space: string) => `Disconnecting ${space} from this computer…`,
   disconnectAccount: "Disconnecting your spaces from this computer…",
   signOut: "Signing out…",
   signOutLocal: "Signing out on this computer…",
@@ -127,7 +126,7 @@ function render(): void {
 export function beginActionProgress(message: string, anchor?: string): (() => void) & { update: (message: string) => void } {
   const token = Symbol();
   const control = pressed?.matches('[role="tab"]') ? undefined : pressed;
-  const space = control?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
+  const space = control?.closest<HTMLElement>("#connected-spaces [data-space], #review-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
   const pending = { control, message, anchor, space, label: control?.getAttribute("aria-label") ?? undefined, pane: visiblePane()?.id, adopting: true };
   active.set(token, pending);
   window.setTimeout(() => { pending.adopting = false; }, 0);
@@ -140,6 +139,16 @@ export function beginActionProgress(message: string, anchor?: string): (() => vo
     render();
   };
   return Object.assign(end, { update(next: string) { pending.message = next; if (active.has(token)) render(); } });
+}
+
+/** Bound the window's wait without cancelling or retrying the native request. */
+export async function waitForAction<T>(ms: number, failure: string, run: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([run(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(failure)), ms);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
 export async function showActionProgress<T>(message: string, run: () => Promise<T>, anchor?: string): Promise<T> {

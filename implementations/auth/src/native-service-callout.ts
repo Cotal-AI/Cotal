@@ -3,6 +3,7 @@ import {
   parseServiceRegistrationWitness, principalKey, readPluginChannelSpaceState, serveIssuanceGateKv, type ServiceConnectionBinding, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import type { ConnectReader } from "./connect-reader.js";
+import { recordConnection } from "./connection-records.js";
 import { registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { makeNativeIssuanceRecorder } from "./native-issuance.js";
 import { readNativeServiceAccess, readNativeServiceGate, type ServiceAssignmentBinding } from "./native-service-gate.js";
@@ -62,6 +63,7 @@ export function createNativeServiceCalloutAuthority(opts: {
       await readNativeServiceAccess(registry, reader(), current, currentToken, expiresAt);
       assertOpen();
     });
+    await recordConnection(stores.authKv, { space, token, connection: { serverId: connection.serverId, cid: connection.clientId }, exp: minted.exp });
     await record({ userNkey: connection.userNkey, token, connId: inboxNonce, iat: minted.iat, exp: minted.exp,
       service: { credentialId: minted.credentialId, connection } });
     assertOpen();

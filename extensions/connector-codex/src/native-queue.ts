@@ -19,6 +19,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { createInterface } from "node:readline";
+import type { CodexThreadFacts } from "@cotal-ai/connector-core";
 import { findRollout } from "./agui-rollout.js";
 
 const RPC_MS = 15_000;
@@ -27,12 +28,7 @@ const LIST_PAGE = 100;
 const META_BYTES = 256 * 1024;
 
 /** What Codex records about the thread a call came from. */
-export interface CodexThreadFacts {
-  id: string;
-  /** The thread's rollout file, or undefined for a thread Codex does not persist. */
-  path?: string;
-  cwd: string;
-}
+export type { CodexThreadFacts } from "@cotal-ai/connector-core";
 
 interface Queued { id: string; clientUserMessageId: string }
 
@@ -40,6 +36,11 @@ class CodexRpcRefusal extends Error {
   constructor(readonly kind: "method-unavailable" | "internal-error" | "other") {
     super("Codex refused the request");
   }
+}
+
+/** Codex answered with an error: the request changed nothing. */
+export function isCodexRefusal(error: unknown): boolean {
+  return error instanceof Error && error.cause instanceof CodexRpcRefusal;
 }
 
 function hasRpcRefusal(error: unknown, kind: CodexRpcRefusal["kind"]): boolean {
@@ -175,6 +176,12 @@ export class CodexController {
     await this.start();
     try { return (await this.send(method, params)) as Record<string, unknown>; }
     catch (e) { throw new Error(`${(e as Error).message} (${method})`, { cause: e }); }
+  }
+
+  /** One native-control request for a connected conversation (native-connected.ts allows the
+   *  methods). Codex's error answer rejects with a cause {@link isCodexRefusal} recognizes. */
+  native(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.call(method, params);
   }
 
   /** The thread as Codex records it, with its rollout checked to be its own, in this home. */

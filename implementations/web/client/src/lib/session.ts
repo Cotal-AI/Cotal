@@ -24,7 +24,7 @@ import type { StoredMessage } from "../state/types.js";
 import { partsToText } from "./parts.js";
 import type { Status } from "./roster.js";
 import { hhmm } from "./time.js";
-import { toolResultOf } from "./toolResult.js";
+import { runStartedOf, toolResultOf } from "./toolResult.js";
 
 export type TurnSource = "prompt" | "mesh" | "continuation" | "notification";
 export interface SessionFrame { id: string; ts: number; events: unknown[]; live: boolean }
@@ -47,6 +47,8 @@ export interface ToolCall {
   end?: number;
   /** Its marker's isError. */
   failed?: boolean;
+  /** The run it started, from its `cotal.runStarted` reference. */
+  run?: string;
   live: boolean;
   input?: string;
   result?: string;
@@ -355,6 +357,13 @@ function flatten(frames: readonly SessionFrame[]): { flat: Flat[]; marked: boole
               latest.failed = marker.isError === true;
               latest.live = latest.live && live;
             }
+            break;
+          }
+          // A well-formed run reference adds no step either: it names the run its call started.
+          const started = runStartedOf(e);
+          if (started !== undefined) {
+            const latest = calls.get(started.toolCallId);
+            if (latest !== undefined) latest.run = started.runId;
             break;
           }
           flat.push({ item: { kind: "unknown", key, label: `Custom event ${str(e.name) === undefined ? "(unnamed)" : JSON.stringify(e.name)}`, ts: at }, at, live });

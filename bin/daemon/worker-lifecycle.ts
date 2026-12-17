@@ -28,7 +28,7 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
           if (!await verifyOwner()) throw new Error("no verified native launch marker; automatic activation is unavailable");
           if (updates?.updating() && !automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
           await activate(next);
-        }, log, (next, reason) => worker.generationPending(next, reason), true, workflowWait);
+        }, log, (next, reason, meta) => worker.generationPending(next, reason, meta), true, workflowWait);
       },
       async pause() { stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
     });

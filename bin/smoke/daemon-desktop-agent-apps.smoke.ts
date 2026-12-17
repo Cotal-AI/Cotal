@@ -14,12 +14,17 @@ import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
 import { daemonPaths } from "../daemon/endpoint.js";
+import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
+import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
+import { statusReading } from "../daemon/agent-app-status.js";
 import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
+import { userServiceFixture } from "./_user-service-fixture.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
 const shell = basename(userInfo().shell ?? "");
@@ -49,9 +54,9 @@ interface App { name: string; title: string; maker?: string; state: string; vers
 
 function isolated(name: string) {
   const dir = join(root, name);
-  const runtime = process.platform === "linux" ? mkdtempSync("/tmp/cotal-app-rt-") : undefined;
-  if (runtime) runtimes.push(runtime);
   for (const leaf of ["home", "cotal", "config", "rt", "native", "cache", "data", "state"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
+  const runtime = process.platform === "linux" ? userServiceFixture(join(dir, "native"), join(dir, "config")) : undefined;
+  if (runtime) runtimes.push(runtime);
   const env: NodeJS.ProcessEnv = {
     HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: runtime ?? join(dir, "rt"),
     XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
@@ -62,10 +67,6 @@ function isolated(name: string) {
   mkdirSync(env.FAKE_INSTALLERS!, { mode: 0o700 });
   // curl records its arguments and prints the fixture script named after the address's host.
   writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\n[ -f "$FAKE_INSTALLERS/$host" ] || { echo "curl: (6) Could not resolve host: $host" >&2; exit 6; }\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
-  if (process.platform === "linux") {
-    writeFileSync(join(dir, "native", "systemctl"), '#!/bin/sh\ncase "$*" in\n "--user show-environment") printf "HOME=%s\\nXDG_CONFIG_HOME=%s\\n" "$HOME" "$XDG_CONFIG_HOME";;\n "--user show --no-pager --property=LoadState --value cotal-daemon.service") printf "not-found\\n";;\n *) exit 99;;\nesac\n', { mode: 0o700 });
-    mkdirSync(join(env.XDG_CONFIG_HOME!, "systemd", "user"), { recursive: true, mode: 0o700 });
-  }
   // A macOS account already has Library. Keep LaunchAgents absent and probe the real GUI domain.
   if (process.platform === "darwin") mkdirSync(join(dir, "home", "Library"), { mode: 0o700 });
   return { dir, env, home: join(dir, "home") };
@@ -76,7 +77,7 @@ type Isolated = ReturnType<typeof isolated>;
 function installer(target: Isolated, host: string, binary: string, body: string, exit = 0, before = ""): void {
   writeFileSync(join(target.env.FAKE_INSTALLERS!, host), `set -e\necho "Installing ${binary} for $USER"\nprintf 'progress 50%%\\r'\n${before}\nmkdir -p "$HOME/.local/bin"\ncat > "$HOME/.local/bin/${binary}" <<'STUB'\n#!/bin/sh\n${body}\nSTUB\nchmod +x "$HOME/.local/bin/${binary}"\ncase ":$PATH:" in *":$HOME/.local/bin:"*) echo "PATH already holds ~/.local/bin";; *) echo "PATH lacks ~/.local/bin";; esac\necho "Installed ${binary}"\nexit ${exit}\n`, { mode: 0o600 });
 }
-const claudeStub = `case "$1 $2" in\n  "--version ") echo "9.8.7 (Claude Code)";;\n  "auth status") [ -f "$HOME/.signed-in" ];;\n  "auth login") echo "Opening browser to sign in…"; echo "If the browser didn't open, visit:"; echo "https://claude.ai/oauth/authorize?x=eyJsecret"; touch "$HOME/.signed-in";;\n  *) exit 2;;\nesac`;
+const claudeStub = `case "$1 $2" in\n  "--version ") echo "9.8.7 (Claude Code)";;\n  "auth status") if [ -f "$HOME/.signed-in" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai"}'; else echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi;;\n  "auth login") echo "Opening browser to sign in…"; echo "If the browser didn't open, visit:"; echo "https://claude.ai/oauth/authorize?x=eyJsecret"; touch "$HOME/.signed-in";;\n  *) exit 2;;\nesac`;
 
 function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
@@ -364,6 +365,57 @@ async function foreignOwnerCells() {
   check(readFileSync(service.unitPath, "utf8") === service.unit && readFileSync(service.receiptFile, "utf8") === service.receipt, "foreign unit and receipt remain unchanged");
 }
 
+/** What a stand-in `codex login status` ends with, by the name in `.status-shape` under HOME. Each shape writes fixed synthetic bytes
+ *  and ends one way, so a cell names what the reader must make of it. Fixture evidence, never the maker's own output. */
+const STATUS_SHAPES: Record<string, string> = {
+  bare: "printf 'Not logged in' >&2; exit 1",
+  lf: "printf 'Not logged in\\n' >&2; exit 1",
+  crlf: "printf 'Not logged in\\r\\n' >&2; exit 1",
+  split: "printf 'Not logg' >&2; sleep 0.3; printf 'ed in\\n' >&2; exit 1",
+  space: "printf 'Not logged in \\n' >&2; exit 1",
+  extra: "printf 'Not logged in!' >&2; exit 1",
+  second: "printf 'Not logged in\\nx\\n' >&2; exit 1",
+  stdout: "printf 'x'; printf 'Not logged in\\n' >&2; exit 1",
+  wrong: "printf 'Not logged in\\n'; exit 1",
+  signal: "kill -KILL $$",
+  code2: "printf 'Not logged in\\n' >&2; exit 2",
+  cap: "printf 'Not logged in!!!' >&2; exit 1",
+  over: "printf 'Not logged in!!!!' >&2; exit 1",
+  late: "printf 'Not logged in\\r\\n' >&2; sleep 0.3; printf 'zz' >&2; exit 1",
+  across: "printf 'Not logged'; printf ' in\\n' >&2; exit 1",
+  empty: "exit 1",
+  readerr: "printf 'Error checking login status: unreadable\\n' >&2; exit 1",
+  flood: "printf 'Not logged in\\n' >&2; i=0; while [ $i -lt 1024 ]; do printf '%064d' 0 >&2; i=$((i+1)); done; exit 1",
+};
+
+/** A stand-in `codex` whose status command is one of {@link STATUS_SHAPES}, whose login ends at once, and which knows nothing else. */
+const codexStatusScript = `case "$1 $2" in
+  "--version ") echo "codex-cli 0.1.0";;
+  "login ") echo "Starting local login server"; exit 0;;
+  "login status") case "$(cat "$HOME/.status-shape" 2>/dev/null)" in
+${Object.entries(STATUS_SHAPES).map(([name, body]) => `    ${name}) ${body};;`).join("\n")}
+    *) exit 1;;
+  esac;;
+  *) exit 2;;
+esac`;
+
+/** What the Claude stand-in's `auth status` ends with: the three files under HOME that each cell writes. */
+const claudeStatusScript = `case "$1 $2" in
+  "--version ") echo "9.8.7 (Claude Code)";;
+  "auth status")
+    cat "$HOME/.status-out" 2>/dev/null
+    cat "$HOME/.status-err" >&2 2>/dev/null
+    code=$(cat "$HOME/.status-code" 2>/dev/null || echo 1)
+    [ "$code" = signal ] && kill -KILL $$
+    exit "$code";;
+  *) exit 2;;
+esac`;
+/** Synthetic personal fields a status object may carry. No cell reads them and none may appear in anything the bridge says. */
+const PRIVATE_EMAIL = "synthetic.person@example.invalid";
+const PRIVATE_ORG = "Synthetic Organisation Name";
+
+const STATUS_CELLS = 59;
+
 const focused = new Map([
   ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
@@ -443,6 +495,308 @@ async function codexConsoleCells() {
     delay(12_000, undefined, { ref: false }),
   ]);
   check(unconfirmed?.stopFailure?.includes("couldn’t confirm that OpenAI’s installer stopped") && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");
+}
+
+/** The environment a Manager the daemon hosts on Linux is launched with carries none of Claude Code's provider and credential names, so a
+ *  seat it starts has none of them either. The list is the connector's own, imported, and a failure says how many names crossed, never which
+ *  value. A Manager started in a terminal, a LaunchAgent or a Windows task is not read here. */
+async function managerLaunchDropsProviderNames() {
+  const target = isolated("seat-env");
+  const tools = join(target.dir, "seat-env-tools");
+  const where = { unit: "cotal-manager-seatenv-00000000.service", file: join(target.dir, "seat-env-manager", "manager-unit.json"), identity: join(target.dir, "seat-env-manager", "manager.pid"), socket: join(target.dir, "seat-env-manager", "m.sock") };
+  mkdirSync(tools, { mode: 0o700 });
+  mkdirSync(join(target.dir, "seat-env-manager"), { mode: 0o700 });
+  const recorded = join(tools, "systemd-run.argv");
+  // Records its arguments once and fails any second call; it never opens the unit's environment folder and never reaches systemd.
+  writeFileSync(join(tools, "systemd-run"), `#!${process.execPath}\nconst fs = require("node:fs");\nif (fs.existsSync(${JSON.stringify(recorded)})) process.exit(98);\nfs.writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(process.argv.slice(2)));\n`, { mode: 0o700 });
+  const env: NodeJS.ProcessEnv = { HOME: target.home, PATH: tools, XDG_RUNTIME_DIR: target.env.XDG_RUNTIME_DIR };
+  for (const name of CLAUDE_PROVIDER_KEYS) env[name] = "synthetic";
+  const saved = process.env.XDG_RUNTIME_DIR;
+  process.env.XDG_RUNTIME_DIR = target.env.XDG_RUNTIME_DIR;
+  try {
+    await linuxManagerHost.launch(where, { node: process.execPath, args: [], root: target.dir, env }, { v: 1, nonce: "0".repeat(64), version: "test" });
+  } finally { if (saved === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = saved; }
+  const file = join(target.dir, "seat-env-manager", "unit-environment", `${where.unit}.env`);
+  const argv: string[] = existsSync(recorded) ? JSON.parse(readFileSync(recorded, "utf8")) : [];
+  check(argv.includes(`--unit=${where.unit}`) && argv.includes(`--property=EnvironmentFile=${file}`), "the launch called the stand-in once, for this unit, with the environment file the cell reads");
+  check(!argv.some(arg => arg.startsWith("--setenv") || arg.includes("synthetic")), "no environment value or --setenv reached the unit through its arguments");
+  const written = readFileSync(file, "utf8");
+  const names = new Set(written.split("\n").filter(Boolean).map(line => line.slice(0, line.indexOf("="))));
+  const crossed = CLAUDE_PROVIDER_KEYS.filter(name => names.has(name));
+  check(names.has("HOME"), "the Manager's launch environment was written and read, and it carries HOME");
+  check(crossed.length === 0, `${crossed.length} of ${CLAUDE_PROVIDER_KEYS.length} provider names crossed into a hosted Manager's launch environment`);
+}
+
+/** What the reader returns beside its reading for Claude Code: a digest of the account method and the config folder, and only that. Each cell
+ *  runs a stand-in status command at an absolute path and calls the reader directly. The expected digest comes from an input text written
+ *  here, not from the reader's own call, so the input's shape is pinned on its own. Synthetic values only; a failure names a cell, never a value. */
+async function accountDigestCells(cell: (name: string, run: () => Promise<void>) => Promise<void>) {
+  const folder = join(root, "digest-stand-ins");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const command = join(folder, "claude");
+  const out = join(folder, "out"), err = join(folder, "err"), code = join(folder, "code");
+  writeFileSync(command, `#!/bin/sh\ncat ${JSON.stringify(out)}\ncat ${JSON.stringify(err)} >&2\nexit "$(cat ${JSON.stringify(code)})"\n`, { mode: 0o700 });
+  const claude = ["claude", "auth", "status"];
+  const read = async (object: unknown, exit = "0", error = "") => {
+    writeFileSync(out, typeof object === "string" ? object : JSON.stringify(object)); writeFileSync(err, error); writeFileSync(code, exit);
+    return await statusReading(claude, command, sys);
+  };
+  const digest = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  const DIR = "/synthetic/config";
+  const sameKeys = (value: object, keys: string[]) => JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
+  const expected = digest(`["claude-status/1","claude.ai","${DIR}"]`);
+
+  await cell("digest: a signed-in reading returns the digest of the method and the folder, and no other key", async () => {
+    const got = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: DIR });
+    check(got.reading === "in" && sameKeys(got, ["reading", "accountDigest"]) && got.accountDigest === expected, `the return holds ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("digest: it follows the method and the folder, and ignores an email and an organisation", async () => {
+    const base = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: DIR });
+    const again = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: DIR });
+    const method = await read({ loggedIn: true, authMethod: "oauth_token", configDirectory: DIR });
+    const other = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: "/synthetic/other" });
+    const noisy = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: DIR, email: PRIVATE_EMAIL, orgName: PRIVATE_ORG });
+    check(base.accountDigest !== undefined && again.accountDigest === base.accountDigest && noisy.accountDigest === base.accountDigest, "the same inputs, and personal fields beside them, give one digest");
+    check(method.accountDigest === digest(`["claude-status/1","oauth_token","${DIR}"]`) && other.accountDigest === digest(`["claude-status/1","claude.ai","/synthetic/other"]`), "another method or another folder gives its own digest");
+  });
+  await cell("digest: a signed-out reading carries the reading only", async () => {
+    const got = await read({ loggedIn: false, authMethod: "none", configDirectory: DIR }, "1");
+    check(got.reading === "out" && sameKeys(got, ["reading"]), `the return holds ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("digest: no folder gives no digest, and neither does a folder that is not a string", async () => {
+    for (const configDirectory of [undefined, 7, null, { path: DIR }, ["/synthetic"]]) {
+      const got = await read({ loggedIn: true, authMethod: "claude.ai", ...(configDirectory === undefined ? {} : { configDirectory }) });
+      check(got.reading === "in" && sameKeys(got, ["reading"]), `a folder of type ${configDirectory === undefined ? "absent" : typeof configDirectory} gave ${Object.keys(got).join(",")}`);
+    }
+  });
+  await cell("digest: only an absolute folder counts", async () => {
+    for (const [configDirectory, absolute] of [["synthetic/rel", false], ["./rel", false], ["C:", false], ["rel\\dir", false], ["C:\\synthetic", true], ["C:/synthetic", true], ["\\\\host\\share", true], ["/", true]] as const) {
+      const got = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory });
+      check(got.reading === "in" && ("accountDigest" in got) === absolute, `a folder written ${absolute ? "absolute" : "relative"} ${absolute ? "gave no digest" : "gave a digest"}`);
+    }
+  });
+  await cell("digest: the folder's length is bounded at 4096", async () => {
+    const at = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: `/${"a".repeat(4095)}` });
+    const over = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: `/${"a".repeat(4096)}` });
+    const empty = await read({ loggedIn: true, authMethod: "claude.ai", configDirectory: "" });
+    check(at.accountDigest !== undefined && over.accountDigest === undefined && empty.accountDigest === undefined, "4096 characters gives a digest; 4097 and none give none");
+  });
+  await cell("digest: a method outside the six documented gives no digest", async () => {
+    for (const authMethod of ["synthetic-method", "", 7, null]) {
+      const got = await read({ loggedIn: true, authMethod, configDirectory: DIR });
+      check(got.reading === "in" && sameKeys(got, ["reading"]), `a method of type ${typeof authMethod} gave ${Object.keys(got).join(",")}`);
+    }
+  });
+  await cell("digest: signed in with the method none reads signed in and gives no digest", async () => {
+    const got = await read({ loggedIn: true, authMethod: "none", configDirectory: DIR });
+    check(got.reading === "in" && sameKeys(got, ["reading"]), `the return holds ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("digest: an unknown reading never carries a digest", async () => {
+    const full = { loggedIn: true, authMethod: "claude.ai", configDirectory: DIR };
+    const cases: [string, Awaited<ReturnType<typeof read>>][] = [
+      ["exit 1 with loggedIn true", await read(full, "1")],
+      ["exit 0 with loggedIn false", await read({ ...full, loggedIn: false })],
+      ["exit 2", await read(full, "2")],
+      ["more than 8192 bytes", await read(`${JSON.stringify({ ...full, note: "x".repeat(8300) })}\n`)],
+    ];
+    for (const [what, got] of cases) check(got.reading === "unknown" && sameKeys(got, ["reading"]), `${what} gave ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("digest: Codex returns the reading only", async () => {
+    const codex = join(folder, "codex");
+    writeFileSync(codex, `#!/bin/sh\nprintf 'Not logged in\\n' >&2\nexit 1\n`, { mode: 0o700 });
+    const got = await statusReading(["codex", "login", "status"], codex, sys);
+    check(got.reading === "out" && sameKeys(got, ["reading"]), `the return holds ${Object.keys(got).join(",")} and reading ${got.reading}`);
+  });
+  await cell("digest: neither raw value reaches what the reader writes or returns", async () => {
+    const written: string[] = [];
+    const write = (chunk: unknown) => { written.push(String(chunk)); return true; };
+    const [outWrite, errWrite] = [process.stdout.write, process.stderr.write];
+    process.stdout.write = write as typeof process.stdout.write; process.stderr.write = write as typeof process.stderr.write;
+    let got;
+    try { got = await read({ loggedIn: true, authMethod: "oauth_token", configDirectory: "/synthetic/private-folder" }); }
+    finally { process.stdout.write = outWrite; process.stderr.write = errWrite; }
+    const seen = `${written.join("")}${JSON.stringify(got)}`;
+    check(!seen.includes("/synthetic/private-folder") && !seen.includes("oauth_token"), "the reader's output and return hold neither the folder nor the method");
+  });
+  await cell("digest: a service environment that sets the config folder gives the digest for the default folder", async () => {
+    const home = join(folder, "home");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const seatDefault = `${home}/.claude`;
+    writeFileSync(command, `#!/bin/sh\nprintf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s"}\\n' "\${CLAUDE_CONFIG_DIR:-${seatDefault}}"\nexit 0\n`, { mode: 0o700 });
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = "/synthetic/service-folder";
+    let got;
+    try { got = await statusReading(claude, command, sys); } finally { if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = saved; }
+    check(got.accountDigest === digest(`["claude-status/1","claude.ai","${seatDefault}"]`) && got.accountDigest !== digest(`["claude-status/1","claude.ai","/synthetic/service-folder"]`), "the digest is for the seat's default folder, not the service's");
+  });
+}
+
+/** Runs the cells that call the reader directly with an empty config home, so a connector installed on this machine is never read. */
+async function withConfigHome(run: () => Promise<void>) {
+  const saved = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = mkdtempSync(join(root, "config-home-"));
+  try { await run(); } finally { if (saved === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = saved; }
+}
+
+/** The provider names a Claude Code status read must not inherit come from the built data file, which the build writes from the connector's
+ *  own export. The pure reader of that data is the daemon's own.
+ *  A refusal must name no key, path or version: a failure here names a case's label and never a message. */
+async function providerKeyCells(cell: (name: string, run: () => Promise<void>) => Promise<void>) {
+  type KeysFrom = (text: string | undefined, pkg: string, installed: string | undefined) => readonly string[];
+  const keysFrom = async (): Promise<KeysFrom> => keysFromData;
+  const PKG = "@cotal-ai/connector-claude-code";
+  const NAMES = ["SYNTHETIC_KEY_ONE", "SYNTHETIC_KEY_TWO"];
+  const VERSION = "1.2.3";
+  const data = (entry: unknown) => JSON.stringify({ v: 1, connectors: { [PKG]: entry } });
+  const valid = data({ version: VERSION, keys: NAMES });
+  const SECRETS = [...NAMES, VERSION, "9.9.9"];
+  const refusal = (run: () => unknown): "refused" | "leaked" | "returned" => {
+    try { run(); } catch (error) {
+      const said = error instanceof Error ? error.message : String(error);
+      return SECRETS.some(secret => said.includes(secret)) ? "leaked" : "refused";
+    }
+    return "returned";
+  };
+  const same = (got: readonly string[], want: readonly string[]) => got.length === want.length && got.every((name, index) => name === want[index]);
+
+  await cell("provider keys: an installed connector of another version is refused, and the same version or none returns the list", async () => {
+    const read = await keysFrom();
+    check(refusal(() => read(valid, PKG, "9.9.9")) === "refused", "skew-refused: another installed version was not refused cleanly");
+    check(same(read(valid, PKG, VERSION), NAMES) && same(read(valid, PKG, undefined), NAMES), "the list was not returned for the same version and for no installed connector");
+  });
+  await cell("provider keys: missing data is refused", async () => {
+    const read = await keysFrom();
+    check(refusal(() => read(undefined, PKG, undefined)) === "refused", "missing-data: the read was not refused cleanly");
+  });
+  await cell("provider keys: every wrong shape is refused without naming a key, a path or a version", async () => {
+    const read = await keysFrom();
+    const shapes: [string, string][] = [
+      ["not-json", "{ not json"],
+      ["wrong-file-version", JSON.stringify({ v: 2, connectors: { [PKG]: { version: VERSION, keys: NAMES } } })],
+      ["no-connectors", JSON.stringify({ v: 1 })],
+      ["no-entry-for-the-package", JSON.stringify({ v: 1, connectors: {} })],
+      ["entry-version-not-a-string", data({ version: 7, keys: NAMES })],
+      ["keys-not-an-array", data({ version: VERSION, keys: "SYNTHETIC_KEY_ONE" })],
+      ["keys-empty", data({ version: VERSION, keys: [] })],
+      ["a-key-is-empty-text", data({ version: VERSION, keys: [NAMES[0], ""] })],
+      ["a-key-is-a-number", data({ version: VERSION, keys: [NAMES[0], 7] })],
+    ];
+    const notRefused = shapes.filter(([, text]) => refusal(() => read(text, PKG, VERSION)) !== "refused").map(([label]) => label);
+    check(notRefused.length === 0, `wrong shape: ${notRefused.length} of ${shapes.length} not refused: ${notRefused.join(", ")}`);
+  });
+  await cell("provider keys: a Codex status read is not filtered by Claude's list", async () => {
+    const folder = join(root, "provider-key-stand-ins");
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const seen = join(folder, "seen"), codex = join(folder, "codex");
+    writeFileSync(codex, `#!/bin/sh\nprintf '%s' "$CLAUDE_CONFIG_DIR" > ${JSON.stringify(seen)}\nexit 0\n`, { mode: 0o700 });
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = "/synthetic/codex-guard";
+    try { await statusReading(["codex", "login", "status"], codex, sys); } finally { if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = saved; }
+    check(readFileSync(seen, "utf8") === "/synthetic/codex-guard", "the Codex status command did not see the variable the service holds");
+  });
+  await cell("provider keys: the built data holds the connector's own list, in its order", async () => {
+    const file = fileURLToPath(new URL("../dist/daemon/provider-keys.json", import.meta.url));
+    check(existsSync(file), "the provider key data is not built");
+    const listed: unknown = (JSON.parse(readFileSync(file, "utf8")) as { connectors?: Record<string, { keys?: unknown }> }).connectors?.[PKG]?.keys;
+    const keys: readonly unknown[] = Array.isArray(listed) ? listed : [];
+    check(keys.length === CLAUDE_PROVIDER_KEYS.length && keys.every((name, index) => name === CLAUDE_PROVIDER_KEYS[index]), "the built list differs from the connector's own export");
+  });
+}
+
+/** The account status the bridge reads for Codex and for Claude Code: what the maker prints for no login reads signed out, and every near
+ *  miss, a failed read, a signal or another exit code reads unable to check, in the list, after an install and after a sign-in. */
+async function statusCells() {
+  const failed: string[] = [];
+  let ran = 0;
+  const cell = async (name: string, run: () => Promise<void>) => {
+    ran++;
+    try { await run(); console.log(`daemon-desktop-agent-apps: ${name} passed`); }
+    catch (error) {
+      const why = (error instanceof Error ? error.message : String(error)).split("\n")[0];
+      failed.push(`${name}: ${why}`);
+      console.log(`daemon-desktop-agent-apps: ${name} failed: ${why}`);
+    }
+  };
+  const target = isolated("status");
+  writeFileSync(join(target.dir, "native", "codex"), `#!/bin/sh\n${codexStatusScript}\n`, { mode: 0o700 });
+  const shape = (where: Isolated, name: string) => writeFileSync(join(where.home, ".status-shape"), `${name}\n`);
+  const stateOf = (frames: Frame[], name = "codex") => {
+    const result = resultOf(frames);
+    return result.ok === true ? ((result.result?.apps as App[] | undefined)?.find(app => app.name === name) ?? (result.result?.app as App | undefined))?.state : `refused:${result.error?.code}`;
+  };
+  const reads = async (name: string, want: string) => {
+    await cell(`status: ${name} reads ${want}`, async () => {
+      shape(target, name);
+      const state = stateOf(await request(target, { op: "agent-apps" }));
+      check(state === want, `${name}: the row reads ${String(state)}, expected ${want}`);
+    });
+  };
+  for (const name of ["bare", "lf", "crlf", "split"]) await reads(name, "signed-out");
+  for (const name of ["space", "extra", "second", "stdout", "wrong", "signal", "code2", "cap", "over", "late", "across", "empty", "readerr", "flood"]) await reads(name, "auth-unknown");
+  await cell("status: a sign-in's own result reads auth-unknown when the status cannot be read", async () => {
+    shape(target, "readerr");
+    const state = stateOf(await request(target, { op: "agent-app-sign-in", name: "codex" }));
+    check(state === "auth-unknown", `the sign-in's own result reads ${String(state)}, expected auth-unknown`);
+  });
+  await cell("status: an install's own result reads auth-unknown when the status cannot be read", async () => {
+    const fresh = isolated("status-install");
+    installer(fresh, "chatgpt.com", "codex", codexStatusScript);
+    shape(fresh, "readerr");
+    const state = stateOf(await request(fresh, { op: "agent-app-install", name: "codex" }));
+    check(state === "auth-unknown", `the install's own result reads ${String(state)}, expected auth-unknown`);
+  });
+
+  // Claude Code: the maker's command prints one JSON object on stdout and exits 1 when no one is logged in. Each cell writes the three
+  // things the stand-in ends with: its stdout, its stderr and its exit (a number, or `signal`).
+  const claudeTarget = isolated("status-claude");
+  writeFileSync(join(claudeTarget.dir, "native", "claude"), `#!/bin/sh\n${claudeStatusScript}\n`, { mode: 0o700 });
+  const ends = (out: string, err: string, code: string) => {
+    for (const [name, value] of [[".status-out", out], [".status-err", err], [".status-code", code]]) writeFileSync(join(claudeTarget.home, name as string), value as string);
+  };
+  const json = (loggedIn: unknown, authMethod: unknown) => JSON.stringify({ ...(loggedIn === undefined ? {} : { loggedIn }), ...(authMethod === undefined ? {} : { authMethod }) });
+  const padded = (bytes: number) => {
+    const head = `{"loggedIn":false,"authMethod":"none","note":"`, tail = `"}\n`;
+    return head + "x".repeat(bytes - head.length - tail.length) + tail;
+  };
+  const CLAUDE: readonly { name: string; out: string; err?: string; code: string; want: string }[] = [
+    { name: "signed out", out: `${json(false, "none")}\n`, code: "1", want: "signed-out" },
+    { name: "signed out, no final newline", out: json(false, "none"), code: "1", want: "signed-out" },
+    { name: "signed out, exactly at the bound", out: padded(8192), code: "1", want: "signed-out" },
+    { name: "signed out, with fields that are never read", out: `{"loggedIn":false,"authMethod":"none","email":"${PRIVATE_EMAIL}","orgName":"${PRIVATE_ORG}"}\n`, code: "1", want: "signed-out" },
+    { name: "signed in", out: `${json(true, "claude.ai")}\n`, code: "0", want: "signed-in" },
+    { name: "logged out but a method", out: `${json(false, "claude.ai")}\n`, code: "1", want: "auth-unknown" },
+    { name: "logged in but no method", out: `${json(true, "none")}\n`, code: "1", want: "auth-unknown" },
+    { name: "logged in and exit 1", out: `${json(true, "claude.ai")}\n`, code: "1", want: "auth-unknown" },
+    { name: "logged out and exit 0", out: `${json(false, "none")}\n`, code: "0", want: "auth-unknown" },
+    { name: "no loggedIn", out: `${json(undefined, "none")}\n`, code: "1", want: "auth-unknown" },
+    { name: "no authMethod", out: `${json(false, undefined)}\n`, code: "1", want: "auth-unknown" },
+    { name: "loggedIn as text", out: `${json("false", "none")}\n`, code: "1", want: "auth-unknown" },
+    { name: "one byte over the bound", out: padded(8193), code: "1", want: "auth-unknown" },
+    { name: "64 KiB on stdout", out: padded(65536), code: "1", want: "auth-unknown" },
+    { name: "the right object and 64 KiB on stderr", out: `${json(false, "none")}\n`, err: "x".repeat(65536), code: "1", want: "auth-unknown" },
+    { name: "the right object and a line on stderr", out: `${json(false, "none")}\n`, err: "x\n", code: "1", want: "auth-unknown" },
+    { name: "an array", out: `[${json(false, "none")}]\n`, code: "1", want: "auth-unknown" },
+    { name: "two objects", out: `${json(false, "none")}\n${json(false, "none")}\n`, code: "1", want: "auth-unknown" },
+    { name: "text that is not JSON", out: "Not logged in\n", code: "1", want: "auth-unknown" },
+    { name: "exit 1 with nothing", out: "", code: "1", want: "auth-unknown" },
+    { name: "a signal", out: `${json(false, "none")}\n`, code: "signal", want: "auth-unknown" },
+    { name: "exit 2", out: `${json(false, "none")}\n`, code: "2", want: "auth-unknown" },
+  ];
+  for (const shape of CLAUDE) {
+    await cell(`status: Claude Code, ${shape.name}, reads ${shape.want}`, async () => {
+      ends(shape.out, shape.err ?? "", shape.code);
+      const frames = await request(claudeTarget, { op: "agent-apps" });
+      const state = stateOf(frames, "claude");
+      check(state === shape.want, `Claude Code, ${shape.name}: the row reads ${String(state)}, expected ${shape.want}`);
+      const said = JSON.stringify(frames);
+      check(!said.includes(PRIVATE_EMAIL) && !said.includes(PRIVATE_ORG), `Claude Code, ${shape.name}: a field that is never read is not in what the bridge says`);
+    });
+  }
+  await withConfigHome(() => accountDigestCells(cell));
+  await withConfigHome(() => providerKeyCells(cell));
+  console.log(`daemon-desktop-agent-apps: account status cells: ${ran} run, ${ran - failed.length} passed, ${failed.length} failed`);
+  if (ran !== STATUS_CELLS) throw new Error(`only ${ran} of ${STATUS_CELLS} account status cells ran; a partial run is not a pass`);
+  if (failed.length) throw new Error(`${failed.length} account status cells failed`);
 }
 
 async function standardCells() {
@@ -558,7 +912,9 @@ async function standardCells() {
     await checkAgainAfterSeat();
     await startupDuringInstall();
     await bridgeDeathDuringInstall();
+    await managerLaunchDropsProviderNames();
   }
+  await statusCells();
 }
 
 async function routingCells(target: Isolated) {

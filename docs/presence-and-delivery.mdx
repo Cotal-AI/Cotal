@@ -183,6 +183,8 @@ All historical channel messages, including mentions, stay pull-only through `cot
 Disabling replay suppresses automatic backfill while leaving authorized on-demand history reads available.
 The [replay reference](channels-and-permissions.mdx#replay) defines the configuration and limits.
 
+![Replay animation: alice posts to a durable stream while bob reads live; dave goes offline after the first message, keeps his bookmark, and catches up from it when he returns](../assets/replay.webp)
+
 ## Attention [#attention]
 
 Delivery and interruption solve different problems.

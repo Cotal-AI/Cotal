@@ -119,6 +119,10 @@ export class SentList {
     return [...this.gone.map((item) => ({ item, kept: false as const })), ...(this.list?.items ?? []).map((item) => ({ item, kept: true as const }))];
   }
 
+  snapshot(): SentOutput | undefined {
+    return this.list;
+  }
+
   /** The kept row for `id`, if the list on hand has one. */
   row(id: string): WireSentItem | undefined {
     return this.list?.items.find((i) => i.id === id);

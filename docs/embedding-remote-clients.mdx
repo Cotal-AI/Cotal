@@ -392,14 +392,30 @@ cluster document, its closure digest and each distinct schema root.
 ### Owner session reader [#owner-session-reader]
 
 `@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
-cluster revision 12. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+cluster revision 15. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
 takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
-`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
-`setModel`, `options`, `setOption`, `sentDetail` and `usage`:
+`turnNow`, `steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`setModel`, `options`, `setOption`, `sentDetail`, `queueOrder`, `queueMove` and `usage`:
 
 - `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
   serves that read. A reply is discarded if the process changed. Use `setModel` separately to apply
   a choice. Readers of revision 11 keep their existing native controls.
+- `turnNow(id, key)` promotes a queued turn and returns the stop receipt under the same id. The
+  session reads `describe` at the pinned process before sending the id form. A transport that
+  exposes this method carries `describe` as an argument-free call on the wire.
+- `queueOrder()` reads `sent` followed by `queue` from the same process, without a `describe` call.
+  It keeps `state().queue` current on presence changes and reconnects. An order is current only
+  while it agrees with the kept queued items from `sent` at the same sequence. `held` names a launch
+  command that is waiting for the harness. A stale order cannot be edited.
+- `queueMove(id, target)` takes `{ before }` or `{ to: "front" }` or `{ to: "back" }`. The session
+  makes a new key and sends the move once. It records `done`, `refused` or `unknown`. A refusal that
+  states `not-executed` is `refused`, including `internal`. After an unknown outcome the session
+  reads both lists again without resending the move. A receipt cannot change an item's status.
+- The transport validates `queue` and `queue-move` replies with the generated agent validators and
+  passes refusals with their outcome and details. A host that replaces credentials supplies
+  `credentialGeneration()` and `watchCredential()`, and includes the dispatch generation on answers
+  and refusals. The session drops the old order and refreshes under the new credential. A pending
+  move becomes `unknown` and its later answer is ignored.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
@@ -420,6 +436,34 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
   age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
   clock set back never makes an expired key young.
+- The read-back list ends an item with a status and a code and no message. When it ends a turn,
+  command or steer as `refused` or `unknown` before the agent's own state has reached the session,
+  the item shows the generic text, and the session reads the agent's own reason once with the
+  existing `sent-item` command. No new command or field goes on the wire. While that read is out the
+  item has `detail: "pending"`, and the session notifies a subscriber when it starts and when it
+  ends. The read is bounded by the session's read deadline, 30 s unless `openSession` is given
+  another `readDeadlineMs`, and is never repeated, by a later list, a reconnect or a failed read. It
+  ends once, in one of three ways:
+  - `loaded`: the agent answered with the same kind and code, and `state.message` is now the agent's
+    own reason. A later `command-state` that names another kind or code still turns it into
+    `conflict`, once.
+  - `conflict`: the agent named another kind or code, in the read or in a later `command-state`. The
+    item keeps its outcome and its code, and no reason is shown. Its `state.message` is the generic
+    text when the read itself contradicted the item. When the contradiction came after `loaded` it is
+    the agent's own message, which can be precise, and a page must not show it. `conflict` does not
+    change again.
+  - `unavailable`: the read failed, ran past the deadline, or came from a process that is no longer
+    the agent's. The item keeps its generic text, nothing will read again, and a page should say that
+    the reason could not be read, not that it will retry. `unavailable` does not change again.
+
+  An item with no `detail` owes no read and gets none: it is queued or taken, it ended `started` or
+  `cancelled`, or the agent's own `command-state` reached the session first, which is final at once
+  with the agent's message. A page shows `state.message` as the reason only when `detail` is absent
+  on an item that ended through `command-state`, or when it is `loaded`. In `pending`, `conflict` and
+  `unavailable` it shows the outcome and no reason, whatever `state.message` holds. The id, kind,
+  code and outcome of an item never change, so a page raises one notice for it and updates that
+  notice when `detail` moves. A reader built before this field exists never sets it, so on such a
+  reader an absent `detail` on a refused item says nothing about whether the message is the agent's.
 - The session holds its transport's one seat. Frames of another seat are refused and counted, and
   with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
   epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names

@@ -22,7 +22,7 @@ import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDec
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
-import { artifactFetchSpec, artifactsOffered } from "./tool-specs-artifacts.js";
+import { artifactFetchSpec, artifactSendSpec, artifactsOffered } from "./tool-specs-artifacts.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -33,6 +33,11 @@ function shownParticipant(name: string, id: string): string {
   if (name.trim()) return attributionSafe(name);
   const ident = attributionSafe(id);
   return ident.trim() ? ident : "(unnamed)";
+}
+
+function rosterDescription(value: unknown): string {
+  const description = typeof value === "string" ? value.trim() : "";
+  return description ? ` · description: ${presenceText(description)}` : "";
 }
 
 /** nats.js refuses a frame over the broker's `max_payload` before writing any of it. */
@@ -548,7 +553,7 @@ export function cotalToolSpecs(
       name: "cotal_roster",
       title: "Cotal: who's present",
       description:
-        "List the agents currently present in your Cotal space, with their role, status, and current activity. A name that is only whitespace is shown as that participant's id.",
+        "List the agents in your Cotal space with their role, status, current activity and any description they publish. A name that is only whitespace is shown as that participant's id.",
       async run(agent) {
         if (!agent.connected) return ok(`Not connected to the mesh yet (${config.servers}).`);
         // #1229: rendering never refuses, but it must not present a last-known roster as a
@@ -588,7 +593,7 @@ export function cotalToolSpecs(
           const condition = (p.condition ? ` (${presenceText(p.condition.code)}${age.conditionSince === undefined ? "" : ` for ${formatAge(age.conditionSince)}`})` : "") + unchanged + active;
           const progress = p.status === "working" ? `working${condition} · progress unknown` : `${p.status}${condition}`;
           const activity = p.activity ? `: ${presenceText(p.activity)}${age.activitySince === undefined ? "" : ` (set ${formatAge(age.activitySince)} ago)`}` : "";
-          return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}`;
+          return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`;
         });
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
       },
@@ -1101,7 +1106,7 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return [...specs, artifactFetchSpec(env)]
+  return [...specs, artifactFetchSpec(env), artifactSendSpec(env)]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
     .filter((spec) => artifactsOffered(config, spec.name) && (!offered || offered.has(spec.name)))

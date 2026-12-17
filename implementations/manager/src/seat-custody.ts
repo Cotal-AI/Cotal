@@ -37,6 +37,8 @@ export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<Return
 
 /** Manager-owned authority and lifecycle operations used while recording and recovering seats. */
 export interface SeatCustodyDeps {
+  /** The PATH a resolved program runs with: the connector inventory's `launchPath`. */
+  launchPath: () => string | undefined;
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
@@ -58,6 +60,7 @@ export interface SeatCustodyDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
   return {
+    launchPath: () => m["parts"].connectorInventory.launchPath,
     staticAuth: () => !!m["auth"] && !m["userMode"],
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
@@ -148,6 +151,9 @@ export class SeatCustody {
       throw new SpawnRefused(rejectionText(error));
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
+    // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
+    const path = this.deps.launchPath();
+    if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };
     let handle: AgentHandle;
     // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
     // that handle has no reference, and the reservation names nothing.

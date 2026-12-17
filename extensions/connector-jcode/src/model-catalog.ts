@@ -44,7 +44,7 @@ function catalogModels(stdout: string): ModelInfo[] {
 
 /** Ask the jcode a seat would run which models it can use, in the environment a seat's host gets. */
 export function listJcodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
-  return readJcodeModels(opts.resolvedBinaries?.jcode ?? "jcode", launchEnv({ envAllow: opts.envAllow }));
+  return readJcodeModels(opts.resolvedBinaries?.jcode ?? "jcode", launchEnv({ envAllow: opts.envAllow, path: opts.resolvedPath }));
 }
 
 function readJcodeModels(bin: string, env: NodeJS.ProcessEnv): Promise<ModelCatalog> {

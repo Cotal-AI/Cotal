@@ -8,7 +8,7 @@ import { LOCAL_FORK_SNAPSHOT_MAX_BYTES } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
 
 const exec = promisify(execFile);
-const QUALIFIED = new Set(["0.84.3", "1.7.0"]);
+const SAVED_SESSIONS_MIN_PI = [0, 84, 3] as const;
 const MAX_SESSIONS = 256;
 /** The largest Pi session a saved-session fork copies. A longer one is not listed. */
 const MAX_FORK_BYTES = 8 * 1024 * 1024;
@@ -17,7 +17,18 @@ const FORK_REF = /^pfr1_[A-Za-z0-9_-]{24}$/;
 /** A live seat's store, as the Manager names it for a fork of that seat. */
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
-const unsupported = (): SavedSessionList => ({ supported: false, reason: "pi lists saved sessions only from an installed 0.84.3 or 1.7.0 package" });
+const unsupported = (): SavedSessionList => ({ supported: false, reason: "pi lists saved sessions only from an installed 0.84.3 or newer package" });
+
+function isQualifiedPiVersion(version: unknown): boolean {
+  if (typeof version !== "string") return false;
+  const parts = /^(\d+)\.(\d+)\.(\d+)(?:$|-)/.exec(version);
+  if (!parts) return false;
+  for (let i = 0; i < 3; i++) {
+    const have = Number(parts[i + 1]), need = SAVED_SESSIONS_MIN_PI[i]!;
+    if (have !== need) return have > need;
+  }
+  return true;
+}
 
 /** Runs in a child Node with Pi's own package. It picks the session folder as Pi's startup does
  *  (`PI_CODING_AGENT_SESSION_DIR`, then the settings' `sessionDir`, then the agent folder's default)
@@ -54,7 +65,7 @@ function piPackage(bin: string | undefined): string | undefined {
     let manifest: { name?: unknown; version?: unknown };
     try { manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); } catch { continue; }
     return typeof manifest.name === "string" && /^(@[a-z0-9-]+\/)?pi-coding-agent$/.test(manifest.name) &&
-      typeof manifest.version === "string" && QUALIFIED.has(manifest.version) ? dir : undefined;
+      isQualifiedPiVersion(manifest.version) ? dir : undefined;
   }
   return undefined;
 }
@@ -88,7 +99,7 @@ export async function listPiSavedSessions(opts: SavedSessionListOpts): Promise<S
   if (!pkg || !isAbsolute(opts.cwd)) return unsupported();
   try {
     const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", READER, pkg, opts.cwd, String(MAX_SESSIONS), String(MAX_FORK_BYTES)], {
-      cwd: opts.cwd, env: launchEnv({ envAllow: opts.envAllow }), timeout: 10_000, maxBuffer: 256 * 1024, windowsHide: true,
+      cwd: opts.cwd, env: launchEnv({ envAllow: opts.envAllow, path: opts.resolvedPath }), timeout: 10_000, maxBuffer: 256 * 1024, windowsHide: true,
     });
     return project(JSON.parse(stdout.trim().split("\n").at(-1) ?? ""));
   } catch {

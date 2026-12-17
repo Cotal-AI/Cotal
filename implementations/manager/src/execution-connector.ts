@@ -30,9 +30,9 @@ export async function resolveExecutionConnector(name: string, installed: boolean
   return materializeFromManifest<Connector>({ kind: "connector", name }, { hint: ref => connectorInstallHint(ref.name), expectedGeneration: version, localLaunch });
 }
 
-export async function prepareExecutionConnector(connector: ExecutionConnector, version: string, cotal: string[], resolvedBinaries: Readonly<Record<string, string>>): Promise<void> {
+export async function prepareExecutionConnector(connector: ExecutionConnector, version: string, cotal: string[], resolvedBinaries: Readonly<Record<string, string>>, resolvedPath?: string): Promise<void> {
   if (!connector.setup) throw new Error("Claude connector has no setup provider");
   const provider = await materializeFromManifest<ConnectorSetupProvider>(connector.setup, { expectedGeneration: version });
   if (!provider.connector) throw new Error("Claude connector has no install action");
-  await provider.connector.run({ cotal, machineHost: true, resolvedBinaries });
+  await provider.connector.run({ cotal, machineHost: true, resolvedBinaries, ...(resolvedPath !== undefined ? { resolvedPath } : {}) });
 }

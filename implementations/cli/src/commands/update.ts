@@ -51,6 +51,7 @@ import {
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
 import { reportEarlierFallback } from "./update-fallback-notice.js";
+import { desktopRuntimeRoot, desktopUpdateHost, updateDesktopApp, type DesktopUpdateHost } from "./update-desktop-app.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
@@ -113,6 +114,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
 import { recordUpdateStop, standingUpdateRefusal, takeStandingStop } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
@@ -187,6 +189,10 @@ export interface UpdateRuntime {
    *  extensions that provide them are current. Return completed refreshes and report individual failures. */
   refreshClients(onFailure?: (problem: string, error?: unknown) => void): Promise<readonly string[]>;
   reportRunningManager(target: Record<string, unknown>): Promise<"none" | "legacy">;
+  /** Whether a registered same-home local legacy Manager is eligible for CLI boundary-hold cutover. */
+  hasEligibleLegacyCutover?(target: Record<string, unknown>): Promise<boolean>;
+  /** Cut over eligible local legacy Managers after connector seeding has completed. */
+  cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string): Promise<{ ok: boolean; userLines?: readonly string[] }>;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
   /** Wait for the replacement, or return why native daemon activation remains incomplete. */
@@ -238,6 +244,10 @@ export interface UpdateRuntime {
   onOfflineVersionCheckSkipped?(): void;
   /** Set when a manual version-changing update has already waited for the installed generation. */
   generationWaited?: boolean;
+  /** The version the machine daemon runs now, or undefined when it does not answer. Read after the desktop app reports an install. */
+  desktopServiceVersion?(): Promise<string | undefined>;
+  /** Replaces parts of the desktop app's update host; only a test sets it. */
+  desktopApp?: Partial<DesktopUpdateHost>;
   collectCompletedConnectorSets?(verifiedVersion: string): Promise<void>;
 }
 export { installedCliVersion, repairInstallModes };
@@ -271,6 +281,8 @@ export const updateRuntime: UpdateRuntime = {
     ] }, "rich", process.stdout)}\n`);
   },
   reportRunningManager: (target) => reportRunningManagers(target),
+  hasEligibleLegacyCutover: hasEligibleLocalLegacyCutover,
+  cutoverLegacyManagers: cutoverLocalLegacyManagers,
   automaticUpdateAdvice: async () => "Automatic installation requires the machine daemon service. Run `cotal daemon install`, then inspect `cotal daemon status`.",
   extensions: () => loadExtensionsManifest().extensions,
   verifyExtension: verifyCurrentExtension,
@@ -338,10 +350,20 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+  const desktopRoot = args.values.self === true ? desktopRuntimeRoot() : undefined;
+  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt));
   if (args.values.check === true) return run();
   const binding = childBinding(rt).kind;
   return withPrintedUpdateFailure(rt, () => binding === "bound" ? withChildUpdateParts(run) : binding !== "none" ? run() : withUpdateTiming(run));
+}
+/** The app runs its own update. This runs outside the scratch folder: the app inherits this process's temporary-folder variables,
+ *  and a Windows installer can still be using what it staged there after this command has returned and removed the scratch. */
+async function updateDesktopRuntime(args: ParsedArgs, rt: UpdateRuntime, root: string): Promise<void> {
+  const serviceVersion = rt.desktopServiceVersion;
+  const host = desktopUpdateHost(root, { ...(serviceVersion ? { serviceVersion: () => serviceVersion() } : {}), ...rt.desktopApp, out: line => rt.out(line) });
+  const releaseOutput = ownStdoutErrors(() => {});
+  try { await withWindowsUpdateIdentity(() => updateDesktopApp(host, Boolean(args.values["stop-agents"]))); }
+  finally { releaseOutput(); }
 }
 async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
@@ -399,11 +421,6 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
   if (packaged?.kind === "package") updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "install", packaged.worker);
   if (packaged?.kind === "worker-absent" && args.values.self === true) throw workerAbsent();
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
-  if (args.values.self === true && existsSync(join(cliPackageRoot(), "desktop-runtime.json"))) {
-    throw new CommandFailure("refused", "UNSUPPORTED", "this Cotal runtime belongs to the desktop app; npm self-update would separate it from its bundled runtime", {
-      remedy: "update the desktop app with its signed platform installer; no npm self-update was attempted",
-    });
-  }
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;
   let permissionsRestored = false;
@@ -873,11 +890,20 @@ async function reconcileCurrent(
   } finally {
     releaseMutation();
   }
-  return finish(extensionsCurrent && await refreshClients(rt), false, latest);
+  let cutoverOk = true;
+  if (extensionsCurrent && rt.cutoverLegacyManagers) {
+    const eligible = rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true;
+    if (eligible) {
+      const cutover = await rt.cutoverLegacyManagers(target, current);
+      for (const line of cutover.userLines ?? []) rt.out(line);
+      cutoverOk = cutover.ok;
+    }
+  }
+  return finish(extensionsCurrent && cutoverOk && await refreshClients(rt), false, latest);
 }
 
 function reportManagedPiUpdate(rt: UpdateRuntime): void {
-  if (rt.env.COTAL_AUTO_UPDATE !== "1") rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
+  if (rt.env.COTAL_AUTO_UPDATE !== "1") rt.out("Cotal updates the managed pi connector and the extension installed by `cotal setup`. If you copied the standalone pi extension yourself, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-more-apps/#load-the-extension-into-your-own-host");
 }
 
 async function replayWindowsExtensions(rt: UpdateRuntime, current: string): Promise<boolean> {

@@ -41,6 +41,12 @@ without it is refused by the broker before any request reaches the daemon.
 
 ## Sharing a file
 
+Use [`cotal_artifact_send`](mcp-tools.mdx#cotal_artifact_send) to attach a workspace file to a chat channel
+you may post to. Give the channel and a path relative to the workspace root, or an absolute path inside
+it. You can also supply text for the post, an attachment name, or a media type. A path that resolves
+outside the workspace, including through a symlink, is refused. The reply gives the digest, channel,
+and chat sequence.
+
 Sharing is three steps, and the bytes are visible to nobody until the last one.
 
 1. **Put.** The agent uploads the bytes. The daemon hashes them and refuses unless they match the
@@ -55,6 +61,11 @@ Sharing is three steps, and the bytes are visible to nobody until the last one.
    same refusal, which says nothing about why.
 
 In `@cotal-ai/core`, `putArtifact`, `multicastWithAck` and `confirmAttach` are those three steps.
+
+If the upload fails, the tool stops before posting. If the upload succeeds and the post has no receipt,
+check the channel before sending again. If the broker stored the post but confirmation fails, the tool
+reports the sequence and the error. The tool never sends a second post on its own. An upload that stays
+unattached expires.
 
 ## Reading
 

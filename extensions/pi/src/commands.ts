@@ -16,6 +16,17 @@ const COMMAND_TURN_START_MS = 5_000;
 /** How long an abort has to end the running turn. */
 const INTERRUPT_END_MS = 10_000;
 
+/** How long a manual compaction has to finish summarizing. */
+const COMPACT_MS = 90_000;
+
+const NO_OP_COMPACT = new Set(["Nothing to compact (session too small)", "Already compacted"]);
+
+export const PI_COMPACT_COMMAND: CommandEntry = {
+  name: "compact",
+  target: "command",
+  description: "Compact the conversation in pi. No arguments.",
+};
+
 /** One entry of pi's `getCommands()`. pi names a skill `skill:<name>`. */
 export interface PiCommandInfo {
   name: string;
@@ -46,6 +57,9 @@ export interface PiSessionView {
   readonly modelRegistry: { isUsingOAuth(model: PiModel): boolean; find(provider: string, modelId: string): PiModel | undefined };
   readonly sessionManager: { getEntries(): readonly unknown[] };
   getContextUsage(): { tokens: number | null; contextWindow: number } | undefined;
+  isIdle?(): boolean;
+  hasPendingMessages?(): boolean;
+  compact?(options?: { customInstructions?: string; onComplete?: (result: unknown) => void; onError?: (error: Error) => void }): void;
 }
 
 /** The pi turn the dispatcher waits on and stops. */
@@ -99,9 +113,56 @@ function listed(infos: readonly PiCommandInfo[]): Listed[] {
   return out;
 }
 
-/** pi's commands as a seat lists them. */
+/** pi's commands as a seat lists them, including its built-in manual `compact` command. */
 export function piCommandEntries(infos: readonly PiCommandInfo[]): CommandEntry[] {
-  return listed(infos).map(({ name, target, description }) => ({ name, target, ...(description ? { description } : {}) }));
+  const entries = listed(infos)
+    .filter((e) => !(e.target === "command" && e.name === PI_COMPACT_COMMAND.name))
+    .map(({ name, target, description }) => ({ name, target, ...(description ? { description } : {}) }));
+  return [...entries, PI_COMPACT_COMMAND];
+}
+
+function compactPiSession(
+  session: () => PiSessionView | undefined, args: string, onCompacted?: () => void,
+): Promise<{ output: string }> {
+  if (args.trim() !== "") throw new CommandRefused("failed-precondition", "pi's compact takes no arguments");
+  const open = session();
+  if (!open || typeof open.compact !== "function") throw new CommandRefused("failed-precondition", "pi has no session open");
+  if (!open.model) throw new CommandRefused("failed-precondition", "pi has no model selected");
+  if (open.isIdle && !open.isIdle()) throw new CommandRefused("failed-precondition", "wait for pi to finish its turn");
+  if (open.hasPendingMessages?.()) throw new CommandRefused("failed-precondition", "wait for pi to finish its queued messages");
+  return new Promise<{ output: string }>((resolve, reject) => {
+    let settled = false;
+    const done = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => done(() => reject(new Error("pi did not confirm the result of compact"))), COMPACT_MS);
+    timer.unref?.();
+    open.compact!({
+      onComplete: () => done(() => {
+        if (session() !== open) {
+          reject(new Error("pi did not confirm the result of compact"));
+          return;
+        }
+        onCompacted?.();
+        resolve({ output: "Conversation compacted." });
+      }),
+      onError: (err) => done(() => {
+        const message = err instanceof Error ? err.message : String(err);
+        if (NO_OP_COMPACT.has(message)) {
+          resolve({ output: "Pi did not compact this conversation." });
+          return;
+        }
+        if (message === "Compaction cancelled" || /no model selected|no api key|authentication failed/i.test(message)) {
+          reject(new CommandRefused("failed-precondition", "pi refused to compact this conversation"));
+          return;
+        }
+        reject(new Error("pi did not confirm the result of compact"));
+      }),
+    });
+  });
 }
 
 /** The session's cost as pi's own session stats add it up: each recorded usage's `cost.total`. */
@@ -144,13 +205,15 @@ export interface PiDispatcherHooks {
   readonly commands: boolean;
   /** This pi switches its model for the session alone ({@link piSwitchesModels}). */
   readonly models: boolean;
+  /** Notify native controls after a command mutates session state. */
+  onNativeChanged?(): void;
 }
 
 /** Lists and runs pi's own commands, prompt templates and skills through pi's command path
- *  (`sendUserMessage` with `expandPromptTemplates`), sends the owner's words as the user's message,
- *  reads pi's context window and cost, stops pi's turn with its abort, and switches pi's model and
- *  thinking level. */
-export function piCommandDispatcher({ host, turns, session, commands, models }: PiDispatcherHooks): CommandDispatcher {
+ *  (`sendUserMessage` with `expandPromptTemplates`), compacts the open session, sends the owner's
+ *  words as the user's message, reads pi's context window and cost, stops pi's turn with its abort,
+ *  and switches pi's model and thinking level. */
+export function piCommandDispatcher({ host, turns, session, commands, models, onNativeChanged }: PiDispatcherHooks): CommandDispatcher {
   const current = (): PiCommandHost => {
     const h = host();
     if (!h) throw new CommandRefused("failed-precondition", "pi has not loaded the Cotal extension yet");
@@ -164,6 +227,8 @@ export function piCommandDispatcher({ host, turns, session, commands, models }: 
     },
     async dispatch(command: AgentCommand) {
       const h = current();
+      if (command.target === "command" && command.name === PI_COMPACT_COMMAND.name)
+        return compactPiSession(session, command.args, onNativeChanged);
       // pi sends an unknown `/name` to its model as text, so only a name pi lists now is sent.
       const entry = listed(h.getCommands()).find((e) => e.target === command.target && e.name === command.name);
       if (!entry) throw new CommandRefused("not-found", `pi has no ${command.target} named "${command.name}"`);

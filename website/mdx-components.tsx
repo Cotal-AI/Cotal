@@ -11,7 +11,7 @@ export function useMDXComponents(components: MDXComponents): MDXComponents {
     img: (props) => (
       <ImageZoom
         {...(props as ImageZoomProps)}
-        className="rounded-lg border border-fd-border"
+        className="rounded-xl border border-fd-border"
       />
     ),
     Mermaid,

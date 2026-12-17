@@ -24,7 +24,7 @@
  * with the session's lists and no role, capability, endpoint capability, issued pair or serve grant.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, isConcreteChannel, type EpEffectOutcome } from "@cotal-ai/core";
+import { EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, isConcreteChannel, readPluginChannelSpaceState, type EpEffectOutcome } from "@cotal-ai/core";
 import {
   CHAT_LABEL_MAX,
   CHAT_SESSION_MAX_TTL_MS,
@@ -63,7 +63,7 @@ import {
   readChatParentHeadLeader,
   readChatParentRow,
 } from "./chat-parent-pin.js";
-import { credRowKey, parseLedgerRow, stageIntentKey } from "./credential-ledger.js";
+import { credRowKey, parseLedgerRow, stageIntentKey, type CredentialLedgerRow } from "./credential-ledger.js";
 import { findActorUnified, findInteractiveActor } from "./ledger.js";
 import {
   createGateFrozen,
@@ -211,9 +211,27 @@ function chatConnectChecks(deps: ChatConnectDeps) {
   const store: ChatAuthorityStore = openChatAuthorityStore(authKv, jsm, space);
   const parentHead = (owner: string) => readChatParentHeadLeader(jsm, space, owner);
 
-  /** The pin CHECK on fresh reads (a5 re-check, exchange pre and post, connect). */
+  /** The pinned parent root's row, read leader-served. Undefined when the pin names none or the row is not a
+   *  root row of the parent: nothing then vouches for a moved head. */
+  const pinnedRoot = async (owner: string, pin: ChatParentPin): Promise<Pick<CredentialLedgerRow, "state"> | undefined> => {
+    if (pin.rootCredentialId === undefined) return undefined;
+    const key = credRowKey(pin.lifecycleUid, pin.rootCredentialId);
+    const entry = await authKv.get(key);
+    if (!entry || entry.operation !== "PUT") return undefined;
+    const cred = parseLedgerRow(entry.value, key);
+    const isRoot = cred.sourceChain.length === 1 && cred.sourceChain[0] === "root";
+    return isRoot && cred.holderPrincipal === `${owner}.${CHAT_PARENT_ACTOR}` && cred.lifecycleUid === pin.lifecycleUid ? { state: cred.state } : undefined;
+  };
+
+  /** The space's plugin-channel state, read leader-served as the connect path reads it; a state this release
+   *  cannot serve refuses. */
+  const pluginChannelsEnabled = async (): Promise<boolean> => (await readPluginChannelSpaceState(jsm, space)).state.enabled;
+
+  /** The pin CHECK on fresh reads (a5 re-check, exchange pre and post, connect). Containment runs under the
+   *  space's plugin-channel state. */
   const assertPinCurrent = async (owner: string, pin: ChatParentPin, lists: { read: string[]; post: string[] }): Promise<void> => {
-    assertChatParentPinCurrent(pin, findInteractiveActor(dir, owner, CHAT_PARENT_ACTOR), await parentHead(owner), lists);
+    const enabled = await pluginChannelsEnabled();
+    assertChatParentPinCurrent(pin, findInteractiveActor(dir, owner, CHAT_PARENT_ACTOR), await parentHead(owner), lists, enabled, await pinnedRoot(owner, pin));
   };
 
   /** A leader read of the holder index that must be `active` at the UID. */
@@ -254,7 +272,7 @@ function chatConnectChecks(deps: ChatConnectDeps) {
     await assertIndexActive(owner, row.holderHash, row.lifecycleUid);
   };
 
-  return { authKv, store, parentHead, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect };
+  return { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect };
 }
 
 /** The callout's chat checks alone, for a callout that admits, exchanges and retires nothing. */
@@ -294,7 +312,7 @@ async function sweepChatRowPage(
  */
 export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSessionAuthority {
   const { space, dir, registry } = deps;
-  const { authKv, store, parentHead, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect } = chatConnectChecks(deps);
+  const { authKv, store, parentHead, pluginChannelsEnabled, assertPinCurrent, assertIndexActive, activeRow, isChatPrincipal, authorizeConnect } = chatConnectChecks(deps);
   /** The sweep's owner-quota scan position, in memory only: the durable cursor is the closed
    *  `{rowName, holderSeq}`. After a restart the owner scan starts again from the first owner. Owners
    *  get at least a third of each pass's reads, so a cycle completes unless restarts come faster than
@@ -308,12 +326,12 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
 
   /** Preconditions 2 to 4: the parent row, its head leader-read and ensured, the pin, containment.
    *  An absent or unstamped parent head is ensured first, so the pin is never taken over a head the
-   *  human's next ordinary exchange would move. */
-  const currentParentPin = async (owner: string, lists: { read: string[]; post: string[] }): Promise<{ pin: ChatParentPin; digest: string }> => {
+   *  human's next ordinary exchange would move. Containment runs under `pluginEnabled`, read once by the caller. */
+  const currentParentPin = async (owner: string, lists: { read: string[]; post: string[] }, pluginEnabled: boolean): Promise<{ pin: ChatParentPin; digest: string }> => {
     const row = readChatParentRow(dir, owner);
     if (typeof row.lifecycleUid !== "string" || row.lifecycleUid === "")
       throw new EpEnvelopeError("permission-denied", `the "${CHAT_PARENT_ACTOR}" grant for owner ${owner} carries no lifecycleUid; re-grant it before opening a chat session`);
-    assertChatListsContained(row, lists);
+    assertChatListsContained(row, lists, pluginEnabled);
     let head = await parentHead(owner);
     if (head === undefined || head.mapping.currentCredentialId === undefined) {
       await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
@@ -588,6 +606,7 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
       parentPin: pin.pin, state: "pending",
     };
     const made = createPendingChatSessionRow(dir, row);
+    let checked = pin.pin;
     if (!made.created) {
       const ex = made.existing;
       if (ex.form !== "row" || ex.row.state === "retired")
@@ -595,9 +614,10 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
       if (ex.row.lifecycleUid !== uid || ex.row.holderHash !== holderHash || !sameLists({ read: ex.row.allowSubscribe, post: ex.row.allowPublish }, { read, post }) ||
         ex.row.label !== req.label || chatParentPinDigest(ex.row.parentPin) !== pin.digest)
         throw new EpEnvelopeError("conflict", "the chat row at this session does not match the retried request; retry must repeat the original request");
+      checked = ex.row.parentPin;
     }
     try {
-      await assertPinCurrent(owner, pin.pin, { read, post });
+      await assertPinCurrent(owner, checked, { read, post });
     } catch (e) {
       await rollback(owner, holderHash, idx);
       throw withOutcome(e, "executed");
@@ -624,7 +644,7 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     const { owner, holderHash, read, post } = req;
     let pin: { pin: ChatParentPin; digest: string };
     try {
-      pin = await currentParentPin(owner, { read, post });
+      pin = await currentParentPin(owner, { read, post }, await pluginChannelsEnabled());
     } catch (e) {
       throw withOutcome(e, "not-executed");
     }

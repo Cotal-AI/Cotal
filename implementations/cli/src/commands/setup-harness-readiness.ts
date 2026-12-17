@@ -4,8 +4,10 @@ import type { SetupConnectorCandidate } from "./setup.js";
 
 /** Provider-owned readiness or the declared executable check. An unavailable harness is skipped;
  * an installed integration's refresh obligation is checked separately, without this filter. */
-export function setupProviderAvailable(provider: Pick<ConnectorSetupProvider, "requires" | "available">): boolean {
-  return provider.available?.() ?? !(provider.requires?.some((command) => !resolveOnPath(command === "codex" ? preferredWindowsCodex() ?? command : command)) ?? false);
+export function setupProviderAvailable(provider: Pick<ConnectorSetupProvider, "requires" | "available">, resolvedPath?: string): boolean {
+  if (provider.available) return provider.available(resolvedPath);
+  const env = resolvedPath === undefined ? process.env : { ...process.env, PATH: resolvedPath };
+  return (provider.requires ?? []).every(command => !!resolveOnPath(command === "codex" ? preferredWindowsCodex() ?? command : command, env));
 }
 
 export function setupHarnessRemedy(candidate: SetupConnectorCandidate): string {

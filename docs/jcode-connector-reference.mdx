@@ -291,11 +291,18 @@ On a per-user mesh the host runs Jcode's native session operations as
 [agent commands](connector-runtime-reference.mdx#agent-commands), named as Jcode's own TUI names them:
 
 - `compact` asks Jcode to compact the conversation and takes no arguments. Jcode refuses when there
-  is too little to compact, and the command ends `refused` with Jcode's reason.
+  is too little to compact, and the command ends `refused` with Jcode's reason. Jcode's TUI
+  compaction mode switch (`SetCompactionMode`) is internal to its TUI and is not exposed on the
+  Harness API, so `compact mode` is refused as `failed-precondition`.
 - `rewind N` keeps the first N messages of the conversation. N is a whole number, 1 or more.
 - `rename <name>` names the session, and `rename --clear` restores its generated title.
+- `plan` drafts a structured plan in a fenced `plan` block without editing files, for a named goal
+  or for the task in focus when given no arguments. It runs as an owner turn of its own.
+- `fast` reads or changes the session's provider service tier through Jcode's `fast` runtime command
+  (`on`, `ultra`, `off`, `priority`, `flex`, `auto`, `status`, or bare toggle) when Jcode's bridge
+  advertises `runtime_commands`, and writes the active tier to `sent-item`.
 
-Each is one Harness request and starts no model turn. The host runs queued commands while no turn
+Except for `plan`, each command is one Harness request and starts no model turn. The host runs queued commands while no turn
 runs, before the next inbox turn. A call whose arguments Jcode cannot take ends `refused` with
 `failed-precondition` before Jcode sees it. `clear` is not offered: Jcode answers it with a session
 status the host reads as busy, so the seat would stop taking messages. Model and reasoning effort
@@ -305,6 +312,15 @@ are set at launch through [model selection](#model-selection), and on a running 
 `interrupt` sends Jcode's cancel for the running turn and answers `interrupted`, or `idle` when no
 turn runs. Jcode ends a cancelled turn as it ends
 one its user stopped, and the host closes that turn on its usual path.
+
+`steer` is not offered on the `agent` endpoint: Jcode's `soft_interrupt` request carries no
+expected-turn guard, so a steer racing a turn's end can start a new turn in Jcode or enter the next
+one. Presence keeps `steer` false and `steer` calls answer `unimplemented`.
+
+Jcode interactive sessions have no tool approval gate or permission mode: its safety queue serves
+ambient background runs only, and its bridge issues no permission prompts. The connector therefore
+declares neither `prompts` nor `askPermissions`, refuses `askPermissions`, `modes` and
+`fixedOptions` at launch, and answers `options` and `set-option` as `unimplemented`.
 
 `turn` sends the owner's words as typed, with their images, as the user's own message in a turn of
 its own. That turn carries no inbox traffic, which waits for the next turn, and a seat's first turn
@@ -332,6 +348,7 @@ other Jcode process or daemon to do so.
 
 | Kind | What Jcode reads |
 | --- | --- |
+| `mcp` | The runnable MCP servers configured in the seat's private `JCODE_HOME/mcp.json`, as read-only `managed` rows. With `mcp_ready`, startup servers read `connecting` until discovery settles, then `connected` (with `tool_count` when attributable) or `failed`. Disabled servers read `disabled`, and on older bridges without `mcp_ready` the seat's proven `cotal` server reads `connected` with its tool count while any other enabled server reads `unknown`. |
 | `sessions` | The saved sessions of the seat's private Jcode home in the seat's folder, with Jcode's titles. The session the seat runs comes first, as `active` and `current`. An archived session reads `archived`. |
 | `history` | The user and assistant messages of the session the seat runs, in Jcode's order. Tool output is not returned. A message longer than 4096 characters is cut and marked. |
 | `checkpoints` | On Jcode 0.99.0 and 1.3.2, the idle session's latest 256 confirmed conversation points, newest first. Only final assistant replies with Jcode's recorded completion statistics count. The read refuses a transcript over 4096 messages. |
@@ -339,7 +356,8 @@ other Jcode process or daemon to do so.
 | `settings` | Whether memory, automatic review, and automatic judging are enabled for the running session. This read-only view uses explicit `status` calls on an idle seat with `runtime_commands`. It starts no turn and returns no activity or profile details. |
 | `tasks` | The attached idle session's latest recorded Overnight run, from an explicit `overnight status` read with `runtime_commands`. No run gives an empty view. A cancellation request reads `unknown` until Jcode reports a final state. The view offers no actions. |
 
-No row carries a Jcode session id, a working folder or a skill path. Overnight rows carry no
+No row carries a Jcode session id, a working folder, a skill path, an MCP command, a socket path or
+a relay token. Overnight rows carry no
 mission, run ID, log, or provider details.
 
 Cloud Session does not offer Stop for an Overnight run. On Jcode 0.99.0 and 1.3.2, the native
@@ -366,15 +384,11 @@ connection about its changes, so read again to see a change made outside the sea
 Conversation points carry no text, message number, usage, or file data. They offer no actions.
 Jcode's existing `rewind` command still takes a visible message number.
 
-The seat serves no `mcp`, `accounts`, `limits`, `rules` or `hooks` view:
+The seat serves no `accounts`, `limits`, `rules` or `hooks` view:
 
-- `jcode mcp list` reports configuration, including servers that cannot connect. Jcode 0.99.0 and
-  1.3.2 do not expose live MCP status through the seat's Harness API. The MCP diagnostic requires
-  separate debug control, which the seat does not use. A managed seat configures only its Cotal
-  server.
 - Jcode's `auth` reads every provider credential on the host, not one seat's account, and its
   `subscription` read may contact the provider.
-- The bridge has no permission rule or hook view.
+- The bridge has no permission rule or hook view, and interactive sessions run no approval gate.
 
 Archiving a session is not offered: a restarting seat does not come back to an archived session. To
 continue a saved session, start a new seat with `cotal spawn --resume`, which forks it.

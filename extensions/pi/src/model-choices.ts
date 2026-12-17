@@ -1,27 +1,41 @@
 import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type ModelChoice } from "@cotal-ai/core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { piSwitchesModels } from "./commands.js";
 
 const MAX_INVENTORY = 4096;
 
-/** These Pi builds expose the live scope and the same pure effort helper as their selector. */
-export const piModelCatalogVersion = (version: string): boolean => version === "0.84.3" || version === "1.7.0";
+/** Pi 0.84.3 and later expose the live session scope and the pure effort helper of their selector. */
+export const piModelCatalogVersion = (version: string): boolean => piSwitchesModels(version);
 
 const modelName = (model: Pick<Model<Api>, "provider" | "id">): string => `${model.provider}/${model.id}`;
 
 type ModelScope = readonly { readonly model: Model<Api> }[];
 
-/** Read the launch-owned Pi session's available models without selecting any of them. */
+export interface PiModelCustody {
+  readonly id?: string;
+  readonly cwd: string;
+}
+
+function matchesSession(ctx: ExtensionContext | undefined, custody: PiModelCustody | undefined, sessionId: string, cwd: string): ctx is ExtensionContext {
+  if (!ctx || ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getCwd() !== cwd) return false;
+  if (!custody) return true;
+  return ctx.cwd === custody.cwd && cwd === custody.cwd && (custody.id === undefined || sessionId === custody.id);
+}
+
+/** Read the open Pi session's available models without selecting any of them. */
 export async function listPiModelChoices(
-  session: () => ExtensionContext | undefined, custody: { id: string; cwd: string }, signal: AbortSignal,
+  session: () => ExtensionContext | undefined, custody: PiModelCustody | undefined, signal: AbortSignal,
 ): Promise<ModelChoice[]> {
   const ctx = session();
-  if (!ctx || ctx.cwd !== custody.cwd || ctx.sessionManager.getCwd() !== custody.cwd || ctx.sessionManager.getSessionId() !== custody.id)
-    throw new Error("the Pi session does not match the managed launch");
+  const sessionId = ctx?.sessionManager.getSessionId() ?? "";
+  const cwd = ctx?.sessionManager.getCwd() ?? "";
+  if (!sessionId || !cwd || !matchesSession(ctx, custody, sessionId, cwd))
+    throw new Error("the Pi session does not match the active runtime");
   // The host's extension loader supplies Pi's copy, not Cotal's build-time dependency.
   const { getSupportedThinkingLevels } = await import("@earendil-works/pi-ai");
   signal.throwIfAborted();
-  if (session() !== ctx || ctx.sessionManager.getCwd() !== custody.cwd || ctx.sessionManager.getSessionId() !== custody.id)
+  if (session() !== ctx || !matchesSession(ctx, custody, sessionId, cwd))
     throw new Error("the Pi session changed while loading model choices");
   const scope = (ctx as ExtensionContext & { scopedModels?: ModelScope }).scopedModels;
   const available = ctx.modelRegistry.getAvailable();
