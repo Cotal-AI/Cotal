@@ -38,6 +38,40 @@ pointer() {
   mv -fT -- "$state/$1.new" "$state/$1"
 }
 
+# The run a pointer file names, or nothing when the file is absent. Returns 1 when the file exists but does not read as one
+# exact pointer, so a caller can leave everything as it is.
+pointed_run() {
+  local text
+  [[ -e $state/$1 ]] || return 0
+  text=$(cat -- "$state/$1" 2>/dev/null) || return 1
+  [[ $text =~ ^\{\"kind\":\"cotal-linux-package-update-pointer\",\"schema\":1,\"run\":\"([0-9a-f]{32})\"\}$ ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# Under the lock, by a running run: keep this run, the runs the pointers name, and every run not ended; of the other ended runs
+# keep the newest 32 by started. A file that does not read as an ended run is kept. A pointer that does not read leaves every
+# file in place.
+prune_runs() {
+  local keep_install keep_installed file name text started
+  keep_install=$(pointed_run last-install.json) || return 0
+  keep_installed=$(pointed_run last-installed.json) || return 0
+  local -a ended=()
+  for file in "$state"/runs/*.json; do
+    name=${file##*/}; name=${name%.json}
+    [[ $name =~ ^[0-9a-f]{32}$ && -f $file && ! -L $file ]] || continue
+    [[ $name == "$run_id" || $name == "$keep_install" || $name == "$keep_installed" ]] && continue
+    text=$(head -c 4096 -- "$file" 2>/dev/null) || continue
+    [[ $text == *'"state":"ended"'* && $text =~ \"started\":([0-9]+), ]] || continue
+    started=${BASH_REMATCH[1]}
+    ended+=("$(printf '%020d %s' "$started" "$name")")
+  done
+  (( ${#ended[@]} > 32 )) || return 0
+  local entry
+  while read -r entry; do
+    rm -f -- "$state/runs/${entry#* }.json"
+  done < <(printf '%s\n' "${ended[@]}" | LC_ALL=C sort -r | tail -n +33)
+}
+
 case $mode in enable|disable) ;; *) install -d -m 755 "$state/runs"; record waiting '' '' no ;; esac
 exec 9> "$state/lock"
 flock -w 600 9
@@ -47,6 +81,7 @@ case $mode in
   disable) touch -- "$state/automatic-off"; exit 0 ;;
 esac
 at_stage check
+prune_runs
 # Automatic installs are off: the plain install unit refuses under the lock, before anything is read or fetched. The administrator
 # unit, the timer's run and a check do not stop here.
 if [[ $mode == install && -e $state/automatic-off ]]; then
