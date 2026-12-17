@@ -67,7 +67,7 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
     const row = read(parent.owner, parent.actor);
     const occurrence = captureGrantOccurrence(dir, { owner: parent.owner, actor: parent.actor, uid: parent.lifecycleUid });
     if (!row || row.lifecycleUid !== parent.lifecycleUid || occurrence?.grantOccurrence !== parent.grantOccurrence) {
-      if (allowUnattested && seen.size === 2) return false;
+      if (allowUnattested) return false;
       return deny("no longer names the original parent grant");
     }
     assertBound(link.grantOccurrence, parent, row, { ...link.child, ...link.ceiling }, enabled);
