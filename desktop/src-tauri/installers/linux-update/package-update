@@ -244,8 +244,13 @@ install_rpm() {
   # The test transaction changes nothing, so its failure is the update's requirements, recorded before the install stage.
   failure=metadata
   run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
-  # The policy is read again just before the install: anything but the same positive decision installs nothing.
-  [[ $(rpm_decision) == positive ]] || fail metadata
+  # The policy is read again just before the install: anything but the same positive decision installs nothing. A version the
+  # policy now excludes is held here too.
+  case $(rpm_decision) in
+    positive) ;;
+    held) record ended refused held no; exit 0 ;;
+    *) fail metadata ;;
+  esac
   before_install
   pointer last-install.json
   at_stage install maybe
