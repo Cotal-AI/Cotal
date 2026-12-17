@@ -12,7 +12,8 @@
   "ready",
   "failed",
   "setup-incomplete",
-  "setup-unreadable"
+  "setup-unreadable",
+  "unconfirmed"
  ],
  "unsupportedReasons": [
   "image-based",
