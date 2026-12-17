@@ -138,3 +138,55 @@ pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, ()> {
     }
     Ok(runs)
 }
+
+#[cfg(test)]
+mod tests {
+    //! The shared contract, run through the reader the window uses. Every `parse` case of the fixture the CLI also grades is
+    //! written as a run file and read by `read_run`, and its reading is compared with the case's expected one.
+    use super::read_run;
+    use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
+
+    const RESULT_CASES: &str = include_str!("../installers/linux-update/test/result-cases.json");
+
+    /// A folder this test created, removed when the test ends.
+    struct State(PathBuf);
+    impl Drop for State {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn state() -> State {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("cotal-linux-record-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        State(dir)
+    }
+
+    /// The reading the window's reader gives one file: `valid` when `read_run` accepts it, `unreadable` when it refuses it.
+    fn reading(name: &str, file: &serde_json::Value) -> &'static str {
+        let state = state();
+        let bytes = serde_json::to_vec(file).unwrap();
+        fs::write(state.0.join("runs").join(name), bytes).unwrap();
+        let run = name.strip_suffix(".json").unwrap_or(name);
+        if read_run(&state.0, run).is_ok() { "valid" } else { "unreadable" }
+    }
+
+    #[test]
+    fn every_parse_case_of_the_shared_contract_reads_as_expected() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        let cases: Vec<&serde_json::Value> = doc["cases"].as_array().expect("cases").iter().filter(|case| case["kind"] == "parse").collect();
+        let expected_count = cases.len();
+        let mut ran = 0;
+        let mut wrong = Vec::new();
+        for case in &cases {
+            let name = case["name"].as_str().expect("a case name");
+            let file_name = case["input"]["name"].as_str().expect("an input file name");
+            let expect = case["expect"]["reading"].as_str().expect("an expected reading");
+            let got = reading(file_name, &case["input"]["file"]);
+            ran += 1;
+            if got != expect { wrong.push(format!("{name}: expected {expect}, read {got}")); }
+        }
+        println!("linux_update_record contract: ran {ran} of {expected_count} parse cases, {} disagree", wrong.len());
+        assert_eq!(ran, expected_count, "every parse case of the fixture is run");
+        assert!(wrong.is_empty(), "{} of {ran} parse cases read otherwise:\n{}", wrong.len(), wrong.join("\n"));
+    }
+}
