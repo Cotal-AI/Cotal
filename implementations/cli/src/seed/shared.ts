@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, posix } from "node:path";
 import { SEEDED_SHARED_DIR, SEEDED_SHARED_FILES } from "@cotal-ai/workspace";
 
 /** One file a published payload ships in the shared directory instead of its own: `rel` is its path
- *  inside the payload (`/`-separated), `source` the one shipped copy. */
+ *  inside the payload (`/`-separated), `source` the one shipped copy and `bytes` what was read from it and
+ *  checked against the recorded digest. Stage `bytes`, not a second read of `source`. */
 export interface SharedPlacement {
   readonly rel: string;
   readonly source: string;
+  readonly bytes: Buffer;
 }
 
 interface Placements {
@@ -22,10 +24,8 @@ interface Placements {
  * A published payload (`<cotal-ai>/seeded-connectors/<name>`) had its docs data removed by the prepack,
  * which listed every removed path in `seeded-connectors/_shared/placements.json`. A version 1 manifest
  * has its one copy of each file in `_shared`; a version 2 manifest reads it from the `@cotal-ai/connector-core`
- * export of the same name, resolved from the `cotal-ai` package that owns the payload and checked against the
- * recorded digest. In an intact install that copy is in the owning folder chain; Node also searches NODE_PATH
- * and the home folders when it is not, and any file found there is accepted only if its bytes are the recorded
- * ones. A source checkout's
+ * export of the same name, resolved by Node from the `cotal-ai` package that owns the payload. Whatever file that
+ * resolves to is used only if its bytes match the recorded digest, and those bytes are what staging writes. A source checkout's
  * payload holds its own copies and has none. Throws when a published layout's manifest is missing or
  * malformed, names a path outside the payload or a file that is not shared, or when the one copy is
  * missing or is not the bytes the manifest records.
@@ -54,18 +54,29 @@ export function sharedPlacements(name: string, payloadDir: string): SharedPlacem
       throw bad(`needs ${file} from @cotal-ai/connector-core, which cotal-ai cannot resolve (${(e as Error).message})`);
     }
   };
-  const checked = new Set<string>();
+  const verified = new Map<string, Buffer>();
   return rels.map((rel) => {
     const file = typeof rel === "string" ? posix.basename(rel) : "";
     if (typeof rel !== "string" || posix.isAbsolute(rel) || posix.normalize(rel) !== rel || rel.split("/").includes(".."))
       throw bad(`places ${JSON.stringify(rel)} outside the ${name} payload`);
     if (!SEEDED_SHARED_FILES.includes(file)) throw bad(`places ${rel}, which is not a shared file`);
     const source = sourceOf(file);
-    if (!checked.has(file)) {
-      const digest = createHash("sha256").update(readFileSync(source)).digest("hex");
+    if (!verified.has(file)) {
+      const bytes = readFileSync(source);
+      const digest = createHash("sha256").update(bytes).digest("hex");
       if (digest !== manifest.files[file]) throw bad(`records ${file} as ${String(manifest.files[file])}, but the shipped copy is ${digest}`);
-      checked.add(file);
+      verified.set(file, bytes);
     }
-    return { rel, source };
+    return { rel, source, bytes: verified.get(file)! };
   });
+}
+
+/** Write each placement's verified bytes under `staging`, where the prepack took the file from. */
+export function restoreShared(staging: string, name: string, shared: readonly SharedPlacement[]): void {
+  for (const { rel, bytes } of shared) {
+    const to = join(staging, ...rel.split("/"));
+    if (existsSync(to)) throw new Error(`the shipped payload for "${name}" holds ${rel} and also ships it shared - reinstall cotal-ai`);
+    mkdirSync(dirname(to), { recursive: true });
+    writeFileSync(to, bytes, { mode: 0o644 });
+  }
 }

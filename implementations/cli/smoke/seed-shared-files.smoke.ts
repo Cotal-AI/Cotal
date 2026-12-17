@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { sharedPlacements } from "../src/seed/shared.js";
+import { restoreShared, sharedPlacements } from "../src/seed/shared.js";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 let pass = 0;
@@ -223,6 +223,27 @@ try {
   placeCore(join(base, "wrong", "node_modules"), { bundle: `${bundle}!`, index });
   const wrongMessage = refusal(() => sharedPlacements("claude", wrong));
   check("a connector-core whose docs data is not the recorded bytes is refused", wrongMessage.includes("but the shipped copy is") && wrongMessage.endsWith("- reinstall cotal-ai"), wrongMessage);
+
+  // The file is read once, to check it, and the bytes checked are the bytes staged: swapping the source after the
+  // check cannot change what lands in the store. Both manifest versions are covered.
+  const staged = (label: string, payloadDir: string, source: (placed: ReturnType<typeof sharedPlacements>) => string): void => {
+    const placed = sharedPlacements("claude", payloadDir);
+    const original = readFileSync(source(placed));
+    writeFileSync(source(placed), "bytes swapped after the check");
+    const staging = join(base, `staging-${label}`);
+    restoreShared(staging, "claude", placed);
+    const landed = readFileSync(join(staging, "dist", "docs-bundle.bin"));
+    check(`${label}: the staged file is the bytes that were checked, not the source after it changed`, landed.equals(original) && !landed.equals(readFileSync(source(placed))), landed.toString());
+    writeFileSync(source(placed), original);
+  };
+  const swapV2 = publish(join(base, "swap2", "node_modules", "cotal-ai"), { claude: ["dist/docs-bundle.bin"] });
+  placeCore(join(base, "swap2", "node_modules"));
+  staged("a version 2 manifest", swapV2, (placed) => placed[0]!.source);
+  const swapV1 = publish(join(base, "swap1", "node_modules", "cotal-ai"), { claude: ["dist/docs-bundle.bin"] });
+  const swapShared = join(base, "swap1", "node_modules", "cotal-ai", "seeded-connectors", "_shared");
+  writeFileSync(join(swapShared, "docs-bundle.bin"), bundle);
+  writeFileSync(join(swapShared, "placements.json"), JSON.stringify({ v: 1, files, placements: { claude: ["dist/docs-bundle.bin"] } }));
+  staged("a version 1 manifest", swapV1, (placed) => placed[0]!.source);
 
   // An upgrade from a version 1 package: the old layout still seeds, from its own _shared copies.
   const upgraded = publish(join(base, "upgrade", "node_modules", "cotal-ai"));

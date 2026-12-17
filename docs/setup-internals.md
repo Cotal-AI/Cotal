@@ -427,8 +427,9 @@ Every connector bundle reads the same `cotal_docs` data (`docs-bundle.bin`, `doc
 any that differ from that one. `seeded-connectors/_shared/placements.json` (version 2) records each
 file's sha256 and every path the prepack removed it from, and the seed store reads the bytes from
 connector-core's `docs-bundle.bin` and `docs-index.bin` exports, resolved from the `cotal-ai` folder that
-owns the payload. It refuses any file whose bytes are not the recorded ones. A version 1 manifest, from
-an earlier release, has the files beside it in `_shared` and is read as before.
+owns the payload, checks the bytes against the recorded digest and writes those same bytes. The digest
+proves the bytes and says nothing about where the file was found. A version 1 manifest, from an earlier
+release, has the files beside it in `_shared` and is read the same way.
 
 `seed/paths.ts:shippedSourceDir` resolves each payload. In a source checkout it is the live source
 directory, `extensions/<pkg>` for a connector and `implementations/web` for `web`. In a published

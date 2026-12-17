@@ -42,10 +42,10 @@ export const SEEDED_EXTENSIONS: Readonly<Record<string, SeededExtension>> = {
 
 /** The files every seeded connector payload carries an identical copy of: the `cotal_docs` corpus
  *  and index each bundle reads from beside itself. The `cotal-ai` prepack removes them from each payload
- *  and records where in `seeded-connectors/<SEEDED_SHARED_DIR>/placements.json`; the one copy is the
- *  `docs-bundle.bin` and `docs-index.bin` exports of the `@cotal-ai/connector-core` that `cotal-ai`
- *  depends on, and the seed store puts a copy back at each recorded path, so an installed connector
- *  holds the files it was packed with. */
+ *  and records their sha256 and where in `seeded-connectors/<SEEDED_SHARED_DIR>/placements.json`. The seed
+ *  store reads each file from the `docs-bundle.bin` and `docs-index.bin` exports of `@cotal-ai/connector-core`,
+ *  checks its bytes against that digest, and writes those bytes at each recorded path, so an installed
+ *  connector holds the files it was packed with. */
 export const SEEDED_SHARED_FILES: readonly string[] = ["docs-bundle.bin", "docs-index.bin"];
 
 /** The `seeded-connectors/` directory that holds `placements.json`. Packages from before the docs data
