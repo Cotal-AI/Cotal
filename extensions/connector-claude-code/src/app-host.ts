@@ -342,15 +342,16 @@ export function createAppHost(o: AppHostOptions): AppHost {
       });
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
-      if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env, transcriptBoundary);
+      if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env);
       // Native ingress owns messages. Lifecycle forwarding has no command-hook reply consumer,
       // so it must not acquire a second delivery hold for context that nobody can receive.
       hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => turns?.idle() }) : undefined;
-      hooks?.adoptTranscript(binding!.path, "resume");
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
-      // The holder reports and retries journal failures from its normal adopt path.
-      if (binding && plane && o.commands) await plane.prepareCompactions(binding.path).catch(() => {});
+      if (binding) {
+        if (plane && transcriptBoundary !== undefined) await plane.prepareConnectedTranscript(binding.path, transcriptBoundary);
+        hooks?.adoptTranscript(binding.path, "resume");
+      }
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant, !!binding && !!config.userAuth) } : {}) };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });

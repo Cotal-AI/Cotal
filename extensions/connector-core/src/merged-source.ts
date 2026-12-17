@@ -39,18 +39,14 @@ function unpack(cursor: string): { harness: string; journal?: string } {
 export class DeltaMergedSource<T> implements DurableSource<Merged<T>> {
   readonly kind: string;
   private readonly journal: JsonlFileSource<DeltaRecord>;
-  private readonly startAt?: { harness: string; journal: string };
 
-  /** @param journalPath The journal the connector opened with {@link DeltaJournal.open}; it must exist.
-   *  @param harnessBoundary If bound before relays begin, capture the journal boundary now too. */
+  /** @param journalPath The journal the connector opened with {@link DeltaJournal.open}; it must exist. */
   constructor(
     private readonly harness: OrderedSource<T>,
     private readonly journalPath: string,
-    harnessBoundary?: string,
   ) {
     this.kind = `${harness.kind}+deltas`;
     this.journal = new JsonlFileSource<DeltaRecord>(journalPath);
-    if (harnessBoundary !== undefined) this.startAt = { harness: harnessBoundary, journal: this.journal.endSync() };
   }
 
   /** The merged cursor at a harness position, with the journal at its end now. A connector stores it
@@ -78,9 +74,9 @@ export class DeltaMergedSource<T> implements DurableSource<Merged<T>> {
    * in another process can cause, and goes where the read starts.
    */
   async read(cursor: string | undefined): Promise<SourceRead<Merged<T>>> {
-    const from = cursor === undefined ? this.startAt : unpack(cursor);
+    const from = cursor === undefined ? undefined : unpack(cursor);
     const h = await this.harness.read(from?.harness);
-    const journalFrom = from?.journal ?? this.startAt?.journal ?? this.journal.endSync();
+    const journalFrom = from?.journal ?? this.journal.endSync();
     const j = await this.journal.read(journalFrom);
     j.records.forEach((r) => assertDeltaRecord(r.value, `the line before ${this.journalPath} cursor ${r.cursor}`));
     const records: SourceRecord<Merged<T>>[] = [];

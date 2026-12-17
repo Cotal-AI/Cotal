@@ -32,16 +32,15 @@ export interface ClaudeEventPlane {
   deltas(list: readonly ClaudeTextDelta[]): void;
   /** Journal one edge of a compaction the mod relayed. Dropped until the plane has adopted its transcript. */
   compaction(edge: ModCompaction): void;
-  /** Position the connected journal before asking the mod to relay edges. */
-  prepareCompactions(path: string): Promise<void>;
+  /** Persist the connected transcript and journal boundary before adopting the transcript. */
+  prepareConnectedTranscript(path: string, cut: string): Promise<void>;
   /** The mod's reader was replaced or went away: the compactions open lose their feed. */
   feedLost(): void;
   stop(): void;
 }
 
 /** The managed and personal native paths use the same transcript, WAL and recovery semantics. */
-export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, env: NodeJS.ProcessEnv,
-  transcriptBoundary?: string): ClaudeEventPlane {
+export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, env: NodeJS.ProcessEnv): ClaudeEventPlane {
   const stop = new AbortController();
   const waitLive = (): Promise<void> => new Promise((resolve, reject) => {
     const release = () => {
@@ -60,30 +59,29 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   const own = agent.eventPlane.principal();
   const principal = principalKey(own.owner, own.actor).key;
   const workspaceRoot = resolveEventsStateRoot(env);
+  const walDir = (threadId: string) => ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
+  const openWal = (walPath: string, threadId: string) => EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
   let source: DurableSource<ClaudeEntry> | undefined;
-  let boundMerged: DeltaMergedSource<ClaudeEntry> | undefined;
+  let connectedSource: DeltaMergedSource<ClaudeEntry> | undefined;
   let mapper: ClaudeMapper | undefined;
   let thread: string | undefined;
   let streamPrimer: ClaudeStreamPrimer | undefined;
   const journal = new StreamJournal({
-    path: async (threadId) => (await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId })).deltaJournalPath,
+    path: async (threadId) => (await walDir(threadId)).deltaJournalPath,
     wake: (path) => events.flush(path),
   });
-  const bindMerged = (s: Awaited<ReturnType<StreamJournal["open"]>>) => {
-    // Keep this position across retries before the first pump checkpoints a merged cursor.
-    return boundMerged ??= new DeltaMergedSource(s.transcript, s.journalPath, transcriptBoundary);
-  };
   stop.signal.addEventListener("abort", () => journal.close());
   const events = new ClaudeEventHolder(async (transcriptPath, sessionSource) => {
     const s = await journal.open(transcriptPath);
-    const merged = transcriptBoundary === undefined
-      ? new DeltaMergedSource(new OrderedTranscript(source ??= await createBoundClaudeTranscriptSource(transcriptPath, sessionSource), transcriptPath), s.journalPath)
-      : bindMerged(s);
+    const merged = connectedSource ?? new DeltaMergedSource(
+      new OrderedTranscript(source ??= await createBoundClaudeTranscriptSource(transcriptPath, sessionSource), transcriptPath),
+      s.journalPath,
+    );
     await waitLive();
     const threadId = basename(transcriptPath, ".jsonl");
-    const { walPath, subjectPath } = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
+    const { walPath, subjectPath } = await walDir(threadId);
     const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
-    const wal = await EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
+    const wal = await openWal(walPath, threadId);
     const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
     const cursor = wal.frontier.sourceCursor;
     const stream = {
@@ -126,7 +124,17 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     },
     deltas: (list) => journal.deltas(list),
     compaction: (edge) => journal.compaction(edge),
-    prepareCompactions: async (path) => { bindMerged(await journal.open(path)); },
+    async prepareConnectedTranscript(path, cut) {
+      const { transcript, journalPath } = await journal.open(path);
+      const merged = new DeltaMergedSource(transcript, journalPath);
+      const threadId = basename(path, ".jsonl");
+      const { walPath } = await walDir(threadId);
+      const wal = await openWal(walPath, threadId);
+      // Checkpoint both positions before the command mod can journal the first edge.
+      if (wal.pending === null && wal.frontier.sourceCursor === undefined)
+        await wal.advanceCursorOnly(merged.start(cut));
+      connectedSource = merged;
+    },
     feedLost: () => journal.feedLost(),
     stop: () => stop.abort(),
   };
