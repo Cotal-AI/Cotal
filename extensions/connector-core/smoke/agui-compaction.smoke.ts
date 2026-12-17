@@ -42,8 +42,8 @@ function frozen(event: unknown): { verdict: string; path: string | undefined } {
   return { verdict: frozenBodyEgressVerdict([frame]), path: extraPropertyPath(frame as Record<string, unknown>) };
 }
 
-check("the CUSTOM table names the compaction marker beside the tool result marker",
-  COTAL_CUSTOM_EVENTS.length === 2 && COTAL_CUSTOM_EVENTS[0] === "cotal.toolResult" && COTAL_CUSTOM_EVENTS[1] === "cotal.context.compaction",
+check("the CUSTOM table names the tool result, run start and compaction markers in order",
+  JSON.stringify(COTAL_CUSTOM_EVENTS) === JSON.stringify(["cotal.toolResult", "cotal.runStarted", "cotal.context.compaction"]),
   COTAL_CUSTOM_EVENTS);
 
 const legal: Array<[string, unknown]> = [
