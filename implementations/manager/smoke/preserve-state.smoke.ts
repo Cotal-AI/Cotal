@@ -691,6 +691,19 @@ let openInventory: ManagerResumeAgent;
   } finally { delete connector.launchUnavailable; }
 }
 
+// A successful preflight cannot stand in for the deferred lookup. Without a preservation
+// cut the real OpenCode recoverer must refuse before any launch, even with no store to read.
+{
+  const legacy: Connector = { ...connector, name: "opencode", supportsSessionContinuation: true };
+  registry.register(legacy);
+  let spawns = 0;
+  const manager = managerWith((name) => { spawns++; return fakeHandle(name); });
+  const entry = { ...openInventory, launch: { ...openInventory.launch, connector: legacy.name } };
+  const result = await manager.resumePreserved(inventoryOf(entry));
+  check("legacy OpenCode resume without exit proof never starts a fresh conversation",
+    !result.ok && spawns === 0 && result.agents[0]?.reply.error?.includes("could not be identified (check-failed)") === true, result);
+}
+
 // The wire schema refuses a malformed backfillFloor and accepts an absent one (a pre-fx109
 // inventory, or a remote-authority manager that recorded no floor).
 {

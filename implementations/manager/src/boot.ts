@@ -228,6 +228,13 @@ export class ManagerBoot {
     }
   }
 
+  private connectorHostScope(): { owner?: string } | undefined {
+    if (this.runtimeKind !== "pty" || this.config.pooled) return undefined;
+    if (!this.userMode) return this.auth ? {} : undefined;
+    const owner = this.remoteAuthority?.owner;
+    return owner ? { owner } : undefined;
+  }
+
   async runStart(): Promise<void> {
     await this.admitExecutionState();
     this.staticLifecycle.start();
@@ -377,6 +384,7 @@ export class ManagerBoot {
     const lease = this.parts.lease;
     lease.leaseInfo = { holder: this.ep.ref().id, instanceId: this.managerInstanceId, runtime: this.runtimeKind, root: resolve(this.config.workspaceRoot), pid: process.pid };
     try {
+      await this.parts.connectorInventory.startConfiguredHost(this.config.workspaceRoot, this.config.space, this.connectorHostScope());
       console.error("manager startup: acquiring the instance liveness lease");
       lease.leaseRevision = await lease.acquireInstanceLease(lease.leaseInfo);
     } catch (e) {

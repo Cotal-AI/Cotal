@@ -34,6 +34,7 @@ import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { requirePrivateSeat } from './shared-store.js';
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-material";
@@ -276,6 +277,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const custody = userAuth !== undefined && refusal === undefined && uid !== undefined && lifecycleUid !== undefined;
   if (custody) prepareCredentialDirectory(agentHome, uid);
   lockLaunch(agentHome, name);
+  if (lifecycleUid) requirePrivateSeat(agentHome);
   if (userAuth && !custody) {
     process.stderr.write(`[cotal-connector] Accounts and MCP sign-in unavailable: ${refusalText ?? "this seat has no lifecycle"}.\n`);
   }

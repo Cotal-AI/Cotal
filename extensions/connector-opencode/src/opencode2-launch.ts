@@ -119,7 +119,7 @@ async function pinSession(api: OpenCodeApi, ref: ModelRef | undefined, root: Roo
 /** Start a root once. A reload checks the exact original ID at the same native location. A missing
  *  root or ambiguous create result does not authorize another create. A launch that pins a model
  *  stores it on the session, and a session the server answers without it ends the launch. */
-export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, title: string): Promise<RootSession> {
+export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, title: string, directory?: string): Promise<RootSession> {
   if (!launch.root) {
     const source = launch.forkSource;
     launch.forkSource = undefined;
@@ -127,7 +127,7 @@ export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, tit
     if (source) launch.root = forkApprovedOpenCodeSession(api, source).then(async (fork) => ref ? pinSession(api, ref, (await pinCall(ref, () => lookupRoot(api, fork.id))) ?? fork) : fork);
     else if (launch.target) launch.root = resolveContinuation(launch.target, (id) => lookupRoot(api, id)).then((root) => pinSession(api, ref, root));
     else {
-      const create = () => api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title, ...(ref ? { model: ref } : {}) }) }, 10_000).then(rootInfo);
+      const create = () => api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title, ...(directory && {location: {directory}}), ...(ref ? { model: ref } : {}) }) }, 10_000).then(rootInfo);
       launch.root = ref ? pinCall(ref, create).then((root) => requireStored(ref, root)) : create();
     }
     return launch.root;

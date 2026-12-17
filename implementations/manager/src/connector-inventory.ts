@@ -1,7 +1,7 @@
 import { delimiter, isAbsolute } from "node:path";
-import { oneLine, registry, rejectionText } from "@cotal-ai/core";
+import { globalConfigPath, oneLine, readCotalConfigFile, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
-import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import { extensionConnectors, installedProviderPackage, isReleaseExtension, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
 import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
@@ -103,6 +103,42 @@ export class ConnectorInventory {
     this.connectorStatuses = rows.sort((a, b) => a.agent.localeCompare(b.agent));
     if (!this.parts.seatLaunch.classSpawnEnabled())
       this.bootNotes.push("! manager: no agent application is available here, so a spawn without --on goes to another manager in this space");
+  }
+
+  private closeHost?: () => Promise<void>;
+
+  /** A project or a spawn request must never select a shared process for other seats. */
+  async startConfiguredHost(workspace: string, space: string, scope: { owner?: string } | undefined): Promise<void> {
+    if (!this.settings.installedExtensions || this.settings.execution === 'none') return;
+    const {connectors} = readCotalConfigFile(globalConfigPath());
+    for (const [name, config] of Object.entries(connectors ?? {})) {
+      const host = config.managerHost;
+      if (host === undefined) continue;
+      if (!host || typeof host.workspace !== 'string' || !isAbsolute(host.workspace) ||
+          typeof host.space !== 'string' || !host.space.trim()) throw Error(`invalid ${name} managerHost scope`);
+      if (host.workspace !== workspace || host.space !== space) continue;
+      if (!scope) throw Error('managerHost requires a dedicated authenticated PTY Manager');
+      if (this.closeHost) throw Error('only one connector host can own a Manager workspace');
+      if (!host.settings || typeof host.settings !== 'object' || Array.isArray(host.settings) ||
+          Object.keys(host).some(k => !['workspace', 'space', 'settings'].includes(k)))
+        throw Error(`invalid ${name} managerHost settings`);
+      const row = this.connectorStatuses.find(r => r.agent === name);
+      if (row?.state !== 'available') throw Error(row?.reason ?? `no installed ${name} harness for managerHost`);
+      const pkg = OFFICIAL_CONNECTORS[name];
+      const ext = loadExtensionsManifest().extensions.find(e => e.pkg === pkg);
+      if (!pkg || !ext || !isReleaseExtension(ext) || ext.version !== this.settings.expectedConnectorGeneration)
+        throw Error(`managerHost requires a matching installed release of ${name}`);
+      const connector = await this.parts.harnessResolution.resolveConnector(name);
+      if (installedProviderPackage(connector) !== pkg || !connector.startManagerHost)
+        throw Error(`installed ${name} does not provide managerHost`);
+      this.closeHost = await connector.startManagerHost({workspace, space, owner: scope.owner, binaries: row.binaries, settings: host.settings});
+    }
+  }
+
+  async stopConfiguredHost(): Promise<void> {
+    const close = this.closeHost;
+    this.closeHost = undefined;
+    await close?.();
   }
 
   /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
