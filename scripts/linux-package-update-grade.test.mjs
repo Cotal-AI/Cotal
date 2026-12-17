@@ -10,7 +10,10 @@ const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connector
 // Two readings fall inside the service's switch to the new worker, as the hosted run's did.
 const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old', generation: 'preparing' }), row(15, { generation: 'verifying' }),
   row(30), row(60), row(120), row(300)];
-const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt' };
+// The legacy receipt fields stay beside the run record's, so the cells that grade other parts read alike before and after the
+// versions part moves to the run record.
+const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt',
+  runOutcome: 'installed', runBefore: 'N', runAfter: 'N+1', lastInstalled: 'this-run' };
 const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered', releasedAfterTarget: true, seatProcessAtReply: 'alive', windowSeconds: 10 };
 const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
 const line = (lines, part) => lines.find(text => text.startsWith(`(${part}) `));
@@ -58,9 +61,9 @@ test('a target first read at the final sample is one observation and proves no s
   assert.match(line(gradeReceipt(timer({ rows })), 'b'), /: NOT PROVEN \(one target reading only, at 300 s\)$/);
 });
 
-test('the versions part needs the target package and a matching install record', () => {
-  for (const [field, value, reason] of [['packageAfter', 'N', 'package after: N'], ['receiptTo', 'other', 'receipt to: other'],
-    ['receiptPhase', 'failed', 'receipt phase: failed'], ['applied', 'different', 'applied record: different']]) {
+test('the versions part needs the target package and a run record that installed it', () => {
+  for (const [field, value, reason] of [['packageAfter', 'N', 'package after: N'], ['runOutcome', 'failed', 'run outcome: failed'],
+    ['runBefore', 'other', 'run before: other'], ['runAfter', 'N', 'run after: N']]) {
     assert.match(line(gradeReceipt(timer({ install: { ...installed, [field]: value } })), 'b'), failing(reason), field);
   }
 });
@@ -271,4 +274,19 @@ test('the readings whose status had no agents field are counted on their own lin
   const lines = gradeReceipt(timer({ rows }));
   assert.ok(lines.includes('readings whose status had no agents field: 2'));
   assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
+});
+
+// The run record is the one record of an install: the legacy receipt files may be absent or say something else.
+test('the versions part passes on the run record alone, whatever the legacy receipt files say', () => {
+  const run = { packageAfter: 'N+1', runOutcome: 'installed', runBefore: 'N', runAfter: 'N+1', lastInstalled: 'this-run' };
+  assert.match(line(gradeReceipt(timer({ install: run })), 'b'), /: PASS$/, 'legacy files absent');
+  const disagreeing = { ...run, receiptPhase: 'failed', receiptFrom: 'other', receiptTo: 'other', applied: 'absent' };
+  assert.match(line(gradeReceipt(timer({ install: disagreeing })), 'b'), /: PASS$/, 'legacy files disagree');
+});
+
+// The last-installed pointer must name this route's own run. Absent, unreadable or another run's is not this install.
+test('the versions part needs the last-installed pointer to name this run', () => {
+  for (const value of ['absent', 'other', 'unreadable']) {
+    assert.match(line(gradeReceipt(timer({ install: { ...installed, lastInstalled: value } })), 'b'), failing(`last installed: ${value}`), value);
+  }
 });
