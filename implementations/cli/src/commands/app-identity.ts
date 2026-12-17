@@ -70,6 +70,7 @@ export const appIdentityFlags = [
   { name: "events", type: "boolean", description: "provision: a real native transcript source is bound" },
   { name: "watch-approval", type: "boolean", description: "provision: check an approval without claiming issued material" },
   { name: "selection", type: "string", value: "<json>", description: "provision: channels, role and capabilities to request within your own grant" },
+  { name: "suggest", type: "boolean", description: "provision: on a signed-in mesh whose authority offers suggestions, a new request suggests spawn and run" },
   // Every provision on a signed-in mesh needs a person's approval, with or without this flag. A caller
   // passes it so that an earlier CLI, which opened signed-in identities without approval, refuses
   // the unknown flag first.
@@ -177,7 +178,7 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
     }
   }
   if (t.mode === "user") {
-    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true);
+    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true, values.suggest === true);
     return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
   // What a host that died without retiring left behind is retired first.

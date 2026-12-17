@@ -289,6 +289,14 @@ who can read the event channel. Decline the connection if you do not want this s
 A request without a selection proposes nothing beyond these rights: no role,
 capabilities or ordinary channel reads.
 
+When a native Code or Codex conversation calls `cotal_connect` and leaves `capabilities` out, the
+plugin also sends `suggested: ["run", "spawn"]` with a new request, if the mesh advertises
+`conversationIdentitySuggestions` version 1. It is advice for the approval page, which can show
+each item already ticked when the person holds it. The person can untick either, and the issued
+grant is what they approved. An empty `capabilities` list asks for neither, and a resume or a request
+for a saved approval's replacement sends no suggestion. A mesh that does not advertise it gets the
+request it always got.
+
 `cotal_connect` in a native Code session also takes a selection: `channels` to read
 (`access: "read"`) or read and post to (`"read-post"`), a `role`, and `capabilities` (`spawn`,
 `run`). The selection is a proposal. The person may approve it, change it within their own current
