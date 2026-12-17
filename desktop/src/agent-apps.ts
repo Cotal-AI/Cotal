@@ -6,7 +6,7 @@ import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./m
 import { icon } from "./icons";
 import { revealInScroller } from "./reveal";
 import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
-import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { chatsState, appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -34,7 +34,7 @@ function logo(name: string): HTMLElement {
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
 /** One bridge request; progress lines arrive through `onLine`. */
-async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string }, onLine?: (line: string) => void, origin: RequestOrigin = false): Promise<AppResult> {
+async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string } | { op: "agent-app-setup"; name: string; space?: string }, onLine?: (line: string) => void, origin: RequestOrigin = false): Promise<AppResult> {
   const events = new Channel<Frame & { name?: string }>();
   events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
   const result = requireResult(await send(request, events, origin));
@@ -49,6 +49,11 @@ type ActionKind = NonNullable<RowView["action"]>["kind"];
 function statusNodes(view: RowView): Node[] {
   const mark = view.tone === "warn" || view.tone === "failed" ? "warning" : view.tone === "busy" ? "spinner" : undefined;
   return [...(mark ? [icon(mark)] : []), document.createTextNode(view.status)];
+}
+
+function focusAppPart(target: HTMLElement): void {
+  target.focus({ preventScroll: true });
+  revealInScroller(target);
 }
 
 function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act: (kind: ActionKind) => void): HTMLButtonElement {
@@ -135,7 +140,10 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   // The state's own words are the facts below; the row's sentence shows only for an action, a source or a blocker. A running
   // action's sentence is the panel's progress line, so the detail does not repeat it.
   const status = view.tone !== "busy" && (active || view.tone === "missing" || view.tone === "off" || app.pendingCodexUpdate) ? view.status : undefined;
-  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled]);
+  const chats = chatsState(app);
+  const chatsFact = chats === "set-up" ? "Set up" : chats === "not-set-up" ? "Not set up" : chats === "needs-attention" ? "Needs attention" : chats === "unknown" ? "Cotal can't check this" : undefined;
+  const chatsRows = (app.chats?.rows ?? []).filter(row => row?.action === "connector");
+  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled, chatsFact, app.chats?.explain, chatsRows]);
   if (body.dataset.key === key) return;
   body.dataset.key = key; body.dataset.state = view.tone;
   const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
@@ -147,8 +155,16 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   if (status) { const line = document.createElement("p"); line.className = "app-status"; line.append(...statusNodes(view)); parts.push(line); }
   const extra = document.createElement("div"); extra.className = "app-extra"; renderExtra(extra, view); parts.push(extra);
   const facts = document.createElement("dl"); facts.className = "row-group app-facts";
-  facts.append(fact("Installation", installation), ...(account ? [fact("Account", account)] : []));
+  facts.append(fact("Installation", installation), ...(account ? [fact("Account", account)] : []), ...(chatsFact ? [fact("Your own chats", chatsFact)] : []));
   parts.push(facts);
+  if (chatsFact && app.chats?.explain) parts.push(text("app-detail-note", app.chats.explain));
+  // The provider's own row texts are written for a terminal, so they stay under Details and never become the app's message.
+  if (chatsRows.length) {
+    const details = document.createElement("details"); details.className = "app-chats-details";
+    const summary = document.createElement("summary"); summary.textContent = "Details";
+    const pre = document.createElement("pre"); pre.textContent = chatsRows.map(row => `${row.label}: ${row.text}`).join("\n");
+    details.append(summary, pre); parts.push(details);
+  }
   if (usesUv(app)) parts.push(text("app-detail-note", "Cotal uses uv to set up Hermes when you start an agent."));
   if (view.action) {
     const holder = document.createElement("div"); holder.className = "app-action";
@@ -179,6 +195,8 @@ export interface AgentAppsHost {
   request: ReturnType<typeof daemonRequests>["send"];
   announce(message: string): void;
   openUrl(url: string): void;
+  /** The space selected on Home, whose sign-in the chat setup is for. */
+  space?(): string | undefined;
   /** Something the main window shows changed: readiness, a running action or the list. */
   changed(): void;
 }
@@ -257,7 +275,7 @@ export class AgentApps {
     this.focusNext = this.selected; this.selected = undefined; this.host.changed();
   }
 
-  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "opening-recovery"); }
+  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "setting-up" || item.kind === "opening-recovery"); }
 
   observeRunningAgents(count: number | undefined, now = Date.now()): void {
     if (typeof count !== "number") return;
@@ -305,6 +323,7 @@ export class AgentApps {
           const activity = this.activity.get(app.name);
           if (activity?.kind !== "failed") continue;
           const next = rowView(app, undefined, this.host.platform()).action?.kind;
+          if (activity.action === "set-up-chats") { if (next !== "open-chats") this.activity.delete(app.name); continue; }
           if (activity.action === "sign-in" && next === "check-again" && app.state === "auth-unknown") continue;
           if (next !== activity.action) this.activity.delete(app.name);
         }
@@ -385,7 +404,7 @@ export class AgentApps {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
-  private progress(name: string, kind: "installing" | "updating" | "signing-in"): (line: string) => void {
+  private progress(name: string, kind: "installing" | "updating" | "signing-in" | "setting-up"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
       if (kind === "updating" && codexUpdateStatus(current?.kind === "updating" ? current.line : undefined) !== codexUpdateStatus(line)) {
@@ -533,6 +552,26 @@ export class AgentApps {
     } finally { this.host.changed(); }
   }
 
+  /** Run the app's own chat setup once. Only the status read after it says whether it worked. */
+  async setUpChats(name: string): Promise<void> {
+    if (this.busy || this.checkingAgain || this.readOnly) return;
+    const title = this.apps?.find(app => app.name === name)?.title ?? name;
+    this.activity.set(name, { kind: "setting-up" }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
+    this.host.announce(`Setting up chats for ${title}.`);
+    try {
+      const space = this.host.space?.();
+      await appRequest(this.host.request, { op: "agent-app-setup", name, ...(space ? { space } : {}) }, this.progress(name, "setting-up"));
+      this.activity.delete(name);
+      this.host.announce(`Checking ${title}.`);
+      await this.load();
+    } catch (error) {
+      if (this.recheckAfterRefusal(name, error)) return;
+      const remedy = error instanceof DaemonRefusal && error.remedy ? `. ${error.remedy}` : "";
+      this.activity.set(name, { kind: "failed", action: "set-up-chats", message: `${refusalMessage(error)}${remedy}`, ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
+      this.host.announce(`Chats for ${title} were not set up.`);
+    } finally { this.host.changed(); }
+  }
+
   private async openRecovery(name: string): Promise<void> {
     const activity = this.activity.get(name);
     if (this.busy || this.checkingAgain || this.readOnly || activity?.kind !== "update-failed" || activity.recovery !== "folder") return;
@@ -551,6 +590,8 @@ export class AgentApps {
   }
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
+    if (kind === "open-chats" || kind === "set-up-chats" && this.selected !== app.name) { this.open(app.name); return; }
+    if (kind === "set-up-chats") { void showActionProgress("Setting up chats…", () => this.setUpChats(app.name)); return; }
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
     if (kind === "check-again") { void showActionProgress(progressCopy.readApps, () => this.load(true)); return; }
     if (kind === "open-codex-folder") {
@@ -564,21 +605,39 @@ export class AgentApps {
     else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
+  /** Only the control losing focus chooses a replacement. A pending read never owns focus after the person moves it. */
+  private keepCheckFocus(list: HTMLElement, refresh: HTMLButtonElement, detail: AppDetailView, keys: ReadonlySet<string>, lostDetail: boolean): void {
+    const focused = list.ownerDocument.activeElement;
+    if (!focused) return;
+    const title = list.ownerDocument.getElementById("apps-title")!;
+    const row = list.contains(focused) ? focused.closest<HTMLElement>("[data-app]") : null;
+    if ((lostDetail && detail.root.contains(focused)) || (row && !keys.has(row.dataset.app!))) focusAppPart(title);
+    else if (focused === refresh && (this.checkingAgain || !this.showCheckAgain || lostDetail)) focusAppPart(this.selected ? detail.title : title);
+    else if (this.checkingAgain && focused.matches(".app-action button:not(.text-button)")) {
+      if (row) focusAppPart(row.querySelector<HTMLElement>(".app-open")!);
+      else if (detail.body.contains(focused)) focusAppPart(detail.title);
+    }
+  }
+
   renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement, detail: AppDetailView, listParts: readonly HTMLElement[]): void {
     const text = this.error ?? this.message;
     if (message.textContent !== text) message.textContent = text;
     message.classList.toggle("error", !!this.error);
     message.classList.toggle("warning", !this.error && this.servicePending && !this.waitingForAgents && !!text);
-    refresh.disabled = this.busy || this.checkingAgain;
+    const disabled = this.busy || this.checkingAgain;
+    const keys = new Set(this.apps?.map(app => app.name));
+    const lostDetail = this.selected !== undefined && !keys.has(this.selected);
+    if (lostDetail) { this.selected = undefined; this.focusNext = undefined; }
+    // Reveal the list before focusing its heading. Keep the old control enabled and visible until focus moves.
+    if (this.selected === undefined) for (const part of listParts) part.hidden = false;
+    this.keepCheckFocus(list, refresh, detail, keys, lostDetail);
+    if (this.selected !== undefined) for (const part of listParts) part.hidden = part !== refresh.parentElement || !this.detailNeedsCheckAgain();
+    detail.root.hidden = this.selected === undefined;
+    refresh.disabled = disabled;
     refresh.textContent = "Check again";
     list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
-    if (this.selected !== undefined && !this.apps?.some(app => app.name === this.selected)) { this.selected = undefined; this.focusNext = undefined; }
-    // The list stays in place while a detail shows, so rows keep their nodes, progress and positions.
-    for (const part of listParts) part.hidden = this.selected !== undefined && (part !== refresh.parentElement || !this.detailNeedsCheckAgain());
-    detail.root.hidden = this.selected === undefined;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }
-    const keys = new Set(this.apps.map(app => app.name));
     for (const node of Array.from(list.children)) if (!keys.has((node as HTMLElement).dataset.app ?? "")) node.remove();
     this.apps.forEach((app, index) => {
       let row = Array.from(list.children).find(node => (node as HTMLElement).dataset.app === app.name) as HTMLElement | undefined;
@@ -586,7 +645,7 @@ export class AgentApps {
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       const view = this.view(app);
       renderRow(row, app, view, kind => this.act(app, kind), () => this.open(app.name));
-      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy || this.checkingAgain; });
+      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = disabled; });
     });
     const shown = this.apps.find(app => app.name === this.selected);
     if (shown) {
@@ -596,7 +655,7 @@ export class AgentApps {
       }
       detail.title.textContent = shown.title;
       const view = this.detailView(shown);
-      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), this.busy || this.checkingAgain);
+      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), disabled);
     }
     this.renderElsewhere(detail, shown);
     const target = this.focusNext;
@@ -668,7 +727,14 @@ export class AgentApps {
   /** What a detail renders: a read-only copy shows the facts and no action, as its list does; only an open sign-in page stays. */
   private detailView(app: AgentApp): RowView {
     const view = this.view(app);
-    if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
+    if (this.readOnly && view.action?.kind !== "open-page") { delete view.action; return view; }
+    // The detail is where chat setup runs: the row's "Set up chats…" becomes the button, which also stays, disabled, while it runs.
+    const state = chatsState(app), ready = app.state === "signed-in" || app.state === "installed";
+    const setup = { kind: "set-up-chats", label: "Set up chats" } as const;
+    // A provider that reports its setup unavailable here gets no button in any state; its rows still say why.
+    if (app.chats?.setup !== true) { if (view.action?.kind === "open-chats" || view.action?.kind === "set-up-chats") delete view.action; return view; }
+    if (this.activity.get(app.name)?.kind === "setting-up" || view.action?.kind === "open-chats" || view.action?.kind === "set-up-chats") view.action = setup;
+    else if (!view.action && ready && view.tone !== "busy" && state !== undefined && state !== "set-up") view.action = setup;
     return view;
   }
 

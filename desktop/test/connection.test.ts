@@ -99,6 +99,43 @@ test("launch readiness, connector recovery and polling follow the selected space
     doc.getElementById("space")!.dispatchEvent(new win.Event("change"));
     await settle();
   };
+  const removeFirst = async () => {
+    const before = calls.length;
+    const row = doc.querySelector<HTMLElement>('#connected-spaces [data-space="first"]');
+    const where = `title "${title()}", connected-panel hidden ${doc.getElementById("connected-panel")!.hidden}, recovery-panel hidden ${doc.getElementById("recovery-panel")!.hidden}, rows [${[...doc.querySelectorAll("[data-space]")].map(item => `${item.closest("ul, ol")?.id ?? "?"}:${(item as HTMLElement).dataset.space}`).join(" ")}]`;
+    assert.ok(row, `the first space has a row in Spaces using this computer (${where})`);
+    const remove = row.querySelector<HTMLButtonElement>(".space-actions button");
+    assert.ok(remove, `the first space's row has an action button (${where})`);
+    assert.equal(remove.disabled, false, `the Remove button is enabled (${where})`);
+    const hidden = remove.closest("[hidden]");
+    assert.ok(!hidden, `the Remove button is not inside a hidden element: ${hidden?.id || hidden?.className} (${where})`);
+    assert.equal(remove.textContent, "Remove");
+    remove.click(); await settle();
+    const question = row.querySelector<HTMLElement>(".remove-confirmation")!;
+    assert.equal(doc.activeElement, question.querySelector('[data-part="cancel"]'));
+    assert.equal(calls.slice(before).filter(call => call.op === "service-disconnect").length, 0);
+    question.querySelector<HTMLButtonElement>('[data-part="remove"]')!.click(); await settle();
+    assert.deepEqual(calls.slice(before).filter(call => call.op === "service-disconnect").map(call => ({ ...call })), [{ op: "service-disconnect", space: "first" }]);
+    assert.equal(row!.isConnected, false);
+    assert.equal(doc.querySelector('#connected-spaces [data-space="first"]'), null);
+  };
+  const chooseFirstAgain = async () => {
+    const before = calls.length;
+    assert.equal(button("another-space").closest("[hidden]"), null);
+    button("another-space").click(); await settle();
+    const picker = doc.querySelector<HTMLSelectElement>("#space")!;
+    assert.equal(picker.closest("[hidden]"), null);
+    assert.equal(button("sync").disabled, false, "stale replies cannot clear service readiness");
+    // The pre-removal Manager snapshot cannot establish that the space is free. Let the next status reach the open picker.
+    await tick!(); await settle();
+    assert.equal(calls.slice(before).filter(call => call.op === "status").length, 1);
+    assert.equal(picker.value, "");
+    assert.equal(picker.querySelector<HTMLOptionElement>('[value="first"]')?.disabled, false);
+    await select("first");
+    assert.equal(button("connect").closest("[hidden]"), null);
+    assert.equal(button("connect").disabled, false, "reconnect stays available after a current read");
+    assert.deepEqual(calls.slice(before).filter(call => ["setup", "space-intent", "service-disconnect"].includes(call.op)), []);
+  };
   const holdRefresh = async (op = "status", fail = false) => {
     holdOperation = op;
     rejectHeld = fail;
@@ -161,19 +198,19 @@ test("launch readiness, connector recovery and polling follow the selected space
     await select("first");
     assert.equal(button("connect").disabled, true);
     const releaseConnected = await holdRefresh();
-    button("disconnect").click();
-    await settle();
+    await removeFirst();
     assert.equal(title(), disconnectedTitle());
     assert.equal(doc.getElementById("notice")!.textContent, "", "disconnect uses one status sentence without a duplicate notice");
-    assert.equal(button("connect").disabled, false);
-    await releaseConnected();
+    assert.equal(button("another-space").disabled, false);
+    await releaseConnected(); await settle();
     assert.equal(title(), disconnectedTitle(), "old connected status cannot undo disconnect");
-    assert.equal(button("connect").disabled, false, "reconnect stays available");
+    assert.equal(doc.querySelector('#connected-spaces [data-space="first"]'), null, "a late reply cannot restore the removed row");
     const beforeDisconnected = browserUrls.length;
     assert.equal(button("dashboard").disabled, true);
     button("dashboard").click(); button("dashboard").dispatchEvent(new win.Event("click")); await settle();
     assert.equal(browserUrls.length, beforeDisconnected, "disconnect clears the old Manager dashboard target");
 
+    await chooseFirstAgain();
     const releaseDisconnected = await holdRefresh();
     button("connect").click();
     await settle();
@@ -188,23 +225,23 @@ test("launch readiness, connector recovery and polling follow the selected space
     assert.equal(calls.filter((call) => call.op === "setup").length, afterReconnect);
 
     const releaseReady = await holdRefresh("status");
-    button("disconnect").click();
-    await settle();
+    await removeFirst();
     const serviceReads = calls.filter((call) => call.op === "service-status").length;
-    await releaseReady();
+    await releaseReady(); await settle();
     assert.equal(calls.filter((call) => call.op === "service-status").length, serviceReads, "stale readiness reply cannot continue a refresh");
     assert.equal(title(), disconnectedTitle());
+    await chooseFirstAgain();
     button("connect").click();
     await settle();
 
     for (const op of ["status"]) {
       const releaseError = await holdRefresh(op, true);
-      button("disconnect").click();
-      await settle();
-      await releaseError();
+      await removeFirst();
+      await releaseError(); await settle();
       assert.equal(title(), disconnectedTitle(), `stale ${op} failure cannot overwrite disconnect`);
-      assert.equal(button("connect").disabled, false, "stale error cannot clear daemon readiness");
+      assert.equal(button("another-space").disabled, false, "the picker stays available after a stale error");
       assert.notEqual(doc.getElementById("notice")!.textContent, "Error: delayed status failure");
+      await chooseFirstAgain();
       button("connect").click();
       await settle();
       assert.equal(title(), "This computer is connected");
@@ -417,18 +454,19 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
       },
     };
     const settle = async () => { for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
-    // The app is newer than the running service: the main screen says Cotal is updating and offers no button.
-    const mainScreenSaysUpdating = () => {
+    // A version difference without a receipt or activation phase is not an update step.
+    const mainScreenStaysConnected = () => {
       assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Working");
-      assert.equal(doc.getElementById("connection-title")!.textContent, "Cotal is updating");
-      assert.equal(doc.getElementById("connection-description")!.textContent, "Your agents keep running.");
+      assert.equal(doc.getElementById("connection-title")!.textContent, "This computer is connected");
+      assert.equal(doc.getElementById("applied-update")!.hidden, true);
+      assert.doesNotMatch(doc.getElementById("connection-description")!.textContent!, /agents keep running/);
       assert.equal(doc.getElementById("recovery-panel")!.hidden, true, "no card and no button on the main screen");
     };
     try {
       win.eval(bundle.code);
       await settle();
       assert.equal(doc.documentElement.dataset.watchMode, "refused-unknown-op");
-      mainScreenSaysUpdating();
+      mainScreenStaysConnected();
       assert.equal(delays.at(-1), 60_000, "VERSION_MISMATCH schedules a 60 s status recheck");
 
       // First 60 s recheck while daemon is still 0.164.14 stays in VERSION_MISMATCH.
@@ -436,7 +474,7 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
       await tickFn!();
       await settle();
       assert.equal(calls.filter(c => c.op === "status").length, statusBeforeStillSkewed + 1);
-      mainScreenSaysUpdating();
+      mainScreenStaysConnected();
 
       // Another process updates the daemon to 0.164.15; next 60 s recheck notices and opens status-watch without a click.
       daemonUpgraded = true;

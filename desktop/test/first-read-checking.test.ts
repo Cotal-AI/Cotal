@@ -115,22 +115,25 @@ for (const [from, target] of [["0.205.0", "0.205.1"], ["0.205.0", "0.206.0"]] as
 }
 
 // After the first reply the window says what it says today for each kind of reply.
-for (const [reply, home] of [
-  ["idle-target", /^(?!Checking the background service).*$/],
-  ["unknown-inventory", /^Checking agent apps…$/],
+// The update line sits beside the connection (#applied-update); a reply with none leaves Home's own description.
+for (const [reply, home, line] of [
+  ["idle-target", /^(?!Checking the background service).*$/, "description"],
+  ["unknown-inventory", /^Checking agent apps…$/, "applied-update"],
   // An older idle service gets the window's one automatic setup after the reply (the stub answers it UNKNOWN_OP, so the service
   // stays older); the interval then holds the next attempt, so Home and Settings say the service is being checked.
-  ["older", /^Checking the background service…$/],
-  ["not-running", /^Restarting the background service…$/],
+  ["older", /^Checking the background service…$/, "applied-update"],
+  ["not-running", /^Restarting the background service…$/, "description"],
 ] as const) {
   test(`control: after the first reply (${reply}), Home says what it says today`, async () => {
     const a = await app({ from: "0.205.0", target: "0.205.1", reopen: true, reply });
     try {
       await a.release();
-      const now = a.node("connection-description").textContent ?? "";
+      const now = a.node(line === "description" ? "connection-description" : "applied-update").textContent ?? "";
       shown(`Home after the reply (${reply})`, [now]);
       assert.match(now, home);
       assert.equal(a.count("restart"), 0, "no restart is sent");
+      if (line === "applied-update") assert.equal(a.node("recovery-panel").hidden, true, "a wait offers no Repair");
+      if (reply === "unknown-inventory") assert.equal(a.node("connection-title").textContent, "This computer is connected");
       if (reply === "older") {
         assert.equal(a.count("setup"), 1, "one automatic setup, and no second within the interval");
         assert.equal(a.node("settings-update-summary").textContent, CHECKING, "Settings says what Home says");

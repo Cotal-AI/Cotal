@@ -629,7 +629,7 @@ if (args === "plugin list --marketplace cotal-mesh") {
       await setup();
       assert.deepEqual(written, [marketplaceMcp, cachedMcp], "repair reports only the changed and recreated files");
       assert.deepEqual(codexSetupProvider.status!({ version: version.split("+")[0]!, skillsRemedy: "" }), [
-        { label: "Codex plugin", state: "off", text: "disabled" },
+        { action: "connector", label: "Codex plugin", state: "off", text: "disabled" },
       ]);
       assert.equal(readFileSync(config, "utf8"), disabledConfig);
       chmodSync(config, 0o444);

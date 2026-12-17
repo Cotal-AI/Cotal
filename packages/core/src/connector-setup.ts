@@ -24,8 +24,7 @@ export interface ConnectorSetupInput {
   readonly machineHost?: boolean;
   /** Absolute harness paths that the machine Manager already resolved and pinned. */
   readonly resolvedBinaries?: Readonly<Record<string, string>>;
-  /** The PATH {@link resolvedBinaries} were resolved on, for a run of one of them to start what it needs by name. Absent when
-   *  no application PATH was read; a run then keeps its own PATH. */
+  /** The host's application PATH for looking up the harness and running its commands. Absent when the host uses its own PATH. */
   readonly resolvedPath?: string;
   /** Current authored skills for refreshing an already installed skills integration. */
   readonly skills?: ConnectorSkillsSetupInput;
@@ -76,6 +75,8 @@ export interface ConnectorAssist {
 
 /** Generic Cotal inputs a provider's status check compares against. */
 export interface ConnectorStatusInput {
+  /** Application search path used by the host to discover this harness. */
+  readonly resolvedPath?: string;
   /** Executables the host already resolved for this connector, keyed by harness; report on supplied executables instead of looking them up on PATH. */
   readonly resolvedBinaries?: Readonly<Record<string, string>>;
   /** The running CLI's release, the version connector-installed assets are expected at. */
@@ -89,6 +90,8 @@ export interface ConnectorStatusInput {
 /** One machine-status row a provider reports for its harness. `ok` renders green, `warn` yellow,
  * `error` red and `off` dim. */
 export interface ConnectorStatusRow {
+  /** Rows required for personal chat setup. Unmarked diagnostics do not establish readiness. */
+  readonly action?: "connector";
   readonly label: string;
   readonly state: "ok" | "warn" | "error" | "off";
   readonly text: string;
@@ -106,7 +109,7 @@ export interface ConnectorSetupProvider extends Extension {
   /** Optional bounded native readiness check, including an app-bundled executable outside PATH.
    * Overrides the setup executable check, not the connector's managed-launch requirements. Evaluated
    * at setup discovery/action boundaries, never during registration. Refresh obligations bypass it. */
-  readonly available?: () => boolean;
+  readonly available?: (resolvedPath?: string) => boolean;
   readonly connector?: ConnectorSetupAction<ConnectorSetupInput>;
   /** Brings what {@link connector} installed earlier up to this release and installs nothing new. A
    * repeat `cotal setup` and `cotal update` run it, so an upgrade reaches the harness's own copy. */
