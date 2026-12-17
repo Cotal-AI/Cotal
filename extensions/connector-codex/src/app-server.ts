@@ -331,6 +331,7 @@ export class AppServerDriver extends EventEmitter {
   private readonly pending = new Map<number, Pending>();
   private threadId?: string;
   private threadBuild?: string;
+  private serverBuild?: string;
   private threadProvider?: string;
   /** Every turn currently running on the thread — OURS and the attached TUI's alike. The
    *  app-server broadcasts turn lifecycle to every client, so with a UI attached this host sees
@@ -608,6 +609,11 @@ export class AppServerDriver extends EventEmitter {
     return this.isCurrent(gen) && this.thread === threadId && result?.thread?.id === threadId && result.thread.status?.type === "idle";
   }
 
+  /** The app-server running this thread. A resumed thread's cliVersion names its creator. */
+  get activeBuild(): string | undefined {
+    return this.terminal ? undefined : this.serverBuild;
+  }
+
   /** Only qualified builds supply the turn summaries used by Checkpoints. */
   get supportsCheckpoints(): boolean {
     return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
@@ -689,6 +695,7 @@ export class AppServerDriver extends EventEmitter {
     this.terminal = false;
     this.threadId = undefined;
     this.threadBuild = undefined;
+    this.serverBuild = undefined;
     this.threadProvider = undefined;
     this.mcpStatus.clear();
     // A fresh capability token per incarnation: a restarted app-server invalidates the old one,
@@ -778,6 +785,7 @@ export class AppServerDriver extends EventEmitter {
         /* the child is already gone */
       }
       this.ws = undefined;
+      this.serverBuild = undefined;
       this.emit("closed", code);
     };
     child.on("exit", (code, signal) => finalize(code ?? (signal ? 1 : 0)));
@@ -824,7 +832,11 @@ export class AppServerDriver extends EventEmitter {
     })) as { userAgent?: string };
     this.notify("initialized");
     if (init?.userAgent) this.log(`app-server up: ${init.userAgent}`);
-    return this.openThread(threadId, gen);
+    const id = await this.openThread(threadId, gen);
+    // Codex prefixes initialize.userAgent with originator/build_version, before the OS and client suffix.
+    if (this.isCurrent(gen) && this.ws && typeof init?.userAgent === "string")
+      this.serverBuild = /^[^\s/]+\/(\d+\.\d+\.\d+)(?: |$)/.exec(init.userAgent)?.[1];
+    return id;
   }
 
   /** Resume by ID in the seat's CODEX_HOME, without importing a history or supplying a path. */
