@@ -15,10 +15,11 @@
  * Every cell runs the CLI as the ordinary user. Two hosts:
  *  - with no `/var/lib/cotal-package-update`, the update's setting is unread, so `--self` starts nothing; only the check reaches a
  *    start there;
- *  - with a TEST-OWNED state folder: `/var/lib/cotal-package-update` exists, is writable by this account, and
- *    COTAL_SMOKE_TEST_OWNED_STATE=1. Root only creates that folder for this account in a disposable container; the CLI never runs
- *    as root. The suite writes only `runs/` and `automatic-off` there, and removes what it wrote. The administrator's approval is not
- *    modelled: the stand-in's start never prompts.
+ *  - with a TEST-OWNED state folder: COTAL_SMOKE_TEST_OWNED_STATE=1, and `/var/lib/cotal-package-update` is a real directory (not a
+ *    link), owned by this account and EMPTY when the suite starts, and the suite creates `runs/` in it itself. Root only provides
+ *    that empty folder for this account in a disposable container (an empty ephemeral mount); the CLI never runs as root. If
+ *    anything is already there, those cells read NOT REACHED and nothing is touched. The suite removes only the exact files it wrote,
+ *    by name, and the `runs/` folder it created. The administrator's approval is not modelled: the stand-in's start never prompts.
  * A cell its host cannot reach reads NOT REACHED with the reason, and the suite exits 1 then. Every printed line is a fixed label or
  * a count: nothing the CLI printed, no path.
  *
@@ -52,7 +53,7 @@
  * Needs the CLI built (`bin/dist`). Run: tsx bin/smoke/update-linux-package.smoke.ts
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
@@ -166,7 +167,7 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
     STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
-    STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? join(RUNS_DIRECTORY, extra.runFile.name) : "",
+    STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
     npm_config_registry: "http://127.0.0.1:1", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "1000",
     ...(npm ? { npm_config_prefix: npmPrefix } : {}),
@@ -234,21 +235,30 @@ const checkRun = (id: string, outcome: "none" | "newer-available"): string => JS
 /** Whether the packaged run stopped short of the CLI's own registry check and of npm. */
 const stayedInPackage = (r: Run): boolean => r.npmCalls === 0 && !r.output.includes(REGISTRY_CHECK);
 /** The state folder is this suite's only when root made it for this account in a disposable container and said so. */
+/** Whether this suite created `runs/` itself; only then does it remove that folder, and only once it is empty again. */
+let createdRuns = false;
 function testOwnedState(): boolean {
-  if (process.env.COTAL_SMOKE_TEST_OWNED_STATE !== "1" || !existsSync(STATE_DIRECTORY) || existsSync(OFF_MARKER)) return false;
+  if (process.env.COTAL_SMOKE_TEST_OWNED_STATE !== "1") return false;
   try {
-    mkdirSync(RUNS_DIRECTORY, { recursive: true });
-    writeFileSync(join(RUNS_DIRECTORY, ".probe"), ""); rmSync(join(RUNS_DIRECTORY, ".probe"));
-    writeFileSync(OFF_MARKER, ""); rmSync(OFF_MARKER);
+    const state = lstatSync(STATE_DIRECTORY);
+    if (!state.isDirectory() || state.uid !== process.getuid?.() || readdirSync(STATE_DIRECTORY).length !== 0) return false;
+    mkdirSync(RUNS_DIRECTORY);
+    createdRuns = true;
     return true;
   } catch { return false; }
 }
-/** The state as a cell needs it: no run files, automatic installs on or off, and any run files already there. */
+/** The exact files this suite put in the state folder, by name: the only things it ever removes there. */
+const written = new Set<string>();
+const own = (path: string): string => { written.add(path); return path; };
+function removeWritten(): void {
+  for (const path of written) rmSync(path, { force: true });
+  written.clear();
+}
+/** The state as a cell needs it: this suite's earlier files gone, automatic installs on or off, and the cell's own run files. */
 function setState(off: boolean, files: readonly { readonly name: string; readonly text: string }[] = []): void {
-  for (const name of readdirSync(RUNS_DIRECTORY)) rmSync(join(RUNS_DIRECTORY, name), { force: true });
-  rmSync(OFF_MARKER, { force: true });
-  if (off) writeFileSync(OFF_MARKER, "");
-  for (const file of files) writeFileSync(join(RUNS_DIRECTORY, file.name), file.text);
+  removeWritten();
+  if (off) writeFileSync(own(OFF_MARKER), "", { flag: "wx" });
+  for (const file of files) writeFileSync(own(join(RUNS_DIRECTORY, file.name)), file.text, { flag: "wx" });
 }
 const updaterRead = (r: Run): boolean => updaterCalls(r).length > 0;
 
@@ -372,7 +382,6 @@ try {
     if (stateRun.status === null) notReached(name, "the run did not end");
     else cell(name, holds(stateRun));
   }
-  if (stateOwned) setState(false);
 
   // The two properties an access review reads, over every run above. Both are NOT REACHED while no run made a start, so they never
   // pass for want of anything to look at.
@@ -396,6 +405,9 @@ try {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");
 } finally {
+  // Only the exact files this suite wrote, and the runs/ folder it created; nothing that was there before is touched.
+  removeWritten();
+  if (createdRuns) { try { rmdirSync(RUNS_DIRECTORY); } catch { console.log("  NOTE: the runs folder this suite created was not empty, so it was left"); } }
   rmSync(root, { recursive: true, force: true });
 }
 
