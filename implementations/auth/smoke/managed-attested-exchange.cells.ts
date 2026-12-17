@@ -308,6 +308,7 @@ function spawnCells(r: Rig): Cell[] {
       try { await r.enroll(control.request); }
       catch (e) { throw new RigDefect(`rig defect, not a finding: stock's enrollManagedAgent did not enroll a name-only parent's child on this rig: ${e instanceof Error ? e.message : String(e)}`); }
       precondition(findManagedActor(r.dir, r.owner, control.actor)?.originalDelegation === undefined && findManagedActor(r.dir, r.owner, control.actor) !== undefined, "the control child is not an unattested row");
+      console.log("      PASS E2-spawn.control: stock's enrollManagedAgent enrolled a name-only parent's child on this rig, as an unattested row with no originalDelegation");
       const f = await doorChild(r);
       f.breakLink();
       precondition(!await f.chainHolds(), "the fixture did not break the recorded edge");
