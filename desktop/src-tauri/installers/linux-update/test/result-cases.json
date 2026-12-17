@@ -952,6 +952,126 @@
    }
   },
   {
+   "name": "attribution B: joined, its file not yet listed before the start",
+   "kind": "attribution",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "activating",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "after": {
+     "files": [
+      {
+       "kind": "cotal-linux-package-update-run",
+       "schema": 1,
+       "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "mode": "install",
+       "started": 1000,
+       "state": "ended",
+       "stage": "install",
+       "outcome": "installed",
+       "code": null,
+       "changed": "yes",
+       "installedBefore": "0.206.0",
+       "candidate": "0.207.0",
+       "installedAfter": "0.207.0",
+       "resolvedBy": null,
+       "ended": 2000
+      }
+     ]
+    },
+    "startExit": 0
+   },
+   "expect": {
+    "reading": "joined",
+    "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   }
+  },
+  {
+   "name": "attribution B: activating, only another run ended after",
+   "kind": "attribution",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "activating",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "after": {
+     "files": [
+      {
+       "kind": "cotal-linux-package-update-run",
+       "schema": 1,
+       "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+       "mode": "install",
+       "started": 3000,
+       "state": "ended",
+       "stage": "install",
+       "outcome": "installed",
+       "code": null,
+       "changed": "yes",
+       "installedBefore": "0.206.0",
+       "candidate": "0.207.0",
+       "installedAfter": "0.207.0",
+       "resolvedBy": null,
+       "ended": 4000
+      }
+     ]
+    },
+    "startExit": 0
+   },
+   "expect": {
+    "reading": "unproven"
+   }
+  },
+  {
+   "name": "attribution B: the joined file is of another mode",
+   "kind": "attribution",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+     ],
+     "unit": {
+      "activeState": "activating",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "after": {
+     "files": [
+      {
+       "kind": "cotal-linux-package-update-run",
+       "schema": 1,
+       "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "mode": "scheduled",
+       "started": 1000,
+       "state": "ended",
+       "stage": "install",
+       "outcome": "installed",
+       "code": null,
+       "changed": "yes",
+       "installedBefore": "0.206.0",
+       "candidate": "0.207.0",
+       "installedAfter": "0.207.0",
+       "resolvedBy": null,
+       "ended": 2000
+      }
+     ]
+    },
+    "startExit": 0
+   },
+   "expect": {
+    "reading": "unproven"
+   }
+  },
+  {
    "name": "attribution C: two new files of its mode",
    "kind": "attribution",
    "input": {

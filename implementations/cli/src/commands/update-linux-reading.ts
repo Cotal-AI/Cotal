@@ -61,6 +61,7 @@ export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
 };
 
 const fileName = (run: string) => `${run}.json`;
+const INVOCATION_ID = /^[0-9a-f]{32}$/;
 const isFile = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
 /**
@@ -101,11 +102,15 @@ export function attributeStart(input: unknown): LinuxUpdateReading {
     if (reading !== "valid") return { reading };
   }
   if (newNames.length > 0) return { reading: "unreadable" };
-  // B: the unit was already running a run of this mode; its ended file is the answer, and nothing else is.
+  // B: the unit was already running when the start was asked for. Only that invocation's own file, ended and of this mode, is the
+  // answer; whether it was listed before the start does not matter. Anything else proves nothing, and never falls through to A or C.
   const unit = start.before.unit;
-  if (unit.activeState === "activating" && typeof unit.invocationId === "string" && before.has(fileName(unit.invocationId))) {
-    const joined = files.find(file => file.run === unit.invocationId);
-    return joined && readingOf(joined, joined.run) === "valid" && joined.state === "ended" ? { reading: "joined", run: joined.run } : { reading: "unproven" };
+  if (unit.activeState === "activating") {
+    const id = unit.invocationId;
+    if (typeof id !== "string" || !INVOCATION_ID.test(id)) return { reading: "unproven" };
+    const joined = files.find(file => file.run === id);
+    return joined && readingOf(joined, joined.run) === "valid" && joined.state === "ended" && joined.mode === start.mode
+      ? { reading: "joined", run: joined.run } : { reading: "unproven" };
   }
   const own = newFiles.filter(file => file.mode === start.mode);
   // A: one new ended file of its own mode. The file wins over the start's exit.
