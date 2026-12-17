@@ -352,7 +352,10 @@ async function messages(res: ServerResponse, body: Json, p: Plan): Promise<void>
 }
 
 /** Start the provider on 127.0.0.1. `models` is what `GET /v1/models` lists. */
-export async function startMockProvider(models: readonly string[]): Promise<MockProvider> {
+export async function startMockProvider(
+  models: readonly string[],
+  toolForTurn?: (request: Readonly<SeenRequest>) => Plan["tool"] | Promise<Plan["tool"]>,
+): Promise<MockProvider> {
   const seen: SeenRequest[] = [];
   let nextReplyDelay = 0;
   let armed: { arrived: boolean; sampled?: boolean; gate: Promise<void>; open: () => void; options: ErrorHoldOptions } | undefined;
@@ -384,7 +387,8 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
           await sleep(delay);
           if (res.destroyed) return;
         }
-        const p = plan(r);
+        const tool = await toolForTurn?.(r);
+        const p: Plan = tool ? { chunks: [], delayMs: 0, hold: false, tool } : plan(r);
         if (p.fail !== undefined) {
           const held = armed;
           armed = undefined;

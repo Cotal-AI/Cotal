@@ -932,15 +932,17 @@ export class PreservedResume {
       const connector = await this.recheckPreparedResume(entry, cached);
       if (typeof connector === "string") return { ok: false, error: connector };
       const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
-      const materialized = await this.materializeResume(connector, cached, config);
+      const materialized = await this.materializeResume(connector, cached, config,
+        batchReserved && !supervised && this.preservationExitProved);
       return this.launchPreparedResume(entry, materialized, batchReserved, supervised);
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
   }
 
-  private async materializeResume(connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>): Promise<MaterializedResume> {
-    const spec = await connector.buildLaunch(prepared.launchOpts);
+  private async materializeResume(connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>, preservedExit = false): Promise<MaterializedResume> {
+    // The restart record keeps the original options, never this cut's exit proof.
+    const spec = await connector.buildLaunch(preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role) };
     return Object.assign(prepared, { spec });
   }

@@ -81,6 +81,10 @@ export function fakeOpenCode2Context(location?: { directory: string; workspaceID
         await fn({
           add: (def) => addedTools.push(def),
           list: () => addedTools.map((t) => ({ id: t.name })),
+          remove(id) {
+            const index = addedTools.findIndex(t => t.name === id);
+            if (index >= 0) addedTools.splice(index, 1);
+          },
         });
       },
     },
