@@ -481,6 +481,8 @@ record:
 - It compares the prefix tree with its lock once. An optional entry can leave this host out through
   its `os`, `cpu`, or `libc` list, under npm's own `checkPlatform` rule with negations and `any`
   included. Such an entry is absent by design, and verify mode does not count it as missing.
+  npm 10 checks `libc` during installation but leaves it out of the lock. When that field is absent,
+  Cotal uses the release's `libc` list only if the package name, version and integrity hash all match.
 - Extension installs and removals explicitly include optional dependencies and enable the prefix
   lockfile, even when npm configuration sets `omit=optional` or `package-lock=false`. Host-compatible
   native packages are installed, npm still excludes packages for other platforms, and
