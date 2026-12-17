@@ -1287,15 +1287,16 @@ function spaceRow({ space, state, accountRow, shown }: ReturnType<typeof listedR
   return row;
 }
 const adds = pendingAdds(() => computerAccount, accountSpaces);
+const addReview = (space: string) => rowOperation?.space === space ? undefined : adds.review(space);
 function spaceDecision(space: string) {
-  const uncertain = adds.review(space);
+  const uncertain = addReview(space);
   const accountRow: ComputerSpace | undefined = uncertain ? undefined : incompleteRemovalRows.has(space) ? { space, desired: false, observed: "local-state-error" } : computerRows.get(space);
   const state = incompleteRemovalRows.has(space) || uncertain ? "local-state-error" : connections.get(space)!;
   const shown = uncertain ?? spaceItem(accountRow, state, serviceStatus?.managers, approvalFailures.get(space));
   return { space, state, accountRow, shown };
 }
 function standing(space: string) {
-  if (connections.has(space) || incompleteRemovalRows.has(space) || computerRows.has(space) || adds.review(space)) return spaceDecision(space).shown.group;
+  if (connections.has(space) || incompleteRemovalRows.has(space) || computerRows.has(space) || addReview(space)) return spaceDecision(space).shown.group;
   return removalPending(space, serviceStatus?.managers) ? "unknown" : "new";
 }
 const canSelect = (space: string) => {
@@ -1322,7 +1323,7 @@ function listedRow(space: string) {
   return { space, state, accountRow, shown };
 }
 function listedConnections() {
-  const all = [...new Set([...connections.keys(), ...incompleteRemovalRows, ...adds.spaces()])].map(listedRow);
+  const all = [...new Set([...connections.keys(), ...incompleteRemovalRows, ...[...adds.spaces()].filter(space => rowOperation?.space !== space)])].map(listedRow);
   return { all, using: all.filter(item => item.shown.group === "using"), review: all.filter(item => item.shown.group === "review"), removed: all.filter(item => item.shown.group === "removed") };
 }
 let renderedRows: string | undefined;
