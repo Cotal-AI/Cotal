@@ -566,6 +566,17 @@ mod tests {
     }
 
     #[test]
+    fn agent_app_setup_validates_the_application_name() {
+        for (name, valid) in [("claude", true), ("connector-2", true), ("", false), ("-x", false), ("Claude", false), ("a b", false), ("../x", false), (&"a".repeat(65)[..], false)] {
+            assert_eq!(DesktopRequest::AgentAppSetup { name: name.into() }.validate().is_ok(), valid, "{name}");
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup","name":"claude"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup","name":"claude","args":["x"]}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup"}"#).is_err());
+        assert_eq!(DesktopRequest::AgentAppSetup { name: "claude".into() }.timeout_seconds(), 1200);
+    }
+
+    #[test]
     fn logout_fix_permissions_crosses_native_request_boundary() {
         assert_native_logout_forwards("fixPermissions", true);
         assert_native_logout_forwards("fixPermissions", false);

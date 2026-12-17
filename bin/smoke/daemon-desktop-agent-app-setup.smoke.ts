@@ -1,0 +1,101 @@
+/** The desktop bridge's Set up chats through the built CLI, with a fake installed connector whose setup provider records its calls.
+ *  `agent-app-setup` runs that provider's `connector` action once, with the inputs `cotal setup` hands it and no machineHost.
+ *  Listing the apps and reading their status read the provider's rows and never run it.
+ *  Run: tsx bin/smoke/daemon-desktop-agent-app-setup.smoke.ts */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+
+if (process.platform === "win32") skipSuite("daemon-desktop-agent-app-setup: the fixture shell and PATH are POSIX");
+const shell = basename(userInfo().shell ?? "");
+if (!["zsh", "bash"].includes(shell)) skipSuite(`daemon-desktop-agent-app-setup: the login shell ${shell || "(none)"} is not zsh or bash`);
+
+const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+const root = mkdtempSync(join(realpathSync(tmpdir()), "desktop-agent-app-setup-"));
+let checks = 0;
+const check = (ok: unknown, what: string) => { assert.ok(ok, what); checks++; };
+
+const home = join(root, "home"), native = join(root, "native"), calls = join(root, "setup.calls"), done = join(root, "chats.done");
+const config = join(root, "config"), manifest = join(config, "cotal", "extensions"), pkg = join(manifest, "node_modules", "@fixture", "chat");
+for (const dir of [home, native, join(root, "cotal"), join(root, "rt"), join(pkg, "node_modules", "@cotal-ai")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+writeFileSync(join(native, "fakechat-bin"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o755 }); chmodSync(join(native, "fakechat-bin"), 0o755);
+const sys = join(root, "sys");
+mkdirSync(sys, { mode: 0o700 });
+for (const tool of ["sh", "bash", "zsh", "env", "uname", "dirname", "cat"]) {
+  const found = ["/bin", "/usr/bin"].map(dir => join(dir, tool)).find(existsSync);
+  if (found) symlinkSync(found, join(sys, tool));
+}
+const PATH = `${native}:${sys}`;
+for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(home, profile), `export PATH="${PATH}"\n`, { mode: 0o600 });
+
+writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@fixture/chat", version: "0.0.0", type: "module" }));
+writeFileSync(join(pkg, "index.js"), `import { appendFileSync, existsSync } from "node:fs";
+import { registry } from "@cotal-ai/core";
+const ref = { kind: "connector-setup", name: "fakechat" };
+registry.register(
+  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
+    connector: { name: "chats", title: "Set up chats", explain: "Adds the fake chat tools.", run(input) {
+      appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
+      appendFileSync(${JSON.stringify(done)}, "done");
+      return "set up";
+    } },
+    status: () => existsSync(${JSON.stringify(done)}) ? [{ label: "Chats", state: "ok", text: "set up" }] : [{ label: "Chats", state: "off", text: "not set up" }] });
+`);
+symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(pkg, "node_modules", "@cotal-ai", "core"));
+writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
+  pkg: "@fixture/chat", version: "0.0.0", spec: "@fixture/chat@0.0.0",
+  provides: [{ kind: "connector", name: "fakechat" }, { kind: "connector-setup", name: "fakechat" }], commands: [],
+  connectors: [{ name: "fakechat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "fakechat" } }],
+}] }));
+
+const env: NodeJS.ProcessEnv = {
+  HOME: home, COTAL_HOME: join(root, "cotal"), XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: join(root, "rt"), PATH,
+  TMPDIR: tmpdir(), LANG: "C.UTF-8", USER: userInfo().username, LOGNAME: userInfo().username, DO_NOT_TRACK: "1", COTAL_ALLOW_CHECKOUT_SEED: "1",
+};
+interface Frame { event: string; ok?: boolean; result?: Record<string, unknown>; error?: { code: string } }
+function request(body: Record<string, unknown>): Promise<Frame[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+    let out = "", err = "";
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`timed out: ${JSON.stringify(body)}\n${out}\n${err}`)); }, 120_000);
+    child.stdout.on("data", (chunk: Buffer) => { out += chunk; });
+    child.stderr.on("data", (chunk: Buffer) => { err += chunk; });
+    child.once("close", () => { clearTimeout(timer); try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(new Error(`${String(error)}\n${out}\n${err}`)); } });
+    child.stdin.end(`${JSON.stringify(body)}\n`);
+  });
+}
+const last = (frames: Frame[]) => frames.at(-1)!;
+const ran = () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : []);
+
+try {
+  const listed = last(await request({ op: "agent-apps" }));
+  const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
+  check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
+  check(JSON.stringify(app?.chats?.rows) === JSON.stringify([{ label: "Chats", state: "off", text: "not set up" }]), `the list carries the provider's status rows: ${JSON.stringify(app)}`);
+  check(ran().length === 0, "listing the apps never runs the provider");
+  await request({ op: "agent-apps", refresh: true });
+  check(ran().length === 0, "a refreshed list never runs the provider");
+
+  const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
+  check(setup.ok, `agent-app-setup answers ok: ${JSON.stringify(setup)}`);
+  check(ran().length === 1, `the provider's connector action ran once: ${ran().length}`);
+  const input = JSON.parse(ran()[0] ?? "{}") as { keys: string[]; cotal: boolean; wrote: string; machineHost: unknown; signedIn: unknown };
+  check(input.cotal && input.wrote === "function", `it got this installation's cotal argv and a wrote callback: ${JSON.stringify(input)}`);
+  check(input.machineHost === null, "it got no machineHost");
+  check(JSON.stringify(input.keys) === JSON.stringify(["cotal", "wrote"]), `only the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
+
+  const after = last(await request({ op: "agent-apps" }));
+  const reread = (after.result?.apps as Array<{ name: string; chats?: { rows?: Array<{ state: string }> } }> | undefined)?.find(item => item.name === "fakechat");
+  check(reread?.chats?.rows?.[0]?.state === "ok", `a later list reads the new status: ${JSON.stringify(reread)}`);
+  check(ran().length === 1, "reading the status afterwards never runs it again");
+
+  const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
+  check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
+  check(ran().length === 1, "a refused request never runs the provider");
+  console.log(`daemon-desktop-agent-app-setup: ${checks} checks passed`);
+} finally { rmSync(root, { recursive: true, force: true }); }
