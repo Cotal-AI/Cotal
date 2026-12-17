@@ -16,7 +16,7 @@ import { createAppHost } from "../src/app-host.js";
 import { commandSocketPath, openCommandFeed } from "../src/command-feed.js";
 import type { StreamRequest } from "../src/command-frames.js";
 // @ts-expect-error the mod is plain JavaScript with no declarations
-import { register, streamTo } from "../hooks/stream.js";
+import { register, stopStream, streamTo } from "../hooks/stream.js";
 
 if (process.platform === "win32") skipSuite("the Claude command feed uses Unix sockets");
 const { check, finish } = createSuite();
@@ -84,7 +84,7 @@ function makeCompaction(route: string, stream: StreamRequest, env: NodeJS.Proces
     loseEnd: () => { loseEnd = true; },
     setSession: (id: string) => { session = id; },
     display: (prompt: string) => hooks.get("classic.MessageDisplay")!($, { prompt_id: prompt, message_id: "m", delta: DELTA }, async () => undefined),
-    run: () => hooks.get("session.compact")!($, { trigger: "auto", messages: [{ role: "user", text: CONTENT }] },
+    run: (agentId?: string) => hooks.get("session.compact")!($, { trigger: "auto", agentId, messages: [{ role: "user", text: CONTENT }] },
       async () => ({ messages: [{ role: "user", text: SUMMARY }] })),
   };
 }
@@ -142,6 +142,8 @@ async function connected() {
         await hook.run();
         check("a different conversation and streamed reply text send no content to the connected feed", hook.replies.length === 0, hook.replies);
         hook.setSession(SESSION);
+        await hook.run("subagent");
+        check("a subagent compaction sends no edge to the connected feed", hook.replies.length === 0, hook.replies);
       } else hook.loseEnd();
       await hook.run();
       entry({ type: "user", uuid: `summary-${n}`, isCompactSummary: true, message: { content: SUMMARY } });
@@ -166,6 +168,10 @@ async function connected() {
     await host.close("local", conn.id);
     const detached = await withDeadline(mod.next(), 5_000, "compaction stream detach");
     check("disconnect detaches the old stream", detached?.op === "unstream" && detached.id === stream.id, detached);
+    stopStream({ ...detached, route });
+    const beforeDetach = hook.replies.length;
+    await hook.run();
+    check("the mod stops relaying compaction after unstream", hook.replies.length === beforeDetach, hook.replies.slice(beforeDetach));
     await host.open("local", ACTOR, SESSION);
     const replacement = await withDeadline(mod.next(), 5_000, "replacement compaction stream");
     check("reconnecting the same conversation gives the replacement its own binding",

@@ -63,7 +63,7 @@ function answer(route: string, frame: unknown): Promise<number | null> {
 }
 
 /** Connect as a hand-written reader and send `hello`; resolves with the first line the server writes. */
-function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply: string; closed: Promise<void> }> {
+function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply: string; received(): string; closed: Promise<void> }> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path);
     const closed = new Promise<void>((done) => socket.on("close", () => done()));
@@ -72,7 +72,7 @@ function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply
     socket.on("connect", () => socket.write(`${JSON.stringify(hello)}\n`));
     socket.on("data", (d: string) => {
       reply += d;
-      if (reply.includes("\n")) resolve({ socket, reply: reply.slice(0, reply.indexOf("\n")), closed });
+      if (reply.includes("\n")) resolve({ socket, reply: reply.slice(0, reply.indexOf("\n")), received: () => reply, closed });
     });
     socket.on("error", reject);
     socket.on("close", () => reject(new Error("the server closed the connection without a reply")));
@@ -199,10 +199,14 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   check("a refused reader does not say hello again", told === 1, old.stderr());
   old.child.kill("SIGTERM");
 
+  const unsubscribe = feed.streamCompactions("connected-session", () => {}, () => {});
   const skew = await rawHello(path, { op: "hello", mod: "0.0.1", claude: "2.1.400" });
   const cause = `the mod is 0.0.1 and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session`;
   check("a reader of another version is refused with its cause", JSON.stringify(JSON.parse(skew.reply)) === JSON.stringify({ op: "refused", reason: cause }), skew.reply);
-  check("the server ends a refused reader's connection", await within(skew.closed));
+  const closed = await within(skew.closed);
+  check("the server ends a refused reader's connection", closed);
+  check("a reader of another version receives no scoped stream request", closed && skew.received() === `${skew.reply}\n`, skew.received());
+  unsubscribe();
   check("the skew cause stays until a later hello is accepted", feed.unsupported() === cause, feed.unsupported());
 
   const first = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.400" });
