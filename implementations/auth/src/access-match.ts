@@ -92,12 +92,17 @@ function sameMet(records: Records, same: readonly string[] | undefined, subject:
   return same.every(name => valuesOf(onSubject, name).some(value => valuesOf(onObject, name).includes(value)));
 }
 
+/** Does the rule's who side and reach match this principal, reading tags through `eligible`? */
+export function whoMatches(records: Records, rule: AccessRule, who: AccessPrincipal, eligible: Eligible): boolean {
+  if (!selectorMatches(records, rule.who, principalObject(who), eligible)) return false;
+  if ("id" in rule.who || rule.reach !== "owner") return true;
+  return who.kind !== "person" && ownerOf(records, who) === rule.authorOwner;
+}
+
 /** Does the rule's selectors, reach and `same` match this subject and object, reading tags through `eligible`? */
 export function ruleMatches(records: Records, rule: AccessRule, who: AccessPrincipal, object: AccessObject, eligible: Eligible): boolean {
-  const subject = principalObject(who);
-  if (!selectorMatches(records, rule.who, subject, eligible)) return false;
-  if (!("id" in rule.who) && rule.reach === "owner" && (who.kind === "person" || ownerOf(records, who) !== rule.authorOwner)) return false;
-  return selectorMatches(records, rule.which, object, eligible) && sameMet(records, rule.same, subject, object, eligible);
+  if (!whoMatches(records, rule, who, eligible)) return false;
+  return selectorMatches(records, rule.which, object, eligible) && sameMet(records, rule.same, principalObject(who), object, eligible);
 }
 
 /** The recorded chain, or undefined for a retired record that carries none. Absent is not an empty chain, which would be a shorter one. */
@@ -134,9 +139,14 @@ function exemptOwner(records: Records, who: AccessPrincipal, action: AccessActio
   return who.kind === "person" && (action === "tags" || action === "access") && isSpaceOwnerNow(records, who.id);
 }
 
+/** The entities a forbid is tested against for this subject: itself and its start chain, less the exempt space owners. */
+export function forbidReach(records: Records, subject: AccessPrincipal, action: AccessAction): AccessPrincipal[] {
+  return reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
+}
+
 /** Is any stored forbid applicable to this subject, action and object? No author cap applies to a forbid. */
 export function forbids(records: Records, subject: AccessPrincipal, action: AccessAction, object: AccessObject): boolean {
-  const reached = reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
+  const reached = forbidReach(records, subject, action);
   return records.rules.some(rule =>
     rule.effect === "may-not" && rule.action === action
     && reached.some(who => ruleMatches(records, rule, who, object, readableBy(records, rule))));
