@@ -13,7 +13,7 @@ export const T = 7000;
 
 export type Caller = { kind: "person"; key: string } | { kind: "agent"; agentUid: string };
 export type Row = { v: 1; object: { kind: string; id: unknown }; tag: string; writerOwner: string;
-  addedBy: { kind: "person"; id: string } | { kind: "agent"; agentUid: string }; addedAt: number };
+  addedBy: { kind: "person" | "agent"; id: string }; addedAt: number };
 export type Store = { version: number; auditSeq: number; assignments: Row[] };
 export type Blocker = { id: string; delegation: boolean; readable: boolean };
 export type World = {
@@ -42,7 +42,7 @@ export const ofPerson = (id: string) => ({ kind: "person", id });
 export const ofEndpoint = (name: string, owner: string) => ({ kind: "endpoint", id: [name, owner] });
 export const row = (object: Row["object"], tag: string, owner: string, by: Caller, addedAt = 1000): Row => ({
   v: 1, object, tag, writerOwner: owner,
-  addedBy: by.kind === "person" ? { kind: "person", id: by.key } : { kind: "agent", agentUid: by.agentUid }, addedAt,
+  addedBy: by.kind === "person" ? { kind: "person", id: by.key } : { kind: "agent", id: by.agentUid }, addedAt,
 });
 
 export function world(patch: Partial<World> = {}): World {

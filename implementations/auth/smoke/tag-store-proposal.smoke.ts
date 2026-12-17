@@ -9,7 +9,7 @@ const suite = createSuite();
 const alice = "u_aaaaaaaaaaaaaaaaaaaaaaaaaa" as VerifiedTagOwner;
 const bob = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as VerifiedTagOwner;
 const person = (id: VerifiedTagOwner) => ({ kind: "person", id } as TagAssignment["addedBy"]) as VerifiedTagWriter;
-const agent = { kind: "agent", agentUid: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as VerifiedTagWriter;
+const agent = { kind: "agent", id: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as unknown as VerifiedTagWriter;
 const object = { kind: "channel", id: "Work.release-1" } as VerifiedTagObject;
 const genesis: TagHead = { v: 2, revision: 0, auditSeq: 0, assignments: [], change: null };
 const limits = { subject: "$KV.cotal_tags_test.head.v1", maxMessageSize: 196_608, maxPayload: 262_144 };
@@ -41,6 +41,23 @@ function createAssignment() {
     change: { operationRef: value.operationRef, entries: [{ v: 1, seq: 1, op: "write", writer: value.writer,
       at: value.fixtureTimeMs, before: null, after: expected }] },
   });
+}
+
+function auditWriterEqualsAddedBy() {
+  const value = input("env:agent", { writer: agent });
+  const plan = proposeTagMutation([], 0, prepareTagWrite(value));
+  assert.equal(plan.status, "stored");
+  if (plan.status !== "stored") return;
+  assert.deepEqual(plan.change.entries[0]?.writer, { kind: "agent", id: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" });
+  assert.deepEqual(plan.change.entries[0]?.writer, plan.assignment?.addedBy);
+}
+
+function personAuditWriterEqualsAddedBy() {
+  const plan = proposeTagMutation([], 0, prepareTagWrite(input("env:person")));
+  assert.equal(plan.status, "stored");
+  if (plan.status !== "stored") return;
+  assert.deepEqual(plan.change.entries[0]?.writer, person(alice));
+  assert.deepEqual(plan.change.entries[0]?.writer, plan.assignment?.addedBy);
 }
 
 function removeAssignment() {
@@ -154,6 +171,8 @@ await cell("Quota, stale revision and sequence refusals are named and yield no a
 await cell("Explicit input time supplies creation and audit without reading the clock", explicitTime);
 await cell("Shrinking set must fit its complete encoded audit and readback envelope", encodedCapacity);
 await cell("Codec and successor controls preserve strict same-revision bytes and revision/audit increments", recordControls);
+await cell("W5 an agent writer's audit entry equals addedBy in the { kind, id } shape", auditWriterEqualsAddedBy);
+await cell("W5 near miss: a person writer's audit entry equals addedBy", personAuditWriterEqualsAddedBy);
 const count = suite.passed() + suite.failed();
-if (count !== 8) suite.check(`cell count: ran ${count}, expected 8`, false);
+if (count !== 10) suite.check(`cell count: ran ${count}, expected 10`, false);
 suite.finish();

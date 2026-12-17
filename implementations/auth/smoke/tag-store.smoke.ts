@@ -11,7 +11,8 @@ import { at, input, owner, person, reopen, revision, target, using, writer, type
 const suite = createSuite();
 const stream = "JOIN_FIXTURE";
 const bob = "u_bbbbbbbbbbbbbbbbbbbbbbbbbb" as VerifiedTagOwner;
-const agent = { kind: "agent", agentUid: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as VerifiedTagWriter;
+const agentId = "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const agent = { kind: "agent", id: agentId } as unknown as VerifiedTagWriter;
 const rev = (advance: number) => String(BigInt(revision) + BigInt(advance));
 function row(tag: string, writerOwner = owner, addedBy: TagAssignment["addedBy"] = writer, addedAt = at): TagAssignment {
   return { v: 1, object: target, tag, writerOwner, addedBy, addedAt };
@@ -103,16 +104,32 @@ async function groupedSet(f: Fixture, store: JoinStore) {
   assert.deepEqual([stats.first_seq, stats.last_seq, stats.messages], [1, saved.position, saved.position]);
 }
 
+async function agentAuditWriterEqualsAddedBy(f: Fixture, store: JoinStore) {
+  const saved = await mutation(f, store, 0, "team:agent", { writer: agent });
+  const entry = saved.terminal.audit[0];
+  assert.deepEqual(entry?.writer, { kind: "agent", id: agentId });
+  assert.deepEqual(entry?.writer, saved.terminal.assignments?.[0]?.addedBy);
+}
+
+async function personAuditWriterEqualsAddedBy(f: Fixture, store: JoinStore) {
+  const saved = await mutation(f, store, 0, "team:person");
+  const entry = saved.terminal.audit[0];
+  assert.deepEqual(entry?.writer, writer);
+  assert.deepEqual(entry?.writer, saved.terminal.assignments?.[0]?.addedBy);
+}
+
 for (const [name, run] of [
   ["Grammar: exact ASCII, length, separators and full-string checks", grammar],
   ["Canonical channel and exact person keys; other kinds refuse", objectKeys],
   ["Set refuses a bare name", bareSet],
   ["Isolated joined remove and re-add retain old audited snapshots", () => using(removeAndReadd)],
   ["Isolated joined set audits sorted removals and insertion atomically", () => using(groupedSet)],
+  ["W5 a joined agent write's audit writer equals addedBy in the { kind, id } shape", () => using(agentAuditWriterEqualsAddedBy)],
+  ["W5 near miss: a joined person write's audit writer equals addedBy", () => using(personAuditWriterEqualsAddedBy)],
 ] as const) {
   try { await run(); suite.check(name, true); }
   catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
 }
 const count = suite.passed() + suite.failed();
-if (count !== 5) suite.check(`cell count: ran ${count}, expected 5`, false);
+if (count !== 7) suite.check(`cell count: ran ${count}, expected 7`, false);
 suite.finish();

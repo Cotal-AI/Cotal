@@ -16,7 +16,7 @@ const unknownPrepare = prepareTagWrite as (input: unknown) => ReturnType<typeof 
 const propose = (current: unknown[], auditSeq: number, input: Record<string, unknown>) =>
   proposeTagMutation(current as never, auditSeq, unknownPrepare({ op: "add", fixtureTimeMs: 5000, operationRef: "op", ...input }));
 const person = (id: string) => ({ kind: "person", id });
-const agent = (agentUid: string) => ({ kind: "agent", agentUid });
+const agent = (id: string) => ({ kind: "agent", id });
 const row = (object: unknown, tag: string, owner: string, addedBy: unknown, addedAt = 1000) =>
   ({ v: 1, object, tag, writerOwner: owner, addedBy, addedAt });
 
@@ -154,6 +154,88 @@ function setLeavesBareAndForeign() {
   assert.equal(propose([own[0]!], 1, { op: "set", object: agentObject, owner: alice, writer: person(alice), tag: "team:a" }).status, "unchanged");
 }
 
+const oldAgent = (agentUid: string) => ({ kind: "agent", agentUid });
+const unreadable = /tag-writer/;
+const invalidHead = /tag-store-invalid-head/;
+const decode = (head: unknown) => decodeTagHead(encodeTagHead(head as TagHead));
+
+// One stored write: the assignment carries `addedBy` and the audit entry carries `auditWriter`.
+function headOf(addedBy: unknown, auditWriter: unknown = addedBy, extra: unknown[] = []) {
+  const first = row(agentObject, "team:red", alice, addedBy);
+  const entries = [{ v: 1, seq: 1, op: "write", writer: auditWriter, at: first.addedAt, before: null, after: first }];
+  return { v: 2, revision: 1, auditSeq: 1, assignments: [first, ...extra],
+    change: { operationRef: "r", entries, terminal: { status: "stored", assignmentIndex: 0 } } };
+}
+
+type Surface = { name: string; refuses(writer: unknown): void; reads(writer: unknown): void };
+const surfaces: Surface[] = [
+  { name: "an assignment's addedBy",
+    refuses: writer => assert.throws(() => parseTagAssignment(row(agentObject, "team:red", alice, writer)), unreadable),
+    reads: writer => assert.deepEqual(parseTagAssignment(row(agentObject, "team:red", alice, writer)).addedBy, writer) },
+  { name: "a proposal's writer",
+    refuses: writer => assert.throws(() => propose([], 0, { object: agentObject, owner: alice, tag: "team:red", writer }), unreadable),
+    reads: writer => {
+      const plan = propose([], 0, { object: agentObject, owner: alice, tag: "team:red", writer });
+      assert.equal(plan.status, "stored");
+      assert.deepEqual(plan.status === "stored" ? plan.change.entries[0]?.writer : null, writer);
+    } },
+  { name: "an audit entry's writer",
+    refuses: writer => assert.throws(() => decode(headOf(person(alice), writer)), invalidHead),
+    reads: writer => assert.deepEqual(decode(headOf(writer)).change?.entries[0]?.writer, writer) },
+];
+
+const writerCells: (readonly [string, () => void])[] = [];
+const writerCell = (name: string, run: () => void) => { writerCells.push([name, run]); };
+
+function auditEqualsAddedBy(writer: unknown) {
+  const plan = propose([], 0, { object: agentObject, owner: alice, tag: "team:red", writer });
+  assert.equal(plan.status, "stored");
+  if (plan.status !== "stored") return;
+  assert.deepEqual(plan.change.entries[0]?.writer, writer);
+  assert.deepEqual(plan.assignment?.addedBy, plan.change.entries[0]?.writer);
+  const decoded = decode(headOf(writer));
+  assert.deepEqual(decoded.assignments[0]?.addedBy, writer);
+  assert.deepEqual(decoded.change?.entries[0]?.writer, decoded.assignments[0]?.addedBy);
+}
+
+writerCell("W1a an agent writer { kind, id } parses in an assignment",
+  () => assert.deepEqual(parseTagAssignment(row(agentObject, "team:red", alice, agent(red))), row(agentObject, "team:red", alice, agent(red))));
+writerCell("W1b an agent writer round-trips through a stored head, assignment and audit entry",
+  () => { const head = decode(headOf(agent(red))); assert.deepEqual(head.assignments[0]?.addedBy, agent(red)); assert.deepEqual(head.change?.entries[0]?.writer, agent(red)); });
+writerCell("W1c an agent writer's audit entry equals addedBy in the { kind, id } shape", () => auditEqualsAddedBy(agent(red)));
+writerCell("W1d near miss: a person writer's assignment is unchanged",
+  () => assert.deepEqual(parseTagAssignment(row(agentObject, "team:red", alice, person(alice))), row(agentObject, "team:red", alice, person(alice))));
+writerCell("W1e near miss: a person writer's audit entry equals addedBy", () => auditEqualsAddedBy(person(alice)));
+
+writerCell("W2a the old { kind, agentUid } writer is refused as unreadable in an assignment", () => surfaces[0]!.refuses(oldAgent(red)));
+writerCell("W2a near miss: the same assignment with { kind, id } is read", () => surfaces[0]!.reads(agent(red)));
+writerCell("W2b the old { kind, agentUid } writer is refused as unreadable in a proposal", () => surfaces[1]!.refuses(oldAgent(red)));
+writerCell("W2b near miss: the same proposal with { kind, id } is stored", () => surfaces[1]!.reads(agent(red)));
+writerCell("W2c the old writer is refused in a stored head, assignment and audit entry",
+  () => assert.throws(() => decode(headOf(oldAgent(red))), invalidHead));
+writerCell("W2c near miss: the same head with { kind, id } is read", () => assert.equal(decode(headOf(agent(red))).assignments.length, 1));
+writerCell("W2d one old-shape assignment refuses the whole head, valid rows included",
+  () => assert.throws(() => decode(headOf(person(alice), person(alice), [row(agentObject, "team:b", alice, oldAgent(red))])), invalidHead));
+writerCell("W2d near miss: the same head with { kind, id } reads both assignments",
+  () => assert.equal(decode(headOf(person(alice), person(alice), [row(agentObject, "team:b", alice, agent(red))])).assignments.length, 2));
+
+const nonActingKinds: [string, string, unknown][] = [["endpoint", "endpoint", ["linear", alice]], ["software", "software", "linear"],
+  ["channel", "channel", "Work.release-1"], ["template", "template", "build"], ["unknown (bot)", "bot", red]];
+for (const [label, kind, id] of nonActingKinds) {
+  for (const surface of surfaces) writerCell(`W3 a ${label} writer is refused on ${surface.name}`, () => surface.refuses({ kind, id }));
+}
+for (const surface of surfaces) writerCell(`W3 near miss: an agent writer { kind, id } is accepted on ${surface.name}`, () => surface.reads(agent(red)));
+
+const withExtra: [string, unknown][] = [["a person writer with an extra field", { ...person(alice), extra: 1 }],
+  ["an agent writer with an extra field", { ...agent(red), extra: 1 }], ["an agent writer with both id and agentUid", { ...agent(red), agentUid: red }]];
+for (const [what, writer] of withExtra) {
+  for (const surface of surfaces) writerCell(`W4 ${what} is refused on ${surface.name}`, () => surface.refuses(writer));
+}
+for (const surface of surfaces) {
+  writerCell(`W4 near miss: a person writer without the extra field is accepted on ${surface.name}`, () => surface.reads(person(alice)));
+  writerCell(`W4 near miss: an agent writer without the extra field is accepted on ${surface.name}`, () => surface.reads(agent(red)));
+}
+
 for (const [name, run] of [
   ["P1 person key is the u_ owner token; pair, platform and malformed tokens refuse", personKey],
   ["P2 agent object id is the permanent agent ID; alias and lifecycle forms refuse", agentKey],
@@ -168,7 +250,9 @@ for (const [name, run] of [
   ["P11 set leaves bare names and other owners alone and audits each removal and the add", setLeavesBareAndForeign],
   ["P12 a plain add of a 65th value of one category is refused over quota and stores nothing", quotaApartFromSet],
 ] as const) await cell(name, run);
+for (const [name, run] of writerCells) await cell(name, run);
 
 const count = suite.passed() + suite.failed();
-if (count !== 12) suite.check(`cell count: ran ${count}, expected 12`, false);
+if (writerCells.length !== 46) suite.check(`writer cell count: built ${writerCells.length}, expected 46`, false);
+if (count !== 58) suite.check(`cell count: ran ${count}, expected 58`, false);
 suite.finish();
