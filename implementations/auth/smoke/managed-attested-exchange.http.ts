@@ -1,14 +1,14 @@
 /**
  * The real exchange for the group E cells: one POST to stock's own `handleExchange` (service-exchange-routes.ts, the loopback policy) over a socket in this process,
  * and the bearer it answers decoded by `validateUserToken` against the issuer's published key. Nothing here builds a token or a grant by hand. The context carries only
- * what the agent-secret and conversation-resume arms read; the one cast below is that partial context, as the door rig does for its own handler.
+ * what the agent-secret and conversation-resume arms read, and it goes through `partialCtx`, the one helper both this file and the door rig use for a partial handler context.
  */
 import { createServer } from "node:http";
 import { createUserTokenIssuer, generateSigningKey, type UserTokenIssuer } from "../src/issuer.js";
 import { LOOPBACK_POLICY, handleExchange } from "../src/service-exchange-routes.js";
 import type { HandlerCtx } from "../src/service.js";
 import { validateUserToken, type ValidatedUserToken } from "../src/token.js";
-import { RigDefect } from "./managed-attested-write.cells.js";
+import { partialCtx, RigDefect } from "./managed-attested-write.cells.js";
 
 const CAP = "rig-exchange-capability";
 let issuerOnce: Promise<UserTokenIssuer> | undefined;
@@ -23,9 +23,9 @@ export type Issued = { ok: true; status: 200; token: ValidatedUserToken } | { ok
 /** One POST to /exchange. `plugins` is the plugin channel state the route reads; `resume` sends the conversation resume header. */
 export async function postExchange(where: Where, body: unknown, o: { plugins?: boolean; resume?: boolean; mint?: HandlerCtx["mintConnectCredential"] } = {}): Promise<Reply> {
   const issuer = await rigIssuer();
-  const ctx = { cap: CAP, failures: [], badCaps: [], space: where.space, dir: where.dir, issuer,
+  const ctx = partialCtx<HandlerCtx>({ cap: CAP, failures: [], badCaps: [], space: where.space, dir: where.dir, issuer,
     resolvePluginChannelState: async () => ({ enabled: o.plugins ?? false }),
-    connectLimiter: { check: () => {} }, mintConnectCredential: o.mint ?? (async () => "rigcredential") } as unknown as HandlerCtx;
+    connectLimiter: { check: () => {} }, mintConnectCredential: o.mint ?? (async () => "rigcredential") });
   const server = createServer((req, res) => {
     handleExchange(req, res, ctx, LOOPBACK_POLICY).catch((e: unknown) => { res.writeHead(500); res.end(JSON.stringify({ error: `rig defect, not a finding: ${e instanceof Error ? e.message : String(e)}` })); });
   });
