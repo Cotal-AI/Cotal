@@ -1,5 +1,18 @@
 # @cotal-ai/workspace
 
+## 0.208.0
+
+### Patch Changes
+
+- 3f28695: The npm package and the desktop app ship the Cotal docs data once instead of twice, which makes them about 2.5 MB smaller. The seed checks the bytes of each file against a digest recorded when the package is built, and writes the bytes it checked.
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/owner-session@0.208.0
+
 ## 0.207.0
 
 ### Patch Changes
