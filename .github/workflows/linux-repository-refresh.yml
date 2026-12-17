@@ -60,6 +60,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download the last released Linux packages
+        id: release
         if: steps.gate.outputs.refresh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,11 +73,13 @@ jobs:
           (( $(find "$RUNNER_TEMP/released" -name '*.deb' | wc -l) == 1 && $(find "$RUNNER_TEMP/released" -name '*.rpm' | wc -l) == 1 )) \
             || { echo "::error::Release $tag does not hold exactly one Linux deb and one rpm."; exit 1; }
           echo "Checking the repository against release $tag."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Check the published repository against the release
         id: check
         if: steps.gate.outputs.refresh == 'true'
         env:
           PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+          COTAL_LINUX_RELEASE_TAG: ${{ steps.release.outputs.tag }}
           COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
           COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}

@@ -256,11 +256,17 @@ test('the Linux package carries the system updater only when a repository addres
 test('the Linux repository is published only on a tag, after the stage job, by one writer, with no repository configured a skip', { skip: !posix }, () => {
   const job = workflow.jobs['repository-publish'];
   assert.equal(job.if, "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");
-  assert.deepEqual([...job.needs].sort(), ['linux-package', 'linux-stage']);
+  assert.deepEqual([...job.needs].sort(), ['linux-package', 'linux-stage', 'promote-release'], 'published only after promotion, the gate the in-app updater uses');
+  assert.ok(!workflow.jobs['promote-release'].needs.includes('repository-publish'), 'promotion does not wait for the repository');
   assert.deepEqual(job.concurrency, { group: 'cotal-linux-repository', 'cancel-in-progress': false });
-  const [gate, ...rest] = job.steps;
+  const [gate, latest, ...rest] = job.steps;
   assert.equal(gate.name, 'Choose whether the Linux repository is published');
-  for (const step of rest) assert.equal(step.if, "steps.gate.outputs.publish == 'true'", `${step.name ?? step.uses} runs only when the repository is configured`);
+  assert.equal(latest.if, "steps.gate.outputs.publish == 'true'");
+  assert.equal(latest.env.TAG, '${{ github.ref_name }}');
+  assert.match(latest.run, /latest=\$\(gh release view --repo "\$GITHUB_REPOSITORY" --json tagName --jq \.tagName\)\nif \[\[ \$latest != "\$TAG" \]\]; then\n[^\n]*\n {2}echo 'latest=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\necho 'latest=true'/,
+    'a release promotion left off Latest is not published');
+  for (const step of rest) assert.equal(step.if, "steps.latest.outputs.latest == 'true'", `${step.name ?? step.uses} runs only for the configured Latest release`);
+  assert.ok(rest.some(step => step.name === 'Check these are the packages that were built' && step.env.PACKAGES === '${{ needs.linux-package.outputs.packages }}'), 'the digest check against the package job stays');
   const names = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'BUCKET', 'ENDPOINT', 'SIGNING_SUBKEY', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'];
   assert.deepEqual(Object.keys(gate.env).sort(), names.map(name => `HAS_${name}`).sort());
   for (const name of names)
@@ -328,6 +334,10 @@ test('the refresh runs twice a week and on dispatch, by one writer, and a schedu
   const sign = job.steps[at('Re-sign the APT metadata with the signing subkey only')];
   assert.equal(sign.if, "steps.check.outputs.refresh == 'true'", 'nothing is re-signed unless the check passed and the margin is reached');
   assert.match(sign.run, /check-linux-signing-subkey\.sh[\s\S]*refresh-linux-repository\.sh extend/);
+  const download = job.steps.find(step => step.name === 'Download the last released Linux packages');
+  assert.match(download.run, /tag=\$\(gh release view --repo "\$GITHUB_REPOSITORY" --json tagName --jq \.tagName\)/, 'the release is GitHub Latest');
+  assert.equal(job.steps.find(step => step.id === 'check').env.COTAL_LINUX_RELEASE_TAG, '${{ steps.release.outputs.tag }}');
+  const served = /served=\$\(field Version "\$work\/Packages"\)\n {2}\[\[ \$served == "\$\{tag#v\}" \]\] \|\| fail "The repository serves Cotal \$served, but GitHub Latest is \$tag\./;
   assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/);
   const escalate = job.steps.at(-1);
   assert.equal(escalate.if, 'failure()');
@@ -335,6 +345,8 @@ test('the refresh runs twice a week and on dispatch, by one writer, and a schedu
   assert.match(escalate.run, /if \[\[ -z \$ESCALATION_URL \]\]; then echo '[^']+'; exit 0; fi/, 'skipped when no private address is set');
   assert.ok(!/discord/i.test(JSON.stringify(refresh)), 'nothing goes to Discord');
   const script = readFileSync(new URL('../desktop/scripts/refresh-linux-repository.sh', import.meta.url), 'utf8');
+  assert.match(script, served, 'a repository serving another version than Latest fails with that reason, before anything is re-signed');
+  assert.ok(script.indexOf('served=$(field Version') < script.indexOf('verify_rpm() {'), 'before the RPM side is read');
   assert.match(script, /^VALIDITY_SECONDS=\$\(\( 14 \* 86400 \)\)$/m);
   assert.match(script, /^MARGIN_SECONDS=\$\(\( 13 \* 86400 \)\)$/m, 'refresh at the second run after a refresh at the latest');
   assert.ok(!/\b(delete-object|s3 rm)\b/.test(script), 'the refresh deletes nothing');

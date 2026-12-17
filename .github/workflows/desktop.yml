@@ -1162,11 +1162,12 @@ jobs:
             desktop/src-tauri/target/release/bundle/**/*-setup.exe.sig
           if-no-files-found: error
           retention-days: 7
-  # Signs the staged packages into the Linux repository and publishes it, once every Linux proof has passed. With no
-  # repository configured it skips after one line; with part of one it fails, naming what is missing. Its name keeps it out
-  # of the release job's wait for the linux- jobs. The refresh job shares the concurrency group, so one writer at a time.
+  # Signs the staged packages into the Linux repository and publishes it, once the release is GitHub Latest: the same gate
+  # the macOS and Windows apps update through. With no repository configured it skips after one line; with part of one it
+  # fails, naming what is missing. Its name keeps it out of the release job's wait for the linux- jobs. The refresh job
+  # shares the concurrency group, so one writer at a time.
   repository-publish:
-    needs: [linux-package, linux-stage]
+    needs: [linux-package, linux-stage, promote-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1202,17 +1203,33 @@ jobs:
             exit 1
           fi
           echo 'publish=true' >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # promote-release can end without promoting: a draft, or a newer release already Latest. Only Latest is published.
+      - name: Publish only the release GitHub marks Latest
+        id: latest
         if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [[ $latest != "$TAG" ]]; then
+            echo "Release $TAG is not GitHub Latest ($latest is); the Linux repository is not published."
+            echo 'latest=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'latest=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.latest.outputs.latest == 'true'
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.latest.outputs.latest == 'true'
         with:
           name: desktop-validation-Linux-X64
           path: desktop/src-tauri/target/release/bundle
       - name: Check these are the packages that were built
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.latest.outputs.latest == 'true'
         env:
           PACKAGES: ${{ needs.linux-package.outputs.packages }}
         run: |
@@ -1221,7 +1238,7 @@ jobs:
           digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
           [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
       - name: Sign the Linux repository with the signing subkey only
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.latest.outputs.latest == 'true'
         env:
           PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
           COTAL_LINUX_REPO_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
@@ -1238,7 +1255,7 @@ jobs:
           bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/linux-repository" \
             desktop/src-tauri/target/release/bundle/deb/*.deb desktop/src-tauri/target/release/bundle/rpm/*.rpm
       - name: Publish the Linux repository
-        if: steps.gate.outputs.publish == 'true'
+        if: steps.latest.outputs.latest == 'true'
         env:
           COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
           COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}

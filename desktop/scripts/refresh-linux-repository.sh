@@ -2,7 +2,8 @@
 # Keep the published Linux repository's APT metadata valid without changing what it serves.
 #
 #   check <work-dir> <pinned-public-key.asc> <release.deb> <release.rpm>
-#     Verifies the bucket against the last released packages: the signed APT and RPM metadata verify with the pinned key,
+#     Verifies the bucket against the last released packages, those of the GitHub Latest tag in COTAL_LINUX_RELEASE_TAG: the
+#     signed index serves that version, the signed APT and RPM metadata verify with the pinned key,
 #     list exactly these packages by digest, and the pool holds those bytes. Then prints refresh=true when less than the
 #     margin of validity is left, refresh=false otherwise. Any mismatch, or metadata already expired, stops the run.
 #   extend <work-dir> <pinned-public-key.asc>
@@ -54,7 +55,7 @@ verify_release() {
 
 # The one Debian package the signed index lists is the released one, and the pool holds its bytes.
 verify_apt() {
-  local deb=$1 arch sum size name stanza listed
+  local deb=$1 arch sum size name stanza listed served
   arch=$(dpkg-deb -f "$deb" Architecture)
   [[ $(field Architectures "$work/Release") == "$arch" ]] || fail "The published Release is not for $arch alone. Nothing was re-signed."
   listed=0
@@ -67,6 +68,8 @@ verify_apt() {
   (( listed == 1 )) || fail "The published Release lists no Packages for $arch. Nothing was re-signed."
   stanza=$(grep -c '^Package: ' "$work/Packages" || :)
   [[ $stanza == 1 && $(field Package "$work/Packages") == cotal ]] || fail 'The published Packages does not list exactly the cotal package. Nothing was re-signed.'
+  served=$(field Version "$work/Packages")
+  [[ $served == "${tag#v}" ]] || fail "The repository serves Cotal $served, but GitHub Latest is $tag. Publish $tag to the repository first. Nothing was re-signed."
   [[ $(field SHA256 "$work/Packages") == "$(digest "$deb")" ]] || fail 'The published Packages lists another package than the release. Nothing was re-signed.'
   fetch "apt/$(field Filename "$work/Packages")" "$work/pool.deb"
   [[ $(digest "$work/pool.deb") == "$(digest "$deb")" ]] || fail 'The published Debian package is not the released one. Nothing was re-signed.'
@@ -124,6 +127,9 @@ verify_rpm() {
 
 check() {
   (( $# == 2 )) || usage
+  tag=${COTAL_LINUX_RELEASE_TAG:-}
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Set COTAL_LINUX_RELEASE_TAG to the GitHub Latest tag.'
+  [[ $(dpkg-deb -f "$1" Version) == "${tag#v}" ]] || fail "The downloaded Debian package is not $tag."
   verify_release
   verify_apt "$1"
   verify_rpm "$2"
