@@ -139,15 +139,25 @@ function exemptOwner(records: Records, who: AccessPrincipal, action: AccessActio
   return who.kind === "person" && (action === "tags" || action === "access") && isSpaceOwnerNow(records, who.id);
 }
 
-/** The entities a forbid is tested against for this subject: itself and its start chain, less the exempt space owners. */
-export function forbidReach(records: Records, subject: AccessPrincipal, action: AccessAction): AccessPrincipal[] {
-  return reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
+/** A stored forbid of one action, with the entities it is tested against for one subject: the subject and its start chain, less the exempt space owners. */
+export type ForbidRule = { readonly rule: AccessRule; readonly reached: readonly AccessPrincipal[] };
+
+export function forbidRules(records: Records, subject: AccessPrincipal, action: AccessAction): ForbidRule[] {
+  const reached = reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
+  return records.rules.filter(rule => rule.effect === "may-not" && rule.action === action).map(rule => ({ rule, reached }));
+}
+
+/** Does the forbid's who side match any entity it is tested against? */
+export function forbidReaches(records: Records, { rule, reached }: ForbidRule): boolean {
+  return reached.some(who => whoMatches(records, rule, who, readableBy(records, rule)));
+}
+
+/** Does the forbid match this object, through any entity it is tested against? */
+export function forbidHits(records: Records, { rule, reached }: ForbidRule, object: AccessObject): boolean {
+  return reached.some(who => ruleMatches(records, rule, who, object, readableBy(records, rule)));
 }
 
 /** Is any stored forbid applicable to this subject, action and object? No author cap applies to a forbid. */
 export function forbids(records: Records, subject: AccessPrincipal, action: AccessAction, object: AccessObject): boolean {
-  const reached = forbidReach(records, subject, action);
-  return records.rules.some(rule =>
-    rule.effect === "may-not" && rule.action === action
-    && reached.some(who => ruleMatches(records, rule, who, object, readableBy(records, rule))));
+  return forbidRules(records, subject, action).some(forbid => forbidHits(records, forbid, object));
 }
