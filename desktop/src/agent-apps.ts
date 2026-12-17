@@ -731,6 +731,8 @@ export class AgentApps {
     // The detail is where chat setup runs: the row's "Set up chats…" becomes the button, which also stays, disabled, while it runs.
     const state = chatsState(app), ready = app.state === "signed-in" || app.state === "installed";
     const setup = { kind: "set-up-chats", label: "Set up chats" } as const;
+    // A provider that reports its setup unavailable here gets no button in any state; its rows still say why.
+    if (app.chats?.setup !== true) { if (view.action?.kind === "open-chats" || view.action?.kind === "set-up-chats") delete view.action; return view; }
     if (this.activity.get(app.name)?.kind === "setting-up" || view.action?.kind === "open-chats" || view.action?.kind === "set-up-chats") view.action = setup;
     else if (!view.action && ready && view.tone !== "busy" && state !== undefined && state !== "set-up") view.action = setup;
     return view;

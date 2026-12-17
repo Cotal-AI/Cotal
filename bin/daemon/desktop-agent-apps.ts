@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
-import { runConnectorPersonalSetup } from "@cotal-ai/cli/connector-setup";
+import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
 import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { statusReading } from "./agent-app-status.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
@@ -39,7 +39,7 @@ export interface AgentApp {
    *  installer before choosing Install. Absent for an official connector. */
   readonly package?: string;
   /** What the connector's own setup provider says about this person's chats. Absent when the connector declares no provider. */
-  readonly chats?: { readonly title: string; readonly explain?: string; readonly rows?: readonly ConnectorStatusRow[] };
+  readonly chats?: { readonly title: string; readonly explain?: string; readonly rows?: readonly ConnectorStatusRow[]; readonly setup?: true };
 }
 
 interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly setup?: ExtensionRef | null }
@@ -178,7 +178,10 @@ async function chatsOf(app: Declared): Promise<AgentApp["chats"]> {
     if (!action) return undefined;
     let rows: readonly ConnectorStatusRow[] | undefined;
     try { rows = provider.status?.({ version: cliVersion(), skillsRemedy: "run Set up chats" }); } catch { rows = undefined; }
-    return { title: action.title, explain: action.explain, ...(rows ? { rows } : {}) };
+    // The action is offered only where running it would not be refused for this provider's own platform or readiness limit.
+    let available = false;
+    try { available = setupProviderAvailable(provider); } catch { available = false; }
+    return { title: action.title, explain: action.explain, ...(rows ? { rows } : {}), ...(available ? { setup: true as const } : {}) };
   } catch { return { title: "Set up chats" }; }
 }
 
@@ -531,12 +534,14 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean): Promi
 async function setUpChats(name: string, space: string | undefined, emit: Emit): Promise<AgentApp> {
   const app = declared(name);
   if (!app.setup) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no chat setup the app can run`);
-  if (space !== undefined && !findMesh(space)) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `this computer has no space named ${space}; chats were not set up`);
+  // The one resolution of the supplied space: the run below uses this entry and never looks the space up again.
+  const entry = space === undefined ? undefined : findMesh(space);
+  if (space !== undefined && !entry) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `this computer has no space named ${space}; chats were not set up`);
   const path = await accountPath();
   try {
     const provider = await setupProvider(app.setup);
     emit(`Setting up chats for ${app.install?.title ?? name}`);
-    await runConnectorPersonalSetup(provider, space, what => emit(shownLine(what)));
+    await runConnectorPersonalSetup(provider, entry, what => emit(shownLine(what)));
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", shownLine(error instanceof Error ? error.message : String(error)));

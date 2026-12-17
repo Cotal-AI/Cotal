@@ -39,14 +39,22 @@ const PATH = `${native}:${sys}`;
 for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(home, profile), `export PATH="${PATH}"\n`, { mode: 0o600 });
 
 writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@fixture/chat", version: "0.0.0", type: "module" }));
-writeFileSync(join(pkg, "index.js"), `import { appendFileSync, existsSync } from "node:fs";
+writeFileSync(join(pkg, "index.js"), `import { appendFileSync, existsSync, unlinkSync } from "node:fs";
 import { registry } from "@cotal-ai/core";
 const ref = { kind: "connector-setup", name: "fakechat" };
+const offRef = { kind: "connector-setup", name: "offchat" };
+registry.register(
+  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector-setup", name: "offchat", requires: ["fakechat-bin"], available: () => false,
+    connector: { name: "chats", title: "Set up chats", explain: "Not offered here.", run() { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ offchat: true }) + "\\n"); return "ran"; } },
+    status: () => [{ action: "connector", label: "Chats", state: "off", text: "not supported on this platform" }] });
 registry.register(
   { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
     connector: { name: "chats", title: "Set up chats", explain: "Adds the fake chat tools.", run(input) {
       appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
+      // A run that removes the space it is for, after the one resolution: the run already holds the entry it was given.
+      if (process.env.CHAT_REMOVES_SPACE) unlinkSync(process.env.CHAT_REMOVES_SPACE);
       appendFileSync(${JSON.stringify(done)}, "done");
       return "set up";
     } },
@@ -55,8 +63,11 @@ registry.register(
 symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(pkg, "node_modules", "@cotal-ai", "core"));
 writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
   pkg: "@fixture/chat", version: "0.0.0", spec: "@fixture/chat@0.0.0",
-  provides: [{ kind: "connector", name: "fakechat" }, { kind: "connector-setup", name: "fakechat" }], commands: [],
-  connectors: [{ name: "fakechat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "fakechat" } }],
+  provides: [{ kind: "connector", name: "fakechat" }, { kind: "connector-setup", name: "fakechat" }, { kind: "connector", name: "offchat" }, { kind: "connector-setup", name: "offchat" }], commands: [],
+  connectors: [
+    { name: "fakechat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "fakechat" } },
+    { name: "offchat", requires: ["fakechat-bin"], eventPlane: false, setup: { kind: "connector-setup", name: "offchat" } },
+  ],
 }] }));
 
 const baseEnv: NodeJS.ProcessEnv = {
@@ -88,7 +99,8 @@ try {
   check(!blocked.ok && blocked.error?.code === "LIFECYCLE_BLOCKED" && JSON.stringify(blocked).includes("APP_NO_USER_SERVICES"), `with no user services the request is refused, LIFECYCLE_BLOCKED / APP_NO_USER_SERVICES: ${JSON.stringify(blocked)}`);
   check(ran().length === 0, "a refused request never runs the provider");
   runtimeDir = userServiceFixture(native, config);
-  env = { ...baseEnv, XDG_RUNTIME_DIR: runtimeDir };
+  const baseEnvWithService = () => ({ ...baseEnv, XDG_RUNTIME_DIR: runtimeDir });
+  env = baseEnvWithService();
   const listed = last(await request({ op: "agent-apps" }));
   const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
@@ -113,6 +125,36 @@ try {
   const strange = last(await request({ op: "agent-app-setup", name: "fakechat", space: "no-such-space" }));
   check(!strange.ok && strange.error?.code === "TARGET_NOT_FOUND", `an unknown supplied space is refused, never treated as local: ${JSON.stringify(strange)}`);
   check(ran().length === 1, "a refused space never runs the provider");
+  // A provider whose own readiness says it cannot run here lists without a setup action, but with its rows. Running it is refused.
+  const listedOff = last(await request({ op: "agent-apps" }));
+  const off = (listedOff.result?.apps as Array<{ name: string; chats?: { setup?: true; rows?: Array<{ text: string }> } }> | undefined)?.find(item => item.name === "offchat");
+  check(off?.chats && off.chats.setup === undefined, `a provider with available false lists no setup action: ${JSON.stringify(off)}`);
+  check(off?.chats?.rows?.[0]?.text === "not supported on this platform", "its own rows still say why");
+  const onApp = (listedOff.result?.apps as Array<{ name: string; chats?: { setup?: true } }> | undefined)?.find(item => item.name === "fakechat");
+  check(onApp?.chats?.setup === true, "an available provider lists the setup action");
+  const offRun = last(await request({ op: "agent-app-setup", name: "offchat" }));
+  check(!offRun.ok && ran().length === 1, `running an unavailable provider is refused and runs nothing: ${JSON.stringify(offRun)}`);
+
+  // One resolution: the signed-in entry is read once. The run removes the space's record mid-run; the entry it already holds still
+  // decides, so the setup receives the sign-in the entry gave (here unreadable, since no exchange answers) and never runs as local.
+  const record = join(root, "cotal", "meshes");
+  mkdirSync(record, { recursive: true, mode: 0o700 });
+  const entry = { space: "team", server: "nats://127.0.0.1:4222", root, mode: "user", origin: "manual", ts: new Date().toISOString(),
+    userAuth: { provider: "cotal", idp: { url: "http://127.0.0.1:9", issuer: "http://127.0.0.1:9", audience: "cotal" }, endpoints: { url: "http://127.0.0.1:9" } } };
+  const { meshFile } = await import("@cotal-ai/workspace");
+  process.env.COTAL_HOME = join(root, "cotal");
+  const file = meshFile("team");
+  mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify(entry), { mode: 0o600 });
+  env = { ...env, CHAT_REMOVES_SPACE: file };
+  const raced = last(await request({ op: "agent-app-setup", name: "fakechat", space: "team" }));
+  check(raced.ok, `the run for a signed-in space answers ok: ${JSON.stringify(raced)}`);
+  const racedInput = JSON.parse(ran().at(-1) ?? "{}") as { signedIn: { space?: string; unread?: string } | null };
+  check(!existsSync(file), "the run removed the space's record while it ran");
+  check(racedInput.signedIn?.space === "team", `the run used the resolved signed-in entry and not local: ${JSON.stringify(racedInput)}`);
+  env = baseEnvWithService();
+  const gone = last(await request({ op: "agent-app-setup", name: "fakechat", space: "team" }));
+  check(!gone.ok && gone.error?.code === "TARGET_NOT_FOUND", `after the record is gone the request is refused, never run as local: ${JSON.stringify(gone)}`);
   const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
   check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
   check(ran().length === 1, "a refused request never runs the provider");

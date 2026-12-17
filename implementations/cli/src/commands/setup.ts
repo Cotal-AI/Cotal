@@ -731,7 +731,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   const actions = actionRunner(narrate, opts.interactive, log);
   if (candidate.missing.length === 0) {
     const provider = await connectorSetupProvider(candidate.connector);
-    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, await connectorPersonalSetupInput(provider, inputs.space, wrote), provider));
+    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, await connectorPersonalSetupInput(provider, findMesh(inputs.space), wrote), provider));
     // Recheck inside each selected action so lost readiness is a recorded failure, never a skipped step.
     const share = await connectorSetupProvider(candidate.connector);
     if (share?.mcpServers) await actions.run(candidate.value, actionStep(share.mcpServers, connectorShareInput(candidate.connector), share));

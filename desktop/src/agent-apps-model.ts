@@ -13,7 +13,7 @@ export interface AgentApp {
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
-  chats?: { title: string; explain?: string; rows?: ChatRow[] };
+  chats?: { title: string; explain?: string; rows?: ChatRow[]; setup?: true };
 }
 /** What the person started on one row, and how it went. */
 export type Activity =
@@ -90,7 +90,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
     tone: "warn", status: "Finish verifying the Codex update.", line: app.pendingCodexUpdate, action: { kind: "retry-update", label: "Try again" },
   };
   const chatsNow = chatsState(app);
-  const chats = chatsNow !== undefined && chatsNow !== "set-up" && (app.state === "signed-in" || app.state === "installed")
+  const chats = chatsNow !== undefined && chatsNow !== "set-up" && app.chats?.setup === true && (app.state === "signed-in" || app.state === "installed")
     ? { tail: chatsNow === "not-set-up" ? " · not set up for your chats" : chatsNow === "needs-attention" ? " · your chats need attention" : " · Cotal can't check your chats", action: { kind: "open-chats", label: "Set up chats…" } as const } : undefined;
   if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
   if (app.state === "installed") return { tone: "installed", status: `${usesUv(app) ? "uv installed" : "Installed"}${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };

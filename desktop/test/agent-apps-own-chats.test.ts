@@ -36,7 +36,12 @@ const SKILLS_ONLY: Row[] = [{ label: "Skills", state: "ok", text: "current" }];
 
 /** The provider fields the service adds to an app it lists. The app type does not carry them yet, so they are attached loosely. */
 const withChats = (app: AgentApp, rows: Row[] | undefined): AgentApp =>
-  ({ ...app, chats: { title: "Set up chats", explain: EXPLAIN, ...(rows ? { rows } : {}) } }) as unknown as AgentApp;
+  ({ ...app, chats: { title: "Set up chats", explain: EXPLAIN, setup: true, ...(rows ? { rows } : {}) } }) as unknown as AgentApp;
+/** The same app when its provider says its setup is unavailable here: the entry carries no setup action. */
+const unavailable = (app: AgentApp, rows: Row[]): AgentApp => {
+  const { setup: _setup, ...chats } = (withChats(app, rows) as unknown as { chats: Record<string, unknown> }).chats;
+  return { ...app, chats } as unknown as AgentApp;
+};
 const claude = (extra: Partial<AgentApp> = {}): AgentApp => ({
   name: "claude", title: "Claude Code", maker: "Anthropic", state: "signed-in", missing: [], version: "1.0.0", install: { source: "claude.ai" }, signIn: true, ...extra,
 });
@@ -201,4 +206,18 @@ test("a provider's row text stays under Details and never becomes the fact, the 
     assert.match(details.textContent ?? "", /Plugin: .*run `cotal setup` in a terminal/, "every marked row's label and text is in it");
     assert.match(details.textContent ?? "", /Wake channel: /);
   } finally { w.dom.window.close(); }
+});
+
+test("an entry with no setup action shows no button in any state, and the provider's rows still decide the state", async () => {
+  for (const [label, rows, said] of [["not set up", NOT_SET_UP, "Not set up"], ["needs attention", WARNING, "Needs attention"], ["no marked rows", SKILLS_ONLY, "Cotal can't check this"], ["set up", SET_UP, "Set up"]] as const) {
+    const w = await openWindow({ listed: [unavailable(claude(), [...rows])], setup: "ok" });
+    try {
+      assert.equal(w.rowButton("claude", "Set up chats…: Claude Code"), null, `${label}: no row action`);
+      assert.doesNotMatch(w.rowStatus("claude"), /for your chats|need attention|check your chats/, `${label}: the row says nothing about setting up`);
+      w.panel.open("claude"); w.render();
+      assert.equal(w.fact("Your own chats"), said, `${label}: the provider's own rows still decide the state text`);
+      assert.equal(w.detailButton("Set up chats: Claude Code"), null, `${label}: no detail button`);
+      assert.ok(w.requests.every(request => !request.startsWith("agent-app-setup")), `${label}: nothing sent`);
+    } finally { w.dom.window.close(); }
+  }
 });
