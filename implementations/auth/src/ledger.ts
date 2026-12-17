@@ -607,13 +607,16 @@ export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginCha
  *  lock; a caller never chooses it, and a chain it carries (a row spread back in) must equal it. A
  *  write at the lifecycle already recorded keeps that row's chain, and one that would change it is refused. */
 function admittedSpawnerChain(dir: string, row: ManagedGrantInput): string[] | undefined {
+  const lifecycleUid = row.lifecycleUid;
+  if (lifecycleUid === undefined || lifecycleUid === "")
+    throw new Error("grantManagedActor: the spawner chain is recorded for a lifecycle, and this grant carries none");
   const computed = recordedSpawnerChain(row.parent, (owner, actor) => findActorUnified(dir, owner, actor));
   let held: ActorRow | undefined;
   try { held = findIn(dir, "managed-agent", row.owner, row.actor); } catch { held = undefined; }
-  const recorded = held?.lifecycleUid === row.lifecycleUid ? held.spawnerChain : undefined;
+  const recorded = held?.lifecycleUid === lifecycleUid ? held.spawnerChain : undefined;
   if (recorded !== undefined && !sameSpawnerChain(recorded, computed))
     throw new Error(`grantManagedActor: actor "${row.actor}" at this lifecycle records spawnerChain [${recorded.join(", ")}], which a write never changes`);
-  const chain = recorded ?? (held?.lifecycleUid === row.lifecycleUid ? undefined : computed);
+  const chain = recorded ?? (held?.lifecycleUid === lifecycleUid ? undefined : computed);
   const supplied: unknown = Reflect.get(row, "spawnerChain");
   if (Object.hasOwn(row, "spawnerChain") && !(Array.isArray(supplied) && sameSpawnerChain(supplied, chain)))
     throw new Error("grantManagedActor: spawnerChain is recorded by the authority at admission and a caller never supplies one");
