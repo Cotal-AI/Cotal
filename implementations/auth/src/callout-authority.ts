@@ -275,7 +275,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         if ((await observeGate(registry, uid))?.row.state !== "open")
           throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
         await authorizeNativeCredential(await deps.reader(), { owner, actor, uid, credid }, Date.now, true);
-        fileArm(t);
+        await fileArm(t);
       };
       return issuer.run(async (session) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
