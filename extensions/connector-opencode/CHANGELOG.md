@@ -1,5 +1,11 @@
 # @cotal-ai/connector-opencode
 
+## 0.209.0
+
+### Minor Changes
+
+- 10cf0e7: Let a dedicated Linux Manager share one OpenCode 2 server for self-contained assignments that use only direct Cotal tools. Each worker keeps its own mesh identity and native conversation.
+
 ## 0.208.0
 
 ### Minor Changes

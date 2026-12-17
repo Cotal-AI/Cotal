@@ -1,5 +1,14 @@
 # @cotal-ai/runtime
 
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+  - @cotal-ai/workspace@0.209.0
+  - @cotal-ai/lang@0.209.0
+
 ## 0.208.0
 
 ### Patch Changes
