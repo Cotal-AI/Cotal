@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -18,7 +19,7 @@ import {
   type McpServerSpec,
   type SignedInSpace,
 } from "@cotal-ai/core";
-import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected } from "@cotal-ai/connector-core";
+import { ConnectorRefreshDeferredError, ENV_REFERENCE, isConfigProtected, isDirectoryProtected, setupCommandEnv } from "@cotal-ai/connector-core";
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
@@ -194,13 +195,11 @@ function desktop(cotal: readonly string[], add: boolean, signedIn?: SignedInSpac
 const DOCS_URL = "https://github.com/Cotal-AI/Cotal/blob/main/docs/connect-claude.mdx";
 const MARKETPLACE = "cotal-mesh";
 
-/** The environment a Claude run of the machine Manager's wake setup gets: this process's, with the PATH the Manager found
- *  Claude on when it named one, so what Claude starts by name is found there too. Other runs keep this process's own. */
-function claudeRunEnv(): NodeJS.ProcessEnv | undefined {
-  const path: unknown = workerData?.resolvedPath;
-  if (typeof path !== "string") return undefined;
-  const key = Object.keys(process.env).find((name) => name.toLowerCase() === "path") ?? "PATH";
-  return { ...process.env, [key]: path };
+// Plugin setup and status each run several Claude commands. Keep their PATH local to the request.
+const setupPath = new AsyncLocalStorage<string | undefined>();
+function claudeRunEnv(): NodeJS.ProcessEnv {
+  const path: unknown = workerData?.resolvedPath ?? setupPath.getStore();
+  return setupCommandEnv(typeof path === "string" ? path : undefined);
 }
 
 /** Desktop includes a Code executable even when the person has not installed the terminal CLI. */
@@ -896,7 +895,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
   kind: "connector-setup",
   name: "claude",
   requires: ["claude"],
-  available: claudeAvailable,
+  available: path => setupPath.run(path, claudeAvailable),
   connector: {
     name: "claude-plugin",
     title: "Install the Claude Code plugin",
@@ -905,7 +904,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
     run({ cotal, signedIn, machineHost, resolvedBinaries, resolvedPath }) {
       if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
       if (machineHost && isMainThread) return installMachineWake(cotal, resolvedBinaries?.claude, resolvedPath);
-      return withPluginLock(() => {
+      return setupPath.run(resolvedPath, () => withPluginLock(() => {
         if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
         assertRegistrationHome();
         if (machineHost && offForAccount()) throw new Error(`Enable the Cotal plugin with \`claude plugin enable cotal@${MARKETPLACE}\` before registering the wake channel.`);
@@ -918,7 +917,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
         const removed = retireProjectInstalls();
         const replaced = removed ? `, replacing ${removed} project install${removed === 1 ? "" : "s"}` : "";
         return `cotal@${MARKETPLACE} (user scope${replaced}); ${entry}${app ? `; ${app}` : ""}`;
-      });
+      }));
     },
   },
   refresh: {
@@ -1024,7 +1023,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
   },
   refreshOwed: pluginRefreshOwed,
   status(input) {
-    const plugins = pluginList();
+    const plugins = setupPath.run(input.resolvedPath, pluginList);
     const app = desktopRow(input.signedIn);
     const installed = plugins?.some((entry) => entry.id === `cotal@${MARKETPLACE}`) ?? false;
     return [

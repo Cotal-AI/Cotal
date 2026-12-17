@@ -38,7 +38,7 @@ export function resolveChatgptCodex(): SetupCodex | undefined {
 }
 
 /** Resolve personal plugin commands, independently of managed launch requirements. */
-export function resolveSetupCodex(selected?: string): SetupCodex {
+export function resolveSetupCodex(selected?: string, resolvedPath = process.env.PATH): SetupCodex {
   if (process.platform === "win32") return selected ? { path: selected, source: "Cotal’s selected executable" } : { path: "codex", source: "PATH" };
   let problem: unknown;
   const find = (paths: Iterable<string>): string | undefined => {
@@ -50,7 +50,7 @@ export function resolveSetupCodex(selected?: string): SetupCodex {
     }
     return undefined;
   };
-  const path = find((process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => resolve(dir, "codex")));
+  const path = find((resolvedPath ?? "").split(delimiter).filter(Boolean).map((dir) => resolve(dir, "codex")));
   if (path) return { path, source: "PATH" };
   const location = desktopLocations[process.platform];
   const bundled = location && find([join(...location)]);
@@ -59,7 +59,7 @@ export function resolveSetupCodex(selected?: string): SetupCodex {
   throw new SetupCodexMissing();
 }
 
-export function setupCodexAvailable(): boolean {
-  try { return Boolean(resolveSetupCodex()); }
+export function setupCodexAvailable(resolvedPath?: string): boolean {
+  try { return Boolean(resolveSetupCodex(undefined, resolvedPath)); }
   catch { return false; }
 }

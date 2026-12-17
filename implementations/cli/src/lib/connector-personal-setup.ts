@@ -15,11 +15,12 @@ export async function connectorPersonalSetupInput(provider: Pick<ConnectorSetupP
 }
 
 /** Run a provider's own setup action once, for the person's own chats. */
-export async function runConnectorPersonalSetup(provider: ConnectorSetupProvider, entry: Pick<MeshEntry, "space" | "mode" | "userAuth"> | undefined, wrote: Wrote): Promise<string> {
+export async function runConnectorPersonalSetup(provider: ConnectorSetupProvider, entry: Pick<MeshEntry, "space" | "mode" | "userAuth"> | undefined, wrote: Wrote, resolvedPath?: string): Promise<string> {
   const action = provider.connector;
   if (!action) throw new Error(`${provider.name} has no setup of its own`);
-  if (!setupProviderAvailable(provider)) throw new Error(`${provider.name} is unavailable; ${action.title} did not run`);
-  return action.run(await connectorPersonalSetupInput(provider, entry, wrote));
+  if (!setupProviderAvailable(provider, resolvedPath)) throw new Error(`${provider.name} is unavailable; ${action.title} did not run`);
+  const input = await connectorPersonalSetupInput(provider, entry, wrote);
+  return action.run(resolvedPath === undefined ? input : { ...input, resolvedPath });
 }
 
 export { setupProviderAvailable };
