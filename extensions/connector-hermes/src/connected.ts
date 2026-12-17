@@ -88,10 +88,12 @@ export function connectedHermesHost(config: z.infer<typeof configuration>, readN
     async thread(id) {
       accessSync(config.journalDir, constants.W_OK | constants.X_OK);
       const row = await current(id);
-      if (typeof row.cwd !== "string" || !isAbsolute(row.cwd)) throw new Error("Hermes did not report this chat's directory");
+      // Hermes stores a null cwd for chats with no workspace. Resolve their space from the gateway profile.
+      const cwd = row.cwd === null ? config.home : row.cwd;
+      if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("Hermes did not report this chat's directory");
       if (typeof row.session_key !== "string" || !row.session_key) throw new Error("Hermes did not report this chat's route");
       pinned.set(id, row.session_key);
-      return { id, cwd: row.cwd, path: id };
+      return { id, cwd, path: id };
     },
     transcriptEnd: async () => "",
     commands(thread): CommandDispatcher {
