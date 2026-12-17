@@ -448,8 +448,9 @@ After reconciliation, garbage collection removes older generations only when no 
 references them. It makes those generations' directories owner-writable before removal, including
 read-only staging trees left by an older failed seed.
 
-`ext add --install-links` reifies the `file:` dependency from that stable path. A volatile source
-would fail to re-reify. `ext add` then junction-links each `@cotal-ai/*` peer to the binary's own
+`ext add` passes the physical paths of the seed payload and the extensions folder to npm with
+`--install-links`. This keeps the lock valid when the config folder is a symlink and a later write
+replaces the selected copy. `ext add` then junction-links each `@cotal-ai/*` peer to the binary's own
 copy, and relinks the peers of every other installed package. It skips a recorded package whose
 directory is gone, with a warning.
 
