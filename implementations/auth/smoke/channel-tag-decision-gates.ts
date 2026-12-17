@@ -30,7 +30,7 @@ const blocked = (id: string, transport = originalId) => ({ kind: "reply", reply:
 const unchanged = (id = originalId, full = true) => ({ kind: "reply", reply: { v: 1, id, ok: true,
   data: full ? { mutation: "unchanged", enforcement: "not-required", replacement: "not-required" } : { mutation: "unchanged" } } });
 
-function assignment(tag: string, writer = { kind: "agent", id: priorAgent } as { kind: string; id: unknown },
+function assignment(tag: string, writer = { kind: "agent", id: priorAgent } as { kind: string; id?: unknown; agentUid?: unknown },
   writerOwner: string = owner, legacy = false) {
   return { object: subject, tag, owner: writerOwner, record: JSON.stringify({ v: 1, object: subject, tag,
     ...(legacy ? {} : { writerOwner }), addedBy: writer, addedAt: 850 }, null, 2) };
@@ -225,6 +225,19 @@ async function takeover(broker: HostedAuthFixture, account: HostedAuthAccount) {
   }
 }
 
+async function legacyAgentUidRowIsUnreadable(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const legacy = assignment("team:eng", { kind: "agent", agentUid: priorAgent });
+  await scenario(broker, account, { policy: { assignments: [...assignments(63), legacy] }, evidence: {
+    historicalOwner: () => true, retirement: () => true,
+  } }, async (f) => { await terminal(f, { reason: "K" }); });
+}
+
+async function currentAgentRowIsReadable(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await scenario(broker, account, { policy: { assignments: [...assignments(63), assignment("team:eng")] }, evidence: {
+    historicalOwner: () => true, retirement: () => true,
+  } }, reachesG4);
+}
+
 async function blockerOrder(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const items = [rule("01"), rule("02"), rule("03")];
   for (const rules of [items, [...items].reverse()]) {
@@ -259,7 +272,7 @@ async function storeRecordKindsAreReadable(broker: HostedAuthFixture, account: H
   const stored = (object: unknown, addedBy: unknown) => ({ object, owner, tag: "team:ops",
     record: JSON.stringify({ v: 1, object, tag: "team:ops", writerOwner: owner, addedBy, addedAt: 850 }) });
   for (const row of [stored({ kind: "person", id: otherOwner }, person), stored({ kind: "endpoint", id: ["linear", owner] }, person),
-    stored(subject, { kind: "agent", agentUid: priorAgent })]) {
+    stored(subject, { kind: "agent", id: priorAgent })]) {
     await scenario(broker, account, { policy: { assignments: [row] } }, reachesG4);
   }
   await scenario(broker, account, {}, async (f) => {
@@ -463,6 +476,8 @@ export const g2Cells = [
   ["08 SameKey (WORKING RULE)", sameKey], ["09 BaseSupport", baseSupport], ["10 Takeover (WORKING RULE)", takeover],
   ["11 BlockerOrder", blockerOrder], ["12 AllConsulting", allConsulting], ["26 DecisionAck", decisionAck],
   ["28 IncompleteInventoryIsK: an unseen blocker never answers R while rule inventory or parsing is incomplete", incompleteInventoryIsK],
-  ["29 StoreRecordKinds: person and endpoint rows and agentUid writers are readable, and the Save writes a row the store parses", storeRecordKindsAreReadable],
+  ["29 StoreRecordKinds: person and endpoint rows and agent writers spelled { kind, id } are readable, and the Save writes a row the store parses", storeRecordKindsAreReadable],
+  ["30a LegacyAgentUid: a stored row whose agent actor is { kind, agentUid } is unreadable, so the edit is refused K", legacyAgentUidRowIsUnreadable],
+  ["30b LegacyAgentUid near miss: the same row spelled { kind, id } reads and reaches G4", currentAgentRowIsReadable],
   ["27 Handoff (OWNER CHOICE L2: A at cap interface; WORKING RULE interval)", handoff],
 ] as const;

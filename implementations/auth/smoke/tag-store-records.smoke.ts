@@ -250,9 +250,28 @@ for (const [name, run] of [
   ["P11 set leaves bare names and other owners alone and audits each removal and the add", setLeavesBareAndForeign],
   ["P12 a plain add of a 65th value of one category is refused over quota and stores nothing", quotaApartFromSet],
 ] as const) await cell(name, run);
+
+const noRetired = { object: agentObject, owner: alice, writer: agent(blue), tag: "team:red" };
+function noRetiredWriterKeepsAgentRow() {
+  const old = row(agentObject, "team:red", alice, agent(red), 1000);
+  assert.equal(propose([old], 1, noRetired).status, "unchanged");
+}
+function noRetiredWriterKeepsRowWithoutId() {
+  const old = row(agentObject, "team:red", alice, oldAgent(red), 1000);
+  assert.equal(propose([old], 1, noRetired).status, "unchanged");
+}
+function namedRetiredWriterReplacesAgentRow() {
+  const old = row(agentObject, "team:red", alice, agent(red), 1000);
+  const plan = propose([old], 1, { ...noRetired, retiredWriter: red });
+  assert.equal(plan.status, "stored");
+  assert.deepEqual(plan.status === "stored" ? plan.assignments[0]?.addedBy : null, agent(blue));
+}
+await cell("P13 with no retiredWriter an agent-written row is never replaced", noRetiredWriterKeepsAgentRow);
+await cell("P13 with no retiredWriter a recorded agent actor with no id is never replaced", noRetiredWriterKeepsRowWithoutId);
+await cell("P13 near miss: with the retired writer named, that agent's row is replaced", namedRetiredWriterReplacesAgentRow);
 for (const [name, run] of writerCells) await cell(name, run);
 
 const count = suite.passed() + suite.failed();
 if (writerCells.length !== 46) suite.check(`writer cell count: built ${writerCells.length}, expected 46`, false);
-if (count !== 58) suite.check(`cell count: ran ${count}, expected 58`, false);
+if (count !== 61) suite.check(`cell count: ran ${count}, expected 61`, false);
 suite.finish();
