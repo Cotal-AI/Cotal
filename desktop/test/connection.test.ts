@@ -102,11 +102,16 @@ test("launch readiness, connector recovery and polling follow the selected space
   const removeFirst = async () => {
     const before = calls.length;
     const row = doc.querySelector<HTMLElement>('#connected-spaces [data-space="first"]');
-    const remove = row?.querySelector<HTMLButtonElement>(".space-actions button");
-    assert.ok(remove && !remove.disabled && !remove.closest("[hidden]"));
+    const where = `title "${title()}", connected-panel hidden ${doc.getElementById("connected-panel")!.hidden}, recovery-panel hidden ${doc.getElementById("recovery-panel")!.hidden}, rows [${[...doc.querySelectorAll("[data-space]")].map(item => `${item.closest("ul, ol")?.id ?? "?"}:${(item as HTMLElement).dataset.space}`).join(" ")}]`;
+    assert.ok(row, `the first space has a row in Spaces using this computer (${where})`);
+    const remove = row.querySelector<HTMLButtonElement>(".space-actions button");
+    assert.ok(remove, `the first space's row has an action button (${where})`);
+    assert.equal(remove.disabled, false, `the Remove button is enabled (${where})`);
+    const hidden = remove.closest("[hidden]");
+    assert.ok(!hidden, `the Remove button is not inside a hidden element: ${hidden?.id || hidden?.className} (${where})`);
     assert.equal(remove.textContent, "Remove");
     remove.click(); await settle();
-    const question = row!.querySelector<HTMLElement>(".remove-confirmation")!;
+    const question = row.querySelector<HTMLElement>(".remove-confirmation")!;
     assert.equal(doc.activeElement, question.querySelector('[data-part="cancel"]'));
     assert.equal(calls.slice(before).filter(call => call.op === "service-disconnect").length, 0);
     question.querySelector<HTMLButtonElement>('[data-part="remove"]')!.click(); await settle();
