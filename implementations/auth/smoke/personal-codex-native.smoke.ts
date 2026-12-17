@@ -77,7 +77,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
 
   // The loopback model. It never sees a credential and answers from a fixed script: it calls one
   // Cotal tool for each kind of turn, and ends the turn once the tool has answered.
-  type Item = { type?: string; role?: string; content?: unknown; output?: unknown; call_id?: string };
+  type Tool = { type?: string; name?: string; tools?: Tool[] };
+  type Item = { type?: string; role?: string; content?: unknown; output?: unknown; call_id?: string; tools?: Tool[] };
   const outputs: string[] = [];
   const prompts: string[] = [];
   let calls = 0;
@@ -86,20 +87,31 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const model = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    const request = JSON.parse(body || "{}") as { tools?: Array<{ type?: string; name?: string; tools?: Array<{ name?: string }> }>; input?: Item[] };
+    const request = JSON.parse(body || "{}") as { tools?: Tool[]; input?: Item[] };
     const input = request.input ?? [];
     const last = input.at(-1);
-    const tool = (name: string) => {
-      for (const t of request.tools ?? []) {
-        if (t.type === "namespace" && t.tools?.some((x) => x.name === name)) return { name, namespace: t.name };
-        if (t.name === name) return { name };
+    // Codex Responses Lite sends the catalog as a developer input item instead of top-level tools.
+    const tools = request.tools ?? input.find(item => item.type === "additional_tools" && item.role === "developer")?.tools;
+    const n = ++calls;
+    const tool = (name: string, args: Record<string, unknown>) => {
+      const ids = { id: `fc-${n}`, call_id: `call-${n}` };
+      const direct = { ...ids, type: "function_call", name, arguments: JSON.stringify(args) };
+      for (const t of tools ?? []) {
+        if (t.type === "namespace" && t.tools?.some((x) => x.name === name)) return { ...direct, namespace: t.name };
+        if (t.name === name) return direct;
+      }
+      // In Code Mode the model sees functions.exec. Verify the nested MCP tool in its native catalog.
+      if (tools?.some(t => t.type === "namespace" && t.name === "functions" && t.tools?.some(x => x.type === "custom" && x.name === "exec"))) {
+        const input = `const name = ${JSON.stringify(`mcp__cotal__${name}`)};
+          if (!ALL_TOOLS.some(t => t.name === name)) throw Error("Missing tool: " + name);
+          text(await tools[name](${JSON.stringify(args)}));`;
+        return { ...ids, type: "custom_tool_call", namespace: "functions", name: "exec", input };
       }
       throw new Error(`the model was offered no ${name}`);
     };
-    const n = ++calls;
     let item: Record<string, unknown>;
     let call: [string, Record<string, unknown>] | undefined;
-    if (last?.type === "function_call_output") {
+    if (last?.type === "function_call_output" || last?.type === "custom_tool_call_output") {
       outputs.push(typeof last.output === "string" ? last.output : JSON.stringify(last.output));
       item = { type: "message", role: "assistant", id: `msg-${n}`, content: [{ type: "output_text", text: `FIXTURE_ASSISTANT_${n}` }] };
     } else {
@@ -113,7 +125,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       else if (approved) call = ["cotal_connect", { name: "codex_personal", space, approval_id: approved[1] }];
       else if (waiting) call = ["cotal_inbox", { connection_id: waiting[1] }];
       item = call
-        ? { type: "function_call", id: `fc-${n}`, call_id: `call-${n}`, ...tool(call[0]), arguments: JSON.stringify(call[1]) }
+        ? tool(...call)
         : { type: "message", role: "assistant", id: `msg-${n}`, content: [{ type: "output_text", text: `FIXTURE_ASSISTANT_${n}` }] };
     }
     const events = [
