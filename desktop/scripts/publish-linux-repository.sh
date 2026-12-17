@@ -3,7 +3,8 @@
 # last consistent repository at every interruption: (a) immutable packages, (b) checksum-named metadata, (c) a read back of
 # every object (a) and (b) wrote, and only then (d) the activation metadata, signature last. Nothing is ever deleted, and
 # an object already present with other bytes stops the run. Before anything is written, the repository already published
-# must verify against the pinned public key, and its signed indexes must still be older than the new ones.
+# must verify against the pinned public key, and its signed indexes must be older than the new ones, or be these same
+# bytes when an interrupted run is resumed.
 set -euo pipefail
 export LC_ALL=C
 
@@ -70,6 +71,7 @@ check_published_apt() {
   local key=apt/dists/stable/InRelease sum size name
   present "$key" || return 0
   fetch "$key" "$work/InRelease"
+  [[ $(digest "$work/InRelease") != "$(digest "$repo/$key")" ]] || return 0
   gpgv --keyring "$work/pinned.gpg" --output "$work/Release" "$work/InRelease" 2> /dev/null \
     || fail 'The published APT repository does not verify with the pinned key. Nothing was published.'
   (( $(release_date "$work/Release") < $(release_date "$repo/apt/dists/stable/Release") )) \
@@ -90,6 +92,8 @@ check_published_rpm() {
     [[ $key == */repomd.xml ]] || continue
     present "$key" || continue
     fetch "$key" "$work/repomd.xml"
+    # A resumed run may have written this repomd.xml and stopped before its signature, which it writes again below.
+    [[ $(digest "$work/repomd.xml") != "$(digest "$repo/$key")" ]] || continue
     present "$key.asc" || fail "The published $key has no signature. Nothing was published."
     fetch "$key.asc" "$work/repomd.xml.asc"
     gpgv --keyring "$work/pinned.gpg" "$work/repomd.xml.asc" "$work/repomd.xml" 2> /dev/null \
