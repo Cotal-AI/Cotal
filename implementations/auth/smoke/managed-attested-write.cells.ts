@@ -115,6 +115,8 @@ type DoorCtx = Parameters<typeof handleVerifyManagedAgentEnrollment>[2];
 export interface Started { actor: string; tokenHash: string; actorToken: string; subject: string; request: RemoteManagedAgentEnrollmentRequest; }
 export interface Rig {
   space: string; dir: string; owner: string; reg: LifecycleRegistry; handoffs: KV;
+  /** The rig's own broker connection, address and space auth, for a cell that builds a shipped authority on them. */
+  wire: { nc: NatsConnection; servers: string; auth: SpaceAuth };
   name(): string;
   take: AttestedWriteDeps["takeObservedSpawnRequest"];
   parent(over?: Partial<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
@@ -362,7 +364,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     });
   });
   return {
-    space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest,
+    space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest, wire: { nc, servers: issuer.servers, auth: issuer.auth },
     enroll: async request => {
       streamsReady ??= (async () => { await setupSpaceStreams({ servers: issuer.servers, space, creds: await mintCreds(issuer.auth, newIdentity(), "provisioner") }); })();
       await streamsReady;

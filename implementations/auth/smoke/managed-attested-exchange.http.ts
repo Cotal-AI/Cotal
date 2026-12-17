@@ -21,11 +21,11 @@ export interface Reply { status: number; body: Record<string, unknown> }
 export type Issued = { ok: true; status: 200; token: ValidatedUserToken } | { ok: false; status: number; error: string };
 
 /** One POST to /exchange. `plugins` is the plugin channel state the route reads; `resume` sends the conversation resume header. */
-export async function postExchange(where: Where, body: unknown, o: { plugins?: boolean; resume?: boolean } = {}): Promise<Reply> {
+export async function postExchange(where: Where, body: unknown, o: { plugins?: boolean; resume?: boolean; mint?: HandlerCtx["mintConnectCredential"] } = {}): Promise<Reply> {
   const issuer = await rigIssuer();
   const ctx = { cap: CAP, failures: [], badCaps: [], space: where.space, dir: where.dir, issuer,
     resolvePluginChannelState: async () => ({ enabled: o.plugins ?? false }),
-    connectLimiter: { check: () => {} }, mintConnectCredential: async () => "rigcredential" } as unknown as HandlerCtx;
+    connectLimiter: { check: () => {} }, mintConnectCredential: o.mint ?? (async () => "rigcredential") } as unknown as HandlerCtx;
   const server = createServer((req, res) => {
     handleExchange(req, res, ctx, LOOPBACK_POLICY).catch((e: unknown) => { res.writeHead(500); res.end(JSON.stringify({ error: `rig defect, not a finding: ${e instanceof Error ? e.message : String(e)}` })); });
   });
@@ -43,8 +43,8 @@ export async function postExchange(where: Where, body: unknown, o: { plugins?: b
 }
 
 /** The agent-secret exchange through the route, with the bearer decoded. A refusal keeps the status and the sentence the route gave. */
-export async function exchangeFor(where: Where, actor: string, actorToken: string, plugins: boolean): Promise<Issued> {
-  const reply = await postExchange(where, { owner: where.owner, actor, actorToken }, { plugins });
+export async function exchangeFor(where: Where, actor: string, actorToken: string, plugins: boolean, mint?: HandlerCtx["mintConnectCredential"]): Promise<Issued> {
+  const reply = await postExchange(where, { owner: where.owner, actor, actorToken }, { plugins, ...(mint !== undefined ? { mint } : {}) });
   const bearer = reply.body.token;
   if (reply.status !== 200 || typeof bearer !== "string") return { ok: false, status: reply.status, error: String(reply.body.error ?? JSON.stringify(reply.body)) };
   const issuer = await rigIssuer();
