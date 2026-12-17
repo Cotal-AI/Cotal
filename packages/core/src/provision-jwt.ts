@@ -452,6 +452,19 @@ export interface MintOpts {
    *  resolved by the caller). Each becomes a `chat.<id>.<ch>` publish grant. **Default-deny**:
    *  omitted/empty ⇒ no chat publish grant at all — publishing must be declared. */
   allowPublish?: string[];
+  /** Channel names and patterns an access rule lowered for read, besides the exact grants in
+   *  {@link MintOpts.allowSubscribe}. Plain data from the issuer: each one is a live read row and
+   *  a history create, and none confers a payload read (SPEC 15.4). */
+  literalSubscribe?: string[];
+  /** The same for post, besides the exact grants in {@link MintOpts.allowPublish}. */
+  literalPublish?: string[];
+  /** Channels and patterns a read forbid denies on live subscribe (SPEC 15.4). */
+  denySubscribe?: string[];
+  /** Channels and patterns a post forbid denies on publish (SPEC 15.4). */
+  denyPublish?: string[];
+  /** The actors of the principal's own owner whose event channels its read forbids leave open. A
+   *  read deny that overlaps a wide payload or event row replaces that row with one per actor. */
+  eventActors?: string[];
   /** The agent's role — scopes its TASK-queue consumer to svc_<role>. */
   role?: string;
   /** Capabilities declared in the agent file (e.g. `"spawn"`). Each gates a set of manager ep

@@ -1,0 +1,470 @@
+/**
+ * Access lowering cells (SPEC 15.4, live channel rows): the rows a principal's rules compile to, and
+ * what the broker does with them.
+ *
+ *  A0  every (subject, action, name) of one fixture agrees between the compiled rows and evaluateAccess
+ *  L1  a post forbid is a publish deny, and the post is refused
+ *  L2  a read forbid is a subscribe deny: literal refused, wildcard admitted and filtered
+ *  L3  an empty allow list is no channel access
+ *  L4  with the plugin route on, a `>` read lowers to chat subjects only
+ *  L5  a read forbid on an event channel denies its payload rail and drops the wide rows it overlaps
+ *  L5b only an exact grant of an event channel reads a foreign payload rail
+ *  L6  a channel-side tag condition and `same` give one literal row per matching name
+ *  L6b a channel's existence changes no row
+ *  L7  with no policy, every credential path mints the object it minted before
+ *
+ * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
+ */
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { connect, credsAuthenticator, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import {
+  channelCeiling, channelRoute, chatSubject, chatStream, createSpaceAuth, credsClaims, DEV_OWNER, eventPayloadStream, eventPayloadSubject,
+  grantOverreach, historyReaderConsumer, HISTORY_READERS, isReachable, mintCreds, mintLifecycleUid, mintPublicUserJwt, newIdentity,
+  permissionsFor, serverConfig, spacePrefix, subjectMatches, type EpCaller, type MintOpts, type MintPrincipal,
+} from "@cotal-ai/core";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { PROFILE_MINTS } from "../../../packages/core/smoke/_profile-permissions.js";
+import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import {
+  a0Space, accessInput, addPerson, addTag, agent, agentObject, aliceRule, channelId, channelObject, channelPattern, channelTags, compileInput, mini,
+  type Mini,
+} from "./_access-lowering-fixture.js";
+import {
+  compileChannelRows, evaluateAccess, type AccessAction, type AccessQuery, type ChannelRows, type ChannelRowSet,
+} from "../src/access-evaluator.js";
+import { calloutPermissions, type SessionVerifier } from "../src/permissions.js";
+import type { UserTokenActor, ValidatedUserToken } from "../src/token.js";
+
+const { check, finish } = createSuite();
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const enc = (text: string) => new TextEncoder().encode(text);
+const firstLine = (error: unknown): string => (error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error));
+
+type Rows = { readonly pub: { readonly allow: string[]; readonly deny: string[] }; readonly sub: { readonly allow: string[]; readonly deny: string[] } };
+
+function list(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((item): item is string => typeof item === "string")) throw new Error("expected a list of strings");
+  return value;
+}
+
+function rowsOf(permissions: Record<string, unknown>): Rows {
+  const side = (key: string) => {
+    const value = permissions[key];
+    if (typeof value !== "object" || value === null) throw new Error(`permissions carry no ${key}`);
+    return { allow: list(Reflect.get(value, "allow")), deny: list(Reflect.get(value, "deny")) };
+  };
+  return { pub: side("pub"), sub: side("sub") };
+}
+
+/** Assertions of one cell, counted and printed with the cell. */
+type Ck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
+
+async function cell(name: string, body: (ck: Ck) => Promise<void> | void): Promise<void> {
+  let checked = 0;
+  const ck: Ck = {
+    eq(label, actual, expected) { checked++; assert.deepStrictEqual(actual, expected, label); },
+    ok(label, condition) { checked++; assert.ok(condition, label); },
+  };
+  try {
+    await body(ck);
+    check(`${name}: ${checked} assertions`, true);
+  } catch (error) {
+    check(`${name}: failed after ${checked} assertions: ${firstLine(error)}`, false);
+  }
+}
+
+const SPACE = "lowering";
+const UID = "u".repeat(26);
+const PR: MintPrincipal = { owner: DEV_OWNER, actor: "worker", connId: "conn0123456789abcdef", lifecycleUid: UID };
+
+/** What the issuer hands the mint: the compiled rows as the plain MintOpts lists. */
+function optsFor(rows: ChannelRows, plugin = false): MintOpts {
+  return {
+    ...(plugin ? { pluginChannelsEnabled: true } : {}),
+    allowSubscribe: [...rows.read.exact], literalSubscribe: [...rows.read.literals, ...rows.read.patterns], denySubscribe: [...rows.read.deny],
+    allowPublish: [...rows.post.exact], literalPublish: [...rows.post.literals, ...rows.post.patterns], denyPublish: [...rows.post.deny],
+    eventActors: [...rows.eventActors],
+  };
+}
+
+const compileFor = (m: Mini, ownerActors: readonly string[] = [], existing?: readonly string[]): ChannelRows =>
+  compileChannelRows(compileInput(m.f, ownerActors, existing), agent(m.self));
+
+const sorted = (items: readonly string[]): string[] => [...items].sort();
+const chatRows = (rows: readonly string[], space = SPACE): string[] => rows.filter(row => row.startsWith(`${spacePrefix(space)}.chat.`));
+
+function rowAllows(set: ChannelRowSet, name: string): boolean {
+  const covered = [...set.exact, ...set.literals].includes(name) || set.patterns.some(pattern => subjectMatches(pattern, name));
+  return covered && !set.deny.some(denied => subjectMatches(denied, name));
+}
+
+// ---- A0 ----------------------------------------------------------------------------------------
+
+const PREDICTED_A0_II = ["y1 read team.a.ghost"];
+
+await cell("A0 agreement with evaluateAccess", ck => {
+  const { f, subjects, names } = a0Space();
+  const actions = ["read", "post"] as const satisfies readonly AccessAction[];
+  const queries: AccessQuery[] = [];
+  for (const s of subjects) for (const action of actions) for (const name of names) queries.push({ subject: agent(s.agentUid), action, object: channelObject(name) });
+  const decisions = evaluateAccess(accessInput(f, queries));
+  ck.eq("one decision per query", decisions.length, queries.length);
+  const breaches: string[] = [], denied: string[] = [];
+  let allowedBoth = 0, deniedBoth = 0, i = 0;
+  for (const s of subjects) {
+    const rows = compileChannelRows(compileInput(f), agent(s.agentUid));
+    for (const action of actions) for (const name of names) {
+      const decision = decisions[i++];
+      assert.ok(decision !== undefined, "decision present");
+      const compiled = rowAllows(rows[action], name);
+      const label = `${s.label} ${action} ${name}`;
+      if (compiled && !decision.allowed) breaches.push(`${label} (evaluateAccess: ${decision.reason})`);
+      else if (!compiled && decision.allowed) denied.push(label);
+      else if (compiled) allowedBoth++;
+      else deniedBoth++;
+    }
+  }
+  for (const label of denied) console.log(`    A0 (ii) rows deny, evaluateAccess allows: ${label}: no single narrower pattern covers the author's reach, so only assigned names get rows`);
+  console.log(`    A0 checked ${queries.length} (subject, action, name): ${allowedBoth} allowed by both, ${deniedBoth} denied by both, ${denied.length} rows-deny only, ${breaches.length} breaches`);
+  ck.eq("(i) no name the rows allow that evaluateAccess denies", breaches, []);
+  ck.eq("(ii) the rows-deny-only list is the predicted one", denied, PREDICTED_A0_II);
+  ck.ok("both outcomes occur", allowedBoth > 0 && deniedBoth > 0);
+});
+
+// ---- the broker, for L1 and L2 ----------------------------------------------------------------
+
+const PORT = await pickFreePort();
+const SERVERS = `nats://127.0.0.1:${PORT}`;
+const brokerSpace = `lowering-${randomUUID().slice(0, 8)}`;
+const auth = await createSpaceAuth(brokerSpace);
+const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(dir, "js") }));
+const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
+const releaseBroker = teardownOnSignal(srv, dir);
+const conns: NatsConnection[] = [];
+
+type Live = { readonly nc: NatsConnection; readonly violations: { operation: string; subject: string }[] };
+
+async function open(creds: string, id: string): Promise<Live> {
+  const nc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(creds)), inboxPrefix: `_INBOX_${id}`, maxReconnectAttempts: 0 });
+  conns.push(nc);
+  const live: Live = { nc, violations: [] };
+  void (async () => {
+    for await (const status of nc.status())
+      if (status.type === "error" && status.error instanceof PermissionViolationError) live.violations.push({ operation: status.error.operation, subject: status.error.subject });
+  })().catch(() => {});
+  return live;
+}
+
+const violated = (live: Live, operation: string, subject: string): boolean => live.violations.some(v => v.operation === operation && v.subject === subject);
+
+try {
+  await awaitBrokerReady(() => isReachable(SERVERS), { servers: SERVERS, attempts: 50, delayMs: 200 });
+
+  await cell("L1 a post forbid is a publish deny", async ck => {
+    const m = mini();
+    aliceRule(m, "post", channelPattern("work.>"), "may");
+    aliceRule(m, "post", channelId("work.locked"), "may-not");
+    const rows = compileFor(m);
+    ck.eq("post patterns", rows.post.patterns, ["work.>"]);
+    ck.eq("post deny", rows.post.deny, ["work.locked"]);
+    const id = newIdentity();
+    const creds = await mintCreds(auth, id, "agent", { lifecycleUid: mintLifecycleUid(), ...optsFor(rows) });
+    const allowedSubject = chatSubject(brokerSpace, DEV_OWNER, id.id, "work.open");
+    const deniedSubject = chatSubject(brokerSpace, DEV_OWNER, id.id, "work.locked");
+    ck.ok("the publish deny is the routed subject, scoped to the sender like the allow row", (credsClaims(creds).nats?.pub?.deny ?? []).includes(deniedSubject));
+    const live = await open(creds, id.id);
+    live.nc.publish(allowedSubject, enc("ok"));
+    await live.nc.flush();
+    await wait(300);
+    ck.ok("the allowed post draws no violation", live.violations.length === 0);
+    live.nc.publish(deniedSubject, enc("no"));
+    await live.nc.flush().catch(() => {});
+    await wait(400);
+    ck.ok("the denied post is a permissions violation on its subject", violated(live, "publish", deniedSubject));
+    ck.ok("no other subject was refused", live.violations.every(v => v.subject === deniedSubject));
+  });
+
+  await cell("L2 a read forbid is a subscribe deny", async ck => {
+    const m = mini();
+    aliceRule(m, "read", channelPattern("work.>"), "may");
+    aliceRule(m, "read", channelId("work.locked"), "may-not");
+    const rows = compileFor(m);
+    ck.eq("read patterns", rows.read.patterns, ["work.>"]);
+    ck.eq("read deny", rows.read.deny, ["work.locked"]);
+    const readerId = newIdentity(), posterId = newIdentity();
+    const reader = await open(await mintCreds(auth, readerId, "agent", { lifecycleUid: mintLifecycleUid(), ...optsFor(rows) }), readerId.id);
+    const poster = await open(await mintCreds(auth, posterId, "operator"), posterId.id);
+    const literal = chatSubject(brokerSpace, "*", "*", "work.locked");
+    const wildcard = chatSubject(brokerSpace, "*", "*", "work.>");
+    const delivered: string[] = [];
+    reader.nc.subscribe(literal, { callback: () => {} });
+    await reader.nc.flush().catch(() => {});
+    await wait(400);
+    ck.ok("a literal subscribe to the denied channel is refused", violated(reader, "subscription", literal));
+    const refusedBefore = reader.violations.length;
+    reader.nc.subscribe(wildcard, { callback: (error, msg) => { if (error === null) delivered.push(msg.subject); } });
+    await reader.nc.flush();
+    await wait(400);
+    ck.eq("a wildcard subscribe over the deny is admitted", reader.violations.length, refusedBefore);
+    const lockedSubject = chatSubject(brokerSpace, DEV_OWNER, posterId.id, "work.locked");
+    const openSubject = chatSubject(brokerSpace, DEV_OWNER, posterId.id, "work.open");
+    poster.nc.publish(lockedSubject, enc("denied"));
+    poster.nc.publish(openSubject, enc("allowed"));
+    await poster.nc.flush();
+    await wait(600);
+    console.log(`    L2 delivered ${delivered.length} message(s): ${delivered.join(", ")}`);
+    ck.eq("only the allowed message is delivered; the denied one is filtered", delivered, [openSubject]);
+  });
+} finally {
+  for (const nc of conns) await nc.close().catch(() => {});
+  await killAndAwaitExit(srv);
+  rmSync(dir, { recursive: true, force: true });
+  releaseBroker();
+}
+
+// ---- L3 ----------------------------------------------------------------------------------------
+
+await cell("L3 an empty allow list is no channel access", ck => {
+  const m = mini();
+  const rows = compileFor(m);
+  const empty: ChannelRowSet = { exact: [], literals: [], patterns: [], deny: [] };
+  ck.eq("read rows", rows.read, empty);
+  ck.eq("post rows", rows.post, empty);
+  const permissions = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(rows), allowSubscribe: [], allowPublish: [], lifecycleUid: UID }));
+  ck.eq("no live channel row", chatRows(permissions.sub.allow), []);
+  ck.eq("no publish channel row", chatRows(permissions.pub.allow), []);
+  ck.eq("no history create row", permissions.pub.allow.filter(row => row.includes(`CONSUMER.CREATE.${chatStream(SPACE)}.`)), []);
+  ck.ok("no row is an unrestricted grant", ![...permissions.sub.allow, ...permissions.pub.allow].some(row => row === ">" || row === `${spacePrefix(SPACE)}.chat.>`));
+  ck.eq("no subscribe deny", permissions.sub.deny, []);
+});
+
+// ---- L4 ----------------------------------------------------------------------------------------
+
+await cell("L4 with the plugin route on, > lowers to chat subjects only", ck => {
+  const m = mini(true);
+  aliceRule(m, "read", channelPattern(">"), "may");
+  aliceRule(m, "read", channelPattern("ext.linear.>"), "may-not");
+  const rows = compileFor(m);
+  ck.eq("read patterns", rows.read.patterns, [">"]);
+  ck.eq("read deny", rows.read.deny, ["ext.linear.>"]);
+  const permissions = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(rows, true), lifecycleUid: UID }));
+  const extFamily = `${spacePrefix(SPACE)}.ext.`;
+  ck.ok("the chat row for > is present", permissions.sub.allow.includes(chatSubject(SPACE, "*", "*", ">")));
+  ck.eq("no ext subject in any allow row", [...permissions.sub.allow, ...permissions.pub.allow].filter(row => row.includes(extFamily)), []);
+  ck.ok("the ext.linear.> forbid is a subscribe deny on the ext rail", permissions.sub.deny.includes(channelRoute(SPACE, "*", "*", "ext.linear.>", "isolated").subject));
+});
+
+// ---- L5 and L5b --------------------------------------------------------------------------------
+
+function eventFixture(): { m: Mini; other: string; ownerActors: string[] } {
+  const m = mini();
+  return { m, other: addPerson(m.f), ownerActors: ["w1", "w2", "w3"] };
+}
+
+const eventName = (owner: string, actor: string): string => `events.${owner}.${actor}`;
+
+function evpCreates(pub: readonly string[], space: string, subject: string): string[] {
+  return pub.filter(row => row.startsWith(`$JS.API.CONSUMER.CREATE.${eventPayloadStream(space)}.`) && row.endsWith(`.${subject}`));
+}
+
+await cell("L5 a read forbid on an event channel", ck => {
+  const { m, other, ownerActors } = eventFixture();
+  aliceRule(m, "read", channelId(eventName(other, "a2")), "may");
+  aliceRule(m, "read", channelId(eventName(other, "a3")), "may");
+  aliceRule(m, "read", channelId(eventName(other, "a2")), "may-not");
+  const foreign = compileFor(m, ownerActors);
+  const permissions = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(foreign), lifecycleUid: UID }));
+  const a2 = eventPayloadSubject(SPACE, other, "a2"), a3 = eventPayloadSubject(SPACE, other, "a3");
+  ck.ok("events.<owner>.<actor> denies the payload subject", permissions.sub.deny.includes(a2));
+  ck.eq("the denied actor has no payload reader row", [permissions.sub.allow.includes(a2), evpCreates(permissions.pub.allow, SPACE, a2).length], [false, 0]);
+  ck.eq("the allowed actor keeps its reader rows", [permissions.sub.allow.includes(a3), evpCreates(permissions.pub.allow, SPACE, a3).length], [true, HISTORY_READERS]);
+
+  const all = mini();
+  aliceRule(all, "read", channelPattern("events.>"), "may-not");
+  const wide = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(compileFor(all, ownerActors)), lifecycleUid: UID }));
+  ck.ok("events.> denies cotal.<space>.evp.>", wide.sub.deny.includes(`${spacePrefix(SPACE)}.evp.>`));
+
+  const star = mini();
+  aliceRule(star, "read", channelPattern(`events.${other}.*`), "may-not");
+  const starRows = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(compileFor(star, ownerActors)), lifecycleUid: UID }));
+  ck.ok("events.<owner>.* denies the evp wildcard of that owner", starRows.sub.deny.includes(eventPayloadSubject(SPACE, other, "*")));
+
+  const own = mini();
+  const mine: MintPrincipal = { ...PR, owner: own.alice };
+  aliceRule(own, "read", channelId(eventName(own.alice, "w2")), "may-not");
+  const ownRows = compileFor(own, ownerActors);
+  ck.eq("the compile leaves the other actors open", [...ownRows.eventActors], ["w1", "w3"]);
+  const ownPerms = rowsOf(permissionsFor("agent", SPACE, mine, { ...optsFor(ownRows), lifecycleUid: UID }));
+  const wideRow = eventPayloadSubject(SPACE, mine.owner, "*");
+  ck.eq("the wide own-owner payload row and its creates are omitted", [ownPerms.sub.allow.includes(wideRow), evpCreates(ownPerms.pub.allow, SPACE, wideRow).length], [false, 0]);
+  ck.eq("per-actor payload rows are issued for the allowed actors", ["w1", "w3"].map(actor => ownPerms.sub.allow.includes(eventPayloadSubject(SPACE, mine.owner, actor))), [true, true]);
+  ck.ok("the denied actor gets none", !ownPerms.sub.allow.includes(eventPayloadSubject(SPACE, mine.owner, "w2")));
+  ck.ok("and its payload subject is denied", ownPerms.sub.deny.includes(eventPayloadSubject(SPACE, mine.owner, "w2")));
+  const interactive = rowsOf(permissionsFor("agent", SPACE, { ...mine, readerId: "reader0123456789ab" }, { ...optsFor(ownRows), lifecycleUid: UID, ledgerKind: "interactive" }));
+  const wideEvents = chatSubject(SPACE, mine.owner, "*", `events.${mine.owner}.*`);
+  ck.ok("an interactive row's wide event subscribe is omitted", !interactive.sub.allow.includes(wideEvents));
+  ck.eq("and replaced by one row per allowed actor", ["w1", "w3"].map(actor => interactive.sub.allow.includes(chatSubject(SPACE, mine.owner, "*", eventName(mine.owner, actor)))), [true, true]);
+
+  const admin = rowsOf(permissionsFor("admin", SPACE, PR, {}));
+  ck.ok("with no policy the admin row is still the wide evp subscribe", admin.sub.allow.includes(`${spacePrefix(SPACE)}.evp.>`));
+});
+
+await cell("L5b only an exact grant reads a foreign payload rail", ck => {
+  const { m, other } = eventFixture();
+  const name = eventName(other, "a2");
+  addTag(m.f, channelObject(name), "kind:ev", m.alice);
+  addTag(m.f, channelObject(name), "team:x", m.alice);
+  addTag(m.f, agentObject(m.self), "team:x", m.alice);
+  aliceRule(m, "read", channelTags("kind:ev"), "may");
+  aliceRule(m, "read", channelPattern("events.>"), "may", ["team"]);
+  aliceRule(m, "read", channelPattern("events.>"), "may");
+  const rows = compileFor(m);
+  ck.eq("the tag condition and same give the name as literals", [rows.read.exact.length, rows.read.literals.includes(name)], [0, true]);
+  ck.ok("the pattern grant is a pattern row", rows.read.patterns.includes("events.>"));
+  const evp = eventPayloadSubject(SPACE, other, "a2");
+  const lowered = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(rows), lifecycleUid: UID }));
+  ck.ok("the chat row for the literal is present", lowered.sub.allow.includes(chatSubject(SPACE, "*", "*", name)));
+  ck.eq("no evp subscribe row and no EVP consumer create for it", [lowered.sub.allow.includes(evp), evpCreates(lowered.pub.allow, SPACE, evp).length], [false, 0]);
+
+  const exact = mini();
+  aliceRule(exact, "read", channelId(name), "may");
+  const exactRows = compileFor(exact);
+  ck.eq("an exact grant compiles as exact", [...exactRows.read.exact], [name]);
+  const granted = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(exactRows), lifecycleUid: UID }));
+  ck.eq("an exact grant gives the evp subscribe row and the EVP creates", [granted.sub.allow.includes(evp), evpCreates(granted.pub.allow, SPACE, evp).length], [true, HISTORY_READERS]);
+  ck.eq("the reader names are the connection's", evpCreates(granted.pub.allow, SPACE, evp).map(row => row.split(".")[5]).sort(),
+    Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(PR.connId, i)).sort());
+});
+
+// ---- L6 and L6b --------------------------------------------------------------------------------
+
+function literalFixture(): Mini {
+  const m = mini();
+  const alice = m.alice;
+  addTag(m.f, agentObject(m.self), "project:checkout", alice);
+  for (const [name, tag] of [["ops.alpha", "area:ops"], ["ops.beta", "area:ops"], ["c.one", "project:checkout"], ["c.two", "project:checkout"], ["c.three", "project:other"]] as const)
+    addTag(m.f, channelObject(name), tag, alice);
+  aliceRule(m, "read", channelTags("area:ops"), "may");
+  aliceRule(m, "read", channelPattern("c.>"), "may", ["project"]);
+  aliceRule(m, "post", channelTags("area:ops"), "may");
+  return m;
+}
+
+await cell("L6 a channel-side tag condition and same give literal rows", ck => {
+  const m = literalFixture();
+  const rows = compileFor(m, [], ["ops.alpha", "c.one"]);
+  ck.eq("read literals, with or without a channel", sorted(rows.read.literals), ["c.one", "c.two", "ops.alpha", "ops.beta"]);
+  ck.eq("post literals", sorted(rows.post.literals), ["ops.alpha", "ops.beta"]);
+  ck.eq("no pattern row", [rows.read.patterns, rows.post.patterns], [[], []]);
+  ck.eq("no exact row and no deny", [rows.read.exact, rows.read.deny, rows.post.exact, rows.post.deny], [[], [], [], []]);
+  const permissions = rowsOf(permissionsFor("agent", SPACE, PR, { ...optsFor(rows), lifecycleUid: UID }));
+  ck.eq("one live subscribe row per name", sorted(chatRows(permissions.sub.allow)), sorted(rows.read.literals.map(name => chatSubject(SPACE, "*", "*", name))));
+  ck.eq("one publish row per name", sorted(chatRows(permissions.pub.allow)), sorted(rows.post.literals.map(name => chatSubject(SPACE, PR.owner, PR.actor, name))));
+  ck.ok("no wildcard channel row", ![...chatRows(permissions.sub.allow), ...chatRows(permissions.pub.allow)].some(row => row.endsWith(".>") || row.endsWith(".*")));
+});
+
+await cell("L6b a channel's appearance changes no row", ck => {
+  const m = literalFixture();
+  const without = compileFor(m, [], ["ops.alpha"]);
+  const withFresh = compileFor(m, [], ["ops.alpha", "c.fresh", "ops.fresh"]);
+  const none = compileFor(m);
+  ck.eq("rows with an extra existing channel are byte-identical", JSON.stringify(withFresh), JSON.stringify(without));
+  ck.eq("and with no existing-channel input at all", JSON.stringify(none), JSON.stringify(without));
+});
+
+// ---- L7 ----------------------------------------------------------------------------------------
+
+function canon(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canon).join(",")}]`;
+  if (typeof value === "object" && value !== null)
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canon(Reflect.get(value, key))}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+const sha = (value: unknown): string => createHash("sha256").update(canon(value)).digest("hex");
+const natsRows = (nats: unknown): unknown => (typeof nats === "object" && nats !== null ? { pub: Reflect.get(nats, "pub"), sub: Reflect.get(nats, "sub") } : null);
+function natsOfJwt(jwt: string): unknown {
+  const claims: unknown = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8"));
+  return typeof claims === "object" && claims !== null ? Reflect.get(claims, "nats") : null;
+}
+
+const L7_OWNER = `u_${"a".repeat(26)}`;
+const L7_IID = "i".repeat(26);
+const L7_SESSION = "s".repeat(26);
+const L7_CALLER: EpCaller = { owner: DEV_OWNER, actor: "worker", uid: UID };
+const SESSION_END = 4_102_444_800;
+
+function bearer(act: Partial<UserTokenActor>, scope: string[]): ValidatedUserToken {
+  return {
+    owner: L7_OWNER, space: SPACE, scope: [], ver: 2, exp: Math.floor(Date.now() / 1000) + 3600,
+    act: { owner: L7_OWNER, actor: "worker", lifecycleUid: UID, scope, ...act },
+  };
+}
+
+const verifySession: SessionVerifier = async (_principal, claim) => ({ endpoint: claim.endpoint, sessionId: claim.sessionId, epoch: claim.epoch, exp: SESSION_END });
+const callout = calloutPermissions(
+  (t) => ({ allowSubscribe: ["general", "ops.>"], allowPublish: ["general"], lifecycleUid: UID, scope: t.act.scope ?? [] }),
+  async () => {}, verifySession, undefined, undefined, ({ mint }) => Promise.resolve(mint()),
+);
+const viaCallout = (act: Partial<UserTokenActor>, scope: string[]) => async (): Promise<unknown> => callout(bearer(act, scope), PR.connId, "reader0123456789ab");
+
+const mintedAuth = await createSpaceAuth("l7space");
+const mintedRows = async (): Promise<unknown> => {
+  const id = newIdentity();
+  const creds = await mintCreds(mintedAuth, id, "agent", { lifecycleUid: UID, principal: { owner: DEV_OWNER, actor: "worker" }, allowSubscribe: ["general"], allowPublish: ["general"] });
+  return canon(natsRows(credsClaims(creds).nats)).replaceAll(id.id, "<id>");
+};
+const publicRows = async (): Promise<unknown> => {
+  const id = newIdentity();
+  const { jwt } = await mintPublicUserJwt(mintedAuth, id.id, "session-ledger", { principal: { owner: DEV_OWNER, actor: "ledger" }, lifecycleUid: UID });
+  return canon(natsRows(natsOfJwt(jwt))).replaceAll(id.id, "<id>");
+};
+
+const L7_SITES: readonly (readonly [string, () => Promise<unknown>])[] = [
+  ["permissions.ts:188 session-caller", viaCallout({ view: "session-caller", session: { endpoint: "manager", sessionId: L7_SESSION, epoch: 7, exp: SESSION_END } }, [])],
+  ["permissions.ts:194 transfer-writer", viaCallout({ view: "transfer-writer", transferWriter: { instanceId: L7_IID, hex: "0".repeat(64) } }, ["admin"])],
+  ["permissions.ts:196 channel-purger", viaCallout({ view: "channel-purger" }, ["admin"])],
+  ["permissions.ts:201 dm-reader", viaCallout({ view: "dm-reader" }, [])],
+  ["permissions.ts:206 manager-caller", viaCallout({ view: "manager-caller", managerInstanceId: L7_IID }, ["spawn"])],
+  ["permissions.ts:222 view", viaCallout({ view: "admin" }, ["admin"])],
+  ["permissions.ts:243 agent", viaCallout({}, [])],
+  ["grant-bound.ts:106 grantOverreach", async () => grantOverreach(SPACE, L7_CALLER, channelCeiling(SPACE, L7_CALLER, ["general", "ops.>"], ["general"]),
+    { allowSubscribe: ["general", "extra"], allowPublish: ["general"], role: "worker", capabilities: ["spawn"] })],
+  ["grant-bound.ts:129 channelCeiling", async () => channelCeiling(SPACE, L7_CALLER, ["general", "ops.>"], ["general"])],
+  ["provision-jwt.ts:769 mintCreds", mintedRows],
+  ["provision-jwt.ts:853 listing mint rows (a binding on permissionsFor)", async () => permissionsFor("agent", SPACE, PR, { lifecycleUid: UID, allowSubscribe: ["general"], listing: { generation: "a".repeat(32), acceptedToken: "b".repeat(32) } })],
+  ["provision-jwt.ts:928 mintPublicUserJwt", publicRows],
+  ["workspace endpoint-caller.ts:129 standalone caller", async () => permissionsFor("agent", SPACE, { ...PR, connId: "standaloneid0123" }, { lifecycleUid: UID, capabilities: [], endpointCapabilities: [{ endpoint: "tools", command: "run" }], allowSubscribe: ["general"], allowPublish: ["general"] })],
+];
+
+await cell("L7 no policy, byte-identical credentials", async ck => {
+  const profiles = Object.entries(PROFILE_MINTS);
+  ck.eq("every Profile member has a digest", profiles.length, 52);
+  ck.eq("and every call site", L7_SITES.length, 13);
+  const lines: string[] = [];
+  for (const [name, make] of profiles) {
+    const first = sha(make().map(mint => ({ name: mint.name, permissions: mint.permissions })));
+    const again = sha(make().map(mint => ({ name: mint.name, permissions: mint.permissions })));
+    ck.eq(`profile ${name} mints the same object twice`, again, first);
+    lines.push(`profile ${name} sha256 ${first}`);
+  }
+  for (const [name, mint] of L7_SITES) {
+    const first = sha(await mint());
+    ck.eq(`site ${name} mints the same object twice`, sha(await mint()), first);
+    lines.push(`site ${name} sha256 ${first}`);
+  }
+  const ordered = sha(lines);
+  for (const line of lines) console.log(`    L7 ${line}`);
+  console.log(`    L7 ordered sha256 ${ordered}`);
+  console.log(`    L7 checked ${lines.length + 1} digests`);
+  ck.eq("52 profiles, 13 sites", lines.length, 65);
+});
+
+finish();

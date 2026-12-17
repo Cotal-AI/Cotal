@@ -1,0 +1,188 @@
+/**
+ * Record builders for the access lowering cells. Plain records only: the cells feed them to
+ * `evaluateAccess` and to the channel row compile, and compare what each says.
+ */
+import type {
+  AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInput, AccessObject, AccessPerson,
+  AccessPrincipal, AccessQuery, AccessRule, AccessSelector, AccessTarget, ChannelRowsInput,
+} from "../src/access-evaluator.js";
+
+const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
+let serial = 0;
+let ruleSerial = 0;
+
+function token(prefix: string): string {
+  let n = ++serial;
+  let body = "";
+  while (n > 0) {
+    body = BASE32[n % 32] + body;
+    n = Math.floor(n / 32);
+  }
+  return prefix + body.padStart(26, "a");
+}
+
+export type Fixture = {
+  readonly rules: AccessRule[];
+  readonly assignments: AccessAssignment[];
+  readonly people: AccessPerson[];
+  readonly agents: AccessAgent[];
+  readonly grants: AccessBaseGrant[];
+  readonly plugin: boolean;
+};
+
+export const emptyFixture = (plugin = false): Fixture => ({ rules: [], assignments: [], people: [], agents: [], grants: [], plugin });
+
+export const person = (id: string): AccessPrincipal => ({ kind: "person", id });
+export const agent = (agentUid: string): AccessPrincipal => ({ kind: "agent", agentUid });
+export const channelObject = (id: string): AccessObject => ({ kind: "channel", id });
+export const agentObject = (id: string): AccessObject => ({ kind: "agent", id });
+export const channelPattern = (pattern: string): AccessSelector => ({ kind: "channel", pattern });
+export const channelId = (id: string): AccessSelector => ({ kind: "channel", id });
+export const channelTags = (...tags: string[]): AccessSelector => ({ kind: "channel", tags });
+export const agentId = (id: string): AccessSelector => ({ kind: "agent", id });
+export const agentTags = (...tags: string[]): AccessSelector => ({ kind: "agent", tags });
+
+export function addPerson(f: Fixture, spaceOwner = false): string {
+  const key = token("u_");
+  f.people.push({ key, active: true, spaceOwner });
+  return key;
+}
+
+/** `chain` lists the agents that started this one, nearest first. */
+export function addAgent(f: Fixture, owner: string, chain: readonly string[] = []): string {
+  const agentUid = token("ag_");
+  f.agents.push({ agentUid, owner, active: true, startChain: chain.map((id): AccessEntry => ({ kind: "agent", id })) });
+  return agentUid;
+}
+
+export function standing(f: Fixture, principal: AccessPrincipal, action: AccessAction, which: AccessTarget): void {
+  f.grants.push({ source: "standing", principal, action, which });
+}
+
+export type RuleSpec = {
+  readonly who: AccessSelector;
+  readonly action: AccessAction;
+  readonly which: AccessSelector;
+  readonly effect: "may" | "may-not";
+  readonly author: AccessPrincipal;
+  readonly authorOwner: string;
+  readonly same?: readonly string[];
+};
+
+export function addRule(f: Fixture, spec: RuleSpec): void {
+  f.rules.push({
+    v: 1,
+    id: (++ruleSerial).toString(16).padStart(32, "0"),
+    who: spec.who,
+    action: spec.action,
+    which: spec.which,
+    ...(spec.same ? { same: spec.same } : {}),
+    effect: spec.effect,
+    author: spec.author,
+    authorOwner: spec.authorOwner,
+    reach: "owner",
+    spaceOwnerTags: false,
+    createdAt: 1_700_000_000_000,
+  });
+}
+
+export function addTag(f: Fixture, object: AccessObject, tag: string, writerOwner: string): void {
+  f.assignments.push({ v: 1, object, tag, writerOwner, addedBy: person(writerOwner), addedAt: 1_700_000_000_000 });
+}
+
+export function accessInput(f: Fixture, queries: readonly AccessQuery[]): AccessInput {
+  return {
+    rules: f.rules, assignments: f.assignments, people: f.people, agents: f.agents, grants: f.grants, queries,
+    pluginChannelsEnabled: f.plugin,
+  };
+}
+
+export function compileInput(f: Fixture, ownerActors: readonly string[] = [], existingChannels?: readonly string[]): ChannelRowsInput {
+  return {
+    rules: f.rules, assignments: f.assignments, people: f.people, agents: f.agents, grants: f.grants,
+    pluginChannelsEnabled: f.plugin, ownerActors,
+    ...(existingChannels === undefined ? {} : { existingChannels }),
+  };
+}
+
+/** One person who holds every chat channel for read and post, and one agent of theirs. */
+export type Mini = { readonly f: Fixture; readonly alice: string; readonly self: string };
+
+export function mini(plugin = false): Mini {
+  const f = emptyFixture(plugin);
+  const alice = addPerson(f, true);
+  standing(f, person(alice), "read", { kind: "channel", pattern: ">" });
+  standing(f, person(alice), "post", { kind: "channel", pattern: ">" });
+  return { f, alice, self: addAgent(f, alice) };
+}
+
+/** A rule of alice's about her agent `self`. */
+export function aliceRule(m: Mini, action: AccessAction, which: AccessSelector, effect: "may" | "may-not", same?: readonly string[]): void {
+  addRule(m.f, { who: agentId(m.self), action, which, effect, author: person(m.alice), authorOwner: m.alice, ...(same ? { same } : {}) });
+}
+
+export type Labeled = { readonly label: string; readonly agentUid: string };
+
+export type A0Space = {
+  readonly f: Fixture;
+  readonly subjects: readonly Labeled[];
+  readonly names: readonly string[];
+};
+
+/**
+ * The agreement fixture. Every rule form the lowering has to tell apart is here: exact IDs, uniform
+ * patterns, tags on the channel side, `same`, a who side that one agent meets, an author who holds
+ * only part of a pattern, a forbid reached only through a start chain, and names that nothing records.
+ */
+export function a0Space(): A0Space {
+  const f = emptyFixture();
+  const alice = addPerson(f, true), carol = addPerson(f), dave = addPerson(f);
+  const all: AccessTarget = { kind: "channel", pattern: ">" };
+  standing(f, person(alice), "read", all);
+  standing(f, person(alice), "post", all);
+  standing(f, person(carol), "read", { kind: "channel", pattern: "team.a.>" });
+  standing(f, person(carol), "read", { kind: "channel", pattern: "team.b.>" });
+  standing(f, person(dave), "read", { kind: "channel", pattern: "proj.a.>" });
+  const x1 = addAgent(f, alice), x2 = addAgent(f, alice), x3 = addAgent(f, alice);
+  const p1 = addAgent(f, alice), c1 = addAgent(f, alice, [p1]);
+  const y1 = addAgent(f, carol), y2 = addAgent(f, dave);
+  const byAlice = (who: AccessSelector, action: AccessAction, which: AccessSelector, effect: "may" | "may-not", same?: readonly string[]): void =>
+    addRule(f, { who, action, which, effect, author: person(alice), authorOwner: alice, ...(same ? { same } : {}) });
+  byAlice(agentId(x1), "read", channelPattern("work.>"), "may");
+  byAlice(agentTags("grp:dev"), "read", channelPattern("dev.>"), "may");
+  byAlice(agentId(x2), "read", channelPattern(">"), "may");
+  byAlice(agentId(x1), "read", channelTags("area:ops"), "may");
+  byAlice(agentId(x1), "read", channelPattern("proj2.>"), "may", ["team"]);
+  byAlice(agentId(x1), "read", channelPattern("work.>"), "may-not", ["team"]);
+  byAlice(agentId(x2), "read", channelPattern("secret.>"), "may-not");
+  addRule(f, { who: agentId(y1), action: "read", which: channelPattern("team.>"), effect: "may", author: person(carol), authorOwner: carol });
+  addRule(f, { who: agentId(y2), action: "read", which: channelPattern("proj.>"), effect: "may", author: person(dave), authorOwner: dave });
+  byAlice(agentId(p1), "read", channelPattern("chain.>"), "may-not");
+  byAlice(agentId(c1), "read", channelPattern(">"), "may");
+  byAlice(agentId(x1), "read", channelId("exact.held"), "may");
+  addRule(f, { who: agentId(x1), action: "read", which: channelId("exact.unheld"), effect: "may", author: agent(x3), authorOwner: alice });
+  byAlice(agentId(x2), "read", channelId("exact.denied"), "may-not");
+  byAlice(agentId(x1), "post", channelPattern("work.>"), "may");
+  byAlice(agentId(x1), "post", channelId("work.locked"), "may-not");
+  addTag(f, agentObject(x1), "grp:dev", alice);
+  addTag(f, agentObject(x1), "team:red", alice);
+  const tagged: readonly (readonly [string, string])[] = [
+    ["ops.alpha", "area:ops"], ["ops.beta", "area:ops"], ["misc.gamma", "area:other"],
+    ["literals", "area:ops"], ["deny", "area:ops"], ["exact", "area:ops"], ["patterns", "area:ops"], ["read", "area:ops"], ["post", "area:ops"],
+    ["proj2.one", "team:red"], ["proj2.two", "team:blue"], ["other.three", "team:red"],
+    ["work.secret", "team:red"], ["work.open", "team:blue"],
+    ["team.a.lead", "kind:lead"], ["team.b.lead", "kind:lead"], ["team.c.z", "kind:lead"],
+  ];
+  for (const [name, tag] of tagged) addTag(f, channelObject(name), tag, alice);
+  const subjects: readonly Labeled[] = [
+    { label: "x1", agentUid: x1 }, { label: "x2", agentUid: x2 }, { label: "x3", agentUid: x3 }, { label: "y1", agentUid: y1 },
+    { label: "y2", agentUid: y2 }, { label: "c1", agentUid: c1 }, { label: "p1", agentUid: p1 },
+  ];
+  const names = [
+    "work.open", "work.secret", "work.other", "work.locked", "dev.one", "secret.a", "chain.x", "general",
+    "exact.held", "exact.unheld", "exact.denied", "ops.alpha", "ops.beta", "misc.gamma",
+    "proj2.one", "proj2.two", "other.three", "literals", "deny", "exact", "patterns", "read", "post",
+    "team.a.lead", "team.b.lead", "team.c.z", "team.a.ghost", "proj.a.x", "proj.a.ghost", "proj.b.x", "nowhere.x",
+  ];
+  return { f, subjects, names };
+}

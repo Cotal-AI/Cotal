@@ -112,6 +112,35 @@ function decide(records: Records, query: AccessQuery): AccessDecision {
   return { subject, action, object, allowed, reason: allowed ? "granted" : "ungranted" };
 }
 
+/** The channel rows one action compiles to for a principal, as channel names and patterns (SPEC 15.4). */
+export type ChannelRowSet = {
+  /** Exact `which` IDs the principal holds. Only these may confer a foreign payload read. */
+  readonly exact: readonly string[];
+  /** One name for each match of a channel-side tag condition or `same`. */
+  readonly literals: readonly string[];
+  /** Patterns whose rule has the same effect for every name under them. */
+  readonly patterns: readonly string[];
+  readonly deny: readonly string[];
+};
+
+export type ChannelRows = {
+  readonly read: ChannelRowSet;
+  readonly post: ChannelRowSet;
+  /** The actors of the principal's owner whose event channel a read forbid leaves open. */
+  readonly eventActors: readonly string[];
+};
+
+/** The records of an evaluation without queries, the actors of the principal's owner, and the channels that exist, which orders rows later and changes none. */
+export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
+  readonly ownerActors: readonly string[];
+  readonly existingChannels?: readonly string[];
+};
+
+/** The live channel rows of one principal, compiled from the records `evaluateAccess` reads. */
+export function compileChannelRows(_input: ChannelRowsInput, _subject: AccessPrincipal): ChannelRows {
+  throw new Error("not implemented");
+}
+
 /** One decision per query, in query order. Throws, releasing no decision, when any record is unreadable. */
 export function evaluateAccess(input: AccessInput): readonly AccessDecision[] {
   const snapshot = readInput(input);
