@@ -24,10 +24,16 @@ check "SETUP ends in a successful install result" "$(tail -n 1 <<< "$setup" | jq
 
 unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 shopt -s nullglob
-units=("$unit_dir"/cotal-daemon-????????????????.service)
+units=()
+for found in "$unit_dir"/cotal-daemon*.service; do
+  case "$(basename "$found")" in cotal-daemon-worker-*) ;; *) units+=("$(basename "$found")") ;; esac
+done
+echo "service units in $unit_dir: ${units[*]:-none}"
 check "SETUP wrote one service unit" "${#units[@]}" 1
 [ "${#units[@]}" = 1 ] || exit 1
-unit_file=${units[0]}
+check "the service unit is the default one, cotal-daemon.service" "${units[0]}" cotal-daemon.service
+[ "${units[0]}" = cotal-daemon.service ] || exit 1
+unit_file=$unit_dir/${units[0]}
 unit=$(basename "$unit_file")
 
 snapshot() {
