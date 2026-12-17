@@ -752,18 +752,24 @@ jobs:
         shell: bash
         env:
           COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
-          COTAL_LINUX_REPOSITORY_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_KEY }}
+          COTAL_LINUX_REPOSITORY_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+          RELEASE_BUILD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          if [[ -z $COTAL_LINUX_REPOSITORY_URL && -z $COTAL_LINUX_REPOSITORY_KEY ]]; then
+          if [[ -z $COTAL_LINUX_REPOSITORY_URL && -z $COTAL_LINUX_REPOSITORY_PUBLIC_KEY ]]; then
             echo 'No Linux package repository is configured; the packages carry no system updater.'
             echo 'config=' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          [[ -n $COTAL_LINUX_REPOSITORY_URL ]] || { echo '::error::COTAL_LINUX_REPOSITORY_KEY is set but COTAL_LINUX_REPOSITORY_URL is missing; refusing to build a package whose updater has no repository'; exit 1; }
-          [[ -n $COTAL_LINUX_REPOSITORY_KEY ]] || { echo '::error::COTAL_LINUX_REPOSITORY_URL is set but COTAL_LINUX_REPOSITORY_KEY is missing; refusing to build a package whose updater has no repository key'; exit 1; }
+          [[ -n $COTAL_LINUX_REPOSITORY_URL ]] || { echo '::error::COTAL_LINUX_REPOSITORY_PUBLIC_KEY is set but COTAL_LINUX_REPOSITORY_URL is missing; refusing to build a package whose updater has no repository'; exit 1; }
+          [[ -n $COTAL_LINUX_REPOSITORY_PUBLIC_KEY ]] || { echo '::error::COTAL_LINUX_REPOSITORY_URL is set but COTAL_LINUX_REPOSITORY_PUBLIC_KEY is missing; refusing to build a package whose updater has no repository key'; exit 1; }
+          # A release build installs from the published repository, so only HTTPS; loopback HTTP is for test builds only.
+          if [[ $RELEASE_BUILD == true && $COTAL_LINUX_REPOSITORY_URL != https://* ]]; then
+            echo '::error::a release build needs an HTTPS COTAL_LINUX_REPOSITORY_URL; loopback HTTP is for test builds only'
+            exit 1
+          fi
           key="$RUNNER_TEMP/cotal-linux-repository-key.asc"
-          printf '%s\n' "$COTAL_LINUX_REPOSITORY_KEY" > "$key"
+          printf '%s\n' "$COTAL_LINUX_REPOSITORY_PUBLIC_KEY" > "$key"
           config=$(node desktop/scripts/prepare-linux-repository.mjs "$COTAL_LINUX_REPOSITORY_URL" "$key")
           [[ -f $config ]] || { echo '::error::the repository configuration was not written'; exit 1; }
           echo 'A Linux package repository is configured; the packages carry the system updater.'

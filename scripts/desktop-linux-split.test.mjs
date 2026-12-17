@@ -233,15 +233,22 @@ test('the Linux package carries the system updater only when a repository addres
   const build = steps.find(step => step.name === 'Build desktop packages');
   assert.ok(gate && build, 'the gate and the build are both in the package job');
   assert.ok(names.indexOf('Choose whether the packages carry the system updater') < names.indexOf('Build desktop packages'), 'the gate runs before the build');
-  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_KEY', 'COTAL_LINUX_REPOSITORY_URL'], 'the gate reads only the repository address and key');
-  for (const value of Object.values(gate.env)) assert.match(value, /^\$\{\{ vars\.COTAL_LINUX_REPOSITORY_(URL|KEY) \}\}$/, 'both come from variables, never secrets');
+  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_PUBLIC_KEY', 'COTAL_LINUX_REPOSITORY_URL', 'RELEASE_BUILD'], 'the gate reads only the repository address and key, and whether this is a release build');
+  assert.equal(gate.env.COTAL_LINUX_REPOSITORY_URL, '${{ vars.COTAL_LINUX_REPOSITORY_URL }}', 'the address comes from a variable, never a secret');
+  assert.equal(gate.env.COTAL_LINUX_REPOSITORY_PUBLIC_KEY, '${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}', 'the key comes from the variable the repository already names');
+  assert.equal(gate.env.RELEASE_BUILD, "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}");
+  assert.match(gate.run, /\$RELEASE_BUILD == true && \$COTAL_LINUX_REPOSITORY_URL != https:\/\/\*[\s\S]*?exit 1/, 'a release build refuses any address that is not HTTPS');
+  const text_ = readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8');
+  assert.ok(!/COTAL_LINUX_REPOSITORY_KEY\b/.test(text_), 'one name for the key');
+  assert.ok(!/RUNNER_OS -eq 'Linux'/.test(text_), 'no Linux branch is left in the macOS and Windows build');
+  assert.ok(!text_.includes('cotal-linux-repository.asc'), 'no step reads a key file another runner wrote');
   const text = JSON.stringify(gate) + JSON.stringify(build);
   for (const absent of ['secrets.', 'TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', 'gpg ', 'SIGNING'])
     assert.ok(!text.includes(absent), `the Linux updater gate uses no ${absent}`);
   assert.match(gate.run, /prepare-linux-repository\.mjs "\$COTAL_LINUX_REPOSITORY_URL" "\$key"/, 'the gate makes the overlay only with the existing preparation script');
-  assert.match(gate.run, /-z \$COTAL_LINUX_REPOSITORY_URL && -z \$COTAL_LINUX_REPOSITORY_KEY[\s\S]*echo 'config=' >> "\$GITHUB_OUTPUT"[\s\S]*exit 0/, 'with neither, no overlay');
+  assert.match(gate.run, /-z \$COTAL_LINUX_REPOSITORY_URL && -z \$COTAL_LINUX_REPOSITORY_PUBLIC_KEY[\s\S]*echo 'config=' >> "\$GITHUB_OUTPUT"[\s\S]*exit 0/, 'with neither, no overlay');
   assert.match(gate.run, /COTAL_LINUX_REPOSITORY_URL is missing[\s\S]*exit 1/, 'a key without an address fails, naming the address');
-  assert.match(gate.run, /COTAL_LINUX_REPOSITORY_KEY is missing[\s\S]*exit 1/, 'an address without a key fails, naming the key');
+  assert.match(gate.run, /COTAL_LINUX_REPOSITORY_PUBLIC_KEY is missing[\s\S]*exit 1/, 'an address without a key fails, naming the key');
   assert.equal(build.env.REPOSITORY_CONFIG, '${{ steps.repository.outputs.config }}', 'the build takes the overlay only from the gate');
   assert.match(build.run, /\} else \{\s+\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args\s+\}/, 'with no repository the build line is the one it was');
 });
