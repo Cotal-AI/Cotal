@@ -274,7 +274,9 @@ You supply `uv` and the supported Python environment.
 
 Run `cotal setup` on the computer running your Hermes gateway and select **Connect Hermes chats**. Setup installs the connected plugin and adds its name to `plugins.enabled`. It preserves the other config and comments. Hermes 0.19.0 can rewrite `config.yaml` while it runs, and that rewrite removes comments. If setup cannot safely edit the list, it asks you to add the entry yourself. Finish or pause your chats before restarting the gateway.
 
-After the restart, reopen your chat in Hermes and ask it to connect to Cotal. For a signed-in space, open the link, review the permissions and approve or deny the request. Each connection belongs to one Hermes session. Connect another chat separately.
+After the restart, reopen your chat in Hermes and ask it to connect to Cotal. Name the space you want to join. If you leave it out, Cotal looks up the default space from the chat's working directory. For a chat with no working directory, it uses the Hermes profile directory.
+
+For a signed-in space, open the link, review the permissions and approve or deny the request. Each connection belongs to one Hermes session. Connect another chat separately.
 
 The owner can read the connected session and its saved transcript. Cotal publishes completed native turns and their text from that session after approval, subject to the space's event payload policy. This placement offers no native writes. It uses the running gateway on Unix with Hermes 0.19.0. `cotal update` refreshes an installed plugin without enabling a disabled one. Restart the gateway when ready to load the new version. If the running plugin and CLI versions differ, the CLI refuses the request.
 

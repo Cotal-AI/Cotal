@@ -248,10 +248,16 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       check("an events-required user-auth mesh refuses an unarmed Hermes identity before approval", authority.counts.posts === priorRequests);
       const connected = connectedHermesHost({ home: profile, journalDir: journals, argv: [process.execPath, ...process.execArgv, import.meta.filename],
         release: cliVersion() }, async (id, request) => {
-        assert(id === "fixture-hermes" && request.kind === "binding");
-        return { cwd: root, session_key: "fixture-route" };
+        assert.equal(request.kind, "binding");
+        if (id === "bad-directory") return { cwd: "relative", session_key: "fixture-route" };
+        if (id === "no-route") return { cwd: root };
+        assert.equal(id, "fixture-hermes");
+        return { cwd: null, session_key: "fixture-route" };
       }, childEnv);
       hermes = connected;
+      await assert.rejects(connected.host.open("bad-directory", "hermes_fixture"), /directory/);
+      await assert.rejects(connected.host.open("no-route", "hermes_fixture"), /route/);
+      check("Hermes rejects a relative directory or missing route before approval", authority.counts.posts === priorRequests);
       const pending = await connected.host.open("fixture-hermes", "hermes_fixture", undefined, undefined, undefined, space)
         .then(() => undefined, (e: unknown) => e) as { name?: string; pending?: import("@cotal-ai/core").ConversationPending } | undefined;
       assert(pending?.name === "ApprovalRequired" && pending.pending, "Hermes must request human approval");
