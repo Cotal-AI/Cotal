@@ -12,7 +12,7 @@ import { parse } from 'yaml';
 const workflow = parse(readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8'));
 const posix = process.platform !== 'win32';
 
-const PROOFS = ['linux-daemon', 'linux-systemd-installed', 'linux-systemd-hosted', 'linux-desktop-unit', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb'];
+const PROOFS = ['linux-daemon', 'linux-systemd-installed', 'linux-systemd-hosted', 'linux-desktop-unit', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb', 'linux-deb-service'];
 const LINUX = ['linux-package', ...PROOFS, 'linux-stage'];
 const MAC_PROOFS = ['mac-proofs (macos-15)', 'mac-proofs (macos-15-intel)'];
 const MAC_STAGES = ['mac-stage (ARM64)', 'mac-stage (X64)'];
@@ -175,12 +175,13 @@ test('every Linux proof still runs, once, in a job the stage job waits for, and 
     ['pnpm --dir desktop check:runtime', 'linux-package'], ['check-notarization.ps1', 'linux-package'], ['Build desktop packages', 'linux-package'], ['check-updater-release.mjs', 'linux-package'],
     ['Verify installed Linux RPM files and bundled CLI', 'linux-rpm-files'], ['Verify Linux launcher packaging', 'linux-deb'],
     ['Verify the cotal command from the Linux deb', 'linux-deb'], ['Verify the cotal command from the Linux rpm', 'linux-rpm-command'],
+    ['Verify one Cotal and one background service from the Linux deb', 'linux-deb-service'],
   ];
   for (const [needle, job] of where) {
     const holders = LINUX.filter(name => textOf(name).includes(needle));
     assert.deepEqual(holders, [job], `${needle} runs once, in ${job}`);
   }
-  for (const job of ['linux-systemd-installed', 'linux-systemd-hosted'])
+  for (const job of ['linux-systemd-installed', 'linux-systemd-hosted', 'linux-deb-service'])
     assert.ok(textOf(job).includes('Prepare the disposable Linux user manager'), `${job} has its own user manager`);
   const stage = workflow.jobs['linux-stage'];
   assert.deepEqual([...stage.needs].sort(), LINUX.filter(name => name !== 'linux-stage').sort(), 'the stage job waits for every other Linux job');
@@ -200,7 +201,7 @@ test('the stage job uploads the packages that were built and the proofs saw, and
   const package_ = workflow.jobs['linux-package'];
   const validation = package_.steps.find(step => step.uses?.startsWith('actions/upload-artifact@') && step.with.name === 'desktop-validation-${{ runner.os }}-${{ runner.arch }}');
   assert.ok(validation, 'the package job keeps the validation artifact name');
-  for (const name of ['linux-stage', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb']) {
+  for (const name of ['linux-stage', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb', 'linux-deb-service']) {
     assert.ok(workflow.jobs[name].needs.includes('linux-package') || [].concat(workflow.jobs[name].needs).includes('linux-package'), `${name} needs the package job`);
     assert.match(textOf(name), /sha256sum/, `${name} checks the digest of what it downloaded`);
   }
