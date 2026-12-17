@@ -114,14 +114,15 @@ try {
   await check("an advertised authority gets no suggested field from a host that did not opt in", () => {
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
   });
-  const pending = await first("sugg", "session-sugg", true);
+  const asked = await first("sugg", "session-sugg", true);
+  assert("pending" in asked, "a new request waits for the person");
+  const { pending } = asked;
   await check("a new request from an opted-in host sends exactly run and spawn beside no selection", () => {
-    assert("pending" in pending);
     assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), ["label", "requestId", "suggested", "tokenHash", "v"]);
-    assert.equal(pending.pending.proposed, null);
+    assert.equal(pending.proposed, null);
   });
-  approve(pending.pending.requestId, selectionWith(["spawn"]));
+  approve(pending.requestId, selectionWith(["spawn"]));
   const sugg = await first("sugg", "session-sugg", true);
   assert(!("pending" in sugg));
   await check("the grant is exactly what the person approved when they unticked one", () => {
