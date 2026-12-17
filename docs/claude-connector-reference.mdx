@@ -1098,6 +1098,10 @@ end for that compaction, because `skipped` would claim the conversation is uncha
 once. An end that Claude Code does report for it afterwards is published as reported. Sessions need the
 updated plugin for the hook path.
 
+A connected conversation with event recording asks the command mod to relay compaction markers
+for that conversation only. The subscription ends when the connection closes or another binding
+takes its place. Reply text in connected conversations still comes from the transcript.
+
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
 call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
