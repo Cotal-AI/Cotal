@@ -1,5 +1,37 @@
 # @cotal-ai/auth
 
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+  - @cotal-ai/workspace@0.209.0
+  - @cotal-ai/lang@0.209.0
+
+## 0.208.0
+
+### Minor Changes
+
+- 1c0b6a9: Agents whose recorded parent link no longer verifies lose the rights that needed the link, today agent label writes, and keep their other access. This holds at the exchange, at a conversation resume check, at the connect gate and at the credential mint, and it applies to agents enrolled before this release, on stock and on Cloud. An agent whose link is broken can still spawn: its child enrolls as an unattested row with no recorded link, as a child of a name-only parent does, and is not refused. The enrollment verify door also reports `attested`, only when a commit could succeed, and takes one optional `commit: { lifecycleUid, narrower? }`, which writes the attested child through the one attested write and answers `final` to provision from. Every refused commit answers `{ error, code, state }`, a `narrower` value of the wrong type is a 400, and the one function that consumes a child handoff serves both enrollments.
+
+### Patch Changes
+
+- 2dfb6eb: A chat session now stays valid when its parent's root credential is rotated by a pure widening, and ends when any other reissue rotates it. The session's parent pin records a digest of the parent head without its root stamp and the id of the parent's root credential. The check accepts a newer head revision only when that digest still matches and the pinned root row is still active, which a pure widening keeps and every other reissue revokes.
+- 6d6298a: A managed agent now records who started it. A launch by a person records that person. A launch by an agent records that agent followed by its own start chain. A launch without a starter records an empty list. If the starting agent lacks a permanent ID or a recorded chain, the new agent’s chain stays unknown. The authority records the chain once. A readiness check flags live managed agents with unknown chains before access rules can be enabled.
+- df67df5: Add private storage for channel and person tags. Each stored change commits the assignments, revision, audit entries and replayable operation result together.
+- 3321862: The auth callout now records every connection it admits in user mode, so a credential's live connections can be found later. Each one gets a create-only `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` row in the auth store with a lifetime no shorter than the connection's JWT, and a failed write refuses the connect. The service endpoint arm records its connection too, under its native root credential. The auth service and the callout replica write the rows from their existing store connections, and the service callout writer writes the service endpoint rows. Those three connections gain create access to the `conn.` family, and binding the lifecycle registry now refuses a broker below NATS 2.12, which the per-row lifetime needs.
+- 2dfb6eb: A same-lifecycle credential reissue in a policy-enabled space can now rotate the lifecycle's root credential, and nothing calls it yet. The head moves its current root id by a revision-pinned compare-and-swap before the replacement is released, and any change other than a pure widening revokes the superseded root rows without dropping a live connection. The core export `headRotateCurrentRootCredential` takes a `headRevision`, the revision of the head read the caller decided on, and refuses with a conflict when the head is at another revision.
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+- Updated dependencies [3f28695]
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/workspace@0.208.0
+  - @cotal-ai/lang@0.208.0
+
 ## 0.207.0
 
 ### Minor Changes

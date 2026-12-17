@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { claimSharedStore, type StoreScope } from "./shared-store.js";
 import { SEAT_DB_ENV, SEAT_USERNAME_ENV } from "./seat-own-env.js";
 
 /** The whole read, from the server's start to its stop. */
@@ -29,6 +30,7 @@ export interface ServeRead {
   url: string;
   auth: string;
   signal: AbortSignal;
+  retainedDirectory?: string;
 }
 
 /** Ask the OS for a free port (bind :0, read it, release) so co-located peers don't collide. */
@@ -56,7 +58,13 @@ function listening(server: ChildProcess): Promise<string> {
 }
 
 export async function readPrivateServe<T>(o: PrivateServe, read: (serve: ServeRead) => Promise<T>): Promise<T> {
-  const data = mkdtempSync(join(tmpdir(), "cotal-opencode-commands-"));
+  return withPrivateServe(o, read, LIST_MS);
+}
+
+/** A dedicated owner controls the host lifetime, including all its seats. */
+export async function withPrivateServe<T>(o: PrivateServe, read: (serve: ServeRead) => Promise<T>, limitMs: number, scope?: StoreScope): Promise<T> {
+  const retained = scope && claimSharedStore(scope);
+  const data = retained?.data ?? mkdtempSync(join(tmpdir(), "cotal-opencode-commands-"));
   const password = randomBytes(24).toString("hex");
   const auth = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
   const controller = new AbortController();
@@ -69,13 +77,22 @@ export async function readPrivateServe<T>(o: PrivateServe, read: (serve: ServeRe
   });
   let timer: NodeJS.Timeout | undefined;
   try {
-    const bound = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`opencode serve did not list its commands within ${LIST_MS / 1000}s`)), LIST_MS); });
-    return await Promise.race([listening(server).then((url) => read({ url, auth, signal: controller.signal })), bound]);
+    server.once("exit", () => controller.abort());
+    const bound = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`opencode serve did not list its commands within ${limitMs / 1000}s`)), limitMs); });
+    const url = await Promise.race([listening(server), bound]);
+    // Catalog reads are short. A managed host stays up until the embedding
+    // Manager releases it, no matter how long the seats have been active.
+    if (retained) {
+      clearTimeout(timer);
+      return await read({url, auth, signal:controller.signal, retainedDirectory:retained.data});
+    }
+    return await Promise.race([read({url, auth, signal:controller.signal}), bound]);
   } finally {
     clearTimeout(timer);
     controller.abort();
     await stop(server);
-    rmSync(data, { recursive: true, force: true });
+    if (retained) retained.release();
+    else rmSync(data, { recursive: true, force: true });
   }
 }
 

@@ -170,6 +170,7 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
       generation: 1, nameAuthorityRevision: 1, revision: 1 }),
     resolvePluginChannelState: resolveRouting,
     opts: { server: SERVERS, space, dataAccount, dir, identityRoot: dir, log: () => {} },
+    claimUid: async () => { throw new Error("no attested commit in the fixture"); },
     takeObservedSpawnRequest: async () => false, readRunStarterAdmission: async () => { throw new Error("no run in the fixture"); },
     deprovisionManagedFootprint: async () => {}, onConnection: undefined,
     managedRetirement: { retireManagedLifecycle: unexpectedRetirement, prepareManagedAgentRetirement: unexpectedRetirement },

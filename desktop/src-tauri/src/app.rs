@@ -574,6 +574,12 @@ pub fn run() {
     let autostart = autostart.macos_launcher(tauri_plugin_autostart::MacosLauncher::LaunchAgent);
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().any(|arg| arg == "--update") {
+                // `cotal update --self` found this app running: the same update runs here, with no window opened for it.
+                #[cfg(all(cotal_updater, not(target_os = "linux")))]
+                crate::updater::request_update(app);
+                return;
+            }
             if !args.iter().any(|arg| arg == "--background") { show(app); }
         }))
         .manage(RequestSlots::new(4))
@@ -675,7 +681,11 @@ pub fn run() {
                 Ok(None) => open,
                 Err(reason) => { let _ = app.emit("desktop-presence-error", reason); open },
             };
+            #[cfg(all(cotal_updater, not(target_os = "linux")))]
+            let open = open && !crate::updater::headless();
             if open { show(app.handle()); }
+            #[cfg(all(cotal_updater, not(target_os = "linux")))]
+            if crate::updater::headless() { crate::updater::run_headless(app.handle().clone()); }
             Ok(())
         })
         .on_window_event(|window, event| {

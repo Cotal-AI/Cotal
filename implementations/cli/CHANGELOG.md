@@ -1,5 +1,39 @@
 # @cotal-ai/cli
 
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+  - @cotal-ai/owner-session@0.209.0
+  - @cotal-ai/workspace@0.209.0
+  - @cotal-ai/seat@0.209.0
+
+## 0.208.0
+
+### Patch Changes
+
+- c33422f: Agent apps in the desktop app can set up your own chats in an installed app that offers it, with the same setup `cotal setup` runs. Open the app's detail and choose Set up chats; the app shows the result from the app's own status check.
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 83685e7: Remote persona commands now report why the selected space is unavailable when target resolution fails before connecting to the manager.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+- 418301b: The update message now explains that Cotal refreshes the Pi extension installed by setup and links to the separate instructions for manual copies.
+- d58caa7: When the config folder is a symlink, the first connector install now gives npm the physical paths. This prevents a later update from reinstalling every built-in because the lock points to a retired copy.
+- de14fc6: On Linux, repeated updates no longer reinstall every built-in connector when npm 10 omits the C library requirement for a platform-specific dependency from its lockfile.
+- 3f28695: The npm package and the desktop app ship the Cotal docs data once instead of twice, which makes them about 2.5 MB smaller. The seed checks the bytes of each file against a digest recorded when the package is built, and writes the bytes it checked.
+- a2754cf: `cotal update --self` now updates the Cotal desktop app on macOS and Windows instead of refusing. It starts the same update as the app's Update button, with or without the app window open, and two callers at once join one update. It prints each step and reports success only once the background service runs the new version, and an update that stops early or is not confirmed exits with 3. On Windows it reports that the installer took over, and the next run reports the result setup recorded. On Linux the app packages have no updater, so the command refuses and names the package manager.
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+- Updated dependencies [3f28695]
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/workspace@0.208.0
+  - @cotal-ai/owner-session@0.208.0
+  - @cotal-ai/seat@0.208.0
+
 ## 0.207.0
 
 ### Patch Changes

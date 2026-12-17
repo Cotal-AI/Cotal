@@ -152,7 +152,8 @@ async function recordAdmission(registry: LifecycleRegistry, space: string, i: Na
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry);
-  const fileArm = ledgerAuthorizeConnect(dir, links);
+  const readRouting = () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space);
+  const fileArm = ledgerAuthorizeConnect(dir, links, readRouting);
   // A chat principal (its alias is in the chat row space) is checked by the chat arm: its active
   // row, its parent pin and its holder index. Every other principal by the grant-file arm.
   const connectArm = async (t: ValidatedUserToken): Promise<void> => {

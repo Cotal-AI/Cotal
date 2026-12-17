@@ -1,5 +1,6 @@
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentPrepareRetirementRequest, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest } from "@cotal-ai/core";
 import { type IncomingMessage, type ServerResponse } from "node:http";
+import { AttestedWriteRefusal, NARROWER_KEYS, PROPOSED_KEYS, nothingWritten, type Narrower } from "./managed-attested-write.js";
 import { validateRetainedManagedAgent } from "./continuity.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
@@ -246,9 +247,42 @@ const VERIFY_ENROLLMENT_STATUS: Partial<Record<string, number>> = {
   "conflict": 409,
   "failed-precondition": 412,
   "bad-request": 400,
+  "unavailable": 503,
 };
 
-const VERIFY_ENROLLMENT_KEYS = new Set(["owner", "request"]);
+const VERIFY_ENROLLMENT_KEYS = new Set(["owner", "request", "commit"]);
+
+/** The two facts a commit may carry: the lifecycle uid the host reserved, and a narrower. Everything else, at either level, is a 400 before anything is read or written. */
+function readCommit(raw: unknown): { lifecycleUid: string; narrower?: Narrower } {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new CommitShapeError("commit must be an object { lifecycleUid, narrower? }");
+  for (const key of Object.keys(raw)) if (!PROPOSED_KEYS.has(key)) throw new CommitShapeError(`commit carries the unknown field "${key}"`);
+  const { lifecycleUid, narrower } = raw as { lifecycleUid?: unknown; narrower?: unknown };
+  if (typeof lifecycleUid !== "string") throw new CommitShapeError("commit needs a string lifecycleUid");
+  if (narrower === undefined) return { lifecycleUid };
+  if (narrower === null || typeof narrower !== "object" || Array.isArray(narrower)) throw new CommitShapeError("commit.narrower must be an object");
+  for (const key of Object.keys(narrower)) if (!NARROWER_KEYS.has(key)) throw new CommitShapeError(`commit.narrower carries the unknown field "${key}"`);
+  for (const [key, value] of Object.entries(narrower)) if (!narrowerValueFits(key, value)) throw new CommitShapeError(`commit.narrower.${key} has the wrong type`);
+  return { lifecycleUid, narrower: narrower as Narrower };
+}
+
+const NARROWER_LISTS = new Set(["capabilities", "subscribe", "allowSubscribe", "allowPublish"]);
+
+/** The value type `Narrower` gives a key: a list of strings, a role that is a string or null, or the event restriction false. */
+function narrowerValueFits(key: string, value: unknown): boolean {
+  if (NARROWER_LISTS.has(key)) return Array.isArray(value) && value.every(entry => typeof entry === "string");
+  if (key === "role") return value === null || typeof value === "string";
+  return value === false;
+}
+
+class CommitShapeError extends Error {}
+
+/** A commit refusal answers `{ error, code, state }`. A refusal that came before the write took a step is the write's own with every step false, so Cloud never has to read a missing state as unknown. */
+function sendCommitRefusal(res: ServerResponse, e: unknown): void {
+  const reason = e instanceof Error ? e.message : String(e);
+  console.error(`auth-service: refused managed agent enrollment commit: ${reason}`);
+  const refusal = e instanceof AttestedWriteRefusal ? e : new AttestedWriteRefusal(e instanceof EpEnvelopeError ? e.code : "permission-denied", reason, nothingWritten());
+  send(res, VERIFY_ENROLLMENT_STATUS[refusal.code] ?? 403, { error: reason, code: refusal.code, state: refusal.state });
+}
 
 /**
  * #1972 §2.2 item 3: the host platform's decision door for a remote manager's managed-agent
@@ -281,10 +315,17 @@ export async function handleVerifyManagedAgentEnrollment(
   for (const key of Object.keys(body))
     if (!VERIFY_ENROLLMENT_KEYS.has(key))
       return send(res, 400, { error: `managed agent enrollment verification carries the unknown field "${key}"` });
-  const raw = body as { owner?: unknown; request?: unknown };
+  const raw = body as { owner?: unknown; request?: unknown; commit?: unknown };
   if (typeof raw.owner !== "string" || raw.request === null || typeof raw.request !== "object" || Array.isArray(raw.request))
     return send(res, 400, { error: "managed agent enrollment verification needs a string owner and an object request" });
   const request = raw.request as { kind?: unknown; actor?: unknown };
+  let commit: ReturnType<typeof readCommit> | undefined;
+  if ("commit" in raw) {
+    try { commit = readCommit((raw as { commit?: unknown }).commit); }
+    catch (e) { return send(res, 400, { error: `managed agent enrollment verification ${e instanceof Error ? e.message : String(e)}` }); }
+    if (request.kind !== "manager-managed-agent-enrollment")
+      return send(res, 400, { error: 'managed agent enrollment verification takes a commit only with kind "manager-managed-agent-enrollment"' });
+  }
   const runtimeKind = request.kind === "manager-managed-agent-runtime-create" || request.kind === "manager-managed-agent-runtime-status";
   if (request.kind !== "manager-managed-agent-enrollment" && request.kind !== "manager-managed-agent-prepare-retirement" && !runtimeKind)
     return send(res, 400, { error: 'managed agent enrollment verification serves only kind "manager-managed-agent-enrollment", "manager-managed-agent-prepare-retirement", "manager-managed-agent-runtime-create" or "manager-managed-agent-runtime-status"' });
@@ -306,11 +347,9 @@ export async function handleVerifyManagedAgentEnrollment(
       return send(res, 200, { authorized: true, ...decision });
     }
     if (request.kind === "manager-managed-agent-enrollment") {
-      const { request: verified, parent } = await ctx.verifyManagedAgentEnrollment({
-        owner,
-        scope,
-        request: raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest,
-      });
+      const enrollment = raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
+      if (commit !== undefined) return await commitEnrollment(res, ctx, { owner, scope, request: enrollment, commit });
+      const { request: verified, parent, attested } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
       return send(res, 200, {
         authorized: true,
         owner,
@@ -318,6 +357,7 @@ export async function handleVerifyManagedAgentEnrollment(
         instanceId: verified.instanceId,
         serveEpoch: verified.serveEpoch,
         parent,
+        attested,
       });
     }
     const verified = await ctx.verifyManagedAgentPrepareRetirement({
@@ -335,9 +375,25 @@ export async function handleVerifyManagedAgentEnrollment(
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
     console.error(`auth-service: refused managed agent enrollment verification: ${reason}`);
+    if (commit !== undefined) return sendCommitRefusal(res, e);
     const status = e instanceof EpEnvelopeError ? (VERIFY_ENROLLMENT_STATUS[e.code] ?? 403) : 403;
     return send(res, status, { error: reason });
   }
+}
+
+/** The commit path: verify as the door does, then the attested write and nothing else. A refusal never falls back to a name-only enrollment. */
+async function commitEnrollment(res: ServerResponse, ctx: HandlerCtx,
+  a: { owner: string; scope: string[]; request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; commit: { lifecycleUid: string; narrower?: Narrower } }): Promise<void> {
+  try {
+    const written = await ctx.commitManagedAgentEnrollment({
+      owner: a.owner, scope: a.scope, request: a.request, proposed: { lifecycleUid: a.commit.lifecycleUid, ...(a.commit.narrower !== undefined ? { narrower: a.commit.narrower } : {}) },
+    });
+    const { row } = written, t = a.request.target;
+    return send(res, 200, {
+      authorized: true, committed: true, wrote: written.wrote, owner: a.owner, actor: t.actor, lifecycleUid: row.lifecycleUid,
+      instanceId: a.request.instanceId, serveEpoch: a.request.serveEpoch, parent: row.parent, final: written.final,
+    });
+  } catch (e) { return sendCommitRefusal(res, e); }
 }
 
 /** The signed-in person's own Manager instances, read-only, on both faces. The proof is the IdP JWT

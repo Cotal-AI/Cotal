@@ -153,6 +153,9 @@ export interface LaunchOpts {
    *  recovery keeps `continueSession`, because a seat that never took a turn has no stored session
    *  yet. Manager-internal only, never a CLI/manifest/model-provided field. */
   reopenSession?: string;
+  /** Manager-only evidence for this one launch after a committed preservation cut.
+   * Never accepted from a request or retained for subsequent restarts. */
+  preservedExit?: true;
   /** Publish this session's AG-UI event plane to the agent's own event channel (see
    *  {@link Connector.eventChannel}), so an external observer or UI can read what the agent actually
    *  did as structured events rather than as prose (sets `COTAL_EVENTS`). Defaults to ON for a
@@ -536,6 +539,16 @@ export interface Connector extends Extension {
   /** Connector-owned setup surface. The base CLI resolves this through the extension registry and
    * never carries a harness's asset names or native install commands itself. */
   readonly setup?: ExtensionRef;
+  /** Start an operator-selected host before the Manager admits seats. Return its async teardown.
+   * The Manager supplies the scope and pinned executables. The connector validates its own settings. */
+  startManagerHost?(opts: {
+    workspace: string;
+    space: string;
+    /** Verified Manager owner for a dedicated signed-in host. Absent for static auth. */
+    owner?: string;
+    binaries: Readonly<Record<string, string>>;
+    settings: Readonly<Record<string, unknown>>;
+  }): Promise<() => Promise<void>>;
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;

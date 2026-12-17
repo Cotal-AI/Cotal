@@ -349,7 +349,10 @@ and asks the auth service for the decision at
 `@cotal-ai/auth`) with the `Bearer <cap>` from `auth-service.json` and only `{ owner, request }`. That
 door has the managed retirement door's guards, derives the caller's scope from the local ledger rather
 than the body, checks the manager gate and registration proof in-process, and answers
-`{ authorized: true, owner, actor, instanceId, serveEpoch, parent }`. `parent` is the ledger
+`{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. `attested` is true only
+for an enrollment of a served issued spawn with no run, whose recorded parent admission matches the
+caller's current grant. Reading it prepares, claims and writes nothing, and a host that predates the field
+leaves it out, which reads as false. `parent` is the ledger
 principal the helper is bounded by: the caller the auth service saw send the manager's `spawn`
 request, the run's starter for a run's spawn, or the manager. The door refuses a target wider than
 that parent's grant. It counts a list the target leaves out as empty, so the platform fills such a
@@ -359,6 +362,29 @@ revoking the parent reaches the helper. A retry of the same enrollment gets the 
 and `authorizeRemoteManagedAgentPrepareRetirement` are exported too, for a host that composes the
 decision without the HTTP hop. Both require ledger scope `supervise`; `spawn` and `admin` do not
 imply it.
+
+The same door takes one more input, `commit: { lifecycleUid, narrower? }`, and only with the
+enrollment kind. Without `commit` the door answers as above and writes nothing. With it the door
+writes the managed row with its recorded parent edge and answers `{ authorized: true, committed: true,
+wrote, owner, actor, lifecycleUid, instanceId, serveEpoch, parent, final }`; provision from `final`
+only. `narrower` can only narrow what the request asked for. Any other field, at either level, is a 400
+before anything is read or written; a `narrower` value of the wrong type is the same 400. A refusal answers
+`{ error, code, state }`, and `state` says which writes landed. A refusal never falls back to a
+name-only enrollment. Read `state` outside `found`: if any step is `"unknown"`, retry once with the same
+request and the same `lifecycleUid`, which answers `wrote: false` for an exact replay and holds for any
+other change. If every step is `true` or `false`, the refusal is terminal for that attempt: provision
+nothing, release the reservation and start again with a new spawn. A `state` that is missing or
+malformed counts as unknown. A refusal with `code: "unavailable"` answers 503 and is read by the same
+rule: a claim, a consume or a write that did not complete leaves its step `"unknown"`, and a host with
+no child handoff store leaves every step `false`. An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
+being unavailable. If provisioning fails after a commit, retire the agent through the managed
+retirement door.
+
+An agent that records a parent edge, whether it was enrolled with `commit` or by an earlier release,
+loses the rights that depend on the link once the original parent grant is replaced. Today that is agent
+label writes: its exchange no longer issues the `tags` capability, and a later grant to the same parent
+does not restore it. The agent keeps its read and post access and its role. An agent with no recorded
+edge keeps its rights.
 
 Every door that checks a manager's current registration does it the same way, after its own space,
 scope and target checks. It refuses an absent or non-open gate with `failed-precondition`, then a

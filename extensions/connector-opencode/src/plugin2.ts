@@ -141,8 +141,15 @@ function exitUnlessOpenCodeSetsUp(message: string): void {
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
-  // The personal discovery entry can also be visible to a managed launch. Only the launch plugin owns that seat.
+  // A shared server has no seat identity of its own. Its only Cotal tools come from the shared plugin.
+  if (process.env.COTAL_SHARED_ROUTES) return;
   if (personalModeOn(ctx.options)) return hasIdentity() ? undefined : setupPersonalOnce(ctx);
+  return setupSeat(ctx);
+}
+
+type BindRoot = (id: string, directory: string | undefined) => Promise<void>;
+
+export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise<(() => Promise<void>) | void> {
   if (!hasIdentity()) return;
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? previous.adopt?.(ctx) : previous.ready;
@@ -166,7 +173,7 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
     ready: Promise.resolve().then(async () => {
-      seat = await setupSession(ctx, () => void finish());
+      seat = await setupSession(ctx, () => void finish(), bind);
       state.complete = true;
       state.adopt = async (next) => (await seat!.takeover.arrive(next)) === "adopt" ? cleanupOf(next) : undefined;
       return cleanupOf(ctx);
@@ -245,7 +252,7 @@ function closeRunOutOfBand(events: AguiEmitterHolder<Merged<OpenCode2Record>> | 
 }
 
 /** Validate and register one session before queuing its agent start. */
-async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise<SeatHandle> {
+async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot): Promise<SeatHandle> {
   const { serverUrl, serverAuth } = serverAddress();
   const launch = opencode2Launch(serverUrl);
   const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
@@ -712,11 +719,18 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
   // targets. Prepare and verify a persona's instruction entry before starting the mesh agent. A
   // teardown that lands before the check settles owns what is queued here: it must neither start
   // the stopped agent nor exit the host process over a refusal nobody is waiting for.
-  const resolveRoot = () => resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`);
-  const preparedRoot = persona !== undefined ? modelReady.then(async () => {
+  const resolveRoot = async () => {
+    const root = await resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`, bind ? process.cwd() : undefined);
+    if (bind) {
+      if (!root.id || controller.signal.aborted) throw Error("shared root unavailable");
+      await bind(root.id, root.directory);
+    }
+    return root;
+  };
+  const preparedRoot = persona !== undefined || bind ? modelReady.then(async () => {
     if (controller.signal.aborted) throw controller.signal.reason;
     const root = await resolveRoot();
-    await provisionOpencode2Instructions(opencodeApi, root, config, persona, version, controller.signal);
+    if (persona !== undefined) await provisionOpencode2Instructions(opencodeApi, root, config, persona, version, controller.signal);
     return root;
   }) : undefined;
   const meshReady = (preparedRoot ?? modelReady).then(() => {

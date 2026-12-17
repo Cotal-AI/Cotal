@@ -127,31 +127,32 @@ else if (area === "plugin" && noun === "marketplace" && verb === "list") {
     cached.length === 1 && argv(join(cache, cached[0]!, "dist/cli.json")).includes(nextEntry), update.stdout + update.stderr);
 }
 
-function checkLaterAutomaticWrites(entry: string, cwd: string, env: NodeJS.ProcessEnv, root: string, version: string): void {
-  const manifest = join(root, "extensions", "extensions.json");
-  const seed = join(root, "seed");
-  const run = () => spawnSync(process.execPath, [entry, "ext", "remove", "@fixture/absent"], {
+function checkLaterAutomaticWrites(entry: string, cwd: string, env: NodeJS.ProcessEnv, rootNow: () => string, version: string): void {
+  const manifest = join(rootNow(), "extensions", "extensions.json");
+  const seed = () => join(rootNow(), "seed");
+  // Trigger automatic reconciliation without a second extension write retiring the reported copy.
+  const run = (name: string) => spawnSync(process.execPath, [entry, "space", "create", name, "--root", mkdtempSync(join(env.HOME!, "auto-seed-"))], {
     cwd, encoding: "utf8", env: { ...env, NO_COLOR: "1" },
   });
   const inventory = JSON.parse(readFileSync(manifest, "utf8"));
   const claude = inventory.extensions.find((row: { pkg: string }) => row.pkg === "@cotal-ai/connector-claude-code");
   claude.version = "0.0.1";
   writeFileSync(manifest, JSON.stringify(inventory));
-  const refresh = run();
-  const provenance = `operator-global seed store payload (claude): ${join(seed, "store", version, "claude")}`;
+  const refresh = run("auto-refresh");
+  const provenance = () => `operator-global seed store payload (claude): ${join(seed(), "store", version, "claude")}`;
   check("automatic refresh of a stale installed connector reports the rewritten payload destination",
-    refresh.status === 0 && refresh.stderr.includes(provenance), refresh.stdout + refresh.stderr);
+    refresh.status === 0 && refresh.stderr.includes(provenance()), refresh.stdout + refresh.stderr);
 
-  const stamp = join(seed, "stamp.json"), cursor = join(seed, "reconcile.cursor.json");
+  const stamp = join(seed(), "stamp.json"), cursor = join(seed(), "reconcile.cursor.json");
   writeFileSync(stamp, JSON.stringify({ ...JSON.parse(readFileSync(stamp, "utf8")), generation: "0.0.1" }));
   writeFileSync(cursor, JSON.stringify({ nonce: "deadbeef", package: "claude", phase: "add" }));
-  const repair = run();
+  const repair = run("auto-repair");
   check("automatic repair of an interrupted connector upgrade reports the rewritten payload destination",
-    repair.status === 0 && repair.stderr.includes(provenance) && !existsSync(cursor) &&
-    JSON.parse(readFileSync(stamp, "utf8")).generation === version, repair.stdout + repair.stderr);
+    repair.status === 0 && repair.stderr.includes(provenance()) && !existsSync(join(seed(), "reconcile.cursor.json")) &&
+    JSON.parse(readFileSync(join(seed(), "stamp.json"), "utf8")).generation === version, repair.stdout + repair.stderr);
 }
 
-async function checkLocalOperatorUpdate(entry: string, cwd: string, env: NodeJS.ProcessEnv, version: string, extensions: string): Promise<void> {
+async function checkLocalOperatorUpdate(entry: string, cwd: string, env: NodeJS.ProcessEnv, version: string, extensions: () => string): Promise<void> {
   const command = "local-peer-probe", pkg = `@cotal-ai/${command}`, source = join(cwd, command);
   mkdirSync(source);
   writeFileSync(join(source, "package.json"), JSON.stringify({ name: pkg, version, type: "module", main: "index.mjs", peerDependencies: { "@cotal-ai/core": version } }));
@@ -180,17 +181,17 @@ registry.register({ kind: 'command', name: '${command}', summary: 'Print a test 
       const result = await run("update", "--self");
       check("self-update keeps the working local scoped extension", result.stdout.includes("installed package closure is current"), result.stdout + result.stderr);
     }
-    const installed = join(extensions, "node_modules", pkg, "index.mjs");
-    rmSync(installed);
+    const installed = () => join(extensions(), "node_modules", pkg, "index.mjs");
+    rmSync(installed());
     await run("update", "--self");
-    check("self-update repairs a missing entry from the recorded local copy", readFileSync(installed).equals(readFileSync(join(source, "index.mjs"))));
-    writeFileSync(installed, "throw new Error('unloadable local entry');\n");
+    check("self-update repairs a missing entry from the recorded local copy", readFileSync(installed()).equals(readFileSync(join(source, "index.mjs"))));
+    writeFileSync(installed(), "throw new Error('unloadable local entry');\n");
     await run("update", "--self");
-    check("self-update repairs an unloadable entry from the recorded local copy", readFileSync(installed).equals(readFileSync(join(source, "index.mjs"))));
+    check("self-update repairs an unloadable entry from the recorded local copy", readFileSync(installed()).equals(readFileSync(join(source, "index.mjs"))));
     check("local scoped extension runs after repair", (await run(command)).stdout.trim() === "probe loaded");
     const status = JSON.parse((await run("status", "--json")).stdout) as { result: { extensions: { items: { package: string }[] } } };
     check("status still lists the local scoped extension", status.result.extensions.items.some(item => item.package === pkg));
-    const inventory = JSON.parse(readFileSync(join(extensions, "extensions.json"), "utf8")) as { extensions: { pkg: string; spec: string }[] };
+    const inventory = JSON.parse(readFileSync(join(extensions(), "extensions.json"), "utf8")) as { extensions: { pkg: string; spec: string }[] };
     check("update retains the operator's recorded path", inventory.extensions.find(item => item.pkg === pkg)?.spec === source);
     check("npm checks the latest CLI without asking for the local package", requests.filter(path => path === "/cotal-ai").length >= 4 && !requests.includes(`/${pkg}`), requests);
     await run("ext", "remove", pkg);
@@ -210,13 +211,18 @@ function checkFreshPackedRemoval(entry: string, cwd: string, env: NodeJS.Process
   if (seed.status !== 0) throw new Error(seed.stderr);
   const add = run(["ext", "add", pkg]);
   if (add.status !== 0) throw new Error(add.stderr);
-  const root = run(["ext", "root"]);
-  if (root.status !== 0) throw new Error(root.stderr);
-  const extensions = root.stdout.trim();
-  rmSync(join(extensions, "node_modules", pkg), { recursive: true });
+  // Each connector write lands on a new copy and removes the one it replaced, so the prefix is read
+  // again after the removal rather than reused from before it.
+  const extRoot = () => {
+    const root = run(["ext", "root"]);
+    if (root.status !== 0) throw new Error(root.stderr);
+    return root.stdout.trim();
+  };
+  rmSync(join(extRoot(), "node_modules", pkg), { recursive: true });
   const remove = run(["ext", "remove", pkg], {
     npm_config_offline: "true", npm_config_cache: mkdtempSync(join(env.HOME!, "empty-remove-cache-")),
   });
+  const extensions = extRoot();
   const manifest = JSON.parse(readFileSync(join(extensions, "extensions.json"), "utf8"));
   const npmManifest = JSON.parse(readFileSync(join(extensions, "package.json"), "utf8"));
   const lock = JSON.parse(readFileSync(join(extensions, "package-lock.json"), "utf8"));
@@ -225,7 +231,7 @@ function checkFreshPackedRemoval(entry: string, cwd: string, env: NodeJS.Process
     !npmManifest.dependencies?.[pkg] && !lock.packages[`node_modules/${pkg}`], remove.stdout + remove.stderr);
 }
 
-function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.ProcessEnv, extensions: string, builtIns: readonly string[], version: string): void {
+function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.ProcessEnv, extensionsNow: () => string, builtIns: readonly string[], version: string): void {
   const pkg = optionalOperator;
   const staleVersion = "0.183.0";
   const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
@@ -233,14 +239,14 @@ function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.Proces
   const add = run(["ext", "add", `${pkg}@${staleVersion}`]);
   check("the operator package installs from the public registry", add.status === 0, add.stderr);
   if (add.status !== 0) return;
-  const seed = join(dirname(extensions), "seed");
-  const stampPath = join(seed, "stamp.json");
-  const cursor = join(seed, "reconcile.cursor.json");
-  const stamp = readFileSync(stampPath, "utf8");
-  const installed = join(extensions, "node_modules");
-  const inodes = () => builtIns.map((name) => lstatSync(join(installed, name)).ino).join(",");
-  const before = inodes();
-  rmSync(join(installed, pkg), { recursive: true });
+  // Each write lands on a new copy, so every path below is read from the current selection when used.
+  const seedDir = () => join(dirname(extensionsNow()), "seed");
+  const stampPath = () => join(seedDir(), "stamp.json");
+  const cursorPath = () => join(seedDir(), "reconcile.cursor.json");
+  const stamp = readFileSync(stampPath(), "utf8");
+  const installed = () => join(extensionsNow(), "node_modules");
+  const inodes = () => builtIns.map((name) => lstatSync(join(installed(), name)).ino).join(",");
+  rmSync(join(installed(), pkg), { recursive: true });
   const offline = { npm_config_offline: "true", npm_config_cache: mkdtempSync(join(env.HOME!, "empty-npm-cache-")) };
   const shim = mkdtempSync(join(env.HOME!, "offline-remove-npm-"));
   const trace = join(shim, "invoked");
@@ -251,7 +257,7 @@ require('node:fs').writeFileSync(${JSON.stringify(trace)}, process.argv.slice(2)
 process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { stdio: 'inherit' }).status ?? 1);
 `, { mode: 0o755 });
   const snapshot = () => ["package.json", "package-lock.json", "extensions.json", "node_modules/.package-lock.json"].map((file) =>
-    createHash("sha256").update(readFileSync(join(extensions, file))).digest("hex")).join(":") + inodes();
+    createHash("sha256").update(readFileSync(join(extensionsNow(), file))).digest("hex")).join(":") + inodes();
   const refuseWithoutChanges = () => {
     const beforeRemove = snapshot();
     const remove = run(["ext", "remove", pkg], {
@@ -262,51 +268,60 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
       out,
       passed: remove.status === 1 && out.includes(`Removing ${pkg} needs the npm registry or a populated cache because the built-in dependencies are incomplete for npm. Nothing was changed.`) &&
         out.split(`\`cotal ext remove ${pkg}\``).length === 2 && !existsSync(trace) &&
-        snapshot() === beforeRemove && !existsSync(join(installed, pkg)) && readFileSync(stampPath, "utf8") === stamp,
+        snapshot() === beforeRemove && !existsSync(join(installed(), pkg)) && readFileSync(stampPath(), "utf8") === stamp,
     };
   };
-  const retry = join(seed, "operator-fetch.retry");
-
   const root = mkdtempSync(join(env.HOME!, "operator-space-"));
   const ordinary = run(["space", "create", "operator-offline", "--root", root], {
     ...offline, PATH: [dirname(entry), env.PATH].join(delimiter), NO_COLOR: "1",
   });
   const warning = `! Could not reconcile ${pkg}@${staleVersion} to ${version} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.`;
   const warnings = ordinary.stderr.split(/\r?\n/).filter(line => line.startsWith("! ") && line.includes(pkg));
-  const deferred = existsSync(retry);
+  const deferred = existsSync(join(seedDir(), "operator-fetch.retry"));
   check("the packed CLI warns once and runs the ordinary command while the operator is unavailable",
     ordinary.status === 0 && ordinary.stdout.includes("prepared operator-offline") && !ordinary.stdout.includes(warning) &&
     warnings.length === 1 && warnings[0] === warning && !deferred,
     `exit=${ordinary.status}, deferred=${deferred}\nstdout:\n${ordinary.stdout}\nstderr:\n${ordinary.stderr}`);
+  // The successful ordinary command can switch copies. Compare the failed update with its own input.
+  const selected = extensionsNow();
+  const before = snapshot();
   const update = run(["update"], offline);
   check("offline update names the absent operator and fails without a seed cursor or success report",
     update.status === 1 && update.stderr.includes(`: ${pkg}:`) && update.stderr.includes("ENOTCACHED") &&
-    !/(connectors reconciled|✓.*current generation)/.test(update.stdout) && !existsSync(cursor), update.stdout + update.stderr);
+    !/(connectors reconciled|✓.*current generation)/.test(update.stdout) && !existsSync(cursorPath()), update.stdout + update.stderr);
   check("the failed operator-only update leaves all seven packed built-ins and the stamp in place",
-    builtIns.length === 7 && inodes() === before && readFileSync(stampPath, "utf8") === stamp &&
+    builtIns.length === 7 && extensionsNow() === selected && snapshot() === before && readFileSync(stampPath(), "utf8") === stamp &&
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
-  const lock = JSON.parse(readFileSync(join(extensions, "package-lock.json"), "utf8"));
-  const sdk = Object.keys(lock.packages).find(key => key.endsWith("node_modules/@modelcontextprotocol/sdk") && existsSync(join(extensions, key)));
+  const lock = JSON.parse(readFileSync(join(extensionsNow(), "package-lock.json"), "utf8"));
+  const sdk = Object.keys(lock.packages).find(key => key.endsWith("node_modules/@modelcontextprotocol/sdk") && existsSync(join(extensionsNow(), key)));
   if (!sdk) throw new Error("the packed fixture needs the retained SDK registry dependency");
-  rmSync(join(extensions, sdk), { recursive: true });
+  rmSync(join(extensionsNow(), sdk), { recursive: true });
   const plain = refuseWithoutChanges();
   check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
-    plain.passed && !existsSync(cursor), plain.out);
+    plain.passed && !existsSync(cursorPath()), plain.out);
+  const beforeMixed = snapshot();
   const mixed = run(["update"], offline);
-  const savedCursor = existsSync(cursor) ? readFileSync(cursor, "utf8") : "";
+  check("a failed built-in and operator repair leaves the selected copy unchanged with no new cursor",
+    mixed.status === 1 && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
+    mixed.stderr.includes("ENOTCACHED") && extensionsNow() === selected && snapshot() === beforeMixed &&
+    !existsSync(join(selected, sdk)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
+    mixed.stdout + mixed.stderr);
+
+  // A failure already recorded in the selected copy must survive both refusal and removal.
+  const savedCursor = JSON.stringify({ nonce: "deadbeef", package: "claude", phase: "add", failed: "prior seed failure" });
+  writeFileSync(cursorPath(), savedCursor, { flag: "wx" });
   const blocked = run(["space", "create", "mixed-failure", "--root", root], offline);
   const mixedRemove = refuseWithoutChanges();
-  check("a missing packed built-in dependency retains the failed cursor through the empty-cache refusal",
-    mixed.status === 1 && /"failed"/.test(savedCursor) && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
-    blocked.status !== 0 && /previous connector seed failed/.test(blocked.stderr) &&
-    mixedRemove.passed && readFileSync(cursor, "utf8") === savedCursor,
-    mixed.stderr + blocked.stderr + mixedRemove.out);
+  check("a pre-existing failed cursor blocks ordinary commands and survives the empty-cache refusal",
+    blocked.status !== 0 && /previous connector seed failed/.test(blocked.stderr) && blocked.stderr.includes("prior seed failure") &&
+    mixedRemove.passed && readFileSync(cursorPath(), "utf8") === savedCursor,
+    blocked.stderr + mixedRemove.out);
 
   const remove = run(["ext", "remove", pkg], { npm_config_offline: "true" });
   check("the packed CLI can remove the optional entry when the remaining dependencies are cached",
-    remove.status === 0 && remove.stdout.includes(`removed ${pkg}`) && readFileSync(cursor, "utf8") === savedCursor &&
-    !readFileSync(join(extensions, "extensions.json"), "utf8").includes(`"${pkg}"`), remove.stdout + remove.stderr);
+    remove.status === 0 && remove.stdout.includes(`removed ${pkg}`) && readFileSync(cursorPath(), "utf8") === savedCursor &&
+    !readFileSync(join(extensionsNow(), "extensions.json"), "utf8").includes(`"${pkg}"`), remove.stdout + remove.stderr);
 }
 
 function snapshotTree(root: string): Record<string, string> {
@@ -525,51 +540,51 @@ async function checkPackageLockCellsAndUpgrade(
       writeFileSync(overrideCase.userNpmrc, "package-lock=false\n");
       const npmrcBytes = readFileSync(overrideCase.userNpmrc);
       await exec(process.execPath, [entry, "ext", "seed"], { cwd: overrideCase.dir, env: overrideCase.env, timeout: 240_000 });
-      const extDir = await queryExtRoot(entry, overrideCase.dir, overrideCase.env);
-      const lockPath = join(extDir, "package-lock.json");
-      const claudeIdx = join(extDir, "node_modules/@cotal-ai/connector-claude-code/dist/index.js");
+      const extFile = async (file: string) => join(await queryExtRoot(entry, overrideCase.dir, overrideCase.env), file);
+      const lockPath = () => extFile("package-lock.json");
+      const claudeIdx = await extFile("node_modules/@cotal-ai/connector-claude-code/dist/index.js");
       writeFileSync(claudeIdx, `${readFileSync(claudeIdx, "utf8")}\n`);
       const u1 = await exec(process.execPath, [entry, "update"], { cwd: overrideCase.dir, env: overrideCase.env, timeout: 240_000 });
       const u2 = await exec(process.execPath, [entry, "update"], { cwd: overrideCase.dir, env: overrideCase.env, timeout: 240_000 });
       check("user .npmrc package-lock=false updates cleanly, writes current package-lock.json, and keeps .npmrc byte-identical",
         /refreshed claude\b/.test(u1.stdout + u1.stderr)
         && !/reinstalling every built-in|Reconciling built-in/.test(u2.stdout + u2.stderr)
-        && lockHasAllBuiltIns(lockPath, version)
+        && lockHasAllBuiltIns(await lockPath(), version)
         && readFileSync(overrideCase.userNpmrc).equals(npmrcBytes),
         { u1: u1.stdout + u1.stderr, u2: u2.stdout + u2.stderr });
 
       writeFileSync(overrideCase.userNpmrc, "");
-      rmSync(lockPath);
+      rmSync(await lockPath());
       const env1 = await exec(process.execPath, [entry, "update"], { cwd: overrideCase.dir, env: { ...overrideCase.env, npm_config_package_lock: "false" }, timeout: 240_000 });
       const env2 = await exec(process.execPath, [entry, "update"], { cwd: overrideCase.dir, env: { ...overrideCase.env, npm_config_package_lock: "false" }, timeout: 240_000 });
       check("env npm_config_package_lock=false writes current package-lock.json and converges",
-        lockHasAllBuiltIns(lockPath, version)
+        lockHasAllBuiltIns(await lockPath(), version)
         && !/reinstalling every built-in|Reconciling built-in/.test(env2.stdout + env2.stderr),
         { env1: env1.stdout + env1.stderr, env2: env2.stdout + env2.stderr });
 
-      const prefixRc = join(extDir, ".npmrc");
+      const prefixRc = await extFile(".npmrc");
       writeFileSync(prefixRc, "package-lock=false\n");
       const prefixRcBytes = readFileSync(prefixRc);
-      rmSync(lockPath);
+      rmSync(await lockPath());
       const pfx1 = await exec(process.execPath, [entry, "update"], { cwd: overrideCase.dir, env: overrideCase.env, timeout: 240_000 });
       const pfx2 = await exec(process.execPath, [entry, "update"], { cwd: overrideCase.dir, env: overrideCase.env, timeout: 240_000 });
       check("extensions/.npmrc package-lock=false writes current package-lock.json, converges, and leaves prefix .npmrc byte-identical",
-        lockHasAllBuiltIns(lockPath, version)
+        lockHasAllBuiltIns(await lockPath(), version)
         && !/reinstalling every built-in|Reconciling built-in/.test(pfx2.stdout + pfx2.stderr)
-        && readFileSync(prefixRc).equals(prefixRcBytes),
+        && readFileSync(await extFile(".npmrc")).equals(prefixRcBytes),
         { pfx1: pfx1.stdout + pfx1.stderr, pfx2: pfx2.stdout + pfx2.stderr });
-      rmSync(prefixRc);
+      rmSync(await extFile(".npmrc"));
 
       const workProject = join(overrideCase.dir, "project-cwd");
       mkdirSync(workProject, { recursive: true });
       const projRc = join(workProject, ".npmrc");
       writeFileSync(projRc, "package-lock=false\n");
       const projRcBytes = readFileSync(projRc);
-      rmSync(lockPath);
+      rmSync(await lockPath());
       const prj1 = await exec(process.execPath, [entry, "update"], { cwd: workProject, env: overrideCase.env, timeout: 240_000 });
       const prj2 = await exec(process.execPath, [entry, "update"], { cwd: workProject, env: overrideCase.env, timeout: 240_000 });
       check("working-folder .npmrc: nothing in the working folder is read or written during update (holds on main too)",
-        lockHasAllBuiltIns(lockPath, version)
+        lockHasAllBuiltIns(await lockPath(), version)
         && !/reinstalling every built-in|Reconciling built-in/.test(prj2.stdout + prj2.stderr)
         && readFileSync(projRc).equals(projRcBytes)
         && readdirSync(workProject).join(",") === ".npmrc",
@@ -641,19 +656,22 @@ async function checkPackageLockCellsAndUpgrade(
       }
       const run1 = await runGlobalCli(staleCase.globalPrefix, ["update"], { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 });
       console.log("=== stale-prefix repair update 1 ===\n" + (run1.stdout + run1.stderr).trim());
-      const lockShaAfterRun1 = existsSync(staleLockPath) ? createHash("sha256").update(readFileSync(staleLockPath)).digest("hex") : "";
+      const currentLock = async () => join(await queryGlobalExtRoot(staleCase.globalPrefix, staleCase.dir, staleCase.env), "package-lock.json");
+      const repairedLock = await currentLock();
+      const hasBuiltIns = lockHasAllBuiltIns(repairedLock, version);
+      const repairedBytes = readFileSync(repairedLock);
       const run2 = await runGlobalCli(staleCase.globalPrefix, ["update"], { cwd: staleCase.dir, env: { ...staleCase.env, npm_config_registry: overlayUrl }, timeout: 240_000 });
       console.log("=== stale-prefix verify update 2 ===\n" + (run2.stdout + run2.stderr).trim());
-      const lockShaAfterRun2 = existsSync(staleLockPath) ? createHash("sha256").update(readFileSync(staleLockPath)).digest("hex") : "";
+      const verifiedBytes = readFileSync(await currentLock());
       check(`first update on stale ${version} prefix reinstalls built-ins once and writes package-lock.json`,
         /reinstalling every built-in: the prefix lock is unreadable/.test(run1.stdout + run1.stderr)
         && /connectors reconciled - refreshed /.test(run1.stdout + run1.stderr)
-        && lockHasAllBuiltIns(staleLockPath, version),
+        && hasBuiltIns,
         run1.stdout + run1.stderr);
       check("second update on repaired prefix changes nothing and keeps user .npmrc byte-identical",
         !/reinstalling every built-in|Reconciling built-in/.test(run2.stdout + run2.stderr)
         && /connectors reconciled - verified /.test(run2.stdout + run2.stderr)
-        && lockShaAfterRun2 === lockShaAfterRun1
+        && verifiedBytes.equals(repairedBytes)
         && readFileSync(staleCase.userNpmrc).equals(npmrcBefore),
         run2.stdout + run2.stderr);
     }
@@ -930,9 +948,12 @@ try {
 
   const installKey = createHash("sha256").update(packageBin).digest("hex");
   const selectionPath = join(cfg, "cotal", "installs", installKey, "sets", umbrellaVersion, "selection.json");
-  const connectorRoot = existsSync(selectionPath)
+  // Every connector write lands on a new copy and selects it, so a path into the connectors is read
+  // from the current selection each time it is used after a write.
+  const connectorRootNow = () => existsSync(selectionPath)
     ? (JSON.parse(readFileSync(selectionPath, "utf8")) as { root: string }).root : join(cfg, "cotal");
-  const extensionPrefix = join(connectorRoot, "extensions");
+  const prefixNow = () => join(connectorRootNow(), "extensions");
+  const extensionPrefix = prefixNow();
   const manifest = JSON.parse(readFileSync(join(extensionPrefix, "extensions.json"), "utf8")) as {
     extensions: { pkg: string; spec: string; source?: string }[];
   };
@@ -976,7 +997,7 @@ try {
   // Every connector bundles the docs data; the web dashboard does not.
   const connectors = Object.keys(seededPkgs).filter((name) => name !== "web");
   check("every connector, and only a connector, shipped its docs data in the shared copy", Object.keys(placements).sort().join(" ") === [...connectors].sort().join(" "), Object.keys(placements));
-  const installedAt = (name: string, rel: string) => join(extRoot, ...seededPkgs[name].split("/"), ...rel.split("/"));
+  const installedAt = (name: string, rel: string) => join(prefixNow(), "node_modules", ...seededPkgs[name].split("/"), ...rel.split("/"));
   const sharedCopy = (rel: string) => readFileSync(join(sharedDir, rel.slice(rel.lastIndexOf("/") + 1)));
   let restored = 0;
   for (const name of connectors) {
@@ -994,11 +1015,13 @@ try {
   const lock = JSON.parse(readFileSync(join(extensionPrefix, "package-lock.json"), "utf8")) as {
     packages: Record<string, { version?: string; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }>;
   };
+  const outside = Object.keys(lock.packages).filter(key => key.startsWith("../"));
+  check("the first seed records no packages outside the selected prefix", outside.length === 0, outside.slice(0, 3));
   const native = Object.entries(lock.packages).find(([key, entry]) =>
     key.includes("/@1jehuang/jcode-") && entry.optional && !platformExcludesHost(entry));
   if (!native) throw new Error("the SDK lock records no native package for this host");
-  const nativeManifest = join(extensionPrefix, native[0], "package.json");
-  check("first seed includes the host native dependency despite omit=optional", existsSync(nativeManifest));
+  const nativeManifest = () => join(prefixNow(), native[0], "package.json");
+  check("first seed includes the host native dependency despite omit=optional", existsSync(nativeManifest()));
   const updateEnv = seedEnv;
   mkdirSync(updateEnv.HOME, { recursive: true });
   const runUpdate = (env: NodeJS.ProcessEnv, ...args: string[]) => {
@@ -1019,9 +1042,8 @@ try {
   if (process.platform === "linux") {
     const selfUpdate = () => runUpdate({ ...updateEnv, PATH: `${join(home, "tools")}${delimiter}${updateEnv.PATH}` }, "--self");
     const coreLink = installedAt("web", "node_modules/@cotal-ai/core");
-    const dashboard = installedAt("web", "dist/index.js");
     const importDashboard = () => spawnSync(process.execPath, ["--input-type=module", "-e",
-      "await import(process.argv[1]);", dashboard], { cwd: prefix, env: updateEnv, encoding: "utf8" });
+      "await import(process.argv[1]);", installedAt("web", "dist/index.js")], { cwd: prefix, env: updateEnv, encoding: "utf8" });
     rmSync(coreLink);
     symlinkSync(join(base, "removed-generation", "core"), coreLink);
     const broken = importDashboard();
@@ -1034,20 +1056,21 @@ try {
   }
   // Real npm creates the reported existing installation while leaving its lock intact.
   const omitted = spawnSync("npm", ["install", "--omit=optional", "--legacy-peer-deps", "--install-links", "--no-audit", "--no-fund"], {
-    cwd: extensionPrefix, env: updateEnv, encoding: "utf8",
+    cwd: prefixNow(), env: updateEnv, encoding: "utf8",
   });
-  check("real npm with omit=optional creates the missing-native state", omitted.status === 0 && !existsSync(nativeManifest), omitted.stderr);
+  check("real npm with omit=optional creates the missing-native state", omitted.status === 0 && !existsSync(nativeManifest()), omitted.stderr);
   const optionalRepair = update();
-  check("plain update repairs an omitted host native dependency", existsSync(nativeManifest), optionalRepair);
+  check("plain update repairs an omitted host native dependency", existsSync(nativeManifest()), optionalRepair);
   const standaloneCopy = join(standaloneDir, "cotal.js");
   const editedCopy = "// operator-edited standalone extension\n";
   mkdirSync(standaloneDir, { recursive: true });
   writeFileSync(standaloneCopy, editedCopy, { flag: "wx" });
   const repeated = update();
   const advice = repeated.split("\n").filter(line => line.includes("standalone pi extension"));
-  check("update distinguishes the managed connector and explains how to update the standalone copy once",
-    advice.length === 1 && advice[0].includes("managed pi connector") && advice[0].includes("reinstall `@cotal-ai/pi`")
-    && advice[0].includes("`cotal --version`") && advice[0].includes("repeat the copy"), advice);
+  check("update distinguishes setup from a manual pi copy and links to the copy instructions once",
+    advice.length === 1 && advice[0].includes("managed pi connector") && advice[0].includes("installed by `cotal setup`")
+    && advice[0].includes("reinstall `@cotal-ai/pi`") && advice[0].includes("`cotal --version`") && advice[0].includes("repeat the copy")
+    && advice[0].includes("https://docs.cotal.ai/docs/connect-more-apps/#load-the-extension-into-your-own-host"), advice);
   check("update does not overwrite an edited standalone pi extension", readFileSync(standaloneCopy, "utf8") === editedCopy);
   check("repeat plain update does not reinstall any built-in", !/reinstalling every built-in|Reconciling built-in/.test(repeated), repeated);
   check("update leaves the operator's omit configuration unchanged", readFileSync(npmrc, "utf8") === "omit=optional\n");
@@ -1061,13 +1084,13 @@ try {
   );
   check("the reinstall restores the shared copy", readFileSync(installedAt("claude", tamperedRel)).equals(sharedCopy(tamperedRel)));
   if (cfg !== physicalConfig) {
-    const lockPath = join(extensionPrefix, "package-lock.json");
+    const lockPath = join(prefixNow(), "package-lock.json");
     const lock = JSON.parse(readFileSync(lockPath, "utf8"));
     const stale = `../.extensions.stage-removed/config/cotal/extensions/${native[0]}`;
     lock.packages[stale] = { version: native[1].version, extraneous: true };
     writeFileSync(lockPath, JSON.stringify(lock));
     const repaired = update();
-    const repairedLock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages: Record<string, { extraneous?: boolean }> };
+    const repairedLock = JSON.parse(readFileSync(join(prefixNow(), "package-lock.json"), "utf8")) as { packages: Record<string, { extraneous?: boolean }> };
     check("one update repairs a lock containing a removed stage", /reinstalling every built-in/.test(repaired) &&
       Object.entries(repairedLock.packages).every(([key, entry]) => !key.includes(".extensions.stage-") && !(key.startsWith("../") && entry.extraneous)), repaired);
     const sameVersionUpdate = () => runUpdate({ ...updateEnv, PATH: `${join(home, "tools")}${delimiter}${updateEnv.PATH}` }, "--self");
@@ -1082,12 +1105,12 @@ try {
     check("an update through the physical path keeps the installed built-ins", !/reinstalling every built-in|Reconciling built-in/.test(physicalUpdate), physicalUpdate);
   }
   if (process.platform === "linux") {
-    await checkLocalOperatorUpdate(invokedBin, prefix, seedEnv, umbrellaVersion, extensionPrefix);
+    await checkLocalOperatorUpdate(invokedBin, prefix, seedEnv, umbrellaVersion, prefixNow);
     checkNewPrefixRefresh(invokedBin, prefix, seedEnv, tarballs.map(file => join(tgz, file)));
-    checkLaterAutomaticWrites(invokedBin, prefix, seedEnv, connectorRoot, umbrellaVersion);
+    checkLaterAutomaticWrites(invokedBin, prefix, seedEnv, connectorRootNow, umbrellaVersion);
     await checkPackageLockCellsAndUpgrade(invokedBin, umbrellaVersion, seatClone, tgz);
   }
-  if (process.platform !== "win32") checkUnavailableOperator(invokedBin, prefix, seedEnv, extensionPrefix, firstParty, umbrellaVersion);
+  if (process.platform !== "win32") checkUnavailableOperator(invokedBin, prefix, seedEnv, prefixNow, firstParty, umbrellaVersion);
 } finally {
   rmSync(base, { recursive: true, force: true });
 }

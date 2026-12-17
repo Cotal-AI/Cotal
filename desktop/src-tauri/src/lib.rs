@@ -17,6 +17,8 @@ mod update_view;
 pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
+#[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
+mod update_run;
 pub mod app_activity;
 pub mod command_line;
 #[cfg(any(feature = "desktop", test))]
