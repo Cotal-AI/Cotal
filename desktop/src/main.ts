@@ -1299,7 +1299,12 @@ function standing(space: string) {
 }
 const canSelect = (space: string) => {
   const group = standing(space);
-  return group === "new" || group === "using" || group === "unknown" && !addingSpace;
+  if (group === "new" || group === "using") return true;
+  // Without a row, only a Manager that is starting or answering for this space is a reason to keep it selected, so its reason shows.
+  // A Manager list that is missing, or one that withdraws or cleans up the space, is not.
+  const managers = serviceStatus?.managers;
+  return group === "unknown" && !addingSpace && Array.isArray(managers)
+    && !managers.some(host => host?.space === space && (host.hostingIntent === false || host.registrationCleanup));
 };
 const picker = spacePicker(el<HTMLSelectElement>("space"), () => computerAccount, space => {
   if (!ready || serviceStatus?.state !== "ready" || !serviceStatus.version || serviceStatus.account && !computerAccount) return;
