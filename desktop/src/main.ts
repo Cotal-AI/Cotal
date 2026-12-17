@@ -1114,6 +1114,7 @@ function showStage(next: Stage, focus = false): void {
   else if (connection?.space === selectedSpace() && connection.state !== "ready" && connection.state !== "disconnected") { const view = connection.state === "launch-ready" ? surface : connectionView(connection.state); title = view.title; description = view.description; }
   else { title = "Ready to connect"; description = "You are signed in. Choose Connect when you are ready."; }
   const updating = updateProgress();
+  const activation = problem && ["DISK_FULL", "ANOTHER_INSTALLATION", "SETUP_INTERRUPTED"].includes(problem) ? undefined : activationLine();
   if (updating && !updating.failed) updateWaitStarted = updating.startedAt ?? updateWaitStarted ?? Date.now();
   else updateWaitStarted = undefined;
   // The Agent apps card only fills an empty card on a settled, ready Home; it never feeds the surface word (cardNeedsYou).
@@ -1127,6 +1128,7 @@ function showStage(next: Stage, focus = false): void {
     action: resultCard === "bound" ? "result" : "none", label: resultChecking ? "Checking the update result…" : "Check again", busy: resultChecking,
   };
   const fixCard = resultView ?? (updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
+    : activation ? undefined
     : issue === "RETRY" ? refusalView(issue, applications)
     : silenceCard ? surface.cause === "service-silent" ? { title: surface.title, description: surface.description, action: "repair", label: "Repair" } : undefined
     : surface.cause === "start-stuck" && !problem ? { title: surface.title, description: surface.description, action: "repair", label: "Repair" }
