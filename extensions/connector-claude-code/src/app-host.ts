@@ -281,8 +281,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     // Fill only omitted choices from this session's matching watch; the full comparison below still applies.
     if (approvalId !== undefined && watched) {
       space ??= watched.space;
-      selection ??= watched.selection;
-      suggest = watched.suggest === true;
+      selection ??= watched.selection; suggest = watched.suggest === true;
     }
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
     if (prior && !prior[1].stopped) throw new Error("this native conversation already has a connection; disconnect it before connecting again");
