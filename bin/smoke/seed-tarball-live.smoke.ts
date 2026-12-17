@@ -246,7 +246,6 @@ function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.Proces
   const stamp = readFileSync(stampPath(), "utf8");
   const installed = () => join(extensionsNow(), "node_modules");
   const inodes = () => builtIns.map((name) => lstatSync(join(installed(), name)).ino).join(",");
-  const before = inodes();
   rmSync(join(installed(), pkg), { recursive: true });
   const offline = { npm_config_offline: "true", npm_config_cache: mkdtempSync(join(env.HOME!, "empty-npm-cache-")) };
   const shim = mkdtempSync(join(env.HOME!, "offline-remove-npm-"));
@@ -283,12 +282,15 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
     ordinary.status === 0 && ordinary.stdout.includes("prepared operator-offline") && !ordinary.stdout.includes(warning) &&
     warnings.length === 1 && warnings[0] === warning && !deferred,
     `exit=${ordinary.status}, deferred=${deferred}\nstdout:\n${ordinary.stdout}\nstderr:\n${ordinary.stderr}`);
+  // The successful ordinary command can switch copies. Compare the failed update with its own input.
+  const selected = extensionsNow();
+  const before = snapshot();
   const update = run(["update"], offline);
   check("offline update names the absent operator and fails without a seed cursor or success report",
     update.status === 1 && update.stderr.includes(`: ${pkg}:`) && update.stderr.includes("ENOTCACHED") &&
     !/(connectors reconciled|✓.*current generation)/.test(update.stdout) && !existsSync(cursorPath()), update.stdout + update.stderr);
   check("the failed operator-only update leaves all seven packed built-ins and the stamp in place",
-    builtIns.length === 7 && inodes() === before && readFileSync(stampPath(), "utf8") === stamp &&
+    builtIns.length === 7 && extensionsNow() === selected && snapshot() === before && readFileSync(stampPath(), "utf8") === stamp &&
     !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
 
   const lock = JSON.parse(readFileSync(join(extensionsNow(), "package-lock.json"), "utf8"));
@@ -298,15 +300,23 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, pro
   const plain = refuseWithoutChanges();
   check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
     plain.passed && !existsSync(cursorPath()), plain.out);
+  const beforeMixed = snapshot();
   const mixed = run(["update"], offline);
-  const savedCursor = existsSync(cursorPath()) ? readFileSync(cursorPath(), "utf8") : "";
+  check("a failed built-in and operator repair leaves the selected copy unchanged with no new cursor",
+    mixed.status === 1 && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
+    mixed.stderr.includes("ENOTCACHED") && extensionsNow() === selected && snapshot() === beforeMixed &&
+    !existsSync(join(selected, sdk)) && !existsSync(cursorPath()) && readFileSync(stampPath(), "utf8") === stamp,
+    mixed.stdout + mixed.stderr);
+
+  // A failure already recorded in the selected copy must survive both refusal and removal.
+  const savedCursor = JSON.stringify({ nonce: "deadbeef", package: "claude", phase: "add", failed: "prior seed failure" });
+  writeFileSync(cursorPath(), savedCursor, { flag: "wx" });
   const blocked = run(["space", "create", "mixed-failure", "--root", root], offline);
   const mixedRemove = refuseWithoutChanges();
-  check("a missing packed built-in dependency retains the failed cursor through the empty-cache refusal",
-    mixed.status === 1 && /"failed"/.test(savedCursor) && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
-    blocked.status !== 0 && /previous connector seed failed/.test(blocked.stderr) &&
+  check("a pre-existing failed cursor blocks ordinary commands and survives the empty-cache refusal",
+    blocked.status !== 0 && /previous connector seed failed/.test(blocked.stderr) && blocked.stderr.includes("prior seed failure") &&
     mixedRemove.passed && readFileSync(cursorPath(), "utf8") === savedCursor,
-    mixed.stderr + blocked.stderr + mixedRemove.out);
+    blocked.stderr + mixedRemove.out);
 
   const remove = run(["ext", "remove", pkg], { npm_config_offline: "true" });
   check("the packed CLI can remove the optional entry when the remaining dependencies are cached",

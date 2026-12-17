@@ -586,8 +586,12 @@ built-ins and the optional extensions together, into one stage, and promotes tha
 A missing first-party operator package does not void the proof of a built-in that is already
 identical. The check still includes hoisted dependencies. If only the operator reinstall fails,
 `cotal update` names the package, exits non-zero and leaves no seed cursor. If the same update
-also needed to reinstall a built-in, the failed cursor stays. For automatic operator reconciliation,
-npm uses its configured request timeout (five minutes per request by default) and fetch retries. If
+also needs to reinstall a built-in, an in-place failure leaves its cursor. When the CLI works on
+[a separate copy](cli-installation.mdx), a failed update leaves the selected copy and any existing
+cursor unchanged.
+
+For automatic operator reconciliation, npm uses its configured request timeout (five minutes per
+request by default) and fetch retries. If
 the stopped installer reports no route, a DNS failure, a refused connection or an offline cache miss,
 the CLI warns and runs the command without advancing the seed stamp. It defers another automatic
 attempt for 60 seconds using the `seed/operator-fetch.retry` file. Each command that defers an attempt
