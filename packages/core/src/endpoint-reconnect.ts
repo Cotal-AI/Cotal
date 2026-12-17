@@ -15,6 +15,7 @@ import { fenceReplyTransport, pendingEndpointReplies } from "./endpoint-reply-wa
  *  at call time, so a member a caller replaced on the endpoint is the one that runs. A peer part is read
  *  from the parts record at call time. */
 export interface EndpointReconnectDeps {
+  rotateUserInbox: () => void;
   emit: (event: string, ...args: unknown[]) => boolean;
 }
 
@@ -127,6 +128,9 @@ export class EndpointReconnect {
       // handshake after it: a terminal credential may already have expired in that window.
       // Keep old-epoch and late-epoch close failures outside this dial-only catch.
       if (this.lifecycle.stopped) return;
+      // A new broker connection has its own history reader grants. Reusing the inbox and
+      // bearer expiry would ask for the old listing generation under a different ceiling (§13.15).
+      this.deps.rotateUserInbox();
       try {
         await this.parts.connection.connectAndBind();
       } catch (error) {

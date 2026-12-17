@@ -81,7 +81,7 @@ import { EndpointBootMemberships } from "./endpoint-boot-memberships.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { isRecord } from "./endpoint-inbound.js";
 import { isCasLoss } from "./endpoint-records.js";
-import type { EndpointIdentity } from "./endpoint-identity.js";
+import { endpointUserInboxId, type EndpointIdentity } from "./endpoint-identity.js";
 import { processRuntime } from "./process-runtime.js";
 import { newConnectionState, type ConnectionState } from "./endpoint-connection-state.js";
 import { newLifecycleState, type LifecycleState } from "./endpoint-lifecycle-state.js";
@@ -366,6 +366,10 @@ export class CotalEndpoint extends EventEmitter {
   /** The rebuild and retry pacing of this endpoint. Every dependency is read when it is used, so a field
    *  assigned after construction is seen. */
   private readonly reconnection = new EndpointReconnect(this.conn, this.lifecycle, {
+    rotateUserInbox: () => {
+      const id = this.identity;
+      if (id.userMode) id.connId = endpointUserInboxId(id.owner, id.actor, id.omitFromLiveMembership);
+    },
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 

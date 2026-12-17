@@ -1,4 +1,4 @@
-// The identity and configuration a CotalEndpoint fixes at construction, held by one object that the
+// The identity and configuration a CotalEndpoint owns, held by one object that the
 // endpoint's internal parts read by reference. Not re-exported by the index.
 import type { DmOnlyOptions } from "./endpoint-options.js";
 import type { AgentCard } from "./types.js";
@@ -23,9 +23,8 @@ export function isBoundObserverInbox(name: string | undefined, principal: string
   return name?.startsWith(prefix) === true && /^[a-z0-9]{25}$/.test(name.slice(prefix.length));
 }
 
-/** Written only by the `CotalEndpoint` constructor; every part takes it as `Readonly`. A part must not
- *  read it in its own constructor, because the endpoint's constructor fills it after the parts are
- *  constructed. */
+/** `CotalEndpoint` fills this after constructing its parts and rotates the user inbox on rebuild.
+ *  Each part takes it as `Readonly` and reads it only after construction. */
 export interface EndpointIdentity {
   /** The card the endpoint presents; its `meta` and `name` are updated in place. */
   card: AgentCard;
