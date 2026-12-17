@@ -3,6 +3,7 @@ use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_rea
 pub use crate::linux_update_decide::{apply_request, check_result, check_skips};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
+use crate::linux_update_record::UnitAnswer;
 use std::{fs, os::unix::fs::MetadataExt, path::Path, process::{Command, Stdio}};
 
 const STATE: &str = "/var/lib/cotal-package-update";
@@ -26,7 +27,7 @@ pub fn snapshot(current: &str) -> Result<UpdateView, String> {
         view.reason = Some(reason.into());
         return Ok(view);
     }
-    Ok(read_view(Path::new(STATE), current, packaged, job_running))
+    Ok(read_view(Path::new(STATE), current, packaged, job_running, unit_answer))
 }
 
 pub fn receipt_revision() -> ReceiptRevision {
@@ -34,6 +35,22 @@ pub fn receipt_revision() -> ReceiptRevision {
     Some((metadata.dev(), metadata.ino(), metadata.modified().ok()?))
 }
 
+/// One unit's `ActiveState` and `InvocationID`, read together and bounded to two seconds. A failed or timed-out read, or an answer
+/// without both properties, is `Failed`.
+fn unit_answer(unit: &str) -> UnitAnswer {
+    let out = Command::new("/usr/bin/timeout").args(["2", "/usr/bin/systemctl", "--system", "--no-pager", "show",
+        "--property=ActiveState", "--property=InvocationID", unit]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let Ok(out) = out else { return UnitAnswer::Failed };
+    if !out.status.success() { return UnitAnswer::Failed; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = |key: &str| text.lines().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')).map(str::to_owned));
+    match (value("ActiveState"), value("InvocationID")) {
+        (Some(active_state), Some(invocation_id)) if !active_state.is_empty() => UnitAnswer::Read { active_state, invocation_id },
+        _ => UnitAnswer::Failed,
+    }
+}
+
+/// The legacy receipt's running test, for a receipt left at installing by a worker that keeps no run record.
 fn job_running() -> bool {
     Command::new("/usr/bin/systemctl").args(["--system", "--no-pager", "show", "--property=ActiveState", "--value",
         "cotal-package-update@scheduled.service", "cotal-package-update@install.service"])

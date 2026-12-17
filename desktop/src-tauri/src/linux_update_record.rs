@@ -112,6 +112,41 @@ impl Run {
     pub(crate) fn installed(&self) -> bool {
         self.outcome.as_deref() == Some("installed") && self.installed_before.is_some() && self.installed_after.is_some()
     }
+
+    /// A run that has not ended, read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only
+    /// `activating` with this run's invocation id is in progress; a failed read is unknown; any other answer is dead, read by how
+    /// far the run got.
+    pub(crate) fn reconcile(&self, query: impl FnOnce(&str) -> UnitAnswer) -> Reconciled {
+        let answer = query(&format!("cotal-package-update@{}.service", self.mode));
+        match answer {
+            UnitAnswer::Failed => Reconciled::Unknown,
+            UnitAnswer::Read { active_state, invocation_id } if active_state == "activating" && invocation_id == self.run => Reconciled::InProgress,
+            UnitAnswer::Read { .. } if self.state == "waiting" => Reconciled::DidNotRun,
+            UnitAnswer::Read { .. } if self.stage == "install" => Reconciled::Unconfirmed,
+            UnitAnswer::Read { .. } => Reconciled::StoppedBeforeInstall,
+        }
+    }
+}
+
+/// What systemd answered for one unit's `ActiveState` and `InvocationID`, read together, or that the read failed or timed out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnitAnswer { Read { active_state: String, invocation_id: String }, Failed }
+
+/// A run that has not ended, reconciled against its unit (v8 §9, the shared `reconcile` cases).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reconciled { InProgress, Unconfirmed, StoppedBeforeInstall, DidNotRun, Unknown }
+
+impl Reconciled {
+    /// The shared cases' word for this reading.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Reconciled::InProgress => "in-progress",
+            Reconciled::Unconfirmed => "unconfirmed",
+            Reconciled::StoppedBeforeInstall => "stopped-before-install",
+            Reconciled::DidNotRun => "did-not-run",
+            Reconciled::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -199,7 +234,7 @@ pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, Refusal> {
 mod tests {
     //! The shared contract, run through the reader the window uses. Every `parse` case of the fixture the CLI also grades is
     //! written as a run file and read by `read_run`, and its reading is compared with the case's expected one.
-    use super::{read_run, Refusal};
+    use super::{read_run, Refusal, UnitAnswer};
     use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
     const RESULT_CASES: &str = include_str!("../installers/linux-update/test/result-cases.json");
@@ -244,5 +279,44 @@ mod tests {
         println!("linux_update_record contract: ran {ran} of {expected_count} parse cases, {} disagree", wrong.len());
         assert_eq!(ran, expected_count, "every parse case of the fixture is run");
         assert!(wrong.is_empty(), "{} of {ran} parse cases read otherwise:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The fixture's answer for a unit: a failed read, or the two properties read together.
+    fn answer(unit: &serde_json::Value) -> UnitAnswer {
+        if unit["readFailed"] == true { return UnitAnswer::Failed; }
+        UnitAnswer::Read {
+            active_state: unit["activeState"].as_str().expect("an activeState").to_owned(),
+            invocation_id: unit["invocationId"].as_str().expect("an invocationId").to_owned(),
+        }
+    }
+
+    /// Every `reconcile` case of the shared contract: the file is written and read by `read_run`, then reconciled. The unit
+    /// asked about must be the file's own mode's, asked once, and the reading must be the case's.
+    #[test]
+    fn every_reconcile_case_of_the_shared_contract_queries_its_own_unit_and_reads_as_expected() {
+        let doc: serde_json::Value = serde_json::from_str(RESULT_CASES).expect("result-cases.json parses");
+        let cases: Vec<&serde_json::Value> = doc["cases"].as_array().expect("cases").iter().filter(|case| case["kind"] == "reconcile").collect();
+        let expected_count = cases.len();
+        let mut ran = 0;
+        let mut wrong = Vec::new();
+        for case in &cases {
+            let name = case["name"].as_str().expect("a case name");
+            let file = &case["input"]["file"];
+            let id = file["run"].as_str().expect("a run id");
+            let mode = file["mode"].as_str().expect("a mode");
+            let state = state();
+            fs::write(state.0.join("runs").join(format!("{id}.json")), serde_json::to_vec(file).unwrap()).unwrap();
+            let run = read_run(&state.0, id).unwrap_or_else(|refusal| panic!("{name}: the case's file reads as {refusal:?}"));
+            let mut queried = Vec::new();
+            let reading = run.reconcile(|unit| { queried.push(unit.to_owned()); answer(&case["input"]["unit"]) });
+            ran += 1;
+            let own = format!("cotal-package-update@{mode}.service");
+            if queried != [own.clone()] { wrong.push(format!("{name}: queried {queried:?}, expected only {own}")); }
+            let expect = case["expect"]["reading"].as_str().expect("an expected reading");
+            if reading.word() != expect { wrong.push(format!("{name}: expected {expect}, read {}", reading.word())); }
+        }
+        println!("linux_update_record reconcile: ran {ran} of {expected_count} reconcile cases, {} disagree", wrong.len());
+        assert_eq!(ran, expected_count, "every reconcile case of the fixture is run");
+        assert!(wrong.is_empty(), "{} reconcile disagreements:\n{}", wrong.len(), wrong.join("\n"));
     }
 }

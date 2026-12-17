@@ -1,7 +1,7 @@
 //! The Linux package updater's reads of its state folder, given the folder. linux_update.rs admits the app and passes
 //! its fixed folder; nothing here chooses a path.
 use crate::linux_update_decide::{decide, policy_word, Policy, StatRead};
-use crate::linux_update_record::{read_pointer, read_run, read_runs, Pointer, Run};
+use crate::linux_update_record::{read_pointer, read_run, read_runs, Pointer, Reconciled, Run, UnitAnswer};
 use crate::update_receipt::{self, Receipt};
 use crate::update_view::UpdateView;
 use std::{fs, io::ErrorKind, path::Path};
@@ -22,8 +22,10 @@ pub(crate) fn read_policy(state: &Path) -> Policy {
     policy_word(stat(state, true), stat(&state.join("automatic-off"), false))
 }
 
-/// The view of an admitted, supported install. `admitted` is asked again just before the result is read.
-pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> bool, job_running: impl FnOnce() -> bool) -> UpdateView {
+/// The view of an admitted, supported install. `admitted` is asked again just before the result is read. A run that has not
+/// ended is reconciled through `unit`, asked once about that run's own mode's unit; `job_running` serves the legacy receipt only.
+pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> bool, job_running: impl FnOnce() -> bool,
+    unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     let mut view = UpdateView::disabled();
     view.reason = None;
     view.phase = "idle";
@@ -31,7 +33,7 @@ pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> 
     if !admitted() { return view; }
     if has_record(state) {
         let policy = view.policy;
-        let mut view = record_view(state, current, job_running);
+        let mut view = record_view(state, current, unit);
         view.policy = policy;
         return view;
     }
@@ -99,7 +101,7 @@ fn phase_view(phase: &'static str, version: Option<String>, reason: Option<&str>
 /// The view from the run record. The last proven install must read; an install the last-install pointer names that is not
 /// the proven one is unconfirmed, whatever ran after it; otherwise the single newest run says what was last seen. Nothing
 /// unknown reads as installed, ready, current or available, and the legacy files are not read.
-fn record_view(state: &Path, current: &str, job_running: impl FnOnce() -> bool) -> UpdateView {
+fn record_view(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     let Ok(proven) = last_installed(state) else { return unreadable() };
     let pending = match read_pointer(&state.join("last-install.json")) {
         Pointer::Absent => None,
@@ -110,14 +112,24 @@ fn record_view(state: &Path, current: &str, job_running: impl FnOnce() -> bool) 
     let Ok(runs) = read_runs(state) else { return unreadable() };
     let Ok(latest) = latest(&runs) else { return unreadable() };
     if let Some(run) = pending {
-        let in_progress = latest.is_some_and(|latest| latest.run == run && latest.ended.is_none());
-        return if in_progress && job_running() { phase_view("installing", latest.and_then(|run| run.candidate.clone()), None) }
-            else { phase_view("unconfirmed", None, None) };
+        return match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
+            Some(latest) => unended_view(latest, unit),
+            None => phase_view("unconfirmed", None, None),
+        };
     }
     let Some(latest) = latest else { return phase_view("idle", None, None) };
-    let mut view = latest_view(latest, current, job_running);
+    let mut view = latest_view(latest, current, unit);
     view.checked_at = latest.ended;
     view
+}
+
+/// A run that has not ended, reconciled against its own mode's unit. The display keeps its two words: in progress is installing,
+/// and every other reading, unknown included, is unconfirmed.
+fn unended_view(run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
+    match run.reconcile(unit) {
+        Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
+        _ => phase_view("unconfirmed", None, None),
+    }
 }
 
 /// The newest run by start. Two runs that share the newest start cannot be ordered, so the newest is unknown (Err).
@@ -128,12 +140,10 @@ fn latest(runs: &[Run]) -> Result<Option<&Run>, ()> {
 }
 
 /// What the newest run means for a window running `current`, by the same decision the legacy result used.
-fn latest_view(run: &Run, current: &str, job_running: impl FnOnce() -> bool) -> UpdateView {
+fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     let as_receipt = |phase: &str, target: Option<&String>, reason: Option<&str>| target.map(|target| Receipt {
         phase: phase.into(), target: target.clone(), reason: reason.map(Into::into), ..proven(run) });
-    if run.outcome.is_none() {
-        return if job_running() { phase_view("installing", run.candidate.clone(), None) } else { phase_view("unconfirmed", None, None) };
-    }
+    if run.outcome.is_none() { return unended_view(run, unit); }
     let receipt = match (run.outcome.as_deref(), run.code.as_deref()) {
         (Some("none"), _) => as_receipt("installed", run.installed_before.as_ref(), None),
         (Some("installed"), _) => as_receipt("installed", run.installed_after.as_ref(), None),
@@ -150,6 +160,7 @@ mod tests {
     //! Each test seeds one fresh state folder and reads it with both readers. A misleading but valid legacy result is
     //! seeded where it could stand in for the run, so a reader that falls back to it is seen.
     use super::{read_applied, read_policy, read_view};
+    use crate::linux_update_record::UnitAnswer;
     use crate::linux_update_decide::apply_request;
     use crate::update_receipt::Receipt;
     use crate::update_view::UpdateView;
@@ -232,7 +243,7 @@ mod tests {
     /// Both readers over one folder. The folder is the same after reading: no reader writes, repairs or removes.
     fn read(state: &State) -> (UpdateView, Result<Option<Receipt>, String>) {
         let before = files(&state.0);
-        let view = read_view(&state.0, WINDOW, || true, || false);
+        let view = read_view(&state.0, WINDOW, || true, || false, |_| UnitAnswer::Failed);
         let applied = read_applied(&state.0);
         assert_eq!(files(&state.0), before, "the readers changed the state folder");
         (view, applied)

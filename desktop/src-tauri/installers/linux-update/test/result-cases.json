@@ -791,6 +791,66 @@
    }
   },
   {
+   "name": "reconcile: active with the same id, at install",
+   "kind": "reconcile",
+   "input": {
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "running",
+     "stage": "install",
+     "outcome": null,
+     "code": null,
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": null
+    },
+    "unit": {
+     "activeState": "active",
+     "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   },
+   "expect": {
+    "reading": "unconfirmed"
+   }
+  },
+  {
+   "name": "reconcile: admin-install activating with the same id",
+   "kind": "reconcile",
+   "input": {
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "admin-install",
+     "started": 1000,
+     "state": "running",
+     "stage": "install",
+     "outcome": null,
+     "code": null,
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": null
+    },
+    "unit": {
+     "activeState": "activating",
+     "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   },
+   "expect": {
+    "reading": "in-progress"
+   }
+  },
+  {
    "name": "attribution A: one new ended file of its mode",
    "kind": "attribution",
    "input": {
