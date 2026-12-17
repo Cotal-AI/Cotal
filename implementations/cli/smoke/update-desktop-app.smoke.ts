@@ -20,12 +20,28 @@ const file = path.join(dir, "desktop-update-run.json");
 const run = { schema: 1, id: "run-" + process.pid, pid: process.pid, start: "tok", phase: "starting" };
 const staged = file + "." + process.pid;
 fs.writeFileSync(staged, JSON.stringify(run));
-try { fs.linkSync(staged, file); } catch (error) { if (error.code === "EEXIST") process.exit(0); throw error; } finally { fs.unlinkSync(staged); }
+const terminal = ["installed", "current", "failed", "handed-off"];
+const claim = () => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { fs.linkSync(staged, file); return true; }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (!terminal.includes(JSON.parse(fs.readFileSync(file, "utf8")).phase)) return false;
+      fs.renameSync(file, path.join(dir, "desktop-update-run.previous"));
+    }
+  }
+  return false;
+};
+const owned = claim();
+fs.unlinkSync(staged);
+if (!owned) process.exit(0);
 const set = (phase, more) => { Object.assign(run, { phase }, more); fs.writeFileSync(staged, JSON.stringify(run)); fs.renameSync(staged, file); };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 (async () => {
   fs.appendFileSync(log, "owner\\n");
-  await sleep(150); set("downloading", { target: "9.9.9" }); await sleep(150);
+  await sleep(150); set("downloading", { target: "9.9.9" });
+  while (env.FAKE_APP_HOLD && !fs.existsSync(env.FAKE_APP_HOLD)) await sleep(20);
+  await sleep(150);
   if (mode === "dies") process.exit(1);
   if (mode === "blocked") return set("failed", { reason: "1 agent is running from this installation.", code: 20 });
   if (mode === "handoff") { set("handed-off"); await sleep(600); return; }
@@ -48,20 +64,22 @@ function tree(name: string, platform: "darwin" | "win32") {
   return { entry: join(runtime, "entry.mjs"), config: join(base, "config"), log: join(base, "app.log"), result: join(base, "setup-result.json") };
 }
 
-type Cell = ReturnType<typeof tree> & { platform: string; mode?: string; service?: string };
+type Cell = ReturnType<typeof tree> & { platform: string; mode?: string; service?: string; hold?: string };
 function command(cell: Cell) {
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", DO_NOT_TRACK: "1",
-    FAKE_PLATFORM: cell.platform, FAKE_APP_CONFIG: cell.config, FAKE_APP_LOG: cell.log, FAKE_SETUP_RESULT: cell.result, FAKE_APP_MODE: cell.mode ?? "installed", FAKE_SERVICE: cell.service ?? "9.9.9" };
+    FAKE_PLATFORM: cell.platform, FAKE_APP_CONFIG: cell.config, FAKE_APP_LOG: cell.log, FAKE_SETUP_RESULT: cell.result, FAKE_APP_MODE: cell.mode ?? "installed", FAKE_SERVICE: cell.service ?? "9.9.9",
+    ...(cell.hold ? { FAKE_APP_HOLD: cell.hold } : {}) };
   return { args: [...process.execArgv, cell.entry, "update", "--self"], env };
 }
 const run = (cell: Cell) => { const { args, env } = command(cell); return spawnSync(process.execPath, args, { env, encoding: "utf8", timeout: 30_000 }); };
-const runAsync = (cell: Cell) => new Promise<{ status: number | null; stdout: string; stderr: string }>(resolve => {
+const start = (cell: Cell) => {
   const { args, env } = command(cell);
   const child = spawn(process.execPath, args, { env });
   let stdout = "", stderr = "";
   child.stdout.on("data", d => stdout += d); child.stderr.on("data", d => stderr += d);
-  child.on("close", status => resolve({ status, stdout, stderr }));
-});
+  const done = new Promise<{ status: number | null; stdout: string; stderr: string }>(resolve => child.on("close", status => resolve({ status, stdout, stderr })));
+  return { done, shows: () => flat(stdout) };
+};
 const log = (cell: Cell) => existsSync(cell.log) ? readFileSync(cell.log, "utf8").split("\n").filter(Boolean) : [];
 const record = (cell: Cell, value: object) => {
   mkdirSync(cell.config, { recursive: true });
@@ -72,6 +90,12 @@ const record = (cell: Cell, value: object) => {
 const flat = (text: string) => text.replace(/\s+/g, " ");
 const ended = () => spawnSync(process.execPath, ["-e", ""]).pid!;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+/** Waits until a running command has printed a line, which proves what record it has read. */
+async function until(shows: () => string, pattern: RegExp): Promise<void> {
+  for (const deadline = Date.now() + 20_000; !pattern.test(shows()); await sleep(20)) {
+    if (Date.now() > deadline) throw new Error(`the command never printed ${pattern}`);
+  }
+}
 
 try {
   // The app updates itself and this command prints the result once the background service answers on the new version.
@@ -90,21 +114,32 @@ try {
   assert.doesNotMatch(flat(late.stdout), /Updated Cotal/);
 
   // Two callers at once run one update and both report it.
-  const pair: Cell = { ...tree("pair", "darwin"), platform: "darwin" };
-  const both = await Promise.all([runAsync(pair), runAsync(pair)]);
+  const pair: Cell = { ...tree("pair", "darwin"), platform: "darwin", hold: join(root, "pair-release") };
+  const callers = [start(pair), start(pair)];
+  await Promise.all(callers.map(one => until(one.shows, /Downloading Cotal 9\.9\.9/)));
+  writeFileSync(pair.hold!, "");
+  const both = await Promise.all(callers.map(one => one.done));
   for (const one of both) { assert.equal(one.status, 0, one.stderr); assert.match(flat(one.stdout), /Updated Cotal to 9\.9\.9/); }
   assert.equal(log(pair).filter(line => line === "owner").length, 1, "one update ran");
 
   // A caller that finds a live update starts nothing and waits for it.
   const joined: Cell = { ...tree("joined", "darwin"), platform: "darwin" };
   record(joined, { pid: process.pid, phase: "downloading", target: "9.9.9" });
-  const waiting = runAsync(joined);
-  await sleep(400);
+  const waiting = start(joined);
+  await until(waiting.shows, /Downloading Cotal 9\.9\.9/);
   record(joined, { pid: process.pid, phase: "installed", target: "9.9.9" });
-  const result = await waiting;
+  const result = await waiting.done;
   assert.equal(result.status, 0, result.stderr);
   assert.match(flat(result.stdout), /Updated Cotal to 9\.9\.9/);
   assert.deepEqual(log(joined), [], "the app was not started again");
+
+  // A finished record does not block the next update: the app sets it aside and runs a new one.
+  const afterDone: Cell = { ...tree("finished", "darwin"), platform: "darwin" };
+  record(afterDone, { pid: ended(), phase: "installed", target: "9.9.8" });
+  const second = run(afterDone);
+  assert.equal(second.status, 0, second.stderr);
+  assert.match(flat(second.stdout), /Updated Cotal to 9\.9\.9/);
+  assert.deepEqual(log(afterDone), ["launch --update", "owner"], "an update ran over the finished record");
 
   // An owner that vanished before a terminal phase is an unconfirmed outcome, never success.
   const dies: Cell = { ...tree("dies", "darwin"), platform: "darwin", mode: "dies" };
