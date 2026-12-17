@@ -1,0 +1,423 @@
+//! The Linux package updater's reads of its state folder, given the folder. linux_update.rs admits the app and passes
+//! its fixed folder; nothing here chooses a path.
+use crate::linux_update_decide::{decide, policy_word, Policy, StatRead};
+use crate::update_receipt::{self, Receipt};
+use crate::update_view::UpdateView;
+use std::{fs, io::ErrorKind, path::Path};
+
+fn stat(path: &Path, want_dir: bool) -> StatRead {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !want_dir || meta.is_dir() => StatRead::Present,
+        Ok(_) => StatRead::NotDirectory,
+        Err(error) if error.kind() == ErrorKind::NotFound => StatRead::Missing,
+        Err(_) => StatRead::Error,
+    }
+}
+
+/// The automatic-install policy, from the root-owned marker only, read as the worker's own gate reads it.
+pub(crate) fn read_policy(state: &Path) -> Policy {
+    policy_word(stat(state, true), stat(&state.join("automatic-off"), false))
+}
+
+/// The view of an admitted, supported install. `admitted` is asked again just before the result is read.
+pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> bool, job_running: impl FnOnce() -> bool) -> UpdateView {
+    let mut view = UpdateView::disabled();
+    view.reason = None;
+    view.phase = "idle";
+    view.policy = Some(read_policy(state).word());
+    let read = if admitted() { update_receipt::read(state.join("receipt.json").as_path()) } else { Ok(None) };
+    let receipt = match read {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => return view,
+        Err(_) => {
+            view.phase = "failed";
+            view.reason = Some("Cotal couldn't read the automatic update result.".into());
+            return view;
+        }
+    };
+    let checked_at = fs::metadata(state.join("receipt.json")).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+    let mut view = decide(current, receipt, job_running);
+    view.checked_at = checked_at;
+    view
+}
+
+/// The last applied result in the folder.
+pub(crate) fn read_applied(state: &Path) -> Result<Option<Receipt>, String> {
+    update_receipt::read(state.join("applied.json").as_path())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Each test seeds one fresh state folder and reads it with both readers. A misleading but valid legacy result is
+    //! seeded where it could stand in for the run, so a reader that falls back to it is seen.
+    use super::{read_applied, read_policy, read_view};
+    use crate::linux_update_decide::apply_request;
+    use crate::update_receipt::Receipt;
+    use crate::update_view::UpdateView;
+    use std::{collections::BTreeMap, fs, io::ErrorKind, path::{Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering}};
+
+    const WINDOW: &str = "0.206.0";
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccc";
+    const R: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    /// A folder this test created. Only that folder is ever removed; an existing path is never touched.
+    struct State(PathBuf);
+    impl Drop for State {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn state() -> State {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let dir = std::env::temp_dir().join(format!("cotal-linux-read-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    let state = State(dir);
+                    fs::create_dir(state.0.join("runs")).unwrap();
+                    return state;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create a test state folder: {error}"),
+            }
+        }
+    }
+
+    fn put(state: &State, name: &str, text: &str) { fs::write(state.0.join(name), text).unwrap(); }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(id: &str, mode: &str, started: u64, stage: &str, outcome: &str, code: Option<&str>, changed: &str, before: &str, candidate: &str, after: Option<&str>) -> String {
+        let text = |value: Option<&str>| value.map_or("null".to_owned(), |v| format!("\"{v}\""));
+        format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\"mode\":\"{mode}\",\"started\":{started},\
+\"state\":\"ended\",\"stage\":\"{stage}\",\"outcome\":\"{outcome}\",\"code\":{},\"changed\":\"{changed}\",\"installedBefore\":\"{before}\",\
+\"candidate\":\"{candidate}\",\"installedAfter\":{},\"resolvedBy\":null,\"ended\":{}}}", text(code), text(after), started + 1)
+    }
+
+    fn installed_run(id: &str, started: u64, before: &str, after: &str) -> String {
+        run(id, "scheduled", started, "install", "installed", None, "yes", before, after, Some(after))
+    }
+
+    fn newer_check(id: &str, started: u64, installed: &str, candidate: &str) -> String {
+        run(id, "check", started, "check", "newer-available", None, "no", installed, candidate, None)
+    }
+
+    fn pointer(id: &str) -> String { format!("{{\"kind\":\"cotal-linux-package-update-pointer\",\"schema\":1,\"run\":\"{id}\"}}") }
+
+    fn legacy(from: &str, target: &str, phase: &str, reason: Option<&str>) -> String {
+        let reason = reason.map_or("null".to_owned(), |r| format!("\"{r}\""));
+        format!("{{\"schema\":1,\"from\":\"{from}\",\"target\":\"{target}\",\"phase\":\"{phase}\",\"reopen\":false,\"reason\":{reason}}}")
+    }
+
+    /// A misleading legacy success naming the newest version, as if this run had installed it.
+    fn seed_legacy_success(state: &State, target: &str) {
+        put(state, "receipt.json", &legacy(WINDOW, target, "installed", None));
+        put(state, "applied.json", &legacy(WINDOW, target, "installed", None));
+    }
+
+    /// The legacy files as the pair's worker leaves them after a check that found a newer version, on top of an install.
+    fn seed_legacy_check_after_install(state: &State) {
+        put(state, "receipt.json", &legacy("0.207.0", "0.208.0", "installing", Some("available")));
+        put(state, "applied.json", &legacy(WINDOW, "0.207.0", "installed", None));
+    }
+
+    fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { found.extend(files(&path)); } else { found.insert(path.clone(), fs::read(&path).unwrap()); }
+        }
+        found
+    }
+
+    /// Both readers over one folder. The folder is the same after reading: no reader writes, repairs or removes.
+    fn read(state: &State) -> (UpdateView, Result<Option<Receipt>, String>) {
+        let before = files(&state.0);
+        let view = read_view(&state.0, WINDOW, || true, || false);
+        let applied = read_applied(&state.0);
+        assert_eq!(files(&state.0), before, "the readers changed the state folder");
+        (view, applied)
+    }
+
+    /// The last proven install as a comparable value: absent, a record, or a read error.
+    #[derive(Debug, PartialEq)]
+    enum Proven { Absent, Record(String, String, String), Unreadable }
+
+    fn proven(applied: &Result<Option<Receipt>, String>) -> Proven {
+        match applied {
+            Ok(Some(r)) => Proven::Record(r.phase.clone(), r.from.clone(), r.target.clone()),
+            Ok(None) => Proven::Absent,
+            Err(_) => Proven::Unreadable,
+        }
+    }
+
+    fn installed(from: &str, target: &str) -> Proven { Proven::Record("installed".into(), from.into(), target.into()) }
+
+    /// What a person sees, the install the actual decision would offer, and the last proven install, compared at once so
+    /// a wrong value in one does not hide the others.
+    fn seen(state: &State) -> (&'static str, Option<String>, Option<String>, Option<&'static str>, Proven) {
+        let (view, applied) = read(state);
+        let offer = apply_request(view.phase, read_policy(&state.0));
+        (view.phase, view.version, view.reason, offer, proven(&applied))
+    }
+
+    // Baseline only. These pass against the moved readers and show the move kept the legacy reads. They are not the
+    // behaviour the run record requires, and a product that stops reading the legacy files replaces them.
+
+    #[test]
+    fn baseline_only_an_empty_state_reads_idle_with_no_proven_install() {
+        let state = state();
+        assert_eq!(seen(&state), ("idle", None, None, None, Proven::Absent));
+    }
+
+    #[test]
+    fn baseline_only_a_legacy_success_reads_ready_from_the_legacy_files() {
+        let state = state();
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("ready", Some("0.207.0".into()), None, None, installed(WINDOW, "0.207.0")));
+    }
+
+    #[test]
+    fn baseline_only_an_unreadable_legacy_result_reads_failed_and_an_error() {
+        let state = state();
+        put(&state, "receipt.json", "{");
+        put(&state, "applied.json", "{");
+        let (phase, _, _, offer, proven) = seen(&state);
+        assert_eq!((phase, offer, proven), ("failed", None, Proven::Unreadable));
+    }
+
+    // Control on the run record: the earlier install is proven, so a later check's newer version is a legitimate offer.
+
+    #[test]
+    fn control_a_later_check_after_a_proven_install_offers_the_newer_version() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 3000, "0.207.0", "0.208.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(A));
+        seed_legacy_check_after_install(&state);
+        assert_eq!(seen(&state), ("available", Some("0.208.0".into()), None, Some("install"), installed(WINDOW, "0.207.0")));
+    }
+
+    // Reproductions: the run record against what a person would see.
+
+    #[test]
+    fn a_run_only_verified_install_reads_ready_and_is_the_last_proven_install() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(A));
+        assert_eq!(seen(&state), ("ready", Some("0.207.0".into()), None, None, installed(WINDOW, "0.207.0")));
+    }
+
+    #[test]
+    fn a_stale_legacy_success_does_not_stand_for_the_verified_run() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(A));
+        put(&state, "receipt.json", &legacy("0.205.0", WINDOW, "installed", None));
+        put(&state, "applied.json", &legacy("0.205.0", WINDOW, "installed", None));
+        assert_eq!(seen(&state), ("ready", Some("0.207.0".into()), None, None, installed(WINDOW, "0.207.0")));
+    }
+
+    #[test]
+    fn a_newer_check_that_found_nothing_does_not_replace_the_verified_install() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &run(C, "check", 2000, "check", "none", None, "no", "0.207.0", "0.207.0", None));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(A));
+        put(&state, "receipt.json", &legacy("0.205.0", WINDOW, "installed", None));
+        put(&state, "applied.json", &legacy("0.205.0", WINDOW, "installed", None));
+        assert_eq!(seen(&state), ("ready", Some("0.207.0".into()), None, None, installed(WINDOW, "0.207.0")));
+    }
+
+    #[test]
+    fn an_older_refusal_does_not_stand_over_a_later_verified_install() {
+        let state = state();
+        put(&state, &format!("runs/{R}.json"), &run(R, "install", 1000, "check", "refused", Some("opted-out"), "no", WINDOW, "0.207.0", None));
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 2000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(A));
+        put(&state, "receipt.json", &legacy(WINDOW, "0.207.0", "failed", Some("install")));
+        assert_eq!(seen(&state), ("ready", Some("0.207.0".into()), None, None, installed(WINDOW, "0.207.0")));
+    }
+
+    // A present last-installed pointer whose run cannot be read is broken: unreadable, never absent and never an older
+    // or legacy install.
+
+    #[test]
+    fn a_last_installed_pointer_to_a_missing_run_is_unreadable_with_no_legacy_fallback() {
+        let state = state();
+        put(&state, "last-install.json", &pointer(B));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
+    }
+
+    #[test]
+    fn a_last_installed_pointer_to_an_invalid_run_is_unreadable_with_no_legacy_fallback() {
+        let state = state();
+        put(&state, &format!("runs/{B}.json"), "{");
+        put(&state, "last-install.json", &pointer(B));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
+    }
+
+    // The install pointer names A and the last-installed pointer is absent or still names an earlier run: A ended
+    // installed but is not proven. It is neither a success nor a failure, nothing is offered, and a later check does not
+    // stand in for it.
+
+    #[test]
+    fn an_install_without_its_last_installed_pointer_proves_no_install_and_is_no_failure() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_success(&state, "0.207.0");
+        let (phase, version, _, offer, proven) = seen(&state);
+        assert_eq!((matches!(phase, "ready" | "current" | "failed"), version, offer, proven), (false, None, None, Proven::Absent),
+            "phase {phase} claims a result the record does not prove");
+    }
+
+    #[test]
+    fn an_install_without_its_last_installed_pointer_leaves_only_the_earlier_proven_install() {
+        let state = state();
+        put(&state, &format!("runs/{B}.json"), &installed_run(B, 1000, "0.205.0", WINDOW));
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 2000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        let (phase, version, _, offer, proven) = seen(&state);
+        assert_eq!((matches!(phase, "ready" | "current" | "failed"), version, offer, proven), (false, None, None, installed("0.205.0", WINDOW)),
+            "phase {phase} claims a result the record does not prove");
+    }
+
+    #[test]
+    fn a_later_check_does_not_turn_an_unproven_install_into_an_offer_or_a_claim() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 3000, "0.207.0", "0.208.0"));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_check_after_install(&state);
+        let (_, version, _, offer, proven) = seen(&state);
+        assert_eq!((offer, version.as_deref() == Some("0.207.0"), proven), (None, false, Proven::Absent),
+            "an unresolved install is neither offered over nor claimed");
+    }
+
+    // Design tests: a proposal for how an install without proof is presented, not an approved phase or a changed
+    // contract. They name the existing phase word 'unconfirmed' and the existing reason 'unreadable-result', and read
+    // through the existing readers only. The receipt's JSON is serde_json's serialization of what read_applied returns.
+
+    fn applied_json(state: &State) -> Option<serde_json::Value> {
+        read_applied(&state.0).ok().map(|receipt| serde_json::to_value(receipt).unwrap())
+    }
+
+    #[test]
+    fn design_an_install_without_its_last_installed_pointer_reads_unconfirmed() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("unconfirmed", None, None, None, Proven::Absent));
+        assert_eq!(applied_json(&state), Some(serde_json::Value::Null), "the receipt crosses as JSON null");
+    }
+
+    #[test]
+    fn design_an_unconfirmed_install_keeps_only_the_earlier_proven_receipt() {
+        let state = state();
+        put(&state, &format!("runs/{B}.json"), &installed_run(B, 1000, "0.205.0", WINDOW));
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 2000, WINDOW, "0.207.0"));
+        put(&state, "last-install.json", &pointer(A));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("unconfirmed", None, None, None, installed("0.205.0", WINDOW)));
+    }
+
+    #[test]
+    fn design_a_later_newer_check_does_not_bypass_an_unconfirmed_install() {
+        let state = state();
+        put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, WINDOW, "0.207.0"));
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 3000, "0.207.0", "0.208.0"));
+        put(&state, "last-install.json", &pointer(A));
+        seed_legacy_check_after_install(&state);
+        assert_eq!(seen(&state), ("unconfirmed", None, None, None, Proven::Absent));
+    }
+
+    #[test]
+    fn design_a_last_installed_pointer_to_a_missing_run_is_unreadable() {
+        let state = state();
+        put(&state, "last-install.json", &pointer(B));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
+    }
+
+    #[test]
+    fn design_a_last_installed_pointer_to_an_invalid_run_is_unreadable() {
+        let state = state();
+        put(&state, &format!("runs/{B}.json"), "{");
+        put(&state, "last-install.json", &pointer(B));
+        put(&state, "last-installed.json", &pointer(B));
+        seed_legacy_success(&state, "0.207.0");
+        assert_eq!(seen(&state), ("failed", None, Some("unreadable-result".into()), None, Proven::Unreadable));
+    }
+
+    // Design tests: an ambiguous or unorderable latest run is unknown. No install is offered, nothing current or ready is
+    // invented, and the separately proven install stays as it is. They assert only what the projection must not claim,
+    // since no word for an unknown latest run is approved. A misleading legacy 'available' is seeded so that a reader
+    // that falls back to it offers an install, as the C4 control does where the latest run is known.
+
+    /// The legacy files as if a check had found 0.208.0 on top of B's install.
+    fn seed_legacy_available(state: &State) {
+        put(state, "receipt.json", &legacy(WINDOW, "0.208.0", "installing", Some("available")));
+        put(state, "applied.json", &legacy("0.205.0", WINDOW, "installed", None));
+    }
+
+    fn proven_b(state: &State) {
+        put(state, &format!("runs/{B}.json"), &installed_run(B, 1000, "0.205.0", WINDOW));
+        put(state, "last-install.json", &pointer(B));
+        put(state, "last-installed.json", &pointer(B));
+    }
+
+    fn assert_unknown_latest(state: &State) {
+        let (phase, version, _, offer, proven) = seen(state);
+        assert_eq!((matches!(phase, "ready" | "current" | "available"), version, offer, proven), (false, None, None, installed("0.205.0", WINDOW)),
+            "phase {phase} claims a latest run the record cannot order");
+    }
+
+    #[test]
+    fn design_two_latest_checks_started_at_the_same_time_are_unknown() {
+        // The two checks disagree and share one start. The run naming 0.208.0 sorts last by name, so a reader that
+        // breaks the tie by file name picks it and offers an install.
+        let state = state();
+        proven_b(&state);
+        put(&state, &format!("runs/{C}.json"), &run(C, "check", 3000, "check", "none", None, "no", WINDOW, WINDOW, None));
+        put(&state, &format!("runs/{R}.json"), &newer_check(R, 3000, WINDOW, "0.208.0"));
+        seed_legacy_available(&state);
+        assert_unknown_latest(&state);
+    }
+
+    #[test]
+    fn design_two_latest_checks_started_at_the_same_time_are_unknown_whichever_name_sorts_last() {
+        let state = state();
+        proven_b(&state);
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 3000, WINDOW, "0.208.0"));
+        put(&state, &format!("runs/{R}.json"), &run(R, "check", 3000, "check", "none", None, "no", WINDOW, WINDOW, None));
+        seed_legacy_available(&state);
+        assert_unknown_latest(&state);
+    }
+
+    #[test]
+    fn design_an_unreadable_run_beside_an_older_newer_available_check_makes_the_latest_unknown() {
+        // No pointer names the unreadable run, so its start is unknown and it may be the newest.
+        let state = state();
+        proven_b(&state);
+        put(&state, &format!("runs/{C}.json"), &newer_check(C, 2000, WINDOW, "0.208.0"));
+        put(&state, &format!("runs/{R}.json"), "{");
+        seed_legacy_available(&state);
+        assert_unknown_latest(&state);
+    }
+}
