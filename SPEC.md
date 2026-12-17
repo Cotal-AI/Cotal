@@ -6470,9 +6470,8 @@ covers the `tags` and `access` management actions, including those a default per
 agent holds either only when its spawner holds it, tested against the spawner's effective access
 with forbids included (§15.3), at the managed row's write and at every exchange. A forbid on an
 entity also applies to every agent it launched, directly or through its launched agents (§15.3), so
-the bound holds for each target. The chains are the immutable `startChain` values the authority
-records on each lifecycle's managed row, and such a forbid reads every one (§15.3), so a restart or
-a reused alias changes nothing.
+the bound holds for each target. The chain is the agent's one immutable `startChain` (§15.3), kept
+by permanent ID, so a restart or a reused alias changes nothing.
 On a user-auth space a `role:<r>` scope token mints no task-queue row: the agent binds only its row's own role. Endpoint commands are not part of
 a user-auth grant: endpoint access there comes from the service owner's caller grants, which a spawn
 cannot write, so the manager refuses a persona that names `endpoints` (§13.7).
@@ -9497,10 +9496,9 @@ has no such cap. It remains in force until a caller with authority to remove tha
 removes it. A space owner acting as a person may remove a retired
 writer's rules and assignments under the ordinary checks of §15.2. Retirement does not widen any
 authority. The authority MUST retain the rule's recorded `authorOwner`, `reach` and
-`spaceOwnerTags` after retirement. It MUST also keep every `startChain` recorded for an agent
-(§15.3) readable after the lifecycle that recorded it ends, after that lifecycle's alias is freed
-or granted again, and after the agent's identity record is revoked, so that the cut tests of §15.2
-can still read it. If it cannot read them, evaluation MUST
+`spaceOwnerTags` after retirement. It MUST also keep an agent's recorded `startChain` (§15.3)
+readable after its lifecycles end, after an alias it held is freed or granted again, and after its
+identity record is revoked, so that the cut tests of §15.2 can still read it. If it cannot read them, evaluation MUST
 fail closed, not skip the rule. The audit reader marks the retired author (§15.6). A rule still reads a retired writer's
 assignments by assignment owner, but a retired recorded writer cannot supply the writer cap for a
 grant (§15.3).
@@ -9799,27 +9797,30 @@ entity launched, directly or through agents those launched. At the managed row's
 launch (§13.15), the authority records one immutable field on the child's managed row,
 `startChain`: an array of entities, nearest starter first and root last. For a person launch it is
 `[{ kind: "person", id }]` with the launching person's person key (§15.1). For an agent-initiated
-launch it is the spawning agent `{ kind: "agent", id }` followed by the spawning lifecycle's own
-recorded `startChain`. A run's spawn is recorded as a launch by the run's starter (§14.8). A launch
+launch it is the spawning agent `{ kind: "agent", id }` followed by the spawning agent's own
+recorded `startChain`. A run's spawn is recorded as a launch by the run's starter (§14.8). When the
+run's admission `caller` is an agent lifecycle, the authority resolves the starter from that
+lifecycle UID to the active identity record whose current link names it (§13.1), never by alias;
+if no active identity record names it, the starter counts as having no permanent agent ID below. A launch
 with no starting entity, such as a manager's spawn on its own behalf, records `[]`. If the spawning
 lifecycle has no permanent agent ID or no recorded `startChain`, the authority records no
 `startChain` on the child, never a shorter chain, and step 1 of enablement below is refused while
 that child is live. In a policy-enabled space the authority MUST refuse the managed row's admission
 of such a child, and MUST refuse the connect and exchange of any live agent whose managed row has no
 recorded `startChain`, as an unreadable record. Every entry is of a kind that acts, and a chain never names the child itself or
-repeats an entity. A reader MUST treat a chain that breaks this as unreadable and fail closed.
-An agent's **recorded chains** are the `startChain` values on the managed rows of every lifecycle
-ever linked to its permanent ID. The authority finds each by that ID and the lifecycle UID, never
-by alias, and a later lifecycle or another agent granted the same alias never supplies or replaces
-one. A test that gives authority through an agent's recorded `startChain`, as the cut writers and
-the first cut test of §15.2 do, reads only the chain of the lifecycle that is, or last was, the
-current committed link of the agent's identity record (§13.1). A test that restricts reads every
-recorded chain: a forbid that applies through a chain, the refusal of a caller whose own
-`startChain` contains T, and the rule of §15.2 that no entity may remove a forbid that applies to
-it. If a chain a test needs cannot be read, the test fails closed. A
+repeats an entity. A reader MUST treat a chain that breaks this as unreadable and fail closed, and the authority MUST
+refuse a launch or link that would record one, recording nothing.
+An agent has one recorded `startChain`: the chain recorded at the first committed launch of its
+permanent ID. A later lifecycle linked to the same permanent ID records that same chain, copied by
+permanent ID and never recomputed from whoever links it, and records none when the permanent ID
+has none. The authority finds an agent's chain by its permanent ID, never by alias, and a later
+lifecycle or another agent granted the same alias never supplies or replaces it. A
 later kind that starts agents enters the chain as an entity of its kind, with no new field. A forbid whose
-`who` matches any entity in any of a child's recorded chains applies to the child, so a restart or a
-reused alias changes nothing. It still applies after that entity is retired. A launched agent is
+`who` matches any entity in a child's `startChain` applies to the child, so a restart or a reused
+alias changes nothing. It still applies after that entity is retired. For such a forbid the
+evaluator tests every subject-side condition, the `who` selector and the subject half of `same`,
+against the matched entity and not the child: the forbid applies to the child for an action and
+object whenever it applies to that entity for them. A launched agent is
 therefore forbidden whatever its spawner is forbidden, so the §13.15 bound on `tags` and `access`
 holds for each target. A forbid that does not match a space owner (§15.2) does not reach that
 owner's launched agents through `startChain` either.
@@ -10719,7 +10720,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-17 | **Entities in the access model (§13.15, §15), changes the unimplemented §15 record shapes.** §15.1 names every subject, object, writer and start chain entry as an entity `{ kind, id }` and reads each kind's id, acting status, credential binding, owner and live condition from one kind registry; a reader refuses an unlisted or reserved kind, and a later kind adds a row, not a rule shape. `software` (services, plugins and tools) is reserved, and `endpoint` acts only through its serving agent until a revision defines its binding. Each row also names whom an acting entity acts for and which person key owns the entity. `addedBy` and `author` are `{ kind, id }`, `who` selects any kind that acts, and `access` targets any kind that acts. `owner` reach covers the entities the author's person owns, which never includes a person, and an exact `who` forbid matches whatever its reach. The child's managed row records one immutable `startChain` of entities in place of `spawnerChain` and `spawnerPerson`, and enablement refuses a live row without it. No entity other than a space owner acting as a person may remove a forbid that applies to it or edit any assignment such a forbid reads. A cut is a forbid on one exact agent. Besides the ordinary writers, an entity in the agent's `startChain` or a holder of the new `manage` action, which space owners hold and only they grant, may write one, never the agent or its descendants; a cut is removed or read only by its author, the author's starters, an agent author's owner acting as a person, or a space owner acting as a person, and only while that caller could still write a cut on the agent; a tag edit that a cut reads needs the same authority. Only a space-reach rule may select people in `who`. An agent's recorded chains are found by permanent ID and lifecycle UID, never by alias, and stay readable after a lifecycle ends, its alias is reused or the identity is revoked; a test that gives authority reads only the chain of the current or last committed lifecycle, and a test that restricts reads every one. A start chain holds only acting entities, never the child or a repeat, and a child whose spawner has no permanent agent ID or no recorded `startChain` records none; once policy is enabled such a child is refused, and a live agent with no recorded `startChain` cannot connect or exchange. No writer stored the earlier shapes, and this revision still defines no management endpoint and enables no writes. |
+| 2026-12-17 | **Entities in the access model (§13.15, §15), changes the unimplemented §15 record shapes.** §15.1 names every subject, object, writer and start chain entry as an entity `{ kind, id }` and reads each kind's id, acting status, credential binding, owner and live condition from one kind registry; a reader refuses an unlisted or reserved kind, and a later kind adds a row, not a rule shape. `software` (services, plugins and tools) is reserved, and `endpoint` acts only through its serving agent until a revision defines its binding. Each row also names whom an acting entity acts for and which person key owns the entity. `addedBy` and `author` are `{ kind, id }`, `who` selects any kind that acts, and `access` targets any kind that acts. `owner` reach covers the entities the author's person owns, which never includes a person, and an exact `who` forbid matches whatever its reach. The child's managed row records one immutable `startChain` of entities in place of `spawnerChain` and `spawnerPerson`, and enablement refuses a live row without it. No entity other than a space owner acting as a person may remove a forbid that applies to it or edit any assignment such a forbid reads. A cut is a forbid on one exact agent. Besides the ordinary writers, an entity in the agent's `startChain` or a holder of the new `manage` action, which space owners hold and only they grant, may write one, never the agent or its descendants; a cut is removed or read only by its author, the author's starters, an agent author's owner acting as a person, or a space owner acting as a person, and only while that caller could still write a cut on the agent; a tag edit that a cut reads needs the same authority. Only a space-reach rule may select people in `who`. An agent has one start chain, set at the first committed launch of its permanent ID, copied unchanged to any later lifecycle linked to that ID, found by permanent ID and never by alias, and readable after its lifecycles end, an alias is reused or the identity is revoked; a run's agent starter is resolved by lifecycle UID to the active identity record that links it, and a forbid reached through a chain tests its subject-side conditions on the matched entity. A start chain holds only acting entities, never the child or a repeat, and a child whose spawner has no permanent agent ID or no recorded `startChain` records none; once policy is enabled such a child is refused, and a live agent with no recorded `startChain` cannot connect or exchange. No writer stored the earlier shapes, and this revision still defines no management endpoint and enables no writes. |
 | 2026-12-16 | **Read and reorder an agent's queue (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 15. `queue` lists the queued items in the lane's take order with the read-back store's `runtime` and `seq`, and names a held launch command apart; `queue-move` moves a queued turn before another or to the front or back of its part of the queue, never ahead of the launch command, and stops no turn. A repeat under the same `key` answers the first `ok` answer, in a key table of its own; envelope repeats are scoped to the caller. The read-back store's `seq` also moves when the take order changes, a `turn-now` promotion and the first command's release included, and its reserve is 293 steps. The `command-state` detail gains `id` on `queue-move`, and `queue-limit` is new. Both serve only where the mesh authenticates the owner. An interactive mint and a static `agent-caller` mint gain their `owner` rows, and the Appendix B interactive list gains `turn-now` as well. Earlier commands, their digests and presence fields are unchanged. |
 | 2026-12-16 | **Send a queued turn now (§13.22), additive.** The `agent` endpoint is revision 14. `turn-now` accepts `{ id, key }` to move a queued turn ahead of ordinary work and stop the running turn. The turn keeps its id. The text form and its revision 13 pin remain supported. Other commands, their digests and presence are unchanged. |
 | 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement in which a pure widening releases the replacement at once and every narrowing or mixed change cuts at once, like a revocation, with durable backlog never lost. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space every §15.5 reissue rotates the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), trusted readers decide channel coverage by the principal's effective read access under committed policy, so a narrowing and a widening both reach them at commit (§7.1, §9, Appendix B), the callout records each connection it admits in user mode under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` for targeted eviction (§10, §15.5), a child's managed row records an immutable `spawnerChain` and `spawnerPerson`, so a forbid on a spawning agent or on the launching person also applies to the agents launched under it (§13.15, §15.3), the eviction scan waits for the callout's own response deadline (§15.5), the retirement fence there is an explicit `retiring: true` marker on the ACL row (§7.1, Appendix B), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
