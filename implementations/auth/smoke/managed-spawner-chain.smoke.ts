@@ -1,5 +1,5 @@
 /**
- * The start chain recorded on a managed row (SPEC 15.3): cells D1 to D13 and their near misses.
+ * The start chain recorded on a managed row (SPEC 15.3): cells D1 to D14 and their near misses.
  * Every inner check prints its own PASS or FAIL line. The cells drive the shipped ledger writer, reader and
  * census; they restate no rule of theirs.
  *
@@ -392,6 +392,38 @@ cell("D13 a row that still carries spawnerChain", (dir) => {
   strip(dir, "stale7");
   setChain(dir, "stale7", []);
   check("D13 near miss: the same row with a startChain passes", () => same(field(reply(), "ok"), true));
+});
+
+const unreadable = (reason: RegExp): RegExp => new RegExp(`unreadable actor grant \\(startChain ${reason.source}`);
+
+cell("D14 a stored chain that names the row's own agent", (dir) => {
+  admit(dir, "fine");
+  linkedAgent(dir, "kid", B);
+  setChain(dir, "kid", [agent(B)]);
+  const own = unreadable(/names the agent itself/);
+  check("D14 a chain holding only the row's own agent is refused through the ledger listing", () => assert.throws(() => loadActorLedger(dir), own));
+  check("D14 the census refuses that chain by reading the ledger", () => assert.throws(() => census(dir), own));
+  setChain(dir, "kid", [agent(A), agent(B)]);
+  check("D14 the row's own agent after another entry is refused through the ledger listing", () => assert.throws(() => loadActorLedger(dir), own));
+  check("D14 the census refuses that chain by reading the ledger", () => assert.throws(() => census(dir), own));
+  setChain(dir, "kid", [agent(A)]);
+  check("D14 near miss: the same row with another agent as its chain is listed with its sibling", () => same(loadActorLedger(dir).length, 2));
+  check("D14 near miss: the census passes over that chain", () => same(field(census(dir), "ok"), true));
+});
+
+cell("D14 a stored chain that repeats an entity", (dir) => {
+  admit(dir, "fine");
+  admit(dir, "kid");
+  setChain(dir, "kid", [agent(A), agent(A)]);
+  const repeat = unreadable(/repeats an entity/);
+  check("D14 a chain with the same agent twice in a row is refused through the ledger listing", () => assert.throws(() => loadActorLedger(dir), repeat));
+  check("D14 the census refuses that chain by reading the ledger", () => assert.throws(() => census(dir), repeat));
+  setChain(dir, "kid", [agent(A), agent(B), agent(A)]);
+  check("D14 a chain repeating an agent with another between is refused through the ledger listing", () => assert.throws(() => loadActorLedger(dir), repeat));
+  check("D14 the census refuses that chain by reading the ledger", () => assert.throws(() => census(dir), repeat));
+  setChain(dir, "kid", [agent(A), agent(B)]);
+  check("D14 near miss: two different agents are listed with the sibling row", () => same(loadActorLedger(dir).length, 2));
+  check("D14 near miss: the census passes over two different agents", () => same(field(census(dir), "ok"), true));
 });
 
 check("every step 1 refusal carries the same code", () => {
