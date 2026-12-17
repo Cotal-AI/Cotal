@@ -154,6 +154,8 @@ the TUI: the messages it carried count as delivered, and the next queued skill r
 stops that turn only, and the owner's words are the next turn, before queued skills and waiting
 messages.
 
+With the event plane enabled, Codex 0.172.0 records an owner's `steer` as a user message in the running turn (`steerAs` `user`) and sends it on the next model request (`steerReach` `next-request`). Other builds omit both fields.
+
 `turn` runs the owner's words as a turn of its own on the same thread, again only while no other
 turn runs. `turn/start` carries the text, and each image as `{ type: "image", url }` with a `data:`
 URL, as T3 Code sends them. A turn of images alone sends no text. When Codex refuses the start, the

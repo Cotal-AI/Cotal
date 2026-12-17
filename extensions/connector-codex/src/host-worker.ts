@@ -221,16 +221,20 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
   if (handoff) sentRuns.restoreHandoff(handoff.sentRuns);
   let events: ReturnType<typeof createEventController> | undefined;
 
+  const commands = codexCommands(
+    () => driver,
+    { armed: eventPlaneArmed(config), openRun: () => events?.openRun() },
+    (id, turnId) => sentRuns.turnStarted(id, turnId),
+    { fixed: config.fixedOptions, policed: config.modelPolicy },
+    () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
+    () => tui.attached,
+  );
+  // The mesh endpoint survives app-server replacement. Its steer description may change twice.
+  let refreshCommands: (() => void) | undefined;
+  commands.watch = changed => { refreshCommands = changed; };
   const agent = new MeshAgent(config, undefined, {
     writeDiagnostic: surface.writeLogLine,
-    commands: codexCommands(
-      () => driver,
-      { armed: eventPlaneArmed(config), openRun: () => events?.openRun() },
-      (id, turnId) => sentRuns.turnStarted(id, turnId),
-      { fixed: config.fixedOptions, policed: config.modelPolicy },
-      () => (tui.attached ? "a Codex TUI is attached to this thread, and a turn it starts would be replaced by the compaction; use /compact in the TUI" : undefined),
-      () => tui.attached,
-    ),
+    commands,
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: surface.launchPrompt }),
     ...(handoff ? { handoff: handoff.agent } : {}),
   });
@@ -307,6 +311,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       surface.setCheckpointedThread(threadId);
       agent.setContextId(threadId);
       events.armThread(threadId);
+      refreshCommands?.();
       if (!agentStart) { void agent.start().catch(() => {}); agentStart = agent.waitUntilConnected(MESH_READY_TIMEOUT_MS); }
       await agentStart;
       if (driver.model) await agent.setModel(driver.model, config.variant).catch(() => {});
@@ -317,6 +322,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
       else if (agent.pendingWake() > 0 || agent.queuedCommands > 0) void turnLoop.drive();
     },
     onAppServerClosed(): void {
+      refreshCommands?.();
       turnLoop.resetForCrash();
       events.abandonForCrash();
       void presence.safeStatus("waiting", "restarting codex");

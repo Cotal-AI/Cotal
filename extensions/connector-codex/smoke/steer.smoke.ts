@@ -92,7 +92,7 @@ console.log("\nCodex answer codes, on a stub driver");
   const target: CodexSteerTarget = { threadId: "t1", runId: "r1", turnId: "turn_1" };
   const outcome = async (thread: string, answer: () => Promise<string | undefined>): Promise<string> => {
     let sent = false;
-    const d = codexSteer({ armed: true, openRun: () => target, driver: () => ({ thread, steerTurn: () => ((sent = true), answer()) }) });
+    const d = codexSteer({ armed: true, openRun: () => target, driver: () => ({ activeBuild: undefined, thread, steerTurn: () => ((sent = true), answer()) }) });
     try {
       await d.steer(target, { id: "s", text: "x" });
       return sent ? "delivered" : "delivered-unsent";
@@ -109,10 +109,10 @@ console.log("\nCodex answer codes, on a stub driver");
   check("an answer naming no turn is unknown", (await outcome("t1", async () => undefined)) === "unknown");
   check("a transport error is unknown", (await outcome("t1", () => Promise.reject(new Error("app-server gone (turn/steer)")))) === "unknown");
   check("a thread that changed after the target was resolved is refused, and nothing is sent", (await outcome("t2", async () => "turn_1")) === "refused-unsent");
-  const settled = codexSteer({ armed: true, openRun: () => target, driver: () => ({ thread: "t1", steerTurn: async () => "turn_1" }) });
+  const settled = codexSteer({ armed: true, openRun: () => target, driver: () => ({ activeBuild: undefined, thread: "t1", steerTurn: async () => "turn_1" }) });
   check("Codex's steer resolves with nothing held back: the words are in the turn when it does, never pending", (await settled.steer(target, { id: "s", text: "x" }) as unknown) === undefined);
-  check("and names no reach and no mode: nothing in this code or its notes measures when Codex reads pending input", (settled as { reach?: string }).reach === undefined && (settled as { as?: string }).as === undefined);
-  const d = codexSteer({ armed: true, openRun: () => target, driver: () => ({ thread: "t2", steerTurn: async () => "turn_1" }) });
+  check("a driver with no measured build omits both steer words", settled.reach === undefined && settled.as === undefined);
+  const d = codexSteer({ armed: true, openRun: () => target, driver: () => ({ activeBuild: undefined, thread: "t2", steerTurn: async () => "turn_1" }) });
   let refused = false;
   try { d.steerTarget({ threadId: "t1", runId: "r1" }); } catch (e) { refused = e instanceof SteerRefused; }
   check("steerTarget refuses a run on a thread Codex no longer runs", refused);
@@ -120,14 +120,20 @@ console.log("\nCodex answer codes, on a stub driver");
 
 try {
   console.log("\nunarmed and idle seats");
-  await withDriver({}, async (driver, log) => {
+  await withDriver({ FAKE_CODEX_BUILD: "0.173.0" }, async driver => {
+    const steer = codexSteer({ armed: true, openRun: () => undefined, driver: () => driver });
+    check("an unmeasured build omits both steer words", steer.as === undefined && steer.reach === undefined);
+  });
+  await withDriver({ FAKE_CODEX_BUILD: "0.172.0" }, async (driver, log) => {
     const view = runView(driver, log);
     const unarmed = new SteerLane({ warn: () => {} }).attach(codexSteer({ armed: false, openRun: view.openRun, driver: () => driver }));
     check("a seat that publishes no activity serves no steer", unarmed.served() === false);
+    check("the unarmed 0.172.0 seat omits both steer words", unarmed.as() === undefined && unarmed.reach() === undefined);
     const off = await ask(unarmed, "hello", { threadId: driver.thread!, runId: "run-1" });
     check("and the lane answers unimplemented, not-executed", verdict(off) === "unimplemented/not-executed" && !off.ok && off.message.includes("publishes no activity"), off);
     const lane = new SteerLane({ warn: () => {} }).attach(codexSteer({ armed: true, openRun: view.openRun, driver: () => driver }));
     check("an armed seat serves steer", lane.served() === true);
+    check("0.172.0 adds user input on the next request", lane.as() === "user" && lane.reach() === "next-request");
     const idle = await ask(lane, "hello", { threadId: driver.thread!, runId: "run-1" });
     check("with no run open, the lane refuses failed-precondition, not-executed, before Codex is asked", verdict(idle) === "failed-precondition/not-executed" && steers(log) === 0, [idle, steers(log)]);
   });
