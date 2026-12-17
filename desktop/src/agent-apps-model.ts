@@ -2,6 +2,8 @@
 import { DaemonRefusal } from "./model";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
+/** One status row of the app's setup provider; only rows marked `action: "connector"` count for this person's chats. */
+export interface ChatRow { action?: "connector"; label: string; state: "ok" | "warn" | "error" | "off"; text: string }
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   serviceReadiness?: "ready" | "pending-unconfirmed" | "pending-agents-running";
@@ -11,7 +13,7 @@ export interface AgentApp {
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
-  chats?: { title: string; explain?: string; rows?: { label: string; state: "ok" | "warn" | "error" | "off"; text: string }[] };
+  chats?: { title: string; explain?: string; rows?: ChatRow[] };
 }
 /** What the person started on one row, and how it went. */
 export type Activity =
@@ -45,13 +47,16 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
  *  connector has no package field, so a connector merely named Hermes is not it. */
 export const usesUv = (app: AgentApp) => app.name === "hermes" && !app.package;
 
-/** Whether the provider's own status rows say this person's chats are set up. Only rows that all read ok say so; none, or none
- *  readable, is unknown. Undefined when the app has no setup provider or is not installed. */
-export function chatsState(app: AgentApp): "set-up" | "not-set-up" | "unknown" | undefined {
+/** What the provider's marked rows say about this person's chats: all ok is set up, all off is not set up, any warning or error or a
+ *  mix of ok and off needs attention, and no marked row is unknown. Unmarked rows are diagnostics and never decide. Undefined when the
+ *  app has no setup provider or is not installed. */
+export function chatsState(app: AgentApp): "set-up" | "not-set-up" | "needs-attention" | "unknown" | undefined {
   if (!app.chats || app.state === "missing") return undefined;
-  const rows = app.chats.rows;
-  if (!Array.isArray(rows) || rows.length === 0) return "unknown";
-  return rows.every(row => row?.state === "ok") ? "set-up" : "not-set-up";
+  const rows = (Array.isArray(app.chats.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
+  if (rows.length === 0) return "unknown";
+  if (rows.every(row => row.state === "ok")) return "set-up";
+  if (rows.every(row => row.state === "off")) return "not-set-up";
+  return "needs-attention";
 }
 
 export interface RowView {
@@ -84,8 +89,9 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (app.name === "codex" && typeof app.pendingCodexUpdate === "string" && app.pendingCodexUpdate) return {
     tone: "warn", status: "Finish verifying the Codex update.", line: app.pendingCodexUpdate, action: { kind: "retry-update", label: "Try again" },
   };
-  const chats = chatsState(app) === "not-set-up" && (app.state === "signed-in" || app.state === "installed")
-    ? { tail: " · not set up for your chats", action: { kind: "open-chats", label: "Set up chats…" } as const } : undefined;
+  const chatsNow = chatsState(app);
+  const chats = chatsNow !== undefined && chatsNow !== "set-up" && (app.state === "signed-in" || app.state === "installed")
+    ? { tail: chatsNow === "not-set-up" ? " · not set up for your chats" : chatsNow === "needs-attention" ? " · your chats need attention" : " · Cotal can't check your chats", action: { kind: "open-chats", label: "Set up chats…" } as const } : undefined;
   if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
   if (app.state === "installed") return { tone: "installed", status: `${usesUv(app) ? "uv installed" : "Installed"}${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
   if (app.state === "auth-unknown") return { tone: "warn", status: "Cotal couldn't check whether you're signed in.", ...selection, action: { kind: "check-again", label: "Check again" } };

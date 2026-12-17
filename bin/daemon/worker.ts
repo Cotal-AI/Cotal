@@ -104,7 +104,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
       return;
     }
-    if (req.op === "agent-app-setup" && isCommandFailure(error) && error.code === "OPERATION_FAILED") {
+    if (req.op === "agent-app-setup" && isCommandFailure(error) && (error.code === "OPERATION_FAILED" || error.code === "TARGET_NOT_FOUND")) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, ...(error.remedy === undefined ? {} : { remedy: error.remedy }) } });
       return;
     }

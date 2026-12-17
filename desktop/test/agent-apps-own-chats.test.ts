@@ -23,10 +23,16 @@ function panelBundle(): Promise<string> {
 }
 const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
 
-type Row = { label: string; state: "ok" | "warn" | "error" | "off"; text: string };
+type Row = { action?: "connector"; label: string; state: "ok" | "warn" | "error" | "off"; text: string };
 const EXPLAIN = "Adds Cotal's chat tools to Claude Code for you, in your own Claude Code settings. Nothing else changes.";
-const NOT_SET_UP: Row[] = [{ label: "Chats", state: "off", text: "not set up" }];
-const SET_UP: Row[] = [{ label: "Chats", state: "ok", text: "set up" }];
+// A terminal sentence in a row's text must never become the app's message; it may only appear under Details.
+const TERMINAL = "not installed · run `cotal setup` in a terminal";
+const marked = (label: string, state: Row["state"], text = TERMINAL): Row => ({ action: "connector", label, state, text });
+const NOT_SET_UP: Row[] = [marked("Plugin", "off"), marked("Wake channel", "off")];
+const SET_UP: Row[] = [marked("Plugin", "ok", "installed"), marked("Wake channel", "ok", "enabled")];
+const MIXED: Row[] = [marked("Plugin", "ok", "installed"), marked("Wake channel", "off")];
+const WARNING: Row[] = [marked("Plugin", "warn", "stale"), marked("Wake channel", "ok", "enabled")];
+const SKILLS_ONLY: Row[] = [{ label: "Skills", state: "ok", text: "current" }];
 
 /** The provider fields the service adds to an app it lists. The app type does not carry them yet, so they are attached loosely. */
 const withChats = (app: AgentApp, rows: Row[] | undefined): AgentApp =>
@@ -84,12 +90,15 @@ test("a: the row's Set up chats… opens the detail and sends no request", async
   } finally { w.dom.window.close(); }
 });
 
-test("a: the row offers it only for an installed, signed-in app that is not set up", async () => {
+test("a: the row offers it for an installed, signed-in app in every state except Set up", async () => {
   for (const [label, app, shown] of [
     ["set up", withChats(claude(), SET_UP), false],
     ["signed out", withChats(claude({ state: "signed-out" }), NOT_SET_UP), false],
     ["not installed", withChats(claude({ state: "missing", missing: ["claude"] }), NOT_SET_UP), false],
     ["not set up", withChats(claude(), NOT_SET_UP), true],
+    ["needs attention", withChats(claude(), WARNING), true],
+    ["a mix of ok and off", withChats(claude(), MIXED), true],
+    ["no marked rows", withChats(claude(), SKILLS_ONLY), true],
   ] as const) {
     const w = await openWindow({ listed: [app], setup: "ok" });
     try { assert.equal(Boolean(w.rowButton("claude", "Set up chats…: Claude Code")), shown, label); } finally { w.dom.window.close(); }
@@ -137,7 +146,7 @@ test("c: a failed setup shows the provider's error and remedy, sends no second r
   } finally { w.dom.window.close(); }
 });
 
-for (const [label, rows] of [["no rows", undefined], ["empty rows", [] as Row[]]] as const) {
+for (const [label, rows] of [["no rows", undefined], ["empty rows", [] as Row[]], ["only unmarked rows", SKILLS_ONLY]] as const) {
   test(`d: ${label} never read as Set up: the fact says Cotal can't check this`, async () => {
     const w = await openWindow({ listed: [withChats(claude(), rows)], setup: "ok" });
     try {
@@ -156,5 +165,40 @@ test("e: an app with no setup provider has no button and no Your own chats fact"
     assert.equal(w.detailButton("Set up chats: Jcode"), null, "no detail button");
     assert.equal(w.fact("Your own chats"), undefined, "no fact");
     assert.doesNotMatch(w.detail.body.textContent ?? "", /chats/i, "nothing about chats");
+  } finally { w.dom.window.close(); }
+});
+
+for (const [label, rows, said] of [["a mix of ok and off", MIXED, "Needs attention"], ["a warning", WARNING, "Needs attention"], ["all off", NOT_SET_UP, "Not set up"], ["all ok", SET_UP, "Set up"]] as const) {
+  test(`state: ${label} reads ${said}`, async () => {
+    const w = await openWindow({ listed: [withChats(claude(), rows)], setup: "ok" });
+    try {
+      w.panel.open("claude"); w.render();
+      assert.equal(w.fact("Your own chats"), said);
+      const button = w.detailButton("Set up chats: Claude Code");
+      assert.equal(Boolean(button), said !== "Set up", "the button is there in every state except Set up");
+    } finally { w.dom.window.close(); }
+  });
+}
+
+test("rows without the marker are ignored: Skills ok beside a marked off row still reads Not set up", async () => {
+  const w = await openWindow({ listed: [withChats(claude(), [...NOT_SET_UP, { label: "Skills", state: "ok", text: "current" }])], setup: "ok" });
+  try {
+    w.panel.open("claude"); w.render();
+    assert.equal(w.fact("Your own chats"), "Not set up");
+  } finally { w.dom.window.close(); }
+});
+
+test("a provider's row text stays under Details and never becomes the fact, the status or the message", async () => {
+  const w = await openWindow({ listed: [withChats(claude(), NOT_SET_UP)], setup: "ok" });
+  try {
+    assert.doesNotMatch(w.rowStatus("claude"), /cotal setup|terminal|`/, "the row status carries no terminal sentence");
+    w.panel.open("claude"); w.render();
+    const outside = [...w.detail.body.children].filter(node => node.tagName !== "DETAILS").map(node => node.textContent).join(" ");
+    assert.doesNotMatch(outside, /cotal setup|in a terminal/, "nothing outside Details repeats it");
+    assert.doesNotMatch(w.message.textContent ?? "", /cotal setup|in a terminal/);
+    const details = w.detail.body.querySelector("details");
+    assert.ok(details, "there is a Details disclosure");
+    assert.match(details.textContent ?? "", /Plugin: .*run `cotal setup` in a terminal/, "every marked row's label and text is in it");
+    assert.match(details.textContent ?? "", /Wake channel: /);
   } finally { w.dom.window.close(); }
 });

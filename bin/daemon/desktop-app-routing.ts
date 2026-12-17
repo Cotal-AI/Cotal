@@ -121,8 +121,8 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
         if (!frame || frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) return lost();
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
-          if (req.op === "agent-app-setup" && frame.error.code === "OPERATION_FAILED" && typeof frame.error.message === "string")
-            return finish(new CommandFailure("failed", "OPERATION_FAILED", frame.error.message, typeof frame.error.remedy === "string" ? { remedy: frame.error.remedy } : {}));
+          if (req.op === "agent-app-setup" && (frame.error.code === "OPERATION_FAILED" || frame.error.code === "TARGET_NOT_FOUND") && typeof frame.error.message === "string")
+            return finish(new CommandFailure(frame.error.code === "OPERATION_FAILED" ? "failed" : "refused", frame.error.code, frame.error.message, typeof frame.error.remedy === "string" ? { remedy: frame.error.remedy } : {}));
           return finish(replyFailure(frame.error.code));
         }
         if (frame.ok !== true) return lost();

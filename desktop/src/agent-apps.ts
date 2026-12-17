@@ -141,8 +141,9 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   // action's sentence is the panel's progress line, so the detail does not repeat it.
   const status = view.tone !== "busy" && (active || view.tone === "missing" || view.tone === "off" || app.pendingCodexUpdate) ? view.status : undefined;
   const chats = chatsState(app);
-  const chatsFact = chats === "set-up" ? "Set up" : chats === "not-set-up" ? "Not set up" : chats === "unknown" ? "Cotal can't check this" : undefined;
-  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled, chatsFact, app.chats?.explain]);
+  const chatsFact = chats === "set-up" ? "Set up" : chats === "not-set-up" ? "Not set up" : chats === "needs-attention" ? "Needs attention" : chats === "unknown" ? "Cotal can't check this" : undefined;
+  const chatsRows = (app.chats?.rows ?? []).filter(row => row?.action === "connector");
+  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled, chatsFact, app.chats?.explain, chatsRows]);
   if (body.dataset.key === key) return;
   body.dataset.key = key; body.dataset.state = view.tone;
   const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
@@ -157,6 +158,13 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   facts.append(fact("Installation", installation), ...(account ? [fact("Account", account)] : []), ...(chatsFact ? [fact("Your own chats", chatsFact)] : []));
   parts.push(facts);
   if (chatsFact && app.chats?.explain) parts.push(text("app-detail-note", app.chats.explain));
+  // The provider's own row texts are written for a terminal, so they stay under Details and never become the app's message.
+  if (chatsRows.length) {
+    const details = document.createElement("details"); details.className = "app-chats-details";
+    const summary = document.createElement("summary"); summary.textContent = "Details";
+    const pre = document.createElement("pre"); pre.textContent = chatsRows.map(row => `${row.label}: ${row.text}`).join("\n");
+    details.append(summary, pre); parts.push(details);
+  }
   if (usesUv(app)) parts.push(text("app-detail-note", "Cotal uses uv to set up Hermes when you start an agent."));
   if (view.action) {
     const holder = document.createElement("div"); holder.className = "app-action";
@@ -315,7 +323,7 @@ export class AgentApps {
           const activity = this.activity.get(app.name);
           if (activity?.kind !== "failed") continue;
           const next = rowView(app, undefined, this.host.platform()).action?.kind;
-          if (activity.action === "set-up-chats") { if (next !== "open-chats" && chatsState(app) !== "unknown") this.activity.delete(app.name); continue; }
+          if (activity.action === "set-up-chats") { if (next !== "open-chats") this.activity.delete(app.name); continue; }
           if (activity.action === "sign-in" && next === "check-again" && app.state === "auth-unknown") continue;
           if (next !== activity.action) this.activity.delete(app.name);
         }
@@ -724,7 +732,7 @@ export class AgentApps {
     const state = chatsState(app), ready = app.state === "signed-in" || app.state === "installed";
     const setup = { kind: "set-up-chats", label: "Set up chats" } as const;
     if (this.activity.get(app.name)?.kind === "setting-up" || view.action?.kind === "open-chats" || view.action?.kind === "set-up-chats") view.action = setup;
-    else if (!view.action && ready && view.tone !== "busy" && (state === "not-set-up" || state === "unknown")) view.action = setup;
+    else if (!view.action && ready && view.tone !== "busy" && state !== undefined && state !== "set-up") view.action = setup;
     return view;
   }
 

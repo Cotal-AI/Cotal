@@ -1,6 +1,6 @@
 /** The desktop bridge's Set up chats through the built CLI, with a fake installed connector whose setup provider records its calls.
  *  `agent-app-setup` runs that provider's `connector` action once, with the inputs `cotal setup` hands it and no machineHost.
- *  Listing the apps and reading their status read the provider's rows and never run it.
+ *  Listing the apps and reading their status read the provider's marked rows and never run it. An unknown supplied space is refused.
  *  Run: tsx bin/smoke/daemon-desktop-agent-app-setup.smoke.ts */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -17,7 +17,12 @@ if (!["zsh", "bash"].includes(shell)) skipSuite(`daemon-desktop-agent-app-setup:
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const root = mkdtempSync(join(realpathSync(tmpdir()), "desktop-agent-app-setup-"));
 let checks = 0;
-const check = (ok: unknown, what: string) => { assert.ok(ok, what); checks++; };
+const check = (ok: unknown, what: string) => {
+  // A run's receipt keeps lines that start with FAILED or end in passed, so the failing check names itself there.
+  if (!ok) console.log(`FAILED: ${what.split("\n")[0]}`);
+  assert.ok(ok, what); checks++;
+  console.log(`daemon-desktop-agent-app-setup: ${what.split(":")[0]} passed`);
+};
 
 const home = join(root, "home"), native = join(root, "native"), calls = join(root, "setup.calls"), done = join(root, "chats.done");
 const config = join(root, "config"), manifest = join(config, "cotal", "extensions"), pkg = join(manifest, "node_modules", "@fixture", "chat");
@@ -44,7 +49,7 @@ registry.register(
       appendFileSync(${JSON.stringify(done)}, "done");
       return "set up";
     } },
-    status: () => existsSync(${JSON.stringify(done)}) ? [{ label: "Chats", state: "ok", text: "set up" }] : [{ label: "Chats", state: "off", text: "not set up" }] });
+    status: () => existsSync(${JSON.stringify(done)}) ? [{ action: "connector", label: "Chats", state: "ok", text: "set up" }, { label: "Skills", state: "off", text: "not installed" }] : [{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }] });
 `);
 symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(pkg, "node_modules", "@cotal-ai", "core"));
 writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
@@ -76,7 +81,7 @@ try {
   const listed = last(await request({ op: "agent-apps" }));
   const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
-  check(JSON.stringify(app?.chats?.rows) === JSON.stringify([{ label: "Chats", state: "off", text: "not set up" }]), `the list carries the provider's status rows: ${JSON.stringify(app)}`);
+  check(JSON.stringify(app?.chats?.rows) === JSON.stringify([{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }]), `the list carries the provider's status rows, marked as the provider marks them: ${JSON.stringify(app)}`);
   check(ran().length === 0, "listing the apps never runs the provider");
   await request({ op: "agent-apps", refresh: true });
   check(ran().length === 0, "a refreshed list never runs the provider");
@@ -94,8 +99,14 @@ try {
   check(reread?.chats?.rows?.[0]?.state === "ok", `a later list reads the new status: ${JSON.stringify(reread)}`);
   check(ran().length === 1, "reading the status afterwards never runs it again");
 
+  const strange = last(await request({ op: "agent-app-setup", name: "fakechat", space: "no-such-space" }));
+  check(!strange.ok && strange.error?.code === "TARGET_NOT_FOUND", `an unknown supplied space is refused, never treated as local: ${JSON.stringify(strange)}`);
+  check(ran().length === 1, "a refused space never runs the provider");
   const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
   check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
   check(ran().length === 1, "a refused request never runs the provider");
   console.log(`daemon-desktop-agent-app-setup: ${checks} checks passed`);
+} catch (error) {
+  console.log(`FAILED: ${String(error instanceof Error ? error.message : error).split("\n")[0]}`);
+  throw error;
 } finally { rmSync(root, { recursive: true, force: true }); }
