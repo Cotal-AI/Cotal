@@ -5,21 +5,26 @@
 # which the native build sets on its disposable GitHub-hosted runners. It starts a background service: never run it elsewhere.
 # SETUP starts the service the way the app's Start service does. The cell then only reads. On the way out, even after a
 # failed check, a trap removes the service SETUP made, once it has proved that service is this app's own.
+# launchd runs a user agent with the account's own home, not the throwaway one the app was opened with, so the service
+# half (the plist, the receipt, the daemon home and every request to the daemon) uses the account's real home. The
+# throwaway home is used only where a new login shell reads its startup files.
+# Any Cotal state already in the account, a dangling link included, fails the check before SETUP and is named. Nothing is
+# deleted to make room, and the account's ~/.cotal, which the service creates, is left for the runner's teardown.
 #
-#   check-service-macos.sh <Cotal.app> <home the app was opened with> <login shell>
+#   check-service-macos.sh <Cotal.app> <throwaway home> <login shell>
 set -euo pipefail
 [ "$(uname -s)" = Darwin ] || { echo "This checks the macOS app." >&2; exit 2; }
 [ "$(id -u)" -ne 0 ] || { echo "Run as an ordinary user, not root." >&2; exit 2; }
 [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || { echo "This starts a background service: run it only on a disposable runner." >&2; exit 2; }
 [ "${COTAL_CHECK_SERVICE_MACOS:-}" = 1 ] || { echo "Set COTAL_CHECK_SERVICE_MACOS=1 to run this check." >&2; exit 2; }
-app=${1:?usage: check-service-macos.sh <Cotal.app> <home> <login shell>}
-home=${2:?usage: check-service-macos.sh <Cotal.app> <home> <login shell>}
-shell=${3:?usage: check-service-macos.sh <Cotal.app> <home> <login shell>}
+app=${1:?usage: check-service-macos.sh <Cotal.app> <throwaway home> <login shell>}
+home=${2:?usage: check-service-macos.sh <Cotal.app> <throwaway home> <login shell>}
+shell=${3:?usage: check-service-macos.sh <Cotal.app> <throwaway home> <login shell>}
 bundled=$app/Contents/Resources/bin/cotal
 [ -x "$bundled" ] || { echo "$bundled is missing." >&2; exit 2; }
 case "$home" in /*) ;; *) echo "The home must be an absolute path." >&2; exit 2 ;; esac
 [ -d "$home" ] && [ ! -L "$home" ] || { echo "$home is not a real directory." >&2; exit 2; }
-for tool in jq plutil realpath shasum getconf /usr/bin/perl /bin/launchctl; do
+for tool in jq plutil realpath shasum getconf /usr/bin/dscl /usr/bin/perl /bin/launchctl; do
   command -v "$tool" > /dev/null || { echo "$tool is required." >&2; exit 2; }
 done
 
@@ -29,20 +34,43 @@ check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else failures=$((failures + 1
 label=ai.cotal.daemon
 uid=$(id -u)
 domain=gui/$uid
-plist=$home/Library/LaunchAgents/$label.plist
-receipt=$home/.cotal/daemon/service-unit.json
-cache=$(getconf DARWIN_USER_CACHE_DIR)
+real=$(/usr/bin/dscl . -read "/Users/$(id -un)" NFSHomeDirectory | awk '{print $2}') || real=''
+[ -n "$real" ] || { echo "The account's home directory could not be read." >&2; exit 2; }
+case "$real" in /*) ;; *) echo "The account's home directory is unknown." >&2; exit 2 ;; esac
+[ -d "$real" ] && [ ! -L "$real" ] || { echo "$real is not a real directory." >&2; exit 2; }
+[ "$(realpath "$real")" != "$(realpath "$home")" ] || { echo "The throwaway home is the account's own home." >&2; exit 2; }
+plist=$real/Library/LaunchAgents/$label.plist
+agents=$real/Library/LaunchAgents
+cotal_home=$real/.cotal
+receipt=$cotal_home/daemon/service-unit.json
+cache=$(getconf DARWIN_USER_CACHE_DIR) || cache=''
 case "$cache" in /*) ;; *) echo "The user cache directory is unknown." >&2; exit 2 ;; esac
 socket=${cache%/}/cotal/daemon.sock
 query='{"op":"about","ownership":true}'
 want=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 
-# A new Terminal window, as check-command-line-macos.sh makes one.
+# A new Terminal window, as check-command-line-macos.sh makes one. Its startup files come from the throwaway home. The
+# command it runs is given the account's home, as the service and the app's bridge have.
 fresh() {
   env -i HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" SHELL="$shell" TERM=xterm-256color PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     "$shell" -l -i -c "$1" 2>/dev/null
 }
-bridge() { printf '%s\n' "$2" | HOME="$home" /usr/bin/perl -e 'alarm 120; exec @ARGV' "$1" daemon desktop; }
+bridge() { printf '%s\n' "$2" | HOME="$real" /usr/bin/perl -e 'alarm 120; exec @ARGV' "$1" daemon desktop; }
+cotal_plists() {
+  [ -e "$agents" ] || [ -L "$agents" ] || return 0
+  find "$agents" -mindepth 1 -maxdepth 1 -iname '*cotal*' | LC_ALL=C sort
+}
+describe() {
+  if [ -L "$1" ]; then echo "$1 is a symbolic link to $(readlink "$1")"
+  elif [ -d "$1" ]; then echo "$1 is a directory holding: $(ls -A "$1" | head -n 20 | tr '\n' ' ')"
+  else echo "$1 exists"; fi
+}
+require_absent() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    echo "FAIL before SETUP: $(describe "$1"). Cotal state is already in this account, so nothing was started or removed." >&2
+    exit 1
+  fi
+}
 launchd_status() { local rc=0; /bin/launchctl print "$domain/$label" > /dev/null 2>&1 || rc=$?; echo "$rc"; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 
@@ -96,11 +124,16 @@ on_exit() {
 }
 trap on_exit EXIT
 
-echo "== before SETUP: no service, no plist, no socket"
-[ "$(launchd_status)" = 113 ] || { echo "FAIL launchctl print $domain/$label did not report an absent job: $(launchd_status)" >&2; exit 1; }
-absent "$plist" || { echo "FAIL $plist exists" >&2; exit 1; }
-absent "$socket" || { echo "FAIL $socket exists" >&2; exit 1; }
-mkdir -p "$home/Library"
+echo "== before SETUP: no service, no plist, no socket, no daemon home"
+status=$(launchd_status)
+[ "$status" = 113 ] || { echo "FAIL before SETUP: launchctl print $domain/$label exited $status, not 113 (113 means launchd has no such job), so nothing was started or removed." >&2; exit 1; }
+[ -d "$real/Library" ] && [ ! -L "$real/Library" ] || { echo "FAIL before SETUP: $real/Library is not a real directory." >&2; exit 1; }
+if [ -L "$agents" ] || { [ -e "$agents" ] && [ ! -d "$agents" ]; }; then echo "FAIL before SETUP: $(describe "$agents"), not a real directory." >&2; exit 1; fi
+require_absent "$plist"
+require_absent "$socket"
+require_absent "$cotal_home"
+found=$(cotal_plists) || { echo "FAIL before SETUP: $agents could not be read." >&2; exit 1; }
+[ -z "$found" ] || { echo "FAIL before SETUP: $agents already holds: $(tr '\n' ' ' <<< "$found"). Nothing was started or removed." >&2; exit 1; }
 
 echo "== SETUP: the app's Start service request"
 setup_started=1
@@ -109,7 +142,7 @@ printf '%s\n' "$setup"
 installed=$(tail -n 1 <<< "$setup" | jq -c '[.event, .ok, .result.installed]' 2> /dev/null || echo no-result)
 check "SETUP ends in a successful install result" "$installed" '["result",true,true]'
 [ "$installed" = '["result",true,true]' ] || exit 1
-plists=$(find "$home/Library/LaunchAgents" -mindepth 1 -maxdepth 1 2> /dev/null | LC_ALL=C sort || true)
+plists=$(cotal_plists)
 check "SETUP wrote one LaunchAgent plist" "$(grep -c . <<< "$plists" || true)" 1
 check "the plist is the default one, $label.plist" "$(basename "$plists")" "$label.plist"
 [ "$(basename "$plists")" = "$label.plist" ] && [ "$(grep -c . <<< "$plists" || true)" = 1 ] || exit 1
@@ -137,10 +170,10 @@ entries=0 same=0
 for label_of in 'a new login shell' "$bundled"; do
   entries=$((entries + 1))
   if [ "$label_of" = 'a new login shell' ]; then
-    version=$(fresh 'cotal --version' | head -n 1 || true)
-    reply=$(fresh "printf '%s\\n' '$query' | /usr/bin/perl -e 'alarm 120; exec @ARGV' cotal daemon desktop" || true)
+    version=$(fresh "env HOME='$real' cotal --version" | head -n 1 || true)
+    reply=$(fresh "printf '%s\\n' '$query' | /usr/bin/perl -e 'alarm 120; exec @ARGV' env HOME='$real' cotal daemon desktop" || true)
   else
-    version=$(HOME="$home" "$bundled" --version | head -n 1 || true)
+    version=$(HOME="$real" "$bundled" --version | head -n 1 || true)
     reply=$(bridge "$bundled" "$query" || true)
   fi
   check "$label_of: --version" "$version" "cotal-ai $want"
