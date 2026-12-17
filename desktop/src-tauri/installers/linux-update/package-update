@@ -245,10 +245,11 @@ install_rpm() {
   failure=metadata
   run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
   # The policy is read again just before the install: anything but the same positive decision installs nothing. A version the
-  # policy now excludes is held here too.
+  # policy now excludes is held, recorded as a hold at check like the first decision's, since a hold is refused before
+  # anything changes; the record does not show that it was found here.
   case $(rpm_decision) in
     positive) ;;
-    held) record ended refused held no; exit 0 ;;
+    held) stage=check; record ended refused held no; exit 0 ;;
     *) fail metadata ;;
   esac
   before_install
