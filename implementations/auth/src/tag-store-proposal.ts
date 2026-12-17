@@ -45,7 +45,7 @@ export function prepareTagWrite(input: TagMutationInput) {
   const categoryEnd = tag.indexOf(":");
   if (op === "set" && categoryEnd === -1) throw new Error("tag-set-requires-value: expected category:value");
   const retiredWriter = input.retiredWriter === undefined ? undefined : parseAgentUid(input.retiredWriter);
-  if (writer.kind === "agent" && writer.id === retiredWriter) throw new Error("tag-writer: a retired writer cannot be the live writer");
+  if (retiredWriter !== undefined && writer.kind === "agent" && writer.id === retiredWriter) throw new Error("tag-writer: a retired writer cannot be the live writer");
   return { op, fixtureTimeMs, operationRef, tag, object, owner, writer, categoryEnd, retiredWriter } as const;
 }
 
@@ -55,7 +55,7 @@ export function proposeTagMutation(current: readonly TagAssignment[], auditSeq: 
   const { op, tag, object, owner, writer, fixtureTimeMs: at, retiredWriter, categoryEnd, operationRef } = input;
   const owned = current.filter(a => sameTagObject(a.object, object) && sameTagOwner(a.writerOwner, owner));
   const existing = owned.find(a => a.tag === tag);
-  const replace = existing?.addedBy.kind === "agent" && existing.addedBy.id === retiredWriter;
+  const replace = retiredWriter !== undefined && existing?.addedBy.kind === "agent" && existing.addedBy.id === retiredWriter;
   const assignment: TagAssignment | null = op === "remove" ? null : existing && !replace ? existing : {
     v: 1, object, tag, writerOwner: owner, addedBy: writer, addedAt: existing?.addedAt ?? at,
   };
