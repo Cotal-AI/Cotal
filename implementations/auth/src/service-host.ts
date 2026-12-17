@@ -687,6 +687,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
       readRetainedLifecycleHead: plane.readRetainedLifecycleHead,
       verifyManagedAgentEnrollment: plane.verifyManagedAgentEnrollment,
+      commitManagedAgentEnrollment: plane.commitManagedAgentEnrollment,
       verifyManagedAgentPrepareRetirement: plane.verifyManagedAgentPrepareRetirement,
       verifyManagedAgentRuntime: plane.verifyManagedAgentRuntime,
       enrollManagedAgent: (args) => {

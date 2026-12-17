@@ -44,6 +44,7 @@ import {
   assertValidChannel,
   assertValidOwnerToken,
   capabilityWithin,
+  EpEnvelopeError,
   eventChannel,
   isDerivedOwner,
   isLinkOperationId,
@@ -53,6 +54,7 @@ import {
   parsePrincipalKey,
   patternInAllow,
   sameManagedGrantCustody,
+  TAGS_CAPABILITY,
   writeSecretFile,
   type IssuedSourceRef,
   type ManagedGrantCustody,
@@ -60,7 +62,7 @@ import {
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
 import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "./managed-parent-admission.js";
-import { assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
+import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertRecordedStartChain, recordedStartChain, sameStartChain, type StartEntry } from "./spawner-chain.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { grantReadFailure, GrantUnreadable } from "./grant-unreadable.js";
@@ -854,13 +856,14 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
 /** The callout's `authorizeActor` hook (CONNECT boundary): the row must still exist — in EITHER
  *  space (bearers from both exchange paths connect here) — and the bearer's `act.scope` must sit
  *  within the row's CURRENT scope — a bearer minted before a scope narrowing is refused at
- *  connect, not honored until expiry. A linked grant connects only a bearer naming the same agent ID,
+ *  connect, not honored until expiry. A row whose recorded parent edge no longer verifies is held to the scope the exchange issues for it, so a bearer minted
+ *  before the break does not keep the right the edge carried. A linked grant connects only a bearer naming the same agent ID,
  *  and only while `links` reads that link as current. */
-export function ledgerAuthorizeConnect(dir: string, links: LinkReader): (t: ValidatedUserToken) => Promise<void> {
+export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouting: () => Promise<{ enabled: boolean }> = async () => ({ enabled: false })): (t: ValidatedUserToken) => Promise<void> {
   return async (t) => {
     const row = findActorUnified(dir, t.owner, t.act.actor);
     if (!row) throw new Error(`actor "${t.act.actor}" is not (or no longer) granted for this owner`);
-    const granted = new Set(row.scope);
+    const granted = new Set(row.originalDelegation === undefined ? row.scope : exchangeScope(dir, row, (await readRouting()).enabled));
     for (const s of t.act.scope ?? [])
       if (!granted.has(s))
         throw new Error(`bearer scope "${s}" exceeds the actor's current grant - re-login to mint a fresh bearer`);
@@ -915,6 +918,7 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
     // The link is read again here, at the mint, so a link that ended after the connect check mints nothing.
     await assertLinkedGrant(links, row, t);
     if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true);
+    const scope = exchangeScope(dir, row, pluginChannelsEnabled);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.
     const parent = row.kind === "managed-agent" && typeof row.parent === "string" ? parsePrincipalKey(row.parent) : null;
@@ -928,10 +932,10 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
       lifecycleUid: t.act.lifecycleUid,
       // The CURRENT grant's capabilities, so the mint re-contains the bearer against the row
       // as of THIS read (the callout's fresh-row re-check), not only as of the connect gate.
-      scope: row.scope,
+      scope,
       ...(occurrence && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: row.lifecycleUid })?.grantOccurrence === occurrence.grantOccurrence
         ? { grantOccurrence: { ...occurrence, ceiling: {
-          scope: row.scope.filter(scope => t.act.scope?.includes(scope)),
+          scope: scope.filter(token => t.act.scope?.includes(token)),
           allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish],
         } } } : {}),
       kind: row.kind,
@@ -1011,6 +1015,26 @@ interface AuthorizedAgentExchange {
   lifecycleUid?: string;
 }
 
+/** Whether the recorded parent edge of a row verifies against the parent's original grant occurrence. A row with no edge has nothing to verify. Only a refusal of the
+ *  edge itself answers false; a record that cannot be read throws, so it is never taken for a broken edge. A later grant to the same parent does not repair the edge. */
+function recordedEdgeHolds(dir: string, row: ActorRow, pluginChannelsEnabled: boolean): boolean {
+  const edge = row.originalDelegation;
+  if (edge === undefined) return true;
+  try {
+    withManagedGrantTransaction(dir, tx => { assertManagedParentContinuity(tx.read, edge.space, edge, pluginChannelsEnabled, assertWithinRunDelegation, dir); });
+    return true;
+  } catch (error) {
+    if (error instanceof SpawnerGrantRefusal || (error instanceof EpEnvelopeError && error.code === "permission-denied")) return false;
+    throw error;
+  }
+}
+
+/** The scope tokens an exchange issues. The only right whose use needs a verified edge is the agent label write, which rides `tags`: a row whose edge does not verify
+ *  gets its scope without it, which is what a row with no edge and the same other fields gets. */
+export function exchangeScope(dir: string, row: ActorRow, pluginChannelsEnabled: boolean): string[] {
+  return recordedEdgeHolds(dir, row, pluginChannelsEnabled) ? row.scope : row.scope.filter(token => token !== TAGS_CAPABILITY);
+}
+
 export function ledgerAuthorizeAgentExchange(dir: string, owner: string, actor: string, actorToken: string, pluginChannelsEnabled?: boolean): AuthorizedAgentExchange;
 export function ledgerAuthorizeAgentExchange(dir: string, owner: string, actor: string, actorToken: string, readRouting: () => Promise<{ enabled: boolean }>): Promise<AuthorizedAgentExchange>;
 export function ledgerAuthorizeAgentExchange(
@@ -1037,7 +1061,7 @@ export function ledgerAuthorizeAgentExchange(
   return {
     owner: row.owner,
     actor: row.actor,
-    scope: row.scope,
+    scope: exchangeScope(dir, row, routing),
     allowSubscribe: row.allowSubscribe,
     allowPublish: row.allowPublish,
     ...(row.role ? { role: row.role } : {}),

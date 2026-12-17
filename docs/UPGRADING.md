@@ -889,6 +889,18 @@ refusal also covers a persona's endpoint commands ([above](#personas-read-endpoi
   door now gets `parent` in the answer, and the door refuses a helper wider than that parent. Record
   `parent` on the grant you write, and fill a list the request leaves out from the parent's grant at
   most, never from the owner's wider row.
+- Agents that were enrolled before this release with a recorded parent link lose the rights that depend
+  on that link as soon as the parent's grant is replaced. Today that is agent label writes: the exchange
+  no longer issues the `tags` capability to such an agent, and a later grant to the same parent does not
+  restore it. The agent keeps its read and post access and its role. A conversation resume check, the
+  connect gate and the credential mint follow the same rule as the exchange, so a bearer minted before
+  the break no longer carries `tags` either. This applies on stock and on Cloud. An agent with no
+  recorded link keeps its rights.
+- An agent whose recorded link is broken can still spawn. Its child is enrolled as an unattested row with
+  no recorded link, as the child of a name-only parent is, instead of being refused.
+- The `verify-enrollment` door answers `attested` and takes an optional `commit`. See
+  [embedding-manager](embedding-manager.mdx) for the shapes. An older auth host answers `commit` with a
+  400 for an unknown field; upgrade the host before switching a caller to `commit`.
 
 ## Channel posts keep no age limit after 0.134.0
 

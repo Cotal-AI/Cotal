@@ -581,7 +581,7 @@ Content type: `application/json`.
 POST /manager-service-authority/verify-enrollment
 ```
 
-Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope.
+Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. An enrollment answers attested, which is true only for a served issued spawn with no run whose recorded parent admission matches the caller's current grant. Reading it writes nothing. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label writes are refused and it keeps its other access. A later grant to the same parent does not restore it.
 
 ### Parameters
 
@@ -605,6 +605,65 @@ Content type: `application/json`.
     },
     "request": {
       "$ref": "#/components/schemas/ManagedDecisionRequest"
+    },
+    "commit": {
+      "type": "object",
+      "description": "Only with the enrollment kind. Writes the attested child through the one attested write. Any other field, at either level, is a 400.",
+      "properties": {
+        "lifecycleUid": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{26,32}$"
+        },
+        "narrower": {
+          "type": "object",
+          "description": "Can only narrow what the request asked for.",
+          "properties": {
+            "capabilities": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "subscribe": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "allowSubscribe": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "allowPublish": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "eventPayloads": {
+              "const": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "lifecycleUid"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [
@@ -647,6 +706,13 @@ Content type: `application/json`.
         },
         "serveEpoch": {
           "type": "integer"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "attested": {
+          "type": "boolean",
+          "description": "True only for a served issued spawn with no run whose recorded parent admission matches the caller's current grant. A host that predates the field leaves it out, which reads as false."
         }
       },
       "required": [
@@ -655,7 +721,12 @@ Content type: `application/json`.
         "actor",
         "instanceId",
         "serveEpoch"
-      ]
+      ],
+      "not": {
+        "required": [
+          "committed"
+        ]
+      }
     },
     {
       "type": "object",
@@ -743,6 +814,59 @@ Content type: `application/json`.
         "state",
         "readiness"
       ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "authorized": {
+          "const": true
+        },
+        "committed": {
+          "const": true
+        },
+        "wrote": {
+          "type": "boolean",
+          "description": "False for an exact replay of an attempt that already wrote the row."
+        },
+        "owner": {
+          "type": "string",
+          "pattern": "^u_[a-z2-7]{26}$"
+        },
+        "actor": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]+$",
+          "minLength": 1
+        },
+        "lifecycleUid": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{26,32}$"
+        },
+        "instanceId": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{26,32}$"
+        },
+        "serveEpoch": {
+          "type": "integer"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "final": {
+          "$ref": "#/components/schemas/FinalGrant"
+        }
+      },
+      "required": [
+        "authorized",
+        "committed",
+        "wrote",
+        "owner",
+        "actor",
+        "lifecycleUid",
+        "instanceId",
+        "serveEpoch",
+        "parent",
+        "final"
+      ]
     }
   ]
 }
@@ -750,13 +874,20 @@ Content type: `application/json`.
 
 #### HTTP 400
 
-Malformed JSON or invalid request fields.
+Malformed JSON or invalid request fields. A refused commit carries code and state.
 
 Content type: `application/json`.
 
 ```json
 {
-  "$ref": "#/components/schemas/Error"
+  "oneOf": [
+    {
+      "$ref": "#/components/schemas/Error"
+    },
+    {
+      "$ref": "#/components/schemas/CommitRefusal"
+    }
+  ]
 }
 ```
 
@@ -774,13 +905,20 @@ Content type: `application/json`.
 
 #### HTTP 403
 
-An Origin header or failed authority/proof check is refused.
+An Origin header or failed authority/proof check is refused. A refused commit carries code and state.
 
 Content type: `application/json`.
 
 ```json
 {
-  "$ref": "#/components/schemas/Error"
+  "oneOf": [
+    {
+      "$ref": "#/components/schemas/Error"
+    },
+    {
+      "$ref": "#/components/schemas/CommitRefusal"
+    }
+  ]
 }
 ```
 
@@ -798,25 +936,39 @@ Content type: `application/json`.
 
 #### HTTP 409
 
-Native conflict.
+Native conflict. A refused commit carries code and state.
 
 Content type: `application/json`.
 
 ```json
 {
-  "$ref": "#/components/schemas/Error"
+  "oneOf": [
+    {
+      "$ref": "#/components/schemas/Error"
+    },
+    {
+      "$ref": "#/components/schemas/CommitRefusal"
+    }
+  ]
 }
 ```
 
 #### HTTP 412
 
-Native failed precondition.
+Native failed precondition. A refused commit carries code and state.
 
 Content type: `application/json`.
 
 ```json
 {
-  "$ref": "#/components/schemas/Error"
+  "oneOf": [
+    {
+      "$ref": "#/components/schemas/Error"
+    },
+    {
+      "$ref": "#/components/schemas/CommitRefusal"
+    }
+  ]
 }
 ```
 
@@ -853,6 +1005,18 @@ Content type: `application/json`.
 ```json
 {
   "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 503
+
+A commit refusal with the code unavailable: the claim, the consume or the write did not complete, and state says what is unknown.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/CommitRefusal"
 }
 ```
 
@@ -2075,6 +2239,160 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     "exp",
     "issuer",
     "sig"
+  ],
+  "additionalProperties": false
+}
+```
+
+### StepState
+
+```json
+{
+  "description": "Whether one write step of an attempt happened: true, false, or unknown when the host cannot tell.",
+  "enum": [
+    true,
+    false,
+    "unknown"
+  ]
+}
+```
+
+### AttemptState
+
+```json
+{
+  "type": "object",
+  "description": "What one commit attempt did and found. Every step reports this call; found reports what the call found already in place.",
+  "properties": {
+    "observationTaken": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "handoffPrepared": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "handoffAdmitted": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "handoffReleased": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "uidClaimed": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "handoffConsumed": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "rowWritten": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "pinWritten": {
+      "$ref": "#/components/schemas/StepState"
+    },
+    "found": {
+      "type": "object",
+      "properties": {
+        "rowHeld": {
+          "$ref": "#/components/schemas/StepState"
+        },
+        "handoffConsumed": {
+          "$ref": "#/components/schemas/StepState"
+        }
+      },
+      "required": [
+        "rowHeld",
+        "handoffConsumed"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "observationTaken",
+    "handoffPrepared",
+    "handoffAdmitted",
+    "handoffReleased",
+    "uidClaimed",
+    "handoffConsumed",
+    "rowWritten",
+    "pinWritten",
+    "found"
+  ],
+  "additionalProperties": false
+}
+```
+
+### FinalGrant
+
+```json
+{
+  "type": "object",
+  "description": "The grant the written row carries. Provision from it and from nothing wider.",
+  "properties": {
+    "subscribe": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "allowSubscribe": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "allowPublish": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "scope": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "role": {
+      "type": "string"
+    },
+    "eventPayloads": {
+      "const": false
+    }
+  },
+  "required": [
+    "subscribe",
+    "allowSubscribe",
+    "allowPublish",
+    "scope"
+  ],
+  "additionalProperties": false
+}
+```
+
+### CommitRefusal
+
+```json
+{
+  "type": "object",
+  "description": "A refusal of a commit. It carries the attempt state, and a refusal never falls back to a name-only enrollment.",
+  "properties": {
+    "error": {
+      "type": "string"
+    },
+    "code": {
+      "type": "string"
+    },
+    "state": {
+      "$ref": "#/components/schemas/AttemptState"
+    }
+  },
+  "required": [
+    "error",
+    "code",
+    "state"
   ],
   "additionalProperties": false
 }
