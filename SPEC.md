@@ -9158,18 +9158,22 @@ grant the starter gained after the run began is never handed on. A `delegation` 
 `admin` bounds nothing, as an admin spawner bounds nothing in the walk. An admission without the
 field hands on no channel and no capability.
 
-On a user-auth mesh the issuing host also writes `starter`, the entity (§15.1) whose start chain the
-run's spawns carry (§15.3), resolved once at admission from the admitting `caller`'s lifecycle UID.
-It does not replace the starter principal that the parent and ledger walk above use. When an
-identity record's current committed link (§13.1) names that lifecycle UID, `starter` is that agent
-`{ kind: "agent", id }`, whatever the kind of the caller's ledger row, and the host omits `starter`
-when that record is revoked. Otherwise it is the person `{ kind: "person", id }` whose person key
-(§15.1) owns the live `interactive` ledger row of that lifecycle UID, and otherwise the host omits
-it. It never resolves `starter` by alias or from another lifecycle's row. A host that cannot read
-the identity record or the row refuses the admission as `unavailable`, recording nothing. `starter`
-is only of kind `agent` or `person`; a reader treats any other value as no `starter`, and the spawns
-of a run whose admission has no `starter` record no `startChain` (§15.3). A reader that predates
-the field refuses an admission carrying it as an unsupported field.
+On a user-auth mesh the issuing host also writes `starter`, the entity (§15.1) that the start chains
+of the run's spawns begin with (§15.3), resolved once at admission from the admitting `caller`'s
+lifecycle UID. It does not replace the starter principal that the parent and ledger walk above use;
+elsewhere in this specification "the run's starter" names that principal. When the current
+committed link (§13.1) of an active identity record names that lifecycle UID, `starter` is that
+agent `{ kind: "agent", id }`, whatever the kind of the caller's ledger row. When no active record's
+link names it and a revoked record's does, the host omits `starter`. Otherwise it is the person
+`{ kind: "person", id }` whose person key (§15.1) owns the live `interactive` ledger row of that
+lifecycle UID, and otherwise the host omits it, as for a run's own caller, which holds no row. It
+never resolves `starter` by alias or from another lifecycle's row. A host whose read of the
+identity records or of that lifecycle's ledger rows fails, as distinct from finding none, refuses
+the admission as `unavailable`, recording nothing; a space with no identity record store has no
+identity records. `starter` is only of kind `agent` or `person`. A reader treats any other value,
+including a kind §15.1 refuses, as no `starter`, and the spawns of a run whose admission has no
+`starter` record no `startChain` (§15.3). A reader that predates the field refuses an admission
+carrying it as an unsupported field.
 
 **Revocation.** `revoked.v1.<endpoint>.<runId>` is the run's revocation marker: create-only,
 idempotent, written under the same `run-admitter` profile, never removed. A revoked run performs
@@ -9813,11 +9817,12 @@ launch (§13.15), the authority records one immutable field on the child's manag
 launch it is the spawning agent `{ kind: "agent", id }` followed by the spawning agent's own
 recorded `startChain`. A run's spawn is recorded as a launch by the run's starter: the entity
 its admission records as `starter` (§14.8), never one resolved again at spawn time. When `starter`
-names an agent, the spawn is an agent-initiated launch by that agent: its chain is the agent
-followed by the agent's recorded `startChain`, read by permanent ID whichever lifecycle is now its
-current link. When `starter` names a person, the spawn is a person launch. When the admission has no
-`starter`, or `starter` names an agent whose identity record is now revoked, the run counts as a
-spawning lifecycle with no permanent agent ID below. A launch
+names an agent whose identity record is active and records a `startChain`, the spawn is an
+agent-initiated launch by that agent: its chain is the agent followed by that `startChain`, read by
+permanent ID whichever lifecycle is now its current link. When `starter` names a person, the spawn
+is a person launch. In every other case, an admission without `starter` included, the spawn
+records no `startChain`, never `[]`, as a launch whose spawning lifecycle has no permanent agent ID
+or no recorded `startChain` (below). A launch
 with no starting entity, such as a manager's spawn on its own behalf, records `[]`. If the spawning
 lifecycle has no permanent agent ID or no recorded `startChain`, the authority records no
 `startChain` on the child, never a shorter chain, and step 1 of enablement below is refused while
@@ -9837,8 +9842,8 @@ that launch records a chain and either the chain is `[]` and so is the permanent
 chain, or the chain is not empty and every entity in it is in the permanent ID's recorded chain. A
 permanent ID that records none is linked only while policy is not enabled in the space. The
 authority MUST also refuse a link, recording nothing, while any ledger row of the lifecycle the
-permanent ID currently links is live, so a lifecycle that is no longer an agent's current link
-never acts, or starts a run, as its person. Of the permanent IDs that record a chain, a launch with
+permanent ID currently links is live, so no run admitted from a lifecycle that is no longer an
+agent's current link names its person as `starter` (§14.8). Of the permanent IDs that record a chain, a launch with
 no starting entity therefore links only one that records `[]`, a linker whose launch records no chain
 links none, and every entity that launches a lifecycle of an agent is in its chain. Neither the
 agent's owner nor a space owner may link outside this rule. A recorded chain is final: no link
