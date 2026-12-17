@@ -176,7 +176,7 @@ function installerResult(h: DesktopUpdateHost, run: Run): Run | undefined {
 function appReceipt(h: DesktopUpdateHost, run: Run): Run | undefined {
   for (const name of ["desktop-apply.json", "desktop-handover.json"]) {
     const receipt = h.configDir ? readJson(join(h.configDir, name), 8192) : undefined;
-    if (receipt?.target !== run.target || (receipt.phase !== "installed" && receipt.phase !== "failed")) continue;
+    if (!receipt || receipt.target !== run.target || (receipt.phase !== "installed" && receipt.phase !== "failed")) continue;
     return { ...run, phase: receipt.phase, ...(typeof receipt.reason === "string" ? { reason: receipt.reason } : {}) };
   }
   return undefined;
