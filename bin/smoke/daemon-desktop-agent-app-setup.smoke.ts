@@ -30,7 +30,10 @@ const config = join(root, "config"), manifest = join(config, "cotal", "extension
 for (const dir of [home, native, join(root, "cotal"), join(root, "rt"), join(pkg, "node_modules", "@cotal-ai")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 // A macOS account already has Library. Keep LaunchAgents absent, as the agent-apps smoke does, and let the routing probe the real GUI domain.
 if (process.platform === "darwin") mkdirSync(join(home, "Library"), { mode: 0o700 });
-writeFileSync(join(native, "fakechat-bin"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o755 }); chmodSync(join(native, "fakechat-bin"), 0o755);
+// The installer folder is visible to Agent apps but absent from the bridge's inherited PATH.
+const appBin = join(home, ".local", "bin");
+mkdirSync(appBin, { recursive: true, mode: 0o700 });
+writeFileSync(join(appBin, "fakechat-bin"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o755 }); chmodSync(join(appBin, "fakechat-bin"), 0o755);
 const sys = join(root, "sys");
 mkdirSync(sys, { mode: 0o700 });
 for (const tool of ["sh", "bash", "zsh", "env", "uname", "dirname", "cat"]) {
@@ -55,13 +58,14 @@ registry.register(
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
     // The window between the handler's one resolution and building the run's input: the daemon asks available() there, so removing the
     // space's record here is what a second lookup would see. Only the fixture's own variable and an existing file trigger it.
-    available: () => { const file = process.env.CHAT_REMOVES_SPACE; if (file && existsSync(file)) unlinkSync(file); return true; },
+    available: path => { const file = process.env.CHAT_REMOVES_SPACE; if (file && existsSync(file)) unlinkSync(file); return path?.split(":").includes(${JSON.stringify(appBin)}) === true; },
     connector: { name: "chats", title: "Set up chats", explain: "Adds the fake chat tools.", run(input) {
+      if (!input.resolvedPath?.split(":").includes(${JSON.stringify(appBin)}) || process.env.PATH.split(":").includes(${JSON.stringify(appBin)})) throw Error("setup needs the account path without changing the service path");
       appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ keys: Object.keys(input).sort(), cotal: Array.isArray(input.cotal) && input.cotal.length >= 2, wrote: typeof input.wrote, machineHost: input.machineHost ?? null, signedIn: input.signedIn ?? null }) + "\\n");
       appendFileSync(${JSON.stringify(done)}, "done");
       return "set up";
     } },
-    status: () => existsSync(${JSON.stringify(done)}) ? [{ action: "connector", label: "Chats", state: "ok", text: "set up" }, { label: "Skills", state: "off", text: "not installed" }] : [{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }] });
+    status: input => !input.resolvedPath?.split(":").includes(${JSON.stringify(appBin)}) ? [] : existsSync(${JSON.stringify(done)}) ? [{ action: "connector", label: "Chats", state: "ok", text: "set up" }, { label: "Skills", state: "off", text: "not installed" }] : [{ action: "connector", label: "Chats", state: "off", text: "not set up" }, { label: "Skills", state: "off", text: "not installed" }] });
 `);
 symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(pkg, "node_modules", "@cotal-ai", "core"));
 writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
@@ -121,7 +125,7 @@ try {
   const input = JSON.parse(ran()[0] ?? "{}") as { keys: string[]; cotal: boolean; wrote: string; machineHost: unknown; signedIn: unknown };
   check(input.cotal && input.wrote === "function", `it got this installation's cotal argv and a wrote callback: ${JSON.stringify(input)}`);
   check(input.machineHost === null, "it got no machineHost");
-  check(JSON.stringify(input.keys) === JSON.stringify(["cotal", "wrote"]), `only the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
+  check(JSON.stringify(input.keys) === JSON.stringify(["cotal", "resolvedPath", "wrote"]), `the account path and the CLI's inputs for a computer with no signed-in space: ${JSON.stringify(input.keys)}`);
 
   const after = last(await request({ op: "agent-apps" }));
   const reread = (after.result?.apps as Array<{ name: string; chats?: { rows?: Array<{ state: string }> } }> | undefined)?.find(item => item.name === "fakechat");

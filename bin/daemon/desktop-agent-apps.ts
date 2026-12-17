@@ -170,17 +170,17 @@ async function setupProvider(ref: ExtensionRef): Promise<ConnectorSetupProvider>
 }
 
 /** The provider's own words and status rows. Reading them never runs the setup. A provider that cannot be read leaves no rows. */
-async function chatsOf(app: Declared): Promise<AgentApp["chats"]> {
+async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["chats"]> {
   if (!app.setup) return undefined;
   try {
     const provider = await setupProvider(app.setup);
     const action = provider.connector;
     if (!action) return undefined;
     let rows: readonly ConnectorStatusRow[] | undefined;
-    try { rows = provider.status?.({ version: cliVersion(), skillsRemedy: "run Set up chats" }); } catch { rows = undefined; }
+    try { rows = provider.status?.({ version: cliVersion(), skillsRemedy: "run Set up chats", resolvedPath }); } catch { rows = undefined; }
     // The action is offered only where running it would not be refused for this provider's own platform or readiness limit.
     let available = false;
-    try { available = setupProviderAvailable(provider); } catch { available = false; }
+    try { available = setupProviderAvailable(provider, resolvedPath); } catch { available = false; }
     return { title: action.title, explain: action.explain, ...(rows ? { rows } : {}), ...(available ? { setup: true as const } : {}) };
   } catch { return { title: "Set up chats" }; }
 }
@@ -206,7 +206,7 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
     selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
     signedIn(app, path),
   ]);
-  const chats = await chatsOf(app);
+  const chats = await chatsOf(app, path);
   return { ...base, ...(version ? { version } : {}), ...(chats ? { chats } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
@@ -541,7 +541,7 @@ async function setUpChats(name: string, space: string | undefined, emit: Emit): 
   try {
     const provider = await setupProvider(app.setup);
     emit(`Setting up chats for ${app.install?.title ?? name}`);
-    await runConnectorPersonalSetup(provider, entry, what => emit(shownLine(what)));
+    await runConnectorPersonalSetup(provider, entry, what => emit(shownLine(what)), path);
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", shownLine(error instanceof Error ? error.message : String(error)));

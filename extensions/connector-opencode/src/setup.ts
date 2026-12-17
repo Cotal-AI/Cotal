@@ -15,6 +15,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parse, type ParseError } from "jsonc-parser";
+import { setupCommandEnv } from "@cotal-ai/connector-core";
 import { opencodeLine } from "./opencode-line.js";
 import { registry, type ConnectorSetupInput, type ConnectorSetupProvider, type ConnectorStatusInput, type ConnectorStatusRow } from "@cotal-ai/core";
 
@@ -181,9 +182,9 @@ function discovery() {
 }
 
 /** A service probe alone misses independent servers, including managed launches. Read process names only. */
-function requireStopped(bin: string): void {
+function requireStopped(bin: string, resolvedPath?: string): void {
   const run = (command: string, args: string[]) => {
-    const result = spawnSync(command, args, { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const result = spawnSync(command, args, { env: command === bin ? setupCommandEnv(resolvedPath) : process.env, encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     if (result.status !== 0) throw new Error("Could not check whether OpenCode 2 is stopped. Close OpenCode and run setup again.");
     return result.stdout.trim();
   };
@@ -195,10 +196,10 @@ function requireStopped(bin: string): void {
     throw new Error("Finish or pause your chats, close OpenCode and its servers, then run setup again. Cotal did not restart OpenCode.");
 }
 
-function install({ cotal, machineHost, resolvedBinaries, wrote }: ConnectorSetupInput): string {
+function install({ cotal, machineHost, resolvedBinaries, resolvedPath, wrote }: ConnectorSetupInput): string {
   if (machineHost) return "Personal OpenCode setup is for local chats only";
   const entry = discovery();
-  if (!entry.enabled) requireStopped(process.env.COTAL_OPENCODE_BIN?.trim() || resolvedBinaries?.opencode || "opencode");
+  if (!entry.enabled) requireStopped(process.env.COTAL_OPENCODE_BIN?.trim() || resolvedBinaries?.opencode || "opencode", resolvedPath);
   const placed = place(cotal, wrote);
   if (!entry.enabled) {
     mkdirSync(dirname(entry.path), { recursive: true, mode: 0o700 });

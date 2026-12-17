@@ -74,7 +74,7 @@ A `cotal` you installed with npm or the shell installer keeps running. The app's
 
 Choose **Agent apps** in the sidebar and open an app to see its setup. When you use **Check again** with the keyboard, focus stays on that app or the current heading. If a refresh removes the app, focus returns to the **Agent apps** heading unless you’ve moved elsewhere.
 
-Agents run in an application on this computer, such as Claude Code or Codex. The list shows each app’s logo, status and version when known. A successful sign-in does not by itself mean the background service can launch the app.
+Agents run in an application on this computer, such as Claude Code or Codex. The list shows each app’s logo, status and version when known. Chat setup looks for the app in the same folders as the list, including the folder where the installer put it. A successful sign-in does not by itself mean the background service can launch the app.
 
 Before you choose **Install**, each row says where the installer comes from, such as "installs from claude.ai", and what it installs when that is not the application itself: Hermes "installs uv from astral.sh". A connector that is not one of Cotal's own also shows its npm package, because its title and maker are its own claims.
 
