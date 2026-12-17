@@ -165,8 +165,7 @@ try {
     'dist/cotal.js',
     'dist/daemon-cwd.js',
     'dist/daemon-native.js',
-    'seeded-connectors/_shared/docs-bundle.bin',
-    'seeded-connectors/_shared/docs-index.bin',
+    'seeded-connectors/_shared/placements.json',
     'seeded-connectors/claude/.claude-plugin/plugin.json',
     'seeded-connectors/claude/.mcp.json',
     'seeded-connectors/claude/hooks/hooks.json',
@@ -244,8 +243,9 @@ try {
     const pkgJson = JSON.parse(readFileSync(join(cotalScope, pkg, 'package.json'), 'utf8'));
     specs.push(`@cotal-ai/${pkg}`);
     if (pkgJson.exports && typeof pkgJson.exports === 'object') {
-      for (const key of Object.keys(pkgJson.exports)) {
-        if (key === '.' || key === './package.json' || key === './engine/worker-entry' || key.includes('*')) continue;
+      for (const [key, target] of Object.entries(pkgJson.exports)) {
+        // An export that names a data file, such as a .bin, is not a module.
+        if (key === '.' || key === './package.json' || key === './engine/worker-entry' || key.includes('*') || (typeof target === 'string' && !/\.(?:js|mjs|cjs)$/.test(target))) continue;
         specs.push(`@cotal-ai/${pkg}/${key.slice(2)}`);
       }
     }

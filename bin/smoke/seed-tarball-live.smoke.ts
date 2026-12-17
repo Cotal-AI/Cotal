@@ -11,8 +11,8 @@
  *    `package.json` and no `seeded-connectors/`, so only resolving it reaches the payloads
  *  - each connector registers into THE BINARY'S single `@cotal-ai/core` (ext add asserts this; a
  *    dual-core install would fail it), recorded `source:"seeded"`
- *  - the docs data every connector reads ships once, in `seeded-connectors/_shared`; the seed puts it
- *    back in each installed connector, and `cotal update` verifies those copies against it
+ *  - the docs data every connector reads ships once, in the connector-core `cotal-ai` depends on; the seed
+ *    puts it back in each installed connector, and `cotal update` verifies those copies against it
  *
  * Broker-free and deterministic. Needs `npm` + `pnpm` on PATH and network for third-party deps.
  * Run: pnpm smoke:seed-tarball:live
@@ -827,13 +827,10 @@ try {
     "bundled web payload ships the client page and its bundle manifest in dist",
     listing.includes(`${webBase}/index.html`) && listing.includes(`${webBase}/bundle-licenses.json`),
   );
-  // Every connector bundle reads the same docs data from beside itself; the tarball carries it once.
-  const docsEntries = listing.split("\n").filter((line) => /\/docs-(bundle|index)\.bin$/.test(line)).sort();
-  check(
-    "cotal-ai tarball ships each docs file once, in seeded-connectors/_shared",
-    docsEntries.join(" ") === "package/seeded-connectors/_shared/docs-bundle.bin package/seeded-connectors/_shared/docs-index.bin",
-    docsEntries,
-  );
+  // Every connector bundle reads the same docs data from beside itself; the seeded payloads carry none of it,
+  // because the connector-core cotal-ai depends on ships it.
+  const docsEntries = listing.split("\n").filter((line) => /\/docs-(bundle|index)\.bin$/.test(line) && line.includes("package/seeded-connectors/"));
+  check("cotal-ai tarball ships no docs file under seeded-connectors", docsEntries.length === 0, docsEntries);
   check("cotal-ai tarball ships the shared-file placements", listing.includes("package/seeded-connectors/_shared/placements.json"));
   check("cotal-ai tarball ships the connector installer folders", listing.includes("package/dist/daemon/seeded-installers.json"));
   const packedPkg = execFileSync("tar", ["xzf", cotalTgz, "-O", "package/package.json"], { env: cleanEnv, encoding: "utf8" });
@@ -972,8 +969,10 @@ try {
     claude: "@cotal-ai/connector-claude-code", opencode: "@cotal-ai/connector-opencode", codex: "@cotal-ai/connector-codex",
     hermes: "@cotal-ai/connector-hermes", jcode: "@cotal-ai/connector-jcode", pi: "@cotal-ai/pi", web: "@cotal-ai/web",
   };
-  const sharedDir = join(prefix, "node_modules", "cotal-ai", "seeded-connectors", "_shared");
-  const placements = (JSON.parse(readFileSync(join(sharedDir, "placements.json"), "utf8")) as { placements: Record<string, string[]> }).placements;
+  const cotalRoot = join(prefix, "node_modules", "cotal-ai");
+  const coreDist = join(cotalRoot, "node_modules", "@cotal-ai", "connector-core", "dist");
+  const sharedDir = existsSync(join(coreDist, "docs-bundle.bin")) ? coreDist : join(prefix, "node_modules", "@cotal-ai", "connector-core", "dist");
+  const placements = (JSON.parse(readFileSync(join(cotalRoot, "seeded-connectors", "_shared", "placements.json"), "utf8")) as { placements: Record<string, string[]> }).placements;
   // Every connector bundles the docs data; the web dashboard does not.
   const connectors = Object.keys(seededPkgs).filter((name) => name !== "web");
   check("every connector, and only a connector, shipped its docs data in the shared copy", Object.keys(placements).sort().join(" ") === [...connectors].sort().join(" "), Object.keys(placements));

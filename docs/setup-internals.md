@@ -422,9 +422,14 @@ browser libraries, with each one's name, version, license, and sha512. Those lib
 DOMPurify, ship as opaque `dist` bytes and are not runtime dependencies.
 
 Every connector bundle reads the same `cotal_docs` data (`docs-bundle.bin`, `docs-index.bin`,
-`SEEDED_SHARED_FILES`) from beside itself. The prepack therefore ships one copy of each file in
-`seeded-connectors/_shared/` and removes the per-connector copies. It refuses copies that differ.
-`_shared/placements.json` records each file's sha256 and every path the prepack removed it from.
+`SEEDED_SHARED_FILES`) from beside itself. `cotal-ai` already ships those files in the
+`@cotal-ai/connector-core` it depends on, so the prepack removes the per-connector copies and refuses
+any that differ from that one. `seeded-connectors/_shared/placements.json` (version 2) records each
+file's sha256 and every path the prepack removed it from, and the seed store reads the bytes from
+connector-core's `docs-bundle.bin` and `docs-index.bin` exports, resolved from the `cotal-ai` folder that
+owns the payload, checks the bytes against the recorded digest and writes those same bytes. The digest
+proves the bytes and says nothing about where the file was found. A version 1 manifest, from an earlier
+release, has the files beside it in `_shared` and is read the same way.
 
 `seed/paths.ts:shippedSourceDir` resolves each payload. In a source checkout it is the live source
 directory, `extensions/<pkg>` for a connector and `implementations/web` for `web`. In a published
