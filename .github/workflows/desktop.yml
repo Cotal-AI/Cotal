@@ -62,6 +62,8 @@ on:
       - 'bin/smoke/daemon-install-*.smoke.*'
       - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
       - 'bin/smoke/daemon-desktop-agent-apps.smoke.ts'
+      - 'bin/smoke/daemon-desktop-agent-app-setup.smoke.ts'
+      - 'bin/smoke/_user-service-fixture.ts'
       - 'bin/smoke/codex-windows-process-census.ts'
       - 'extensions/connector-codex/**'
       - 'implementations/manager/src/harness-resolution.ts'
