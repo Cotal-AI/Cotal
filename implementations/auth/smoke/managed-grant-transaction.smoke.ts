@@ -116,7 +116,11 @@ function subtreeCells(): void {
     const child = { ...make("cycle_child", key(root)), scope: ["admin"] };
     put(child);
     const before = snapshot(root);
-    put({ ...root, parent: key(child) });
+    const rootFile = join(managedActorLedgerDir(dir), auth.ledgerRowFilename(owner, root.actor));
+    const rootBytes = readFileSync(rootFile, "utf8");
+    assert.throws(() => put({ ...root, parent: key(child) }), /a write never changes/);
+    assert.equal(readFileSync(rootFile, "utf8"), rootBytes);
+    writeFileSync(rootFile, JSON.stringify({ ...JSON.parse(rootBytes), parent: key(child) }), { mode: 0o600 });
     assert.throws(() => snapshot(root), /delegation cycle/);
     assert.deepEqual(commitManagedGrantSubtreeRevoke(dir, before), { status: "changed" });
     assert.equal(read(root)?.parent, key(child));
