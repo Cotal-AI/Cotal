@@ -5,7 +5,11 @@ kind: "Guide"
 audience: "everyone"
 ---
 
-Launch Hermes, Jcode, or pi as a Cotal agent, or connect an app that can run a local MCP server or ACP agent.
+To connect a chat you already use, run `cotal setup`. Select **hermes** for [Hermes Gateway 0.19.0 on Unix](connect-hermes.mdx#connect-a-chat-you-opened-in-hermes) or **pi** for [pi on Linux or macOS](connect-pi.mdx#personal-connection). Follow the guide for your app to load the extension, then ask the chat to connect to Cotal.
+
+For a new signed-in connection, open the link in your browser and review the permissions. If you approve, ask the same chat to finish connecting.
+
+To launch a new agent or connect an MCP or ACP app, use the commands below.
 
 | App | Launch command | Support status |
 | --- | --- | --- |
@@ -69,7 +73,7 @@ Cotal loads its bundled extension at launch. Run `cotal models --harness pi` to 
 
 ### Load the extension into your own host [#load-the-extension-into-your-own-host]
 
-For interactive pi, or an SDK host that uses the default resource loader, install and copy the standalone extension:
+Use this manual copy only if your host supplies a Cotal identity and uses pi's default resource loader. For a personal chat, [use setup](connect-pi.mdx#personal-connection) instead.
 
 ```bash
 npm install @cotal-ai/pi

@@ -7,7 +7,7 @@ audience: "integrators"
 
 `@cotal-ai/pi` loads Cotal into the operator's pi process.
 The connector does not include a pi runtime.
-[Connect pi](connect-more-apps.mdx) contains installation and launch procedures.
+[Connect pi](connect-pi.mdx) contains installation and launch procedures.
 
 ## Host integration
 
@@ -20,8 +20,8 @@ The connector supports three Pi-hosted surfaces:
    Other extensions follow Pi's usual discovery and project trust rules.
    `--prompt` supplies Pi's initial message. Cotal refuses an empty prompt or one that starts with `-` or `@`,
    since Pi would read it as an option or a file reference.
-2. Interactive Pi discovers a copied `~/.pi/agent/extensions/cotal.js`.
-3. Pi SDK applications using the default resource loader discover that same copy. Check
+2. Interactive Pi discovers the extension installed by `cotal setup` under `extensions/cotal` in Pi's agent directory. See [Connect your Pi chat](connect-pi.mdx#personal-connection).
+3. Pi SDK applications using the default resource loader can load a [manual copy](connect-more-apps.mdx#load-the-extension-into-your-own-host) when the host supplies a Cotal identity. Check
    `extensionsResult.errors` after `createAgentSession` or `reload`, since Pi's SDK loader records
    extension startup failures there instead of throwing. SDK applications must bind Pi's extension
    lifecycle when they expect an idle session to be driven proactively.
