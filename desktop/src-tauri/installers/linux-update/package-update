@@ -57,7 +57,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 chmod 755 "$work"
 cd "$work"
-from=0.0.0 target=0.0.0
+from='' target=''
 
 receipt() {
   can_run || exit 0
