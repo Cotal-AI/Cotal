@@ -30,6 +30,7 @@ import { createPiSteer, PI_STEER_CUSTOM_TYPE, type PiSteer, type PiSteerDetails 
 import { savedProjectTrust } from "./trust.js";
 import { piForkSource } from "./fork-source.js";
 import { runsQualifiedPi } from "./saved-sessions.js";
+import { registerPiPersonal } from "./personal.js";
 
 const CUSTOM_TYPE = "cotal-inbox";
 const RUNTIMES = Symbol.for("cotal.pi.runtimes");
@@ -243,9 +244,9 @@ function createRuntime(
   return runtime;
 }
 
-/** Load Cotal into the operator's Pi. With no mesh identity this extension is completely inert. */
+/** Load Cotal into the operator's Pi. */
 export default async function cotalMesh(pi: ExtensionAPI, opts?: { piVersion?: string }): Promise<void> {
-  if (!hasIdentity()) return;
+  if (!hasIdentity()) return registerPiPersonal(pi, import.meta.url);
   if (typeof pi.sendMessage !== "function" || typeof pi.registerMessageRenderer !== "function" || typeof pi.on !== "function") {
     throw new Error("pi connector: this Pi version lacks the required custom-message lifecycle API (requires Pi 0.79.10)");
   }

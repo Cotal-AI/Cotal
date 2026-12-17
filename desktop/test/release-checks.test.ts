@@ -36,10 +36,10 @@ function sizeCheck(archiveBytes: number) {
 test("the size check measures the macOS update archive against the download ceiling", () => {
   const over = sizeCheck(80_000_000);
   assert.equal(over.status, 1, over.stdout);
-  assert.match(over.stderr, /installer macos\/Cotal\.app\.tar\.gz size 80\.00 MB exceeds ceiling 75 MB/);
+  assert.match(over.stderr, /installer macos\/Cotal\.app\.tar\.gz size 80\.00 MB exceeds ceiling 78 MB/);
   const under = sizeCheck(1_000_000);
   assert.equal(under.status, 0, under.stderr);
-  assert.match(under.stdout, /1\.00 MB {2}macos\/Cotal\.app\.tar\.gz \[ceiling: 75 MB\]/);
+  assert.match(under.stdout, /1\.00 MB {2}macos\/Cotal\.app\.tar\.gz \[ceiling: 78 MB\]/);
 });
 
 const debCell = (failAt: string) => spawnSync("docker", [

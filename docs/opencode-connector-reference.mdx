@@ -111,9 +111,7 @@ update does not check the session revision.
 
 ## Version support
 
-OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there
-is no plugin to install; the connector auto-wires at spawn. You only need the `opencode` binary
-on your PATH. (Claude Code, by contrast, installs a plugin because its wake channel needs one.)
+Managed launches load the connector when the agent starts. To [connect a chat you opened](connect-opencode.mdx#personal) in OpenCode 2, select OpenCode in `cotal setup` first.
 
 The connector supports two OpenCode lines: 1.x (`opencode-ai` 1.16 and later) and 2.x
 (`@opencode/cli` 2.0 and later). It detects the line from `opencode --version` at spawn. An

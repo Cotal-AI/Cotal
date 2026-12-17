@@ -7,8 +7,10 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
+import { cliVersion } from "@cotal-ai/cli/version";
+import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { statusReading } from "./agent-app-status.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
@@ -36,9 +38,11 @@ export interface AgentApp {
   /** The npm package of a connector that is not Cotal's own, so the person sees who declared the
    *  installer before choosing Install. Absent for an official connector. */
   readonly package?: string;
+  /** What the connector's own setup provider says about this person's chats. Absent when the connector declares no provider. */
+  readonly chats?: { readonly title: string; readonly explain?: string; readonly rows?: readonly ConnectorStatusRow[]; readonly setup?: true };
 }
 
-interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall }
+interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall; readonly setup?: ExtensionRef | null }
 type Emit = (line: string) => void;
 type ApprovalOutput = { url: (line: string) => string | undefined; local: boolean };
 const installerTimeoutMs = 15 * 60_000;
@@ -65,7 +69,7 @@ function declaredApps(): readonly Declared[] {
   if (!existsSync(extensionsManifestPath())) return shippedInstallers()?.apps ?? [];
   return loadExtensionsManifest().extensions.flatMap(ext => extensionConnectors(ext).map(connector => ({ connector, pkg: ext.pkg })))
     .filter(({ connector }) => connector.requires.length > 0)
-    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
+    .map(({ connector, pkg }) => ({ name: connector.name, pkg, requires: connector.requires, ...(connector.setup ? { setup: connector.setup } : {}), ...(connector.install === undefined ? {} : { install: checkedHarnessInstall(connector.name, connector.requires, connector.install) }) }));
 }
 
 function declared(name: string): Declared {
@@ -160,6 +164,27 @@ async function signedIn(app: Declared, path: string): Promise<boolean | undefine
   } catch { return undefined; }
 }
 
+async function setupProvider(ref: ExtensionRef): Promise<ConnectorSetupProvider> {
+  const loaded = registry.all().find(ext => ext.kind === ref.kind && ext.name === ref.name);
+  return (loaded ?? await materializeFromManifest<ConnectorSetupProvider>(ref)) as ConnectorSetupProvider;
+}
+
+/** The provider's own words and status rows. Reading them never runs the setup. A provider that cannot be read leaves no rows. */
+async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["chats"]> {
+  if (!app.setup) return undefined;
+  try {
+    const provider = await setupProvider(app.setup);
+    const action = provider.connector;
+    if (!action) return undefined;
+    let rows: readonly ConnectorStatusRow[] | undefined;
+    try { rows = provider.status?.({ version: cliVersion(), skillsRemedy: "run Set up chats", resolvedPath }); } catch { rows = undefined; }
+    // The action is offered only where running it would not be refused for this provider's own platform or readiness limit.
+    let available = false;
+    try { available = setupProviderAvailable(provider, resolvedPath); } catch { available = false; }
+    return { title: action.title, explain: action.explain, ...(rows ? { rows } : {}), ...(available ? { setup: true as const } : {}) };
+  } catch { return { title: "Set up chats" }; }
+}
+
 async function row(app: Declared, path: string, verifiedCodexVersion?: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
@@ -181,7 +206,8 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
     selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
     signedIn(app, path),
   ]);
-  return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
+  const chats = await chatsOf(app, path);
+  return { ...base, ...(version ? { version } : {}), ...(chats ? { chats } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
 function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
@@ -504,10 +530,30 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean): Promi
   return await row(app, path);
 }
 
+/** Run the connector's own personal setup once, then read the app again. A failure keeps the provider's message and remedy. */
+async function setUpChats(name: string, space: string | undefined, emit: Emit): Promise<AgentApp> {
+  const app = declared(name);
+  if (!app.setup) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no chat setup the app can run`);
+  // The one resolution of the supplied space: the run below uses this entry and never looks the space up again.
+  const entry = space === undefined ? undefined : findMesh(space);
+  if (space !== undefined && !entry) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `this computer has no space named ${space}; chats were not set up`);
+  const path = await accountPath();
+  try {
+    const provider = await setupProvider(app.setup);
+    emit(`Setting up chats for ${app.install?.title ?? name}`);
+    await runConnectorPersonalSetup(provider, entry, what => emit(shownLine(what)), path);
+  } catch (error) {
+    if (error instanceof CommandFailure) throw error;
+    throw new CommandFailure("failed", "OPERATION_FAILED", shownLine(error instanceof Error ? error.message : String(error)));
+  }
+  return await row(app, path);
+}
+
 export type AgentAppRequest =
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
   | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
-  | { readonly op: "agent-app-sign-in"; readonly name: string };
+  | { readonly op: "agent-app-sign-in"; readonly name: string }
+  | { readonly op: "agent-app-setup"; readonly name: string; readonly space?: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
 type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pending"; readonly reason: "agents-running" | "generation-pending" | "unconfirmed" | "another-installation" };
 export type AgentAppResult = ({ readonly apps: readonly AgentApp[]; readonly management: AppManagement }
@@ -569,6 +615,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
   if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
+  if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress) };
   try {
     return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
   } catch (error) {

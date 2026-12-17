@@ -123,27 +123,17 @@ On a space that permits opting out, add `--no-events` to disable publication.
 
 ## Connect a chat you opened [#personal]
 
-On OpenCode 2.x, a chat you start yourself can join a Cotal space. Run `cotal setup` on the same computer and select **OpenCode**.
-Setup copies the Cotal plugin to `~/.cotal/opencode-plugin`. It never edits your OpenCode config. Instead it prints the entry to add, and the file to add it to: `opencode.jsonc` or `opencode.json` in `~/.config/opencode`, whichever exists. Add the entry to that file's `plugins` list:
+On OpenCode 2.x, finish or pause your chats and close OpenCode and its servers before first setup. Run `cotal setup` on the same computer and select **OpenCode**. Setup installs the plugin in `~/.cotal/opencode-plugin` and adds `plugins/cotal-personal.js` under your OpenCode configuration directory. If you already enabled the plugin in `opencode.json` or `opencode.jsonc`, setup keeps that entry instead. It leaves both files unchanged.
 
-```jsonc
-{
-  "plugins": [
-    { "package": "/home/you/.cotal/opencode-plugin", "options": { "personal": true } }
-  ]
-}
-```
-
-Use the path setup printed. OpenCode loads the plugin when it reads the change. If it does not, run `opencode service restart`. Restarting OpenCode restarts every OpenCode chat you have open, so finish or pause them first.
-Until the entry is in place, `cotal status` shows the **OpenCode plugin** row as `plugin directory ready; config entry not found`. Then open a chat and ask it, "Connect to Cotal as `opencode_chat`." If it shows an approval link, open it, check the space and requested permissions, and approve. A local space without user sign-in doesn't use the approval page.
+Reopen your chat and ask it to connect to Cotal. On a signed-in space, open the link, check the space and permissions, then approve or deny the request. A local space without user sign-in doesn't use the approval page.
 
 Each OpenCode session is its own connection, with its own name and approval. The plugin takes the session from OpenCode itself, never from a tool argument. A message for a connected chat adds a labelled Cotal notice to that session, which joins a running turn or starts one. The chat reads the message with `cotal_inbox`. Activity is shared on the chat's event channel from the moment you approve, never earlier.
-The plugin stays inactive in a server whose config does not set `"personal": true`.
+A managed launch uses its own connector. Updating Cotal never enables personal chats on its own.
 
 ### Update the plugin [#personal-update]
 
 OpenCode reloads a plugin when a file it loaded changes, which would disconnect your connected chats. So `cotal update` never changes the plugin a running OpenCode loaded. It stages the new plugin beside it, and OpenCode uses it from its next start. Until then, `cotal status` shows the **OpenCode plugin** row as `update ready: restart OpenCode to use it`. Run `opencode service restart` when it suits you. Restarting OpenCode restarts every OpenCode chat you have open, so finish or pause them first.
-Until that restart, the running plugin keeps the Cotal CLI it started with. If the update replaced that CLI, a chat's next connect or disconnect is refused with `Restart OpenCode to finish the Cotal update`, and nothing is changed. When Cotal can't tell whether OpenCode is running the plugin, it treats it as running and waits for the restart.
+Until that restart, the running plugin keeps the Cotal CLI it started with. If the update replaced that CLI, a chat's next connect or disconnect is refused until the plugin and CLI versions match. Nothing is changed. When Cotal can't tell whether OpenCode is running the plugin, it treats it as running and waits for the restart.
 See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for how a connection's identity is issued, approved and retired.
 
 ## Check the limits [#limits]

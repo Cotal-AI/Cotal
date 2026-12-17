@@ -144,7 +144,7 @@ async function app(after: After, stuck = false, refuseFirst = true, holdSetup = 
     if ((event.target as HTMLElement | null)?.id === "connect") connectClicks.push({ atMs: now - (refusedAt ?? 0), setups: setupsAt.length });
   }, true);
   const text = (id: string) => doc.getElementById(id)?.textContent ?? "";
-  const panes = () => ({ home: text("connection-description"), settings: text("settings-update-summary") });
+  const panes = () => ({ home: text(doc.getElementById("applied-update")!.hidden ? "connection-description" : "applied-update"), settings: text("settings-update-summary") });
   const count = (op: string) => calls.filter(call => call.op === op).length;
   /** Run to `until`, then on to the next status read the window makes and let it settle, so what is sampled comes from a read
    *  newer than `until`. Returns the instant of that read. */
@@ -234,13 +234,13 @@ test("control: with an agent running during the cooldown, the panes keep the run
   } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
 });
 
-test("control: a failed restart during the cooldown keeps its failure text", async () => {
+test("control: a legacy refusal reason during cooldown cannot establish a failed restart", async () => {
   const a = await app("failed");
   try {
     const at = await refusedOnce(a);
     await a.runTo(at + 120_000);
     const panes = shown("panes after a failed restart", a.panes());
-    assert.equal(panes.home, "Couldn't restart the background service.");
+    assert.equal(panes.home, "Cotal couldn't confirm the new version is running.");
     assert.notEqual(panes.settings, CHECKING);
   } catch (error) { failed(a, error); } finally { a.dom.window.close(); }
 });

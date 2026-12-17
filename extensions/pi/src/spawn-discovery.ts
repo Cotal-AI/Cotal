@@ -7,7 +7,7 @@ const MARKER = "/* @cotal-ai/pi standalone */";
 const LEGACY_HEADER = "import { createRequire as __cotalCreateRequire } from 'node:module';";
 const INSTALLED = Symbol.for("cotal.pi.spawn-discovery");
 
-function hasStandaloneSignature(path: string): boolean {
+export function hasStandaloneSignature(path: string): boolean {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);

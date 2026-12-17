@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,11 +16,17 @@ check("the built Hermes package entry loads under plain Node", result.status ===
 const dir = mkdtempSync(join(tmpdir(), "hermes-bundle-"));
 try {
   const record = join(dir, "setup.json");
-  writeFileSync(record, JSON.stringify({ argv: [process.execPath, "unused-fixture-cli"], release: "fixture" }));
   const connected = fileURLToPath(new URL("../dist/connected.mjs", import.meta.url));
-  const child = spawnSync(process.execPath, [connected, record, dir, dir], {
-    env: { ...env, HOME: dir }, input: "", stdio: ["pipe", "pipe", "ignore"], encoding: "utf8", timeout: 30_000,
-  });
+  const start = (release: string) => {
+    writeFileSync(record, JSON.stringify({ argv: [process.execPath, "unused-fixture-cli"], release }));
+    return spawnSync(process.execPath, [connected, record, dir, dir], {
+      env: { ...env, HOME: dir }, input: "", encoding: "utf8", timeout: 30_000,
+    });
+  };
+  const stale = start("fixture");
+  check("a mismatched setup record is refused before the handshake",
+    stale.status === 1 && !stale.stdout && stale.stderr.includes("The Hermes plugin and setup record differ."));
+  const child = start(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
   let ready = false;
   try {
     const handshake = JSON.parse(child.stdout.trim()) as { tools?: { name?: string }[] };

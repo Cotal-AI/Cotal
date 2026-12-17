@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
-import { registry, type ConnectorSetupProvider } from "@cotal-ai/core";
+import { acquireLock, registry, type ConnectorSetupInput, type ConnectorSetupProvider } from "@cotal-ai/core";
 import { hermesSourceHome } from "./saved-sessions.js";
 
 const NAME = "cotal-connected";
@@ -62,51 +62,105 @@ function put(path: string, value: string): void {
   try { renameSync(scratch, path); } catch (error) { unlinkSync(scratch); throw error; }
 }
 
-const provider: ConnectorSetupProvider = {
-  kind: "connector-setup", name: "hermes",
-  connector: {
-    name: "hermes-connected", title: "Connect Hermes chats", explain: "Installs an opt-in plugin for chats you open in Hermes.",
-    run({ cotal, wrote, machineHost }) {
-      if (machineHost || process.platform === "win32") return "Connected Hermes setup requires a person's local Unix gateway";
-      const home = hermesSourceHome();
-      const config = join(home, "config.yaml");
-      regular(config);
-      const readConfig = () => existsSync(config) ? readFileSync(config, "utf8") : "";
-      const before = readConfig();
-      const after = enableConnectedPlugin(before);
-      const dir = join(home, "plugins", NAME);
-      const release = (JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version;
-      const record = JSON.stringify({ argv: cotal, release });
-      if (existsSync(dir)) {
-        if (lstatSync(dir).isSymbolicLink() || !existsSync(join(dir, "setup.json")) || readFileSync(join(dir, "setup.json"), "utf8") !== record)
-          throw new Error("The installed Cotal plugin for Hermes differs from this release. Stop Hermes, remove only the cotal-connected plugin folder, and run Cotal setup again.");
-      } else {
-        const plugins = join(home, "plugins");
-        mkdirSync(plugins, { recursive: true, mode: 0o700 });
-        const staging = join(plugins, `.cotal-connected-${randomUUID()}`);
-        mkdirSync(staging, { mode: 0o700 });
-        try {
-          copyFileSync(join(ROOT, "plugin", "cotal", "connected_plugin.py"), join(staging, "__init__.py"));
-          copyFileSync(join(ROOT, "dist", "connected.mjs"), join(staging, "connected.mjs"));
-          put(join(staging, "plugin.yaml"), `name: ${NAME}\nkind: standalone\nversion: ${release}\n`);
-          put(join(staging, "setup.json"), record);
-          renameSync(staging, dir);
-        } finally {
-          if (existsSync(staging)) {
-            for (const asset of ["__init__.py", "connected.mjs", "plugin.yaml", "setup.json"]) {
-              const file = join(staging, asset);
-              if (existsSync(file)) unlinkSync(file);
-            }
-            rmdirSync(staging);
+const manifest = (release: string) => `name: ${NAME}\nkind: standalone\nversion: ${release}\n`;
+const digest = (data: string) => createHash("sha256").update(data).digest("hex");
+const pluginDir = () => join(hermesSourceHome(), "plugins", NAME);
+
+function installed(dir: string) {
+  const folder = lstatSync(dir, { throwIfNoEntry: false });
+  if (!folder) return;
+  if (!folder.isDirectory()) throw new Error("Expected a regular Hermes plugin directory");
+  const record = join(dir, "setup.json");
+  regular(record);
+  const saved = JSON.parse(readFileSync(record, "utf8"));
+  if (!Array.isArray(saved?.argv) || saved.argv.length < 2 || !saved.argv.every((a: unknown) => typeof a === "string" && a) || typeof saved.release !== "string")
+    throw new Error("Unrecognized Hermes plugin setup record");
+  for (const name of ["__init__.py", "connected.mjs", "plugin.yaml"]) {
+    const path = join(dir, name);
+    regular(path);
+    const bytes = readFileSync(path, "utf8");
+    if ((saved.files && saved.files[name] !== digest(bytes)) || (name === "plugin.yaml" && bytes !== manifest(saved.release)))
+      throw new Error(`Cotal cannot replace the modified Hermes plugin file ${path}`);
+  }
+  return saved as { release: string; argv: string[]; files?: Record<string, string> };
+}
+
+function place({ cotal, wrote, machineHost }: ConnectorSetupInput, refresh: boolean): string {
+  if (machineHost || process.platform === "win32") return "Connected Hermes setup requires a person's local Unix gateway";
+  const home = hermesSourceHome();
+  const dir = pluginDir();
+  if (refresh && !existsSync(join(dir, "setup.json"))) return "not installed";
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const lock = acquireLock(join(home, ".cotal-connected.lock"));
+  try {
+    const previous = installed(dir);
+    if (refresh && !previous) return "not installed";
+    const config = join(home, "config.yaml");
+    regular(config);
+    const before = existsSync(config) ? readFileSync(config, "utf8") : "";
+    const enable = !refresh && enableConnectedPlugin(before) !== before;
+    const release = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string;
+    const assets: Record<string, string> = {
+      "__init__.py": readFileSync(join(ROOT, "plugin", "cotal", "connected_plugin.py"), "utf8"),
+      "connected.mjs": readFileSync(join(ROOT, "dist", "connected.mjs"), "utf8"),
+      "plugin.yaml": manifest(release),
+    };
+    const files = Object.fromEntries(Object.entries(assets).map(([name, text]) => [name, digest(text)]));
+    const record = JSON.stringify({ argv: cotal, release, files });
+    if (!previous || readFileSync(join(dir, "setup.json"), "utf8") !== record) {
+      mkdirSync(join(home, "plugins"), { recursive: true, mode: 0o700 });
+      const staging = mkdtempSync(join(home, ".cotal-connected-"));
+      try {
+        for (const [name, text] of Object.entries(assets)) put(join(staging, name), text);
+        put(join(staging, "setup.json"), record);
+        if (!previous) renameSync(staging, dir);
+        else {
+          // Older releases kept no hashes. Preserve their original files before the first upgrade.
+          if (!previous.files) {
+            const backup = mkdtempSync(join(home, ".cotal-connected-backup-"));
+            for (const name of [...Object.keys(assets), "setup.json"]) put(join(backup, name), readFileSync(join(dir, name), "utf8"));
+            wrote?.("Previous Hermes plugin", backup);
           }
+          for (const name of [...Object.keys(assets), "setup.json"]) renameSync(join(staging, name), join(dir, name));
         }
-      }
-      if (before !== after) {
-        writeConnectedOptIn(config, before);
-        wrote?.("Enabled the connected Hermes plugin", config);
-      }
-      return "Restart Hermes when ready, reopen your chat, and ask it to connect with cotal_connect.";
-    },
+      } finally { rmSync(staging, { recursive: true, force: true }); }
+      wrote?.("Connected Hermes plugin", dir);
+    }
+    if (enable) {
+      writeConnectedOptIn(config, before);
+      wrote?.("Enabled the connected Hermes plugin", config);
+    }
+    return "Restart Hermes when ready, reopen your chat, and ask it to connect to Cotal.";
+  } finally { lock.release(); }
+}
+
+export const hermesSetupProvider: ConnectorSetupProvider = {
+  kind: "connector-setup", name: "hermes",
+  available: () => process.platform !== "win32",
+  connector: {
+    name: "hermes-connected", title: "Connect Hermes chats", explain: "Installs an opt-in plugin for chats you open in Hermes Gateway 0.19.0. Restart the gateway after setup.",
+    run: input => place(input, false),
+  },
+  refresh: {
+    name: "hermes-connected-refresh", title: "Refresh the Hermes plugin", explain: "Update an installed Hermes plugin without enabling it.",
+    run: input => place(input, true),
+  },
+  refreshOwed({ version }) {
+    try {
+      const saved = installed(pluginDir());
+      return !!saved && saved.release !== version;
+    } catch { return undefined; }
+  },
+  status({ version }) {
+    const label = "Hermes plugin";
+    try {
+      const saved = installed(pluginDir());
+      if (!saved) return [{ label, action: "connector", state: "off", text: "not installed" }];
+      if (saved.release !== version) return [{ label, action: "connector", state: "warn", text: "stale · run `cotal update`" }];
+      const config = readFileSync(join(hermesSourceHome(), "config.yaml"), "utf8");
+      if (enableConnectedPlugin(config) !== config) return [{ label, action: "connector", state: "off", text: "not enabled" }];
+      return [{ label, action: "connector", state: "ok", text: "installed and enabled" }];
+    } catch { return [{ label, action: "connector", state: "warn", text: "check the Hermes plugin and run `cotal setup`" }]; }
   },
 };
 
@@ -119,4 +173,4 @@ export function writeConnectedOptIn(config: string, before: string): void {
   if (after !== before) put(config, after);
 }
 
-registry.register(provider);
+registry.register(hermesSetupProvider);

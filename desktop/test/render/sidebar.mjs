@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 const panes = [
   ["connection", "#connection-title"],
   ["apps", "#apps-title"],
+  ["running", "#agents-heading"],
   ["settings", "#settings-title"],
 ];
 const cloud = "https://cotal.cloud/api/auth";
@@ -184,9 +185,17 @@ export function sidebarScenarios(fixtures) {
         if (pane !== "connection") assert.equal(await page.locator("#journey").isVisible(), false, `${name}: no journey outside Connection`);
         const titleY = await assertTopAligned(page, name, title);
         closeTo(titleY, connectionY, `${name}: same title y as Connection`);
-        const description = await paneDescription(page, name, titleY);
-        closeTo(description.y, connectionDescriptionY, `${name}: same description y as Connection`);
-        await assertFirstContent(page, name, pane, state, description);
+        if (pane === "running") {
+          const card = page.locator("#running-panel .row-group");
+          assert.ok(await card.isVisible(), `${name}: inventory follows the heading`);
+          const heading = await title.boundingBox(), box = await card.boundingBox();
+          closeTo(box.y - heading.y - heading.height, 8, `${name}: list inset`);
+          assert.equal(await card.locator("#agents-empty:visible, #agents-unavailable:visible, #agent-list:visible").count(), 1);
+        } else {
+          const description = await paneDescription(page, name, titleY);
+          closeTo(description.y, connectionDescriptionY, `${name}: same description y as Connection`);
+          await assertFirstContent(page, name, pane, state, description);
+        }
         await assertSurface(page, state);
         await assertPaneReachable(page, name);
         if (state === "ready" && pane === "settings") {

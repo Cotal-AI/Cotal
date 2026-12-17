@@ -141,8 +141,9 @@ function exitUnlessOpenCodeSetsUp(message: string): void {
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
-  // A plain `opencode` stays inert unless the person's config turned on personal chats.
-  if (!hasIdentity()) return personalModeOn(ctx.options) ? setupPersonalOnce(ctx) : undefined;
+  // The personal discovery entry can also be visible to a managed launch. Only the launch plugin owns that seat.
+  if (personalModeOn(ctx.options)) return hasIdentity() ? undefined : setupPersonalOnce(ctx);
+  if (!hasIdentity()) return;
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? previous.adopt?.(ctx) : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";

@@ -2,13 +2,14 @@ import { principalKey } from "@cotal-ai/core";
 import { existsSync } from "node:fs";
 import {
   AguiEmitter, AguiEmitterHolder, DeltaJournal, DeltaMergedSource, EventWal, FileSubjectFrontier,
-  ensureEventWalDir, resolveEventsStateRoot, streamSeed,
+  ensureEventWalDir, eventWalLocation, JsonlFileSource, resolveEventsStateRoot, streamSeed,
   type DisplayedRun, type HeldEventWalLocation, type Merged, type MeshAgent, type PrincipalLock,
 } from "@cotal-ai/connector-core";
 import { createTrackedPiMapper, piStreamKey, type PiSessionEntry, type TrackedPiMapper } from "./agui-map.js";
 import { PiSessionSource } from "./agui-source.js";
 
 const FIRST_FILE = "pi:first-file";
+const personalWriters = new Set<string>();
 
 /** The fields of Pi's `message_update` event a delta is taken from. */
 interface PiStreamUpdate {
@@ -40,6 +41,7 @@ export class PiEvents {
   private path?: string;
   private pending: Promise<void> = Promise.resolve();
   private closing = false;
+  private personalLock?: string;
 
   /** @param stopped Told of each failure that stopped this seat's event plane, with the delay before
    *  the holder re-establishes it (`0` for at once), or `null` for a failure of this adapter's own
@@ -50,6 +52,7 @@ export class PiEvents {
     private readonly stopped: (error: Error, retryInMs: number | null) => void,
     private readonly withholdPayloads = false,
     private readonly reasoning = false,
+    private readonly env?: NodeJS.ProcessEnv,
   ) {}
 
   async start(sessionId: string, path: string | undefined, freshSession = false): Promise<void> {
@@ -74,6 +77,24 @@ export class PiEvents {
     });
     this.pending = step.catch((error: Error) => this.fail(error));
     await this.pending;
+  }
+
+  async startPersonal(sessionId: string, path: string, cut: string, assertActive: () => void, assertFile: () => void): Promise<void> {
+    assertActive();
+    this.sessionId = sessionId;
+    this.path = path;
+    const workspaceRoot = resolveEventsStateRoot(this.env ?? process.env);
+    const { lockPath } = eventWalLocation({ workspaceRoot, space: this.space, principal: this.principal(), threadId: sessionId });
+    if (personalWriters.has(lockPath)) throw new Error("This Cotal identity already has a personal Pi event writer.");
+    personalWriters.add(lockPath);
+    this.personalLock = lockPath;
+    const adopted = await this.adopt(sessionId, path, assertFile);
+    assertActive();
+    const holder = this.newHolder(sessionId, path, false, adopted, { cut, assertActive });
+    this.holder = holder;
+    holder.adopt(path);
+    await holder.settled();
+    if (!holder.running) throw new Error("Pi could not start publishing activity for this connection.");
   }
 
   flush(sessionId: string, path: string | undefined): void {
@@ -115,7 +136,7 @@ export class PiEvents {
   }
 
   /** Flush at `agent_end` and close any run an aborted continuation left open without a final entry. */
-  finishTurn(sessionId: string, path: string | undefined): void {
+  finishTurn(sessionId: string, path: string | undefined): Promise<void> | void {
     if (this.closing || !path) return;
     const step = this.pending.then(async () => {
       if (this.sessionId !== sessionId || this.path !== path || !this.holder) return;
@@ -127,6 +148,8 @@ export class PiEvents {
       }
     });
     this.pending = step.catch((error: Error) => this.fail(error));
+    // A personal agent_end hook must finish this read before Pi can append the next turn's tools.
+    return this.pending;
   }
 
   /** A piece of the reply Pi is streaming. Thinking is journaled only when reasoning is published,
@@ -151,8 +174,12 @@ export class PiEvents {
   async shutdown(): Promise<void> {
     this.closing = true;
     await this.pending;
-    await this.release();
-    this.closing = false;
+    try { await this.release(); }
+    finally {
+      if (this.personalLock) personalWriters.delete(this.personalLock);
+      this.personalLock = undefined;
+      this.closing = false;
+    }
   }
 
   private async release(): Promise<void> {
@@ -178,7 +205,7 @@ export class PiEvents {
 
   /** The thread's WAL directory, holding this principal's lock. */
   private async walDir(threadId: string): Promise<HeldEventWalLocation> {
-    const workspaceRoot = resolveEventsStateRoot(process.env);
+    const workspaceRoot = resolveEventsStateRoot(this.env ?? process.env);
     const principal = this.principal();
     const loc = await ensureEventWalDir({ workspaceRoot, space: this.space, principal, threadId });
     this.lock = loc.lock;
@@ -187,8 +214,8 @@ export class PiEvents {
 
   /** Open the session's delta journal before anything positions on it. A written line wakes the
    *  emitter, and a line that cannot be written stops the plane by name. */
-  private async adopt(sessionId: string, path: string): Promise<Adopted> {
-    const harness = new PiSessionSource(path);
+  private async adopt(sessionId: string, path: string, assertFile?: () => void): Promise<Adopted> {
+    const harness = new PiSessionSource(path, assertFile);
     const { deltaJournalPath } = await this.walDir(sessionId);
     this.deltas = DeltaJournal.open({
       path: deltaJournalPath,
@@ -222,8 +249,10 @@ export class PiEvents {
       await wal.advanceCursorOnly(source.start((await new PiSessionSource(path).read(undefined)).cursor));
   }
 
-  private newHolder(sessionId: string, path: string, freshFile: boolean, adopted: Adopted): AguiEmitterHolder<Merged<PiSessionEntry>> {
+  private newHolder(sessionId: string, path: string, freshFile: boolean, adopted: Adopted,
+    personal?: { cut: string; assertActive: () => void }): AguiEmitterHolder<Merged<PiSessionEntry>> {
     const { source, journalPath } = adopted;
+    const personalWriter = personal !== undefined;
     return new AguiEmitterHolder<Merged<PiSessionEntry>>(async () => {
       await this.mesh.waitUntilConnected();
       if (!freshFile && !existsSync(path))
@@ -231,6 +260,22 @@ export class PiEvents {
       const principal = this.principal();
       const { wal, subjectPath } = await this.openWal(sessionId);
       const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: this.space, principal });
+      if (personalWriter && (await wal.pendingSiblings()).length !== 0)
+        throw new Error("Pi cannot publish while another thread has unsettled activity for this identity.");
+      if (personal) {
+        const { cut, assertActive } = personal;
+        const mergedCut = this.personalCut(path, adopted, wal, cut);
+        assertActive();
+        const mapper = createTrackedPiMapper(sessionId, undefined, undefined, this.reasoning, undefined, (id) => this.continued.delete(id));
+        const emitter = await this.startEmitter(wal, subjectFrontier, source, mapper.map);
+        assertActive();
+        await emitter.closeRun({ timestamp: Date.now() });
+        assertActive();
+        await wal.advanceCursorOnly(mergedCut);
+        this.mapper = mapper;
+        personal = undefined;
+        return emitter;
+      }
       // A re-establish starts this factory again with the cursor the first turns acknowledged, so
       // an acknowledged cursor alone no longer says the file vanished; the file does (Sol, review
       // of 2026-10-12: the first cut threw here on every re-establish of a new session).
@@ -247,13 +292,34 @@ export class PiEvents {
       const at = wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor;
       const mapper = createTrackedPiMapper(sessionId, brackets?.run, brackets?.tools, this.reasoning, await streamSeed(journalPath, at, brackets), (id) => this.continued.delete(id));
       this.mapper = mapper;
-      return AguiEmitter.start({
-        withholdPayloads: this.withholdPayloads,
-        endpoint: this.mesh.eventPlane.events(), wal, subjectFrontier, source, map: mapper.map,
-        onUnreadable: (gap) =>
-          console.error(`Pi AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
-      });
+      return this.startEmitter(wal, subjectFrontier, source, mapper.map);
     }, { onError: (error, retryInMs) => this.stopped(error, retryInMs), sourceEnd: () => source.end(), onRunClosed: (runId) => this.mapper?.forgetOpenRun(runId) });
+  }
+
+  private startEmitter(wal: EventWal, subjectFrontier: FileSubjectFrontier, source: Adopted["source"], map: TrackedPiMapper["map"]) {
+    return AguiEmitter.start({
+      withholdPayloads: this.withholdPayloads,
+      endpoint: this.mesh.eventPlane.events(), wal, subjectFrontier, source, map,
+      onUnreadable: (gap) =>
+        console.error(`Pi AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
+    });
+  }
+
+  private personalCut(path: string, adopted: Adopted, wal: EventWal, cut: string): string {
+    const native = new JsonlFileSource(path);
+    const journal = new JsonlFileSource(adopted.journalPath);
+    const merged = adopted.source.start(cut);
+    const [, journalEnd] = JSON.parse(merged) as [string, string];
+    if (!native.holdsSync(cut)) throw new Error("Pi's session file changed before Cotal could publish activity.");
+    for (const cursor of [wal.frontier.sourceCursor, wal.pending?.sourceCursor]) {
+      if (cursor === undefined) continue;
+      const position = adopted.source.harnessOf(cursor);
+      const priorJournal = cursor.startsWith("[") ? (JSON.parse(cursor) as [string, string])[1] : undefined;
+      if (!native.holdsSync(position) || native.compare(position, cut) > 0 ||
+          (priorJournal !== undefined && (!journal.holdsSync(priorJournal) || journal.compare(priorJournal, journalEnd) > 0)))
+        throw new Error("Pi cannot verify the saved event position for this session.");
+    }
+    return merged;
   }
 
   private fail(error: Error): void {

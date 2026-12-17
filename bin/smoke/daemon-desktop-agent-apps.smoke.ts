@@ -24,6 +24,7 @@ import { statusReading } from "../daemon/agent-app-status.js";
 import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
+import { userServiceFixture } from "./_user-service-fixture.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
 const shell = basename(userInfo().shell ?? "");
@@ -53,9 +54,9 @@ interface App { name: string; title: string; maker?: string; state: string; vers
 
 function isolated(name: string) {
   const dir = join(root, name);
-  const runtime = process.platform === "linux" ? mkdtempSync("/tmp/cotal-app-rt-") : undefined;
-  if (runtime) runtimes.push(runtime);
   for (const leaf of ["home", "cotal", "config", "rt", "native", "cache", "data", "state"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
+  const runtime = process.platform === "linux" ? userServiceFixture(join(dir, "native"), join(dir, "config")) : undefined;
+  if (runtime) runtimes.push(runtime);
   const env: NodeJS.ProcessEnv = {
     HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: runtime ?? join(dir, "rt"),
     XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
@@ -66,10 +67,6 @@ function isolated(name: string) {
   mkdirSync(env.FAKE_INSTALLERS!, { mode: 0o700 });
   // curl records its arguments and prints the fixture script named after the address's host.
   writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\n[ -f "$FAKE_INSTALLERS/$host" ] || { echo "curl: (6) Could not resolve host: $host" >&2; exit 6; }\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
-  if (process.platform === "linux") {
-    writeFileSync(join(dir, "native", "systemctl"), '#!/bin/sh\ncase "$*" in\n "--user show-environment") printf "HOME=%s\\nXDG_CONFIG_HOME=%s\\n" "$HOME" "$XDG_CONFIG_HOME";;\n "--user show --no-pager --property=LoadState --value cotal-daemon.service") printf "not-found\\n";;\n *) exit 99;;\nesac\n', { mode: 0o700 });
-    mkdirSync(join(env.XDG_CONFIG_HOME!, "systemd", "user"), { recursive: true, mode: 0o700 });
-  }
   // A macOS account already has Library. Keep LaunchAgents absent and probe the real GUI domain.
   if (process.platform === "darwin") mkdirSync(join(dir, "home", "Library"), { mode: 0o700 });
   return { dir, env, home: join(dir, "home") };
