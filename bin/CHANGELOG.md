@@ -1,5 +1,54 @@
 # cotal-ai
 
+## 0.208.0
+
+### Minor Changes
+
+- aa5e018: Specify access rules in terms of entities. Every subject, object, writer and start-chain entry is an entity whose kind's behavior comes from one kind registry, so a new kind such as software adds a row rather than a new rule shape. The registry names whom an acting entity acts for and who owns it, so a member's or agent's own rules never reach a person, and only a space-wide rule may select people. A launched agent records one start chain of acting entities; once policy is enabled, a child whose spawner has no permanent agent ID or no chain is refused, and a live agent without a chain cannot connect or exchange. No entity other than a space owner can lift a forbid that applies to it, including by editing a tag the forbid reads. A cut on one agent may also be written by anyone in that agent's start chain or by a holder of the new manage right, which space owners hold and grant. It is removed or read only by its author, the author's starters, an agent author's owner acting as a person or a space owner acting as a person, and only while that caller could still cut the agent.
+- 2e4e7d2: Specify how tags and access rules grant or forbid access and how the server applies changes to live connections. Rules can match any value of a tag category, the start of a value, or a value the subject and object share, and a set write replaces a category's value in one step. The auth callout's 65,024-byte credential gate now refuses some credentials that earlier rules admitted.
+
+### Patch Changes
+
+- c33422f: Agent apps in the desktop app can set up your own chats in an installed app that offers it, with the same setup `cotal setup` runs. Open the app's detail and choose Set up chats; the app shows the result from the app's own status check.
+- 813ce4a: Adding a space no longer says Cotal couldn't confirm it while the add is still running. The Check again row appears only once the add has ended without a confirmed result.
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 9f52385: - Home keeps space messages readable when you resize the window. Unfinished removals appear under Spaces to review. You can add a removed space again from Space to connect.
+  - Update progress no longer makes a starting space look connected.
+  - In Agent apps, Check again keeps your place when you use the keyboard.
+  - Open Running to see agents in your spaces, stop an agent or open its terminal. Folder paths keep their space as the clock changes.
+  - Settings asks you to review a restart or removal again if the background service changes before you confirm.
+- 418301b: The update message now explains that Cotal refreshes the Pi extension installed by setup and links to the separate instructions for manual copies.
+- d58caa7: When the config folder is a symlink, the first connector install now gives npm the physical paths. This prevents a later update from reinstalling every built-in because the lock points to a retired copy.
+- 3f28695: The npm package and the desktop app ship the Cotal docs data once instead of twice, which makes them about 2.5 MB smaller. The seed checks the bytes of each file against a digest recorded when the package is built, and writes the bytes it checked.
+- a2754cf: `cotal update --self` now updates the Cotal desktop app on macOS and Windows instead of refusing. It starts the same update as the app's Update button, with or without the app window open, and two callers at once join one update. It prints each step and reports success only once the background service runs the new version, and an update that stops early or is not confirmed exits with 3. On Windows it reports that the installer took over, and the next run reports the result setup recorded. On Linux the app packages have no updater, so the command refuses and names the package manager.
+- Updated dependencies [c33422f]
+- Updated dependencies [1c0b6a9]
+- Updated dependencies [2dfb6eb]
+- Updated dependencies [a9168b0]
+- Updated dependencies [6d6298a]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [83685e7]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [418301b]
+- Updated dependencies [df67df5]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+- Updated dependencies [d58caa7]
+- Updated dependencies [de14fc6]
+- Updated dependencies [3f28695]
+- Updated dependencies [a2754cf]
+  - @cotal-ai/cli@0.208.0
+  - @cotal-ai/auth@0.208.0
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/connector-core@0.208.0
+  - @cotal-ai/manager@0.208.0
+  - @cotal-ai/workspace@0.208.0
+  - @cotal-ai/delivery@0.208.0
+  - @cotal-ai/registry@0.208.0
+  - @cotal-ai/runtime@0.208.0
+  - @cotal-ai/owner-session@0.208.0
+  - @cotal-ai/seat@0.208.0
+
 ## 0.207.0
 
 ### Patch Changes
