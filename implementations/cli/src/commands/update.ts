@@ -51,6 +51,7 @@ import {
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
 import { reportEarlierFallback } from "./update-fallback-notice.js";
+import { desktopRuntimeRoot, desktopUpdateHost, updateDesktopApp, type DesktopUpdateHost } from "./update-desktop-app.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
@@ -242,6 +243,10 @@ export interface UpdateRuntime {
   onOfflineVersionCheckSkipped?(): void;
   /** Set when a manual version-changing update has already waited for the installed generation. */
   generationWaited?: boolean;
+  /** The version the machine daemon runs now, or undefined when it does not answer. Read after the desktop app reports an install. */
+  desktopServiceVersion?(): Promise<string | undefined>;
+  /** Replaces parts of the desktop app's update host; only a test sets it. */
+  desktopApp?: Partial<DesktopUpdateHost>;
   collectCompletedConnectorSets?(verifiedVersion: string): Promise<void>;
 }
 export { installedCliVersion, repairInstallModes };
@@ -402,10 +407,12 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
 
 async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<string | undefined> {
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
-  if (args.values.self === true && existsSync(join(cliPackageRoot(), "desktop-runtime.json"))) {
-    throw new CommandFailure("refused", "UNSUPPORTED", "this Cotal runtime belongs to the desktop app; npm self-update would separate it from its bundled runtime", {
-      remedy: "update the desktop app with its signed platform installer; no npm self-update was attempted",
-    });
+  if (args.values.self === true) {
+    const root = desktopRuntimeRoot();
+    if (root) {
+      const serviceVersion = rt.desktopServiceVersion;
+      return void await updateDesktopApp(desktopUpdateHost(root, { ...(serviceVersion ? { serviceVersion: () => serviceVersion() } : {}), ...rt.desktopApp, out: line => rt.out(line) }), Boolean(args.values["stop-agents"]));
+    }
   }
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;

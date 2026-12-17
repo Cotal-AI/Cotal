@@ -8,6 +8,9 @@ const ENDPOINT: &str = env!("COTAL_UPDATER_TEST_ENDPOINT");
 #[cfg(not(all(feature = "updater-e2e", debug_assertions)))]
 const ENDPOINT: &str = "https://github.com/Cotal-AI/Cotal/releases/latest/download/desktop-latest.json";
 
+/// Whether this build carries the updater: a configured macOS or Windows build.
+pub const fn can_update() -> bool { cfg!(all(cotal_updater, not(target_os = "linux"))) }
+
 pub fn compiled_config() -> serde_json::Value {
     serde_json::json!({"schema":1,"endpoints":[ENDPOINT],"test":cfg!(feature = "updater-e2e")})
 }
@@ -155,6 +158,7 @@ mod configured {
     use super::ENDPOINT;
     use super::delivery::{Delivery, Found};
     use crate::setup_state::SetupMutex;
+    use crate::update_run::{self, Begin, Run};
     const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
 
     fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
@@ -168,6 +172,8 @@ mod configured {
         gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>, watch: Mutex<Option<Watch>>, service: Mutex<Option<ServiceRecord>>,
         /// The result as windows receive it; `receipt` above stays the start-up take that `reopen` reads.
         delivery: Mutex<Delivery<Receipt>>,
+        /// The update this process runs for every caller, while it holds the record in `desktop-update-run.json`.
+        run: Mutex<Option<Run>>,
         #[cfg(all(windows, feature = "updater-e2e"))]
         receipt_reads: std::sync::atomic::AtomicU64,
     }
@@ -177,6 +183,7 @@ mod configured {
                 view: UpdateView { phase: "idle", reason: None, ..UpdateView::disabled() }, update: None, bytes: None,
             }), receipt: Mutex::new(None), watch: Mutex::new(None), service: Mutex::new(None),
                 delivery: Mutex::new(Delivery::open(nonce(), None)),
+                run: Mutex::new(None),
                 #[cfg(all(windows, feature = "updater-e2e"))]
                 receipt_reads: std::sync::atomic::AtomicU64::new(0),
             }
@@ -549,6 +556,45 @@ mod configured {
         crate::update_receipt::clear_failed(&receipt_path(app)?)
     }
 
+    fn run_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+        Ok(app.path().app_config_dir().map_err(|error| error.to_string())?.join(update_run::FILE))
+    }
+    /// Takes the update record. True when another live update owns it, so the caller joins that update instead of starting one.
+    fn begin_run(app: &AppHandle, state: &Updates) -> Result<bool, String> {
+        let pid = std::process::id();
+        let start = update_run::process_start(pid).ok_or("This process's start time cannot be read, so the update cannot be recorded.")?;
+        match update_run::begin(&run_path(app)?, pid, start)? {
+            Begin::Started(run) => { *state.run.lock().map_err(|_| "The update record is unavailable.")? = Some(run); Ok(false) }
+            Begin::Joined => Ok(true),
+        }
+    }
+    fn record(app: &AppHandle, state: &Updates, change: impl FnOnce(&mut Run)) {
+        let Ok(mut held) = state.run.lock() else { return };
+        let Some(run) = held.as_mut() else { return };
+        change(run);
+        if let Err(reason) = run_path(app).and_then(|path| update_run::write(&path, run)) { eprintln!("The update record could not be written: {reason}"); }
+    }
+    /// Waits for the update that owns the record, then answers with the view this process holds.
+    async fn join_run(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
+        let path = run_path(app)?;
+        while let Some(run) = update_run::read(&path)? {
+            if update_run::is_terminal(&run.phase) || !update_run::alive(&run) { break; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        publish(app, state)
+    }
+    /// A run that returned without installing ends here. A terminal record is never rewritten.
+    fn settle_run(app: &AppHandle, state: &Updates, result: &Result<UpdateView, String>) {
+        let (phase, reason) = match result {
+            Ok(view) if view.phase == "current" => ("current", None),
+            Ok(view) if view.phase == "preparing" => ("failed", Some("The newest release is still being prepared.".to_string())),
+            Ok(view) => ("failed", Some(view.reason.clone().unwrap_or_else(|| "No update was installed.".into()))),
+            Err(reason) => ("failed", Some(reason.clone())),
+        };
+        record(app, state, |run| if !matches!(run.phase.as_str(), "installed" | "failed" | "current") { run.phase = phase.into(); run.reason = reason; });
+        if let Ok(mut held) = state.run.lock() { *held = None; }
+    }
+
     /// Reads the automatic update preference under the slot the caller holds.
     async fn automatic(app: &AppHandle) -> Result<bool, String> {
         let frame = crate::app::run_held(app, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None, None).await?;
@@ -630,7 +676,50 @@ mod configured {
         crate::app_activity::write_drain_timeout_record(&dir, names)
     }
 
+    /// Whether this process was started by `cotal update --self` with no app window of its own.
+    pub fn headless() -> bool { std::env::args().any(|arg| arg == "--update") }
+    /// The one update every explicit caller runs: the Update button, `cotal update --self`, and a second press of either. The first
+    /// caller owns the run record and does the work. A caller that finds a live record waits for that run and does nothing itself.
+    /// `check_first` looks for a release before installing, as a caller with no window must. `quiet` keeps this caller's own window
+    /// from opening afterwards.
+    async fn transact(app: AppHandle, state: &Updates, check_first: bool, quiet: bool) -> Result<UpdateView, String> {
+        if begin_run(&app, state)? { return join_run(&app, state).await; }
+        let result = async {
+            if check_first {
+                let view = check(app.clone(), state).await?;
+                if view.phase != "available" && view.phase != "ready" { return Ok(view); }
+            }
+            apply_owned(app.clone(), state, true, quiet).await
+        }.await;
+        settle_run(&app, state, &result);
+        result
+    }
+
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
+        if explicit { transact(app, state, false, false).await } else { apply_owned(app, state, false, false).await }
+    }
+
+    /// `cotal update --self` reached a running app through its single-instance handler.
+    pub fn request_update(app: &AppHandle) {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let state = handle.state::<Updates>();
+            if state.run.lock().map_or(true, |held| held.is_some()) { return; }
+            let _ = transact(handle.clone(), &state, true, true).await;
+        });
+    }
+
+    /// The process `cotal update --self` started: it has no window of its own and ends when the update did not replace it.
+    pub fn run_headless(app: AppHandle) {
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<Updates>();
+            let result = transact(app.clone(), &state, true, true).await;
+            if let Err(reason) = &result { eprintln!("{reason}"); }
+            app.exit(if result.is_ok() { 0 } else { 1 });
+        });
+    }
+
+    async fn apply_owned(app: AppHandle, state: &Updates, explicit: bool, quiet: bool) -> Result<UpdateView, String> {
         // An automatic apply finds out before it takes the gate whether it may read at all, so a skipped round never holds the
         // gate against a check the person starts. The slot is held for the reads only, not for the download.
         let (slot, _gate) = if explicit {
@@ -649,6 +738,8 @@ mod configured {
             if matches!(pending.view.reason_code, Some(UpdateReasonCode::AgentsRunning)) { pending.view.reason_code = None; }
         })?;
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
+        let target = with_pending(state, |pending| pending.update.as_ref().map(|update| update.version.clone()))?;
+        record(&app, state, |run| run.target = target);
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
         if let Err(reason) = crate::native_presence::updater_location(&app, explicit) { return waiting(&app, state, &reason); }
         if !explicit && !unprivileged_replacement(&app)? {
@@ -673,6 +764,7 @@ mod configured {
         *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
         if !with_pending(state, |pending| pending.bytes.is_some())? {
             // No replacement admission during network activity: Open, app operations and Quit still work.
+            record(&app, state, |run| run.phase = "downloading".into());
             let view = download(&app, state).await?;
             if view.phase != "ready" { return Ok(view); }
         }
@@ -766,7 +858,7 @@ mod configured {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
             crate::app::stop_watch(&app);
-            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: (explicit && !quiet) || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
             #[cfg(target_os = "windows")]
             let update = {
                 let quit = activity.finish()?;
@@ -783,6 +875,8 @@ mod configured {
             }
             with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; pending.view.reason_code = None; })?;
             publish(&app, state)?;
+            // Windows setup replaces this process, so the record says the installer took over before it starts.
+            record(&app, state, |run| run.phase = if cfg!(target_os = "windows") { "handed-off" } else { "installing" }.into());
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {
                 receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
@@ -797,7 +891,14 @@ mod configured {
                 receipt.reopen = !quit && (receipt.reopen || activity.take_show_request().unwrap_or(true));
                 receipt.relaunch_pending = !quit;
                 if let Err(reason) = write_receipt(&handle, &receipt) { eprintln!("The app was replaced but its result could not be finalized: {reason}"); }
-                if quit { handle.exit(0); } else { handle.restart(); }
+                record(&handle, &handle.state::<Updates>(), |run| run.phase = "installed".into());
+                if quit { handle.exit(0); }
+                // A restart would repeat this process's `--update`, so the replacement starts as an ordinary background app.
+                else if headless() {
+                    let started = std::env::current_exe().and_then(|program| std::process::Command::new(program).arg("--background").spawn());
+                    if let Err(reason) = started { eprintln!("The updated app could not be started: {reason}"); }
+                    handle.exit(0);
+                } else { handle.restart(); }
             }).expect("The native event loop must finish replacement");
             std::future::pending::<Result<UpdateView, String>>().await
         }.await;
@@ -812,12 +913,12 @@ mod configured {
             let _ = publish(&app, state);
         }
         if quit { app.exit(0); }
-        else if explicit || activity.take_show_request()? { crate::app::show_now(&app); }
+        else if (explicit && !quiet) || activity.take_show_request()? { crate::app::show_now(&app); }
         result
     }
 }
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
-pub use configured::{load, reopen};
+pub use configured::{headless, load, reopen, request_update, run_headless};
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
