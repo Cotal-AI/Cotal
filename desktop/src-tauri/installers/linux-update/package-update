@@ -30,6 +30,13 @@ record() {
   mv -fT -- "$state/runs/$run_id.json.new" "$state/runs/$run_id.json"
 }
 at_stage() { stage=$1; record running '' '' "${2:-no}"; }
+# A pointer file naming one run, replaced whole: last-install.json just before the install command, last-installed.json after a
+# verified install.
+pointer() {
+  can_run || exit 0
+  printf '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"%s"}\n' "$run_id" > "$state/$1.new"
+  mv -fT -- "$state/$1.new" "$state/$1"
+}
 
 case $mode in enable|disable) ;; *) install -d -m 755 "$state/runs"; record waiting '' '' no ;; esac
 exec 9> "$state/lock"
@@ -157,6 +164,7 @@ install_deb() {
   run timeout -k 15 120 apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends install "./${files[0]}"
   awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail metadata
   before_install
+  pointer last-install.json
   at_stage install maybe
   failure=install
   run timeout -k 30 600 dpkg --refuse-downgrade --install "${files[0]}"
@@ -179,6 +187,7 @@ install_rpm() {
   failure=metadata
   run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
   before_install
+  pointer last-install.json
   at_stage install maybe
   failure=install
   run timeout -k 30 600 rpm --nosignature -F "${files[0]}"
@@ -218,5 +227,6 @@ case $kind in deb) install_deb ;; rpm) install_rpm ;; esac
 receipt installed
 after=$target
 record ended installed '' yes
+pointer last-installed.json
 cp -- "$state/receipt.json" "$state/applied.new"
 mv -fT -- "$state/applied.new" "$state/applied.json"
