@@ -2336,7 +2336,7 @@ async function showDashboardInBrowser(url: string): Promise<void> {
   try { await openBrowser(url); }
   catch (error) { refusal(error); }
 }
-el("dashboard").addEventListener("click", () => openDashboard());
+el("dashboard").addEventListener("click", () => { if (!el<HTMLButtonElement>("dashboard").disabled) openDashboard(); });
 async function readServiceLog(): Promise<void> {
   const button = el<HTMLButtonElement>("refresh-log");
   if (button.disabled) return;
