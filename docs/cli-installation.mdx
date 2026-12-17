@@ -564,10 +564,10 @@ look busy, and the 60 seconds start again. A caller that asks the Manager for it
 second can delay the move this way, and one that keeps requests in flight most of the time can keep it
 from happening while it does.
 
-The move never touches a Manager that hosts an agent, a pending start, a workflow run or a sleeping
-agent, or whose work the service cannot read. Such a Manager stays as it is and is checked again later.
-If the connector check finds a mismatch, or any other check before the stop fails, the old Manager
-keeps answering and its status next step says why. The service tries again after five minutes.
+On Linux, the service can also move a Manager whose terminal seats are held by separate custodians.
+After a staged update, it verifies the package selected by the CLI bootstrap, even if npm still lists
+the earlier version. If that check fails, the old Manager keeps answering and the service retries
+after five minutes. A pending start, a seat held in the Manager process or unreadable work delays the move.
 
 An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
 After the old Manager has left and before the new one has registered, a start pinned to its instance
