@@ -96,6 +96,7 @@ const agentApps = new AgentApps({
   request: daemon.send,
   announce: message => announce(message),
   openUrl: url => void openBrowser(url).catch(refusal),
+  space: () => selectedSpace() || undefined,
   changed: () => {
     appsLoadedAt = Date.now();
     // A list accepted after the press that no longer gives the card's reason retires it; a failed read, an action's refusal or an

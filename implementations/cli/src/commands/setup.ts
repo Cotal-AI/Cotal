@@ -74,7 +74,7 @@ import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
 import { runtimeProviders } from "./runtimes.js";
 import { onInstanceId } from "../lib/control.js";
-import { signedInSpace } from "../lib/conversation-identity.js";
+import { connectorPersonalSetupInput } from "../lib/connector-personal-setup.js";
 import { addFromBundle, checkLocalSpace, checkSelfHostedSpace, projectRootKind, recordLocalSpace, type LocalSpaceState, type SelfHostedSpace } from "./space-registration.js";
 import { mkdirPrivate } from "../lib/private-directory.js";
 import { refreshDeferral, type RefreshDeferral } from "./refresh-deferral.js";
@@ -731,9 +731,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   const actions = actionRunner(narrate, opts.interactive, log);
   if (candidate.missing.length === 0) {
     const provider = await connectorSetupProvider(candidate.connector);
-    const entry = findMesh(inputs.space);
-    const signedIn = provider?.connector && entry?.mode === "user" ? await signedInSpace(entry) : undefined;
-    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, { cotal: connectorArgv(), wrote, ...(signedIn ? { signedIn } : {}), ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }, provider));
+    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, await connectorPersonalSetupInput(provider, findMesh(inputs.space), wrote), provider));
     // Recheck inside each selected action so lost readiness is a recorded failure, never a skipped step.
     const share = await connectorSetupProvider(candidate.connector);
     if (share?.mcpServers) await actions.run(candidate.value, actionStep(share.mcpServers, connectorShareInput(candidate.connector), share));
