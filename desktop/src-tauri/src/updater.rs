@@ -158,7 +158,7 @@ mod configured {
     use super::ENDPOINT;
     use super::delivery::{Delivery, Found};
     use crate::setup_state::SetupMutex;
-    use crate::update_run::{self, Begin, Run};
+    use crate::update_run::{self, Run};
     const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
 
     fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
@@ -564,8 +564,8 @@ mod configured {
         let pid = std::process::id();
         let start = update_run::process_start(pid).ok_or("This process's start time cannot be read, so the update cannot be recorded.")?;
         match update_run::begin(&run_path(app)?, pid, start)? {
-            Begin::Started(run) => { *state.run.lock().map_err(|_| "The update record is unavailable.")? = Some(run); Ok(false) }
-            Begin::Joined => Ok(true),
+            update_run::Begin::Started(run) => { *state.run.lock().map_err(|_| "The update record is unavailable.")? = Some(run); Ok(false) }
+            update_run::Begin::Joined => Ok(true),
         }
     }
     fn record(app: &AppHandle, state: &Updates, change: impl FnOnce(&mut Run)) {
@@ -684,7 +684,7 @@ mod configured {
     /// from opening afterwards.
     async fn transact(app: AppHandle, state: &Updates, check_first: bool, quiet: bool) -> Result<UpdateView, String> {
         if begin_run(&app, state)? { return join_run(&app, state).await; }
-        let result = async {
+        let result: Result<UpdateView, String> = async {
             if check_first {
                 let view = check(app.clone(), state).await?;
                 if view.phase != "available" && view.phase != "ready" { return Ok(view); }
@@ -876,7 +876,8 @@ mod configured {
             with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; pending.view.reason_code = None; })?;
             publish(&app, state)?;
             // Windows setup replaces this process, so the record says the installer took over before it starts.
-            record(&app, state, |run| run.phase = if cfg!(target_os = "windows") { "handed-off" } else { "installing" }.into());
+            let handed_off = if cfg!(target_os = "windows") { "handed-off" } else { "installing" };
+            record(&app, state, |run| run.phase = handed_off.into());
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {
                 receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
