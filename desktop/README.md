@@ -143,7 +143,7 @@ The DEB and RPM pre-removal hook blocks new update jobs and drains active worker
 
 The script writes a signed `stable` apt repository under `apt/` and a signed RPM repository per architecture under `rpm/`. APT verifies `InRelease` and the package index hashes. RPM packages are signed before the metadata is generated, and `repomd.xml.asc` signs the repository metadata. The source packages are unchanged. The script does not upload anything or add a repository to the machine.
 
-APT metadata expires after 14 days. The refresh workflow below re-signs it before it expires, even when there is no new desktop version. RPM metadata has no equivalent expiry in this setup. The updater reads `Acquire::http::Proxy` and `Acquire::https::Proxy` from APT, including host-specific overrides and `DIRECT`. It does not import proxy discovery commands, hooks, sources, trust overrides or cache settings. The updater uses its own source, key and cache.
+APT metadata expires after 14 days. The refresh workflow below re-signs it before it expires, even when there is no new desktop version. RPM metadata has no equivalent expiry in this setup. On RPM systems the updater needs DNF5: `dnf` must resolve to `dnf5` and report a DNF5 version. A system with DNF4, such as CentOS Stream 10, is reported as unsupported and nothing is checked or installed. The updater reads `Acquire::http::Proxy` and `Acquire::https::Proxy` from APT, including host-specific overrides and `DIRECT`. It does not import proxy discovery commands, hooks, sources, trust overrides or cache settings. The updater uses its own source, key and cache.
 
 Do not set the release repository URL until the HTTPS repository is published and the signed metadata is reachable. Tagged installers point at that URL once set.
 

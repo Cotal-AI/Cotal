@@ -167,6 +167,19 @@ apt_candidate() {
   target=$candidate candidate_version=$candidate
 }
 
+# The rpm updater runs only with DNF5, the one DNF whose lock and exclude decisions the updater has measured. On DNF4 a
+# versionlocked package was offered as newer; its lock is a plugin, which the updater's plugins=0 likely turns off. `dnf` must resolve to a
+# binary named dnf5 whose own version report names DNF5; every dnf call then uses that resolved path, never PATH. Anything
+# else is unsupported, before any lookup.
+rpm_dnf() {
+  local resolved report
+  resolved=$(readlink -f -- "$(command -v dnf)" 2>/dev/null) || return 1
+  [[ ${resolved##*/} == dnf5 && -x $resolved ]] || return 1
+  report=$(timeout -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --version 2>/dev/null) || return 1
+  [[ ${report%%$'\n'*} =~ ^dnf5\ version\ 5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  dnf=$resolved
+}
+
 rpm_candidate() {
   local installed candidate
   installed=$(installed_version) || fail unsupported
@@ -181,7 +194,7 @@ rpm_candidate() {
   failure=network
   # The newest signed version with every exclude lifted, so a held version is still known. It only names the version: whether
   # it may be installed is the decision below, under the system's own policy.
-  run timeout -k 15 120 dnf "${dnf_opts[@]}" --refresh --setopt=disable_excludes='*' repoquery --available --latest-limit=1 \
+  run timeout -k 15 120 "$dnf" "${dnf_opts[@]}" --refresh --setopt=disable_excludes='*' repoquery --available --latest-limit=1 \
     --arch="$arch" --queryformat '%{version}' cotal
   candidate=$(cat "$work/output")
   version "$candidate" || fail metadata
@@ -198,7 +211,7 @@ newer() { [[ $1 != "$2" && $(printf '%s\n' "$2" "$1" | sort -V | tail -n 1) == "
 rpm_decision() {
   local out status=0 offered=0 excluded=0
   # The untranslated messages, whatever locale the unit was given: LANGUAGE would otherwise outrank LC_ALL for some messages.
-  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C dnf "${dnf_base[@]}" --assumeno upgrade "cotal-$target" 2>&1) || status=$?
+  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" --assumeno upgrade "cotal-$target" 2>&1) || status=$?
   # A transaction row: cotal, the arch, then the version-release (an epoch 0 may be shown) equal to the target.
   awk -v arch="$arch" -v target="$target" '$1 == "cotal" && $2 == arch { v = $3; sub(/^0:/, "", v); sub(/-[^-]*$/, "", v); if (v == target) found = 1 }
     END { exit !found }' <<< "$out" && offered=1
@@ -231,7 +244,7 @@ install_deb() {
 
 install_rpm() {
   at_stage download
-  run timeout -k 15 300 dnf "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
+  run timeout -k 15 300 "$dnf" "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
   shopt -s nullglob
   local files=(*.rpm)
   [[ ${#files[@]} == 1 && $(rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}' "${files[0]}") == "cotal $target $arch" ]] || fail metadata
@@ -264,7 +277,7 @@ kind=$(cat "$app/package-format")
 [[ -r $key ]] || fail signature
 case $kind in
   deb) command -v apt-get >/dev/null || fail unsupported; apt_candidate ;;
-  rpm) command -v dnf >/dev/null || fail unsupported; rpm_candidate ;;
+  rpm) rpm_dnf || fail unsupported; rpm_candidate ;;
   *) fail unsupported ;;
 esac
 if [[ $from == "$target" ]]; then

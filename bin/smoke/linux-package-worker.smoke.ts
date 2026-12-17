@@ -64,6 +64,9 @@
  *  W48 RED: under pressure (P plus 40 ended runs started after it, then a check) at least one eligible run is pruned. This is the
  *      independent control: a worker that prunes nothing is not counted as keeping anything;
  *  W49 the files the pointers name (P) and the current run survive that pressure. NOT REACHED when W48's pressure pruned nothing.
+ *  W51 RED: `dnf` resolving to dnf-3, which reports CentOS Stream 10's DNF 4.20.0, ends `failed unsupported` at check, changed no,
+ *      after the version read and before any other dnf call: no lookup, no decision, nothing fetched;
+ *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way;
  *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
  *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
@@ -97,8 +100,9 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 54;
-const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf"];
+const EXPECTED_CELLS = 56;
+// dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
+const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -166,7 +170,17 @@ case $name in
       *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
   rpmkeys) exit 0 ;;
-  dnf)
+  dnf5|dnf-3)
+    # The version report the worker reads first: Fedora 45's DNF5 lines, or CentOS Stream 10's DNF4 lines for dnf-3.
+    # STANDIN_DNF_VERSION=bad makes dnf5 print a first line that is not a DNF5 version.
+    if [[ " $* " == " --version " ]]; then
+      printf 'version\n' >> /run/standin.events
+      if [[ $name == dnf-3 ]]; then printf '4.20.0\n  Installed: dnf-0:4.20.0-29.el10.noarch at Mon Jan  1 00:00:00 2026\n  Built    : builder@centos.org at Mon Jan  1 00:00:00 2026\n'
+      elif [[ ${"$"}{STANDIN_DNF_VERSION:-} == bad ]]; then printf 'dnf5 version 4.20.0\ndnf5 plugin API version 2.0\nlibdnf5 version 4.20.0\n'
+      else printf 'dnf5 version 5.4.6.0\ndnf5 plugin API version 2.0\nlibdnf5 version 5.4.6.0\n'; fi
+      exit 0
+    fi
+    printf 'dnf-call\n' >> /run/standin.events
     case " $* " in
       *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
       *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
@@ -217,6 +231,7 @@ function prepare(format: "deb" | "rpm" = "deb"): Box | undefined {
       ": > /usr/share/keyrings/cotal-archive.asc",
       ": > /run/standin.events",
       ...TOOLS.map(tool => `install -m 755 /run/stand-in /usr/bin/${tool}`),
+      "ln -sfn dnf5 /usr/bin/dnf",
     ].join(" && ")],
   ];
   return steps.every(step => docker(step).status === 0) ? box : undefined;
@@ -305,6 +320,8 @@ const names = {
   w48: "under pressure from 40 newer ended runs, at least one eligible run is pruned",
   w49: "under that pressure, the run the pointers name and the current run survive",
   w50: "a German locale in the unit's environment does not change how DNF's decision is read",
+  w51: "a dnf that resolves to DNF4 (dnf-3) is unsupported before any lookup or decision",
+  w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -545,6 +562,28 @@ try {
   const pinUnreached = "apt applies a pin when it chooses the candidate; this rig's apt-cache is a stand-in with no repository (no network, no signed index), so apt's own reading of the pin cannot be reached here and the pin part of the product stays held";
   notReached(names.w19, pinUnreached);
   notReached(names.w20, pinUnreached);
+  /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
+  const unsupportedBeforeLookup = (box: Box, id: string, r: Run): boolean => {
+    const at = r.events.indexOf("version");
+    return r.status === 1 && at !== -1 && r.events.slice(at + 1).every(event => event !== "dnf-call" && !event.startsWith("decision "))
+      && !r.events.includes("dnf-call") && count(r.events, "download") === 0 && count(r.events, "install") === 0
+      && ended(runFile(box, id), "failed", "unsupported", "check", "no");
+  };
+  inBox(names.w51, box => {
+    if (shell(box, "ln -sfn dnf-3 /usr/bin/dnf").status !== 0) return "unreached";
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_dnf4", r);
+    if (r.status === null) return "unreached";
+    return unsupportedBeforeLookup(box, id, r);
+  }, "rpm");
+  inBox(names.w52, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_DNF_VERSION: "bad" });
+    line("install_rpm_dnf5_bad_version", r);
+    if (r.status === null) return "unreached";
+    return unsupportedBeforeLookup(box, id, r);
+  }, "rpm");
   inBox(names.w50, box => {
     const id = runId();
     const r = work(box, "check", id, { LANG: "de_DE.UTF-8", LANGUAGE: "de", LC_ALL: "de_DE.UTF-8" });
