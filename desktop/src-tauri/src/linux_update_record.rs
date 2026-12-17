@@ -66,7 +66,7 @@ impl Run {
         // 2 and 3: a waiting file is at lock with nothing changed; a running one is never at lock, and maybe only at install.
         let unended = match state {
             "waiting" => stage == "lock" && changed == "no",
-            "running" => stage != "lock" && changed == if stage == "install" { "maybe" } else { "no" },
+            "running" => stage != "lock" && changed == (if stage == "install" { "maybe" } else { "no" }),
             _ => true,
         };
         // 4: a code iff refused or failed. 5: opted-out and held only with refused, and refused only with them. 6: each code
@@ -84,7 +84,7 @@ impl Run {
             Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held"]) && stage == "check" && changed == "no",
             // 4, 5 and 7.
             Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held"]))
-                && changed == if stage == "install" { "maybe" } else { "no" },
+                && changed == (if stage == "install" { "maybe" } else { "no" }),
             // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
             Some("installed") => code.is_none() && stage == "install" && changed == "yes" && self.mode != "check"
                 && self.installed_after.is_some() && self.installed_after == self.candidate,
