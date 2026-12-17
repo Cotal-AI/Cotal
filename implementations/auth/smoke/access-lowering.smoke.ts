@@ -9,6 +9,9 @@
  *  L4  with the plugin route on, a `>` read lowers to chat subjects only
  *  L5  a read forbid on an event channel denies its payload rail and drops the wide rows it overlaps
  *  L5b only an exact grant of an event channel reads a foreign payload rail
+ *  F1x a wildcard-first read forbid denies the payload rail of an exact grant it covers
+ *  F1o a wildcard-first read forbid replaces the wide own-owner payload row
+ *  F2  a non-agent profile refuses each of the five channel policy inputs
  *  L6  a channel-side tag condition and `same` give one literal row per matching name
  *  L6b a channel's existence changes no row
  *  L7  with no policy, every credential path mints the object it minted before
@@ -31,7 +34,7 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, te
 import { PROFILE_MINTS } from "../../../packages/core/smoke/_profile-permissions.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
-  a0Space, accessInput, addPerson, addTag, agent, agentObject, aliceRule, channelId, channelObject, channelPattern, channelTags, compileInput, mini,
+  NON_AGENT_MINTS, a0Space, accessInput, addPerson, addTag, agent, agentObject, aliceRule, channelId, channelObject, channelPattern, channelTags, compileInput, mini,
   type Mini,
 } from "./_access-lowering-fixture.js";
 import {
@@ -342,6 +345,96 @@ await cell("L5b only an exact grant reads a foreign payload rail", ck => {
   ck.eq("the reader names are the connection's", evpCreates(granted.pub.allow, SPACE, evp).map(row => row.split(".")[5]).sort(),
     Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(PR.connId, i)).sort());
 });
+
+// ---- F1 ----------------------------------------------------------------------------------------
+
+const evpDenies = (deny: readonly string[]): string[] => deny.filter(row => row.startsWith(`${spacePrefix(SPACE)}.evp.`));
+
+const F1_EXACT: readonly (readonly [string, string])[] = [
+  ["*.alice.bot", eventPayloadSubject(SPACE, "alice", "bot")],
+  ["*.>", `${spacePrefix(SPACE)}.evp.>`],
+  ["*.*.bot", `${spacePrefix(SPACE)}.evp.*.bot`],
+];
+
+await cell("F1x a wildcard-first forbid denies the payload rail of an exact grant", ck => {
+  const name = eventName("alice", "bot");
+  const evp = eventPayloadSubject(SPACE, "alice", "bot");
+  const granted = rowsOf(permissionsFor("agent", SPACE, PR, { allowSubscribe: [name], lifecycleUid: UID }));
+  ck.eq("control: with no forbid the exact grant has its subscribe row and EVP creates", [granted.sub.allow.includes(evp), evpCreates(granted.pub.allow, SPACE, evp).length], [true, HISTORY_READERS]);
+  for (const [forbid, deny] of F1_EXACT) {
+    const rows = rowsOf(permissionsFor("agent", SPACE, PR, { allowSubscribe: [name], denySubscribe: [forbid], lifecycleUid: UID }));
+    ck.eq(`${forbid} gives the one evp deny`, evpDenies(rows.sub.deny), [deny]);
+    ck.eq(`${forbid} omits the exact payload row and its EVP creates`, [rows.sub.allow.includes(evp), evpCreates(rows.pub.allow, SPACE, evp).length], [false, 0]);
+  }
+  console.log(`    F1x checked ${F1_EXACT.length} wildcard-first forbids against ${name}`);
+});
+
+type OwnCase = { readonly forbid: string; readonly actors: readonly string[]; readonly deny: string; readonly open: readonly string[] };
+
+const F1_OWN_OWNER = "owner_a";
+const F1_OWN: readonly OwnCase[] = [
+  { forbid: `*.${F1_OWN_OWNER}.w2`, actors: ["w1", "w2", "w3"], deny: eventPayloadSubject(SPACE, F1_OWN_OWNER, "w2"), open: ["w1", "w3"] },
+  { forbid: "*.>", actors: ["w1", "w2", "w3"], deny: `${spacePrefix(SPACE)}.evp.>`, open: [] },
+  { forbid: "*.*.bot", actors: ["w1", "bot", "w3"], deny: `${spacePrefix(SPACE)}.evp.*.bot`, open: ["w1", "w3"] },
+];
+
+await cell("F1o a wildcard-first forbid replaces the wide own-owner payload row", ck => {
+  const mine: MintPrincipal = { ...PR, owner: F1_OWN_OWNER };
+  const wide = eventPayloadSubject(SPACE, F1_OWN_OWNER, "*");
+  const control = rowsOf(permissionsFor("agent", SPACE, mine, { eventActors: ["w1", "w2", "w3"], lifecycleUid: UID }));
+  ck.eq("control: with no forbid the wide row and its EVP creates are issued", [control.sub.allow.includes(wide), evpCreates(control.pub.allow, SPACE, wide).length], [true, HISTORY_READERS]);
+  for (const { forbid, actors, deny, open } of F1_OWN) {
+    const rows = rowsOf(permissionsFor("agent", SPACE, mine, { denySubscribe: [forbid], eventActors: [...actors], lifecycleUid: UID }));
+    ck.eq(`${forbid} gives the one evp deny`, evpDenies(rows.sub.deny), [deny]);
+    ck.eq(`${forbid} omits the wide own-owner row and its EVP creates`, [rows.sub.allow.includes(wide), evpCreates(rows.pub.allow, SPACE, wide).length], [false, 0]);
+    for (const actor of actors) {
+      const row = eventPayloadSubject(SPACE, F1_OWN_OWNER, actor);
+      const kept = open.includes(actor);
+      ck.eq(`${forbid}: ${actor} ${kept ? "keeps" : "has no"} payload row and creates`, [rows.sub.allow.includes(row), evpCreates(rows.pub.allow, SPACE, row).length], [kept, kept ? HISTORY_READERS : 0]);
+    }
+    const interactive = rowsOf(permissionsFor("agent", SPACE, { ...mine, readerId: "reader0123456789ab" }, { denySubscribe: [forbid], eventActors: [...actors], lifecycleUid: UID, ledgerKind: "interactive" }));
+    ck.ok(`${forbid}: the interactive wide event subscribe is omitted, as the payload row is`, !interactive.sub.allow.includes(chatSubject(SPACE, F1_OWN_OWNER, "*", `events.${F1_OWN_OWNER}.*`)));
+  }
+  console.log(`    F1o checked ${F1_OWN.length} wildcard-first forbids against ${wide}`);
+});
+
+// ---- F2 ----------------------------------------------------------------------------------------
+
+const F2_INPUTS: readonly (readonly [string, MintOpts])[] = [
+  ["denySubscribe", { denySubscribe: ["work.locked"] }],
+  ["denyPublish", { denyPublish: ["work.locked"] }],
+  ["literalSubscribe", { literalSubscribe: ["work.open"] }],
+  ["literalPublish", { literalPublish: ["work.open"] }],
+  ["eventActors", { eventActors: ["w1"] }],
+];
+
+function throws(make: () => unknown): string | null {
+  try {
+    make();
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+for (const [input, extra] of F2_INPUTS) {
+  await cell(`F2 ${input} is refused off the agent profile`, ck => {
+    const checked: string[] = [], excluded: string[] = [], unrefused: string[] = [], unnamed: string[] = [];
+    for (const [profile, mint] of Object.entries(NON_AGENT_MINTS)) {
+      if (throws(() => mint({})) !== null) { excluded.push(profile); continue; }
+      checked.push(profile);
+      const message = throws(() => mint(extra));
+      if (message === null) unrefused.push(profile);
+      else if (!message.startsWith("permissionsFor:") || !message.includes(input)) unnamed.push(`${profile}: ${message.split("\n")[0]}`);
+    }
+    console.log(`    F2 ${input} checked ${checked.length} profiles, excluded [${excluded.join(", ")}]`);
+    ck.eq("only endpoint-serve, which never mints through permissionsFor, is excluded", excluded, ["endpoint-serve"]);
+    ck.eq("every other non-agent profile is checked", checked.length, Object.keys(NON_AGENT_MINTS).length - 1);
+    ck.eq("no checked profile mints with the input", unrefused, []);
+    ck.eq("every refusal is a permissionsFor error that names the input", unnamed, []);
+    ck.ok("control: the agent profile still mints with it", throws(() => permissionsFor("agent", SPACE, PR, { ...extra, lifecycleUid: UID })) === null);
+  });
+}
 
 // ---- L6 and L6b --------------------------------------------------------------------------------
 

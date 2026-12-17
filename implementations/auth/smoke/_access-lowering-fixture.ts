@@ -2,6 +2,7 @@
  * Record builders for the access lowering cells. Plain records only: the cells feed them to
  * `evaluateAccess` and to the channel row compile, and compare what each says.
  */
+import { DEV_OWNER, permissionsFor, type MintOpts, type MintPrincipal, type Profile } from "@cotal-ai/core";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInput, AccessObject, AccessPerson,
   AccessPrincipal, AccessQuery, AccessRule, AccessSelector, AccessTarget, ChannelRowsInput,
@@ -186,3 +187,89 @@ export function a0Space(): A0Space {
   ];
   return { f, subjects, names };
 }
+
+const F2_SPACE = "f2space";
+const F2_UID = "u".repeat(26);
+const F2_IID = "i".repeat(26);
+const F2_SESSION = "s".repeat(26);
+const F2_ENV_OWNER = `u_${"a".repeat(26)}`;
+const F2_PRINCIPAL: MintPrincipal = { owner: DEV_OWNER, actor: "sweep", connId: "conn0123456789abcdef", lifecycleUid: F2_UID };
+const F2_ACTOR_TARGET = { owner: DEV_OWNER, actor: "worker", lifecycleUid: F2_UID };
+
+/** One profile's mint, with `extra` laid over the opts that mint it without policy. */
+export type ProfileMint = (extra: MintOpts) => Record<string, unknown>;
+
+const mintOf = (profile: Profile, base: MintOpts = {}, pr: MintPrincipal = F2_PRINCIPAL): ProfileMint =>
+  extra => permissionsFor(profile, F2_SPACE, pr, { ...base, ...extra, pluginChannelsEnabled: false });
+
+const environmentOf = (profile: Profile, actor: string): ProfileMint => extra =>
+  permissionsFor(profile, F2_SPACE, { ...F2_PRINCIPAL, owner: F2_ENV_OWNER, actor }, {
+    environmentManager: {
+      owner: F2_ENV_OWNER, instanceId: F2_IID, lifecycleUid: F2_UID, authorityEndpoint: "test.example.environment",
+      authorityInstanceId: F2_IID, expiresAt: Math.floor(Date.now() / 1000) + 240,
+    },
+    ...extra,
+    pluginChannelsEnabled: false,
+  });
+
+const runCoordinates = { endpoint: "manager", runId: "run-sweep", instanceId: F2_IID, epoch: 7 };
+
+/**
+ * One mint of every profile but `agent` that succeeds with no channel policy. The opts repeat the
+ * representative mints of packages/core/smoke/_profile-permissions.ts, so a profile that refuses
+ * policy is told apart from one that refuses its base opts. `endpoint-serve` never mints through
+ * `permissionsFor`, so it is the one entry that throws without policy.
+ */
+export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
+  observer: mintOf("observer"),
+  admin: mintOf("admin"),
+  supervisor: mintOf("supervisor"),
+  "manager-caller": mintOf("manager-caller", { managerInstanceId: F2_IID, capabilities: ["spawn", "run", "admin"] }),
+  "remote-manager": mintOf("remote-manager", { remoteManager: { instanceId: F2_IID, owner: DEV_OWNER, actor: `manager_${F2_IID}` } }, { ...F2_PRINCIPAL, actor: `manager_${F2_IID}` }),
+  "environment-bootstrap": environmentOf("environment-bootstrap", `manager_bootstrap_${F2_IID}`),
+  "environment-manager-supervisor": environmentOf("environment-manager-supervisor", `manager_${F2_IID}`),
+  "environment-manager-executor": environmentOf("environment-manager-executor", `manager_exec_${F2_IID}`),
+  "environment-manager-goal-writer": environmentOf("environment-manager-goal-writer", `manager_goal_${F2_IID}`),
+  provisioner: mintOf("provisioner"),
+  deprovisioner: mintOf("deprovisioner", { deprovisionTarget: { principal: `${DEV_OWNER}.worker`, lifecycleUid: F2_UID } }),
+  "boundary-pauser": mintOf("boundary-pauser", { boundaryTarget: { principal: `${DEV_OWNER}.worker`, lifecycleUid: F2_UID } }),
+  "retirement-requester": mintOf("retirement-requester", { retirementRequester: { owner: DEV_OWNER, actor: "manager", uid: F2_UID, target: F2_ACTOR_TARGET } }),
+  "presence-keeper": mintOf("presence-keeper", { presenceKeeper: F2_ACTOR_TARGET }),
+  "lifecycle-executor": mintOf("lifecycle-executor", { lifecycleExecutor: { ...F2_ACTOR_TARGET, alias: "worker" } }),
+  "endpoint-serve-executor": mintOf("endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: F2_IID } }),
+  operator: mintOf("operator"),
+  purger: mintOf("purger"),
+  backup: mintOf("backup", { backup: { operation: "inspect", selection: "full" } }),
+  restore: mintOf("restore", { restore: { operation: "initiate", stream: `CHAT_${F2_SPACE}` } }),
+  delivery: mintOf("delivery"),
+  "membership-rw": mintOf("membership-rw"),
+  "space-quiescence-reader": mintOf("space-quiescence-reader"),
+  probe: mintOf("probe"),
+  "channel-writer": mintOf("channel-writer"),
+  "channel-purger": mintOf("channel-purger"),
+  "static-label-purger": mintOf("static-label-purger"),
+  teardown: mintOf("teardown"),
+  "membership-store-recreate": mintOf("membership-store-recreate"),
+  "issued-store-recreate": mintOf("issued-store-recreate"),
+  "control-caller-privileged": mintOf("control-caller-privileged"),
+  "control-caller-admin": mintOf("control-caller-admin"),
+  deployer: mintOf("deployer"),
+  "agent-caller": mintOf("agent-caller"),
+  "endpoint-serve": mintOf("endpoint-serve"),
+  "goal-writer": mintOf("goal-writer", { goalWriter: { endpoint: "manager" } }),
+  "session-caller": mintOf("session-caller", { sessionCaller: { endpoint: "manager", sessionId: F2_SESSION, epoch: 7 } }),
+  "dm-reader": mintOf("dm-reader"),
+  "session-ledger": mintOf("session-ledger"),
+  "session-serving": mintOf("session-serving", { sessionServing: { endpoint: "manager", sessionId: F2_SESSION, epoch: 7 } }),
+  "run-driver": mintOf("run-driver", { runDriver: { ...runCoordinates, takeoverId: "tk000001" } }),
+  "run-mediator": mintOf("run-mediator", { runMediator: { ...runCoordinates, takeoverId: "tk000003" } }),
+  "run-operator": mintOf("run-operator", { runOperator: { endpoint: "manager", runId: "run-sweep", takeoverId: "tk000002" } }),
+  "endpoint-evictor": mintOf("endpoint-evictor"),
+  issuer: mintOf("issuer"),
+  "registry-reader": mintOf("registry-reader"),
+  "run-admitter": mintOf("run-admitter", { runAdmitter: { endpoint: "manager", runId: "run-sweep" } }),
+  "transfer-writer": mintOf("transfer-writer", { transferWriter: { instanceId: F2_IID, hex: "0".repeat(64) } }),
+  "transfer-reader": mintOf("transfer-reader", { transferReader: { instanceId: F2_IID } }),
+  "artifact-data": mintOf("artifact-data"),
+  "artifact-sweeper": mintOf("artifact-sweeper"),
+};
