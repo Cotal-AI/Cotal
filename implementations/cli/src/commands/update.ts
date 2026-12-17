@@ -51,6 +51,7 @@ import {
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
 import { reportEarlierFallback } from "./update-fallback-notice.js";
+import { desktopRuntimeRoot, desktopUpdateHost, updateDesktopApp, type DesktopUpdateHost } from "./update-desktop-app.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
@@ -242,6 +243,10 @@ export interface UpdateRuntime {
   onOfflineVersionCheckSkipped?(): void;
   /** Set when a manual version-changing update has already waited for the installed generation. */
   generationWaited?: boolean;
+  /** The version the machine daemon runs now, or undefined when it does not answer. Read after the desktop app reports an install. */
+  desktopServiceVersion?(): Promise<string | undefined>;
+  /** Replaces parts of the desktop app's update host; only a test sets it. */
+  desktopApp?: Partial<DesktopUpdateHost>;
   collectCompletedConnectorSets?(verifiedVersion: string): Promise<void>;
 }
 export { installedCliVersion, repairInstallModes };
@@ -344,10 +349,20 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+  const desktopRoot = args.values.self === true ? desktopRuntimeRoot() : undefined;
+  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt));
   if (args.values.check === true) return run();
   const binding = childBinding(rt).kind;
   return withPrintedUpdateFailure(rt, () => binding === "bound" ? withChildUpdateParts(run) : binding !== "none" ? run() : withUpdateTiming(run));
+}
+/** The app runs its own update. This runs outside the scratch folder: the app inherits this process's temporary-folder variables,
+ *  and a Windows installer can still be using what it staged there after this command has returned and removed the scratch. */
+async function updateDesktopRuntime(args: ParsedArgs, rt: UpdateRuntime, root: string): Promise<void> {
+  const serviceVersion = rt.desktopServiceVersion;
+  const host = desktopUpdateHost(root, { ...(serviceVersion ? { serviceVersion: () => serviceVersion() } : {}), ...rt.desktopApp, out: line => rt.out(line) });
+  const releaseOutput = ownStdoutErrors(() => {});
+  try { await withWindowsUpdateIdentity(() => updateDesktopApp(host, Boolean(args.values["stop-agents"]))); }
+  finally { releaseOutput(); }
 }
 async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
@@ -402,11 +417,6 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
 
 async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<string | undefined> {
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
-  if (args.values.self === true && existsSync(join(cliPackageRoot(), "desktop-runtime.json"))) {
-    throw new CommandFailure("refused", "UNSUPPORTED", "this Cotal runtime belongs to the desktop app; npm self-update would separate it from its bundled runtime", {
-      remedy: "update the desktop app with its signed platform installer; no npm self-update was attempted",
-    });
-  }
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;
   let permissionsRestored = false;

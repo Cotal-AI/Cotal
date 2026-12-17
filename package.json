@@ -1188,6 +1188,7 @@
     "smoke:freeslot-barrier:live": "tsx implementations/auth/smoke/freeslot-respawn-barrier.smoke.ts",
     "smoke:int2-revoke:live": "tsx implementations/auth/smoke/int2-revoke-hold.smoke.ts",
     "smoke:ctl-trust:live": "tsx implementations/auth/smoke/ctl-trust.smoke.ts",
+    "smoke:update-desktop-app": "tsx implementations/cli/smoke/update-desktop-app.smoke.ts",
     "smoke:update-self-refusal": "tsx implementations/cli/smoke/update-self-refusal.smoke.ts && tsx bin/smoke/update-self-refusal.smoke.ts",
     "smoke:auto-update-unwritable-install": "pnpm --filter cotal-ai... build && tsx bin/smoke/auto-update-unwritable-install.smoke.ts",
     "smoke:auto-update-stop-classes": "pnpm --filter cotal-ai... build && tsx bin/smoke/auto-update-stop-classes.smoke.ts",
