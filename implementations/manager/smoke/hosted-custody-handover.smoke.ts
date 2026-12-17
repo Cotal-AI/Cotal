@@ -21,7 +21,7 @@
  *  - L3 a signed-in Manager writes the seat's record at launch, 0600, naming this instance and the lifecycle;
  *  - L4 after the first Manager's own default stop the seat runs with the same pid and start, its scope is
  *    active, and its released reference names it;
- *  - L5 with no Manager running, the custody census lists the seat as a live child of the same custodian;
+ *  - L5 with no Manager running, the same custodian holds the live child for this Manager instance and lifecycle;
  *  - L6 the next Manager holds the seat under the same name, lifecycle, pid and start, by a protocol 2 claim,
  *    with its scope still active;
  *  - L7 one direct message sent while no Manager ran reaches the seat once;
@@ -50,7 +50,7 @@ import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, invokeCommand, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, resolveService, setupSpaceStreams, standaloneConnectOpts,
+  CotalEndpoint, invokeCommand, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, resolveService, setupSpaceStreams, standaloneConnectOpts, submitAndFollowGoal,
   type AgentHandle, type Presence,
 } from "@cotal-ai/core";
 import { drainSeats, processStartToken, processStatFields } from "@cotal-ai/seat";
@@ -76,7 +76,7 @@ const LIVE = [
   "L2 the seat has a custody reference, its parent is not this process, and its scope unit is active",
   "L3 a signed-in Manager writes the seat's record at launch, 0600, naming this instance and the lifecycle",
   "L4 after the first Manager's own default stop the seat runs with the same pid and start, its scope is active, and its released reference names it",
-  "L5 with no Manager running, the custody census lists the seat as a live child of the same custodian",
+  "L5 with no Manager running, the same custodian holds the live child for this Manager instance and lifecycle",
   "L6 the next Manager holds the seat under the same name, lifecycle, pid and start, by a protocol 2 claim, with its scope still active",
   "L7 one direct message sent while no Manager ran reaches the seat once",
   "L8 a despawn through the next Manager ends the seat and its scope and removes its record and released reference",
@@ -266,7 +266,9 @@ try {
   sender.on("error", () => {});
   await sender.start();
 
-  const spawned = await invokeCommand(nc, acc.space, svc, "spawn", { name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, { deadlineMs: 30_000 });
+  // Idle presence can precede the launch record. The Manager writes it before settling the spawn goal.
+  const spawned = await submitAndFollowGoal(nc, acc.space, "manager", epCaller, 45_000,
+    (signal) => invokeCommand(nc, acc.space, svc, "spawn", { name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, { deadlineMs: 30_000, signal }));
   const idle = spawned.reply.ok === true && await until(() => agentsOf(m1).get(name)?.handle.status() === "running" &&
     m1.manager["ep"].getRoster().some((p: Presence) => p.card.name === name && p.status === "idle"), 30_000);
   grade(LIVE[1], idle, { spawned: spawned.reply.ok === true, idle });
@@ -306,8 +308,9 @@ try {
       if (passed(LIVE[4])) {
         const census = await drainSeats(seatRoot);
         const entry = census.find((e) => e.id === reference!.id);
-        grade(LIVE[5], entry?.state === "live-child" && entry.childPid === pid && entry.custodianPid === parent,
-          { listed: entry !== undefined, state: entry?.state ?? null });
+        const sameHold = entry?.instanceId === m1.state.instanceId && entry.lifecycleUid === held.lifecycleUid;
+        grade(LIVE[5], entry?.state === "held" && sameHold && entry.childPid === pid && entry.custodianPid === parent,
+          { listed: entry !== undefined, state: entry?.state ?? null, sameHold });
 
         const token = `handover-${randomBytes(6).toString("hex")}`;
         await sender.unicastAttributed(held.id, `${token} reply ack`);
