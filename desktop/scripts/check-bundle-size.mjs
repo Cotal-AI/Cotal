@@ -8,15 +8,13 @@ const native = process.env.COTAL_DESKTOP_NATIVE_DIR || fileURLToPath(new URL('..
 const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
-// The installed and installer ceilings were 220 MB, 235 MB (4K) and 75 MB through 0.206.0.
-// 0.207.0's seeded connectors grew 10 MB because each connector bundle carries its own copy of
-// shared code the runtime already ships. Return to those ceilings once the bundles share it.
+// The connectors share the docs data with the runtime, so the ceilings are back at their 0.206.0 values.
 const CEILINGS = {
-  installedFileMB: 228,
-  installed4kMB: 245,
+  installedFileMB: 220,
+  installed4kMB: 235,
   nodeBinaryMB: 112,
   desktopBinaryMB: 18,
-  downloadInstallerMB: 78,
+  downloadInstallerMB: 75,
 };
 
 function walk(dir, root = dir, out = []) {
