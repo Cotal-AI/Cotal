@@ -28,6 +28,8 @@ const check = (ok: unknown, what: string) => {
 const home = join(root, "home"), native = join(root, "native"), calls = join(root, "setup.calls"), done = join(root, "chats.done");
 const config = join(root, "config"), manifest = join(config, "cotal", "extensions"), pkg = join(manifest, "node_modules", "@fixture", "chat");
 for (const dir of [home, native, join(root, "cotal"), join(root, "rt"), join(pkg, "node_modules", "@cotal-ai")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+// A macOS account already has Library. Keep LaunchAgents absent, as the agent-apps smoke does, and let the routing probe the real GUI domain.
+if (process.platform === "darwin") mkdirSync(join(home, "Library"), { mode: 0o700 });
 writeFileSync(join(native, "fakechat-bin"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o755 }); chmodSync(join(native, "fakechat-bin"), 0o755);
 const sys = join(root, "sys");
 mkdirSync(sys, { mode: 0o700 });
@@ -79,6 +81,7 @@ const baseEnv: NodeJS.ProcessEnv = {
 // to manage an app, as it should.
 let env: NodeJS.ProcessEnv = baseEnv;
 let runtimeDir: string | undefined;
+const baseEnvWithService = () => (runtimeDir === undefined ? baseEnv : { ...baseEnv, XDG_RUNTIME_DIR: runtimeDir });
 interface Frame { event: string; ok?: boolean; result?: Record<string, unknown>; error?: { code: string } }
 function request(body: Record<string, unknown>): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
@@ -95,13 +98,15 @@ const last = (frames: Frame[]) => frames.at(-1)!;
 const ran = () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : []);
 
 try {
-  // No user-service fixture: the refusal is the product's, and the provider never runs.
-  const blocked = last(await request({ op: "agent-app-setup", name: "fakechat" }));
-  check(!blocked.ok && blocked.error?.code === "LIFECYCLE_BLOCKED" && JSON.stringify(blocked).includes("APP_NO_USER_SERVICES"), `with no user services the request is refused, LIFECYCLE_BLOCKED / APP_NO_USER_SERVICES: ${JSON.stringify(blocked)}`);
-  check(ran().length === 0, "a refused request never runs the provider");
-  runtimeDir = userServiceFixture(native, config);
-  const baseEnvWithService = () => ({ ...baseEnv, XDG_RUNTIME_DIR: runtimeDir });
-  env = baseEnvWithService();
+  // No user-service fixture: on Linux the refusal is the product's, and the provider never runs. Other platforms have no user-service
+  // stand-in, and the routing's answer there depends on the host's own service manager, so this one cell is skipped there.
+  if (process.platform === "linux") {
+    const blocked = last(await request({ op: "agent-app-setup", name: "fakechat" }));
+    check(!blocked.ok && blocked.error?.code === "LIFECYCLE_BLOCKED" && JSON.stringify(blocked).includes("APP_NO_USER_SERVICES"), `with no user services the request is refused, LIFECYCLE_BLOCKED / APP_NO_USER_SERVICES: ${JSON.stringify(blocked)}`);
+    check(ran().length === 0, "a refused request never runs the provider");
+    runtimeDir = userServiceFixture(native, config);
+    env = baseEnvWithService();
+  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services refusal on ${process.platform}: it is Linux's own refusal, and the routing has no user-service stand-in here`);
   const listed = last(await request({ op: "agent-apps" }));
   const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
