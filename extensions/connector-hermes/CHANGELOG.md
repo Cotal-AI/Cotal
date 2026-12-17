@@ -1,5 +1,12 @@
 # @cotal-ai/connector-hermes
 
+## 0.208.0
+
+### Patch Changes
+
+- 7505c21: Hermes Gateway chats without a working directory can now request an approval link. Cotal uses the Hermes profile directory to look up the default space for those chats.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
 ## 0.207.0
 
 ### Minor Changes
