@@ -64,6 +64,13 @@
  *  W48 RED: under pressure (P plus 40 ended runs started after it, then a check) at least one eligible run is pruned. This is the
  *      independent control: a worker that prunes nothing is not counted as keeping anything;
  *  W49 the files the pointers name (P) and the current run survive that pressure. NOT REACHED when W48's pressure pruned nothing.
+ *  W53-W57: APT's candidate under every pin (STANDIN_CANDIDATE) against the newest signed version with pins left out
+ *      (STANDIN_NEWEST), each as a plain install of a stand-in with 0.206.0 installed:
+ *  W53 control: newest equal to the installed version ends `none` at check;
+ *  W54 RED: newest older than the installed version ends `failed metadata` at check, nothing fetched;
+ *  W55 control: newest newer and APT's candidate the same version installs it once;
+ *  W56 RED: newest newer and APT's candidate kept at the installed version (a pin) ends `refused held` at check, nothing fetched;
+ *  W57 RED: newest newer and APT's candidate an intermediate version (a pin to it) ends `refused held` at check, nothing fetched;
  *  W51 RED: `dnf` resolving to dnf-3, which reports CentOS Stream 10's DNF 4.20.0, ends `failed unsupported` at check, changed no,
  *      after the version read and before any other dnf call: no lookup, no decision, nothing fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way;
@@ -100,7 +107,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 56;
+const EXPECTED_CELLS = 61;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
 let passed = 0, failed = 0, unreached = 0;
@@ -116,7 +123,13 @@ candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 case $name in
   dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
-  apt-cache) [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
+  apt-cache)
+    # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
+    # none is set, so a cell that sets no pin reads both alike.
+    if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
+      printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "${"$"}{STANDIN_NEWEST:-$candidate}"; exit 0
+    fi
+    [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
   apt-get)
     case " $* " in
       *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
@@ -321,6 +334,11 @@ const names = {
   w49: "under that pressure, the run the pointers name and the current run survive",
   w50: "a German locale in the unit's environment does not change how DNF's decision is read",
   w51: "a dnf that resolves to DNF4 (dnf-3) is unsupported before any lookup or decision",
+  w53: "APT: the newest signed version equal to the installed one is up to date",
+  w54: "APT: a newest signed version older than the installed one fails metadata",
+  w55: "APT: a newest signed version that APT's own candidate also names installs once",
+  w56: "APT: a pin keeping the installed version over a newer signed one is held, fetching nothing",
+  w57: "APT: a pin to an intermediate version below the newest signed one is held, fetching nothing",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
 };
 
@@ -569,6 +587,25 @@ try {
       && !r.events.includes("dnf-call") && count(r.events, "download") === 0 && count(r.events, "install") === 0
       && ended(runFile(box, id), "failed", "unsupported", "check", "no");
   };
+  for (const [name, newest, candidate, expect, label] of [
+    [names.w53, "0.206.0", "0.206.0", "none", "install_apt_newest_equal"],
+    [names.w54, "0.205.0", "0.206.0", "older", "install_apt_newest_older"],
+    [names.w55, "0.207.0", "0.207.0", "installed", "install_apt_newest_candidate"],
+    [names.w56, "0.207.0", "0.206.0", "held", "install_apt_pin_installed"],
+    [names.w57, "0.208.0", "0.207.0", "held", "install_apt_pin_intermediate"],
+  ] as const) {
+    inBox(name, box => {
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_NEWEST: newest, STANDIN_CANDIDATE: candidate });
+      line(label, r);
+      if (r.status === null) return "unreached";
+      const nothing = count(r.events, "download") === 0 && count(r.events, "install") === 0;
+      if (expect === "installed") return installedOnce(box, id, r);
+      if (expect === "held") return nothing && r.status === 0 && refusedHeld(box, id, r);
+      if (expect === "none") return nothing && r.status === 0 && ended(runFile(box, id), "none", null, "check", "no");
+      return nothing && r.status === 1 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+    });
+  }
   inBox(names.w51, box => {
     if (shell(box, "ln -sfn dnf-3 /usr/bin/dnf").status !== 0) return "unreached";
     const id = runId();

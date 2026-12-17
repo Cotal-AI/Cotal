@@ -164,7 +164,16 @@ apt_candidate() {
   run timeout -k 15 120 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update
   candidate=$(apt-cache "${apt_opts[@]}" policy cotal | awk '/Candidate:/ { print $2 }')
   version "$candidate" || fail metadata
-  target=$candidate candidate_version=$candidate
+  policy_candidate=$candidate
+  # The newest signed version with preference pins left out, so a version a pin keeps back is still known. It only names the
+  # version: whether it may be installed is APT's own candidate above, under every pin, and nothing is fetched by this read.
+  failure=metadata
+  run timeout -k 15 60 env -u LANGUAGE -u LANG LC_ALL=C apt-cache "${apt_opts[@]}" \
+    -o Dir::Etc::Preferences=/dev/null -o Dir::Etc::PreferencesParts=/dev/null policy cotal
+  newest=$(awk '/^ *Candidate:/ { n++; v = $2 } END { if (n == 1) print v }' "$work/output")
+  version "$newest" || fail metadata
+  target=$newest candidate_version=$newest
+  [[ $newest == "$from" ]] || newer "$newest" "$from" || fail metadata
 }
 
 # The rpm updater runs only with DNF5, the one DNF whose lock and exclude decisions the updater has measured. On DNF4 a
@@ -284,6 +293,12 @@ if [[ $from == "$target" ]]; then
   receipt installed
   after=$from
   record ended none '' no
+  exit 0
+fi
+# A newer deb is reported or installed only when APT's own candidate, under every pin, is that version; a pin that keeps it
+# back, to the installed or any other version, is held, in every mode, and fetches nothing.
+if [[ $kind == deb && $policy_candidate != "$target" ]]; then
+  record ended refused held no
   exit 0
 fi
 # A newer rpm is reported or installed only when DNF's decision under the system's policy offers it; a version that policy
