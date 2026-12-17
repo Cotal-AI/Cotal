@@ -398,7 +398,7 @@ function natsOfJwt(jwt: string): unknown {
 const L7_OWNER = `u_${"a".repeat(26)}`;
 const L7_IID = "i".repeat(26);
 const L7_SESSION = "s".repeat(26);
-const L7_CALLER: EpCaller = { owner: DEV_OWNER, actor: "worker", uid: UID };
+const L7_CALLER: EpCaller = { owner: DEV_OWNER, actor: "workerseat", uid: UID };
 const SESSION_END = 4_102_444_800;
 
 function bearer(act: Partial<UserTokenActor>, scope: string[]): ValidatedUserToken {
