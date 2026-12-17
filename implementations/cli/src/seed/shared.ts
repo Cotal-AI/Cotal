@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { createRequire } from "node:module";
 import { basename, dirname, join, posix } from "node:path";
 import { SEEDED_SHARED_DIR, SEEDED_SHARED_FILES } from "@cotal-ai/workspace";
 
@@ -18,14 +17,15 @@ interface Placements {
 }
 
 /** Where a version 2 manifest's one copy of each shared file is: the `dist` of the `@cotal-ai/connector-core`
- *  that the `cotal-ai` package owning the payload depends on, found from that package and from nowhere else. */
+ *  that the `cotal-ai` package owning the payload depends on, found in the `node_modules` folders that hold
+ *  or enclose that package's real folder and nowhere else: not NODE_PATH, the working directory or a global folder. */
 function connectorCoreDist(packageRoot: string, bad: (why: string) => Error): string {
-  const from = createRequire(join(realpathSync(packageRoot), "package.json"));
-  for (const modules of from.resolve.paths("@cotal-ai/connector-core") ?? []) {
+  for (let dir = realpathSync(packageRoot); ; dir = dirname(dir)) {
+    const modules = basename(dir) === "node_modules" ? dir : join(dir, "node_modules");
     const dist = join(modules, "@cotal-ai", "connector-core", "dist");
     if (SEEDED_SHARED_FILES.every((file) => existsSync(join(dist, file)))) return dist;
+    if (dirname(dir) === dir) throw bad("needs the docs data of @cotal-ai/connector-core, which is not installed beside cotal-ai");
   }
-  throw bad("needs the docs data of @cotal-ai/connector-core, which is not installed beside cotal-ai");
 }
 
 /**
