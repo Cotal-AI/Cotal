@@ -22,7 +22,10 @@ interface Placements {
  * A published payload (`<cotal-ai>/seeded-connectors/<name>`) had its docs data removed by the prepack,
  * which listed every removed path in `seeded-connectors/_shared/placements.json`. A version 1 manifest
  * has its one copy of each file in `_shared`; a version 2 manifest reads it from the `@cotal-ai/connector-core`
- * export of the same name, resolved from the `cotal-ai` package that owns the payload. A source checkout's
+ * export of the same name, resolved from the `cotal-ai` package that owns the payload and checked against the
+ * recorded digest. In an intact install that copy is in the owning folder chain; Node also searches NODE_PATH
+ * and the home folders when it is not, and any file found there is accepted only if its bytes are the recorded
+ * ones. A source checkout's
  * payload holds its own copies and has none. Throws when a published layout's manifest is missing or
  * malformed, names a path outside the payload or a file that is not shared, or when the one copy is
  * missing or is not the bytes the manifest records.

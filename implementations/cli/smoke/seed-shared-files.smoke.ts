@@ -190,14 +190,34 @@ try {
   symlinkSync(join(store, "cotal-ai"), join(base, "pnpm", "global", "node_modules", "cotal-ai"), "junction");
   check("a pnpm install finds the sibling of its real folder, entered through the link", sources(join(base, "pnpm", "global", "node_modules", "cotal-ai", "seeded-connectors", "claude"))[0] === join(pnpmCore, "docs-bundle.bin") && pnpmReal !== "", sources(join(base, "pnpm", "global", "node_modules", "cotal-ai", "seeded-connectors", "claude")));
 
+  // The CommonJS resolver also searches NODE_PATH and the home folders when a package is missing from the owning
+  // folder chain. These two cells run the real reader in a child with a known environment: with nothing there it
+  // refuses, and with a copy there it accepts only the recorded bytes.
   const lone = publish(join(base, "lone", "node_modules", "cotal-ai"));
   const decoy = join(base, "decoy");
+  const emptyHome = join(base, "empty-home");
+  mkdirSync(decoy, { recursive: true });
+  mkdirSync(emptyHome, { recursive: true });
+  const reader = join(base, "child-reader.mjs");
+  writeFileSync(reader, [
+    `const { sharedPlacements } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "seed", "shared.ts")).href)});`,
+    "try { sharedPlacements('claude', process.argv[2]); console.log(JSON.stringify({ ok: true })); }",
+    "catch (e) { console.log(JSON.stringify({ ok: false, message: e.message })); }",
+  ].join("\n"));
+  const inChild = (payloadDir: string, nodePath?: string): { ok?: boolean; message?: string; stderr: string } => {
+    const run = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), reader, payloadDir], {
+      cwd: decoy, encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: emptyHome, USERPROFILE: emptyHome, ...(nodePath ? { NODE_PATH: nodePath } : {}) },
+    });
+    try { return { ...(JSON.parse(run.stdout.trim().split("\n").pop() ?? "") as { ok: boolean; message?: string }), stderr: run.stderr }; }
+    catch { return { stderr: run.stderr || run.stdout }; }
+  };
   placeCore(join(decoy, "node_modules"));
-  const here = process.cwd();
-  process.chdir(decoy);
-  const noCore = refusal(() => sharedPlacements("claude", lone));
-  process.chdir(here);
-  check("a connector-core elsewhere, even in the working directory, is never read", noCore.includes("which cotal-ai cannot resolve") && noCore.endsWith("- reinstall cotal-ai"), noCore);
+  const absent = inChild(lone);
+  check("with no connector-core in its folders, NODE_PATH or the home folders, cotal-ai refuses", absent.ok === false && !!absent.message?.includes("which cotal-ai cannot resolve") && !!absent.message.endsWith("- reinstall cotal-ai"), absent);
+  placeCore(join(base, "env-modules"), { bundle: `${bundle}!`, index });
+  const stray = inChild(lone, join(base, "env-modules"));
+  check("a connector-core reached through NODE_PATH is refused when its bytes are not the recorded ones", stray.ok === false && !!stray.message?.includes("but the shipped copy is") && !!stray.message.endsWith("- reinstall cotal-ai"), stray);
 
   const wrong = publish(join(base, "wrong", "node_modules", "cotal-ai"));
   placeCore(join(base, "wrong", "node_modules"), { bundle: `${bundle}!`, index });
