@@ -1067,9 +1067,10 @@ try {
   writeFileSync(standaloneCopy, editedCopy, { flag: "wx" });
   const repeated = update();
   const advice = repeated.split("\n").filter(line => line.includes("standalone pi extension"));
-  check("update distinguishes the managed connector and explains how to update the standalone copy once",
-    advice.length === 1 && advice[0].includes("managed pi connector") && advice[0].includes("reinstall `@cotal-ai/pi`")
-    && advice[0].includes("`cotal --version`") && advice[0].includes("repeat the copy"), advice);
+  check("update distinguishes setup from a manual pi copy and links to the copy instructions once",
+    advice.length === 1 && advice[0].includes("managed pi connector") && advice[0].includes("installed by `cotal setup`")
+    && advice[0].includes("reinstall `@cotal-ai/pi`") && advice[0].includes("`cotal --version`") && advice[0].includes("repeat the copy")
+    && advice[0].includes("https://docs.cotal.ai/docs/connect-more-apps/#load-the-extension-into-your-own-host"), advice);
   check("update does not overwrite an edited standalone pi extension", readFileSync(standaloneCopy, "utf8") === editedCopy);
   check("repeat plain update does not reinstall any built-in", !/reinstalling every built-in|Reconciling built-in/.test(repeated), repeated);
   check("update leaves the operator's omit configuration unchanged", readFileSync(npmrc, "utf8") === "omit=optional\n");

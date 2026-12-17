@@ -899,7 +899,7 @@ async function reconcileCurrent(
 }
 
 function reportManagedPiUpdate(rt: UpdateRuntime): void {
-  if (rt.env.COTAL_AUTO_UPDATE !== "1") rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
+  if (rt.env.COTAL_AUTO_UPDATE !== "1") rt.out("Cotal updates the managed pi connector and the extension installed by `cotal setup`. If you copied the standalone pi extension yourself, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-more-apps/#load-the-extension-into-your-own-host");
 }
 
 async function replayWindowsExtensions(rt: UpdateRuntime, current: string): Promise<boolean> {
