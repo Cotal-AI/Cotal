@@ -283,6 +283,7 @@ function listingCells(r: Rig): Cell[] {
         const watched = await watchRejections(() => listFor(hooks, target, targetBearer, brokenId, () => { target.breakLink(); broke = true; }));
         precondition(broke, "the edge was not broken inside the listing issuance, so the cell did not reach the fence");
         precondition(!await target.chainHolds(), "the fixture did not break the recorded edge");
+        console.log("      PASS E6-listing-release.precondition: the parent edge of the target child no longer holds after the break");
         const gate = await attempt(() => ledgerAuthorizeConnect(target.dir, NO_AGENT_LINKS)(targetBearer));
         const sentence = gate.ok ? undefined : gate.error.message;
         precondition(sentence !== undefined, "the connect gate admitted the bearer after the edge broke");
