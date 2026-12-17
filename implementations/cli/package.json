@@ -36,6 +36,10 @@
       "types": "./dist/lib/self-exec.d.ts",
       "import": "./dist/lib/self-exec.js"
     },
+    "./connector-setup": {
+      "types": "./dist/lib/connector-personal-setup.d.ts",
+      "import": "./dist/lib/connector-personal-setup.js"
+    },
     "./migration-node": {
       "types": "./dist/lib/migration-node.d.ts",
       "import": "./dist/lib/migration-node.js"
