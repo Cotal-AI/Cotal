@@ -1295,7 +1295,10 @@ function standing(space: string) {
   if (connections.has(space) || incompleteRemovalRows.has(space) || computerRows.has(space) || adds.review(space)) return spaceDecision(space).shown.group;
   return removalPending(space, serviceStatus?.managers) ? "unknown" : "new";
 }
-const canSelect = (space: string) => ["new", "using"].includes(standing(space));
+const canSelect = (space: string) => {
+  const group = standing(space);
+  return group === "new" || group === "using" || group === "unknown" && !addingSpace;
+};
 const picker = spacePicker(el<HTMLSelectElement>("space"), () => computerAccount, space => {
   if (!ready || serviceStatus?.state !== "ready" || !serviceStatus.version || serviceStatus.account && !computerAccount) return;
   return { group: standing(space), entry: accountSpaces.get(space), refused: applicationRefusals.has(space) };
