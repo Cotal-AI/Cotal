@@ -16,7 +16,7 @@
  * (a new attested admission after the break needs a new verified spawn) belongs to the write function's refusals, not to an exchange check.
  */
 import { jetstreamManager } from "@nats-io/jetstream";
-import { AUTH_ENDPOINT, channelRoute, DISPLAY_LABEL_COMMANDS, epRequestGrantRows, holdIssuerSession, listingAcceptedToken, mintGeneration, mintLifecycleUid, readAcceptedRow, TAGS_CAPABILITY } from "@cotal-ai/core";
+import { AUTH_ENDPOINT, channelRoute, DISPLAY_LABEL_COMMANDS, EpEnvelopeError, epRequestGrantRows, holdIssuerSession, listingAcceptedToken, mintGeneration, mintLifecycleUid, readAcceptedRow, TAGS_CAPABILITY } from "@cotal-ai/core";
 import { calloutAuthority, managerGateReads } from "../src/callout-authority.js";
 import { chatConnectAuthority } from "../src/chat-session-authority.js";
 import { openConnectReader } from "../src/connect-reader.js";
@@ -288,12 +288,13 @@ function listingCells(r: Rig): Cell[] {
         const sentence = gate.ok ? undefined : gate.error.message;
         precondition(sentence !== undefined, "the connect gate admitted the bearer after the edge broke");
         const row = await rowOf(targetBearer, brokenId);
+        console.log(`      OBSERVED E6-listing-release: the row read for the broken connection ${row.ok ? "returned a row" : `refused with code ${row.error instanceof EpEnvelopeError ? row.error.code : "none (not an envelope error)"}: ${row.error.message}`}`);
         console.log(`      OBSERVED E6-listing-release: the unhandledRejection listener waited ${watched.waitedMs} ms (at most ${LISTING_WAIT_MS} ms) and caught ${watched.caught.length}${watched.caught.map(line => `: ${JSON.stringify(line)}`).join("")}`);
         await inner("E6-listing-release", 3, [
           ["the listing is refused with the connect gate's own refusal for that bearer", () => must(!watched.out.ok && watched.out.error.message === sentence,
             watched.out.ok ? "the listing was released after the edge broke" : `refused with ${JSON.stringify(watched.out.error.message)}, the connect gate says ${JSON.stringify(sentence)}`)],
-          ["no listing row was released for that connection", () => must(!row.ok && /no accepted row for this token/.test(row.error.message),
-            row.ok ? `an accepted row names generation ${row.value.generation}` : `the row read failed another way: ${row.error.message}`)],
+          ["no listing row was released for that connection", () => must(!row.ok && row.error instanceof EpEnvelopeError && row.error.code === "permission-denied" && /no accepted row for this token/.test(row.error.message) && /\b404\b/.test(row.error.message),
+            row.ok ? `an accepted row names generation ${row.value.generation}` : `the row read failed another way: ${row.error instanceof EpEnvelopeError ? `${row.error.code}: ` : ""}${row.error.message}`)],
           ["no unhandled rejection reached the listener", () => must(watched.caught.length === 0, `${watched.caught.length} reached it: ${watched.caught.join("; ")}`)],
         ]);
       } finally { await close(); }
