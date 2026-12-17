@@ -6,8 +6,9 @@
  */
 
 import { holders } from "./access-grants.js";
-import { forbids, principalKey, type Records } from "./access-match.js";
+import { channelNames, forbids, ownerOf, principalKey, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
+import { rowsFor } from "./access-rows.js";
 
 type PersonKey = string;
 
@@ -136,9 +137,26 @@ export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
   readonly existingChannels?: readonly string[];
 };
 
-/** The live channel rows of one principal, compiled from the records `evaluateAccess` reads. */
-export function compileChannelRows(_input: ChannelRowsInput, _subject: AccessPrincipal): ChannelRows {
-  throw new Error("not implemented");
+/**
+ * The live channel rows of one principal, compiled from the records `evaluateAccess` reads, by the
+ * same `decide`, `forbids` and `holders`. Candidate names come from the tag assignments and the exact
+ * IDs in the records, so a channel's existence changes no row. Throws, releasing no row, when any
+ * record or the principal is unreadable.
+ */
+export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRows {
+  const { ownerActors, existingChannels: _existingChannels, ...stored } = input;
+  const snapshot = readInput({ ...stored, queries: [] });
+  const records = readRecords(snapshot);
+  readQueries(records, [{ subject, action: "read", object: { kind: "channel", id: "any" } }]);
+  const names = channelNames(records);
+  const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
+  const owner = ownerOf(records, subject);
+  const open = (actor: string): boolean => !forbids(records, subject, "read", { kind: "channel", id: `events.${owner}.${actor}` });
+  return {
+    read: rowsFor(records, decideOne, subject, "read", names),
+    post: rowsFor(records, decideOne, subject, "post", names),
+    eventActors: ownerActors.filter(open),
+  };
 }
 
 /** One decision per query, in query order. Throws, releasing no decision, when any record is unreadable. */

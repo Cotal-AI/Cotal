@@ -1,6 +1,7 @@
-import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule } from "./access-evaluator.js";
+import { patternCovers } from "@cotal-ai/core";
+import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
-  forbids, isLive, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
+  forbids, forbidsOver, isLive, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
   type Eligible, type Records,
 } from "./access-match.js";
 
@@ -61,13 +62,15 @@ function ruleSupplies(records: Records, holds: Holds, who: AccessPrincipal, acti
   return supplyingRules(records, holds, who, action).some(({ rule, eligible }) => ruleMatches(records, rule, who, object, eligible));
 }
 
+type Supplied = (who: AccessPrincipal, holds: Holds) => boolean;
+
 /**
- * The principals that hold `action` on `object`. Every test of an author, a tag writer, an owner or a
- * spawner reads the set found so far, and a pass adds whoever that set now justifies, until a pass
- * adds nobody. Nothing starts in the set, so rules that rest only on each other supply nothing.
+ * The principals among `candidates` that `supplied` justifies. Every test of an author, a tag writer,
+ * an owner or a spawner reads the set found so far, and a pass adds whoever that set now justifies,
+ * until a pass adds nobody. Nothing starts in the set, so rules that rest only on each other supply
+ * nothing.
  */
-export function holders(records: Records, action: AccessAction, object: AccessObject): ReadonlySet<string> {
-  const candidates = everyone(records).filter(who => !forbids(records, who, action, object));
+function fixpoint(candidates: readonly AccessPrincipal[], supplied: Supplied): ReadonlySet<string> {
   const held = new Set<string>();
   const holds: Holds = who => held.has(principalKey(who));
   for (let grew = true; grew;) {
@@ -75,11 +78,60 @@ export function holders(records: Records, action: AccessAction, object: AccessOb
     for (const who of candidates) {
       const key = principalKey(who);
       if (held.has(key)) continue;
-      if (baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object)) {
+      if (supplied(who, holds)) {
         held.add(key);
         grew = true;
       }
     }
   }
   return held;
+}
+
+/** The principals that hold `action` on `object`. */
+export function holders(records: Records, action: AccessAction, object: AccessObject): ReadonlySet<string> {
+  const candidates = everyone(records).filter(who => !forbids(records, who, action, object));
+  return fixpoint(candidates, (who, holds) => baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object));
+}
+
+/** The pattern a selector names, or none. */
+export const selectorPattern = (which: AccessSelector): string | undefined => ("pattern" in which ? which.pattern : undefined);
+
+/** The pattern a rule supplies as a whole, or none for a rule with a channel-side condition or `same`. */
+export const uniformPattern = (rule: AccessRule): string | undefined => (rule.same === undefined ? selectorPattern(rule.which) : undefined);
+
+function coversPattern(records: Records, action: AccessAction, pattern: string): Supplied {
+  const plugin = records.pluginChannelsEnabled;
+  const covers = (supplied: string | undefined): boolean => supplied !== undefined && patternCovers(supplied, pattern, plugin);
+  return (who, holds) =>
+    supplyingGrants(records, holds, who, action).some(grant => covers(selectorPattern(grant.which)))
+    || supplyingRules(records, holds, who, action).some(({ rule }) => covers(uniformPattern(rule)));
+}
+
+/**
+ * The principals that hold `action` on every channel under `pattern`. A principal a forbid reaches
+ * anywhere under it holds none of it, except `except`, whose own forbids lower to deny rows and do not
+ * narrow its pattern rows.
+ */
+export function patternHolders(records: Records, action: AccessAction, pattern: string, except: AccessPrincipal): ReadonlySet<string> {
+  const keep = principalKey(except);
+  const candidates = everyone(records).filter(who => principalKey(who) === keep || !forbidsOver(records, who, action, pattern));
+  return fixpoint(candidates, coversPattern(records, action, pattern));
+}
+
+/** What gives a principal `action` somewhere: its supplying grants and rules, read against everyone who holds any of it. */
+export function sourcesOf(records: Records, action: AccessAction, who: AccessPrincipal): { grants: AccessBaseGrant[]; rules: Supplier[] } {
+  const some = fixpoint(everyone(records), (principal, holds) =>
+    supplyingGrants(records, holds, principal, action).length > 0 || supplyingRules(records, holds, principal, action).length > 0);
+  const holds: Holds = principal => some.has(principalKey(principal));
+  return { grants: supplyingGrants(records, holds, who, action), rules: supplyingRules(records, holds, who, action) };
+}
+
+/** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. */
+export function sourcesAt(records: Records, action: AccessAction, who: AccessPrincipal, object: AccessObject): { grants: AccessBaseGrant[]; rules: AccessRule[] } {
+  const held = holders(records, action, object);
+  const holds: Holds = principal => held.has(principalKey(principal));
+  return {
+    grants: supplyingGrants(records, holds, who, action).filter(grant => selectorMatches(records, grant.which, object, noTags)),
+    rules: supplyingRules(records, holds, who, action).filter(({ rule, eligible }) => ruleMatches(records, rule, who, object, eligible)).map(({ rule }) => rule),
+  };
 }

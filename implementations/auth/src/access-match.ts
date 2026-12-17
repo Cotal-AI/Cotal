@@ -1,4 +1,4 @@
-import { channelInAllow } from "@cotal-ai/core";
+import { channelInAllow, patternsOverlap } from "@cotal-ai/core";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessObject, AccessPerson, AccessPrincipal, AccessRule, AccessSelector,
 } from "./access-evaluator.js";
@@ -160,4 +160,30 @@ export function forbidHits(records: Records, { rule, reached }: ForbidRule, obje
 /** Is any stored forbid applicable to this subject, action and object? No author cap applies to a forbid. */
 export function forbids(records: Records, subject: AccessPrincipal, action: AccessAction, object: AccessObject): boolean {
   return forbidRules(records, subject, action).some(forbid => forbidHits(records, forbid, object));
+}
+
+/** Every concrete channel name the records mention: tagged, or named by an ID. These are the names a tag condition or `same` can match, whether or not a channel exists. */
+export function channelNames(records: Records): string[] {
+  const names = new Set<string>();
+  for (const list of records.assignments.values())
+    for (const assignment of list) if (assignment.object.kind === "channel") names.add(assignment.object.id);
+  const named = (which: AccessSelector): void => {
+    if (which.kind === "channel" && "id" in which && typeof which.id === "string") names.add(which.id);
+  };
+  for (const rule of records.rules) named(rule.which);
+  for (const grant of records.grants) named(grant.which);
+  return [...names].sort();
+}
+
+/** Does the forbid reach some channel under `pattern`? A pattern with no channel-side condition decides it alone; any other form is read through the names the records mention. */
+function forbidOverlaps(records: Records, forbid: ForbidRule, pattern: string): boolean {
+  const { which, same } = forbid.rule;
+  if ("pattern" in which && same === undefined) return patternsOverlap(which.pattern, pattern, records.pluginChannelsEnabled);
+  return channelNames(records).some(name =>
+    channelInAllow([pattern], name, records.pluginChannelsEnabled) && forbidHits(records, forbid, { kind: "channel", id: name }));
+}
+
+/** Does a stored forbid applicable to `who` reach some channel under `pattern`? */
+export function forbidsOver(records: Records, who: AccessPrincipal, action: AccessAction, pattern: string): boolean {
+  return forbidRules(records, who, action).some(forbid => forbidReaches(records, forbid) && forbidOverlaps(records, forbid, pattern));
 }

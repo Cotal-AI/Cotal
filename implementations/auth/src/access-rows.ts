@@ -1,0 +1,72 @@
+/**
+ * The channel rows of SPEC 15.4 for one principal and action. Every decision is the evaluator's own:
+ * a name is allowed when `decide` says so, a forbid applies through `forbidRules`, and who holds what
+ * comes from the supplying selectors `holders` itself reads (access-grants.ts).
+ */
+import { channelInAllow, patternCovers } from "@cotal-ai/core";
+import type { AccessAction, AccessDecision, AccessPrincipal, AccessQuery, ChannelRowSet } from "./access-evaluator.js";
+import { patternHolders, selectorPattern, sourcesAt, sourcesOf, uniformPattern } from "./access-grants.js";
+import { forbidHits, forbidReaches, forbidRules, principalKey, type Records } from "./access-match.js";
+
+export type Decide = (query: AccessQuery) => AccessDecision;
+
+const sorted = (items: Iterable<string>): string[] => [...new Set(items)].sort();
+
+/** A forbid with no channel-side condition and no `same` denies its pattern. Any other forbid, an exact ID included, denies each name it matches. */
+function denyRows(records: Records, subject: AccessPrincipal, action: AccessAction, names: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const forbid of forbidRules(records, subject, action)) {
+    if (!forbidReaches(records, forbid)) continue;
+    const { which, same } = forbid.rule;
+    if ("pattern" in which && same === undefined) out.push(which.pattern);
+    else out.push(...names.filter(name => forbidHits(records, forbid, { kind: "channel", id: name })));
+  }
+  return sorted(out);
+}
+
+/** The one pattern inside `pattern` that the rule's author holds whole, when the author holds exactly one such pattern there. */
+function authorCoverage(records: Records, action: AccessAction, subject: AccessPrincipal, author: AccessPrincipal, pattern: string): string[] {
+  const plugin = records.pluginChannelsEnabled;
+  const { grants, rules } = sourcesOf(records, action, author);
+  const found = [...grants.map(grant => selectorPattern(grant.which)), ...rules.map(({ rule }) => uniformPattern(rule))];
+  const within = sorted(found.filter((q): q is string => q !== undefined && q !== pattern && patternCovers(pattern, q, plugin)));
+  const held = within.filter(q => patternHolders(records, action, q, subject).has(principalKey(author)));
+  const widest = held.filter(q => !held.some(other => other !== q && patternCovers(other, q, plugin)));
+  return widest.length === 1 ? widest : [];
+}
+
+/** The patterns whose rule has the same effect for every name under them, and that the subject holds whole. */
+function patternRows(records: Records, subject: AccessPrincipal, action: AccessAction): string[] {
+  const { grants, rules } = sourcesOf(records, action, subject);
+  const holds = (pattern: string): boolean => patternHolders(records, action, pattern, subject).has(principalKey(subject));
+  const out: string[] = [];
+  for (const grant of grants) {
+    const pattern = selectorPattern(grant.which);
+    if (pattern !== undefined && holds(pattern)) out.push(pattern);
+  }
+  for (const { rule } of rules) {
+    const pattern = uniformPattern(rule);
+    if (pattern === undefined) continue;
+    if (holds(pattern)) out.push(pattern);
+    else out.push(...authorCoverage(records, action, subject, rule.author, pattern).filter(holds));
+  }
+  return sorted(out);
+}
+
+/** An exact grant gives an exact row. A name a tag condition or `same` matches, or that no pattern row covers, gives a literal row. */
+function nameRows(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, names: readonly string[], patterns: readonly string[]): Pick<ChannelRowSet, "exact" | "literals"> {
+  const exact: string[] = [], literals: string[] = [];
+  for (const name of names) {
+    const object = { kind: "channel" as const, id: name };
+    if (!decide({ subject, action, object }).allowed) continue;
+    const { grants, rules } = sourcesAt(records, action, subject, object);
+    if (grants.some(grant => "id" in grant.which) || rules.some(rule => "id" in rule.which)) exact.push(name);
+    else if (rules.some(rule => uniformPattern(rule) === undefined) || !channelInAllow(patterns, name, records.pluginChannelsEnabled)) literals.push(name);
+  }
+  return { exact: sorted(exact), literals: sorted(literals) };
+}
+
+export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, names: readonly string[]): ChannelRowSet {
+  const patterns = patternRows(records, subject, action);
+  return { ...nameRows(records, decide, subject, action, names, patterns), patterns, deny: denyRows(records, subject, action, names) };
+}
