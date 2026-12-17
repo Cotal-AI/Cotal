@@ -226,6 +226,26 @@ test('the Linux build passes its bundle list as an argument array, as the build 
   assert.ok(!/--bundles deb,rpm/.test(build.run), 'no bare comma list on a native command line');
 });
 
+test('the Linux package carries the system updater only when a repository address and key are both configured', () => {
+  const steps = stepsOf('linux-package');
+  const names = steps.map(step => step.name);
+  const gate = steps.find(step => step.name === 'Choose whether the packages carry the system updater');
+  const build = steps.find(step => step.name === 'Build desktop packages');
+  assert.ok(gate && build, 'the gate and the build are both in the package job');
+  assert.ok(names.indexOf('Choose whether the packages carry the system updater') < names.indexOf('Build desktop packages'), 'the gate runs before the build');
+  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_KEY', 'COTAL_LINUX_REPOSITORY_URL'], 'the gate reads only the repository address and key');
+  for (const value of Object.values(gate.env)) assert.match(value, /^\$\{\{ vars\.COTAL_LINUX_REPOSITORY_(URL|KEY) \}\}$/, 'both come from variables, never secrets');
+  const text = JSON.stringify(gate) + JSON.stringify(build);
+  for (const absent of ['secrets.', 'TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', 'gpg ', 'SIGNING'])
+    assert.ok(!text.includes(absent), `the Linux updater gate uses no ${absent}`);
+  assert.match(gate.run, /prepare-linux-repository\.mjs "\$COTAL_LINUX_REPOSITORY_URL" "\$key"/, 'the gate makes the overlay only with the existing preparation script');
+  assert.match(gate.run, /-z \$COTAL_LINUX_REPOSITORY_URL && -z \$COTAL_LINUX_REPOSITORY_KEY[\s\S]*echo 'config=' >> "\$GITHUB_OUTPUT"[\s\S]*exit 0/, 'with neither, no overlay');
+  assert.match(gate.run, /COTAL_LINUX_REPOSITORY_URL is missing[\s\S]*exit 1/, 'a key without an address fails, naming the address');
+  assert.match(gate.run, /COTAL_LINUX_REPOSITORY_KEY is missing[\s\S]*exit 1/, 'an address without a key fails, naming the key');
+  assert.equal(build.env.REPOSITORY_CONFIG, '${{ steps.repository.outputs.config }}', 'the build takes the overlay only from the gate');
+  assert.match(build.run, /\} else \{\s+\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args\s+\}/, 'with no repository the build line is the one it was');
+});
+
 test('promotion waits for every Linux job, and the macOS and Windows build keeps its signing steps', () => {
   assert.deepEqual([...workflow.jobs['promote-release'].needs].sort(), ['native-build', 'release', ...MAC, ...LINUX].sort());
   const native = stepsOf('native-build').map(step => step.name);

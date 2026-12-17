@@ -744,13 +744,44 @@ jobs:
       - name: Check notarization credential selection
         shell: pwsh
         run: ./desktop/scripts/check-notarization.ps1
+      # The Linux package carries the system updater (worker, units, timer, polkit rule, archive key and source file) only
+      # when a package repository is configured: its address and its armored public key, the two inputs of
+      # prepare-linux-repository.mjs. With neither, the packages are built exactly as before. With only one, the build fails.
+      - name: Choose whether the packages carry the system updater
+        id: repository
+        shell: bash
+        env:
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+          COTAL_LINUX_REPOSITORY_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z $COTAL_LINUX_REPOSITORY_URL && -z $COTAL_LINUX_REPOSITORY_KEY ]]; then
+            echo 'No Linux package repository is configured; the packages carry no system updater.'
+            echo 'config=' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ -n $COTAL_LINUX_REPOSITORY_URL ]] || { echo '::error::COTAL_LINUX_REPOSITORY_KEY is set but COTAL_LINUX_REPOSITORY_URL is missing; refusing to build a package whose updater has no repository'; exit 1; }
+          [[ -n $COTAL_LINUX_REPOSITORY_KEY ]] || { echo '::error::COTAL_LINUX_REPOSITORY_URL is set but COTAL_LINUX_REPOSITORY_KEY is missing; refusing to build a package whose updater has no repository key'; exit 1; }
+          key="$RUNNER_TEMP/cotal-linux-repository-key.asc"
+          printf '%s\n' "$COTAL_LINUX_REPOSITORY_KEY" > "$key"
+          config=$(node desktop/scripts/prepare-linux-repository.mjs "$COTAL_LINUX_REPOSITORY_URL" "$key")
+          [[ -f $config ]] || { echo '::error::the repository configuration was not written'; exit 1; }
+          echo 'A Linux package repository is configured; the packages carry the system updater.'
+          echo "config=$config" >> "$GITHUB_OUTPUT"
       - name: Build desktop packages
         shell: pwsh
+        env:
+          REPOSITORY_CONFIG: ${{ steps.repository.outputs.config }}
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Output 'Building unsigned validation packages.'
-          $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm')
-          & pnpm @args
+          if ($env:REPOSITORY_CONFIG) {
+            $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm', '--config', $env:REPOSITORY_CONFIG)
+            & pnpm @args
+          } else {
+            $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm')
+            & pnpm @args
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
           & pnpm --dir desktop check:size
           if ($LASTEXITCODE -ne 0) { throw 'Desktop bundle size budget exceeded.' }
