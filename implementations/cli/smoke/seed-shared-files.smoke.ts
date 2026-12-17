@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -139,9 +140,17 @@ try {
 
   // Version 2: the manifest records digests and paths only; the one copy is the dist of the connector-core
   // that the cotal-ai owning the payload depends on. Each layout an install can have is written here.
+  // The fake carries the same import-only entry and the two plain-string exports as the real package.json, so a
+  // lookup the exports map does not allow (a deep path, or the package's own manifest) fails here as it does there.
   const placeCore = (modules: string, bytes = { bundle, index }): string => {
-    const dist = join(modules, "@cotal-ai", "connector-core", "dist");
+    const core = join(modules, "@cotal-ai", "connector-core");
+    const dist = join(core, "dist");
     mkdirSync(dist, { recursive: true });
+    writeFileSync(join(core, "package.json"), JSON.stringify({
+      name: "@cotal-ai/connector-core", version: "0.42.0", type: "module",
+      exports: { ".": { import: "./dist/index.js" }, "./docs-bundle.bin": "./dist/docs-bundle.bin", "./docs-index.bin": "./dist/docs-index.bin" },
+    }));
+    writeFileSync(join(dist, "index.js"), "export {};\n");
     writeFileSync(join(dist, "docs-bundle.bin"), bytes.bundle);
     writeFileSync(join(dist, "docs-index.bin"), bytes.index);
     return dist;
@@ -167,6 +176,13 @@ try {
   const nestedCore = placeCore(join(base, "nested", "node_modules", "cotal-ai", "node_modules"));
   check("a connector-core inside cotal-ai's own node_modules is found", sources(nested)[0] === join(nestedCore, "docs-bundle.bin"), sources(nested));
 
+  const reachable = createRequire(join(npmRoot, "cotal-ai", "package.json"));
+  check(
+    "both exports resolve through createRequire from the owning package, as the prepack and the seed need",
+    reachable.resolve("@cotal-ai/connector-core/docs-bundle.bin") === join(npmCore, "docs-bundle.bin") && reachable.resolve("@cotal-ai/connector-core/docs-index.bin") === join(npmCore, "docs-index.bin"),
+  );
+  check("the package's own manifest is not exported, so a manifest lookup would fail", ((): boolean => { try { reachable.resolve("@cotal-ai/connector-core/package.json"); return false; } catch (e) { return (e as { code?: string }).code === "ERR_PACKAGE_PATH_NOT_EXPORTED"; } })());
+
   const store = join(base, "pnpm", "store", "cotal-ai@0.42.0", "node_modules");
   const pnpmReal = publish(join(store, "cotal-ai"));
   const pnpmCore = placeCore(store);
@@ -181,7 +197,7 @@ try {
   process.chdir(decoy);
   const noCore = refusal(() => sharedPlacements("claude", lone));
   process.chdir(here);
-  check("a connector-core elsewhere, even in the working directory, is never read", noCore.includes("is not installed beside cotal-ai") && noCore.endsWith("- reinstall cotal-ai"), noCore);
+  check("a connector-core elsewhere, even in the working directory, is never read", noCore.includes("which cotal-ai cannot resolve") && noCore.endsWith("- reinstall cotal-ai"), noCore);
 
   const wrong = publish(join(base, "wrong", "node_modules", "cotal-ai"));
   placeCore(join(base, "wrong", "node_modules"), { bundle: `${bundle}!`, index });

@@ -12,6 +12,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,9 +77,9 @@ for (const [name, { pkg, srcDir: srcSubdir }] of Object.entries(SEEDED_EXTENSION
 if (Object.hasOwn(SEEDED_EXTENSIONS, SEEDED_SHARED_DIR)) throw new Error(`"${SEEDED_SHARED_DIR}" is a seeded extension name and the shared-files directory`);
 const sharedRoot = join(outRoot, SEEDED_SHARED_DIR);
 mkdirSync(sharedRoot);
-const coreDist = dirname(fileURLToPath(import.meta.resolve("@cotal-ai/connector-core")));
+const fromBin = createRequire(join(binRoot, "package.json"));
 const files = {};
-for (const file of SEEDED_SHARED_FILES) files[file] = createHash("sha256").update(readFileSync(join(coreDist, file))).digest("hex");
+for (const file of SEEDED_SHARED_FILES) files[file] = createHash("sha256").update(readFileSync(fromBin.resolve(`@cotal-ai/connector-core/${file}`))).digest("hex");
 const placements = {};
 for (const name of Object.keys(SEEDED_EXTENSIONS)) {
   const payload = join(outRoot, name);
