@@ -15,6 +15,7 @@ const APP = `#!${process.execPath}
 const fs = require("fs"), path = require("path");
 const env = process.env, mode = env.FAKE_APP_MODE, dir = env.FAKE_APP_CONFIG, log = env.FAKE_APP_LOG;
 fs.appendFileSync(log, "launch " + process.argv.slice(2).join(" ") + "\\n");
+fs.appendFileSync(log, "temp " + [env.TMPDIR, env.TMP, env.TEMP].join("|") + "\\n");
 fs.mkdirSync(dir, { recursive: true });
 const file = path.join(dir, "desktop-update-run.json");
 const run = { schema: 1, id: "run-" + process.pid, pid: process.pid, start: "tok", phase: "starting" };
@@ -61,13 +62,16 @@ function tree(name: string, platform: "darwin" | "win32") {
   writeFileSync(program, APP);
   chmodSync(program, 0o755);
   if (platform === "win32") writeFileSync(join(base, "uninstall.exe"), "");
-  return { entry: join(runtime, "entry.mjs"), config: join(base, "config"), log: join(base, "app.log"), result: join(base, "setup-result.json") };
+  const folders = { TMPDIR: join(base, "caller-tmpdir"), TMP: join(base, "caller-tmp"), TEMP: join(base, "caller-temp") };
+  for (const folder of Object.values(folders)) mkdirSync(folder);
+  return { entry: join(runtime, "entry.mjs"), config: join(base, "config"), log: join(base, "app.log"), result: join(base, "setup-result.json"), temp: folders };
 }
 
 type Cell = ReturnType<typeof tree> & { platform: string; mode?: string; service?: string; hold?: string };
 function command(cell: Cell) {
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", DO_NOT_TRACK: "1",
     FAKE_PLATFORM: cell.platform, FAKE_APP_CONFIG: cell.config, FAKE_APP_LOG: cell.log, FAKE_SETUP_RESULT: cell.result, FAKE_APP_MODE: cell.mode ?? "installed", FAKE_SERVICE: cell.service ?? "9.9.9",
+    TMPDIR: cell.temp.TMPDIR, TMP: cell.temp.TMP, TEMP: cell.temp.TEMP,
     ...(cell.hold ? { FAKE_APP_HOLD: cell.hold } : {}) };
   return { args: [...process.execArgv, cell.entry, "update", "--self"], env };
 }
@@ -80,7 +84,9 @@ const start = (cell: Cell) => {
   const done = new Promise<{ status: number | null; stdout: string; stderr: string }>(resolve => child.on("close", status => resolve({ status, stdout, stderr })));
   return { done, shows: () => flat(stdout) };
 };
-const log = (cell: Cell) => existsSync(cell.log) ? readFileSync(cell.log, "utf8").split("\n").filter(Boolean) : [];
+const logged = (cell: Cell) => existsSync(cell.log) ? readFileSync(cell.log, "utf8").split("\n").filter(Boolean) : [];
+const log = (cell: Cell) => logged(cell).filter(line => !line.startsWith("temp "));
+const inheritedTemp = (cell: Cell) => logged(cell).filter(line => line.startsWith("temp "));
 const record = (cell: Cell, value: object) => {
   mkdirSync(cell.config, { recursive: true });
   const file = join(cell.config, "desktop-update-run.json");
@@ -105,6 +111,7 @@ try {
   assert.match(flat(done.stdout), /Downloading Cotal 9\.9\.9/);
   assert.match(flat(done.stdout), /Updated Cotal to 9\.9\.9\. The background service runs 9\.9\.9\./);
   assert.deepEqual(log(installed), ["launch --update", "owner"], "the app was started once, headless");
+  assert.deepEqual(inheritedTemp(installed), [`temp ${installed.temp.TMPDIR}|${installed.temp.TMP}|${installed.temp.TEMP}`], "the app inherits the caller's temporary folders, not the command's scratch folder");
 
   // An installed app whose service still runs the old version is not a success.
   const lagging: Cell = { ...tree("lagging", "darwin"), platform: "darwin", service: "9.9.8" };

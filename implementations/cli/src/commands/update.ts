@@ -349,10 +349,20 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+  const desktopRoot = args.values.self === true ? desktopRuntimeRoot() : undefined;
+  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt));
   if (args.values.check === true) return run();
   const binding = childBinding(rt).kind;
   return withPrintedUpdateFailure(rt, () => binding === "bound" ? withChildUpdateParts(run) : binding !== "none" ? run() : withUpdateTiming(run));
+}
+/** The app runs its own update. This runs outside the scratch folder: the app inherits this process's temporary-folder variables,
+ *  and a Windows installer can still be using what it staged there after this command has returned and removed the scratch. */
+async function updateDesktopRuntime(args: ParsedArgs, rt: UpdateRuntime, root: string): Promise<void> {
+  const serviceVersion = rt.desktopServiceVersion;
+  const host = desktopUpdateHost(root, { ...(serviceVersion ? { serviceVersion: () => serviceVersion() } : {}), ...rt.desktopApp, out: line => rt.out(line) });
+  const releaseOutput = ownStdoutErrors(() => {});
+  try { await withWindowsUpdateIdentity(() => updateDesktopApp(host, Boolean(args.values["stop-agents"]))); }
+  finally { releaseOutput(); }
 }
 async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
@@ -407,13 +417,6 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
 
 async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<string | undefined> {
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
-  if (args.values.self === true) {
-    const root = desktopRuntimeRoot();
-    if (root) {
-      const serviceVersion = rt.desktopServiceVersion;
-      return void await updateDesktopApp(desktopUpdateHost(root, { ...(serviceVersion ? { serviceVersion: () => serviceVersion() } : {}), ...rt.desktopApp, out: line => rt.out(line) }), Boolean(args.values["stop-agents"]));
-    }
-  }
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;
   let permissionsRestored = false;
