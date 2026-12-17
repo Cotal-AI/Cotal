@@ -75,12 +75,13 @@ export function laterTurnWord(record, seen) {
   return record.replied.later === 0 ? 'not-sent' : 'sent-not-seen';
 }
 
+/** The install as the run record and the last-installed pointer show it. The legacy receipt files are not read here. */
 function installFailure(install) {
   if (install?.packageAfter !== 'N+1') return `package after: ${install?.packageAfter ?? 'unread'}`;
-  if (install.receiptPhase !== 'installed') return `receipt phase: ${install.receiptPhase ?? 'unread'}`;
-  if (install.receiptFrom !== 'N') return `receipt from: ${install.receiptFrom ?? 'unread'}`;
-  if (install.receiptTo !== 'N+1') return `receipt to: ${install.receiptTo ?? 'unread'}`;
-  if (install.applied !== 'equal to the receipt') return `applied record: ${install.applied ?? 'unread'}`;
+  if (install.runOutcome !== 'installed') return `run outcome: ${install.runOutcome ?? 'unread'}`;
+  if (install.runBefore !== 'N') return `run before: ${install.runBefore ?? 'unread'}`;
+  if (install.runAfter !== 'N+1') return `run after: ${install.runAfter ?? 'unread'}`;
+  if (install.lastInstalled !== 'this-run') return `last installed: ${install.lastInstalled ?? 'unread'}`;
   return undefined;
 }
 

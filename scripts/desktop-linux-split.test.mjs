@@ -501,6 +501,7 @@ const RECORDED = {
   'linux-rpm-files': DEFAULT_GUARD,
   'linux-deb': DEFAULT_GUARD,
   'linux-rpm-command': DEFAULT_GUARD,
+  'linux-deb-service': DEFAULT_GUARD,
   'native-build': "!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)",
   'control-feedback': undefined,
   'mac-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",

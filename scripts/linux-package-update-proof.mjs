@@ -185,14 +185,22 @@ async function move(route, call, say, context = {}) {
     do { after = await read(); if (timerFired(before, after)) break; await delay(1000); } while (Date.now() < deadline);
     const fired = timerFired(before, after);
     say(`timer fired: ${fired ? 'yes' : 'not observed'}; scheduled unit result: ${fired ? enumValue(after.Result, ['success', 'exit-code', 'timeout', 'signal', 'core-dump']) ?? 'unread' : 'unread'}`);
+    // The run the timer started, by the scheduled unit's own invocation id; never another unit's.
+    if (fired && /^[0-9a-f]{32}$/.test(after.InvocationID ?? '')) context.ownRun = after.InvocationID;
     return authorityWord({ route, timerFired: fired, jobStartedUnit: false });
   }
   context.noAgent = await noAgentStarts(call, say);
   const asUser = await call('systemctl', ['--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
   const userCall = asUser.exit === 0 ? 'started' : 'refused';
   say(`user call: ${userCall}`);
-  if (userCall === 'started') return authorityWord({ route, userCall });
+  // The run this route started, by the install unit's own invocation id after the start returned.
+  const ownRun = async () => {
+    const unit = await systemUnit(call, 'cotal-package-update@install.service', ['InvocationID']);
+    if (unit.complete && /^[0-9a-f]{32}$/.test(unit.InvocationID ?? '')) context.ownRun = unit.InvocationID;
+  };
+  if (userCall === 'started') { await ownRun(); return authorityWord({ route, userCall }); }
   const asRoot = await call('sudo', ['-n', 'systemctl', '--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
+  if (asRoot.exit === 0) await ownRun();
   say('polkit rule: not exercised (no local active session on a hosted runner)');
   return authorityWord({ route, userCall, rootCall: asRoot.exit === 0 ? 'started' : 'refused' });
 }
@@ -326,16 +334,36 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   return { space, connector, seat: { id: found.id, lifecycleUid: found.lifecycleUid } };
 }
 
-async function readInstall(call, versions, say) {
+/**
+ * The install as the worker recorded it: the run last-installed.json names, and whether that run is the one this route
+ * started. `ownRun` is the invocation id the route saw, or undefined when the route does not know it.
+ */
+function readRunRecord(versions, ownRun) {
+  const mark = value => value === versions.source ? 'N' : value === versions.target ? 'N+1' : value ? 'other' : 'unread';
+  const exists = name => existsSync(join('/var/lib/cotal-package-update', name));
+  const pointer = readReceipt('last-installed.json');
+  const named = pointer?.kind === 'cotal-linux-package-update-pointer' && pointer.schema === 1 && /^[0-9a-f]{32}$/.test(pointer.run ?? '') ? pointer.run : undefined;
+  const lastInstalled = !exists('last-installed.json') ? 'absent' : !named ? 'unreadable' : ownRun && named === ownRun ? 'this-run' : ownRun ? 'other' : 'unread';
+  const run = named ? readReceipt(`runs/${named}.json`) : undefined;
+  return {
+    lastInstalled,
+    runOutcome: enumValue(run?.outcome, ['none', 'newer-available', 'installed', 'refused', 'failed', 'interrupted']) ?? 'unread',
+    runBefore: mark(run?.installedBefore), runAfter: mark(run?.installedAfter),
+  };
+}
+
+async function readInstall(call, versions, say, ownRun) {
   const mark = value => value === versions.source ? 'N' : value === versions.target ? 'N+1' : value ? 'other' : 'unread';
   const receipt = readReceipt('receipt.json');
   const applied = readReceipt('applied.json');
   const install = {
-    packageAfter: mark(await installedVersion(call)), receiptPhase: enumValue(receipt?.phase, ['installing', 'installed', 'failed']) ?? 'unread',
+    packageAfter: mark(await installedVersion(call)), ...readRunRecord(versions, ownRun),
+    receiptPhase: enumValue(receipt?.phase, ['installing', 'installed', 'failed']) ?? 'unread',
     receiptFrom: mark(receipt?.from), receiptTo: mark(receipt?.target),
     applied: !applied ? 'absent' : JSON.stringify(applied) === JSON.stringify(receipt) ? 'equal to the receipt' : 'different',
   };
   say(`package after: ${install.packageAfter}`);
+  say(`run record: outcome ${install.runOutcome}, before ${install.runBefore}, after ${install.runAfter}, last installed ${install.lastInstalled}`);
   say(`receipt: phase ${install.receiptPhase}, reason ${enumValue(receipt?.reason, receiptReasons) || 'none'}, from ${install.receiptFrom}, to ${install.receiptTo}`);
   say(`applied record: ${install.applied}`);
   return install;
@@ -368,7 +396,7 @@ async function prove(context) {
     const authority = await move(route, call, say, moved);
     say(`first-hop authority: ${authority}`);
     const movedAt = Date.now();
-    const install = await readInstall(call, versions, say);
+    const install = await readInstall(call, versions, say, moved.ownRun);
     setStage('read after the move');
     const config = join(env.XDG_CONFIG_HOME, 'cotal');
     const connectorSet = async () => {
