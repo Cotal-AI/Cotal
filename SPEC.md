@@ -9424,8 +9424,8 @@ specified in §15.2 and replace `addedBy` without changing the owner key. It MUS
 any of its assignments remains, subject to the visibility rule in §15.2.
 
 A **set** write names one object and one valued tag `n:v`. In one commit it removes every
-assignment `n:w` with `w` other than `v` that the writer's owner holds on that object, and adds
-`n:v` under that owner if it is absent. If that owner already holds `n:v` with a retired
+assignment `n:w` with `w` other than `v` held on that object under the writer's `writerOwner`, and adds
+`n:v` under that `writerOwner` if it is absent. If that `writerOwner` already holds `n:v` with a retired
 `addedBy`, the set replaces `addedBy` as a repeated add does. It does not touch a bare `n` or
 other owners' assignments. Each removal, the add and the replacement MUST pass the checks of
 §15.2 against the same policy revision. If any of them is refused, nothing is stored. A set that
@@ -9507,8 +9507,8 @@ kind. A selector is one of these forms:
 
 | Selector | Matches |
 | --- | --- |
-| `{ kind, id }` | The one object with that exact ID |
-| `{ kind, tags }` | Objects of that kind that satisfy all of 1 to 16 distinct tag conditions, in any order |
+| `{ kind, id }` | The one entity with that exact ID |
+| `{ kind, tags }` | Entities of that kind that satisfy all of 1 to 16 distinct tag conditions, in any order |
 | `{ kind }` | Every entity of that kind. On `who` only, limited to the rule's reach. Not valid for a channel `which`. |
 | `{ kind: "channel", pattern }` | Channel names that the channel pattern (§3, §7.1) covers. Valid only for `which`. |
 
@@ -9556,7 +9556,7 @@ Each action names the kinds it may target:
 | `{ call: commands, endpoint: [name, owner], instanceId }` | `endpoint` | Calling each listed command on one instance of one endpoint |
 | `tags` | any kind this revision accepts | Adding and removing tag assignments on the target (§15.2) |
 | `access` | Any kind that acts | Writing and removing rules whose `who` governs the target (§15.2) |
-| `manage` | `agent` | Writing and removing cuts on the target (§15.2) |
+| `manage` | `agent` | Writing cuts on the target. Removing a cut follows §15.2. |
 | `launch` | `template` | Reserved. A writer of this revision refuses it. |
 
 For `call`, `commands` is an array of 1 to 16 distinct exact command names from the one contract
@@ -9653,8 +9653,9 @@ other member can write rules only for entities whose registry Owner is that memb
 including one acting for a space owner, can write rules only for entities whose registry Owner is
 the person it acts for. A selector
 does not expand that reach: this test is on `who`, not `which`. The authority MUST reject an
-out-of-reach exact subject at write time and MUST restrict tag and all-of-kind matches to the
-rule's recorded reach at evaluation time. `which` can name a person without widening who the
+out-of-reach exact subject at write time, MUST reject at write time a `who` of a kind with no
+registry Owner, such as `person`, unless the rule's reach is `space`, and MUST restrict tag and
+all-of-kind matches to the rule's recorded reach at evaluation time. `which` can name a person without widening who the
 writer can govern. Removal requires the same delegation authority and reach as writing the rule.
 An agent acting for an ordinary member cannot remove a forbid a space owner or another member
 wrote, or edit an assignment that such a forbid reads. No entity may remove a forbid that applies to it, directly or through its `startChain` (§15.3),
@@ -9674,13 +9675,16 @@ active, as its controller can. In every case the authority MUST refuse a cut who
 entity whose own `startChain` contains T, or a retired entity. It MUST give a caller without
 authority to cut T the same reply whether T is live, revoked, hidden or never existed.
 
-A cut is removed or read only by its author while live, by an entity in an agent author's recorded
-`startChain`, by an agent author's controller, or by a space owner acting as a person. Each such
-caller is live and not forbidden `manage` over T, except a space owner acting as a person. Removing
-or reading a cut does not require T to be live or visible. The rule above that no entity may remove
-a forbid that applies to it also binds cut removal. The owner-wide rule below does not apply to a
-cut. A `manage` forbid does not remove the cuts its subject already wrote. This revision defines no
-interface that writes a cut.
+A caller may remove or read a cut on T only when both hold. First, it is the cut's author, an
+entity in an agent author's recorded `startChain`, an agent author's owner acting as a person, or a
+space owner acting as a person. Second, it could write a cut on T now by one of the routes above,
+with that route's refusals applied, except that T need not be live or visible. A space owner acting
+as a person always passes the second test. For a cut, this paragraph replaces this section's general
+rules for removing and reading a rule, including the forbidden-`access` refusal above, for callers on
+the start chain or `manage` routes. The rule above that no entity may remove a forbid that applies
+to it also binds cut removal. The owner-wide rule below does not apply to a cut. A `manage` forbid
+does not remove the cuts its subject already wrote. This revision defines no interface that writes
+a cut.
 
 An **owner-wide rule** is one whose `reach` is `space` and whose `who` selector can match an entity
 whose registry Owner is not `authorOwner`, which includes every person. Only a space owner acting as a person may remove an
@@ -9695,9 +9699,9 @@ the calling agent, membership, space ownership, and possession of a callable com
 service owner authority. A `call` grant retains the existing service-owner issuance, caller
 lifecycle, and instance checks. Access to an endpoint for principals of other owners stays with
 the service owner's caller grants (§13.15), and a §15 forbid still applies on top of them. A `call`
-forbid does not need service ownership. Any writer holding `access`
-whose reach covers the caller may write it: the caller's owner, or a space owner acting as a
-person. A rule naming a permanent agent ID can be resolved only through the current committed
+forbid does not need service ownership. Any caller this section allows to write a forbid on the
+calling entity may write it, for example the owner of an agent caller or a space owner acting as a
+person. A `call` cut follows the cut paragraphs above. A rule naming a permanent agent ID can be resolved only through the current committed
 link of its active identity record (§13.1). It does not let the old caller lifecycle use a
 command or grant any class-wide request form.
 
@@ -9717,9 +9721,11 @@ the tag trust rule in §15.3. A set write is checked as its removals,
 its add and its replacement. An assignment a rule cannot read is not subject to that rule's edit
 check. The authority MUST check the same delegation authority to write each such rule as if the
 editor were its author, including `access`, reach, the forbidden-`access` refusal above, and any
-additional action-specific restriction.
+additional action-specific restriction. For a cut, the authority instead checks that the editor may
+remove that cut under the cut paragraphs above.
 The check MUST cover the full scope of the existing rule within its recorded reach, including
-eligible subjects that could match later, not a copy whose reach is narrowed to the editor's. For
+eligible subjects that could match later, not a copy whose reach is narrowed to the editor's. A cut's
+scope is its exact `who`, whatever its recorded reach. For
 example, an ordinary member cannot edit an assignment that an owner-wide rule reads. The check
 applies to both effects even when other required tags do not match or no principal's effective
 access would change. On a committed policy snapshot, an edit checks each distinct rule that reads
@@ -9793,7 +9799,9 @@ recorded `startChain`. A run's spawn is recorded as a launch by the run's starte
 with no starting entity, such as a manager's spawn on its own behalf, records `[]`. If the spawning
 lifecycle has no permanent agent ID or no recorded `startChain`, the authority records no
 `startChain` on the child, never a shorter chain, and step 1 of enablement below is refused while
-that child is live. Every entry is of a kind that acts, and a chain never names the child itself or
+that child is live. In a policy-enabled space the authority MUST refuse the managed row's admission
+of such a child, and MUST refuse the connect and exchange of any live agent whose managed row has no
+recorded `startChain`, as an unreadable record. Every entry is of a kind that acts, and a chain never names the child itself or
 repeats an entity. A reader MUST treat a chain that breaks this as unreadable and fail closed. A
 later kind that starts agents enters the chain as an entity of its kind, with no new field. A forbid whose
 `who` matches any entity in a child's `startChain` applies to the child, so a restart or a reused
@@ -9865,7 +9873,8 @@ readers and writers that do not understand the person key of §15.1, and MUST re
 while any such process is live. It MUST also refuse this step while any user-mode JWT its callout
 released before the callout wrote connection records (§10) is unexpired, because no record names
 that JWT's connections for eviction. It MUST refuse this step while a live managed row lacks a
-recorded `startChain` (a row written before the authority recorded one), and while either
+recorded `startChain` (a row written before the authority recorded one, or the child of a spawner
+that had none), and while either
 deployment setting of §15.5, the response deadline or the broker clock tolerance, is unset. Only
 then may it enable tag
 and grant writes. Second, as a later step, the authority sets the durable per-space forbid-write
@@ -9880,7 +9889,7 @@ that finds incompatible processes or cannot complete the census MUST be refused 
 entry `{ kind: "ai.cotal.access.enable-refused", step, incompatible }`, where `step` is `1` or `2`
 and `incompatible` is the count of incompatible processes found, or `null` when the census was
 incomplete. A step 1 refusal for an unexpired JWT with no connection records, a managed row with no
-recorded chain, or an unset deployment setting takes the same shape
+recorded `startChain`, or an unset deployment setting takes the same shape
 with `incompatible: null`, and its `error.message` says which cause applies.
 The authority MUST serialize enablement with issuer and authorizer admission and enforce the same
 compatibility check on later starts, reconnects, and session renewal, before allowing issuance or
@@ -10696,7 +10705,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-17 | **Entities in the access model (§13.15, §15), changes the unimplemented §15 record shapes.** §15.1 names every subject, object, writer and start chain entry as an entity `{ kind, id }` and reads each kind's id, acting status, credential binding, owner and live condition from one kind registry; a reader refuses an unlisted or reserved kind, and a later kind adds a row, not a rule shape. `software` (services, plugins and tools) is reserved, and `endpoint` acts only as its serving agent until a revision defines its binding. Each row also names whom an acting entity acts for and which person key owns the entity. `addedBy` and `author` are `{ kind, id }`, `who` selects any kind that acts, and `access` targets any kind that acts. `owner` reach covers the entities the author's person owns, which never includes a person, and an exact `who` forbid matches whatever its reach. The child's managed row records one immutable `startChain` of entities in place of `spawnerChain` and `spawnerPerson`, and enablement refuses a live row without it. No entity other than a space owner acting as a person may remove a forbid that applies to it or edit any assignment such a forbid reads. A cut is a forbid on one exact agent. Besides the ordinary writers, an entity in the agent's `startChain` or a holder of the new `manage` action, which space owners hold and only they grant, may write one, never the agent or its descendants; a cut is removed or read only by its author, the author's starters or controller, or a space owner. A start chain holds only acting entities, never the child or a repeat, and a child whose spawner has no recorded chain records none. No writer stored the earlier shapes, and this revision still defines no management endpoint and enables no writes. |
+| 2026-12-17 | **Entities in the access model (§13.15, §15), changes the unimplemented §15 record shapes.** §15.1 names every subject, object, writer and start chain entry as an entity `{ kind, id }` and reads each kind's id, acting status, credential binding, owner and live condition from one kind registry; a reader refuses an unlisted or reserved kind, and a later kind adds a row, not a rule shape. `software` (services, plugins and tools) is reserved, and `endpoint` acts only through its serving agent until a revision defines its binding. Each row also names whom an acting entity acts for and which person key owns the entity. `addedBy` and `author` are `{ kind, id }`, `who` selects any kind that acts, and `access` targets any kind that acts. `owner` reach covers the entities the author's person owns, which never includes a person, and an exact `who` forbid matches whatever its reach. The child's managed row records one immutable `startChain` of entities in place of `spawnerChain` and `spawnerPerson`, and enablement refuses a live row without it. No entity other than a space owner acting as a person may remove a forbid that applies to it or edit any assignment such a forbid reads. A cut is a forbid on one exact agent. Besides the ordinary writers, an entity in the agent's `startChain` or a holder of the new `manage` action, which space owners hold and only they grant, may write one, never the agent or its descendants; a cut is removed or read only by its author, the author's starters, an agent author's owner acting as a person, or a space owner, and only while that caller could still write a cut on the agent; a tag edit that a cut reads needs the same authority. Only a space-reach rule may select people in `who`. A start chain holds only acting entities, never the child or a repeat, and a child whose spawner has no recorded chain records none; once policy is enabled such a child is refused, and a live agent with no recorded chain cannot connect. No writer stored the earlier shapes, and this revision still defines no management endpoint and enables no writes. |
 | 2026-12-16 | **Read and reorder an agent's queue (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 15. `queue` lists the queued items in the lane's take order with the read-back store's `runtime` and `seq`, and names a held launch command apart; `queue-move` moves a queued turn before another or to the front or back of its part of the queue, never ahead of the launch command, and stops no turn. A repeat under the same `key` answers the first `ok` answer, in a key table of its own; envelope repeats are scoped to the caller. The read-back store's `seq` also moves when the take order changes, a `turn-now` promotion and the first command's release included, and its reserve is 293 steps. The `command-state` detail gains `id` on `queue-move`, and `queue-limit` is new. Both serve only where the mesh authenticates the owner. An interactive mint and a static `agent-caller` mint gain their `owner` rows, and the Appendix B interactive list gains `turn-now` as well. Earlier commands, their digests and presence fields are unchanged. |
 | 2026-12-16 | **Send a queued turn now (§13.22), additive.** The `agent` endpoint is revision 14. `turn-now` accepts `{ id, key }` to move a queued turn ahead of ordinary work and stop the running turn. The turn keeps its id. The text form and its revision 13 pin remain supported. Other commands, their digests and presence are unchanged. |
 | 2026-12-15 | **Tags and access rule contract (§7.1, §8, §9, §10, §13.9, §13.12, §13.15, §13.24, §15, Appendix B), additive except the §13.9 callout size gate.** Define access tags, tag conditions (`name:*`, `name:prefix*` and `same`), the atomic set write, the all-of-kind selector, `call` rules over 1 to 16 commands, rule reach for every rule and evaluation, authorized tag edits, the audit trail, two-step enablement, and verified credential replacement in which a pure widening releases the replacement at once and every narrowing or mixed change cuts at once, like a revocation, with durable backlog never lost. People are keyed on the derived owner token, bound to the member's verified identity at admission. New detail kinds `ai.cotal.access.refused`, `ai.cotal.access.tag-edit-rule` and `ai.cotal.access.enable-refused`. In a policy-enabled space every §15.5 reissue rotates the lifecycle's root credential id as the one exception to the absent-to-value head rule (§10), trusted readers decide channel coverage by the principal's effective read access under committed policy, so a narrowing and a widening both reach them at commit (§7.1, §9, Appendix B), the callout records each connection it admits in user mode under `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` for targeted eviction (§10, §15.5), a child's managed row records an immutable `spawnerChain` and `spawnerPerson`, so a forbid on a spawning agent or on the launching person also applies to the agents launched under it (§13.15, §15.3), the eviction scan waits for the callout's own response deadline (§15.5), the retirement fence there is an explicit `retiring: true` marker on the ACL row (§7.1, Appendix B), and the §13.15 launcher bound covers `tags` and `access`. §13.9's policy gate is 65,024 bytes on every mint path, auth callout included, which refuses a callout credential the earlier rules admitted; its maximum-capability fixture shrinks to 3 endpoints x 6 commands so it fits, and the fixture's sealed callout response measures 79,348 bytes against the 263,168-byte floor (§13.12). Known gaps of the reference: its callout records an issuance before it checks the sealed response size; the manager's remote-authority acceptor takes at most 16,384 bytes, below the gate §13.12 requires; and the reference smoke still builds the 3 x 12 fixture. §13.24 display labels are not access tags. This revision defines no management endpoint and enables no writes. |
