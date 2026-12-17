@@ -4,9 +4,9 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  checkConversationSelection, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
-  type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
+  type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection, type ConversationSuggested,
 } from "@cotal-ai/core";
 import { authDir, checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, spaceSegment, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
@@ -43,6 +43,9 @@ interface SavedIdentity {
   consumer: { pid: number; start?: string };
   /** What the identity was requested with beyond its own event channel. Fixed at creation. */
   selection?: ConversationSelection;
+  /** Advisory capabilities the creation request carried beside `selection`. Fixed at creation and
+   *  bound into the resume commitment only when present. */
+  suggested?: ConversationSuggested;
   /** `approval` marks a request under connection approval: always one made by this version, and one
    *  saved before with no issued identity from before it is sent again. Its issued answer must
    *  carry the person's decision. */
@@ -97,6 +100,7 @@ function read(dir: string): SavedIdentity {
   if (record.accountKey !== undefined && (typeof record.accountKey !== "string" || !/^[a-f0-9]{64}$/.test(record.accountKey)))
     throw new Error("conversation approval account is invalid; the saved record was retained");
   if (record.selection !== undefined) checkConversationSelection(record.selection);
+  if (record.suggested !== undefined) checkConversationSuggested(record.suggested);
   const pending = record.remote?.approval?.pending;
   if (pending !== undefined) checkConversationApprovalPending(pending, new URL(record.remote!.url).origin);
   return record;
@@ -113,8 +117,12 @@ function consumerGone(consumer: SavedIdentity["consumer"]): boolean {
 /** The creation body. A replay sends the same one, so its digest names the same request. */
 function creationBody(record: SavedIdentity) {
   return { v: 1 as const, requestId: record.requestId, tokenHash: record.proof || record.tokenHashOnly ? record.token : hash(record.token), label: record.label,
-    ...(record.selection ? { selection: record.selection } : {}) };
+    ...(record.selection ? { selection: record.selection } : {}), ...(record.suggested ? { suggested: record.suggested } : {}) };
 }
+
+/** Only a creation request the host asked to suggest for, at an authority that advertises
+ *  suggestions v1, carries `suggested`. A resume or an exact replay never builds one. */
+const suggestedFor = (authority: ConversationAuthority, suggest: boolean): boolean => suggest && authority.suggestions;
 
 /** An issued answer must carry the person's decision on the approval the request saw. Only the exact
  *  replay of an identity saved as issued before connection approval may carry none. */
@@ -243,7 +251,7 @@ async function noNativeSession(target: MeshTarget): Promise<string> {
  *  A new request waits for a person's approval: until it is decided this returns `pending`, and
  *  connecting again replays the same saved request and secret. */
 export async function provisionUserApp(
-  target: MeshTarget, name: string, session: string | undefined, events: boolean, selection?: ConversationSelection, watch = false,
+  target: MeshTarget, name: string, session: string | undefined, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
 ): Promise<UserAppResult> {
   if (!session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) throw new Error(await noNativeSession(target));
   const root = identityRoot();
@@ -254,7 +262,7 @@ export async function provisionUserApp(
   const sessionLock = acquireLock(join(root, `session-${hash(session)}.lock`), { waitMs: 0 });
   try {
     await prepareOtherSpaces(session, target.space);
-    return await provisionOnSpace(target, name, session, events, selection, watch);
+    return await provisionOnSpace(target, name, session, events, selection, watch, suggest);
   } finally { sessionLock.release(); }
 }
 
@@ -273,7 +281,7 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
 }
 
 async function provisionOnSpace(
-  target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false,
+  target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
 ): Promise<UserAppResult> {
   const store = workspaceSecretStore(target.root);
   const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(store, target.space);
@@ -355,7 +363,7 @@ async function provisionOnSpace(
         v: 1, space: target.space, root: target.root, trust: trust(target), retirementTarget: { space: target.space, root: target.root, server: target.server,
           tlsRequired: target.tlsRequired, userAuth: target.userAuth }, session,
         requestId: randomBytes(24).toString("base64url"), ...(replaces ? { replaces } : {}), label: name, token, state: "creating",
-        consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}),
+        consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}), ...(suggestedFor(authority, suggest && !replaces) ? { suggested: CONVERSATION_SUGGESTED } : {}),
         remote: { url: authority.url, idpUrl: target.userAuth!.idp.url, approval: {} },
       };
       attachResumeProof(record, authority, provider);

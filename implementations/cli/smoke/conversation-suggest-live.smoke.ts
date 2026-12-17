@@ -1,0 +1,191 @@
+/** Conversation identity suggestions v1 over real HTTPS discovery and provider authentication. The
+ * authority and the person who decides are isolated fixtures that answer the frozen contract, so
+ * this does not claim hosted acceptance.
+ *
+ * Run: pnpm smoke:conversation-suggest-live
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:https";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { rootCertificates, setDefaultCACertificates } from "node:tls";
+import type { AddressInfo } from "node:net";
+
+const home = mkdtempSync(join(tmpdir(), "cotal-conversation-suggest-"));
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+process.env.COTAL_HOME = home;
+process.env.HOME = home;
+const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection } = await import("@cotal-ai/core");
+const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace");
+await import("@cotal-ai/auth");
+const { saveIdpSession } = await import("../../auth/src/login.js");
+const { provisionUserApp } = await import("../src/lib/app-user-identity.js");
+const { appIdentity } = await import("../src/commands/app-identity.js");
+const { matchesResumeBinding, resumeToken } = await import("../src/lib/conversation-resume.js");
+
+execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+  "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", join(home, "server.key"), "-out", join(home, "server.crt")], { stdio: "ignore" });
+const ca = readFileSync(join(home, "server.crt"), "utf8");
+setDefaultCACertificates([...rootCertificates, ca]);
+const key = readFileSync(join(home, "server.key"));
+const SPACE = "suggest_fixture", owner = "u_suggest_fixture";
+type Selection = { v: 1; channels: { channel: string; access: string }[]; role: string | null; capabilities: string[]; endpoints: [] };
+type Entry = { id: string; expiresAt: string; proposed: unknown; approved?: Selection; decidedAt?: string; material?: Record<string, any> };
+const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
+const selectionWith = (capabilities: string[]): Selection => ({ v: 1, channels: [], role: null, capabilities, endpoints: [] });
+let base = "", suggestions: "v1" | "absent" | "old" = "v1", authenticated = 0, exchanges = 0;
+const posts: Record<string, any>[] = [];
+const requests = new Map<string, Entry>();
+const token = (n: number) => Array.from(randomBytes(n), (byte) => "abcdefghijklmnopqrstuvwxyz234567"[byte % 32]).join("");
+// Written out from the frozen contract rather than computed by the client's own helper.
+const contractGrant = (actor: string, s: Selection) => ({ scope: [...s.capabilities], role: s.role, allowSubscribe: s.channels.map((c) => c.channel),
+  allowPublish: [eventChannel({ owner, actor }), ...s.channels.filter((c) => c.access === "read-post").map((c) => c.channel)], subscribe: [], endpoints: [] });
+const bundle = () => ({ space: SPACE, server: "nats://127.0.0.1:1", tlsRequired: false,
+  userAuth: { provider: "cotal", idp: { url: `${base}/idp`, issuer: `${base}/idp`, audience: "cotal-cli" }, endpoints: { url: `${base}/s/${SPACE}` } },
+  policy: { events: "required" as const }, sentinelCreds: "fixture-sentinel",
+  cloudCapabilities: { conversationIdentity: { version: 1, url: `${base}/api/spaces/${SPACE}/conversation-identities` }, connectionApproval: { version: 1 },
+    conversationIdentitySelection: { version: 1 }, conversationResume: { version: 1 },
+    ...(suggestions === "absent" ? {} : { conversationIdentitySuggestions: { version: suggestions === "old" ? 2 : 1 } }) } });
+const approve = (requestId: string, approved: Selection) => Object.assign(requests.get(requestId)!, { approved, decidedAt: new Date().toISOString() });
+const server = createServer({ key, cert: ca }, async (req, res) => {
+  const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+  if (req.url === `/s/${SPACE}/.well-known/cotal-mesh`) return send(200, bundle());
+  let raw = "";
+  for await (const chunk of req) raw += chunk;
+  if (req.url === `/s/${SPACE}/exchange`) {
+    exchanges++;
+    const { conversationResume } = JSON.parse(raw);
+    return send(200, { v: 1, lifecycleUid: conversationResume.lifecycleUid, status: "resumed" });
+  }
+  authenticated++;
+  assert.equal(req.headers.authorization, "Bearer isolated-fixture-human-session");
+  const body = JSON.parse(raw);
+  posts.push(body);
+  assert(Object.keys(body).every((k) => ["v", "requestId", "tokenHash", "label", "selection", "suggested"].includes(k)));
+  let entry = requests.get(body.requestId);
+  if (!entry) requests.set(body.requestId, entry = { id: token(26), expiresAt: new Date(Date.now() + 600_000).toISOString(), proposed: body.selection ?? null });
+  if (!entry.approved) return send(202, { v: 1, requestId: body.requestId, status: "pending",
+    approval: { id: entry.id, url: `${base}/approve/${entry.id}`, expiresAt: entry.expiresAt }, proposed: entry.proposed });
+  if (!entry.material) {
+    const actor = `pa_${token(26)}`, lifecycleUid = mintLifecycleUid();
+    entry.material = { v: 1, requestId: body.requestId, space: SPACE, owner, actor, lifecycleUid, grant: contractGrant(actor, entry.approved),
+      policy: { events: "required" }, sentinelCreds: "fixture-sentinel", exchangeUrl: `${base}/s/${SPACE}`,
+      retire: { url: `${base}/api/spaces/${SPACE}/conversation-identities/${actor}?lifecycleUid=${lifecycleUid}` },
+      approval: { id: entry.id, decidedAt: entry.decidedAt, approved: entry.approved } };
+  }
+  send(200, entry.material);
+});
+let assertions = 0;
+const check = (name: string, test: () => unknown | Promise<unknown>) => Promise.resolve().then(test).then(() => { assertions++; console.log(`  ✓ ${name}`); });
+const savedOf = (dir: string) => JSON.parse(readFileSync(join(dir, "identity.json"), "utf8"));
+const BODY_KEYS = ["label", "requestId", "tokenHash", "v"];
+try {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const registration = bundle();
+  recordMesh({ space: SPACE, server: registration.server, root: join(home, "workspace"), mode: "user", origin: "manual", ts: new Date().toISOString(),
+    userAuth: registration.userAuth, policy: registration.policy });
+  recordMesh({ space: "open_fixture", server: "nats://127.0.0.1:1", root: join(home, "open"), mode: "open", origin: "manual", ts: new Date().toISOString() });
+  saveIdpSession(home, `${base}/idp`, { token: "isolated-fixture-human-session", sub: "isolated-human", expiresAt: Math.floor(Date.now() / 1000) + 600 });
+  const target = await resolveTargetOrThrow({ space: SPACE });
+  const first = (name: string, session: string, suggest: boolean) => provisionUserApp(target, name, session, true, undefined, false, suggest);
+  const connect = async (name: string, session: string, approved: Selection, suggest: boolean) => {
+    let r = await first(name, session, suggest);
+    if ("pending" in r) {
+      approve(r.pending.requestId, approved);
+      r = await first(name, session, suggest);
+    }
+    assert(!("pending" in r), "an approved request connects");
+    return r;
+  };
+
+  for (const mode of ["absent", "old"] as const) {
+    suggestions = mode;
+    await check(`${mode} suggestions discovery sends the v1 body with no suggested field`, async () => {
+      await connect(`none_${mode}`, `session-${mode}`, selectionWith([]), true);
+      assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+    });
+  }
+  suggestions = "v1";
+  const plain = await connect("plain", "session-plain", selectionWith([]), false);
+  await check("an advertised authority gets no suggested field from a host that did not opt in", () => {
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+  });
+  const asked = await first("sugg", "session-sugg", true);
+  assert("pending" in asked, "a new request waits for the person");
+  const { pending } = asked;
+  await check("a new request from an opted-in host sends exactly run and spawn beside no selection", () => {
+    assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), ["label", "requestId", "suggested", "tokenHash", "v"]);
+    assert.equal(pending.proposed, null);
+  });
+  approve(pending.requestId, selectionWith(["spawn"]));
+  const sugg = await first("sugg", "session-sugg", true);
+  assert(!("pending" in sugg));
+  await check("the grant is exactly what the person approved when they unticked one", () => {
+    assert.equal(sugg.env.COTAL_CAPABILITIES, "spawn");
+    assert.deepEqual(sugg.grant.scope, ["spawn"]);
+  });
+  const sent = posts.length;
+  const again = await first("sugg", "session-sugg", true);
+  await check("a resume of the saved approval sends no request at all", () => {
+    assert(!("pending" in again));
+    assert.equal(posts.length, sent);
+    assert.equal(exchanges, 1);
+    assert.equal(again.env.COTAL_CONVERSATION_APPROVAL, "resumed");
+  });
+  const saved = savedOf(sugg.retire.dir), savedPlain = savedOf(plain.retire.dir);
+  const commit = (r: any, ...rest: unknown[]) => sha(canonicalJson([r.trust, r.session, r.label, r.requestId, null, ...rest]));
+  await check("the commitment binds suggested when present and is unchanged when absent", () => {
+    assert.equal(savedPlain.suggested, undefined);
+    assert.equal(savedPlain.proof.binding, commit(savedPlain));
+    assert.deepEqual(saved.suggested, ["run", "spawn"]);
+    assert.equal(saved.proof.binding, commit(saved, ["run", "spawn"]));
+    assert.notEqual(saved.proof.binding, commit(saved));
+  });
+  await check("a record whose suggested differs from the commitment is refused before anything is sent", () => {
+    assert.equal(matchesResumeBinding(saved, saved.proof), true);
+    assert.equal(typeof resumeToken(saved), "string");
+    const { suggested: _dropped, ...without } = saved;
+    assert.equal(matchesResumeBinding(without, saved.proof), false);
+    assert.equal(resumeToken(without), undefined);
+    assert.equal(matchesResumeBinding({ ...savedPlain, suggested: ["run", "spawn"] }, savedPlain.proof), false);
+  });
+  await check("a request that replaces a saved approval carries no suggested field", async () => {
+    const replacement = await first("sugg_other", "session-sugg", true);
+    assert("pending" in replacement);
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+  });
+  await check("suggested travels beside a selection and never enters it", async () => {
+    const proposal = conversationSelection({ channels: [{ channel: "team.alpha", access: "read" }] });
+    const changed = await provisionUserApp(target, "sel", "session-sel", true, proposal, false, true);
+    assert("pending" in changed);
+    assert.deepEqual(posts.at(-1)!.selection, proposal);
+    assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
+    assert.deepEqual(changed.pending.proposed, proposal);
+  });
+  await check("an open mesh answers a suggesting host exactly as it answers any other", async () => {
+    const run = async (values: Record<string, unknown>) => {
+      const chunks: string[] = [];
+      const write = process.stdout.write;
+      process.stdout.write = ((chunk: string | Uint8Array) => (chunks.push(String(chunk)), true)) as typeof process.stdout.write;
+      try { await appIdentity({ positionals: ["provision"], values, raw: [] } as never); }
+      finally { process.stdout.write = write; }
+      process.exitCode = 0;
+      return JSON.parse(chunks.join(""));
+    };
+    const before = authenticated;
+    const plainReply = await run({ name: "open_app", space: "open_fixture" });
+    assert.deepEqual(await run({ name: "open_app", space: "open_fixture", suggest: true }), plainReply);
+    assert.match(plainReply.error, /needs its native session identity before connecting/);
+    assert.equal(authenticated, before);
+  });
+  assert.equal(assertions, 11);
+  console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
+} finally {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  rmSync(home, { recursive: true, force: true });
+}

@@ -100,8 +100,10 @@ export interface GatewayHost {
    *  reuse an issued approval for another connection. `space`, when the schema offers it, is the
    *  mesh the caller named. When omitted, use the embedder's default resolution. A present value
    *  is already a non-blank token. Resolve that mesh or refuse, and never substitute
-   *  another space's pending or live identity. */
-  open(account: string, name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string): Promise<GatewayConnection>;
+   *  another space's pending or live identity. `suggest` is true only when the embedder enabled
+   *  {@link GatewayOptions.suggest} and the call left `capabilities` out. It is advisory and never part
+   *  of `selection`: a host that passes it on does so for a new request only, never for a resume. */
+  open(account: string, name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string, suggest?: boolean): Promise<GatewayConnection>;
   /** The connection `id` if `account` owns it, otherwise undefined. Never a default. Throw, with the
    *  reason and the retry, when `account` owns `id` but it can no longer serve, such as a
    *  disconnected connection whose cleanup is unfinished. */
@@ -210,17 +212,22 @@ function gatewayAnnotations(name: string): ToolAnnotations {
   return annotations;
 }
 
-/** What `cotal_connect` says about selection when the embedder enables it. */
-const SELECTION_TEXT =
+/** What `cotal_connect` says about selection when the embedder enables it. With `suggest`, the
+ *  sentence about leaving capabilities out follows the one about a single request. */
+const selectionText = (suggest: boolean): string =>
   "Ask for what this conversation already knows it needs, in this call: the channels the person named or the " +
   "task needs, a role it should answer, and spawn or run if it will start agents or workflow runs. On a signed-in mesh, the person " +
   "then approves one request instead of a second one later. " +
+  (suggest
+    ? "On a signed-in mesh, if you leave capabilities out of a new request, the person sees spawn and run already ticked " +
+      "(only the ones they can grant) and can untick either before approving. Pass an empty capabilities list to ask for neither. "
+    : "") +
   "Channels, role and capabilities are a proposal for the person to review, edit and approve in Cotal, " +
   "not permission to connect. Without them the proposal has no ordinary channel access or role, but still " +
   "allows direct messages and publication of this conversation's own activity. Only the person's approved " +
   "permissions within their current access may be issued. Joining an approved channel is a separate step.";
 
-const SELECTION_SHAPE = {
+const selectionShape = (suggest: boolean) => ({
   channels: z
     .array(z.strictObject({ channel: z.string().min(1), access: z.enum(["read", "read-post"]) }))
     .max(SELECTION_MAX_ITEMS)
@@ -230,8 +237,9 @@ const SELECTION_SHAPE = {
   capabilities: z
     .array(z.enum(["spawn", "run", "artifacts"]))
     .optional()
-    .describe("spawn: start and stop agents through a manager. run: start and manage workflow runs. artifacts: put, fetch and list artifacts on the channels you may read."),
-};
+    .describe("spawn: start and stop agents through a manager. run: start and manage workflow runs. artifacts: put, fetch and list artifacts on the channels you may read." +
+      (suggest ? " Leave it out to have spawn and run ticked when the person reviews a new request, or pass an empty list for neither." : "")),
+});
 
 /** The canonical selection a `cotal_connect` call names, or undefined when it names none. */
 function selectionOf(input: Record<string, unknown>): ConversationSelection | undefined {
@@ -239,6 +247,10 @@ function selectionOf(input: Record<string, unknown>): ConversationSelection | un
   if (channels === undefined && role === undefined && capabilities === undefined) return undefined;
   return conversationSelection({ channels, role, capabilities });
 }
+
+/** Whether a call asks the approval page to tick spawn and run: only when it left `capabilities` out,
+ *  which is not the same as passing an empty list. */
+const suggestsOf = (input: Record<string, unknown>): boolean => input.capabilities === undefined;
 
 /** How many names `cotal_connect` tries: the requested one, then `_2` up to this suffix. */
 export const GATEWAY_NAME_ATTEMPTS = 20;
@@ -269,6 +281,10 @@ export interface GatewayOptions {
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
    *  within the person's own access, and hands the canonical selection to {@link GatewayHost.open}. */
   selection?: boolean;
+  /** With `selection`, a `cotal_connect` call that leaves `capabilities` out tells {@link GatewayHost.open}
+   *  to suggest spawn and run on a new request, and the tool says so. Off by default: only a host that
+   *  passes the suggestion on to an authority that shows it should turn it on. */
+  suggest?: boolean;
   /** Let `cotal_connect` name a space and pass it to {@link GatewayHost.open}. A hosted embedder
    *  may enable this when it checks membership and approval for the chosen space. */
   space?: boolean;
@@ -381,7 +397,7 @@ function errorText(e: unknown): string {
 /** The last diagnostic from an app-identity subprocess that exited without a JSON reply. */
 export function appIdentityDiagnostic(stderr: string, upgrade?: string): string | undefined {
   const plain = stripVTControlCharacters(stderr);
-  if (/Unknown option ['"]--(?:require-approval|name|space|session|events|selection)['"]|unknown command:\s*app-identity\b/i.test(plain))
+  if (/Unknown option ['"]--(?:require-approval|name|space|session|events|selection|suggest)['"]|unknown command:\s*app-identity\b/i.test(plain))
     return upgrade ?? "The installed Cotal CLI is too old for this connection. Update Cotal with `cotal update --self`, then try again. No connection was started.";
   return plain.trim().split(/\r?\n/).at(-1)
     ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^\u2717\s+/, "").slice(0, 500) || undefined;
@@ -634,7 +650,7 @@ export function registerCotalGatewayTools(
         "calls. A signed-in or hosted connection refuses a taken name; it does not choose a replacement. " +
         "On an open or static local mesh, the next free name is chosen (name_2, name_3, ...) and reported. " +
         "Never reuse another conversation's connection_id or approval_id." +
-        (options.selection ? ` ${SELECTION_TEXT}` : "") +
+        (options.selection ? ` ${selectionText(options.suggest === true)}` : "") +
         (host.savedApproval && options.space ? " Follow the saved approval guidance to reconnect a signed-in native conversation without a new approval. That requires an existing resume proof. A different request needs its own approval and does not revoke the existing grant." : "") +
         (options.space
           ? " Use space to choose the mesh for this conversation without changing the default. Omit it to use the host's default space. " +
@@ -646,7 +662,7 @@ export function registerCotalGatewayTools(
         ...(options.connectContext ? { context: z.string().min(1).max(128).optional().describe("Conversation binding supplied by the native host.") } : {}),
         ...(options.space ? { space: z.string().min(1).max(64).optional()
           .describe("Space to join for this conversation. Omit it to use the host's default space. A blank name is refused.") } : {}),
-        ...(options.selection ? SELECTION_SHAPE : {}),
+        ...(options.selection ? selectionShape(options.suggest === true) : {}),
         ...(options.approvalResume ? { approval_id: z.string().regex(/^[a-z2-7]{26}$/).optional()
           .describe("The approval.id from THIS conversation's pending result. Resumes only that unchanged request; it does not approve it.") } : {}),
       }),
@@ -667,6 +683,7 @@ export function registerCotalGatewayTools(
         const message = empty ? "an explicit empty selection selects no permissions. Omit the permission arguments to use the target's default selection or this conversation's saved approval, if one applies" : errorText(e);
         return refuse(`cotal_connect: ${message}. Nothing was connected.`);
       }
+      const suggest = options.selection === true && options.suggest === true && suggestsOf(input) && input.approval_id === undefined;
       const rawSpace = "space" in input && typeof input.space === "string" ? input.space : undefined;
       if (rawSpace !== undefined && !options.space) {
         return refuse("cotal_connect: this connection is bound to its signed-in space and cannot choose another. Nothing was connected.");
@@ -698,7 +715,7 @@ export function registerCotalGatewayTools(
           let lastPause = false;
           for (;;) {
             try {
-              const c = await host.open(account, candidate, context, selection, resumeId, space);
+              const c = await host.open(account, candidate, context, selection, resumeId, space, suggest);
               watch(c);
               const renamed = candidate === name ? "" : ` (${JSON.stringify(name)} was taken)`;
               const listening = wake ? `\n${wake.listening(c)}` : "";
@@ -1015,6 +1032,8 @@ export interface GatewayStdio {
   tools?: ReadonlySet<string>;
   /** See {@link GatewayOptions.selection}. */
   selection?: boolean;
+  /** See {@link GatewayOptions.suggest}. */
+  suggest?: boolean;
   /** See {@link GatewayOptions.space}. */
   space?: boolean;
   /** See {@link GatewayOptions.approvalResume}. */
@@ -1039,6 +1058,7 @@ export async function serveGatewayStdio(host: GatewayHost, o: GatewayStdio = {})
     ...(o.connectContext ? { connectContext: true } : {}),
     ...(o.tools ? { tools: o.tools } : {}),
     ...(o.selection ? { selection: true } : {}),
+    ...(o.suggest ? { suggest: true } : {}),
     ...(o.space ? { space: true } : {}),
     ...(o.approvalResume ? { approvalResume: true } : {}),
     ...(o.waitSeconds === undefined ? {} : { waitSeconds: o.waitSeconds }),

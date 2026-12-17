@@ -26,7 +26,7 @@ import type {
   RemoteRunAttemptRequest,
   RemoteRunAttemptResult,
 } from "./remote-manager-authority.js";
-import type { ConversationSelection } from "./conversation-selection.js";
+import type { ConversationSelection, ConversationSuggested } from "./conversation-selection.js";
 import { assertLifecycleToken } from "./subjects.js";
 
 /** Who holds one managed lifecycle, recorded on its managed-agent grant row by the writer that
@@ -437,7 +437,7 @@ export interface AuthProvider extends Extension {
     idpUrl: string;
     method: "POST" | "DELETE";
     signal?: AbortSignal;
-    body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection };
+    body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection; suggested?: ConversationSuggested };
   }): Promise<{ status: number; body: unknown }>;
   /**
    * CLIENT side of a REMOTE mesh's one-time enrollment redeem: GET the secret-bearing enrollment
