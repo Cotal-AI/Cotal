@@ -55,6 +55,14 @@
   "interrupted": null,
   "unreadable-result": "Cotal couldn’t check the updater."
  },
+ "refusalSentences": {
+  "opted-out": "Automatic updates are off on this computer. An administrator can approve an update with `cotal update --self`.",
+  "held": "This computer’s package policy blocked the Cotal update. Ask the administrator to check the package hold or version pin.",
+  "administrator-refused": "an administrator needs to approve this update"
+ },
+ "refusalRemedies": {
+  "administrator-refused": "no update was started"
+ },
  "installMode": [
   {
    "policy": "on",

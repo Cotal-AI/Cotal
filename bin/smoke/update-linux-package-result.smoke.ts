@@ -1,6 +1,5 @@
 /**
- * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file. Its red cells read RED until the commit that
- * adds the result half of `cotal update --self` on a Linux package install, and move into the gate with that commit.
+ * Gated through its `ci-suites.d` fragment as `smoke:update-linux-package-result`. Run unprivileged: as root R11 is NOT REACHED.
  *
  * After the entry starts the system updater, it reads the worker's run record and reports it. These cells put that reading to the
  * shared cases the window and the command line both answer to, `desktop/src-tauri/installers/linux-update/test/result-cases.json`,
@@ -19,8 +18,10 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out or held 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal 2;
- *  R5  RED: the entry's sentences for the reading words it uses equal the shared cases' sentences, word for word;
+ *      refused opted-out or held 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal
+ *      PERMISSION_DENIED 2; every row's error code is compared exactly, an absent one included;
+ *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
+ *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
  *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word;
  *  R10 the entry's unit pick (`update-linux-unit.ts`) equals the shared cases' `installMode` rows, and only the units listed in
  *      `administratorUnits` may prompt. The desktop's Rust is graded against the same rows. NOT REACHED where the shared cases have no
@@ -51,6 +52,8 @@ interface Fixture {
   readonly cases: readonly Case[];
   readonly sentences: Readonly<Record<string, string>>;
   readonly failureSentences: Readonly<Record<string, string | null>>;
+  readonly refusalSentences: Readonly<Record<string, string>>;
+  readonly refusalRemedies: Readonly<Record<string, string>>;
   readonly installMode?: readonly { readonly policy: string; readonly mode: string | null }[];
   readonly administratorUnits?: readonly string[];
 }
@@ -64,9 +67,11 @@ interface RunsModule { parseRunFile(name: string, text: string): Reading }
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
-  resultOf(reading: Reading, file?: unknown): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string };
+  resultOf(reading: Reading, file?: unknown): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
   readonly LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
+  readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
+  readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
 }
 
 const names = {
@@ -116,7 +121,7 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
     { label: "unproven", reading: { reading: "unproven" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "unreadable", reading: { reading: "unreadable" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "unconfirmed", reading: { reading: "unconfirmed" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
-    { label: "administrator_refused", reading: { reading: "administrator-refused" }, outcome: "refused", exit: 2 },
+    { label: "administrator_refused", reading: { reading: "administrator-refused" }, outcome: "refused", code: "PERMISSION_DENIED", exit: 2 },
   ];
 }
 
@@ -124,9 +129,13 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
 function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [string | null | undefined, string | null | undefined][] {
   const words = ["ready", "current", "available", "unconfirmed"];
   const failures = ["signature", "network", "metadata", "install", "unsupported"];
+  const refusals = ["opted-out", "held", "administrator-refused"];
+  const remedies = ["administrator-refused"];
   return [
     ...words.map(word => [reading.LINUX_UPDATE_SENTENCES?.[word], fixture.sentences[word]] as [string | undefined, string | undefined]),
     ...failures.map(word => [reading.LINUX_UPDATE_FAILURE_SENTENCES?.[word], fixture.failureSentences[word]] as [string | null | undefined, string | null | undefined]),
+    ...refusals.map(word => [reading.LINUX_UPDATE_REFUSAL_SENTENCES?.[word], fixture.refusalSentences?.[word]] as [string | undefined, string | undefined]),
+    ...remedies.map(word => [reading.LINUX_UPDATE_REFUSAL_REMEDIES?.[word], fixture.refusalRemedies?.[word]] as [string | undefined, string | undefined]),
   ];
 }
 
@@ -152,7 +161,7 @@ try {
     const wrongRows = rows.filter(row => {
       try {
         const got = reading!.resultOf(row.reading, row.file);
-        return got.outcome !== row.outcome || (row.code !== undefined && got.code !== row.code) || exitCode(got.outcome, got.code) !== row.exit;
+        return got.outcome !== row.outcome || got.code !== row.code || exitCode(got.outcome, got.code) !== row.exit;
       } catch { return true; }
     });
     console.log(`  COUNT results rows=${rows.length} wrong=${wrongRows.length}${wrongRows.map(row => ` ${row.label}`).join("")}`);
