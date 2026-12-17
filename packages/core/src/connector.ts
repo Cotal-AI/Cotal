@@ -536,6 +536,16 @@ export interface Connector extends Extension {
   /** Connector-owned setup surface. The base CLI resolves this through the extension registry and
    * never carries a harness's asset names or native install commands itself. */
   readonly setup?: ExtensionRef;
+  /** Start an operator-selected host before the Manager admits seats. Return its async teardown.
+   * The Manager supplies the scope and pinned executables. The connector validates its own settings. */
+  startManagerHost?(opts: {
+    workspace: string;
+    space: string;
+    /** Verified Manager owner for a dedicated signed-in host. Absent for static auth. */
+    owner?: string;
+    binaries: Readonly<Record<string, string>>;
+    settings: Readonly<Record<string, unknown>>;
+  }): Promise<() => Promise<void>>;
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;

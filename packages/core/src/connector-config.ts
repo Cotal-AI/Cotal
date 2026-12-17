@@ -46,6 +46,8 @@ export interface McpServerSpec {
  *  spawns, keyed by server name (`.mcp.json`-style). */
 export interface ConnectorConfig {
   mcpServers?: Record<string, McpServerSpec>;
+  /** Operator-only startup opt-in. The Manager reads this from the global file, never the project overlay. */
+  managerHost?: { workspace: string; space: string; settings: Record<string, unknown> };
 }
 
 /** Deliberate extra environment names for a spawned agent. The default boundary is a fixed OS

@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import { fileURLToPath } from "node:url";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
 import { approvedForkLaunch } from "./approved-fork2.js";
@@ -126,6 +128,14 @@ export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
   setup: { kind: "connector-setup", name: "opencode" },
+  async startManagerHost({ workspace, space, owner, binaries, settings }) {
+    const { headless, mode, directories, model, ...extra } = settings;
+    const bin = binaries.opencode;
+    if (!bin || mode !== "private" || headless !== true || typeof model !== 'string' || !model.trim() || !Array.isArray(directories) ||
+        !directories.length || !directories.every(d => typeof d === 'string') || Object.keys(extra).length)
+      throw Error('invalid OpenCode managerHost settings');
+    return startPrivateHost({workspace, space, owner, bin, directories, model});
+  },
   supportsFreshStart: true,
   // Exact-session sleep continuation: the plugin reopens the recorded session
   // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
@@ -177,6 +187,61 @@ export const opencodeConnector: Connector = {
     ...(process.platform === "linux" && { captureResume: captureOpenCodeResume }) },
   launchUnavailable: (opts) => opts?.resume && !opts.cwd ? "OpenCode --resume requires an owner-managed launch" : undefined,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const host = opts.workspaceRoot && hosts.get(opts.workspaceRoot);
+    if (host) return host(opts);
+    return buildLaunch(opts);
+  },
+};
+
+const hosts = new Map<string, Connector['buildLaunch']>();
+
+interface PrivateHostOptions {
+  workspace: string;
+  space: string;
+  owner?: string;
+  directories: readonly string[];
+  bin: string;
+  model: string;
+}
+
+function hostPrincipal(opts: LaunchOpts, owner?: string): string | undefined {
+  const auth = opts.userAuth;
+  if (!auth) return owner === undefined ? opts.id : undefined;
+  if (owner && auth.managerOwnerMatch === true && auth.owner === owner && auth.actor === opts.name)
+    return `${owner}.${auth.actor}`;
+  return undefined;
+}
+
+async function hostVersion(bin: string, env: Record<string, string>): Promise<string> {
+  const version = qualifiedOpenCode2Version(await runCatalogCommand(bin, ['--version'], env, CATALOG_VERSION_TIMEOUT_MS, 1024));
+  if (!version) throw Error('OpenCode managerHost requires a qualified v2 binary');
+  return version;
+}
+
+/** Keep the ordinary private launcher and store. Only the terminal viewer is omitted. */
+async function startPrivateHost(options: PrivateHostOptions) {
+  const {workspace, space, owner, model} = options;
+  const directories = new Set(options.directories);
+  const bin = realpathSync(options.bin);
+  if (process.platform !== 'linux' || realpathSync(workspace) !== workspace ||
+      options.directories.some(d => realpathSync(d) !== d)) throw Error('private OpenCode workspace unavailable');
+  await hostVersion(bin, seatProviderEnv(undefined));
+  if (hosts.has(workspace)) throw Error('private OpenCode workspace unavailable');
+  const launch = (opts: LaunchOpts): LaunchSpec => {
+    const selected = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode;
+    if (!selected || realpathSync(selected) !== bin || !opts.lifecycleUid || opts.workspaceRoot !== workspace ||
+        opts.space !== space || !hostPrincipal(opts, owner) || !opts.cwd || !directories.has(opts.cwd) ||
+        realpathSync(opts.cwd) !== opts.cwd || opts.model !== model || opts.askPermissions)
+      throw Error('incompatible private OpenCode launch');
+    const spec = buildLaunch(opts);
+    if (opts.validateOnly) return spec;
+    return {...spec, headless: true, env: {...spec.env, COTAL_SERVE_HEADLESS: '1'}};
+  };
+  hosts.set(workspace, launch);
+  return async () => { if (hosts.get(workspace) === launch) hosts.delete(workspace); };
+}
+
+function buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.
     assertContinuationLaunch(opts);
@@ -302,7 +367,6 @@ export const opencodeConnector: Connector = {
       ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
-  },
-};
+}
 
 registry.register(opencodeConnector);
