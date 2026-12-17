@@ -143,7 +143,10 @@ export const restoreCases = [
           window.__pushStatus();
         }, change);
         if (change === 'sub' || change === 'machineId') await page.locator('#connected-spaces [data-space="research"]').waitFor();
-        else await checkOnly(page);
+        else if (change === 'not-ready') {
+          await unconfirmed(page);
+          assert.equal(await page.locator('#another-space').isHidden(), true);
+        } else await checkOnly(page);
         await page.evaluate(() => { Object.assign(window.__renderState, window.__beforeChange); window.__pushStatus(); });
       }
       await checkOnly(page);
