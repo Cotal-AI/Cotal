@@ -17,9 +17,16 @@ export class ClaudeEventHolder extends AguiEmitterHolder<Merged<ClaudeEntry>, un
   /** Set by the plane that owns the journal. */
   endStreams: () => void = () => {};
 
-  override closeRun(timestamp: number, error?: { message: string; code?: string }): Promise<void> {
+  /** Ends the turn's open streams first, so the position read lies behind their ends. */
+  override sourceEnd(): Promise<string> | undefined {
     this.endStreams();
-    return super.closeRun(timestamp, error);
+    return super.sourceEnd();
+  }
+
+  override closeRun(timestamp: number, error?: { message: string; code?: string }, position?: string): Promise<void> {
+    // A position the caller read with `sourceEnd` already lies behind the stream ends.
+    if (position === undefined) this.endStreams();
+    return super.closeRun(timestamp, error, position);
   }
 }
 

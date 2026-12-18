@@ -387,6 +387,34 @@ const B = "/tmp/session-b.jsonl";
   c("context:a-later-adopt-does-not-restart-or-replace-the-first-context", contexts.length === 1, contexts);
 }
 
+// ---- A POSITION THE CALLER READ --------------------------------------------------------------
+{
+  const emitter = new FakeEmitter();
+  const reported: Promise<string>[] = [];
+  const queue = emitter.queueTerminal.bind(emitter);
+  emitter.queueTerminal = (entry) => { reported.push(entry.at); queue(entry); };
+  let reads = 0;
+  const holder = new AguiEmitterHolder<unknown, string>(
+    async () => emitter as unknown as AguiEmitter<unknown>,
+    { onError: () => {}, sourceEnd: async () => `at-${++reads}` },
+  );
+  try {
+    c("position:no-source-end-before-a-transcript-is-bound", holder.sourceEnd() === undefined && reads === 0, reads);
+    holder.adopt(A, "startup");
+    await holder.settled();
+    const at = await holder.sourceEnd();
+    await holder.closeRun(1, undefined, at);
+    await holder.settled();
+    c("position:a-close-handed-a-position-reports-the-terminal-there-and-reads-no-other", at === "at-1" && (await reported[0]) === "at-1" && reads === 1, { at, reads, reported: await reported[0] });
+    await holder.closeRun(2);
+    await holder.settled();
+    c("position:a-close-handed-none-reads-the-source-end-itself", (await reported[1]) === "at-2" && reads === 2, { reads, reported: await reported[1] });
+  } catch (e) {
+    c("position:the-cells-ran-to-completion", false, e);
+  }
+  await holder.close();
+}
+
 // ---- PUMP -----------------------------------------------------------------------------------
 {
   const r = rig();

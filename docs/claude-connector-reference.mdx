@@ -1075,6 +1075,15 @@ transcript entry before reporting `RUN_FINISHED`. If the entry does not arrive i
 closes with the records already available. `StopFailure` and stops without assistant text do not
 wait.
 
+A conversation that joined with `cotal_connect` cannot hold its hook for that entry, because Claude
+Code writes the last assistant message after its `Stop` hooks return. The command hook sends the
+host the prompt ID and a SHA-256 of the trimmed text, and the host answers the hook at once. The
+host then waits up to 750 milliseconds for the entry whose text has that digest, publishes it and
+reports `RUN_FINISHED`. Each later event of that conversation, the next prompt included, waits for
+that turn end. If the next prompt's record is already behind the answer, that prompt closes the run.
+If no entry matches in time, the run closes with the records already available. The text does not
+leave the hook process, and the digest is not kept in the session's state file, logged or published.
+
 A transcript line that is not a record does not stop the plane. Claude writes the transcript, and a
 write cut short by a full disk leaves part of one record glued to the next on a single line, which
 never becomes readable. The connector steps over that line, keeps the records after it, and writes

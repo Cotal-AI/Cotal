@@ -514,6 +514,7 @@
     "smoke:claude-connected-compaction": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/connected-compaction.smoke.ts",
     "smoke:claude-linked-controls": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/linked-controls.smoke.ts",
     "smoke:claude-linked-turn-images": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/linked-turn-images.smoke.ts",
+    "smoke:claude-linked-turn-end": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/linked-turn-end.smoke.ts",
     "smoke:claude-stream": "tsx extensions/connector-claude-code/smoke/claude-stream.smoke.ts",
     "smoke:materialize-claude-plugin": "node scripts/materialize-claude-plugin.smoke.mjs",
     "smoke:claude-connection-owner": "pnpm --filter @cotal-ai/connector-claude-code... build && tsx extensions/connector-claude-code/smoke/connection-owner.smoke.ts",

@@ -356,7 +356,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // so it must not acquire a second delivery hold for context that nobody can receive.
       // The seat reads idle once the turn that held images ended, and the drop runs before the
       // queue takes the next turn, so a turn that has not started keeps its own.
-      hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => { images?.clear(); turns?.idle(); } }) : undefined;
+      hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, replyFirst: true, idle: () => { images?.clear(); turns?.idle(); } }) : undefined;
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
       if (binding) {
