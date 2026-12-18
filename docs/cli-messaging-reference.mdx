@@ -1039,8 +1039,8 @@ terminal output would escape characters in an argument, the refusal instead tell
 If you passed `--force` to confirm a purge, replace it with `--yes` and keep the target and scope
 options. For a preview, omit `--force` and keep `--dry-run`.
 
-`history clear --dry-run` resolves the target and names the affected streams offline. It issues no
-caller credential, connects nowhere and does not check authorization or retained message counts.
+`history clear --dry-run` resolves the target offline. It lists chat and, with `--dms`, direct messages.
+It issues no caller credential, connects nowhere and does not check authorization or retained message counts.
 For an open broker, pass both `--space` and `--server` to preview a target without a local registration.
 A local controller stack stopped by a completed `down` previews using its saved broker address.
 So does a space started directly with `cotal up --foreground` and then stopped, from the broker address its project retains.
