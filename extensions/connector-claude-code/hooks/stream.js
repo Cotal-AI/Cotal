@@ -48,13 +48,14 @@ export function keyOf(e) {
 }
 
 function collect($, e) {
-  // A subagent's reply is not in the main transcript, and a flush before the first prompt names none.
-  if (target === undefined || e.agent_id !== undefined || typeof e.prompt_id !== 'string' || typeof e.message_id !== 'string') return;
+  if (typeof e.prompt_id !== 'string' || typeof e.message_id !== 'string') return;
   const key = keyOf(e);
   if (typeof e.delta !== 'string' || e.delta === '') return;
+  const session = e.session_id;
+  const transcript = e.transcript_path;
   const tail = pending.at(-1);
-  if (tail?.key === key) tail.text += e.delta;
-  else pending.push({ key, text: e.delta });
+  if (tail?.key === key && tail.session === session && tail.transcript === transcript) tail.text += e.delta;
+  else pending.push({ session, transcript, key, text: e.delta });
   schedule($);
 }
 
@@ -93,7 +94,8 @@ export function register(on) {
   on('classic.MessageDisplay', async ($, e, next) => {
     const reader = target;
     const shown = await next(e);
-    if (reader === target) collect($, e);
+    if (reader && e.agent_id === undefined && typeof e.session_id === 'string' && typeof e.transcript_path === 'string'
+      && e.session_id === await $.session.id() && reader === target) collect($, e);
     return shown;
   });
 }
