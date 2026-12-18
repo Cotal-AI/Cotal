@@ -43,7 +43,7 @@ import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 90;
+const EXPECTED_CELLS = 92;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -209,6 +209,13 @@ async function running(): Promise<void> {
   const started = await run("deploy", "prod --dry", (r) => answer(r, { op: "run", outcome: "started" }));
   check("the mod is asked to run the command with its args", started.seen?.op === "run" && started.seen.command === "deploy" && started.seen.args === "prod --dry", started.seen);
   check("a started run reads started", JSON.stringify(started.state) === '{"kind":"started"}', started.state);
+  // What a command printed is the dispatcher's answer, which the lane stores as the sent item's output.
+  const printing = dispatcher.dispatch({ target: "command", name: "context", args: "" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started", output: "Context: 24k of 200k tokens" });
+  check("a started run hands on what the command printed", JSON.stringify(await printing) === '{"output":"Context: 24k of 200k tokens"}', await printing);
+  const silent = dispatcher.dispatch({ target: "command", name: "context", args: "" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started" });
+  check("a started run that printed nothing hands on no output", (await silent) === undefined, await silent);
   const settings = await run("model", "", (r) => answer(r, { op: "run", outcome: "refused", reason: "/model changes Claude Code settings at the seat" }));
   check("a run the mod's policy refuses reads refused, failed-precondition, with its reason",
     JSON.stringify(settings.state) === JSON.stringify({ kind: "refused", code: "failed-precondition", message: "/model changes Claude Code settings at the seat" }), settings.state);
