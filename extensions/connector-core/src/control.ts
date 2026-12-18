@@ -167,7 +167,7 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
  *    injection that the relay's 1s stdout backstop kills mid-flush leaves the batch un-acked, so
  *    JetStream redelivers it. And because the receipt is MAC'd, a process that forwards the
  *    connection without the key cannot drop the reply and confirm it anyway. */
-function writeReply(sock: Socket, sealed: SealedReply, awaitHandoff: boolean): Promise<boolean> {
+export function writeControlReply(sock: Socket, sealed: SealedReply, awaitHandoff: boolean): Promise<boolean> {
   const { line } = sealed;
   return new Promise((resolve) => {
     let settled = false;
@@ -340,7 +340,7 @@ async function serveControlRequest(
   const ev = ((frame as { event?: unknown }).event ?? {}) as HookEvent;
   const awaitHandoff = !forkSource && (frame as { handoff?: unknown }).handoff === true;
   if (agent.quiesced) {
-    await writeReply(sock, seal(JSON.stringify(forkSource ? { ok: false } : {})), awaitHandoff);
+    await writeControlReply(sock, seal(JSON.stringify(forkSource ? { ok: false } : {})), awaitHandoff);
     return;
   }
   const closed = new AbortController();
@@ -354,11 +354,11 @@ async function serveControlRequest(
   } finally {
     sock.off("close", abort);
   }
-  // Write FIRST, then report. `opts.onReply?.(ev, await writeReply(...))` short-circuits the
+  // Write FIRST, then report. `opts.onReply?.(ev, await writeControlReply(...))` short-circuits the
   // whole call expression when `onReply` is absent — arguments included — so the reply was never
   // written at all for the callers that do not observe delivery (opencode, hermes, pi, codex).
   // Answering the client is the server's job; `onReply` only watches it.
-  const delivered = await writeReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
+  const delivered = await writeControlReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
   if (!forkSource) opts.onReply?.(ev, delivered, awaitHandoff);
 }
 

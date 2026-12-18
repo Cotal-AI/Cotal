@@ -60,7 +60,7 @@ export class StructuredPrompts {
           const allow = decision(verdict);
           hold.handed = true;
           hold.allow = allow;
-          await this.reply(id, allow, tool === "AskUserQuestion" && allow ? answeredInput(input, verdict) : input);
+          await this.reply(id, allow, tool === "AskUserQuestion" && allow ? answeredInput(input, verdict.values) : input);
           return { kind: "delivered" };
         },
         end: ({ attempted }) => {

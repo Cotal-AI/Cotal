@@ -7,13 +7,15 @@
  * a call to another Cotal path's tool ({@link otherCotalPath}), and a hosted
  * connection used outside the session that opened it ({@link connectionOwner}). Otherwise it never
  * blocks the session. A tool permission is held until the connector answers it, while
- * Claude's own dialog stays open ({@link isPermissionRequest}).
+ * Claude's own dialog stays open ({@link isPermissionRequest}). A conversation that joined with
+ * `cotal_connect` holds one on the endpoint its own host wrote for it ({@link linkedPermission}).
  */
 // The subpath, not the package root: the root's graph reaches the NATS client, zod and yaml, which
 // this process would load on every lifecycle event without using.
 import { runHookRelay, type LocalHookAnswer } from "@cotal-ai/connector-core/relay";
 import { otherCotalPath } from "./one-path.js";
 import { connectionOwner } from "./connection-owner.js";
+import { linkedPermission } from "./linked-permission.js";
 import { observePersonalHook } from "./native-binding.js";
 import { pluginUpdateNotice } from "./plugin-update-notice.js";
 
@@ -30,5 +32,5 @@ const owner = connectionOwner(process.env.CLAUDE_PLUGIN_DATA);
 void runHookRelay(
   (event, session) => windowsPermission(event, session) ?? otherCotalPath(event, session) ?? owner(event, session),
   async (event, session) => { if (!session.managed) await observePersonalHook(event); },
-  { holds: isPermissionRequest, decorate: pluginUpdateNotice },
+  { holds: isPermissionRequest, decorate: pluginUpdateNotice, personal: linkedPermission },
 ).catch(() => process.exit(0));
