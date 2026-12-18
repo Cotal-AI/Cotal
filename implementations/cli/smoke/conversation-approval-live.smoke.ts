@@ -220,7 +220,9 @@ try {
   const saved = JSON.parse(readFileSync(join(home, "app-identities", dir!, "identity.json"), "utf8"));
   await check("a new request answers pending through the CLI with no credential, secret or path, and nothing is issued", () => {
     assert.equal(first.code, 1);
-    assert.deepEqual(Object.keys(first.reply).sort(), ["approval", "ok", "pending", "proposed", "requestId", "watchOnly"]);
+    // This fixture's space offers no approval resume, and the request says so before the person decides.
+    assert.deepEqual(Object.keys(first.reply).sort(), ["approval", "error", "ok", "pending", "proposed", "requestId", "watchOnly"]);
+    assert.match(first.reply.error, /^An approval of this request will not survive a restart of this conversation: the space does not offer approval resume/);
     assert.equal(first.reply.watchOnly, true);
     assert.equal(first.reply.pending, true);
     assert.equal(first.reply.requestId, saved.requestId);
