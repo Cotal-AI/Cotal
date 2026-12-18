@@ -1142,7 +1142,7 @@ export class EndpointHistory {
     return out;
   }
 
-  private async channelFrontier(channel: string): Promise<number> {
+  async channelFrontier(channel: string): Promise<number> {
     const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
     if (route.kind === "chat") return this.parts.consumers.chatFrontier();
     await this.parts.consumers.manager();

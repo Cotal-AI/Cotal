@@ -94,6 +94,7 @@ import {
   spaceWildcard,
 } from "./subjects.js";
 
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPermissionDenied } from "./permission-denied.js";
 export { isPermissionDenied };
 import {
@@ -1925,6 +1926,23 @@ export class CotalEndpoint extends EventEmitter {
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
+
+  /** The route admitted on the current connection, or undefined while it is unknown. */
+  channelRoutingMode(): "legacy" | "isolated" | undefined {
+    return this.connection.channelRoutingMode();
+  }
+
+  /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
+  async channelFrontier(channel: string): Promise<number> {
+    if (!isRoutedPluginChannel(true, channel)) return this.chatFrontier();
+    const mode = this.channelRoutingMode();
+    if (mode === undefined) throw new Error("channel routing is not ready");
+    const epoch = this.conn.pluginChannelEpoch;
+    const seq = await this.history.channelFrontier(channel);
+    if (this.channelRoutingMode() !== mode || this.conn.pluginChannelEpoch !== epoch)
+      throw new Error("channel routing changed during frontier read");
+    return seq;
+  }
 
   /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
   async chatFrontier(): Promise<number> {
