@@ -48,7 +48,7 @@
     {
       "name": "H3 the family row carries no health",
       "file": "extensions/connector-core/src/agent-channels.ts",
-      "find": "        deliveryHealth: family ? held(pattern) : undefined,",
+      "find": "        deliveryHealth: family && !(isolated && hasPluginRoot(pattern)) ? held(pattern) : undefined,",
       "replace": "        deliveryHealth: undefined,",
       "expectRed": "the family follow is a row of its own, joined, with its membership's health active",
       "cell": "the family follow is a row of its own, joined, with its membership's health active",
@@ -75,7 +75,7 @@
     {
       "name": "H6 a family's health counts its own row only",
       "file": "extensions/connector-core/src/agent-channels.ts",
-      "find": "        deliveryHealth: family ? held(pattern) : undefined,\n",
+      "find": "        deliveryHealth: family && !(isolated && hasPluginRoot(pattern)) ? held(pattern) : undefined,\n",
       "replace": "        deliveryHealth: family ? (daemonMemberships?.some((m) => m.channel === pattern) ? held(pattern) : \"degraded\") : undefined,\n",
       "expectRed": "a sub-family with no row of its own reads active through the family above it, whose row stores its posts",
       "cell": "a sub-family with no row of its own reads active through the family above it, whose row stores its posts",

@@ -396,6 +396,24 @@ try {
 
   await agent.stop();
   await pub.stop();
+  // A reserved-looking name is ordinary chat in a space without an enabled routing key.
+  const legacy = "ext.fixture.legacy";
+  const identity = newIdentity();
+  const uid = mintLifecycleUid();
+  const creds = await provisionAgent(mgr, auth, identity, { lifecycleUid: uid, subscribe: [], allowSubscribe: [">"], allowPublish: [">"] });
+  const off = new MeshAgent({ name: "legacy-reader", servers, space, kind: "endpoint", tls: false, id: identity.id,
+    lifecycleUid: uid, creds, subscribe: [], allowSubscribe: [">"], allowPublish: [">"], quiet: [legacy] });
+  off.on("error", () => {});
+  try {
+    await off.start();
+    const tools = cotalToolSpecs(off.config, "smoke");
+    const join = await tools.find((t) => t.name === "cotal_join")!.run(off, off.config, { channel: legacy });
+    const send = await tools.find((t) => t.name === "cotal_send")!.run(off, off.config, { text: "legacy chat" });
+    const modes = (await off.ep.readPresence()).find((p) => p.card.id === off.id)?.channelModes;
+    check("a legacy endpoint still joins and posts to a reserved name through a CHAT wildcard",
+      off.ep.channelRoutingMode() === "legacy" && !join.isError && !send.isError && send.text.startsWith(`Posted to #${legacy}.`));
+    check("a legacy endpoint keeps its ordinary reserved-name presence hint", modes?.[legacy] === "quiet");
+  } finally { await off.stop(); }
   await mgr.stop();
 } finally {
   srv.kill("SIGKILL");
@@ -526,7 +544,84 @@ for (const offset of [0, 9]) {
     try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
   }
 }
-const EXPECTED_CELLS = 53;
+// Exercise the public tools with the same grants on both streams and a CHAT-only wildcard.
+{
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel, chatChannel, hiddenChannel } = fixture;
+  const seats: MeshAgent[] = [];
+  const start = async (name: string, read: string[], post: string[], subscribe: string[], kind: AgentConfig["kind"] = "agent") => {
+    const grant = await fixture.mintAgent({ read, post });
+    const seat = new MeshAgent({ name, servers, space, kind, id: grant.actor, creds: grant.creds, tls: false,
+      lifecycleUid: grant.lifecycleUid, allowSubscribe: read, allowPublish: post, subscribe,
+      quiet: kind === "endpoint" ? [channel, chatChannel] : [] });
+    seats.push(seat);
+    seat.on("error", () => {});
+    await seat.start();
+    return seat;
+  };
+  const run = (seat: MeshAgent, name: string, args: Record<string, unknown> = {}) =>
+    cotalToolSpecs(seat.config, "smoke").find((t) => t.name === name)!.run(seat, seat.config, args);
+  try {
+    const daemon = await fixture.startDelivery();
+    const lease = await daemon.acquireDeliveryLease(0);
+    await daemon.markDeliveryLeaseReady(0, lease);
+    const both = await start("both", [channel, chatChannel], [channel, chatChannel], []);
+    const mixed = await start("mixed", [channel, chatChannel], [">"], [channel, chatChannel]);
+    const chat = await start("chat", [">", channel], [">"], [">"]);
+    const limited = await start("limited", [">"], [">"], []);
+    const observer = await start("observer", [channel, chatChannel], [], [], "endpoint");
+    const modes = (await both.ep.readPresence()).find((p) => p.card.id === observer.id)?.channelModes;
+    check("endpoint cards read the broker route", observer.ep.channelRoutingMode() === "isolated");
+    check("boot keeps the plugin preference local and publishes the ordinary preference",
+      observer.channelMode(channel) === "quiet" && modes?.[chatChannel] === "quiet" && !Object.hasOwn(modes, channel), modes);
+    await observer.setChannelMode(channel, "muted");
+    await observer.setChannelMode(chatChannel, "muted");
+    const updated = (await both.ep.readPresence()).find((p) => p.card.id === observer.id)?.channelModes;
+    check("updates publish only ordinary preferences without changing local attention",
+      observer.channelMode(channel) === "muted" && updated?.[chatChannel] === "muted" && !Object.hasOwn(updated, channel), updated);
+    const localModes = { [chatChannel]: "quiet", [channel]: "quiet", "bad..name": "muted", "ext": "quiet" } as const;
+    await mixed.ep.setChannelModes(localModes);
+    const shared = (await both.ep.readPresence()).find((p) => p.card.id === mixed.id)?.channelModes;
+    check("the shared mode map excludes invalid keys and the reserved root", shared?.[chatChannel] === "quiet" &&
+      Object.keys(shared).length === 1, shared);
+    const join = await run(both, "cotal_join", { channel });
+    const ordinary = await run(both, "cotal_join", { channel: chatChannel });
+    check("plugin join describes retained history without an offline delivery warning",
+      !join.isError && join.text.includes("retained in channel history") && !join.text.includes("won't be replayed"), join.text);
+    check("ordinary chat still joins and sends", !ordinary.isError &&
+      !(await run(both, "cotal_send", { channel: chatChannel, text: "ordinary" })).isError);
+    const sent = await run(both, "cotal_send", { channel, text: "plugin post" });
+    check("the same send tool reaches a subscribed plugin reader", !sent.isError &&
+      (await mixed.ep.channelHistory(channel, { limit: 1 })).some((m) => m.parts.some((p) => p.kind === "text" && p.text === "plugin post")));
+    const chosen = await run(mixed, "cotal_send", { text: "choose ordinary chat" });
+    check("the default skips a read-only plugin thread despite a CHAT wildcard post grant",
+      !chosen.isError && chosen.text.startsWith(`Posted to #${chatChannel}.`), chosen.text);
+    const denied = await run(limited, "cotal_send", { channel, text: "not authorized" });
+    check("a CHAT wildcard does not offer a plugin send", denied.isError === true && denied.text.includes("outside your post ACL"));
+    const deniedJoin = await run(limited, "cotal_join", { channel });
+    check("a CHAT wildcard does not offer a plugin join", deniedJoin.isError === true && deniedJoin.text.includes("outside your read ACL"));
+    const attention = await run(limited, "cotal_channel_mode", { channel, mode: "quiet" });
+    check("a CHAT wildcard does not admit a plugin attention override", attention.isError === true && limited.channelMode(channel) === undefined);
+    const list = await run(chat, "cotal_channels", { all: true });
+    check("a CHAT wildcard is not a subscription to a separately readable plugin channel",
+      list.text.includes(`○ #${channel}`) && !list.text.includes(hiddenChannel), list.text);
+    const joined = await run(both, "cotal_channels", { filter: channel });
+    check("plugin listings do not report a missing durable backstop",
+      joined.text.includes(`● #${channel}`) && !joined.text.includes("durable backstop"), joined.text);
+    const family = `${channel.slice(0, channel.lastIndexOf("."))}.>`;
+    const follower = await start("family", [family], [], []);
+    const familyJoin = await run(follower, "cotal_join", { channel: family });
+    const familyList = await run(follower, "cotal_channels", { filter: family });
+    check("a plugin family follows history without claiming stored copies",
+      !familyJoin.isError && familyList.text.includes(`● #${family}`) && !familyList.text.includes("stored copies"), familyList.text);
+    const info = await run(both, "cotal_channel_info", { channel });
+    check("plugin info describes the history policy without implying an invented channel",
+      !info.isError && info.text.includes("no shared registry entry") && !info.text.includes("invented"), info.text);
+  } finally {
+    try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
+  }
+}
+const EXPECTED_CELLS = 70;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

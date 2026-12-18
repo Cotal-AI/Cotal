@@ -2,6 +2,9 @@
  *  channel listing with its event-plane rows, and joining or leaving a channel. The mesh agent keeps
  *  one forwarder per public member. */
 import {
+  channelInAllow,
+  patternInAllow,
+  PLUGIN_CHANNEL_ROOT,
   subjectMatches,
   isConcreteChannel,
   isChannelFamily,
@@ -10,6 +13,9 @@ import {
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
+
+export const hasPluginRoot = (channel: string) => channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
+export const ROUTING_UNKNOWN = "The channel route is unknown. Check the connection and the channel registry read grant.";
 
 /** Whether the configured broker is one the caller could actually start themselves. Matches the
  *  host of a `nats://`/`ws://`/`wss://` server string; anything else (a hosted mesh, a LAN box) is
@@ -161,12 +167,16 @@ export class AgentChannels {
     // channel read only through a pattern with * or the root > is live only and has none.
     const health = (channel: string, stored: boolean): "active" | "degraded" | "unknown" | undefined =>
       stored && this.port.read.channelDeliveryClass(channel) === "durable" ? held(channel) : undefined;
+    const listed = await this.port.read.listChannels();
+    const route = this.port.read.channelRoutingMode();
+    const isolated = route === "isolated";
+    const visible = (channel: string) => route !== undefined || !hasPluginRoot(channel);
     const rows: {
       channel: string; description?: string; replay: boolean; joined: boolean;
       durableUnclosed: boolean; deliveryHealth?: "active" | "degraded" | "unknown"; messages: number; mode: ChannelMode | "normal";
       event?: "own" | "agent"; follow?: "family" | "live";
-    }[] = (await this.port.read.listChannels()).map((c) => {
-      const joined = mine.some((p) => subjectMatches(p, c.channel));
+    }[] = listed.filter((c) => visible(c.channel) && (isConcreteChannel(c.channel) || !mine.includes(c.channel))).map((c) => {
+      const joined = (isConcreteChannel(c.channel) ? channelInAllow : patternInAllow)(mine, c.channel, isolated);
       const stored = mine.some((p) => p === c.channel || (isChannelFamily(p) && subjectMatches(p, c.channel)));
       return {
         channel: c.channel,
@@ -176,21 +186,21 @@ export class AgentChannels {
         // A live sub was refused while a Plane-3 durable membership stayed open; its §7 tombstone is
         // still retrying. Surface it so the channel is never shown as ordinary "not subscribed" (ux).
         durableUnclosed: unclosed.has(c.channel),
-        deliveryHealth: health(c.channel, stored),
+        deliveryHealth: isolated && hasPluginRoot(c.channel) ? undefined : health(c.channel, stored),
         messages: c.messages,
         mode: this.channelMode(c.channel) ?? "normal",
         event: this.eventChannelOf(c.channel),
       };
     });
     for (const pattern of mine) {
-      if (isConcreteChannel(pattern)) continue;
+      if (isConcreteChannel(pattern) || !visible(pattern)) continue;
       const family = isChannelFamily(pattern);
       rows.push({
         channel: pattern,
         replay: this.port.read.channelReplay(pattern),
         joined: true,
         durableUnclosed: unclosed.has(pattern),
-        deliveryHealth: family ? held(pattern) : undefined,
+        deliveryHealth: family && !(isolated && hasPluginRoot(pattern)) ? held(pattern) : undefined,
         messages: 0,
         mode: "normal",
         follow: family ? "family" : "live",
@@ -200,7 +210,7 @@ export class AgentChannels {
     // omits it — UNION it in so the durable-unclosed state can never disappear by omission (ux/security).
     const present = new Set(rows.map((r) => r.channel));
     for (const ch of pending) {
-      if (present.has(ch)) continue;
+      if (present.has(ch) || (route !== "legacy" && hasPluginRoot(ch))) continue;
       rows.push({
         channel: ch,
         description: undefined,
