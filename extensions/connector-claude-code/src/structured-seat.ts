@@ -4,6 +4,7 @@ import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
 import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
+import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
 
 const ACK_MS = 8_000;
@@ -87,9 +88,7 @@ export class StructuredSeat implements CommandDispatcher {
       const result = await this.transport.ask({ subtype: "get_session_cost" });
       return { output: typeof result.text === "string" ? result.text : "Claude Code did not report its session cost." };
     }
-    const usage = await this.usage();
-    const rows = [usage.context && `Context: ${usage.context.used} of ${usage.context.size} tokens`, usage.cost && `Cost: ${usage.cost.amount} ${usage.cost.currency}`];
-    return { output: rows.filter(Boolean).join("\n") || "Claude Code has not reported usage." };
+    return { output: usageOutput(await this.usage()) };
   }
 
   private async reloadPlugins(): Promise<{ output: string }> {

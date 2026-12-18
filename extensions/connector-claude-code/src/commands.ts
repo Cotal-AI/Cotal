@@ -13,6 +13,7 @@ import type { ModAnswer } from "./command-frames.js";
 import { switchClaudeModel, type ClaudeModelSwitch } from "./model-switch.js";
 import { claudeSteer, type ClaudeSteerHost } from "./steer.js";
 import { promptWithImages } from "./turn-images.js";
+import { usageOutput } from "./usage-output.js";
 
 /** How long Claude Code has to start a command or take a prompt, and the mod to stop a turn. A panel
  *  or dialog open at the seat holds a command's start until someone there closes it. */
@@ -83,6 +84,15 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     if (cause !== undefined) throw new CommandRefused("failed-precondition", `the command mod does not serve this session now: ${cause}`);
     return o.feed()!;
   };
+  /** The status line's figures. A field Claude has not reported yet is absent. */
+  const readUsage = async (): Promise<AgentUsage> => {
+    const late = `the command mod did not report usage within ${bounds.interruptMs / 1000} s`;
+    const { window, tokens, usd } = expect(await within(served().request({ op: "usage" }), bounds.interruptMs, late), "usage");
+    return {
+      ...(tokens !== undefined ? { context: { used: tokens, size: window } } : {}),
+      ...(usd !== undefined ? { cost: { amount: usd, currency: "USD" } } : {}),
+    };
+  };
   return {
     targets: new Set(["command"]),
     get publishesTurns(): boolean {
@@ -101,7 +111,14 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     async dispatch({ name, args }) {
       const late = `Claude Code did not start /${name} within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
       const answer = expect(await within(served().request({ op: "run", command: name, args }), bounds.runMs, late), "run");
-      if (answer.outcome === "started") return answer.output !== undefined ? { output: answer.output } : undefined;
+      if (answer.outcome === "started") {
+        if (answer.output !== undefined) return { output: answer.output };
+        // Claude Code draws /context as a panel and hands a mod no text for it. The command ran, so a
+        // failed read of its totals leaves the output empty and does not fail the command.
+        if (name !== "context" || args) return undefined;
+        try { return { output: usageOutput(await readUsage()) }; }
+        catch (e) { o.warn(`/context ran, and its totals could not be read: ${(e as Error).message}`); return undefined; }
+      }
       throw new CommandRefused(answer.outcome === "not-found" ? "not-found" : "failed-precondition", answer.reason);
     },
     ...(o.imageDir !== undefined || o.imageStore ? { images: true } : {}),
@@ -124,14 +141,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
         throw e;
       }
     },
-    async usage(): Promise<AgentUsage> {
-      const late = `the command mod did not report usage within ${bounds.interruptMs / 1000} s`;
-      const { window, tokens, usd } = expect(await within(served().request({ op: "usage" }), bounds.interruptMs, late), "usage");
-      return {
-        ...(tokens !== undefined ? { context: { used: tokens, size: window } } : {}),
-        ...(usd !== undefined ? { cost: { amount: usd, currency: "USD" } } : {}),
-      };
-    },
+    usage: readUsage,
     ...(o.models ? {
       setModel: (model: string | undefined, variant: string | undefined) => switchClaudeModel(o.models!, model, variant, async (ask) => {
         const late = `the command mod did not take the switch within ${bounds.interruptMs / 1000} s`;
