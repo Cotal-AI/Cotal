@@ -41,6 +41,8 @@ interface Options {
   readerFails?: boolean
   drop?: string
   usage?: { context: { tokens?: number; window: number }; cost?: { usd: number } }
+  /** What a run command prints. */
+  output?: string
   model?: string
   /** The prompt the session is on, read at each call. */
   promptId?: () => string
@@ -113,7 +115,7 @@ function seat(on: On, options: Options = {}) {
   on('command.describe', ($, e) => ({ description: e.description, argumentHint: e.argumentHint, isHidden: e.isHidden }))
   on('command.run', ($, e) => {
     record.runs.push([e.command, e.args])
-    return { text: '' }
+    return { text: options.output ?? '' }
   })
   on('prompt.submit', ($, e) => {
     record.prompts.push({ text: e.text, origin: e.origin })
@@ -221,6 +223,21 @@ describe('policy', () => {
       id: 'r1', op: 'run', outcome: 'refused', reason: '/exit is a Claude Code command that does not run remotely',
     })
     expect(record.runs).toHaveLength(0)
+  })
+  test('a command that prints text answers started with what it printed', async ($, on) => {
+    const { ask, record } = seat(on, { output: 'Context: 24k of 200k tokens' })
+    await start($)
+    expect(await ask({ op: 'run', command: ALLOWED[0]!, args: '' })).toEqual({
+      id: 'r1', op: 'run', outcome: 'started', output: 'Context: 24k of 200k tokens',
+    })
+    expect(record.runs).toEqual([[ALLOWED[0], '']])
+  })
+  test('a printed text over the frame bound is cut to it', async ($, on) => {
+    const { ask } = seat(on, { output: 'x'.repeat(65536 + 10) })
+    await start($)
+    const answer = await ask({ op: 'run', command: ALLOWED[0]!, args: '' }) as { outcome: string; output?: string }
+    expect(answer.outcome).toBe('started')
+    expect(answer.output).toBe('x'.repeat(65536))
   })
   test('user, plugin and mcp commands run', async ($, on) => {
     const { ask, record } = seat(on)

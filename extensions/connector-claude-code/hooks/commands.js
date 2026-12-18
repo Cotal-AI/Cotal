@@ -67,6 +67,8 @@ const NAME = /^\S{1,128}$/u;
 const MAX_COMMANDS = 2048;
 const MAX_TEXT = 4096;
 const MAX_REASON = 2000;
+// What a command printed, as the started answer carries it. The frame line holds it with room to spare.
+const MAX_OUTPUT = 65536;
 
 // How long an interrupt waits for the aborted turn to complete.
 const COMPLETE_MS = 2000;
@@ -165,12 +167,15 @@ async function run($, { command: name, args }) {
   if (!commands.some((entry) => entry.name === name)) return { op: 'run', outcome: 'not-found', reason: `no command named /${name} in this session` };
   const reason = refusal(commands, name);
   if (reason) return { op: 'run', outcome: 'refused', reason };
+  let ran;
   try {
-    await $.command.run({ command: name, args });
+    ran = await $.command.run({ command: name, args });
   } catch (error) {
     return rejected('run', messageOf(error));
   }
-  return { op: 'run', outcome: 'started' };
+  // A command that opens a panel or starts a turn prints nothing, and its answer carries no output.
+  const printed = typeof ran?.text === 'string' && ran.text !== '' ? clip(ran.text, MAX_OUTPUT) : undefined;
+  return { op: 'run', outcome: 'started', ...(printed !== undefined ? { output: printed } : {}) };
 }
 
 const isPrompt = (message) => message.role === 'user' && message.text && !message.toolResults?.length;

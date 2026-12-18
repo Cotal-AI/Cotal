@@ -43,7 +43,7 @@ import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 90;
+const EXPECTED_CELLS = 95;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -209,6 +209,28 @@ async function running(): Promise<void> {
   const started = await run("deploy", "prod --dry", (r) => answer(r, { op: "run", outcome: "started" }));
   check("the mod is asked to run the command with its args", started.seen?.op === "run" && started.seen.command === "deploy" && started.seen.args === "prod --dry", started.seen);
   check("a started run reads started", JSON.stringify(started.state) === '{"kind":"started"}', started.state);
+  // What a command printed is the dispatcher's answer, which the lane stores as the sent item's output.
+  const printing = dispatcher.dispatch({ target: "command", name: "context", args: "" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started", output: "Context: 24k of 200k tokens" });
+  check("a started run hands on what the command printed", JSON.stringify(await printing) === '{"output":"Context: 24k of 200k tokens"}', await printing);
+  const silent = dispatcher.dispatch({ target: "command", name: "deploy", args: "" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started" });
+  check("a started run that printed nothing hands on no output", (await silent) === undefined, await silent);
+  // Claude Code draws /context as a panel and hands a mod no text for it, so the connector answers
+  // with the session's totals, in the words a structured seat uses.
+  const totals = dispatcher.dispatch({ target: "command", name: "context", args: "" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started" });
+  const asked = (await reader!.next())!;
+  await answer(asked, { op: "usage", window: 200000, tokens: 24000, usd: 0.5 });
+  check("/context with no text answers the session's totals", asked.op === "usage" &&
+    JSON.stringify(await totals) === JSON.stringify({ output: "Context: 24000 of 200000 tokens\nCost: 0.5 USD" }), await totals);
+  const unreported = dispatcher.dispatch({ target: "command", name: "context", args: "" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started" });
+  await answer((await reader!.next())!, { op: "usage", window: 200000 });
+  check("/context before Claude reported usage says so", JSON.stringify(await unreported) === JSON.stringify({ output: "Claude Code has not reported usage." }), await unreported);
+  const withArgs = dispatcher.dispatch({ target: "command", name: "context", args: "all" });
+  await answer((await reader!.next())!, { op: "run", outcome: "started" });
+  check("/context with arguments is left as Claude ran it", (await withArgs) === undefined, await withArgs);
   const settings = await run("model", "", (r) => answer(r, { op: "run", outcome: "refused", reason: "/model changes Claude Code settings at the seat" }));
   check("a run the mod's policy refuses reads refused, failed-precondition, with its reason",
     JSON.stringify(settings.state) === JSON.stringify({ kind: "refused", code: "failed-precondition", message: "/model changes Claude Code settings at the seat" }), settings.state);
