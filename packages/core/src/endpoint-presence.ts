@@ -7,6 +7,8 @@ import type { KV, KvEntry } from "@nats-io/kv";
 import { RequestError, TimeoutError } from "@nats-io/transport-node";
 import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition, AttentionMode, ChannelMode } from "./types.js";
 import { processRuntime } from "./process-runtime.js";
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
+import { assertValidChannel, isConcreteChannel } from "./subject-grammar.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
@@ -443,6 +445,17 @@ export class EndpointPresence {
     await this.writePresence(true);
   }
 
+  /** The shared roster is not scoped to the reader's plugin grants. Keep the local map intact. */
+  private sharedChannelModes(): Record<string, ChannelMode> | undefined {
+    if (!this.channelModes || !this.parts.connection.withholdPluginModes()) return this.channelModes;
+    const shared = Object.entries(this.channelModes).filter(([channel]) => {
+      if (isRoutedPluginChannel(true, channel) || !isConcreteChannel(channel)) return false;
+      try { assertValidChannel(channel); return true; }
+      catch { return false; }
+    });
+    return shared.length ? Object.fromEntries(shared) : undefined;
+  }
+
   private async writePresence(retryMissing: boolean): Promise<void> {
     if (!this.identity.doRegister || !this.conn.kv) return; // observers watch but never publish their own record
     const p: Presence = {
@@ -459,7 +472,7 @@ export class EndpointPresence {
       activitySince: this.activitySince,
       activeAt: this.activeAt,
       attention: this.attentionMode,
-      channelModes: this.channelModes,
+      channelModes: this.sharedChannelModes(),
       prompts: this.parts.principalServe.servedPrompts(),
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
       sent: this.parts.principalServe.servedSent(),

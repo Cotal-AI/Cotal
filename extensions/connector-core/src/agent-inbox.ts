@@ -1,15 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { channelInAllow, isConcreteChannel, PLUGIN_CHANNEL_ROOT, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "@cotal-ai/core";
+import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
 import type { AgentInboxHandoffState } from "./agent-handoff.js";
+import { hasPluginRoot as reserved, ROUTING_UNKNOWN } from "./agent-channels.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox-model.js";
-
-const reserved = (channel: string) => channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
 
 /** Session-local inbox, delivery ownership, attention policy and focus recall. */
 export class AgentInbox {
@@ -1277,7 +1276,9 @@ export class AgentInbox {
   async setChannelMode(channel: string, mode: ChannelMode | "normal"): Promise<void> {
     if (!isConcreteChannel(channel))
       throw new Error(`"${channel}" must be a concrete channel (no wildcard) to set its attention`);
-    if (!channelInAllow(this.config.allowSubscribe, channel))
+    const route = this.port.read.channelRoutingMode();
+    if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+    if (!channelInAllow(this.config.allowSubscribe, channel, route === "isolated"))
       throw new Error(`"${channel}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]`);
     await this.inOrder(() => {
       if (mode === "normal") this.channelModes.delete(channel);
@@ -1294,9 +1295,10 @@ export class AgentInbox {
    *  entry a host is handing over keeps its lane, since the turn carrying it acks it. If that turn
    *  fails instead, {@link releaseInFlight} lowers the entry when the hand-over ends. */
   lowerBuffered(channel: string, mentions: boolean, keep: string[] = []): void {
+    const isolated = this.port.read.channelRoutingMode() === "isolated";
     for (const p of this.inbox) {
-      if (p.pullOnly || p.item.kind !== "channel" || !p.item.channel || !channelInAllow([channel], p.item.channel)) continue;
-      if (channelInAllow(keep, p.item.channel)) continue;
+      if (p.pullOnly || p.item.kind !== "channel" || !p.item.channel || !channelInAllow([channel], p.item.channel, isolated)) continue;
+      if (channelInAllow(keep, p.item.channel, isolated)) continue;
       if (p.item.mentionsMe && !mentions) continue;
       if (this.inFlightIds.has(p.item.recvKey)) {
         this.lowerOnRelease.add(p.item.recvKey);

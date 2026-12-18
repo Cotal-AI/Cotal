@@ -175,6 +175,11 @@ export class EndpointConnection {
     }
   }
 
+  /** Authenticated publishers may share reserved names only on a confirmed legacy connection. */
+  withholdPluginModes(): boolean {
+    return this.authed && this.channelRoutingMode() !== "legacy";
+  }
+
   /** Only the credential presented on this admitted wire can contribute plugin discovery rows. */
   admittedPluginPermissions(nc: NatsConnection): IssuedSubjectPermissions | undefined {
     if (this.conn.nc !== nc || this.channelRoutingMode() !== "isolated") return undefined;

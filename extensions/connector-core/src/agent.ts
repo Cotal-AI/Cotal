@@ -206,6 +206,7 @@ export class MeshAgent extends EventEmitter {
       sentinelCreds: config.userAuth?.sentinelCreds,
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
+      readChannelRoutingProjection: true,
       channels: config.subscribe, // the endpoint's live filter = the active read set
       allowSubscribe: config.allowSubscribe, // the complete ACL decides whether a DLV durable exists
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
