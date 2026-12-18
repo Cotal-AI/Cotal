@@ -1,5 +1,38 @@
-import { chatSubjectPrefix, taskStream } from "@cotal-ai/core";
+import { PLUGIN_CHANNEL_ROOT, chatSubjectPrefix, importNativeSubjectPermissions, issuedPermitsPattern, parseSubject, spacePrefix, taskStream, type NatsUserClaims } from "@cotal-ai/core";
 import { shellPath } from "./protected-records.js";
+
+/** Offline display only. These claims do not establish a live route or authorize a replacement
+ *  credential. `all` covers chat alone. With plugin grants the chat wildcard stays a literal `>`. */
+export function reportedChannelGrants(nats: NatsUserClaims, space: string, owner?: string, actor?: string) {
+  const prefix = `${spacePrefix(space)}.`;
+  const chat = chatSubjectPrefix(space);
+  const channels = (direction: "sub" | "pub"): readonly string[] | "all" => {
+    const ordinary: string[] = [], plugins: string[] = [];
+    let allChat = false;
+    for (const row of nats[direction]?.allow ?? []) {
+      if (row.startsWith(chat)) {
+        const parts = row.slice(chat.length).split(".");
+        const channel = parts.slice(2).join(".");
+        if (parts.slice(0, 2).includes(">") || channel === ">") allChat = true;
+        else if (channel) ordinary.push(channel);
+        continue;
+      }
+      if (!row.startsWith(prefix)) continue;
+      const parsed = parseSubject(row);
+      if (parsed?.kind !== PLUGIN_CHANNEL_ROOT) continue;
+      if (direction === "sub") {
+        if (parsed.owner !== "*" || parsed.actor !== "*") continue;
+      } else if (parsed.owner !== owner || parsed.actor !== actor) continue;
+      // Limit native validation to this claim and its exclusions. Other rows may be queue subscriptions.
+      const grant = { allow: [row], deny: nats[direction]?.deny ?? [] };
+      const permissions = importNativeSubjectPermissions({ [direction]: grant });
+      if (issuedPermitsPattern(direction === "sub" ? permissions.subscribe : permissions.publish, row)) plugins.push(parsed.rest);
+    }
+    if (allChat && !plugins.length) return "all";
+    return [...new Set([...(allChat ? [">"] : ordinary), ...plugins])];
+  };
+  return { read: channels("sub"), post: channels("pub") };
+}
 
 /** The channel ACLs and role an agent credential carries. */
 export interface AgentGrants { read: string[]; post: string[]; role: string | null }

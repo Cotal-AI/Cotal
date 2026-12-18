@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
-import { PLUGIN_CHANNEL_ROOT, chatSubjectPrefix, credsClaims, dlvStream, dmStream, importNativeSubjectPermissions, issuedPermitsPattern, parseSubject, principalKey, resolveAuthProvider, type FlagSpec, type FlagValues, type ParsedArgs, type UserAuthStatus } from "@cotal-ai/core";
-import { authDir, brokerAddressForDisplay, brokerUrlKey, codeSpan, recordOperationSpace, CLI_USER_ACTOR, CommandFailure, findMesh, hasUserAuthState, isMeshRegistryError, isWorkspaceTargetError, jsonFlag, loadSpaceAuth, MeshTargetError, plainFlag, presentationOf, readCredsFile, recordedRevocation, resolveMeshTarget, serverFlag, spaceFlag, spaceInCreds, userAuthStateDir, workspaceErrorParts, workspaceSecretStore, writeResult, type Cell, type OutputWarning, type Presentation, type Report, type Section } from "@cotal-ai/workspace";
+import { credsClaims, dlvStream, dmStream, principalKey, resolveAuthProvider, type FlagSpec, type FlagValues, type ParsedArgs, type UserAuthStatus } from "@cotal-ai/core";
+import { authDir, brokerAddressForDisplay, brokerUrlKey, codeSpan, recordOperationSpace, CLI_USER_ACTOR, CommandFailure, findMesh, hasUserAuthState, isMeshRegistryError, isWorkspaceTargetError, jsonFlag, loadSpaceAuth, MeshTargetError, plainFlag, presentationOf, readCredsFile, recordedRevocation, reportedChannelGrants, resolveMeshTarget, serverFlag, spaceFlag, spaceInCreds, userAuthStateDir, workspaceErrorParts, workspaceSecretStore, writeResult, type Cell, type OutputWarning, type Presentation, type Report, type Section } from "@cotal-ai/workspace";
 import { registryFailure } from "../lib/registry-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
@@ -194,21 +194,6 @@ export async function whoami(args: ParsedArgs): Promise<void> {
   );
 }
 
-/** The channels a credential's allowed subjects reach on the space's chat plane: `all` for the whole
- *  plane, else the channel of each `chat.<owner>.<actor>.<channel>` row. */
-function chatChannels(rows: readonly string[], space: string): Grant {
-  const chat = chatSubjectPrefix(space);
-  const channels: string[] = [];
-  for (const row of rows) {
-    if (!row.startsWith(chat)) continue;
-    const parts = row.slice(chat.length).split(".");
-    const channel = parts.slice(2).join(".");
-    if (parts.slice(0, 2).includes(">") || channel === ">") return "all";
-    if (channel) channels.push(channel);
-  }
-  return [...new Set(channels)];
-}
-
 /** {@link WhoamiCredentialResult} for one credential file, read as every `--creds` file is read. */
 async function whoamiCredential(path: string, presentation: Presentation): Promise<void> {
   const file = resolve(path);
@@ -218,28 +203,9 @@ async function whoamiCredential(path: string, presentation: Presentation): Promi
   const tags = Array.isArray(nats.tags) ? nats.tags.filter((tag): tag is string => typeof tag === "string") : [];
   const tag = (name: string) => tags.find((t) => t.startsWith(`${name}:`))?.slice(name.length + 1);
   const owner = tag("owner"), actor = tag("actor");
-  const pub = nats.pub?.allow ?? [], sub = nats.sub?.allow ?? [];
+  const pub = nats.pub?.allow ?? [];
   const space = spaceInCreds(creds) ?? null;
-  // Offline claims describe physical subjects, not the current space route. A CHAT wildcard
-  // must not swallow a separate plugin grant, or imply one without an explicit row.
-  const channels = (direction: "sub" | "pub"): Grant | null => {
-    if (space === null) return null;
-    const rows = direction === "sub" ? sub : pub;
-    const chat = chatChannels(rows, space);
-    const plugins: string[] = [];
-    for (const row of rows) {
-      const parsed = parseSubject(row);
-      if (parsed?.kind !== PLUGIN_CHANNEL_ROOT) continue;
-      if (direction === "sub") {
-        if (parsed.owner !== "*" || parsed.actor !== "*") continue;
-      } else if (parsed.owner !== owner || parsed.actor !== actor) continue;
-      // Limit native validation to this claim and its exclusions. Other rows may be queue subscriptions.
-      const grant = { allow: [row], deny: nats[direction]?.deny ?? [] };
-      const permissions = importNativeSubjectPermissions({ [direction]: grant });
-      if (issuedPermitsPattern(direction === "sub" ? permissions.subscribe : permissions.publish, row)) plugins.push(parsed.rest);
-    }
-    return plugins.length ? [...new Set([...(chat === "all" ? [">"] : chat), ...plugins])] : chat;
-  };
+  const grants = space === null ? undefined : reportedChannelGrants(nats, space, owner, actor);
   let lifecycleUid: string | null = null;
   if (space !== null && owner !== undefined && actor !== undefined) {
     let name: string | undefined;
@@ -266,8 +232,8 @@ async function whoamiCredential(path: string, presentation: Presentation): Promi
     expiresAt: iso(claims.exp),
     expired: typeof claims.exp === "number" && claims.exp * 1000 <= Date.now(),
     revokedAt: iso(revokedAt),
-    read: channels("sub"),
-    post: channels("pub"),
+    read: grants?.read ?? null,
+    post: grants?.post ?? null,
     dms,
   };
   if (space !== null) recordOperationSpace(space);
