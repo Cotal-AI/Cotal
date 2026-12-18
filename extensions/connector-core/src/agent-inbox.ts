@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { channelInAllow, isConcreteChannel, PLUGIN_CHANNEL_ROOT, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta } from "@cotal-ai/core";
+import { channelInAllow, isConcreteChannel, PLUGIN_CHANNEL_ROOT, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
@@ -259,6 +259,33 @@ export class AgentInbox {
   }
 
   // ---- inbox ---------------------------------------------------------------
+
+  /** A pointer carries no authority. Leave the durable unacknowledged on a failed read or transport change. */
+  async ingestPluginMention(m: CotalMessage, delivery: Delivery, pointer: PluginMentionPointer): Promise<void> {
+    const drops = this.transportDrops;
+    const current = () => drops === this.transportDrops && this.port.read.channelRoutingMode() === "isolated";
+    try {
+      if (!current()) return;
+      const lease = await this.port.read.deliveryLease(0);
+      if (!current() || !lease?.ready) return;
+      const target = this.port.read.card().id;
+      if (lease.holder !== m.from.id || m.to !== target || !this.config.lifecycleUid ||
+          m.id !== `plugin-mention.${pointer.seq}.${pointer.message}.${target}.${this.config.lifecycleUid}` ||
+          this.channelMode(pointer.channel) === "muted") {
+        delivery.ack();
+        return;
+      }
+      const post = await this.port.call.readPluginMentionHistory(pointer);
+      if (!current()) return;
+      if (!post || !post.mentions?.includes(this.port.read.card().name.toLowerCase())) {
+        delivery.ack();
+        return;
+      }
+      this.ingest(post, delivery, { kind: "channel", historical: false });
+    } catch (error) {
+      this.handleEndpointWarning(error as Error);
+    }
+  }
 
   /** A DM shaped as a delivery daemon's notice is one only when its authenticated sender holds the
    *  space's delivery lease. Any other sender's copy is an ordinary DM. */

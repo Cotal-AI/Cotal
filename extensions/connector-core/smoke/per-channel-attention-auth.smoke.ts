@@ -455,7 +455,54 @@ for (const offset of [0, 9]) {
     try { await seat?.stop(); } finally { await fixture.close(); }
   }
 }
-const EXPECTED_CELLS = 46;
+// A mention has two paths for a subscriber and only the daemon notice for a non-subscriber.
+{
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel } = fixture;
+  const seats: MeshAgent[] = [];
+  try {
+    const daemon = await fixture.startDelivery();
+    const writer = await fixture.mintAgent({ post: [channel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { name: "poster", kind: "agent" } });
+    await publisher.start();
+    const names = ["following", "addressed"];
+    const notices = new Set<string>();
+    for (const name of names) {
+      const grant = await fixture.mintAgent({ read: [channel] });
+      const reader = new MeshAgent({ name, servers, space, kind: "agent", tls: false, id: grant.actor,
+        creds: grant.creds, lifecycleUid: grant.lifecycleUid, subscribe: name === "following" ? [channel] : [],
+        allowSubscribe: [channel], allowPublish: [] });
+      seats.push(reader);
+      reader.on("error", () => {});
+      reader.ep.on("message", (msg, _delivery, meta) => {
+        if (meta?.kind === "dm" && msg.from.id === daemon.card.id && msg.id.startsWith("plugin-mention.")) notices.add(name);
+      });
+      await reader.start();
+    }
+    const lease = await daemon.acquireDeliveryLease(0);
+    await daemon.markDeliveryLeaseReady(0, lease);
+    const present = () => seats.every((seat) => daemon.getRoster().some((p) => p.card.id === seat.id));
+    for (let i = 0; i < 50 && !present(); i++) await sleep(100);
+    if (!present()) throw new Error("mention readers not present");
+    const post = await publisher.multicast("addressed plugin post", { channel, mentions: names });
+    for (let i = 0; i < 50 && (notices.size !== 2 || !seats.every((s) => s.inboxCount())); i++) await sleep(100);
+    check("the daemon sent a directed plugin notice to both readers", notices.size === 2);
+    for (const seat of seats) {
+      const inbox = cotalToolSpecs(seat.config, "smoke").find((t) => t.name === "cotal_inbox")!;
+      const items = seat.peekInbox();
+      const result = await inbox.run(seat, seat.config, {});
+      const next = await inbox.run(seat, seat.config, {});
+      check(`${seat.config.name} receives one channel mention and no raw notice DM`,
+        items.length === 1 && items[0]?.kind === "channel" && items[0].id === post.id && items[0].mentionsMe &&
+        !result.isError && result.text.split("addressed plugin post").length === 2 && !next.text.includes("addressed plugin post"),
+        { classes: items.map((item) => item.kind) });
+    }
+  } finally {
+    try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
+  }
+}
+const EXPECTED_CELLS = 49;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
