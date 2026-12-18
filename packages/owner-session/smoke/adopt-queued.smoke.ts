@@ -8,6 +8,7 @@
  *
  * Run: tsx packages/owner-session/smoke/adopt-queued.smoke.ts
  */
+import { isDeepStrictEqual } from "node:util";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import type { SessionFrame } from "../src/frames.js";
 import { openSession } from "../src/session.js";
@@ -63,6 +64,50 @@ const list = (runtime: string, seq: number, items: unknown[]) => ({ runtime: { i
   check("after a reload, cancelling the queued turn the read-back list shows sends one command-cancel", cancels.length === 1, seat.calls);
   check("...for that item, at the process that answered the list", cancels[0]?.args.id === A && cancels[0]?.pin?.runtimeId === "rt1" && cancels[0]?.pin?.uid === UID, cancels[0]);
   check("...and the item ends cancelled", item?.state.kind === "cancelled", item);
+  s.close();
+}
+
+// A late cancel can be the last reply from the process. A separate state read would find nobody.
+for (const state of [
+  { kind: "started" },
+  { kind: "refused", code: "failed-precondition", message: "this model takes no images" },
+  { kind: "unknown", code: "internal", message: "handover uncertain" },
+]) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  seat.answers.set("sent", () => list("rt1", 1, [turnRow(A, 1, "queued")]));
+  seat.answers.set("command-cancel", (pin) => {
+    seat.setPresence(undefined);
+    throw new CallRefused("too late", "conflict", "not-executed", pin, [{ kind: "ai.cotal.agent.command-state", state }]);
+  });
+  seat.answers.set("command-state", (pin) => { throw new CallRefused("gone", "unavailable", "not-executed", pin); });
+  const s = openSession(seat);
+  await settle();
+  const item = await s.cancel(A);
+  check(`${state.kind}: the cancel reply keeps the final state and reason after exit`, item?.id === A && isDeepStrictEqual(item.state, state) && isDeepStrictEqual(s.state().sent, [item]));
+  check(`${state.kind}: one cancel and no second read`, seat.sentTo("command-cancel").length === 1 && seat.sentTo("command-state").length === 0);
+  s.close();
+}
+
+// Without a usable terminal detail, follow the original id as before.
+for (const test of ["taken", "cancelled", "malformed", "wrong id", "duplicate", "process", "credential", "outcome"]) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  seat.answers.set("sent", () => list("rt1", 1, [turnRow(A, 1, "queued")]));
+  seat.answers.set("command-cancel", (pin) => {
+    const state = test === "malformed" ? { kind: "refused", code: "internal", message: "wrong code" }
+      : { kind: test === "taken" || test === "cancelled" ? test : "started" };
+    const detail = { kind: "ai.cotal.agent.command-state", state, ...(test === "wrong id" ? { id: "other" } : {}) };
+    if (test === "credential") seat.generation++;
+    throw new CallRefused("too late", "conflict", test === "outcome" ? "unknown" : "not-executed",
+      test === "process" ? { uid: UID, runtimeId: "rt2" } : pin, test === "duplicate" ? [detail, detail] : [detail]);
+  });
+  seat.answers.set("command-state", () => ({ state: { kind: "taken" } }));
+  const s = openSession(seat);
+  await settle();
+  const item = await s.cancel(A);
+  const reads = seat.sentTo("command-state");
+  check(`${test}: follow the pinned id once`, item?.state.kind === "taken" && reads.length === 1 && reads[0]?.args.id === A && reads[0]?.pin?.runtimeId === "rt1");
   s.close();
 }
 
