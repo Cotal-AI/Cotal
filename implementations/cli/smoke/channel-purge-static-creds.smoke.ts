@@ -12,9 +12,11 @@ import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { chatStream, chatSubject, ChannelLabelStoreRefused, clearChannel, composeSpaceAuth, createSpaceAccountAuth, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
-  mintCreds, mintLifecycleUid, newIdentity, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
+  mintCreds, mintLifecycleUid, newIdentity, openChannelRegistry, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, writeDisplayLabels, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
 import { putSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
 import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const run = promisify(execFile);
@@ -59,24 +61,24 @@ try {
   const connect = async (creds: string) => dialerFor(server)({ servers: server, reconnect: false, ...standaloneConnectOpts({ tls: false, creds }) });
   const inspector = await connect(await handCreds(auth, { pub: { allow: [">"] }, sub: { allow: [">"] } }));
   const jsm = await jetstreamManager(inspector);
-  const seed = async () => {
+  const seed = async (name = channel) => {
     await seedChannelRegistry({ space, servers: server, creds: await mintCreds(auth, newIdentity(), "channel-writer"),
-      file: { channels: { [channel]: { description: "Static purge fixture" } } } });
-    const poster = await connect(await mintCreds(auth, newIdentity(), "agent", { principal: { owner, actor: "poster" }, lifecycleUid: mintLifecycleUid(), allowPublish: [channel] }));
-    try { await poster.request(chatSubject(space, owner, "poster", channel), enc("{}"), { timeout: 3000 }); }
+      file: { channels: { [name]: { description: "Static purge fixture" } } } });
+    const poster = await connect(await mintCreds(auth, newIdentity(), "agent", { principal: { owner, actor: "poster" }, lifecycleUid: mintLifecycleUid(), allowPublish: [name] }));
+    try { await poster.request(chatSubject(space, owner, "poster", name), enc("{}"), { timeout: 3000 }); }
     finally { await poster.close(); }
   };
-  const state = async () => {
+  const state = async (name = channel) => {
     const names = await jsm.streams.names().next();
     const store = names.includes(labelStream) ? (await jsm.streams.info(labelStream)).state : undefined;
     const registry = await readChannelRegistry({ servers: server, space, creds: await mintCreds(auth, newIdentity(), "operator") });
-    return { retained: (await jsm.streams.info(chatStream(space))).state.messages, saved: registry.channels?.[channel] !== undefined,
+    return { retained: (await jsm.streams.info(chatStream(space))).state.messages, saved: registry.channels?.[name] !== undefined,
       store: store && { messages: store.messages, lastSeq: store.last_seq } };
   };
-  const purge = async (creds: string) => {
+  const purge = async (creds: string, target = { channel, server, space }) => {
     const file = join(temp, `purger-${Math.random().toString(36).slice(2)}.creds`);
     writeFileSync(file, creds, { mode: 0o600 });
-    return run(process.execPath, [bin, "channel", "remove", channel, "--purge", "--yes", "--plain", "--creds", file, "--server", server, "--space", space],
+    return run(process.execPath, [bin, "channel", "remove", target.channel, "--purge", "--yes", "--plain", "--creds", file, "--server", target.server, "--space", target.space],
       { cwd: project, env, timeout: 60_000 }).then(r => ({ code: 0, out: r.stdout + r.stderr }), (error: { code?: number; stdout?: string; stderr?: string }) => {
       if (typeof error.code !== "number") throw error;
       return { code: error.code, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
@@ -85,14 +87,53 @@ try {
   const cannotCheck = "This credential cannot check the display label store. Mint a new channel-purger credential. Nothing was removed.";
   const storeExists = "This space has a display label store, so a credentials file alone cannot purge this channel. Delete the channel signed in, or on a space with no Auth service run the purge with the space's signing material. Nothing was removed.";
 
+  const fixture = await startEnabledPluginSpace();
+  try {
+    const { hiddenChannel: thread, servers, space: isolated } = fixture;
+    const agent = await fixture.mintAgent({ read: [thread], post: [thread] });
+    const ep = fixture.endpoint({ creds: agent.creds, lifecycleUid: agent.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, card: { name: "poster", kind: "agent" } });
+    await ep.start();
+    const post = await ep.multicast("keep this thread", { channel: thread });
+    const observer = await fixture.mintObserver();
+    const saved = async () => (await readChannelRegistry({ servers, space: isolated, creds: observer })).channels?.[thread];
+    const before = await saved();
+    assert.ok(before, "the isolated thread has a stale ordinary registry entry");
+    const result = await purge(await fixture.mintChannelPurger(), { channel: thread, server: servers, space: isolated });
+    const after = await saved();
+    const rows = await ep.channelHistoryPage(thread);
+    suite.check("the chat purger refuses an isolated plugin thread before removing anything",
+      result.code === 2 && result.out.includes("UNSUPPORTED"), result);
+    suite.check("the inactive chat entry and the retained plugin post both survive the refusal",
+      JSON.stringify(after) === JSON.stringify(before) && rows.items.length === 1 && rows.items[0].id === post.id,
+      { saved: !!after, retained: rows.items.length });
+  } finally { await fixture.close(); }
+
+  const legacy = { channel: fixture.hiddenChannel, server, space };
+  await seed(legacy.channel);
+  const registry = await openChannelRegistry(inspector, space);
+  await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: "unknown" }));
+  const unknown = await purge(await purger(auth, true), legacy);
+  const untouched = await state(legacy.channel);
+  suite.check("an unreadable routing projection refuses before changing legacy history or metadata",
+    unknown.code === 2 && unknown.out.includes("TARGET_UNAVAILABLE") && untouched.retained === 1 && untouched.saved, { unknown, untouched });
+  await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 2 }));
+  const confirmed = await purge(await purger(auth, true), legacy);
+  const gone = await state(legacy.channel);
+  suite.check("a confirmed legacy route still allows chat cleanup under the reserved root",
+    confirmed.code === 0 && !gone.saved && gone.retained === 0, { confirmed, gone });
+
   await seed();
   const old = await purge(await purger(auth, false));
   const afterOld = await state();
   suite.check("a file minted before the label stream row is refused by name before anything is removed", old.code === 2 && old.out.includes(cannotCheck) &&
     afterOld.retained === 1 && afterOld.saved && afterOld.store === undefined, { old, afterOld });
 
+  // An ordinary channel needs no routing read.
+  await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: "unknown" }));
   const plain = await purge(await purger(auth, true));
   const afterPlain = await state();
+  await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 3 }));
   suite.check("a space with no display label store purges as before and says there were no labels to clear", plain.code === 0 &&
     /History:\s+1 retained messages purged/.test(plain.out) && /Metadata:\s+removed/.test(plain.out) &&
     plain.out.includes("Display labels: none to clear.") && !plain.out.includes("no display label store") &&
