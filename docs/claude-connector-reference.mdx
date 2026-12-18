@@ -361,6 +361,11 @@ original proposal and an exact restatement of the approved selection also work. 
 empty selection is refused. A different name, selection or signed-in space needs its own approval.
 The saved grant stays in force while the person decides. A name that is still in use is refused.
 If the resume exchange is temporarily unavailable, retry the same request when it returns.
+If this computer's registration for the space changes address, the conversation keeps resuming at
+the address it was approved under, with a sign-in the provider accepts there. It stops when that
+address stops serving, and a new conversation then asks for its own approval at the new address.
+While the registration differs, a changed name or selection, and an approval made without a resume
+proof, also need a new conversation.
 A saved approval does not block a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
 the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.

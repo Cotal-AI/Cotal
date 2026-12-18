@@ -8,7 +8,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -52,12 +52,16 @@ export interface FixtureRequest {
 
 export interface ApprovalAuthority {
   readonly base: string;
+  /** A second loopback address of the same authority, serving the same documents and requests. A
+   *  registration that moves to it reaches this authority at an address its approvals never saw. */
+  readonly altBase: string;
   /** Trust it in a child process with `NODE_EXTRA_CA_CERTS`. */
   readonly caFile: string;
   readonly requests: ReadonlyMap<string, FixtureRequest>;
   /** Every request the authority received, in order, as `METHOD /path`. Paths only: no header or body. */
   readonly seen: string[];
-  readonly counts: { posts: number; issues: number; deletes: number; foreignDeletes: number; resumeProbes: number; retirementAttempts: number };
+  /** `alternate` counts the requests that arrived at {@link ApprovalAuthority.altBase}. */
+  readonly counts: { posts: number; issues: number; deletes: number; foreignDeletes: number; resumeProbes: number; retirementAttempts: number; alternate: number };
   readonly childRenewals: { issued: number; refused?: string };
   readonly resumeObservation: { onReply?: (status: number) => void };
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
@@ -99,12 +103,13 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
   const requests = new Map<string, FixtureRequest>();
   const refusedNames = new Map<string, { space: string; digest: string }>();
   const seen: string[] = [];
-  const counts = { posts: 0, issues: 0, deletes: 0, foreignDeletes: 0, resumeProbes: 0, retirementAttempts: 0 };
+  const counts = { posts: 0, issues: 0, deletes: 0, foreignDeletes: 0, resumeProbes: 0, retirementAttempts: 0, alternate: 0 };
   const childRenewals: ApprovalAuthority["childRenewals"] = { issued: 0 };
   const resumeObservation: ApprovalAuthority["resumeObservation"] = {};
   const retirement = { driverRan: true, slow: 0, served: 0 };
   const availability: ApprovalAuthority["availability"] = { resume: true, retirement: true, humanSession: true };
   let base = "";
+  let alternatePort = 0;
   const eventPolicy = (space: string) => ({ events: "required", ...(availability.withheldSpace === space ? { eventPayloads: "withheld" } : {}) });
 
   const heldName = (mesh: Mesh, space: string, label: string, requestId: string): boolean => [...requests.values()].some((row) =>
@@ -161,11 +166,12 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
     }
   };
 
-  const server = createServer({ key: readFileSync(key), cert: readFileSync(caFile) }, (req, res) => {
+  const handle = (req: IncomingMessage, res: ServerResponse) => {
     const send = (status: number, value: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
     void (async () => {
       const url = new URL(req.url!, base);
       seen.push(`${req.method} ${url.pathname}`);
+      if (req.socket.localPort === alternatePort) counts.alternate++;
       const discovery = /^\/s\/([^/]+)\/\.well-known\/cotal-mesh$/.exec(url.pathname);
       if (req.method === "GET" && discovery && meshes.has(discovery[1]!)) {
         const bundle = meshes.get(discovery[1]!)!.bundle;
@@ -250,12 +256,17 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
       }
       send(404, {});
     })().catch((error) => { console.error("fixture authority failed:", error); if (!res.headersSent) send(500, { error: "fixture failure" }); });
-  });
+  };
+  const credentials = { key: readFileSync(key), cert: readFileSync(caFile) };
+  const server = createServer(credentials, handle);
+  const alternate = createServer(credentials, handle);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  await new Promise<void>((resolve) => alternate.listen(0, "127.0.0.1", resolve));
+  alternatePort = (alternate.address() as AddressInfo).port;
 
   return {
-    base, caFile, requests, seen, counts, childRenewals, resumeObservation, retirement, availability,
+    base, altBase: `https://127.0.0.1:${alternatePort}`, caFile, requests, seen, counts, childRenewals, resumeObservation, retirement, availability,
     addMesh(m) {
       const userAuth = { ...m.userAuth, endpoints: { url: `${base}/s/${m.space}` } };
       meshes.set(m.space, { owner: m.owner, exchange: m.exchange, local: m.local, bundle: {
@@ -274,6 +285,6 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
       else Object.assign(row, { state: "approved", approved: decision.approve, decidedAt: new Date().toISOString() });
     },
     pending: (label) => [...requests.values()].filter((r) => r.state === "pending" && (label === undefined || r.label === label)),
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: async () => { await Promise.all([server, alternate].map((s) => new Promise<void>((resolve) => s.close(() => resolve())))); },
   };
 }

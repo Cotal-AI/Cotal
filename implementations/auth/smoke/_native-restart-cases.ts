@@ -370,7 +370,9 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     } else {
       const expectedChannels = test.approvedLess ? "none" : "#team.> (read-post)";
       const expectedCapabilities = test.approvedLess ? "run" : "run, spawn";
-      if (test.fork || test.expired || (test.unavailable && test.unavailable !== "exchange")) assert(!previous.text.includes("Saved approval:"), previous.text);
+      // A registration whose pins moved still describes its saved approval: that approval resumes
+      // at the registration it was approved under.
+      if (test.fork || test.expired || (test.unavailable && !["exchange", "pins"].includes(test.unavailable))) assert(!previous.text.includes("Saved approval:"), previous.text);
       else {
         for (const expected of [`name "${name}", space "${space}"`, `Channels: ${expectedChannels}.`,
           `Role: ${test.approvedLess ? "none" : "default"}.`, `Capabilities: ${expectedCapabilities}.`]) assert(previous.text.includes(expected), previous.text);
