@@ -434,7 +434,16 @@ export class OwnerSession {
   }
 
   private reconcileSent(rows: SentOutput["items"]): void {
-    const ended = this.tracker.reconcile(rows);
+    const pin = this.sentSource?.pin;
+    const matching = rows.filter(row => {
+      const held = this.tracker.get(row.id);
+      if (held?.kind !== row.kind) return false;
+      if (row.kind !== "steer") return true;
+      const steer = held.steer;
+      return pin && steer?.pin?.uid === pin.uid && steer.pin.runtimeId === pin.runtimeId &&
+        row.key === steer.key && row.run?.threadId === steer.run.threadId && row.run.runId === steer.run.runId;
+    });
+    const ended = this.tracker.reconcile(matching);
     if (ended.length !== 0) this.changed();
     for (const id of ended) void this.readReason(id);
   }
@@ -960,10 +969,7 @@ export class OwnerSession {
     // Reconcile before notifying listeners, without asking the agent to steer again.
     if (item.state.kind === "taken" && item.steer?.key === steer.key) {
       const row = this.currentSentRow(id, pin, generation);
-      if (row?.kind === "steer" && row.key === steer.key &&
-          row.run?.threadId === steer.run.threadId && row.run.runId === steer.run.runId) {
-        this.reconcileSent([row]);
-      }
+      if (row) this.reconcileSent([row]);
     }
     this.changed();
     return this.tracker.get(id) ?? item;

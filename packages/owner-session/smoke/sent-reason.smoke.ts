@@ -104,7 +104,7 @@ const list = (seq: number, row?: Any) => ({
 const refusedRow = { status: "refused", code: "failed-precondition" };
 const unknownRow = { status: "unknown" };
 const startedRow = { status: "started" };
-const steerRow = (id: string) => ({ id, kind: "steer", preview: WORDS, key: "steer-key-0123456789" });
+const steerRow = (seat: FakeSeat) => ({ id: STEER_ID, kind: "steer", preview: WORDS, run: RUN, key: seat.calls.find(c => c.command === "steer")!.args.key });
 const commandRow = (id: string) => ({ id, kind: "command", target: "command", name: "review" });
 const detailOf = (state: Any, id = Q) => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 2, id, state, text: WORDS });
 
@@ -347,7 +347,7 @@ for (const [label, wrong] of [
 {
   const SEATS = "the harness did not take these words into the turn";
   const r = await rig({ kind: "steer", detail: () => detailOf({ kind: "refused", code: "failed-precondition", message: SEATS }, STEER_ID) });
-  await listEnds(r, 2, { ...refusedRow, ...steerRow(STEER_ID) });
+  await listEnds(r, 2, { ...refusedRow, ...steerRow(r.seat) });
   check("steer: the item ends refused, failed-precondition", r.id === STEER_ID && kindCode(stateOf(r.item())) === "refused/failed-precondition", r.item());
   check("steer: exactly one sent-item read, for the steer's id", r.seat.count("sent-item") === 1 && r.seat.calls.find((c) => c.command === "sent-item")?.args.id === STEER_ID,
     r.seat.calls.filter((c) => c.command === "sent-item"));
@@ -357,7 +357,7 @@ for (const [label, wrong] of [
 }
 {
   const r = await rig({ kind: "steer", detail: () => detailOf({ kind: "started" }, STEER_ID) });
-  await listEnds(r, 2, { ...startedRow, ...steerRow(STEER_ID) });
+  await listEnds(r, 2, { ...startedRow, ...steerRow(r.seat) });
   check("steer: an item the list ends started is not read and has no detail", r.seat.count("sent-item") === 0 && stateOf(r.item())?.kind === "started" && detailState(r.item()) === undefined,
     { reads: r.seat.count("sent-item"), item: r.item() });
   r.s.close();
@@ -433,6 +433,23 @@ for (const kind of ["turn", "command"] as const) {
   }
 }
 
+// A later list must name the same steer before it can settle the receipt or fetch a reason.
+for (const test of ["key", "thread", "run", "kind", "lifecycle", "runtime"]) {
+  const r = await rig({ kind: "steer", detail: () => detailOf(PRECISE, STEER_ID) });
+  const row = steerRow(r.seat);
+  const run = { threadId: test === "thread" ? "other" : RUN.threadId, runId: test === "run" ? "other" : RUN.runId };
+  const other = test === "kind" ? { id: STEER_ID, kind: "turn", preview: WORDS }
+    : { ...row, key: test === "key" ? "k".repeat(20) : row.key, run };
+  const runtime = { id: test === "runtime" ? "rt2" : "rt1", startedAt: 1 };
+  r.seat.answers.set("sent", () => ({ ...list(2, { ...other, ...refusedRow }), runtime }));
+  r.seat.setPresence({ ...at(2), runtime, lifecycleUid: test === "lifecycle" ? "v".repeat(26) : UID });
+  await settle();
+  check(`${test}: the conflicting row arrived`, r.s.state().readBack.some(x => x.kept && x.item.id === STEER_ID && x.item.status === "refused"));
+  check(`${test}: the original steer stays taken without a reason read or resend`, stateOf(r.item())?.kind === "taken" &&
+    r.seat.count("sent-item") === 0 && r.seat.count("command-state") === 0 && r.seat.count("steer") === 1, r.item());
+  r.s.close();
+}
+
 // The list can settle a steer before the call reports that it was pending.
 for (const test of ["started", "refused", "unknown", "key", "thread", "run", "process", "credential", "stale", "evicted"] as const) {
   const seat = new FakeSeat();
@@ -448,7 +465,7 @@ for (const test of ["started", "refused", "unknown", "key", "thread", "run", "pr
   const key = seat.calls.find((c) => c.command === "steer")!.args.key;
   const run = { threadId: test === "thread" ? "other" : RUN.threadId, runId: test === "run" ? "other" : RUN.runId };
   const state = test === "started" ? startedRow : test === "unknown" ? { ...unknownRow, code: "internal" } : refusedRow;
-  seat.answers.set("sent", () => list(2, { ...steerRow(STEER_ID), key: test === "key" ? "k".repeat(20) : key, run, ...state }));
+  seat.answers.set("sent", () => list(2, { ...steerRow(seat), key: test === "key" ? "k".repeat(20) : key, run, ...state }));
   seat.presenceNow = test === "process" ? { ...at(2), lifecycleUid: "v".repeat(26) } : at(2);
   await s.refreshSent();
   check(`${test}: a valid steer row arrived before the reply`, s.state().readBack.some((r) => r.kept && r.item.id === STEER_ID), s.state().readBack);
