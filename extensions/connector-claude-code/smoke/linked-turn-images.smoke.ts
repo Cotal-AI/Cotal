@@ -33,7 +33,7 @@ import { TURN_IMAGES_ENV } from "../src/turn-images.js";
 
 const { check, finish } = createSuite();
 const scratch = mkdtempSync(join(tmpdir(), "linked-turn-images-"));
-const BOUNDS = { runMs: 400, interruptMs: 400 };
+const BOUNDS = { runMs: 400, interruptMs: 400, compactMs: 400 };
 const ANSWER_ID = "a".repeat(26);
 
 const cfg: AgentConfig = {

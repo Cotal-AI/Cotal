@@ -43,7 +43,7 @@ import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 95;
+const EXPECTED_CELLS = 97;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -52,7 +52,7 @@ const { check, finish, passed, failed } = createSuite();
 const children = new Set<ChildProcess>();
 const warnings: string[] = [];
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const BOUNDS = { runMs: 400, interruptMs: 400 };
+const BOUNDS = { runMs: 400, interruptMs: 400, compactMs: 1_200 };
 /** The id the mod's suite stand-in says Claude Code stored a steer's row under. */
 const STORED = "0f9a3c2e-5b7d-4e1a-9c3b-2d4e6f8a1b3c";
 
@@ -248,6 +248,19 @@ async function running(): Promise<void> {
     panel.state?.kind === "unknown" && /did not start \/panel within 0\.4 s\. A panel or dialog open at the seat holds it/.test(panel.state.message), panel.state);
   const warned = warnings.length;
   check("...and its late answer is still accepted", held !== undefined && (await answer(held, { op: "run", outcome: "started" })) === 0 && warnings.length === warned, warnings);
+  // The mod answers /compact once Claude Code says how the compaction ended, which takes longer than a start.
+  const compacting = settled(dispatcher.dispatch({ target: "command", name: "compact", args: "" }));
+  const compactAsked = (await reader!.next())!;
+  await wait(BOUNDS.runMs + 200);
+  await answer(compactAsked, { op: "run", outcome: "started", output: "Compacted the conversation." });
+  const compacted = await compacting;
+  check("/compact has longer than a command's start, and hands on how the compaction ended",
+    compacted.ok && JSON.stringify(compacted.value) === '{"output":"Compacted the conversation."}', compacted);
+  let waiting: Request | undefined;
+  const unanswered = await run("compact", "", async (r) => { waiting = r; });
+  check("a /compact with no answer in its own bound reads unknown, naming that bound",
+    unanswered.state?.kind === "unknown" && /did not say how \/compact ended within 1\.2 s\. .* a long compaction may still run/.test(unanswered.state.message), unanswered.state);
+  if (waiting) await answer(waiting, { op: "run", outcome: "started" });
 }
 
 /** Queue one turn and take it, with `mod` answering the prompt request the reader printed. */
