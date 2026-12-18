@@ -57,11 +57,6 @@ const until = async (condition: () => boolean | Promise<boolean>, attempts = 120
   return false;
 };
 
-const routingMode = (ep: CotalEndpoint) =>
-  (ep as unknown as { connection: { channelRoutingMode(): "legacy" | "isolated" | undefined } }).connection.channelRoutingMode();
-const frontierOf = (ep: CotalEndpoint, channel: string) =>
-  (ep as unknown as { history: { channelFrontier(channel: string): Promise<number> } }).history.channelFrontier(channel);
-
 function messageData(msg: CotalMessage, key: string): unknown {
   for (const p of msg.parts) {
     if (p.kind === "data" && typeof p.data === "object" && p.data !== null && Object.hasOwn(p.data, key))
@@ -129,7 +124,7 @@ async function checkEnabledPluginNativeRecovery() {
     const recovered = await until(() => states.includes(true) && received.some(({ id }) => id === missed.id));
     const after = recovered ? await writer.multicast("live after native reconnect", { channel }) : undefined;
     check("enabled native reconnect recovers the missed EXT post once without rebinding or repeating the live receipt",
-      missedOnWire && recovered && wires.length === 1 && !wire.isClosed() && routingMode(reader) === "isolated" &&
+      missedOnWire && recovered && wires.length === 1 && !wire.isClosed() && reader.channelRoutingMode() === "isolated" &&
       !!after && await until(() => received.some(({ id }) => id === after.id)) &&
       received.filter(({ id }) => id === before.id).length === 1 && received.filter(({ id }) => id === missed.id).length === 1 &&
       received.some(({ id, historical, durable }) => id === missed.id && !historical && !durable), { received, states, wires: wires.length });
@@ -218,7 +213,7 @@ async function checkEnabledPluginRecovery() {
     check("the replacement receives new posts through its live tail after replay", await waitFor(() =>
       replayed.some(({ id, historical, durable }) => id === liveAgain.id && !historical && !durable)));
 
-    const oldFrontier = await frontierOf(replacement, channel);
+    const oldFrontier = await replacement.channelFrontier(channel);
     await fixture.recreatePluginHistoryAtNextEpoch();
     hold = new Promise<void>((resolve) => { releaseBind = resolve; });
     atBind = false;
@@ -232,7 +227,7 @@ async function checkEnabledPluginRecovery() {
       releaseBind();
       await epochRebind;
     }
-    const nextFrontier = await frontierOf(replacement, channel);
+    const nextFrontier = await replacement.channelFrontier(channel);
     check("an epoch change replays the new stream without comparing its sequence to the previous frontier",
       nextFrontier === 1 && oldFrontier > nextFrontier && replayed.filter(({ id, historical }) => id === onNewRail.id && historical).length === 1,
       { oldFrontier, nextFrontier, replayed });
@@ -316,7 +311,13 @@ async function checkEnabledPluginDelivery() {
       await until(() => live.some(({ id }) => id === post.id) && tapped.some(({ id }) => id === post.id)));
     check("the scoped reader reads the retained post from its named filtered consumer",
       (await read.channelHistory(channel, { limit: 10 })).some(({ id }) => id === post.id));
-    const frontier = await frontierOf(read, channel);
+    const frontier = await read.channelFrontier(channel);
+    check("a CHAT wildcard cannot read the frontier of an existing plugin channel",
+      chatRead.channelRoutingMode() === "isolated" &&
+      await chatRead.channelFrontier(channel).then(() => false, (err) => /permission/i.test(err.message)));
+    check("an endpoint without opt-in cannot select the plugin route with a local channel list",
+      observer.channelRoutingMode() === undefined &&
+      await observer.channelFrontier(channel).then(() => false, (err) => err.message === "channel routing is not ready"));
     const state = async (name: string) => (await jsm.streams.info(name)).state;
     check("the plugin post advances only its own stream and yields no ordinary channel copies",
       frontier > 0 && (await state(pluginChannelStream(space))).last_seq === frontier &&
@@ -331,7 +332,7 @@ async function checkEnabledPluginDelivery() {
       const data = messageData(msg, MENTION_NOTICE_KEY) as { channel?: string; message?: string; names?: string[] } | undefined;
       return msg.to === writer.principal && data?.message === blocked.id && data.channel === channel && data.names?.join() === "chat-only";
     }));
-    const blockedSeq = await frontierOf(read, channel);
+    const blockedSeq = await read.channelFrontier(channel);
     check("a CHAT > mention notifies the sender and writes no pointer for the target", unreadable &&
       await until(async () => (await deliveryJsm.consumers.info(pluginChannelStream(space), PLUGIN_FANOUT_DURABLE)).ack_floor.stream_seq >= blockedSeq) &&
       (await state(dmStream(space))).last_seq === dmBefore + 1 &&
@@ -372,7 +373,7 @@ async function checkEnabledPluginDelivery() {
     await daemon.stop();
     await fixture.removePluginHistory();
     check("a removed plugin stream is broker-confirmed absence, not an empty page or a CHAT fallback",
-      routingMode(read) === "isolated" &&
+      read.channelRoutingMode() === "isolated" &&
       await read.channelHistory(channel, { limit: 10 }).then(() => false, isStreamNotFound) &&
       (await state(chatStream(space))).last_seq === chatSeq);
   } finally {
@@ -410,7 +411,7 @@ async function checkStalePluginOnChat(fixture: Awaited<ReturnType<typeof startEn
     };
     const stale = await publish(channel, ["legacy-chat-reader"]);
     const control = await publish(chatChannel, []);
-    check("the enabled CHAT subscription drops a stale ext post that really reached its wire", routingMode(legacyRead) === "isolated" &&
+    check("the enabled CHAT subscription drops a stale ext post that really reached its wire", legacyRead.channelRoutingMode() === "isolated" &&
       await until(() => tapped.includes(stale.msg.id) && seen.includes(control.msg.id)) && !seen.includes(stale.msg.id), { seen, tapped });
     const acked = await until(async () => (await deliveryJsm.consumers.info(stream, FANOUT_DURABLE)).ack_floor.stream_seq >= control.ack.seq);
     const after = await Promise.all(tracked.map(seq));
@@ -426,7 +427,7 @@ async function checkStalePluginOnChat(fixture: Awaited<ReturnType<typeof startEn
     await historyRead.start();
     const chatRows = await historyRead.multiChannelHistory([chatChannel]).then((rows) => rows, (error: Error) => error.message);
     check("multiChannelHistory naming only chat channels in an enabled space still returns their rows",
-      typeof chatRows !== "string" && routingMode(historyRead) === "isolated" &&
+      typeof chatRows !== "string" && historyRead.channelRoutingMode() === "isolated" &&
       chatRows.some((row) => row.channel === chatChannel && row.msg.id === control.msg.id) && chatRows.every((row) => row.channel === chatChannel), chatRows);
     const retained = Object.keys((await jsm.streams.info(stream, { subjects_filter: ">" })).state.subjects ?? {})
       .some((subject) => subject === chatSubject(space, poster.owner, poster.actor, channel));
@@ -446,7 +447,7 @@ async function checkStalePluginOnChat(fixture: Awaited<ReturnType<typeof startEn
   }
 }
 
-async function checkPluginProjection(space: string, provisioner: string, creds: string, lifecycleUid: string, viewerCreds: string): Promise<void> {
+async function checkPluginProjection(space: string, provisioner: string, creds: string, lifecycleUid: string, viewerCreds: string, probeCreds: string): Promise<void> {
   const writer = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
   const key = PLUGIN_CHANNEL_PROJECTION_KEY;
   const kv = await openChannelRegistry(writer, space);
@@ -461,8 +462,10 @@ async function checkPluginProjection(space: string, provisioner: string, creds: 
     onConnection: (nc) => { opened.push(nc); },
   });
   const state = (ep as unknown as { conn: ConnectionState }).conn;
+  let viewerWire: NatsConnection | undefined;
   const viewer = new CotalEndpoint({ space, servers: SERVERS, creds: viewerCreds, card: { name: "projection-viewer", kind: "endpoint" },
-    consume: false, watchPresence: true, registerPresence: false });
+    readChannelRoutingProjection: true, consume: false, watchPresence: true, registerPresence: false,
+    onConnection: (nc) => { viewerWire = nc; } });
   viewer.on("error", (error) => { if (error instanceof Error) warnings.push(error.message); });
   ep.on("transport", (event) => {
     if (event.connected) ready.push({ wire: state.nc, epoch: state.pluginChannelEpoch, enabled: state.pluginChannelsEnabled });
@@ -475,21 +478,54 @@ async function checkPluginProjection(space: string, provisioner: string, creds: 
   };
   const put = (enabled: boolean, epoch: number) => kv.put(key, JSON.stringify({ enabled, epoch }));
   try {
+    check("public routing mode is undefined before the initial bind", ep.channelRoutingMode() === undefined);
     await ep.start();
     await viewer.start();
+    check("scoped endpoint-kind observer reads legacy mode without plugin access", viewer.channelRoutingMode() === "legacy");
+    const probe = new CotalEndpoint({ space, servers: SERVERS, creds: probeCreds, card: { name: "projection-ungranted", kind: "endpoint" },
+      readChannelRoutingProjection: true, consume: false, watchPresence: false, registerPresence: false });
+    try {
+      await probe.start();
+      check("endpoint without a projection grant binds without claiming legacy or isolated mode", probe.channelRoutingMode() === undefined);
+      check("a reserved channel has no chat frontier while routing is unknown",
+        await probe.channelFrontier(legacyChannel).then(() => false, (err) => err.message === "channel routing is not ready"));
+    } finally { await probe.stop(); }
     check("off mode preserves the cached replay override on the legacy channel", await until(() => !viewer.channelReplay(legacyChannel)) &&
       viewer.channelReplayWindow(legacyChannel) === "1h");
     check("credentialed non-consuming agent binds absent projection as CHAT before ready", ready.length === 1 &&
-      ready[0].epoch === 0 && !ready[0].enabled && routingMode(ep) === "legacy");
+      ready[0].epoch === 0 && !ready[0].enabled && ep.channelRoutingMode() === "legacy");
     const first = opened[0];
     await first.reconnect();
     check("same projection preserves the native connection and re-announces readiness", await until(() => ready.length === 2) &&
       ready[1].wire === first && ready[1].epoch === 0);
 
-    await put(true, 1);
-    await first.reconnect();
-    check("native reconnect with new epoch never announces ready on reused subscriptions", await until(() => ready.length >= 3) &&
-      ready.length === 3 && ready[2].wire !== first && first.isClosed() && ready[2].epoch === 1 && ready[2].enabled && routingMode(ep) === "isolated");
+    // Delay a real CHAT reply until the replacement connection has admitted EXT.
+    const original = first.request.bind(first);
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    let chatReads = 0;
+    first.request = async (...args: Parameters<NatsConnection["request"]>) => {
+      const reply = await original(...args);
+      if (args[0] === `$JS.API.STREAM.INFO.${chatStream(space)}`) {
+        chatReads++;
+        await paused;
+      }
+      return reply;
+    };
+    const pending = ep.channelFrontier(legacyChannel).then(() => false,
+      (err) => err.message === "channel routing changed during frontier read");
+    try {
+      if (!(await until(() => chatReads === 1))) throw new Error("fixture did not hold a CHAT frontier");
+      await put(true, 1);
+      const viewerBefore = viewerWire!;
+      await viewerBefore.reconnect();
+      check("endpoint-kind observer admits isolated mode only on its replacement wire", await until(() => viewer.channelRoutingMode() === "isolated") &&
+        viewerWire !== viewerBefore && viewerBefore.isClosed());
+      await first.reconnect();
+      check("native reconnect with new epoch never announces ready on reused subscriptions", await until(() => ready.length >= 3) &&
+        ready.length === 3 && ready[2].wire !== first && first.isClosed() && ready[2].epoch === 1 && ready[2].enabled && ep.channelRoutingMode() === "isolated");
+    } finally { resume(); }
+    check("a route change refuses the pending frontier instead of reusing a CHAT position", await pending && chatReads === 1);
     const old = ready[2]?.wire;
     if (!old) throw new Error("fixture did not establish a rebuilt transport");
     await kv.put(key, "{");
@@ -522,12 +558,13 @@ async function checkPluginProjection(space: string, provisioner: string, creds: 
     try {
       await stale.reconnect();
       if (!(await until(() => readHeld))) throw new Error("fixture did not hold the native projection reply");
+      check("public routing mode is undefined while native projection admission is pending", ep.channelRoutingMode() === undefined);
       await put(false, 3);
       await ep.reconnect();
     } finally { release(); }
     await wait(50);
     check("a delayed projection reply cannot overwrite or announce readiness for a replacement transport", ready.length === 5 &&
-      ready[4].wire !== stale && ready[4].epoch === 3 && !ready[4].enabled && state.pluginChannelEpoch === 3 && routingMode(ep) === "legacy");
+      ready[4].wire !== stale && ready[4].epoch === 3 && !ready[4].enabled && state.pluginChannelEpoch === 3 && ep.channelRoutingMode() === "legacy");
     await kv.delete(key);
     let bootReady = false;
     const refused = new CotalEndpoint({ space, servers: SERVERS, creds, lifecycleUid, card: { name: "projection-refused", kind: "agent" },
@@ -659,7 +696,7 @@ async function checkOffOnlyDeliveryCredential() {
     const refused = await writer.multicast("plugin post refused by the off-only credential", { channel })
       .then(() => false, (error: Error) => /permission|acl/i.test(error.message));
     check("an off-only credential is refused publishing to EXT after the daemon binds",
-      routingMode(writer) === "isolated" && refused);
+      writer.channelRoutingMode() === "isolated" && refused);
     // Let more than one attempt pass so a repeated permission refusal would show up.
     await until(() => attempts.length >= 3);
     check("the refused EXT bind logs one warning naming the space and broker refusal", warnings.length === 1 &&
@@ -739,7 +776,7 @@ async function checkLateDeliveryAuthority() {
     if (!(await until(() => daemon.getRoster().some(({ card }) => card.name === "late-authority-target"))))
       throw new Error("late authority fixture never saw its mention target");
     const post = await writer.multicast("mention retained before authority is readable", { channel, mentions: ["late-authority-target"] });
-    const seq = await frontierOf(reader, channel);
+    const seq = await reader.channelFrontier(channel);
     await wait(10_000);
     const unavailable = state.pluginChannelEpoch === undefined && pointers.length === 0;
     await fixture.writeAuthority({ version: 1, enabled: true, epoch: 1 });
@@ -1256,7 +1293,7 @@ try {
 
   await checkOpenBrokerShutdown(dir, space);
   await checkPluginProjection(space, mgrCreds, aCreds, uidA,
-    await mintCreds(auth, newIdentity(), "observer"));
+    await mintCreds(auth, newIdentity(), "observer"), await mintCreds(auth, newIdentity(), "probe"));
   await checkKnownOffDeliveryAuthority(space, auth, mgr, daemon);
   await checkEnabledPluginDelivery();
   await checkEnabledPluginRecovery();

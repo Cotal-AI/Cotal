@@ -833,8 +833,10 @@ path of at least one token. Its posts are published on the `ext` subject (§3) a
 **Routing key.** An authenticated client chooses its route from the value at the key
 `=plugin-channel-space` in the channel registry bucket `cotal_channels_<space>`, which it reads from
 the stream leader on each connection. A client that is not authenticated, or that is DM-only, does
-not read it, and neither does a client whose card kind is `endpoint`. Such a client routes every
-channel on CHAT. The value is a JSON object with two fields and no others:
+not read it and routes every channel on CHAT. An authenticated client whose card kind is `endpoint`
+also uses CHAT by default. It MAY opt in to reading the routing key. If the broker denies this
+optional read, the client can bind without a known route. It MUST NOT report a CHAT position for
+a reserved channel while the route is unknown. The value is a JSON object with two fields and no others:
 `enabled` (boolean) and `epoch` (a non-negative safe integer). A key that is absent means the legacy
 route: every channel, including one named `ext`, is on CHAT. A deletion marker, a value that is not
 JSON, or a value with other fields is invalid, and a reader refuses it. `enabled: true` selects the
