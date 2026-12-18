@@ -106,8 +106,15 @@ concurrency:
   group: desktop-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # The release tag runs both browser suites. Skip them on the generated version PR,
+  # where each refresh cancels the previous head's screenshots and feedback checks.
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+            github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) &&
+          !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference &&
+          !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager &&
+          (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again) }}
     runs-on: ubuntu-24.04
     # The render suite grows with every case. At 1,018 cases it took 35 to 41 minutes on a hosted runner,
     # and the two steps after it take about 5 more. At 45 the job was cancelled in the Rule 0 step with
@@ -140,6 +147,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   control-feedback:
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+            github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
