@@ -28,9 +28,9 @@ import {
   DEV_OWNER,
   dmStream,
   dmDurable,
-  chatStream,
+  channelRoute,
   chatHistDurable,
-  chatSubject,
+  PLUGIN_CHANNEL_ROOT,
   importNativeSubjectPermissions,
   issuedPermitsPattern,
   issuedPermitsSubject,
@@ -97,8 +97,8 @@ function credentialInboxRemedy(space: string, channel: string): string {
 
 /** Diagnose the lifecycle-keyed grants of a static agent credential. The broker still
  * authenticates it first and enforces admission, provisioning and the current ACL. */
-function checkCredentialJoin(creds: string, space: string, uid: string, channel: string): void {
-  const pub = credsClaims(creds).nats?.pub;
+function checkCredentialJoin(creds: string, space: string, uid: string, channel: string, mode: "legacy" | "isolated"): void {
+  const { pub, sub } = credsClaims(creds).nats ?? {};
   const actor = idFromCreds(creds);
   const inboxPrefix = `$JS.API.CONSUMER.INFO.${dmStream(space)}.dm_${DEV_OWNER}-${actor}-`;
   // Other profiles do not carry an agent's lifecycle-keyed inbox. Leave their refusal
@@ -110,7 +110,19 @@ function checkCredentialJoin(creds: string, space: string, uid: string, channel:
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant inbox access for lifecycle ${uid} in ${space}`, {
       remedy: "pass --lifecycle-uid with the lifecycle UID that `cotal auth mint <name> --provision` reported for this credential; a different UID cannot bind its inbox",
     });
-  const history = `$JS.API.CONSUMER.CREATE.${chatStream(space)}.${chatHistDurable(DEV_OWNER, actor, uid)}.${chatSubject(space, "*", "*", channel)}`;
+  const { stream, subject, rail } = channelRoute(space, "*", "*", channel, mode);
+  const history = `$JS.API.CONSUMER.CREATE.${stream}.${chatHistDurable(DEV_OWNER, actor, uid)}.${subject}`;
+  if (rail.kind === PLUGIN_CHANNEL_ROOT) {
+    // Queue-qualified service subscriptions cannot authorize a plain channel subscription.
+    const allow = sub?.allow?.filter(row => !/\s/.test(row)) ?? [];
+    const live = allow.length > 0 && issuedPermitsPattern(
+      importNativeSubjectPermissions({ sub: { allow, deny: sub?.deny ?? [] } }).subscribe, subject);
+    if (!live || !issuedPermitsPattern(permission, history))
+      throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant live and history access to #${channel} in ${space}`, {
+        remedy: `ask the space's owner for a provisioned credential with read access to #${channel} and its paired lifecycle UID`,
+      });
+    return;
+  }
   if (!issuedPermitsPattern(permission, history))
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant read access to #${channel} in ${space}`, {
       remedy: `ask the space's owner to mint it with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)} --space ${shellWord(space)} --no-persona --out <file>\`, then join with the lifecycle UID that mint reports; add ${grantOption("--allow-publish", channel)} if you also need to post`,
@@ -188,6 +200,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   // somewhere and talk, so a landing channel is the point of the command. `general` stays the
   // default HERE only - an agent's read set comes from its persona and defaults to no channel.
   const channel = resolveJoinChannel(values.channel, link?.channels?.[0]);
+  const reserved = channel.split(".", 1)[0] === PLUGIN_CHANNEL_ROOT;
   const auth = {
     token: values.token ?? link?.token,
     user: link?.user,
@@ -284,7 +297,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       space, path: values.creds, named: values.space !== undefined || link !== undefined || resolved !== undefined,
       addressFlags, landingChannel: channel,
     } : undefined);
-    if (values.creds) checkCredentialJoin(auth.creds!, space, lifecycleUid!, channel);
+    if (values.creds && !reserved) checkCredentialJoin(auth.creds!, space, lifecycleUid!, channel, "legacy");
   } else {
     // Self-mint: a bare `cotal join` becomes a console on the running mesh. In auth mode it self-provisions
     // exactly like the manager does at spawn — open a short-lived `provisioner`, pre-create THIS console's
@@ -395,9 +408,16 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
     return fresh.bearer;
   } : undefined;
 
-  const ep = new CotalEndpoint({
+  const ep: CotalEndpoint = new CotalEndpoint({
     space,
     servers: server,
+    readChannelRoutingProjection: reserved,
+    // Admission runs on this connection after routing is known, before presence or subscriptions.
+    beforeBind: reserved ? async () => {
+      const mode = ep.channelRoutingMode();
+      if (mode === undefined) throw new CommandFailure("refused", "PERMISSION_DENIED", "the channel route is unknown");
+      if (values.creds) checkCredentialJoin(auth.creds!, space, lifecycleUid!, channel, mode);
+    } : undefined,
     ...(userConnection ? { ...endpointAuth(userConnection), bearer } : auth),
     // Absent for a bare open/token join: the endpoint self-mints its per-session lifecycle at
     // construction. Set for auth joins: self-provisioned above, or --creds-paired (never invented).
@@ -416,11 +436,14 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   const publishPermission = auth.creds === undefined ? undefined
     : importNativeSubjectPermissions(publishClaims === undefined ? {} : { pub: publishClaims }).publish;
   const concreteChannel = isConcreteChannel(channel);
-  const canBroadcast = concreteChannel && (publishPermission === undefined ||
-    issuedPermitsSubject(publishPermission, chatSubject(space, ep.card.owner!, ep.card.actor!, channel)));
+  const canBroadcast = () => {
+    const mode = reserved ? ep.channelRoutingMode() : "legacy";
+    return mode !== undefined && concreteChannel && (publishPermission === undefined ||
+      issuedPermitsSubject(publishPermission, channelRoute(space, ep.card.owner!, ep.card.actor!, channel, mode).subject));
+  };
   const patternBroadcastNotice = "Broadcasts need a concrete channel, not a subscription pattern.";
   const broadcastDenied = () => `this session is read-only on #${channel}: it lacks publish permission; nothing was sent. ` +
-    (userConnection
+    (userConnection || (reserved && ep.channelRoutingMode() !== "legacy")
       ? `ask the space's owner to grant this identity permission to post to #${channel}`
       : `ask the space's owner to mint a credential with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)} ${grantOption("--allow-publish", channel)} --out <file>\`, then join with the lifecycle UID that mint reports`);
 
@@ -609,7 +632,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
   );
   terminal.write(
     c.dim(
-      `${!concreteChannel ? patternBroadcastNotice : canBroadcast ? "Type to broadcast." : `Read-only on #${channel}; this credential has no publish permission.`} Commands: /who  /dm <name> <msg>  /anycast <role> <msg>  /working [x]  /waiting [x]  /idle  /me <activity>  /quit\n\n`,
+      `${!concreteChannel ? patternBroadcastNotice : canBroadcast() ? "Type to broadcast." : `Read-only on #${channel}; this credential has no publish permission.`} Commands: /who  /dm <name> <msg>  /anycast <role> <msg>  /working [x]  /waiting [x]  /idle  /me <activity>  /quit\n\n`,
     ),
   );
   setTimeout(() => {
@@ -692,7 +715,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
         }
       } else {
         if (!concreteChannel) print(c.red(`! ${patternBroadcastNotice} Nothing was sent.`));
-        else if (!canBroadcast) print(c.red(`! ${broadcastDenied()}`));
+        else if (reserved && ep.channelRoutingMode() === undefined) print(c.red("! The channel route is unknown; nothing was sent."));
+        else if (!canBroadcast()) print(c.red(`! ${broadcastDenied()}`));
         else {
           try {
             await ep.multicast(line, { channel });
