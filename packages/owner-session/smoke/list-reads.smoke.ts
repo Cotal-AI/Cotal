@@ -200,6 +200,37 @@ for (const command of ["prompt", "prompt-answer", "prompts"] as const) {
   s.close();
 }
 
+// A refusal reason must belong to the code the kept row reports, even with no text to compare.
+for (const item of [
+  { kind: "turn", images: 1 },
+  { kind: "command", target: "command", name: "compact" },
+  { kind: "steer", preview: "words", key: "steer-key-0123456789", run: { threadId: "thread", runId: "run" } },
+]) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  answerAll(seat, "sent");
+  const list = { ...lists.sent("rt1", 1), items: [{ ...item, id: A, n: 1, at: ts, status: "refused", code: "failed-precondition" }] };
+  seat.answers.set("sent", () => list);
+  const detail = (code: string) => ({ runtime: list.runtime, seq: 1, id: A, ...(item.preview ? { text: item.preview } : {}),
+    state: { kind: "refused", code, message: "reason" } });
+  const s = openSession(seat);
+  await settle();
+  seat.answers.set("sent-item", () => detail("failed-precondition"));
+  const match = await s.sentDetail(A);
+  check(`${item.kind}: the matching refusal shows its reason without refreshing`, match.agrees && match.message === "reason" && s.state().readBackFresh === true && seat.reads("sent") === 1);
+  const refresh = gated(() => list);
+  seat.answers.set("sent", refresh.answer);
+  seat.answers.set("sent-item", () => detail("unavailable"));
+  const mismatch = await s.sentDetail(A);
+  check(`${item.kind}: a different refusal code hides the reason`, !mismatch.agrees && mismatch.message === undefined, mismatch);
+  check(`${item.kind}: freshness is withdrawn while the list is read again`, !s.state().readBackFresh && seat.reads("sent") === 2);
+  refresh.release();
+  await settle();
+  check(`${item.kind}: one refresh keeps the original code without resending`, s.state().readBackFresh === true && s.state().readBack[0]?.item.code === "failed-precondition"
+    && seat.reads("sent") === 2 && seat.reads(item.kind) === 0);
+  s.close();
+}
+
 // Retained rows and the absence of a stale warning do not establish freshness.
 {
   const seat = new FakeSeat();

@@ -421,6 +421,8 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   the flag until the session reads the list again, even if the rows stay the same. A missing
   `readBackStale` warning alone does not establish freshness. Check `kept` on each row and match
   a steer by its key, run and original process. A lost reply never authorizes a retry.
+- `sentDetail(id)` returns `agrees: false` and omits the message when the status or refusal code
+  differs from the kept row. The session reads the list again without resending the item.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
