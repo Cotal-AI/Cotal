@@ -152,4 +152,6 @@ COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,1
 is decided by directives in the turn's own text: `ECHO:<token>`, `SLOW:<n>`, `HOLD`,
 `TOOL:<name>:<json>` and `THINK`. It also does what a model does with a harness's own readiness
 instruction ("Call the cotal_orientation tool"), and reads an image the harness hands it as a file.
+An image-only turn replaces the previous prompt. `pnpm smoke:live-conformance-images` checks the
+image counts and replies on all three APIs, including a text turn after an image.
 A cell that needs a real model's judgement says no evidence on this route.
