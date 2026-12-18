@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import ts from 'typescript';
 import { auditPackage, packageName, runtimeDependencyExemption, runtimeImports } from './check-runtime-dependencies.mjs';
@@ -72,6 +72,29 @@ test('guard: a bundler alias number does not change a computed-load classificati
   assert.deepEqual(audit(otherAsset), [otherAsset]);
   const otherModule = load('import_node_fs6', 'win32CreationAsset');
   assert.deepEqual(audit(otherModule), [otherModule]);
+});
+
+test('connector file loads are classified only in their own bundle', () => {
+  for (const [name, file, expression, other] of [
+    ['@cotal-ai/connector-codex', 'host.js', 'pathToFileURL(privateCopy).href', 'pathToFileURL(otherCopy).href'],
+    ['@cotal-ai/connector-codex', 'host.js', 'devUrl', 'otherUrl'],
+    ['@cotal-ai/connector-opencode', 'personal/index.js', 'pathToFileURL(join(dir,"current","plugin.js")).href', 'pathToFileURL(join(dir,"next","plugin.js")).href'],
+    ['@cotal-ai/connector-opencode', 'plugin/shared-seat.mjs', 'new URL("./index.js", import.meta.url).href', 'new URL("../plugin/index.js", import.meta.url).href'],
+    ['@cotal-ai/connector-opencode', 'shared/index.js', 'new URL("../plugin/index.js", import.meta.url).href', 'new URL("./index.js", import.meta.url).href'],
+  ]) {
+    const root = mkdtempSync(join(tmpdir(), 'runtime-deps-'));
+    try {
+      mkdirSync(dirname(join(root, 'dist', file)), { recursive: true });
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ name }));
+      writeFileSync(join(root, 'dist', file), `import(${expression}); import(${other});`);
+      writeFileSync(join(root, 'dist', 'other.js'), `import(${expression});`);
+      const rejected = () => auditPackage(root).violations.map(row => `${row.file}:${row.expression}`).sort();
+      const expected = [`dist/${file}:${other}`, `dist/other.js:${expression}`];
+      assert.deepEqual(rejected(), expected.sort());
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@test/other' }));
+      assert.deepEqual(rejected(), [...expected, `dist/${file}:${expression}`].sort());
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
 });
 
 test('missing or unparsable built output refuses instead of an empty audit', () => {
