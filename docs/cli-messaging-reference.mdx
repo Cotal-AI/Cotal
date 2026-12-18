@@ -114,7 +114,7 @@ name creates a new lifecycle and does not recover that message.
 `--json` lists it as the `RECIPIENT_OFFLINE` warning. A direct send to an asleep agent warns that
 delivery is not confirmed. `--json` lists this as `RECIPIENT_ASLEEP`.
 Use `--json/-j` for the same receipt as one versioned envelope, `--plain` for a text report, or
-`--verbose/-v` to show the actual sending principal. A post to an unregistered channel warns
+`--verbose/-v` to show the actual sending principal. A post to an unregistered chat channel warns
 `CHANNEL_UNREGISTERED`: it says whether the channel already has messages or this message starts it,
 and lists the space's registered channels, so a mistyped name stands out. It reads that count as
 `cotal history` lists channels. Its native space policy still controls publication and no registry
@@ -128,7 +128,7 @@ only to one byte past that limit. If a named pipe or stdin reaches that point, `
 waiting for the writer to close it. A pipe or a device such as `/dev/zero` has no size to report,
 so its refusal names the limit alone. When the broker denies publishing to a channel, participant
 or role, `send` refuses with `PERMISSION_DENIED` (exit 2) and confirms nothing was stored. For
-channel posts, the remedy reads the grant ledger or the `agent`, `observer` or `admin` file passed
+ordinary chat posts, the remedy reads the grant ledger or the `agent`, `observer` or `admin` file passed
 with `--creds`. An observer or admin file has no channel post grants. If the grant is unknown,
 the remedy lists any registered channels it could read. To send after a `--creds` refusal, rerun
 without `--creds` if you have operator access to the same broker and space, or use a credential
@@ -141,8 +141,11 @@ unknown and never retried automatically. A lost acknowledgement stays `OPERATION
 even if the stream is later found missing: the message may have been stored before deletion.
 A missing space confirmed while opening the sender still refuses before publishing.
 On an authenticated space, and on a space this machine started, `send` reads the stream that stores
-that destination before it publishes. A channel post is stored on the chat stream, a direct message
-on the DM stream, and a role send on the task stream. When that stream is confirmed absent, `send`
+that destination before it publishes. Ordinary posts use the chat stream, direct messages use
+the DM stream and role sends use the task stream. An isolated plugin thread uses the plugin
+stream and returns `channelPolicy: null`. Use a credential that can post to that thread.
+If the connection cannot determine the route for a name under `ext`, `send` refuses before publishing.
+When the destination stream is confirmed absent, `send`
 refuses `TARGET_UNAVAILABLE` (exit 2) and publishes nothing. A direct message is still stored when
 only the chat stream is absent. If the read confirms that the destination stream has publish
 acknowledgements disabled (`no_ack: true`), `send` refuses `UNSUPPORTED` (exit 2) before publishing.
