@@ -872,11 +872,15 @@ export class OwnerSession {
     return (await this.transport.call(command, args, pin)).data as T;
   }
 
-  private track(id: string, kind: SentKind, label: string, pin: ProcessPin): SentItem {
-    this.pins.set(id, pin);
-    const item = this.tracker.sent(id, kind, label, this.now());
-    this.changed();
-    return item;
+  /** Only a fresh list from the same process and credential can advance a late reply. */
+  private currentSentRow(id: string, pin: ProcessPin, generation: number) {
+    if (this.closed) return;
+    const current = pinOf(this.observePresence());
+    const source = this.sentSource;
+    if (current?.uid === pin.uid && current.runtimeId === pin.runtimeId &&
+        source?.pin.uid === pin.uid && source.pin.runtimeId === pin.runtimeId &&
+        source.generation === generation && generation === (this.transport.credentialGeneration?.() ?? 0) &&
+        this.sentList.holds(pin.runtimeId) && !this.sentList.dirty) return this.sentList.row(id);
   }
 
   /** Send a `turn` or `command` and track the id its reply names. A refusal whose effect is
@@ -885,6 +889,7 @@ export class OwnerSession {
    *  as `lost` and reject. Only a refusal that did not execute leaves no item. */
   private async send(kind: SentKind, label: string, command: string, args: Record<string, unknown>, pin: ProcessPin): Promise<SentItem> {
     const before = this.adoptionOrder;
+    const previous = this.sentList.snapshot();
     const generation = this.transport.credentialGeneration?.();
     let answer;
     try {
@@ -896,15 +901,23 @@ export class OwnerSession {
     }
     const { data } = answer;
     const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
-    if (id !== undefined) {
+    if (id !== undefined && !(previous?.runtime.id === pin.runtimeId && previous.items.some((i) => i.id === id))) {
       const held = this.tracker.get(id);
-      if (!held) return this.track(id, kind, label, pin);
+      const matches = answer.process.uid === pin.uid && answer.process.runtimeId === pin.runtimeId &&
+        generation === this.transport.credentialGeneration?.() && (answer.generation === undefined || answer.generation === generation);
+      if (!held) {
+        // The first list may have skipped queued, so there was nothing to adopt.
+        const listed = matches && this.currentSentRow(id, pin, generation ?? 0);
+        this.pins.set(id, pin);
+        const item = this.tracker.sent(id, kind, label, this.now());
+        if (listed && listed.kind === kind) this.reconcileSent([listed]);
+        this.changed();
+        return this.tracker.get(id) ?? item;
+      }
       const row = this.adopted.get(id);
       const source = this.pins.get(id);
-      if (row && row.order > before && !row.claimed && held.kind === kind &&
-          source?.uid === pin.uid && source.runtimeId === pin.runtimeId &&
-          answer.process.uid === pin.uid && answer.process.runtimeId === pin.runtimeId &&
-          generation === this.transport.credentialGeneration?.() && (answer.generation === undefined || answer.generation === generation)) {
+      if (matches && row && row.order > before && !row.claimed && held.kind === kind &&
+          source?.uid === pin.uid && source.runtimeId === pin.runtimeId) {
         row.claimed = true;
         return held;
       }
@@ -929,15 +942,9 @@ export class OwnerSession {
     const item = this.tracker.steered(id, text, this.now(), state, steer);
     // The list may already have settled this steer while its pending reply was in flight.
     // Reconcile before notifying listeners, without asking the agent to steer again.
-    if (item.state.kind === "taken" && item.steer?.key === steer.key && !this.closed) {
-      const current = pinOf(this.observePresence());
-      const source = this.sentSource;
-      const row = this.sentList.row(id);
-      if (current?.uid === pin.uid && current.runtimeId === pin.runtimeId &&
-          source?.pin.uid === pin.uid && source.pin.runtimeId === pin.runtimeId &&
-          source.generation === generation && generation === (this.transport.credentialGeneration?.() ?? 0) &&
-          this.sentList.holds(pin.runtimeId) && !this.sentList.dirty &&
-          row?.kind === "steer" && row.key === steer.key &&
+    if (item.state.kind === "taken" && item.steer?.key === steer.key) {
+      const row = this.currentSentRow(id, pin, generation);
+      if (row?.kind === "steer" && row.key === steer.key &&
           row.run?.threadId === steer.run.threadId && row.run.runId === steer.run.runId) {
         this.reconcileSent([row]);
       }
