@@ -41,7 +41,7 @@ export function supplyingGrants(records: Records, holds: Holds, who: AccessPrinc
 }
 
 /** The rules that give `who` the action wherever their `which` and `same` reach: the author, the owner and each tag writer must hold it, and the author must not be forbidden `access` over `who`. */
-export function supplyingRules(records: Records, holds: Holds, who: AccessPrincipal, action: AccessAction): Supplier[] {
+export function supplyingRules(records: Records, holds: Holds, who: AccessPrincipal, action: AccessAction, tagHolds: Holds = holds): Supplier[] {
   if (!isLive(records, who)) return [];
   const ownerHeld = who.kind === "person" || holds({ kind: "person", id: ownerOf(records, who) });
   if (!ownerHeld) return [];
@@ -49,7 +49,7 @@ export function supplyingRules(records: Records, holds: Holds, who: AccessPrinci
     if (rule.effect !== "may" || rule.action !== action || !holds(rule.author)) return [];
     if (forbids(records, rule.author, "access", principalObject(who))) return [];
     const readable = readableBy(records, rule);
-    const eligible: Eligible = assignment => readable(assignment) && holds(assignment.addedBy);
+    const eligible: Eligible = assignment => readable(assignment) && tagHolds(assignment.addedBy);
     return whoMatches(records, rule, who, eligible) ? [{ rule, eligible }] : [];
   });
 }
@@ -91,6 +91,30 @@ function fixpoint(candidates: readonly AccessPrincipal[], supplied: Supplied): R
 export function holders(records: Records, action: AccessAction, object: AccessObject): ReadonlySet<string> {
   const candidates = everyone(records).filter(who => !forbids(records, who, action, object));
   return fixpoint(candidates, (who, holds) => baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object));
+}
+
+function ownsPayload(records: Records, who: AccessPrincipal, owner: string): boolean {
+  if (!isLive(records, who)) return false;
+  const holder = ownerOf(records, who);
+  const person = records.people.get(holder);
+  return holder === owner || (person?.active === true && person.spaceOwner === true);
+}
+
+/** An exact source of `read` on the name: a standing grant, a launch grant whose represented owner holds, or a rule with no `same`. The author, the owner and the spawner are read from `holds`, and who-side tag writers from `chatHolds`. */
+function exactSource(records: Records, holds: Holds, chatHolds: Holds, who: AccessPrincipal, object: AccessObject): boolean {
+  const ownerHolds = holds({ kind: "person", id: ownerOf(records, who) });
+  const grant = supplyingGrants(records, holds, who, "read").some(item =>
+    "id" in item.which && selectorMatches(records, item.which, object, noTags) && (item.source === "standing" || ownerHolds));
+  return grant || supplyingRules(records, holds, who, "read", chatHolds).some(({ rule, eligible }) =>
+    "id" in rule.which && rule.same === undefined && ruleMatches(records, rule, who, object, eligible));
+}
+
+/** The principals with payload authority over the event channel of `owner`: its owner, an active space owner, or a holder of `read` on exactly that name through an exact source. */
+export function payloadHolders(records: Records, object: AccessObject, owner: string): ReadonlySet<string> {
+  const chat = holders(records, "read", object);
+  const chatHolds: Holds = who => chat.has(principalKey(who));
+  const candidates = everyone(records).filter(who => !forbids(records, who, "read", object));
+  return fixpoint(candidates, (who, holds) => ownsPayload(records, who, owner) || exactSource(records, holds, chatHolds, who, object));
 }
 
 /** The pattern a selector names, or none. */

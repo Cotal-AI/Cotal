@@ -3,9 +3,9 @@
  * a name is allowed when `decide` says so, a forbid applies through `forbidRules`, and who holds what
  * comes from the supplying selectors `holders` itself reads (access-grants.ts).
  */
-import { channelInAllow, patternCovers } from "@cotal-ai/core";
-import type { AccessAction, AccessDecision, AccessPrincipal, AccessQuery, ChannelRowSet } from "./access-evaluator.js";
-import { patternHolders, selectorPattern, sourcesAt, sourcesOf, uniformPattern } from "./access-grants.js";
+import { channelInAllow, eventChannelPrincipal, patternCovers } from "@cotal-ai/core";
+import type { AccessAction, AccessDecision, AccessObject, AccessPrincipal, AccessQuery, ChannelRowSet } from "./access-evaluator.js";
+import { patternHolders, payloadHolders, selectorPattern, sourcesAt, sourcesOf, uniformPattern } from "./access-grants.js";
 import { forbidHits, forbidReaches, forbidRules, principalKey, type Records } from "./access-match.js";
 
 export type Decide = (query: AccessQuery) => AccessDecision;
@@ -53,14 +53,20 @@ function patternRows(records: Records, subject: AccessPrincipal, action: AccessA
   return sorted(out);
 }
 
-/** An exact grant gives an exact row. A name a tag condition or `same` matches, or that no pattern row covers, gives a literal row. */
+/** An exact row carries the payload rail of an event channel, so it needs payload authority over that name. */
+function carriesPayload(records: Records, subject: AccessPrincipal, action: AccessAction, object: AccessObject): boolean {
+  const principal = action === "read" && object.kind === "channel" ? eventChannelPrincipal(object.id) : null;
+  return principal === null || payloadHolders(records, object, principal.owner).has(principalKey(subject));
+}
+
+/** An exact grant gives an exact row. A name a tag condition or `same` matches, or that no pattern row covers, gives a literal row, and so does an exact grant without payload authority. */
 function nameRows(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, names: readonly string[], patterns: readonly string[]): Pick<ChannelRowSet, "exact" | "literals"> {
   const exact: string[] = [], literals: string[] = [];
   for (const name of names) {
     const object = { kind: "channel" as const, id: name };
     if (!decide({ subject, action, object }).allowed) continue;
     const { grants, rules } = sourcesAt(records, action, subject, object);
-    if (grants.some(grant => "id" in grant.which) || rules.some(rule => "id" in rule.which)) exact.push(name);
+    if ((grants.some(grant => "id" in grant.which) || rules.some(rule => "id" in rule.which)) && carriesPayload(records, subject, action, object)) exact.push(name);
     else if (rules.some(rule => uniformPattern(rule) === undefined) || !channelInAllow(patterns, name, records.pluginChannelsEnabled)) literals.push(name);
   }
   return { exact: sorted(exact), literals: sorted(literals) };
