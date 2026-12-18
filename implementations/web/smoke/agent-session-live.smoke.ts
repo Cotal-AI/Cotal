@@ -17,12 +17,13 @@
  * Needs nats-server on PATH. Run: pnpm smoke:web-agent-session-live
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CotalEndpoint, eventChannel, isReachable, newIdentity, setupSpaceStreams, type CotalMessage, type Part } from "@cotal-ai/core";
-import { PortInUseError, SMOKE_BROKER_TOKEN, freePort, onFreePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { PortInUseError, SMOKE_BROKER_TOKEN, freePort, killAndAwaitExit, onFreePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { MAX_HISTORY_LIMIT } from "../src/web.js";
 
 let cells = 0, failed = 0;
@@ -106,8 +107,9 @@ try {
   await setupSpaceStreams({ servers: SERVER, space: SPACE });
 
   const runWeb = fileURLToPath(new URL("./run-web.mts", import.meta.url));
-  const bootWeb = (env: Record<string, string> = {}): Promise<{ cookie: string; base: string }> => onFreePort(async (port) => {
-    const ch = spawn(process.execPath, ["--import", "tsx", runWeb, "--space", SPACE, "--server", SERVER,
+  const bootWeb = (env: Record<string, string> = {}, target?: { space: string; servers: string; file: string }): Promise<{ cookie: string; base: string }> => onFreePort(async (port) => {
+    const ch = spawn(process.execPath, ["--import", "tsx", runWeb, "--space", target?.space ?? SPACE, "--server", target?.servers ?? SERVER,
+      ...(target ? ["--creds", target.file] : []),
       "--port", String(port), "--no-open"], { stdio: ["ignore", "pipe", "pipe"], env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), ...env } });
     webs.push(ch);
     let log = "";
@@ -125,6 +127,46 @@ try {
     if (exchange?.status !== 302 || session === undefined) throw new Error(`web launch failed: ${log.slice(-300)}`);
     return { cookie: `cotal_web_session=${session}`, base: `http://127.0.0.1:${port}` };
   });
+  const fixture = await startEnabledPluginSpace();
+  try {
+    const { space, servers, channel, chatChannel, hiddenChannel } = fixture;
+    const writer = await fixture.mintAgent({ read: [channel], post: [channel, chatChannel] });
+    const source = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid,
+      channels: [], consume: false, registerPresence: false, card: { kind: "agent", name: "poster" } });
+    await source.start();
+    const retained = await source.multicast("retained plugin post", { channel });
+    ok("the scoped publisher can read its retained plugin post",
+      (await source.channelHistoryPage(channel)).items.some(m => m.id === retained.id));
+    await fixture.seedMembership(writer.principal, { live: [chatChannel, channel], durable: [hiddenChannel] });
+    const file = join(store, "observer.creds");
+    writeFileSync(file, await fixture.mintObserver(), { mode: 0o600 });
+    const shared = await bootWeb({ COTAL_HOME: store }, { space, servers, file });
+    const read = (path: string) => call(`${shared.base}/api/${path}`, shared.cookie);
+    const feeds = [openFeed(`${shared.base}/feed`, shared.cookie), openFeed(`${shared.base}/feed`, shared.cookie)];
+    feedsOpen.push(...feeds);
+    const visible = (text: string) => text.includes(chatChannel) && !text.includes(channel) && !text.includes(hiddenChannel);
+    const [list, membership, history] = await Promise.all([read("channels"), read("membership"), read(`channels/${channel}/history`)]);
+    ok("the dashboard lists chat without the saved plugin entry", list?.status === 200 && visible(list.body));
+    ok("HTTP membership keeps chat and omits plugin edges", membership?.status === 200 && visible(membership.body));
+    ok("shared history returns no plugin rows", history?.status === 200 && history.body === "[]", history?.status);
+    const bothSaw = (marker: string) => until(() => feeds.every(feed => feed.events.some(e =>
+      e.event === "membership" && JSON.stringify(e.data).includes(marker))));
+    ok("both opening membership snapshots contain only chat", await bothSaw(chatChannel) &&
+      feeds.every(feed => visible(JSON.stringify(feed.events))));
+    await fixture.seedMembership(writer.principal, { live: [chatChannel, hiddenChannel, "changed-chat"], durable: [channel] });
+    ok("both live membership snapshots omit plugin edges", await bothSaw("changed-chat") &&
+      feeds.every(feed => visible(JSON.stringify(feed.events.filter(e => JSON.stringify(e.data).includes("changed-chat"))))));
+    const live = await source.multicast("live plugin post", { channel });
+    const control = await source.multicast("ordinary control", { channel: chatChannel });
+    ok("both shared feeds receive chat without plugin traffic", await until(() => feeds.every(feed => idsOf(feed, "message").includes(control.id))) &&
+      feeds.every(feed => !idsOf(feed, "message").includes(live.id)));
+    const activity = await read("activity");
+    ok("activity includes the ordinary control without plugin posts", activity?.status === 200 && activity.body.includes(control.id) &&
+      !activity.body.includes(retained.id) && !activity.body.includes(live.id));
+    for (const feed of feeds) feed.close();
+    await killAndAwaitExit(webs.pop()!);
+  } finally { await fixture.close(); }
+
   const web = await bootWeb();
   const W = web.base;
 
@@ -279,6 +321,9 @@ try {
   ok("8.2 the events route reads only the frames the agent published: the forged one is absent and the agent's own are all there",
     !historyIds.includes(forged.id) && JSON.stringify(historyIds) === JSON.stringify([...frameIds, after.id]),
     { historyIds, forged: forged.id });
+  const legacy = await agent.multicast("legacy chat", { channel: "ext.fixture.issue" });
+  const legacyHistory = await call(`${W}/api/channels/ext.fixture.issue/history`, web.cookie);
+  ok("legacy reserved names still have ordinary dashboard history", legacyHistory?.status === 200 && legacyHistory.body.includes(legacy.id));
 } finally {
   for (const f of feedsOpen) f.close();
   await mallory?.stop().catch(() => {});
