@@ -56,8 +56,8 @@ export function startDashboard(deps: {
   // does reject it is a defect (an `apply` or a store subscriber that throws), and that is not a
   // fact about the link, so it must not become a stale mark that blames the network. It is made
   // visible on the console instead of being left as an unhandled rejection.
-  const refresh = () => {
-    void controller.refresh().catch((err) => console.error("dashboard refresh failed:", err));
+  const refresh = (reason?: "reconnect") => {
+    void controller.refresh(reason).catch((err) => console.error("dashboard refresh failed:", err));
   };
   let stopped = false;
   const markClosed = (invalid: boolean) => {
@@ -67,8 +67,9 @@ export function startDashboard(deps: {
     // EVERY open runs the bootstrap again, a reconnect included: events published while the feed was
     // down are not replayed, so the reads are what makes up the difference.
     open() {
+      const reconnect = store.get().connection === "reconnecting";
       store.set({ connection: "connected" });
-      refresh();
+      refresh(reconnect ? "reconnect" : undefined);
     },
     // A failed first attempt has dropped nothing, so it is still connecting; an error after an open
     // is a drop, and the browser's EventSource retries it. A closed feed stays closed: the browser
