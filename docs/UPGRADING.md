@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## Spawns from an agent whose parent link is broken
+
+An agent whose recorded parent link no longer verifies is issued its scope without `tags`. It can no
+longer hand `tags` to a new child either: a spawn that asks for `tags` from it is refused and writes no row.
+A spawn without `tags` still enrolls as before. Children enrolled earlier keep their rows.
+
 ## Display labels for channels
 
 Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.
@@ -897,7 +903,8 @@ refusal also covers a persona's endpoint commands ([above](#personas-read-endpoi
   the break no longer carries `tags` either. This applies on stock and on Cloud. An agent with no
   recorded link keeps its rights.
 - An agent whose recorded link is broken can still spawn. Its child is enrolled as an unattested row with
-  no recorded link, as the child of a name-only parent is, instead of being refused.
+  no recorded link, as the child of a name-only parent is, instead of being refused. A spawn that asks for
+  `tags` from such an agent is refused, because the agent is no longer issued `tags` itself.
 - The `verify-enrollment` door answers `attested` and takes an optional `commit`. See
   [embedding-manager](embedding-manager.mdx) for the shapes. An older auth host answers `commit` with a
   400 for an unknown field; upgrade the host before switching a caller to `commit`.
