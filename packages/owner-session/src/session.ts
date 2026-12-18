@@ -500,6 +500,8 @@ export class OwnerSession {
     if (!this.sentList.holds(pin.runtimeId)) throw new Error(`the read-back copy of ${id} came from a process that is no longer the agent's`);
     const detail = this.sentList.detail(id, out);
     if (!detail.agrees) {
+      // A paired read may already have taken the list and still be waiting for the order.
+      this.queue.invalidate("the item detail disagrees with the read-back list");
       this.changed();
       void this.refreshSent();
     }
