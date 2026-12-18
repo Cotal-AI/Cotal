@@ -136,6 +136,11 @@ const retired = await retireAccountClaim(broker, space.account.jwt, Math.floor(D
 await pushAccountClaim(system, { accountJwt: retired, expectedServerIds: [system.info!.server_id], maxWaitMs: 5000 });
 ```
 
+Before unloading an account, stop new work and check for pending work again. The ordinary
+`observeSpaceQuiescence` reader cannot inspect plugin delivery. If plugin channels are enabled
+or the routing record cannot be verified, it returns `unknown`. Treat that result as a reason
+to keep the account loaded. After switch-off, retained plugin history is dormant.
+
 A host can temporarily unload an inactive full-resolver account without classifying it as retired.
 Keep the active template in durable host state, choose an `iat` newer than that template, and push
 the hibernated claim. Wake by re-signing the saved active template at another newer `iat`.
