@@ -53,6 +53,7 @@ export function openObserver({ space, server, tls, name, auth = {}, operator = f
         }
       : { creds: auth.creds, card: { name, ...role, kind: "endpoint" as const } }),
     channels: [],
+    readChannelRoutingProjection: true,
     consume: false,
     registerPresence: false,
     watchPresence: true,
