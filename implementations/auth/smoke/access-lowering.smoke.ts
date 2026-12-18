@@ -715,7 +715,7 @@ await cell("L7 no policy, byte-identical credentials", async ck => {
   for (const key of diff.different) console.log(`    L7 different: ${key}`);
   ck.eq("no recorded key is missing", diff.missing, []);
   ck.eq("no key is added", diff.extra, []);
-  ck.eq("no key mints a different object than the S1c-1 baseline recorded", diff.different, []);
+  ck.eq("no key mints a different object than the recorded baseline", diff.different, []);
   const probe = new Map(recorded);
   probe.delete("profile agent");
   probe.set("profile extra", "0".repeat(64));
