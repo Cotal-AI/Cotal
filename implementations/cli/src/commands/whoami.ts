@@ -324,7 +324,7 @@ function writePrepared(presentation: Presentation, space: string, root: string, 
 }
 
 const grantText = (g: Grant | null, empty: string, wildcard = "all"): Cell =>
-  g === null ? { text: "unknown", tone: "waiting" } : g === "all" ? "all" : g.length ? g.map((x) => (x === ">" ? wildcard : x)).join(", ") : { text: empty, tone: "hint" };
+  g === null ? { text: "unknown", tone: "waiting" } : g === "all" ? wildcard : g.length ? g.map((x) => (x === ">" ? wildcard : x)).join(", ") : { text: empty, tone: "hint" };
 
 const KIND_TEXT: Record<WhoamiResult["identity"]["kind"], string> = {
   open: "none: the broker authenticates nothing",

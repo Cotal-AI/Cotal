@@ -572,6 +572,15 @@ try {
       r.status === 0 && grants?.space === space && JSON.stringify(grants.read) === JSON.stringify(read) &&
       JSON.stringify(grants.post) === JSON.stringify(post), { status: r.status, read: grants?.read, post: grants?.post });
   };
+  const chatOnly = await mintCreds(auth, newIdentity(), "agent", { lifecycleUid: mintLifecycleUid(),
+    allowSubscribe: [">"], allowPublish: [">"], pluginChannelsEnabled: true });
+  writeFileSync(pluginFile, chatOnly, { mode: 0o600 });
+  const chatPlain = await run(["whoami", "--creds", pluginFile, "--plain"]);
+  check("plain whoami limits a wildcard read to chat", chatPlain.status === 0 && /^\s*read:\s+all chat\s*$/m.test(chatPlain.stdout));
+  check("plain whoami limits a wildcard post to chat", chatPlain.status === 0 && /^\s*post:\s+all chat\s*$/m.test(chatPlain.stdout));
+  const chatJson = await run(["whoami", "--creds", pluginFile, "--json"]);
+  check("JSON keeps the chat wildcard read value", chatJson.status === 0 && chatJson.envelope?.result?.read === "all");
+  check("JSON keeps the chat wildcard post value", chatJson.status === 0 && chatJson.envelope?.result?.post === "all");
   await report([thread], [family], false);
   await report([thread], [family], true);
   await report([">", family], ["general", thread], true);
