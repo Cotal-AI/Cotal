@@ -7,7 +7,8 @@ import {
 } from "@cotal-ai/connector-core";
 import { createClaudeMapper, type ClaudeEntry, type ClaudeMapper } from "./agui-map.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
-import { ClaudeStreamPrimer, OrderedTranscript, StreamJournal, type ClaudeTextDelta } from "./claude-stream.js";
+import { ClaudeStreamPrimer, OrderedTranscript, StreamJournal } from "./claude-stream.js";
+import type { ModDelta } from "./command-frames.js";
 
 /** The session's AG-UI emitter holder, over the transcript merged with the delta journal. Before it
  *  closes a turn's run, it ends the streams of the turn no saved entry closed, so their end is read
@@ -28,7 +29,7 @@ export interface ClaudeEventPlane {
    *  (`ClaudeMapper.openTurn`): the run a `steer` may name. */
   openTurn(): { threadId: string; runId: string; promptId: string } | undefined;
   /** Journal reply text the mod relayed. Dropped until the plane has adopted its transcript. */
-  deltas(list: readonly ClaudeTextDelta[]): void;
+  deltas(list: readonly ModDelta[]): void;
   stop(): void;
 }
 

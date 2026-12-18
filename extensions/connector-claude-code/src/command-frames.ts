@@ -44,7 +44,7 @@ export interface StreamRequest { id: RequestId; op: "stream" }
 
 /** Lines of reply text Claude Code showed, under the journal key the mod numbered them with
  *  (`claude-stream.ts`). */
-export interface ModDelta { key: string; text: string }
+export interface ModDelta { session: string; transcript: string; key: string; text: string }
 
 /** The first line of a reader connection. `mod` is the connector version the reader was built
  *  from; `claude` is the version of the Claude Code session it runs in. */
@@ -343,7 +343,9 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     if (!Array.isArray(f.deltas) || f.deltas.length === 0 || f.deltas.length > MAX_DELTAS) refuse(`deltas is not 1 to ${MAX_DELTAS} entries`);
     for (const d of f.deltas) {
       if (!isFields(d)) refuse("a delta is not an object");
-      only(d, ["key", "text"]);
+      only(d, ["session", "transcript", "key", "text"]);
+      matches(d.session, SESSION, "session");
+      text(d.transcript, "transcript", 1, 4096);
       matches(d.key, STREAM_KEY, "key");
       if (typeof d.text !== "string" || d.text === "") refuse("a delta's text is not a non-empty string");
     }

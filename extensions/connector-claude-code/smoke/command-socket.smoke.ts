@@ -154,7 +154,11 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
   feed.stream((deltas) => got.push(...deltas));
   const ask = await first.next();
   check("a feed that streams asks its reader for the reply text", ask?.op === "stream" && ask.route === path && /^[a-z2-7]{26}$/.test(String(ask.id)), ask);
-  const delta = { key: "stream:4b5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a001:1", text: "one\n" };
+  const session = "4b5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a002";
+  const line = { key: "stream:4b5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a001:1", text: "one\n" };
+  const delta = { ...line, session, transcript: join(scratch, `${session}.jsonl`) };
+  check("the reader refuses reply text without a native binding",
+    (await answer(path, { id: ask?.id, op: "deltas", deltas: [line] })) === 1 && got.length === 0);
   check("reply text under that id reaches the sink, and the helper exits 0",
     (await answer(path, { id: ask?.id, op: "deltas", deltas: [delta] })) === 0 && JSON.stringify(got) === JSON.stringify([delta]), got);
   const second = startReader("2.1.330");
