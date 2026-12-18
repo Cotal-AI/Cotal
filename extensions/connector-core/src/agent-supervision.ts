@@ -20,6 +20,7 @@ import {
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
+import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 
 /** Client-side floor for a spawn action's submit + follow. The manager acceptance carries the exact
  *  connector-selected readiness budget, and core extends the follow through that budget plus
@@ -92,7 +93,9 @@ export class AgentSupervision {
         return { ok: false, error: `join: ${(e as Error).message}` };
       }
       if (!isConcreteChannel(ch)) return { ok: false, error: `join: "${ch}" must be a concrete channel (no wildcard)` };
-      if (!channelInAllow(this.config.allowSubscribe, ch))
+      const route = hasPluginRoot(ch) ? this.port.read.channelRoutingMode() : "legacy";
+      if (route === undefined) return { ok: false, error: ROUTING_UNKNOWN };
+      if (!channelInAllow(this.config.allowSubscribe, ch, route === "isolated"))
         return { ok: false, error: `join: "${ch}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]; a spawn can only hand on channels you may read yourself` };
     }
     let instance: string | undefined;

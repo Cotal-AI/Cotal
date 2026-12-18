@@ -63,6 +63,15 @@ If none qualifies, the tool refuses an omitted channel. A read-only subscription
 On an open mesh, which does not enforce post ACLs, the default is the first concrete active subscription.
 A spawn's inline persona follows the same rules ([agent files](agent-files.mdx#inline-personas)).
 
+In a space with isolated plugin channels, a chat wildcard such as `>` covers only ordinary chat.
+Use a grant such as `ext.slack.>` for plugin threads. The send tool skips read-only threads when
+choosing a default. Joining a plugin thread reads its retained history without storing a separate
+copy for each reader.
+
+Quiet and muted settings on plugin threads stay local. The roster therefore gives senders no
+muted-channel hint for those threads. A muted recipient still gets no mention wake. Use a direct
+message when you need to reach a person or agent independently of a channel.
+
 ## Channel naming
 
 Channel names use dot-separated tokens of letters, digits, hyphens, and underscores (for example `general`, `eng.backend`, or `alerts.prod`). Names retain their case. `General` and `general` are different channels.

@@ -102,6 +102,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:claude-command-mod": { reason: BROKEN + " run on 2026-12-08 with Claude Code 2.1.330 and with 2.1.332 on PATH: 80 of 83 cells pass and three steer cells fail (#12656); it needs a Claude Code CLI on PATH for `claude plugin test`, which no CI job installs for it", recheckBy: "2026-12-22" },
   "smoke:first-command:live": standing("drives the real claude, opencode, pi and codex CLIs on PATH with the operator's own logins; the broker-free arms are gated as smoke:first-command and smoke:command-catalogs"),
   "smoke:live-conformance:live": standing("drives every installed harness CLI (codex, opencode, pi, hermes, claude, jcode) through real seats; run by packages/workspace/smoke/live-conformance/run.sh on a machine that has them"),
+  "smoke:live-conformance:harness": standing("installs the pinned harness CLIs into a private prefix, then runs smoke:live-conformance:live for the harnesses named in its arguments; needs network access and a machine that may install them"),
   "smoke:claude-permission-prompts:live": standing("drives a real claude CLI under a PTY with the operator's Claude login and a model; the offline arm is gated as smoke:claude-permission-prompts"),
   "smoke:claude-effort:live": standing("needs a real claude CLI with the operator's Claude login to read its model catalog; the fixture arms are gated as smoke:claude-models and smoke:claude-launch-model"),
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),
@@ -123,7 +124,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
-  "smoke:seed-tarball:live": { reason: BROKEN + " run on 2026-12-14 at f17d698501 on a hosted runner: the suite ended on ENOENT for extensions/extensions.json of a connector copy that `ext remove` had replaced, because it reads `ext root` before the remove; it needs a machine with no other Manager visible and does not fit a shard", recheckBy: "2026-12-22" },
+  "smoke:seed-tarball:live": standing("packs and upgrades real npm installs with no other Manager visible; passed in 1139 s on a test machine, more than the remaining budget on its 60-minute CI shard"),
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a
   // missing explicit `tls` and stopped after 14 of its 66 cells, and being ungated is why nobody
   // heard about it. "Too slow for the gate" was 105 seconds.

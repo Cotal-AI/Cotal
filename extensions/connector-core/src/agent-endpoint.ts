@@ -116,6 +116,7 @@ export async function openAgentEndpoint(
   const authed = opts.authed === true;
   const store = createSentStore({
     authed,
+    warn,
     ...(authed ? { seqStart: ep.nextSentSeqStart() } : {}),
     changed: (now) => {
       ep.noteSentSeq(now.seq);

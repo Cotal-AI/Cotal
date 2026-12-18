@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { fetchIdpJwt, loadIdpSession } from "@cotal-ai/auth";
 import { verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { findMesh, logicalExecutionEntry, seatRecordPath } from "@cotal-ai/workspace";
+import { selectExecutionProgram } from "../cotal.js";
 import { linuxManagerHost } from "./manager-host-linux.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import type { Live } from "./manager.js";
@@ -43,8 +44,9 @@ export async function probeReplacementManagerBoot(home: string, version: string,
   const logical = logicalExecutionEntry();
   if (logical) {
     const pkgDir = dirname(dirname(logical));
-    if (basename(pkgDir) === "cotal-ai" && existsSync(join(pkgDir, "package.json"))) {
-      verifyGlobalEntry(dirname(pkgDir), version);
+    if (basename(pkgDir) === "cotal-ai") {
+      const selected = selectExecutionProgram(pkgDir);
+      verifyGlobalEntry(dirname(selected.root), version);
     }
   }
   const entry = findMesh(space);

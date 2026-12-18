@@ -119,6 +119,10 @@ export class SentList {
     return [...this.gone.map((item) => ({ item, kept: false as const })), ...(this.list?.items ?? []).map((item) => ({ item, kept: true as const }))];
   }
 
+  snapshot(): SentOutput | undefined {
+    return this.list;
+  }
+
   /** The kept row for `id`, if the list on hand has one. */
   row(id: string): WireSentItem | undefined {
     return this.list?.items.find((i) => i.id === id);
@@ -134,6 +138,7 @@ export class SentList {
     if (defect) throw new Error(`the agent's detail for ${id} was refused: ${defect}`);
     const answerBytes = reply.output === undefined ? undefined : reply.cut?.output?.of ?? new TextEncoder().encode(reply.output).length;
     const agrees = row !== undefined && row.status === reply.state.kind
+      && row.code === ("code" in reply.state ? reply.state.code : undefined)
       && (row.kind !== "command" || (row.output?.bytes ?? undefined) === answerBytes);
     if (!agrees) this.read = undefined;
     const message = agrees && "message" in reply.state ? (reply.state as { message?: string }).message : undefined;

@@ -24,7 +24,7 @@ import { hermesViewMeta } from "./tool-views.js";
 
 /** One line of the turn journal the plugin writes (plugin/cotal/journal.py). */
 export interface HermesJournalRecord {
-  k: "start" | "done" | "assistant" | "reply" | "tool";
+  k: "start" | "done" | "user" | "assistant" | "reply" | "tool";
   /** Unique per record, so each observation gets its own message id. */
   rid: string;
   /** Epoch milliseconds, stamped when the plugin wrote the record. */
@@ -34,6 +34,7 @@ export interface HermesJournalRecord {
   outcome?: "success" | "failure" | "cancelled";
   /** `assistant`: one model response. `reply`: an operator-chat reply no model response carried. */
   content?: string;
+  withheld?: boolean;
   reasoning?: string;
   calls?: { id: string; name: string; arguments: string }[];
   /** `assistant`: the stream its text streamed under before it was saved (plugin/cotal/streams.py). */
@@ -79,6 +80,8 @@ export function createHermesMapper(opts: {
   seed?: StreamSeed;
   /** Emit `REASONING_*` for the model's reasoning text. Off by default, as in the other mappers. */
   reasoning?: boolean;
+  /** Connected placements may publish turn boundaries without any conversation text. */
+  withholdText?: boolean;
 }): RecordMapper<Merged<HermesJournalRecord>> {
   const { threadId } = opts;
   let mint = (): string => "";
@@ -117,11 +120,11 @@ export function createHermesMapper(opts: {
     }
     const streamed = rec.stream ? parts.saved(rec.stream, rec.content ?? "", ts) : { events: [], mapAsNew: true };
     events.push(...streamed.events);
-    if (rec.content && streamed.mapAsNew) {
+    if ((rec.content || rec.withheld) && streamed.mapAsNew) {
       const messageId = `${rec.rid}:text`;
       events.push(
         textMessageStart({ messageId, role: "assistant", timestamp: ts }),
-        textMessageContent({ messageId, delta: rec.content, timestamp: ts }),
+        ...(!opts.withholdText && rec.content ? [textMessageContent({ messageId, delta: rec.content, timestamp: ts })] : []),
         textMessageEnd({ messageId, timestamp: ts }),
       );
     }
@@ -163,6 +166,18 @@ export function createHermesMapper(opts: {
         if (open === null && pending.size === 0) return null;
         const events = assistant(rec);
         if (events.length === 0) return null;
+        if (open !== null) return { runId: open, events };
+        open = mint();
+        return { runId: open, events: [started(open, rec.ts), ...events] };
+      }
+      case "user": {
+        if (pending.size === 0 || (!rec.content && !rec.withheld)) return null;
+        const messageId = `${rec.rid}:text`;
+        const events = [
+          textMessageStart({ messageId, role: "user", timestamp: rec.ts }),
+          ...(!opts.withholdText && rec.content ? [textMessageContent({ messageId, delta: rec.content, timestamp: rec.ts })] : []),
+          textMessageEnd({ messageId, timestamp: rec.ts }),
+        ];
         if (open !== null) return { runId: open, events };
         open = mint();
         return { runId: open, events: [started(open, rec.ts), ...events] };

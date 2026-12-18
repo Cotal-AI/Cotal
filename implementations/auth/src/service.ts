@@ -93,7 +93,7 @@ import { startSessionConnectionSweep } from "./session-connections.js";
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
-import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, tryReserveUid, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
 import { SERVICE_ENDPOINT_AUTHORITY_PATH, SERVICE_ENDPOINT_HOST_PATH, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
@@ -1089,7 +1089,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       });
     },
     ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive }),
-    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
+    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, claimUid: (uid, audit) => tryReserveUid(registry, uid, audit), takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
     ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection }),
     observeManagerInstance: async (instanceId) => {
       refuseIfFenced();
@@ -1251,6 +1251,7 @@ export interface HandlerCtx {
   readRetainedRootExpiresAt?: AuthAuthorityPlane["readRetainedRootExpiresAt"];
   readRetainedLifecycleHead?: AuthAuthorityPlane["readRetainedLifecycleHead"];
   verifyManagedAgentEnrollment: AuthAuthorityPlane["verifyManagedAgentEnrollment"];
+  commitManagedAgentEnrollment: AuthAuthorityPlane["commitManagedAgentEnrollment"];
   verifyManagedAgentPrepareRetirement: AuthAuthorityPlane["verifyManagedAgentPrepareRetirement"];
   verifyManagedAgentRuntime: AuthAuthorityPlane["verifyManagedAgentRuntime"];
   enrollManagedAgent: (args: HumanHolder & { request: RemoteManagedAgentEnrollmentRequest }) => Promise<RemoteManagedAgentEnrollmentResult>;

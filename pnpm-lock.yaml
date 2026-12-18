@@ -437,6 +437,10 @@ importers:
         version: 6.2.3
 
   extensions/connector-hermes:
+    dependencies:
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*
@@ -465,6 +469,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
+      semver:
+        specifier: 7.8.5
+        version: 7.8.5
     devDependencies:
       '@cotal-ai/connector-core':
         specifier: workspace:*
@@ -520,6 +527,9 @@ importers:
       jose:
         specifier: ^6.2.3
         version: 6.2.3
+      jsonc-parser:
+        specifier: 3.3.1
+        version: 3.3.1
       tsx:
         specifier: ^4.22.4
         version: 4.22.4
@@ -1046,6 +1056,9 @@ importers:
       dompurify:
         specifier: ^3.4.12
         version: 3.4.12
+      eventsource:
+        specifier: 3.0.7
+        version: 3.0.7
       jsdom:
         specifier: ^29.1.1
         version: 29.1.1(@noble/hashes@2.2.0)

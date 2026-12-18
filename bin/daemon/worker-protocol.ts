@@ -65,6 +65,7 @@ export const workerSocketPath = (socket: string) => join(dirname(socket), "worke
 
 export function workerRequestMutates(request: WorkerRequest): boolean {
   switch (request.op) {
+    case "agent-app-versions":
     case "agent-apps":
     case "connect-check":
     case "login-start":

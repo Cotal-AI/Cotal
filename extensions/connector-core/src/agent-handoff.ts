@@ -9,6 +9,8 @@ export interface AgentInboxHandoffState {
   attention: AttentionMode;
   channelModes: Array<[string, ChannelMode]>;
   focusSince?: number;
+  focusRoute?: "legacy" | "isolated";
+  pluginFocusSince?: Array<[string, number]>;
   recallCursor: RecallMark;
   aheadDelivered: string[];
   surfacedIds: string[];
@@ -31,6 +33,11 @@ export function parseAgentHandoff(raw: unknown): AgentHandoffState | undefined {
   const r = raw as Partial<AgentHandoffState>;
   if (r.v !== 1 || !r.inbox || typeof r.inbox !== "object") return undefined;
   if (!Array.isArray(r.inbox.handledIds) || !Array.isArray(r.inbox.handledIdsPrev) || !Array.isArray(r.inbox.channelModes)) return undefined;
+  const { focusRoute, pluginFocusSince } = r.inbox;
+  if (focusRoute !== undefined && focusRoute !== "legacy" && focusRoute !== "isolated") return undefined;
+  if (pluginFocusSince !== undefined && (focusRoute !== "isolated" || !Array.isArray(pluginFocusSince) ||
+    !pluginFocusSince.every((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&
+      Number.isSafeInteger(row[1]) && row[1] >= 0))) return undefined;
   if (!Array.isArray(r.unanswered) || !Array.isArray(r.activeTurns) || !Array.isArray(r.settledTurns)) return undefined;
   return r as AgentHandoffState;
 }

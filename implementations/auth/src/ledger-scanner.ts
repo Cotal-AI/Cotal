@@ -64,7 +64,7 @@
  */
 import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, assertInboxConnId, assertLifecycleToken, endpointToken, epAuthBucket, type PlaneConnTuple } from "@cotal-ai/core";
+import { EpEnvelopeError, assertInboxConnId, assertLifecycleToken, connectionRecordPrefix, endpointToken, epAuthBucket, type PlaneConnTuple } from "@cotal-ai/core";
 import { openAuthorityClient, type AuthorityClient } from "./authority-client.js";
 import { drainLiteralConsumer, type LiteralConsumerProbe } from "./literal-consumer.js";
 import { guardedScan, type ScanGuard } from "./plane-claim.js";
@@ -99,6 +99,8 @@ export interface RawScanEntry {
   data: Uint8Array;
   seq: number;
   op: string | undefined;
+  /** The `Nats-Marker-Reason` header value, or undefined: `MaxAge` on the marker a per-message TTL leaves. */
+  markerReason: string | undefined;
 }
 
 /** The sealed auth-ledger scanner: CLOSED, validated ops only — no raw prefix, no NATS/JS handle,
@@ -122,6 +124,10 @@ export interface AuthLedgerScanner {
    *  this instance's ONE literal consumer name + lock with the credential-ledger scans (fact-5:
    *  auth-ledger and session operations are one scanner over the one auth stream). */
   scanSessions(): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `conn.<lifecycleUid>.<credentialId>.>` — the connection records of one
+   *  credential (markers included). A longer credential id that shares the prefix is also returned;
+   *  `listConnectionRecords` tells them apart. */
+  scanConnectionRecords(lifecycleUid: string, credentialId: string): Promise<RawScanEntry[]>;
   /** Tear down the owned credential+connection. */
   close(): Promise<void>;
 }
@@ -233,7 +239,7 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
       label: "the sealed scanner", stream, name: SCANNER_CONSUMER_NAME, filter: `$KV.${bucket}.${prefix}>`, probe,
     });
     const out: RawScanEntry[] = [];
-    for (const [subject, v] of latest) out.push({ key: subject.slice(keyPrefixLen), data: v.data, seq: v.seq, op: v.op });
+    for (const [subject, v] of latest) out.push({ key: subject.slice(keyPrefixLen), data: v.data, seq: v.seq, op: v.op, markerReason: v.markerReason });
     return out;
   };
 
@@ -250,6 +256,8 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
       serialized(() => guardedScan(guard, () => scanOnce(`bysrc.${assertSegment(issuerKeyId, "issuerKeyId")}.${assertSegment(id, "handle id")}.`))),
     scanStageFamily: () => serialized(() => guardedScan(guard, () => scanOnce("stage."))),
     scanSessions: () => serialized(() => guardedScan(guard, () => scanOnce("session."))),
+    scanConnectionRecords: (lifecycleUid: string, credentialId: string) =>
+      serialized(() => guardedScan(guard, () => scanOnce(connectionRecordPrefix(lifecycleUid, credentialId)))),
     close: onClose,
   });
   // BRAND the scanner with its exact space so the barrier registry's assertScannerSpace can reject a

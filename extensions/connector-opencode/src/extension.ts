@@ -1,3 +1,15 @@
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { freePort, withPrivateServe } from './private-serve.js';
+import { openCodeLocation } from './native-writes2.js';
+import { privateOpenCodeApi } from './opencode2-http.js';
+import { awaitOpenCode2Plugins, readSettledModels } from './settled-models.js';
+import { qualifiedOpenCode2Version } from './opencode-line.js';
+import { seatStoreDir } from '@cotal-ai/core/seat-store';
+import { requirePrivateSeat } from './shared-store.js';
+import { hostPrincipal, sharedLaunch } from './shared-launch.js';
 import { fileURLToPath } from "node:url";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
 import { approvedForkLaunch } from "./approved-fork2.js";
@@ -125,6 +137,27 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
 export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
+  setup: { kind: "connector-setup", name: "opencode" },
+  async startManagerHost({ workspace, space, owner, binaries, settings }) {
+    const { headless, mode, admission, directories, model, ...extra } = settings;
+    const bin = binaries.opencode;
+    if (!bin || headless !== true || typeof model !== 'string' || !model.trim() || !Array.isArray(directories) ||
+        !directories.length || !directories.every(d => typeof d === 'string') || Object.keys(extra).length)
+      throw Error('invalid OpenCode managerHost settings');
+    if (mode === 'private' && admission === undefined)
+      return startPrivateHost({workspace, space, owner, bin, headless, directories, model});
+    if (mode !== undefined || (admission !== 'open' && admission !== 'drain'))
+      throw Error('invalid OpenCode managerHost settings');
+    const options: SharedOpenCodeOptions = {workspace, space, owner, bin, headless, admission, directories, model};
+    // Resolve startup only inside the ready callback. Stop joins the same lifetime,
+    // including the native server exit and release of its retained store.
+    return new Promise<() => Promise<void>>((ready, reject) => {
+      const lifetime: Promise<void> = withSharedOpenCode(options, () => new Promise<void>(release => {
+        ready(async () => { release(); await lifetime; });
+      }));
+      void lifetime.catch(reject);
+    });
+  },
   supportsFreshStart: true,
   // Exact-session sleep continuation: the plugin reopens the recorded session
   // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
@@ -176,6 +209,123 @@ export const opencodeConnector: Connector = {
     ...(process.platform === "linux" && { captureResume: captureOpenCodeResume }) },
   launchUnavailable: (opts) => opts?.resume && !opts.cwd ? "OpenCode --resume requires an owner-managed launch" : undefined,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const host = opts.workspaceRoot && hosts.get(opts.workspaceRoot);
+    if (host) return host(opts);
+    return privateLaunch(opts);
+  },
+};
+
+const hosts = new Map<string, Connector['buildLaunch']>();
+
+export interface SharedOpenCodeOptions {
+  headless: true;
+  /** Draining keeps existing shared conversations but takes no new ones. */
+  admission: 'open' | 'drain';
+  workspace: string;
+  space: string;
+  owner?: string;
+  directories: readonly string[];
+  bin: string;
+  model: string;
+}
+
+function privateLaunch(opts: LaunchOpts): LaunchSpec {
+  if (opts.workspaceRoot && opts.lifecycleUid) requirePrivateSeat(seatStoreDir(opts.workspaceRoot, opts.lifecycleUid));
+  return buildLaunch(opts);
+}
+
+async function hostVersion(bin: string, env: Record<string, string>): Promise<string> {
+  const version = qualifiedOpenCode2Version(await runCatalogCommand(bin, ['--version'], env, CATALOG_VERSION_TIMEOUT_MS, 1024));
+  if (!version) throw Error('OpenCode managerHost requires a qualified v2 binary');
+  return version;
+}
+
+/** Keep the ordinary private launcher and store. Only the terminal viewer is omitted. */
+async function startPrivateHost(options: Omit<SharedOpenCodeOptions, 'admission'>) {
+  const {workspace, space, owner, model} = options;
+  const directories = new Set(options.directories);
+  const bin = realpathSync(options.bin);
+  if (process.platform !== 'linux' || realpathSync(workspace) !== workspace ||
+      options.directories.some(d => realpathSync(d) !== d)) throw Error('private OpenCode workspace unavailable');
+  await hostVersion(bin, seatProviderEnv(undefined));
+  if (hosts.has(workspace)) throw Error('private OpenCode workspace unavailable');
+  const launch = (opts: LaunchOpts): LaunchSpec => {
+    const selected = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode;
+    if (!selected || realpathSync(selected) !== bin || !opts.lifecycleUid || opts.workspaceRoot !== workspace ||
+        opts.space !== space || !hostPrincipal(opts, owner) || !opts.cwd || !directories.has(opts.cwd) ||
+        realpathSync(opts.cwd) !== opts.cwd || opts.model !== model || opts.askPermissions)
+      throw Error('incompatible private OpenCode launch');
+    const spec = privateLaunch(opts);
+    if (opts.validateOnly) return spec;
+    return {...spec, headless: true, env: {...spec.env, COTAL_SERVE_HEADLESS: '1'}};
+  };
+  hosts.set(workspace, launch);
+  return async () => { if (hosts.get(workspace) === launch) hosts.delete(workspace); };
+}
+
+/** A dedicated embedding owns the whole lifetime. Only the server gets its
+ * startup configuration. Neither mesh material nor a seat prompt belongs there. */
+export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run: (host: {
+  signal: AbortSignal;
+  routes: string;
+  stopAdmitting(): void;
+  sessionDirectory(id: string): Promise<string>;
+}) => Promise<T>): Promise<T> {
+  const {workspace, space, owner, model} = options;
+  if (options.admission !== 'open' && options.admission !== 'drain') throw Error('shared OpenCode requires an admission mode');
+  let admitting = options.admission === 'open';
+  const directories = [...new Set(options.directories)];
+  const cwd = directories[0];
+  if (process.platform !== 'linux' || options.headless !== true || !workspace || !space || !model || !cwd ||
+      realpathSync(workspace) !== workspace || directories.some(d => realpathSync(d) !== d) || hosts.has(workspace))
+    throw Error('shared OpenCode workspace unavailable');
+  const bin = realpathSync(options.bin);
+  const env = seatProviderEnv(undefined);
+  for (const k of Object.keys(env)) if (k.toUpperCase().startsWith('COTAL_')) delete env[k];
+  const routes = mkdtempSync(join(tmpdir(), 'oc-routes-'));
+  const unavailable = () => { throw Error('shared OpenCode host not ready'); };
+  hosts.set(workspace, unavailable);
+  try {
+    const version = await hostVersion(bin, env);
+    const routeToken = randomBytes(32).toString('base64url');
+    Object.assign(env, {
+      COTAL_OPENCODE_LINE: "2",
+      COTAL_SHARED_DIRS: JSON.stringify(directories), COTAL_SHARED_ROUTES: routes, COTAL_SHARED_PROOF: routeToken,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        plugin: [fileURLToPath(new URL('./shared', import.meta.url))],
+        permission: {'*':'deny',execute:'deny','cotal_*':'allow'},
+        policies: [{action:'tool.use',resource:'execute:*',effect:'deny'}], experimental:{location_idle_timeout:false},
+      }),
+    });
+    const scope = {workspace, space, owner};
+    return await withPrivateServe({bin,cwd,env,port:String(await freePort())}, async host => {
+      await readSettledModels(host.url, host.auth, CATALOG_MODELS_TIMEOUT_MS);
+      const api = privateOpenCodeApi(host.url, host.auth);
+      // OpenCode loads each location lazily. Its subscription must exist before a seat can join.
+      await Promise.all(directories.map(async directory => {
+        const signal = AbortSignal.any([host.signal, AbortSignal.timeout(CATALOG_MODELS_TIMEOUT_MS)]);
+        const read = (path: string) => api<{data:{id?:string}[]}>(openCodeLocation(path, directory), {signal});
+        await awaitOpenCode2Plugins(read, signal);
+        const plugins = await read('/api/plugin');
+        if (host.signal.aborted || !plugins.data.some(p => p.id === 'cotal-shared')) throw Error('shared OpenCode plugin unavailable');
+      }));
+      const shim = fileURLToPath(new URL('./plugin/shared-seat.mjs',import.meta.url));
+      hosts.set(workspace, sharedLaunch(buildLaunch, {...host,...scope,directories,routes,routeToken,model,bin,version,shim,admitting:()=>admitting}));
+      try {
+        return await run({signal:host.signal, routes, stopAdmitting() { admitting = false; }, async sessionDirectory(id) {
+          const {data} = await api<{data:{id:string;location:{directory:string}}}>(`/api/session/${encodeURIComponent(id)}`);
+          if (data.id !== id || !directories.includes(data.location.directory)) throw Error('unexpected OpenCode session location');
+          return data.location.directory;
+        }});
+      } finally { hosts.set(workspace, unavailable); }
+    }, CATALOG_MODELS_TIMEOUT_MS, scope);
+  } finally {
+    hosts.delete(workspace);
+    rmSync(routes, {recursive:true, force:true});
+  }
+}
+
+function buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.
     assertContinuationLaunch(opts);
@@ -301,7 +451,6 @@ export const opencodeConnector: Connector = {
       ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
-  },
-};
+}
 
 registry.register(opencodeConnector);

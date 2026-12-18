@@ -39,6 +39,14 @@ channels; scope `spawn,run,tags,role:default`, so it may spawn, start workflow r
 three left off and no `--full` is refused.
 No ledger row, no access; there is no allow-by-default.
 
+With the separate `agent-apps` scope, the computer's owner can ask its hosted Manager for
+[installed application versions](mesh-commands.mdx#manager-agent-apps). Choose the Manager
+instance and send `{ "op": "list" }`. The service checks its own installation and reads each
+version again. A missing executable reads `missing`. A version it cannot verify reads `unreported`.
+Hermes uses `uv` to prepare its environment at launch, so the service leaves the Hermes version
+unreported. The read does not sign in, open chats or install anything. `--full` alone does not
+include this scope.
+
 `cotal login` also records a handle from what the IdP gives: its preferred user name, else the part
 of its email before the `@`, else its name, the first that is a valid chat name. A
 [chat session](cli-messaging-reference.mdx#chat) appears under it unless you choose another name. The email
@@ -276,7 +284,11 @@ The service's own broker connections renew their credentials before they expire,
 point between half and four fifths of each credential's lifetime and at least a second apart
 within a space. Each reconnects onto its new credential at a moment with no request in flight.
 The connect-credential reader opens a new connection instead, proves its stores on it, and only
-then switches to it, so a renewal never denies a connect. The service also removes expired
+then switches to it, so a renewal never denies a connect. Before it answers a user-mode connect, the callout also writes one connection record for it, a create-only
+`conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` row in the auth store that names the connection by the
+broker's server and client ids. The row lives at least as long as the connection's JWT, and a failed write
+refuses the connect. A service endpoint connection is recorded the same way, under its native root credential.
+The per-row lifetime needs NATS 2.12 or later, and the auth service and the callout replica refuse to bind a broker below it. The service also removes expired
 native-key issuance evidence on a timer. A pass that fails because the store did not answer, as can
 happen while a connection reconnects under load, is retried with growing waits and logged once, and
 the service keeps serving. Evidence that does not parse stops the service and refuses its next start.

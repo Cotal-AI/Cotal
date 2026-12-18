@@ -51,6 +51,7 @@ interface PiMapState {
   tools: Set<string>;
   reasoning: boolean;
   streams: StreamedParts;
+  consumeContinued?: (entryId: string) => boolean;
 }
 
 type PiPart = NonNullable<NonNullable<PiSessionEntry["message"]>["content"]>[number];
@@ -116,6 +117,7 @@ function stopEvents(s: PiMapState, entry: PiSessionEntry, runId: string, ts: num
   }
   if (message.stopReason === "stop" || message.stopReason === "length") {
     if (s.tools.size) throw new Error(`Pi AG-UI: terminal assistant entry ${entry.id} has unclosed native tool calls`);
+    if (entry.id && s.consumeContinued?.(entry.id)) return [];
     s.open = undefined;
     return [runFinished({ threadId: s.threadId, runId, timestamp: ts })];
   }
@@ -152,17 +154,41 @@ function mapDeltas(s: PiMapState, line: Extract<Merged<PiSessionEntry>, { deltas
   return { runId: s.open, events };
 }
 
+export interface TrackedPiMapper {
+  readonly map: RecordMapper<Merged<PiSessionEntry>>;
+  openRun(): string | undefined;
+  forgetOpenRun(runId: string): void;
+}
+
+/** Build a tracked Pi mapper that also exposes the currently open run id and external run closure. */
+export function createTrackedPiMapper(
+  threadId: string,
+  resumedRun?: string,
+  resumedTools: readonly string[] = [],
+  reasoning = false,
+  seed?: StreamSeed,
+  consumeContinued?: (entryId: string) => boolean,
+): TrackedPiMapper {
+  const s: PiMapState = { threadId, open: resumedRun, tools: new Set(resumedTools), reasoning, streams: new StreamedParts(seed), consumeContinued };
+  return {
+    map: (record) => {
+      if ("deltas" in record) return mapDeltas(s, record);
+      const entry = record.harness;
+      if (entry.type !== "message") return null;
+      if (entry.message?.role === "toolResult") return mapToolResult(s, entry);
+      return entry.message?.role === "assistant" ? mapAssistant(s, entry) : null;
+    },
+    openRun: () => s.open,
+    forgetOpenRun: (runId: string) => {
+      if (s.open === runId) s.open = undefined;
+    },
+  };
+}
+
 /** Pi saves completed messages; the delta journal carries what a reply streamed before Pi saved it.
  *  A reply that streamed nothing maps from its saved record alone. User messages have no separable
  *  peer authorship. `reasoning` emits `REASONING_*` for thinking and is off by default. `seed` is
  *  the stream state {@link streamSeed} rebuilt for a restarted emitter. */
 export function createPiMapper(threadId: string, resumedRun?: string, resumedTools: readonly string[] = [], reasoning = false, seed?: StreamSeed): RecordMapper<Merged<PiSessionEntry>> {
-  const s: PiMapState = { threadId, open: resumedRun, tools: new Set(resumedTools), reasoning, streams: new StreamedParts(seed) };
-  return (record) => {
-    if ("deltas" in record) return mapDeltas(s, record);
-    const entry = record.harness;
-    if (entry.type !== "message") return null;
-    if (entry.message?.role === "toolResult") return mapToolResult(s, entry);
-    return entry.message?.role === "assistant" ? mapAssistant(s, entry) : null;
-  };
+  return createTrackedPiMapper(threadId, resumedRun, resumedTools, reasoning, seed).map;
 }

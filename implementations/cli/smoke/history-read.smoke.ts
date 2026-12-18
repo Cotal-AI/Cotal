@@ -61,6 +61,7 @@ import {
 import { awaitBrokerReady, createSuite, killAndAwaitExit, openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, clearCurrent, recordMesh, removeMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { execWords } from "../src/lib/exec-words.js";
 import { clean, nodePty } from "./_console-pty.js";
 import { credentialEnded } from "../src/lib/connect.js";
@@ -503,6 +504,57 @@ function follow(args: string[], env = isolatedEnv) {
   return { child, lines, exited, until, stderr: () => stderr };
 }
 
+async function checkPluginHistory(): Promise<void> {
+  const fixture = await startEnabledPluginSpace();
+  const { space, servers, channel, hiddenChannel, chatChannel } = fixture;
+  try {
+    const writer = await fixture.mintAgent({ post: [channel, hiddenChannel, chatChannel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { kind: "agent", name: "poster" } });
+    await publisher.start();
+    const reader = await fixture.mintAgent({ read: [channel] });
+    const file = join(home, "thread-reader.creds");
+    writeFileSync(file, reader.creds, { mode: 0o600 });
+    const scope = ["--space", space, "--server", servers, "--creds", file, "--json"];
+    await publisher.multicast("ordinary post", { channel: chatChannel });
+    await publisher.multicast("outside grant", { channel: hiddenChannel });
+    const kept = await publisher.multicast("retained thread post", { channel });
+    const snapshot = await run(["history", channel, ...scope]);
+    const report = snapshot.envelope?.result;
+    check("named plugin history uses the scoped reader without a CHAT position or retention report",
+      snapshot.status === 0 && report?.items.length === 1 && report.items[0].id === kept.id &&
+      report.items[0].seq === null && report.retention === null, shown(snapshot));
+    const numeric = await run(["history", channel, "--since", "1", ...scope]);
+    check("a CHAT cursor cannot select plugin history", numeric.status === 1 && numeric.envelope?.error?.code === "USAGE_INVALID", shown(numeric));
+    const denied = await run(["history", hiddenChannel, ...scope]);
+    check("an unrelated plugin thread is refused without returning its post", denied.status === 2 &&
+      denied.envelope?.error?.code === "PERMISSION_DENIED" && !denied.stdout.includes("outside grant"), shown(denied));
+    const all = await run(["history", ...scope]);
+    check("history discovery shows only the explicitly readable thread",
+      all.envelope?.result?.channels.includes(channel) === true && texts(all).includes("retained thread post") &&
+      !all.stdout.includes(hiddenChannel) && !all.stdout.includes("ordinary post"), shown(all));
+    const chatOnly = await fixture.mintAgent({ read: [">"] });
+    const chatFile = join(home, "chat-reader.creds");
+    writeFileSync(chatFile, chatOnly.creds, { mode: 0o600 });
+    const chatScope = ["--space", space, "--server", servers, "--creds", chatFile, "--json"];
+    const ordinary = await run(["history", chatChannel, ...chatScope]);
+    const isolated = await run(["history", channel, ...chatScope]);
+    check("a CHAT wildcard reads ordinary history but does not select plugin history",
+      texts(ordinary).includes("ordinary post") && isolated.status === 2 &&
+      isolated.envelope?.error?.code === "PERMISSION_DENIED" && !isolated.stdout.includes(kept.id), shown(isolated));
+    const live = follow(["history", channel, "--follow", ...scope]);
+    try {
+      await live.until((line) => line.includes('"type":"snapshot"') || line.includes('"type":"error"'));
+      const ready = live.lines.some((line) => line.includes('"type":"snapshot"') && line.includes(kept.id));
+      await publisher.multicast("outside live", { channel: hiddenChannel });
+      const fresh = await publisher.multicast("live thread post", { channel });
+      check("a plugin follow continues on its own thread after the retained snapshot", ready &&
+        await live.until((line) => line.includes('"type":"event"') && line.includes(fresh.id)) &&
+        !live.lines.some((line) => line.includes("outside live")), live.lines);
+    } finally { await killAndAwaitExit(live.child, "SIGINT"); }
+  } finally { await fixture.close(); }
+}
+
 async function checkWatchHistoryHint(watchedSpace: string): Promise<void> {
   const channel = "general";
   const scope = ["--space", watchedSpace];
@@ -585,6 +637,7 @@ try {
     }
     check(`control: the owned broker at ${s} is ready`, ready, s);
   }
+  await checkPluginHistory();
   // Nothing has provisioned history on the open broker yet.
   const empty = await run(["history", "clear", "--server", openServers, "--yes", "--plain"]);
   check("history clear on a fresh open broker reports zero and names the absent chat stream",

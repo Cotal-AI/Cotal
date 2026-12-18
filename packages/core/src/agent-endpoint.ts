@@ -1,5 +1,5 @@
 /**
- * The `agent` endpoint, revision 13 (SPEC 13.22): the fixed command set an agent serves about itself
+ * The `agent` endpoint, revision 16 (SPEC 13.22): the fixed command set an agent serves about itself
  * on the principal route (SPEC 13.21). `prompts`, `prompt` and `prompt-answer` serve the questions
  * an agent's harness stops to ask: a tool permission, a question, a plan, a form. `commands` lists
  * the harness commands and skills the agent runs, `command` queues one, `command-cancel` cancels a
@@ -10,7 +10,8 @@
  * the label it shows in place of that name. `sent` lists what the owner sent it this endpoint open,
  * and `sent-item` reads one item's words, answer and state. `steer` hands the owner's words to the
  * turn the agent is running, for the run the owner is looking at. `turn-now` stops the turn the agent
- * is running and gives it a turn on the owner's words ahead of everything queued. `options` and `set-option` read and
+ * is running and puts the owner's new or queued turn ahead of ordinary work. `queue` reads the take
+ * order and `queue-move` reorders a queued turn within its part. `options` and `set-option` read and
  * change the harness's session settings. `native-controls` reads the harness's native controls (its
  * MCP servers, extensions, saved sessions and the like) as closed typed rows, `native-action` acts on
  * one row, and `native-action-state` reads how far an action got. `model-choices` searches the
@@ -23,9 +24,9 @@
 import { contractDigest } from "./canonical.js";
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
-import { serviceContractTable, singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
+import { compileContract, serviceContractTable, singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
 import type { BrowserContractSource } from "./browser-validators-build.js";
-import { AGENT_CLUSTER_REVISION, AGENT_CLUSTER_URN, AGENT_COMMANDS, type PromptContent } from "./agent-endpoint-schema.js";
+import { AGENT_CLUSTER_REVISION, AGENT_CLUSTER_URN, AGENT_CMD_TURN_NOW, AGENT_COMMANDS, AGENT_TURN_NOW_R13_INPUT_SCHEMA, type PromptContent } from "./agent-endpoint-schema.js";
 import { AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } from "./agent-native-schema.js";
 
 export * from "./agent-endpoint-schema.js";
@@ -65,10 +66,20 @@ export function nativeControlsContractFor(opts: { seatOutputDigest?: string; rea
   const legacy = LEGACY_NATIVE_CONTROLS["native-controls"]!;
   if (opts.readerAccepts === undefined) return legacy;
   if (opts.seatOutputDigest === current.output.closureDigest && opts.readerAccepts.includes(opts.seatOutputDigest)) return current;
-  // A revision 14 seat also explicitly serves the legacy pin. An older seat only serves legacy.
+  // A seat advertising the current digest also serves the legacy pin.
   if ((opts.seatOutputDigest === current.output.closureDigest || opts.seatOutputDigest === legacy.output.closureDigest) &&
       opts.readerAccepts.includes(legacy.output.closureDigest)) return legacy;
   return undefined;
+}
+
+let turnNowText: (typeof AGENT_CONTRACTS)[string] | undefined;
+
+/** The original text-only pin for a `turn-now` call that must also reach revision 13 agents. */
+export function turnNowTextContract(): Readonly<{ input: CompiledContract; output: CompiledContract }> {
+  return turnNowText ??= Object.freeze({
+    input: compileContract({ root: AGENT_TURN_NOW_R13_INPUT_SCHEMA }),
+    output: AGENT_CONTRACTS[AGENT_CMD_TURN_NOW].output,
+  });
 }
 
 /** The cluster document of the current revision, deep-frozen. */

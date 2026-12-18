@@ -1,5 +1,6 @@
 import * as prompts from "../lib/prompts.js";
-import { chatStream, dmStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, readPluginMaintenanceState, standaloneConnectOpts } from "@cotal-ai/core";
+import { chatStream, dmStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { pluginHistoryState } from "../lib/plugin-history.js";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { ConfirmationRequired, CommandFailure, recordOperationSpace, brokerAddressForDisplay, codeSpan, connectOrThrow, connectSpace, credentialRefusalMessage, findCotalRoot, findMesh, hasUserAuthState, isConnectRefusal, isWorkspaceTargetError, oneLine, presentationOf, resolveMeshTarget, userViewAuth, writeResult, type Connection, type Presentation, type Report } from "@cotal-ai/workspace";
 import { canPrompt } from "./meshes-wizard.js";
@@ -31,7 +32,7 @@ export async function hasLocalPluginHistory(conn: Connection): Promise<boolean> 
   if (!conn.auth || !conn.root) return false;
   const creds = await mintCreds(conn.auth, newIdentity(), "provisioner");
   const nc = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ creds, tls: conn.tls }), maxReconnectAttempts: 0 });
-  try { return (await readPluginMaintenanceState(nc, conn.space)).state.enabled; }
+  try { return await pluginHistoryState(nc, conn.space) !== "none"; }
   finally { await nc.close(); }
 }
 
@@ -60,7 +61,7 @@ export async function historyClear(values: Values): Promise<void> {
       }
     }
     const streams = [chatStream(selected.space), ...(values.dms ? [dmStream(selected.space)] : [])];
-    writeResult(presentation, { command: "history", target: { space: selected.space, broker: brokerLabel(selected.server) }, result: { kind: "history-clear-preview", dryRun: true, streams, includeDms: values.dms === true, authorization: "not-checked", retainedCounts: "not-checked", purged: false } }, (result): Report => ({ sections: [{ title: "History clear preview", blocks: [{ kind: "fields", rows: [["Space", selected.space], ["Broker", brokerLabel(selected.server)], ["Scope", "all retained channel history"], ["DM history", result.includeDms ? "included" : "not included"], ["Streams", result.streams.join(", ")], ["Authorization and counts", "not checked"]] }, { kind: "lines", lines: ["Offline target preview only. No connection, purge, agent stop, identity reset or caller issuance was attempted."] }] }] }));
+    writeResult(presentation, { command: "history", target: { space: selected.space, broker: brokerLabel(selected.server) }, result: { kind: "history-clear-preview", dryRun: true, streams, includeDms: values.dms === true, authorization: "not-checked", retainedCounts: "not-checked", purged: false } }, (result): Report => ({ sections: [{ title: "History clear preview", blocks: [{ kind: "fields", rows: [["Space", selected.space], ["Broker", brokerLabel(selected.server)], ["Scope", "retained chat history"], ["DM history", result.includeDms ? "included" : "not included"], ["Streams", result.streams.join(", ")], ["Authorization and counts", "not checked"]] }, { kind: "lines", lines: ["Offline target preview only. No connection, purge, agent stop, identity reset or caller issuance was attempted."] }] }] }));
     return;
   }
   if (!values.yes && (!canPrompt() || presentation === "json")) {

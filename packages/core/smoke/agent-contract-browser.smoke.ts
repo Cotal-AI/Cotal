@@ -63,7 +63,7 @@ const digestInPage = runInContext("(json) => agentContract.agentPromptDigestAsyn
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 check("loading the bundle computed no digest", digests === 0, digests);
 check("the bundle carries the command names, the cluster revision and the closed schemas as data",
-  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CMD_MODEL_CHOICES === "model-choices" && browser.AGENT_CLUSTER_REVISION === 14 && browser.AGENT_CMD_TURN_NOW === "turn-now" && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
+  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CMD_MODEL_CHOICES === "model-choices" && browser.AGENT_CLUSTER_REVISION === 16 && browser.AGENT_CMD_TURN_NOW === "turn-now" && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
   && JSON.stringify(browser.AGENT_COMMANDS) === JSON.stringify(AGENT_COMMANDS) && Object.isFrozen(browser.AGENT_TURN_INPUT_SCHEMA));
 check("the bundle carries the AG-UI frame kind", browser.AGUI_FRAME_KIND === "ag-ui.frame" && browser.isAguiFramePart({ kind: "ag-ui.frame", data: {} }) === true);
 check("the bundle forms and recognises an event channel from the principal grammar",
@@ -136,13 +136,13 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-const previousCommands = AGENT_COMMANDS.filter(c => c.name !== "model-choices" && c.name !== "turn-now")
+const afterRevision11 = new Set(["model-choices", "turn-now", "queue", "queue-move"]);
+const previousCommands = AGENT_COMMANDS.filter(c => !afterRevision11.has(c.name))
   .map(c => c.name === "native-controls" ? { ...c, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : c);
 const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, previousCommands));
 check("the legacy native-controls output and original command set reproduce the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
 check("the source names the current cluster's closure digest", source.clusterDigest === agentClusterArtifacts().closureDigest, source.clusterDigest);
-check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER));
-check("the source label names revision 14", source.label === "ai.cotal.agent@14", source.label);
+check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@16");
 const generated = generateBrowserContracts([source]);
 const pinned = new Set(source.document.commands.flatMap((c) => [c.inputDigest, c.outputDigest]));
 check("the generator accepts the source: one cluster, one validator per distinct schema", generated.clusters === 1 && generated.closures === pinned.size, { clusters: generated.clusters, closures: generated.closures, distinct: pinned.size });
@@ -162,6 +162,13 @@ const validTurn = turn ? validators[turn.inputDigest]?.({ text: "hi", images: [{
 const openTurn = turn ? validators[turn.inputDigest]?.({ text: "hi", extra: 1 }) : undefined;
 check("with string code generation disabled, the turn validator admits a valid turn and refuses an undeclared field", validTurn === true && openTurn === false, { validTurn, openTurn });
 
+const turnNow = clusters[source.clusterDigest]?.commands.find((c) => c.name === "turn-now");
+const turnNowIn = turnNow && validators[turnNow.inputDigest];
+const id = "a".repeat(26), key = "k".repeat(16);
+check("the generated turn-now validator accepts either text or a queued id and refuses a mixed input",
+  turnNowIn?.({ text: "hi", key }) === true && turnNowIn?.({ id, key }) === true
+  && turnNowIn?.({ id, text: "hi", key }) === false && turnNowIn?.({ id, images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }], key }) === false);
+
 const choices = clusters[source.clusterDigest]?.commands.find(c => c.name === "model-choices");
 const modelAnswer = { runtime: { id: "process", startedAt: 1 }, items: [{ model: "fixture/one", variants: ["high"] }], more: false };
 const modelIn = choices && validators[choices.inputDigest], modelOut = choices && validators[choices.outputDigest];
@@ -170,5 +177,16 @@ check("model choice input accepts only a bounded search, not a path or native re
 check("model choice output admits IDs but refuses provider configuration or oversized results",
   modelOut?.(modelAnswer) === true && modelOut?.({ ...modelAnswer, items: [{ ...modelAnswer.items[0], settings: { opaque: true } }] }) === false &&
   modelOut?.({ ...modelAnswer, items: Array.from({ length: 33 }, () => modelAnswer.items[0]) }) === false);
+
+const queue = clusters[source.clusterDigest]?.commands.find(c => c.name === "queue");
+const move = clusters[source.clusterDigest]?.commands.find(c => c.name === "queue-move");
+const queueAnswer = { runtime: modelAnswer.runtime, seq: 1, order: [{ id, kind: "turn" }] };
+check("generated queue validators accept a closed order and one move target",
+  queue !== undefined && move !== undefined && validators[queue.inputDigest]?.({}) === true
+  && validators[queue.outputDigest]?.(queueAnswer) === true
+  && validators[queue.outputDigest]?.({ ...queueAnswer, extra: true }) === false
+  && validators[move.inputDigest]?.({ id, key, to: "front" }) === true
+  && validators[move.inputDigest]?.({ id, key, before: "b".repeat(26), to: "front" }) === false
+  && validators[move.outputDigest]?.({ id, ...queueAnswer }) === true);
 
 finish();

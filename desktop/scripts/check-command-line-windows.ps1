@@ -80,9 +80,13 @@ function Uninstall-Nsis([string]$directory) {
   while ($wait.Elapsed.TotalSeconds -lt 120) {
     if ($launcher.HasExited) {
       if ($launcher.ExitCode -notin @(0, 3010)) { throw "The Windows desktop uninstaller exited with code $($launcher.ExitCode)." }
-      if (!(Test-Path -LiteralPath $application) -and !(Test-Path -LiteralPath $uninstaller) -and
-          !(Get-Process -Name uninstall, Au_ -ErrorAction SilentlyContinue)) {
-        return
+      if (!(Get-Process -Name uninstall, Au_ -ErrorAction SilentlyContinue)) {
+        try {
+          if (!(Test-Path -LiteralPath $application) -and !(Test-Path -LiteralPath $uninstaller)) { return }
+        } catch {
+          # A file pending deletion can deny access. Require a later probe to confirm absence.
+          if ($_.FullyQualifiedErrorId -notlike 'ItemExistsUnauthorizedAccessError,*') { throw }
+        }
       }
     }
     Start-Sleep -Milliseconds 200

@@ -15,17 +15,18 @@
  */
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
-  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
-  AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
+  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
+  AGENT_CLUSTER_URN, AGENT_COMMAND_STATE_DETAIL, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
-  type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
+  type PromptState, type PromptsOutput, type QueueMoveOutput, type QueueMoveTarget, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type TurnNowOutput, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
 import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "./native.js";
 import { NativeReads, type NativeActionArgs } from "./native-session.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
+import { conflictState, QueueSession, type QueueState } from "./queue-session.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
@@ -80,8 +81,12 @@ export interface SessionState {
   /** What the seat's read-back store keeps (SPEC 13.22), read from `sent` whenever presence shows
    *  it changed, with rows the store has evicted marked so. Empty while the seat serves no `sent`. */
   readonly readBack: readonly SentRow[];
+  /** The kept rows match the current process, credential generation and advertised sent counter.
+   *  Absent until a valid read catches up, including after a reconnect. */
+  readonly readBackFresh?: true;
   /** Why the read-back list may be out of date. Never shown as an empty list. */
   readonly readBackStale?: string;
+  readonly queue: QueueState;
   /** The seat's settings, read from `options` whenever presence shows they changed and taken from
    *  each `set-option` reply. Empty while the seat serves no `options` or its harness reads none. */
   readonly options: readonly SessionOption[];
@@ -187,16 +192,22 @@ export class OwnerSession {
   private readingHistory = false;
   private historyAgain = false;
   private readonly promptList = new PromptList();
-  private readonly tracker = new SentTracker(undefined, (id) => this.pins.delete(id));
+  private readonly tracker = new SentTracker(undefined, (id) => { this.pins.delete(id); this.adopted.delete(id); });
   private readonly steerKeys: SteerKeys;
   private readonly sentList = new SentList();
+  private sentSource?: { pin: ProcessPin; generation: number };
   private readonly optionList = new OptionList();
   private readingOptions = false;
   private readingSent = false;
   /** Lists asked for again while their read was out; the read in progress reads once more. */
   private readonly again = new Set<string>();
   private readonly pins = new Map<string, ProcessPin>();
+  /** A send can claim a row first seen during that call, once. Keep the cancel pin check even
+   *  after the reply arrives. The tracker drops this entry with the item. */
+  private readonly adopted = new Map<string, { order: number; claimed: boolean }>();
+  private adoptionOrder = 0;
   private readonly native: NativeReads;
+  private readonly queue: QueueSession;
   private readonly listeners = new Set<(s: SessionState) => void>();
   private extra: Pick<SessionState, "historyUnread" | "payloadsUnread" | "commands" | "usage"> = {};
   private current: SessionState;
@@ -213,9 +224,39 @@ export class OwnerSession {
       changed: () => this.changed(),
     }, now, elapsed ?? (() => globalThis.performance.now()));
     this.log = new FrameLog(transport.seat);
+    this.queue = new QueueSession({
+      presence: () => {
+        const p = transport.presence();
+        const serves = servesOf(p);
+        const pin = serves.sent ? pinOf(p) : undefined;
+        return { turn: serves.turn, ...(pin ? { pin } : {}), ...(p?.sent ? { seq: p.sent.seq } : {}) };
+      },
+      generation: () => transport.credentialGeneration?.() ?? 0,
+      call: (name, args, pin) => within(transport.call(name, args, pin), this.readDeadlineMs, `the agent's ${name} call`),
+      sent: () => this.sentList.snapshot(),
+      takeSent: (out, pin) => this.takeSent(out, pin),
+      failedSent: (why) => this.sentList.failed(why),
+      changed: () => this.changed(),
+      notServed: (why) => new NotServed(why),
+    }, LIST_READS_MAX);
     this.current = this.build();
-    this.stops = [transport.watchPresence(() => { this.observePresence(); void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); void this.native.refresh(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
+    this.stops = [transport.watchPresence(() => this.presenceChanged()), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
     if (transport.watchReconnect) this.stops.push(transport.watchReconnect(() => this.reconnected()));
+    if (transport.watchCredential) this.stops.push(transport.watchCredential((generation) => {
+      this.sentList.invalidate();
+      this.queue.credential(generation);
+      this.changed();
+      void this.refreshSent();
+    }));
+  }
+
+  private presenceChanged(): void {
+    this.queue.presence(true);
+    this.changed();
+    void this.refreshPrompts();
+    void this.refreshSent();
+    void this.refreshOptions();
+    void this.native.refresh();
   }
 
   state(): SessionState {
@@ -343,8 +384,10 @@ export class OwnerSession {
   reconnected(): void {
     this.promptList.invalidate();
     this.sentList.invalidate();
+    this.queue.invalidate("the host reconnected");
     this.optionList.invalidate();
     this.native.readAgain();
+    this.changed();
     void this.loadHistory();
     void this.refreshPrompts();
     void this.refreshSent();
@@ -355,6 +398,7 @@ export class OwnerSession {
    *  refused read changes no row and leaves the list stale. A list at a `seq` already taken with other
    *  content keeps the first and is read again, within the same bound as a moved presence. */
   async refreshSent(): Promise<void> {
+    if (this.queue.active) return this.queue.refresh();
     const list = this.sentList;
     await this.readList({
       name: "sent",
@@ -365,29 +409,76 @@ export class OwnerSession {
       },
       ticket: () => list.ticket,
       read: async (pin, ticket) => {
-        const out = await this.read<SentOutput>(AGENT_CMD_SENT, pin);
-        // A reply that lands once presence shows no read-back list answers for a process that is gone,
-        // and one from another runtime than presence shows now is dropped by the list.
+        const generation = this.transport.credentialGeneration?.() ?? 0;
+        const answer = await within(this.transport.call(AGENT_CMD_SENT, {}, pin), this.readDeadlineMs, "the agent's sent read");
+        if (this.queue.active) return;
+        if (answer.process.uid !== pin.uid || answer.process.runtimeId !== pin.runtimeId ||
+            (answer.generation ?? generation) !== generation || generation !== (this.transport.credentialGeneration?.() ?? 0))
+          throw new Error("the sent reply came from another process or credential");
         if (!servesOf(this.observePresence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
-        if (list.take(out, ticket) !== undefined) return;
-        // The seat's list is what changes an item's status: items it shows as ended end here too. The
-        // list holds no message, so each refusal it ended is owed one read of the seat's own reason.
-        const ended = this.tracker.reconcile(list.rows().filter((r) => r.kept).map((r) => r.item));
-        if (ended.length === 0) return;
-        // Subscribers see `pending` before any read can answer.
-        this.changed();
-        for (const id of ended) void this.readReason(id);
+        this.takeSent(answer.data as SentOutput, pin, ticket, generation);
       },
-      failed: (e) => list.failed(messageOf(e)),
+      failed: (e) => { if (!this.queue.active) list.failed(messageOf(e)); },
       conflict: () => list.conflict,
     });
   }
 
+  private takeSent(out: SentOutput, pin: ProcessPin, ticket = this.sentList.ticket, generation = this.transport.credentialGeneration?.() ?? 0): string | undefined {
+    const why = this.sentList.take(out, ticket);
+    if (why !== undefined) return why;
+    this.sentSource = { pin, generation };
+    this.queue.noteSent(out);
+    this.adoptQueued(pin);
+    this.reconcileSent(out.items);
+    return undefined;
+  }
+
+  private reconcileSent(rows: SentOutput["items"]): void {
+    const pin = this.sentSource?.pin;
+    const matching = rows.filter(row => {
+      const held = this.tracker.get(row.id);
+      if (held?.kind !== row.kind) return false;
+      if (row.kind !== "steer") return true;
+      const steer = held.steer;
+      return pin && steer?.pin?.uid === pin.uid && steer.pin.runtimeId === pin.runtimeId &&
+        row.key === steer.key && row.run?.threadId === steer.run.threadId && row.run.runId === steer.run.runId;
+    });
+    const ended = this.tracker.reconcile(matching);
+    if (ended.length !== 0) this.changed();
+    for (const id of ended) void this.readReason(id);
+  }
+
+  /** Read the queue and its read-back list together. Subsequent refreshes keep the pair current. */
+  async queueOrder(): Promise<QueueState> {
+    await this.queue.open();
+    return this.state().queue;
+  }
+
+  /** Send one move to the current process. An unknown outcome is reconciled by reading the queue. */
+  queueMove(id: string, target: QueueMoveTarget): Promise<QueueMoveOutput> {
+    return this.queue.send(id, target);
+  }
+
+  /** Take on each `queued` turn or command the list just taken shows and this session does not hold,
+   *  as after a reload, pinned to the process that answered that list, so it can be cancelled there.
+   *  Only `queued` is taken on, since only a queued item can be cancelled; nothing is sent again. A
+   *  list answered by a process presence has since replaced adopts nothing. */
+  private adoptQueued(pin: ProcessPin): void {
+    const now = pinOf(this.observePresence());
+    if (!now || now.uid !== pin.uid || now.runtimeId !== pin.runtimeId) return;
+    for (const { item: row, kept } of this.sentList.rows()) {
+      if (!kept || row.status !== "queued" || row.kind === "steer") continue;
+      if (!this.tracker.adopt(row.id, row.kind, row.kind === "turn" ? row.preview ?? "" : row.name, this.now())) continue;
+      this.pins.set(row.id, pin);
+      this.adopted.set(row.id, { order: ++this.adoptionOrder, claimed: false });
+    }
+  }
+
   /** The one read of the seat's own reason for an item the list ended (`detail: "pending"`). It is
    *  bounded by the session's read deadline, made once for the item and never repeated: a failure, a
-   *  deadline, an answer from a process that is no longer the agent's or one that is not well formed all
-   *  end it as `unavailable`, and an answer after that changes nothing. It never changes the item's id,
-   *  kind, code or outcome. */
+   *  deadline, an answer from a process that has stopped being the agent's or one that is not well
+   *  formed all end it as `unavailable`, and an answer after that changes nothing. It never changes the
+   *  item's id, kind, code or outcome. */
   private async readReason(id: string): Promise<void> {
     let seen: CommandState | undefined;
     try {
@@ -417,7 +508,12 @@ export class OwnerSession {
     this.observePresence();
     if (!this.sentList.holds(pin.runtimeId)) throw new Error(`the read-back copy of ${id} came from a process that is no longer the agent's`);
     const detail = this.sentList.detail(id, out);
-    if (!detail.agrees) void this.refreshSent();
+    if (!detail.agrees) {
+      // A paired read may already have taken the list and still be waiting for the order.
+      this.queue.invalidate("the item detail disagrees with the read-back list");
+      this.changed();
+      void this.refreshSent();
+    }
     return detail;
   }
 
@@ -514,6 +610,7 @@ export class OwnerSession {
     // The key and where it went live in `steerKeys`, apart from the rows shown, so a row dropped from
     // the display never turns a lookup into a new steer. A new steer reserves its key before it is
     // sent; asking again needs a key the session still holds, idle, on the same process and in time.
+    const generation = this.transport.credentialGeneration?.() ?? 0;
     const fresh = key === undefined;
     const k = key ?? steerKey();
     const record = fresh ? this.steerKeys.reserve(k, current, text, run) : this.steerKeys.again(k, current, text, run);
@@ -529,7 +626,7 @@ export class OwnerSession {
       // before the hand-over (not executed, no detail) binds none (SPEC 13.22). Anything else says
       // nothing about the hand-over: the key is kept but is no lookup.
       this.steerKeys.settle(k, own ? "bound" : refused?.outcome === "not-executed" && refused.details === undefined ? "free" : "unknown");
-      if (own) this.steered(own.id, text, own.state, steer, pin);
+      if (own) this.steered(own.id, text, own.state, steer, pin, generation);
       else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, e as Error);
       throw e;
     }
@@ -539,7 +636,7 @@ export class OwnerSession {
       if (!this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
       throw new Error("the steer cannot be followed: the agent took it but its reply named no item id");
     }
-    return this.steered(id, text, { kind: "started" }, steer, pin);
+    return this.steered(id, text, { kind: "started" }, steer, pin, generation);
   }
 
   /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
@@ -548,6 +645,23 @@ export class OwnerSession {
     const pin = this.need("turn", "a turn");
     if (images.length) this.need("images", "images with a turn");
     return this.send("turn", text, AGENT_CMD_TURN, { text, ...(images.length ? { images: [...images] } : {}) }, pin);
+  }
+
+  /** Promote a queued turn on its own process. Reuse its request key to retrieve the first receipt. */
+  async turnNow(id: string, key: string): Promise<TurnNowOutput> {
+    if (this.closed) throw new Error("the owner session is closed");
+    const pin = this.need("turnNow", "turn-now");
+    const original = this.pins.get(id);
+    if (original && (original.uid !== pin.uid || original.runtimeId !== pin.runtimeId))
+      throw new NotServed(`turn ${id} belongs to another process`);
+    const description = await this.read<{ descriptor: { clusters: { document?: { urn?: string; revision?: number } }[] } }>("describe", pin);
+    this.stillCurrent(pin, "its agent endpoint description");
+    if (!description?.descriptor?.clusters?.some(({ document }) =>
+      document?.urn === AGENT_CLUSTER_URN && typeof document.revision === "number" && Number.isSafeInteger(document.revision) && document.revision >= 14))
+      throw new NotServed("the agent does not serve turning now by queued id");
+    const out = await this.call<TurnNowOutput>(AGENT_CMD_TURN_NOW, { id, key }, pin);
+    if (out?.id !== id) throw new Error(`turn-now for ${id} answered with another item`);
+    return out;
   }
 
   async interrupt(): Promise<InterruptOutput> {
@@ -731,12 +845,14 @@ export class OwnerSession {
   close(): void {
     this.closed = true;
     this.native.close();
+    this.queue.close();
     for (const stop of this.stops) stop();
     this.listeners.clear();
   }
 
   private build(): SessionState {
     const presence = this.observePresence();
+    this.queue.presence();
     const process = pinOf(presence);
     const stale = this.promptList.stale;
     const refused = this.log.refused + this.historyRefused;
@@ -745,9 +861,11 @@ export class OwnerSession {
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
       frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
-      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
+      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentFresh(process) ? { readBackFresh: true } : {}),
+      ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
       native: this.native.state(),
+      queue: this.queue.state(),
     };
   }
 
@@ -775,28 +893,60 @@ export class OwnerSession {
     return (await this.transport.call(command, args, pin)).data as T;
   }
 
-  private track(id: string, kind: SentKind, label: string, pin: ProcessPin): SentItem {
-    this.pins.set(id, pin);
-    const item = this.tracker.sent(id, kind, label, this.now());
-    this.changed();
-    return item;
+  private sentFresh(current: ProcessPin | undefined): boolean {
+    const source = this.sentSource;
+    return !this.closed && current !== undefined && source?.pin.uid === current.uid &&
+      source.pin.runtimeId === current.runtimeId && source.generation === (this.transport.credentialGeneration?.() ?? 0) &&
+      this.sentList.holds(current.runtimeId) && !this.sentList.dirty;
+  }
+
+  /** Only a fresh list from the same process and credential can advance a late reply. */
+  private currentSentRow(id: string, pin: ProcessPin, generation: number) {
+    if (this.closed) return;
+    const current = pinOf(this.observePresence());
+    if (current?.uid === pin.uid && current.runtimeId === pin.runtimeId &&
+        this.sentSource?.generation === generation && this.sentFresh(current)) return this.sentList.row(id);
   }
 
   /** Send a `turn` or `command` and track the id its reply names. A refusal whose effect is
    *  `executed` or `unknown`, a rejection that is not a {@link CallRefused} (whose effect is not
-   *  known), and a reply that names no id or an id already held each leave the item in `sent` as
-   *  `lost` and reject. Only a refusal that did not execute leaves no item. */
+   *  known), and a reply that names no id or repeats an earlier send each leave the item in `sent`
+   *  as `lost` and reject. Only a refusal that did not execute leaves no item. */
   private async send(kind: SentKind, label: string, command: string, args: Record<string, unknown>, pin: ProcessPin): Promise<SentItem> {
-    let data: unknown;
+    const before = this.adoptionOrder;
+    const previous = this.sentList.snapshot();
+    const generation = this.transport.credentialGeneration?.();
+    let answer;
     try {
-      data = await this.call<unknown>(command, args, pin);
+      answer = await this.transport.call(command, args, pin);
     } catch (e) {
       const outcome = e instanceof CallRefused ? e.outcome : "unknown";
       if (outcome !== "not-executed") this.unconfirmed(kind, label, `${outcome === "executed" ? "the agent took it but its reply failed" : "it may have been queued"}: ${(e as Error).message}`);
       throw e;
     }
+    const { data } = answer;
     const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
-    if (id !== undefined && !this.tracker.get(id)) return this.track(id, kind, label, pin);
+    if (id !== undefined && !(previous?.runtime.id === pin.runtimeId && previous.items.some((i) => i.id === id))) {
+      const held = this.tracker.get(id);
+      const matches = answer.process.uid === pin.uid && answer.process.runtimeId === pin.runtimeId &&
+        generation === this.transport.credentialGeneration?.() && (answer.generation === undefined || answer.generation === generation);
+      if (!held) {
+        // The first list may have skipped queued, so there was nothing to adopt.
+        const listed = matches && this.currentSentRow(id, pin, generation ?? 0);
+        this.pins.set(id, pin);
+        const item = this.tracker.sent(id, kind, label, this.now());
+        if (listed && listed.kind === kind) this.reconcileSent([listed]);
+        this.changed();
+        return this.tracker.get(id) ?? item;
+      }
+      const row = this.adopted.get(id);
+      const source = this.pins.get(id);
+      if (matches && row && row.order > before && !row.claimed && held.kind === kind &&
+          source?.uid === pin.uid && source.runtimeId === pin.runtimeId) {
+        row.claimed = true;
+        return held;
+      }
+    }
     const why = id === undefined ? "the agent took it but its reply named no item id" : `the agent took it but its reply named ${id}, which an earlier item already has`;
     this.unconfirmed(kind, label, why);
     throw new Error(`the ${kind} cannot be followed: ${why}`);
@@ -812,11 +962,17 @@ export class OwnerSession {
     this.changed();
   }
 
-  private steered(id: string, text: string, state: CommandState, steer: NonNullable<SentItem["steer"]>, pin: ProcessPin): SentItem {
+  private steered(id: string, text: string, state: CommandState, steer: NonNullable<SentItem["steer"]>, pin: ProcessPin, generation: number): SentItem {
     this.pins.set(id, pin);
     const item = this.tracker.steered(id, text, this.now(), state, steer);
+    // The list may already have settled this steer while its pending reply was in flight.
+    // Reconcile before notifying listeners, without asking the agent to steer again.
+    if (item.state.kind === "taken" && item.steer?.key === steer.key) {
+      const row = this.currentSentRow(id, pin, generation);
+      if (row) this.reconcileSent([row]);
+    }
     this.changed();
-    return item;
+    return this.tracker.get(id) ?? item;
   }
 
   /** Read or cancel a sent item at the process that queued it. No process answering, for an item
@@ -824,12 +980,30 @@ export class OwnerSession {
   private async readItem(id: string, command: string): Promise<SentItem | undefined> {
     const pin = this.pins.get(id);
     if (!pin) return this.tracker.get(id);
+    if (command === AGENT_CMD_COMMAND_CANCEL && this.adopted.has(id)) {
+      const now = pinOf(this.observePresence());
+      if (!now || now.uid !== pin.uid || now.runtimeId !== pin.runtimeId)
+        throw new NotServed("another process now serves the agent, not the one that queued this item, so it was not cancelled");
+    }
+    const generation = this.transport.credentialGeneration?.() ?? 0;
     try {
       const out = await this.call<{ state: CommandState }>(command, { id }, pin);
       return this.tracker.update(id, out.state);
     } catch (e) {
-      if (e instanceof CallRefused && e.code === "unavailable") return this.tracker.unanswered(id, e.message);
-      if (e instanceof CallRefused && e.code === "conflict" && command === AGENT_CMD_COMMAND_CANCEL) return this.readItem(id, AGENT_CMD_COMMAND_STATE);
+      // An aborted observation also reports unavailable, but its outcome is unknown.
+      if (e instanceof CallRefused && e.code === "unavailable" && e.outcome === "not-executed") return this.tracker.unanswered(id, e.message);
+      if (e instanceof CallRefused && e.code === "conflict" && command === AGENT_CMD_COMMAND_CANCEL) {
+        // The conflict can be the last reply from the process. A cancelled item would have answered ok.
+        const details = e.details?.filter((d) => d.kind === AGENT_COMMAND_STATE_DETAIL);
+        const detail = details?.length === 1 ? details[0] : undefined;
+        if (e.outcome === "not-executed" && e.process?.uid === pin.uid && e.process.runtimeId === pin.runtimeId &&
+            (e.generation ?? generation) === generation && (this.transport.credentialGeneration?.() ?? 0) === generation &&
+            detail && Object.keys(detail).length === 2) {
+          const state = conflictState(detail.state);
+          if (state && state.kind !== "taken" && state.kind !== "cancelled") return this.tracker.update(id, state);
+        }
+        return this.readItem(id, AGENT_CMD_COMMAND_STATE);
+      }
       throw e;
     } finally {
       this.changed();

@@ -53,7 +53,7 @@ def _db(runner: Any) -> Any:
     return db
 
 
-def _current(runner: Any, source: Any) -> Optional[str]:
+def current_session(runner: Any, source: Any) -> Optional[str]:
     """The session the operator chat runs now, without creating one."""
     store = getattr(runner, "session_store", None)
     if store is None:
@@ -137,7 +137,7 @@ def extensions(source: Any) -> dict:
 def sessions(runner: Any, source: Any) -> dict:
     """This platform's sessions, archived ones included, newest activity first."""
     db = _db(runner)
-    current = _current(runner, source)
+    current = current_session(runner, source)
     listed = db.list_sessions_rich(source=SOURCE, limit=SESSIONS_MAX, include_archived=True, order_by_last_active=True)
     return {
         "rows": [
@@ -182,7 +182,7 @@ def settings(runner: Any, source: Any) -> dict:
 
 def _automatic_compression(runner: Any, source: Any) -> Optional[bool]:
     """Read the same cached AIAgent that the 0.19.0 gateway constructed for this chat."""
-    session = _current(runner, source)
+    session = current_session(runner, source)
     if session is None:
         return None
     key = runner._session_key_for_source(source)
@@ -194,7 +194,7 @@ def _automatic_compression(runner: Any, source: Any) -> Optional[bool]:
         if getattr(agent, "session_id", None) != session:
             return None
         enabled = getattr(agent, "compression_enabled", None)
-    return enabled if type(enabled) is bool and _current(runner, source) == session else None
+    return enabled if type(enabled) is bool and current_session(runner, source) == session else None
 
 
 def _qualified_inventory_version() -> bool:
@@ -216,7 +216,7 @@ def tasks(runner: Any, source: Any) -> dict:
         raise NativeRefused("bad-request", "the gateway does not serve native tasks")
     from tools.async_delegation import list_async_delegations
 
-    session = _current(runner, source)
+    session = current_session(runner, source)
     if session is None:
         return {"session": None, "rows": []}
     routing_key = runner._session_key_for_source(source)
@@ -231,7 +231,7 @@ def tasks(runner: Any, source: Any) -> dict:
         if not isinstance(key, str) or not key or len(key) > 128 or not isinstance(status, str) or len(rows) == 128:
             raise RuntimeError("Hermes returned a malformed or oversized delegation snapshot")
         rows.append({"key": key, "state": states.get(status, "unknown")})
-    if _current(runner, source) != session:
+    if current_session(runner, source) != session:
         raise NativeRefused("failed-precondition", "the gateway changed sessions during the task read")
     return {"session": session, "rows": rows}
 
@@ -244,7 +244,7 @@ def checkpoints(runner: Any, source: Any) -> dict:
     running = runner._running_agents
     if routing_key in running:
         raise NativeRefused("failed-precondition", "wait for the Hermes turn to finish")
-    session = _current(runner, source)
+    session = current_session(runner, source)
     if session is None:
         return {"session": None, "rows": []}
     db = _db(runner)
@@ -266,7 +266,7 @@ def checkpoints(runner: Any, source: Any) -> dict:
                 raise RuntimeError("Hermes returned an invalid transcript coordinate")
             rows.append({"key": str(key)})
             pending = False
-    if _current(runner, source) != session or routing_key in runner._running_agents:
+    if current_session(runner, source) != session or routing_key in runner._running_agents:
         raise NativeRefused("failed-precondition", "the Hermes session changed during the checkpoint read")
     return {"session": session, "rows": rows[-256:][::-1]}
 
@@ -283,7 +283,7 @@ def fork_source(runner: Any, source: Any, directory: Any) -> dict:
     routing_key = runner._session_key_for_source(source)
     if routing_key in runner._running_agents:
         raise NativeRefused("failed-precondition", "wait for the Hermes turn to finish")
-    session = _current(runner, source)
+    session = current_session(runner, source)
     if session is None:
         raise NativeRefused("not-found", "the operator chat has no session to fork")
     db = _db(runner)
@@ -302,7 +302,7 @@ def fork_source(runner: Any, source: Any, directory: Any) -> dict:
     text = json.dumps(export, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(text.encode("utf-8")) > FORK_BYTES_MAX:
         raise NativeRefused("failed-precondition", "the Hermes session is larger than a live fork carries")
-    if _current(runner, source) != session or routing_key in runner._running_agents:
+    if current_session(runner, source) != session or routing_key in runner._running_agents:
         raise NativeRefused("failed-precondition", "the Hermes session changed during the fork read")
     return {"session": session, "snapshot": text}
 
@@ -353,7 +353,7 @@ def act(runner: Any, source: Any, frame: dict) -> dict:
         return {"title": db.get_session_title(key)}
     if action == "archive":
         archived = frame.get("archived") is True
-        if archived and key == _current(runner, source):
+        if archived and key == current_session(runner, source):
             raise NativeRefused("failed-precondition", "the operator chat runs this session now")
         db.set_session_archived(key, archived)
         return {"archived": bool((db.get_session(key) or {}).get("archived"))}

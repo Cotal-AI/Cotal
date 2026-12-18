@@ -422,9 +422,14 @@ browser libraries, with each one's name, version, license, and sha512. Those lib
 DOMPurify, ship as opaque `dist` bytes and are not runtime dependencies.
 
 Every connector bundle reads the same `cotal_docs` data (`docs-bundle.bin`, `docs-index.bin`,
-`SEEDED_SHARED_FILES`) from beside itself. The prepack therefore ships one copy of each file in
-`seeded-connectors/_shared/` and removes the per-connector copies. It refuses copies that differ.
-`_shared/placements.json` records each file's sha256 and every path the prepack removed it from.
+`SEEDED_SHARED_FILES`) from beside itself. `cotal-ai` already ships those files in the
+`@cotal-ai/connector-core` it depends on, so the prepack removes the per-connector copies and refuses
+any that differ from that one. `seeded-connectors/_shared/placements.json` (version 2) records each
+file's sha256 and every path the prepack removed it from, and the seed store reads the bytes from
+connector-core's `docs-bundle.bin` and `docs-index.bin` exports, resolved from the `cotal-ai` folder that
+owns the payload, checks the bytes against the recorded digest and writes those same bytes. The digest
+proves the bytes and says nothing about where the file was found. A version 1 manifest, from an earlier
+release, has the files beside it in `_shared` and is read the same way.
 
 `seed/paths.ts:shippedSourceDir` resolves each payload. In a source checkout it is the live source
 directory, `extensions/<pkg>` for a connector and `implementations/web` for `web`. In a published
@@ -443,8 +448,9 @@ After reconciliation, garbage collection removes older generations only when no 
 references them. It makes those generations' directories owner-writable before removal, including
 read-only staging trees left by an older failed seed.
 
-`ext add --install-links` reifies the `file:` dependency from that stable path. A volatile source
-would fail to re-reify. `ext add` then junction-links each `@cotal-ai/*` peer to the binary's own
+`ext add` passes the physical paths of the seed payload and the extensions folder to npm with
+`--install-links`. This keeps the lock valid when the config folder is a symlink and a later write
+replaces the selected copy. `ext add` then junction-links each `@cotal-ai/*` peer to the binary's own
 copy, and relinks the peers of every other installed package. It skips a recorded package whose
 directory is gone, with a warning.
 
@@ -475,6 +481,8 @@ record:
 - It compares the prefix tree with its lock once. An optional entry can leave this host out through
   its `os`, `cpu`, or `libc` list, under npm's own `checkPlatform` rule with negations and `any`
   included. Such an entry is absent by design, and verify mode does not count it as missing.
+  npm 10 checks `libc` during installation but leaves it out of the lock. When that field is absent,
+  Cotal uses the release's `libc` list only if the package name, version and integrity hash all match.
 - Extension installs and removals explicitly include optional dependencies and enable the prefix
   lockfile, even when npm configuration sets `omit=optional` or `package-lock=false`. Host-compatible
   native packages are installed, npm still excludes packages for other platforms, and
@@ -580,8 +588,12 @@ built-ins and the optional extensions together, into one stage, and promotes tha
 A missing first-party operator package does not void the proof of a built-in that is already
 identical. The check still includes hoisted dependencies. If only the operator reinstall fails,
 `cotal update` names the package, exits non-zero and leaves no seed cursor. If the same update
-also needed to reinstall a built-in, the failed cursor stays. For automatic operator reconciliation,
-npm uses its configured request timeout (five minutes per request by default) and fetch retries. If
+also needs to reinstall a built-in, an in-place failure leaves its cursor. When the CLI works on
+[a separate copy](cli-installation.mdx), a failed update leaves the selected copy and any existing
+cursor unchanged.
+
+For automatic operator reconciliation, npm uses its configured request timeout (five minutes per
+request by default) and fetch retries. If
 the stopped installer reports no route, a DNS failure, a refused connection or an offline cache miss,
 the CLI warns and runs the command without advancing the seed stamp. It defers another automatic
 attempt for 60 seconds using the `seed/operator-fetch.retry` file. Each command that defers an attempt

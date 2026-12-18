@@ -166,8 +166,12 @@ delivery and history grants are keyed to (none for the `observer` and `admin` pr
 issued and when it expires, the channels it may read and post to, and whether it may read every DM
 in the space, only its own, or none. `revokedAt` is when the space's account on this machine revoked
 the file's key with `auth revoke-credential`, and `null` when no revocation of it is recorded here. It reads the file as every `--creds` file is read and decodes
-the claims without checking the signature or contacting the broker, which enforces them. When the
-permissions name no single space, `space`, `read`, `post` and `dms` are `null`, and the run is
+the claims without checking the signature or contacting the broker, which enforces them.
+A chat wildcard appears as `all chat` in the credential report. JSON keeps `"all"` for a chat
+wildcard alone and uses `">"` alongside explicit plugin grants. The report lists fully granted
+plugin patterns by their `ext` names and omits a pattern if a deny overlaps it. The file cannot
+tell you whether the space currently routes plugin channels separately.
+When the permissions name no single space, `space`, `read`, `post` and `dms` are `null`, and the run is
 `partial` (exit 4) with `CREDENTIAL_SPACE_UNKNOWN`. `--creds` takes no `--space` or `--server`.
 An unregistered `--space` is refused even with `--server`. Server addresses in the identity report
 and connection refusals omit URL user information, query strings and fragments, and escape terminal

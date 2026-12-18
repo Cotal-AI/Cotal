@@ -966,7 +966,8 @@ A personal connection makes manager calls only with its own selected grant.
 
 A seat Cotal launched streams its reply text while its command mod runs. The mod reads the lines
 Claude Code shows as a reply streams, its `MessageDisplay` event, and relays them to the seat at
-most once every 250 ms. The seat writes them to the thread's delta journal, and a client sees the
+most once every 250 ms. The seat writes a line to the thread's delta journal only when its native
+session ID and transcript path match the conversation the seat is recording. A client sees the
 reply grow in whole lines. Claude Code's transcript records neither the id a streamed message
 carries nor its turn, only the prompt it belongs to. So the tie is order: the mod numbers a prompt's
 messages in the order they stream, and the connector numbers that prompt's saved text blocks the
@@ -974,7 +975,9 @@ same way. The saved text is always the text of record. Lines that arrive after t
 saved publish nothing. A saved text that does not begin with what streamed under its number ends
 the streamed message, and the saved text is then published as a message of its own. A turn's end
 also ends a stream no saved text closed. A subagent's reply does not stream, and neither does a
-reply while no mod serves the session.
+reply while no mod serves the session. The mod discards unsent lines when the command reader
+reconnects or the conversation ends. This also applies when `/clear` or `/resume` keeps the same
+reader. The saved reply supplies that text in the original conversation.
 
 An assistant text that Claude Code's terminal shows nothing for publishes nothing. These are
 "No response requested.", which Claude Code writes when it closes a turn itself, as on a resume
@@ -1080,7 +1083,9 @@ Tool arguments (`TOOL_CALL_ARGS`) and results (`TOOL_CALL_RESULT`) use the separ
 subject `cotal.<space>.evp.<owner>.<actor>` and stream `EVP_<space>`. The ordinary event channel
 still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTOM` event
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
-A connector whose harness record does not say whether a call failed leaves `isError` out.
+A connector whose harness record does not say whether a call failed leaves `isError` out. A
+`cotal_run` call that started a run also gets `cotal.runStarted` with `{ toolCallId, runId }`, and
+nothing else of its result ([SPEC 13.19](../SPEC.md#1319-private-tool-results)).
 
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the

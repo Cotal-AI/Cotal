@@ -18,8 +18,9 @@
  *  - `THINK` adds a reasoning part before the text (cell 11).
  *  - `FAIL:<status>` answers the request with that HTTP status and an error body, so a harness's turn
  *    ends on a provider error. No cell of the live conformance checklist uses it.
- *  - An image in the request is answered with `IMAGE-SEEN red` when its first pixel is red, which
- *    the suite's red PNG is (cell 3).
+ *  - An image in the current prompt or its tool results gets `IMAGE-SEEN red` when its first
+ *    pixel is red, which the suite's red PNG is (cell 3). An image earlier in the history does not
+ *    count, so a text turn after an image turn is not told it saw one (cell 30).
  *
  * Every request is recorded in `requests()` with the text the model saw and the model id, so a cell
  * can check what reached the provider, not only what the harness reported.
@@ -40,7 +41,10 @@ export interface SeenRequest {
   /** Tool names the request offered. */
   tools: string[];
   images: number;
+  /** Images attached to the last user message itself. */
   lastImages: number;
+  /** Images in that message and the tool results that followed it. */
+  turnImageUrls: string[];
   /** The request's own ask for reasoning, as it sent it, when it sent one. */
   asked?: string;
 }
@@ -95,7 +99,6 @@ function contentParts(content: unknown): { texts: string[]; images: string[] } {
     const url = (part.image_url as Json | string | undefined);
     const imageUrl = typeof url === "string" ? url : typeof (url as Json | undefined)?.url === "string" ? ((url as Json).url as string) : undefined;
     if (imageUrl) images.push(imageUrl);
-    if (part.type === "input_image" && typeof part.image_url === "string") images.push(part.image_url);
     const src = part.source as Json | undefined;
     if (part.type === "image" && typeof src?.data === "string") images.push(`data:${src.media_type};base64,${src.data}`);
   }
@@ -108,6 +111,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
   const users: string[] = [];
   const images: string[] = [];
   let lastImages = 0;
+  let turnImageUrls: string[] = [];
   let toolResult = false;
   if (api === "responses" && typeof body.instructions === "string") texts.push(body.instructions);
   if (api === "messages") texts.push(...contentParts(body.system).texts);
@@ -116,17 +120,18 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const t = msg.type as string | undefined;
     // A tool result answers the current turn only when it comes after the turn's user text; one
     // earlier in the history belongs to a finished turn.
-    if (t === "function_call_output" || msg.role === "tool") toolResult = true;
     if (t === "function_call_output" && typeof msg.output === "string") texts.push(msg.output);
     const content = asArray(msg.content);
-    const carriesResult = content.some((p) => (p as Json).type === "tool_result");
-    if (carriesResult) toolResult = true;
     const parts = contentParts(content);
     texts.push(...parts.texts);
     images.push(...parts.images);
-    if ((msg.role === "user" || t === "agent_message") && parts.texts.length && !carriesResult) {
+    if (t === "function_call_output" || msg.role === "tool" || content.some((p) => (p as Json).type === "tool_result")) {
+      toolResult = true;
+      turnImageUrls.push(...parts.images);
+    } else if ((msg.role === "user" || t === "agent_message") && (parts.texts.length || parts.images.length)) {
       users.push(parts.texts.join("\n"));
       lastImages = parts.images.length;
+      turnImageUrls = parts.images;
       toolResult = false;
     }
   }
@@ -134,7 +139,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const tool = t as Json;
     return String((tool.function as Json | undefined)?.name ?? tool.name ?? tool.type ?? "");
   }).filter(Boolean);
-  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, lastImages, asked: reasoningAsked(body) };
+  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, lastImages, turnImageUrls, asked: reasoningAsked(body) };
 }
 
 /** Whether the request asked the model for its reasoning: Anthropic `thinking`, OpenAI `reasoning`. */
@@ -210,7 +215,7 @@ function shellAlias(name: string, args: string, offered: string[]): { name: stri
   return { name: "exec_command", args: JSON.stringify({ cmd: argv.at(-1) ?? "", ...rest }) };
 }
 
-function plan(seen: SeenRequest, imageUrls: string[]): Plan {
+function plan(seen: SeenRequest): Plan {
   if (seen.last.includes("Do not include the <template> tags") && seen.last.includes("Return only the structured summary")) {
     return { chunks: ["## Objective\n- Retain the disposable fixture context."], delayMs: 0, hold: false };
   }
@@ -230,7 +235,7 @@ function plan(seen: SeenRequest, imageUrls: string[]): Plan {
   if (toolMatch && !seen.toolResult) return { chunks: [], delayMs: 0, hold: false, tool: shellAlias(toolMatch[1]!, toolMatch[2]!, seen.tools), think };
   const words: string[] = [];
   if (seen.toolResult) words.push("TOOL-DONE");
-  if (imageUrls.length) words.push(imageUrls.some(firstPixelRed) ? "IMAGE-SEEN red" : "IMAGE-SEEN other");
+  if (seen.turnImageUrls.length) words.push(seen.turnImageUrls.some(firstPixelRed) ? "IMAGE-SEEN red" : "IMAGE-SEEN other");
   // A harness that describes an image with its own vision call first (Hermes) hands the model that
   // description instead of the image; the model answers from it.
   else if (/IMAGE-SEEN red/.test(last)) words.push("IMAGE-SEEN red");
@@ -349,7 +354,10 @@ async function messages(res: ServerResponse, body: Json, p: Plan): Promise<void>
 }
 
 /** Start the provider on 127.0.0.1. `models` is what `GET /v1/models` lists. */
-export async function startMockProvider(models: readonly string[]): Promise<MockProvider> {
+export async function startMockProvider(
+  models: readonly string[],
+  toolForTurn?: (request: Readonly<SeenRequest>) => Plan["tool"] | Promise<Plan["tool"]>,
+): Promise<MockProvider> {
   const seen: SeenRequest[] = [];
   let nextReplyDelay = 0;
   let armed: { arrived: boolean; sampled?: boolean; gate: Promise<void>; open: () => void; options: ErrorHoldOptions } | undefined;
@@ -381,8 +389,8 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
           await sleep(delay);
           if (res.destroyed) return;
         }
-        const imageUrls = (api === "responses" ? asArray(body.input) : asArray(body.messages)).flatMap((m) => contentParts((m as Json).content).images);
-        const p = plan(r, imageUrls);
+        const tool = await toolForTurn?.(r);
+        const p: Plan = tool ? { chunks: [], delayMs: 0, hold: false, tool } : plan(r);
         if (p.fail !== undefined) {
           const held = armed;
           armed = undefined;

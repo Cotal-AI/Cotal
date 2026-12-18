@@ -42,7 +42,7 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
-import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT } from "./agent-endpoint-schema.js";
+import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
 import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
 // ---- the serve table ---------------------------------------------------------------------------
@@ -104,6 +104,7 @@ interface ServedCommand<C> {
   command: string;
   class: EpClass;
   digests?: { input: string; output: string };
+  previousInput?: CompiledContract;
   validate: { args: ContractValidator; output: ContractValidator };
   handler: (ctx: C) => Promise<unknown> | unknown;
 }
@@ -213,14 +214,17 @@ async function assertTargetCurrent(env: EndpointRequest, resolve: EpTargetResolv
  *  digest PRESENCE for every non-describe command; here the pinned values must EQUAL the served
  *  contract. `describe` has no contract to pin (`digests` absent exactly there), so a digest
  *  carried on it cannot be honored — `contract-mismatch`, never silently ignored. */
-function bindContract(env: EndpointRequest, def: Pick<ServedCommand<unknown>, "digests">): void {
+function bindContract(env: EndpointRequest, def: Pick<ServedCommand<unknown>, "digests" | "previousInput" | "validate">): ContractValidator {
   if (def.digests === undefined) {
     if (env.op.inputDigest !== undefined || env.op.outputDigest !== undefined)
       throw new EpEnvelopeError("contract-mismatch", "describe pins no contract; a digest carried on it cannot be honored (SPEC 13.7)");
-    return;
+    return def.validate.args;
   }
-  if (env.op.inputDigest !== def.digests.input || env.op.outputDigest !== def.digests.output)
-    throw new EpEnvelopeError("contract-mismatch", `pinned digests ${env.op.inputDigest}/${env.op.outputDigest} do not match the served contract ${def.digests.input}/${def.digests.output}; a member that cannot honor a pinned digest rejects, never coerces (SPEC 13.7)`);
+  if (env.op.outputDigest === def.digests.output) {
+    if (env.op.inputDigest === def.digests.input) return def.validate.args;
+    if (def.previousInput && env.op.inputDigest === def.previousInput.closureDigest) return def.previousInput.validate;
+  }
+  throw new EpEnvelopeError("contract-mismatch", `pinned digests ${env.op.inputDigest}/${env.op.outputDigest} do not match the served contract ${def.digests.input}/${def.digests.output}; a member that cannot honor a pinned digest rejects, never coerces (SPEC 13.7)`);
 }
 
 /** §13.2/§13.7 registered admission at the pre-effect seam: a command serves ONLY the form its
@@ -349,12 +353,12 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     if (def === undefined)
       throw new EpEnvelopeError("unimplemented", `command "${parsed.command}" is not served here`);
     assertClassMatches(env, def.class);
-    bindContract(env, def);
+    const validateArgs = bindContract(env, def);
     // §13.2: the command admits only its declared form — before args validation, so an
     // unadmitted form learns nothing about the input contract.
     steps.admit(parsed, def);
     // §13.7: args validate against the input schema BEFORE any effect (bad-request).
-    assertArgsValid(def.validate.args, env.args);
+    assertArgsValid(validateArgs, env.args);
     const obligations = await steps.beforeEffect(env, parsed, def);
     const requestId = env.id;
     const ctx = steps.context({
@@ -829,6 +833,12 @@ function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, c
   };
 }
 
+function principalPreviousInput(endpoint: string, cluster: ClusterDocument, command: string): CompiledContract | undefined {
+  if (endpoint === AGENT_ENDPOINT && cluster.urn === AGENT_CLUSTER_URN && cluster.revision >= 14 && command === AGENT_CMD_TURN_NOW)
+    return turnNowTextContract().input;
+  return undefined;
+}
+
 /** One subscription of a process to its own principal-route subject. */
 export interface EpPrincipalServeHandle {
   /** The subject this process serves. */
@@ -902,6 +912,7 @@ export function servePrincipalRoute(
     defs.push({
       command: def.command, class: "ephemeral",
       digests: { input: decl.inputDigest, output: decl.outputDigest },
+      previousInput: principalPreviousInput(serve.endpoint, cluster, def.command),
       validate: { args: input.validate, output: output.validate },
       authorities: new Set(decl.authorities),
       handler: def.handler,

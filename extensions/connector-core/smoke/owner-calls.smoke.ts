@@ -40,8 +40,8 @@ function setup() {
 }
 
 /** Run a call and record every way it settles, so a second settle is seen. */
-function track(call: Promise<EpAttributedReply>) {
-  const seen: ({ value: EpAttributedReply } | { error: Error })[] = [];
+function track<T>(call: Promise<T>) {
+  const seen: ({ value: T } | { error: Error })[] = [];
   const done = call.then((value) => { seen.push({ value }); }, (error: Error) => { seen.push({ error }); });
   return { seen, done };
 }
@@ -57,6 +57,36 @@ try {
     await call.done;
     check("1a the open call is on record", open === 1, { open });
     check("1b once it answers, its caller has the reply and the record is gone", call.seen.length === 1 && "value" in call.seen[0]! && s.owner.inFlight?.(s.port) === 0, { seen: call.seen.length, after: s.owner.inFlight?.(s.port) });
+  }
+
+  console.log("[1c] a pending mention lookup belongs to its original port");
+  {
+    const pointer = { channel: "ext.sample.thread", message: "m", seq: 4 };
+    let answer!: () => void;
+    const pending = new Promise<undefined>((resolve) => { answer = () => resolve(undefined); });
+    const ep = Object.assign(new EventEmitter(), {
+      channelRoutingMode: () => "isolated",
+      channelFrontier: async (channel: string) => channel === pointer.channel ? 4 : 0,
+      readPluginMentionHistory: (p: typeof pointer) => {
+        check("1c the endpoint receives the original pointer", p === pointer);
+        return pending;
+      },
+    });
+    const owner = new AgentOwner(ep as unknown as CotalEndpoint, { log: () => {} });
+    const port = owner.port();
+    check("1d routing and the scoped frontier come from the current endpoint",
+      port.read.channelRoutingMode() === "isolated" && await port.read.channelFrontier(pointer.channel) === 4);
+    const call = track(port.call.readPluginMentionHistory(pointer));
+    check("1e the mention lookup is on record", owner.inFlight(port) === 1);
+    owner.retire(port, { drainMs: 20 });
+    await sleep(60);
+    answer();
+    await call.done;
+    await owner.drained(port);
+    const first = call.seen[0];
+    check("1f the deadline settles the lookup once as unknown and drops the late answer",
+      call.seen.length === 1 && first && "error" in first && first.error instanceof EpEnvelopeError &&
+      first.error.outcome === "unknown" && owner.inFlight(port) === 0);
   }
 
   console.log("[2] a call admitted before its port was retired answers its own caller");

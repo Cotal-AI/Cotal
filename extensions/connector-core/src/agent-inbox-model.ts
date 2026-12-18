@@ -1,7 +1,7 @@
 // The inbox item shapes, limits and small pure helpers the AgentInbox class works with, moved verbatim
 // from agent-inbox.ts. agent-inbox.ts re-exports the ones other modules import, so their paths are unchanged.
 import { createHash } from "node:crypto";
-import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, type CotalMessage, type Delivery } from "@cotal-ai/core";
+import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort, ReceiptResult } from "./agent-port.js";
 
@@ -211,6 +211,20 @@ export interface ExactDrainResult {
   missingKeys: string[];
   /** Receive keys whose acknowledgments failed and are awaiting broker redelivery. */
   failedAckKeys?: string[];
+}
+
+/** Only a single bodyless data part can represent a plugin mention. Its sender still needs verification. */
+export function pluginMentionPointer(m: CotalMessage): PluginMentionPointer | undefined {
+  const [part] = m.parts;
+  if (m.parts.length !== 1 || part?.kind !== "data" || !part.data || typeof part.data !== "object") return;
+  const data = (part.data as Record<string, unknown>)[PLUGIN_MENTION_POINTER_KEY];
+  if (!data || typeof data !== "object") return;
+  const { channel, message, seq } = data as Partial<PluginMentionPointer>;
+  if (typeof channel !== "string" || !isConcreteChannel(channel) || typeof message !== "string" || !message ||
+      typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) return;
+  try {
+    if (classifyChannel(channel).kind === PLUGIN_CHANNEL_ROOT) return { channel, message, seq };
+  } catch { /* Invalid channel data is not a pointer. */ }
 }
 
 /** What a delivery daemon's notice is about. */

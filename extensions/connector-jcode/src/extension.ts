@@ -5,6 +5,7 @@ import { userJcodeHome } from "@1jehuang/jcode-sdk";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type OnceSeat } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
+import { assertJcodeNode } from "./node-floor.js";
 import { discardOnceReceipt, retireOnceTree } from "./private-lifecycle.js";
 import { listJcodeModels } from "./model-catalog.js";
 import { jcodeForkRecordPath, jcodeSeatHome, ownedJcodeFork, readJcodeForkSource, readJcodeLiveSnapshot } from "./session-fork.js";
@@ -97,6 +98,8 @@ export const jcodeConnector: Connector = {
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     if (process.platform === "win32")
       throw new Error("jcode connector is not supported on Windows — Jcode's released Harness API bridge is a Unix-socket surface");
+    // buildLaunch spawns process.execPath on dist/host.js (lines 38-41, 204-205), which links node:sqlite.
+    assertJcodeNode();
     if (opts.continueSession)
       throw new Error("jcode connector does not support exact-session continuation — its private Harness API instance is retired with the seat");
     // Read the source here so a missing or unreadable transcript refuses before the seat launches. A
@@ -112,6 +115,12 @@ export const jcodeConnector: Connector = {
     const reference = live ? `jfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
       throw new Error("jcode connector: tool-sharing (connectors.jcode.mcpServers) is not implemented — the connector owns the private MCP configuration that carries cotal_*");
+    if (opts.askPermissions)
+      throw new Error("jcode connector: askPermissions is not supported — Jcode interactive sessions have no tool approval gate");
+    if (opts.modes && Object.keys(opts.modes).length > 0)
+      throw new Error("jcode connector: modes are not supported — Jcode interactive sessions have no permission or agent mode");
+    if (opts.fixedOptions && Object.keys(opts.fixedOptions).length > 0)
+      throw new Error("jcode connector: fixedOptions are not supported — Jcode interactive sessions expose no session options");
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.

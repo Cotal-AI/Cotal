@@ -38,6 +38,7 @@ export interface QuiesceSeatState {
   tui?: { call(op: TuiControlOp, sessionId: string): Promise<void> };
   /** Held true from the first idle check until the gate is up or the refusal is answered. */
   quiescing?: { value: boolean };
+  credentialCustody?: boolean;
 }
 
 /** The in-flight refusal sentence for a line whose "busy" is one boolean per source. First true
@@ -123,7 +124,7 @@ async function finishQuiesce(
     const last = localRefusal(agent, stopping(), seat);
     if (last) return last;
     if (seat.sessionId() !== id) return { ok: false, reason: "the opencode session changed during quiesce" };
-    persistSessionState(statePath, id, "running");
+    persistSessionState(statePath, id, "running", seat.credentialCustody);
     agent.quiesce();
     detached = false;
     return { ok: true, sessionId: id };
@@ -143,9 +144,13 @@ async function finishQuiesce(
 /** The `onUnquiesce` body both plugin lines share. A wake that races a quiesce still in flight is
  *  refused. Otherwise the gate lifts, the TUI comes back, and whatever waited is dispatched. The
  *  stopping check is a live read on both sides of every await, for the same reason as quiesce. */
-export async function unquiesceSeat(agent: MeshAgent, stopping: () => boolean, seat: QuiesceSeatState, dispatch: () => void): Promise<UnquiesceReply> {
+export async function unquiesceSeat(agent: MeshAgent, stopping: () => boolean, seat: QuiesceSeatState, dispatch: () => void, statePath?: string): Promise<UnquiesceReply> {
   if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
   if (seat.quiescing?.value) return { ok: false, reason: "opencode quiesce is still in progress" };
+  if (seat.credentialCustody) {
+    const id = seat.sessionId();
+    if (id) persistSessionState(statePath, id, "running");
+  }
   await agent.unquiesce();
   if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
   const id = seat.sessionId();
@@ -163,10 +168,11 @@ export function persistQuitState(
   statePath: string | undefined,
   sessionId: string | undefined,
   log: (line: string) => void,
+  quiesced = false,
 ): void {
   if (!sessionId) return;
   try {
-    persistSessionState(statePath, sessionId, "quit");
+    persistSessionState(statePath, sessionId, "quit", quiesced);
   } catch (e) {
     log(`session-state quit write failed: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -199,7 +205,7 @@ export function startSleepControl(
     onSession: () => opts.stopping() ? undefined : opts.seat.sessionId(),
     ...(opts.forkSource && { onForkSource: opts.forkSource }),
     onQuiesce: () => quiesceSeat(agent, opts.stopping, opts.seat, opts.statePath, quiescing),
-    onUnquiesce: () => unquiesceSeat(agent, opts.stopping, opts.seat, opts.wake),
+    onUnquiesce: () => unquiesceSeat(agent, opts.stopping, opts.seat, opts.wake, opts.statePath),
   });
 }
 

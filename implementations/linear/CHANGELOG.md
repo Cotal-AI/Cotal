@@ -1,5 +1,23 @@
 # @cotal-ai/linear
 
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+No changes in this release.
+
+## 0.207.0
+
+### Patch Changes
+
+- f515e7b: Hosts can use `auth: "source"` to supply a token callback to `LinearUpstream` for one installation. Concurrent requests keep their credentials separate. Token files and callback results must now contain only visible ASCII characters after trimming. Existing files with other characters are refused before dispatch.
+
 ## 0.206.0
 
 No changes in this release.

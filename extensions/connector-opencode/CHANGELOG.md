@@ -1,5 +1,54 @@
 # @cotal-ai/connector-opencode
 
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+### Minor Changes
+
+- 10cf0e7: Let a dedicated Linux Manager share one OpenCode 2 server for self-contained assignments that use only direct Cotal tools. Each worker keeps its own mesh identity and native conversation.
+
+## 0.208.0
+
+### Minor Changes
+
+- ba56fe0: Let a dedicated Linux Manager run private OpenCode 2 coding workers without terminal viewers. Ordinary Managers keep their terminal viewers. When an older preserved seat has no session record, recover its original conversation after exit or refuse to start it.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+
+## 0.207.0
+
+### Minor Changes
+
+- 4545803: Add session rename and temporary MCP connection controls to supported OpenCode 2 seats, including browser sign-in on local static-auth seats. Let the Manager fork an idle local session named with `--resume` using the same snapshot path as the saved-session picker.
+
+### Patch Changes
+
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+- d2b9cd8: An OpenCode chat you connected yourself now shows its sessions, history, MCP servers, plugins, skills and rules in Cotal, and you can rename it or archive and unarchive the other sessions of its folder.
+  
+  The controls read OpenCode through the plugin context it gives the connected plugin, and serve the owner only. History starts at the latest compaction and says so. Checkpoints, tasks, settings, accounts, limits and hooks are not served, and no MCP, extension, setting or rule change is offered.
+- a8ea4f5: An OpenCode seat stays on the mesh with its launcher running when OpenCode reloads its location while a step is running. The plugin hands the seat to the setup that follows the location's shutdown event, so the agent, the launch and the session stay, and only the hooks and the event loop move.
+- 3c54541: The OpenCode plugin can connect a chat you opened yourself to Cotal when its config turns on `personal`, one connection per OpenCode session.
+  
+  The session is the one OpenCode names to the tool call, never a tool argument, and a signed-in space asks the person to approve it first. A message for a connected chat steers a labelled notice into that session. connector-core adds an in-process form of the gateway tools and lets the personal host take a harness binding, name and transcript position.
+- 3c54541: `cotal setup` installs the OpenCode plugin for chats you open yourself and prints the one entry to add to your OpenCode config.
+  
+  Setup copies the plugin to a folder under the Cotal home with the CLI record it needs, never edits your OpenCode config, and `cotal update` refreshes an installed copy.
+- ab7714f: An OpenCode 2.x agent launched with a model stores that model, with its variant, on the session it creates and on a session it continues, reopens or forks that stores none. OpenCode ends a turn on a model it does not list with Model unavailable, and the agent shows a model condition. The agent's naming request carries the same model and is not sent to a session that does not store it. A launch whose model OpenCode does not store on the session ends with an error naming the model.
+- ca295c7: Updating Cotal now updates the OpenCode plugin for chats you connected yourself, instead of saying the update is ready while nothing was written.
+  
+  The plugin folder was written only when the caller reported the files it wrote, which `cotal update` does not. So the update left the plugin unchanged, and a setup without a reporter left no plugin. The folder is now written first and reported after.
+- 3c54541: Updating Cotal no longer reloads the plugin a running OpenCode has loaded, so chats connected to Cotal stay connected until you restart OpenCode.
+  
+  The update stages the new plugin beside the loaded one and OpenCode promotes it at its next start. Until then `cotal status` says the update is ready. `cotal app-identity` refuses a plugin of another release with a restart remedy, so a loaded plugin never runs against a newer CLI quietly.
+- 0fd8187: Offer MCP sign-in and the account inventory on OpenCode 2.4.3 seats when the hosted Manager and seat have the same owner, the selected model has a supported provider key in the seat's env vars, and the launcher verifies the private credential store. Credentials stay with that seat lifecycle.
+
 ## 0.206.0
 
 ### Patch Changes

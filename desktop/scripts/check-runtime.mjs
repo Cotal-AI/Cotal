@@ -134,7 +134,8 @@ function checkNpmManualPagesAbsent() {
 
 try {
   const cli = join(relocated, 'dist/cotal.js');
-  const run = (args, input, customEnv = env) => spawnSync(node, [cli, ...args], { cwd: scratch, env: customEnv, input, encoding: 'utf8', timeout: 30000 });
+  // `cotal docs spec` prints about 1 MB, near spawnSync's default 1 MiB output limit.
+  const run = (args, input, customEnv = env) => spawnSync(node, [cli, ...args], { cwd: scratch, env: customEnv, input, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
   const version = run(['--version']); assert.equal(version.status, 0); assert.equal(version.stdout.trim(), `cotal-ai ${manifest.version}`);
   console.log('PASS relocated stock CLI reports its pinned version');
   const about = run(['daemon', 'desktop'], '{"op":"about"}\n'); assert.equal(about.status, 0); assert.equal(JSON.parse(about.stdout).result.version, manifest.version);
@@ -150,8 +151,11 @@ try {
   console.log('PASS missing daemon remains unavailable; no service started');
   const daemonStatus = run(['daemon', 'status']); assert.notEqual(daemonStatus.status, 0); assert.match(daemonStatus.stdout + daemonStatus.stderr, /Native code:\s+NOT_RUNNING/);
   console.log('PASS relocated CLI daemon status reports missing endpoint cleanly');
-  const update = run(['update', '--self']); assert.notEqual(update.status, 0); assert.match(update.stdout + update.stderr, /runtime belongs to the desktop app/);
-  console.log('PASS bundled runtime refuses npm self-update');
+  const update = run(['update', '--self']); assert.equal(update.status, 2);
+  const updateText = update.stdout + update.stderr;
+  if (process.platform === 'linux') { assert.match(updateText, /Code:\s+UNSUPPORTED/); assert.match(updateText, /Linux app package, which has no updater/); }
+  else { assert.match(updateText, /Code:\s+DEPENDENCY_UNAVAILABLE/); assert.match(updateText, /the Cotal app program was not found/); }
+  console.log('PASS relocated runtime with no app beside it refuses self-update and starts no npm update');
   checkBundledNpm();
   // Its failure is raised after the remaining checks, so one red does not hide another.
   let manualPagesFailure;
@@ -164,8 +168,7 @@ try {
     'dist/cotal.js',
     'dist/daemon-cwd.js',
     'dist/daemon-native.js',
-    'seeded-connectors/_shared/docs-bundle.bin',
-    'seeded-connectors/_shared/docs-index.bin',
+    'seeded-connectors/_shared/placements.json',
     'seeded-connectors/claude/.claude-plugin/plugin.json',
     'seeded-connectors/claude/.mcp.json',
     'seeded-connectors/claude/hooks/hooks.json',
@@ -208,7 +211,7 @@ try {
   for (const rel of lazyRuntimeFiles) {
     assert.equal(existsSync(join(relocated, rel)), true, `missing lazily read runtime file: ${rel}`);
   }
-  const docsSpec = run(['docs', 'spec']); assert.equal(docsSpec.status, 0, `cotal docs spec failed: ${docsSpec.stderr}`); assert.ok(docsSpec.stdout.length > 1000);
+  const docsSpec = run(['docs', 'spec']); assert.equal(docsSpec.status, 0, `cotal docs spec failed: ${docsSpec.error?.code ?? docsSpec.signal ?? ''} ${docsSpec.stderr}`); assert.ok(docsSpec.stdout.length > 1000);
   const docsSchema = run(['docs', 'schema']); assert.equal(docsSchema.status, 0, `cotal docs schema failed: ${docsSchema.stderr}`); assert.ok(docsSchema.stdout.includes('"$schema"'));
   const docsLang = run(['docs', 'lang']); assert.equal(docsLang.status, 0, `cotal docs lang failed: ${docsLang.stderr}`); assert.ok(docsLang.stdout.length > 1000);
   const corpusCheck = spawnSync(
@@ -243,8 +246,9 @@ try {
     const pkgJson = JSON.parse(readFileSync(join(cotalScope, pkg, 'package.json'), 'utf8'));
     specs.push(`@cotal-ai/${pkg}`);
     if (pkgJson.exports && typeof pkgJson.exports === 'object') {
-      for (const key of Object.keys(pkgJson.exports)) {
-        if (key === '.' || key === './package.json' || key === './engine/worker-entry' || key.includes('*')) continue;
+      for (const [key, target] of Object.entries(pkgJson.exports)) {
+        // An export that names a data file, such as a .bin, is not a module.
+        if (key === '.' || key === './package.json' || key === './engine/worker-entry' || key.includes('*') || (typeof target === 'string' && !/\.(?:js|mjs|cjs)$/.test(target))) continue;
         specs.push(`@cotal-ai/${pkg}/${key.slice(2)}`);
       }
     }

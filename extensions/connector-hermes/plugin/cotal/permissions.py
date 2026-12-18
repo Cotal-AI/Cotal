@@ -4,6 +4,7 @@ A seat's approvals are what its launch set: ``approvals.mode`` in the managed pr
 operator's own profile. The seat offers no way to widen them, so it neither lists nor runs:
 
 - ``/yolo`` and every alias Hermes resolves to it, which turns command approvals off for the chat;
+- ``/approvals``, which can change the profile's approval mode;
 - ``/approve`` with ``session`` or ``always``, which approves a command and remembers its pattern for
   the session or in the profile's permanent allowlist. The owner answers an approval on the prompt
   desk, whose choices say what each one remembers;
@@ -18,7 +19,7 @@ from __future__ import annotations
 from typing import Optional
 
 # A whole command that widens approvals.
-WIDENING = frozenset({"yolo"})
+WIDENING = frozenset({"yolo", "approvals"})
 # The arguments of /approve that remember an approval beyond the one command.
 REMEMBERING = frozenset({"session", "always", "permanent", "permanently"})
 # The commands whose ``approval`` subcommand switches a write review gate.

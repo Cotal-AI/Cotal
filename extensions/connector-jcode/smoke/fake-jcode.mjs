@@ -154,6 +154,15 @@ const initialSessionModel = process.env.FAKE_JCODE_DEFAULT_MODEL ?? "deepseek-v4
 let sessionModel = initialSessionModel;
 // The reasoning effort `set_reasoning_effort` last took, which a model switch leaves in place here.
 let sessionEffort;
+let serviceTier = null;
+const extraCapabilities = (process.env.FAKE_JCODE_CAPABILITIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const bridgeCapabilities = [...new Set(["sessions", "streaming", ...extraCapabilities])];
+const emitMcpReady = (event, sessionId) => {
+  if (!bridgeCapabilities.includes("mcp_ready") || process.env.FAKE_JCODE_WITHHOLD_MCP_READY === "1") return;
+  const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const tools = Number(process.env.FAKE_JCODE_MCP_TOOLS ?? "18");
+  event({ ev: "mcp_ready", session_id: sessionId, tool_count: tools, failed_servers: failed });
+};
 const sessionStatePath = process.env.FAKE_JCODE_SESSION_STATE;
 const journalPath = process.env.FAKE_JCODE_JOURNAL;
 const sessionJournalPaths = (sessionId) => [...new Set([
@@ -442,7 +451,7 @@ const server = createServer((socket) => {
               reply({ ev: "error", code: "unsupported_version", message: "synthetic permanent reconnect refusal" });
             break;
           }
-          reply({ ev: "hello_ok", version: 1, server: "fake-jcode/1", capabilities: ["sessions", "streaming"] });
+          reply({ ev: "hello_ok", version: 1, server: "fake-jcode/1", capabilities: bridgeCapabilities });
           break;
         // A prior session is offered only when the harness is told to have one, so the same fake
         // covers both a first launch (nothing to resume) and a restart (exactly one candidate).
@@ -498,6 +507,7 @@ const server = createServer((socket) => {
           saveSession({ session_id: frame.session_id, working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal(frame.session_id);
           reply({ ev: "attached", session: { session_id: frame.session_id, working_dir: sessionWorkingDir, status: process.env.FAKE_JCODE_REATTACH_BUSY === "1" && turnBusy ? "working" : "idle" } });
+          emitMcpReady(event, frame.session_id);
           break;
         case "create_session":
           createdFresh = true;
@@ -511,6 +521,7 @@ const server = createServer((socket) => {
           saveSession({ session_id: "fake-session", working_dir: sessionWorkingDir, transcript_bytes: 1 });
           writeJournal("fake-session");
           reply({ ev: "attached", session: { session_id: "fake-session", working_dir: sessionWorkingDir, status: "idle" } });
+          emitMcpReady(event, "fake-session");
           break;
         case "set_model":
           if (process.env.FAKE_JCODE_REFUSE_MODEL === frame.model) {
@@ -602,6 +613,38 @@ const server = createServer((socket) => {
           } else {
             reply({ ev: "ok" });
           }
+          break;
+        }
+        case "runtime_command": {
+          if (!bridgeCapabilities.includes("runtime_commands")) {
+            reply({ ev: "error", code: "unknown_request", message: "daemon does not support runtime commands" });
+            break;
+          }
+          if (frame.command === "fast") {
+            const arg = Array.isArray(frame.args) && frame.args.length ? frame.args[0] : undefined;
+            if (arg && process.env.FAKE_JCODE_REFUSE_FAST === arg) {
+              reply({ ev: "error", code: "internal", message: `service tier '${arg}' is not supported by fake-provider` });
+              break;
+            }
+            if (arg === undefined) serviceTier = serviceTier === "priority" ? null : "priority";
+            else if (arg === "on" || arg === "fast" || arg === "priority") serviceTier = "priority";
+            else if (arg === "ultra" || arg === "ultrafast" || arg === "ultra-fast") serviceTier = "ultrafast";
+            else if (arg === "off") serviceTier = null;
+            else if (arg === "flex" || arg === "auto") serviceTier = arg;
+            else if (arg !== "status" && arg !== "show") {
+              reply({ ev: "error", code: "internal", message: "Usage: /fast [on|ultra|off|priority|flex|auto|status]" });
+              break;
+            }
+            reply({
+              ev: "runtime_command_result",
+              session_id: frame.session_id,
+              command: "fast",
+              data: { service_tier: serviceTier, provider: "fake-provider" },
+              message: JSON.stringify({ service_tier: serviceTier }),
+            });
+            break;
+          }
+          reply({ ev: "error", code: "unknown_request", message: `unsupported fake runtime command ${String(frame.command)}` });
           break;
         }
         case "get_runtime_info": {

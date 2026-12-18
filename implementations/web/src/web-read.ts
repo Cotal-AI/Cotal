@@ -3,6 +3,9 @@
 import { existsSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import {
+  PLUGIN_CHANNEL_ROOT,
+  type CotalEndpoint,
+  type MembershipSnapshot,
   type credsClaims,
   eventChannel,
   isEventChannel,
@@ -16,6 +19,23 @@ import { BadRequest, classifyTap } from "./web-request.js";
  *  SSE event so a browser matches ONE token and a test asserts the same token the server emits.
  *  Exported so a test asserts the token the server emits rather than a restated copy. */
 export const MEMBERSHIP_READ_FAILED = "membership-read-failed";
+
+/** A browser session shares the dashboard's observer. It has no personal plugin grant. */
+export function sharedChannels(route: CotalEndpoint["channelRoutingMode"]) {
+  const ordinary = (channel: string) => channel !== PLUGIN_CHANNEL_ROOT && !channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
+  return {
+    visible: (channel: string) => ordinary(channel) || route() === "legacy",
+    membership(snapshot: MembershipSnapshot): MembershipSnapshot {
+      if (route() === "legacy") return snapshot;
+      const members = snapshot.members.flatMap(member => {
+        const live = member.live.filter(ordinary), durable = member.durable.filter(ordinary);
+        if (live.length === member.live.length && durable.length === member.durable.length) return [member];
+        return live.length || durable.length ? [{ ...member, live, durable }] : [];
+      });
+      return { ...snapshot, members };
+    },
+  };
+}
 
 /** Content types for the files a client build contains. A file of any other type is not served,
  *  so a stray file dropped into the build directory never becomes a route. */
@@ -492,6 +512,7 @@ export async function activityBackfill(
   limit: number,
   deadlineMs: number = AGGREGATION_DEADLINE_MS,
   concurrency: number = AGGREGATION_CONCURRENCY,
+  visible: (channel: string) => boolean = () => true,
 ): Promise<ActivityPage> {
   const clock = deadline(deadlineMs);
   try {
@@ -532,7 +553,8 @@ export async function activityBackfill(
       {
         name: "chat",
         read: async (signal: AbortSignal) =>
-          (await ep.multiChannelHistory(chans.map((ch) => ch.channel), { limit, signal }))
+          (await ep.multiChannelHistory(chans.map((ch) => ch.channel).filter(visible), { limit, signal }))
+            .filter(row => visible(row.channel))
             .map(({ channel, msg }) => ({ mode: "chat" as const, channel, msg })),
       },
       {

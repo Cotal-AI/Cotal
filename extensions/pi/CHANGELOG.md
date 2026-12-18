@@ -1,5 +1,31 @@
 # @cotal-ai/pi
 
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Minor Changes
+
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+- 9d53c6a: Connect a personal Pi chat to Cotal through a browser approval link. The connection and its activity belong to that chat and end when you switch sessions, reload, or quit.
+
+## 0.207.0
+
+### Minor Changes
+
+- 87b4d4f: Pi sessions now serve mid-turn owner steering, typed session compaction, active session rename, and connected-host native controls and model search. Owner steers join the displayed open run at Pi's turn boundary without splitting the event run, refusing undispatched words if the turn ends first and reporting unknown if the turn aborts or ends after Pi queued them. Typed `compact` runs Pi's manual compaction while idle and reports its outcome on `sent-item`. On Pi 0.84.3 and newer, connected Pi hosts and forked managed seats serve `native-controls`, `session-rename`, `settings`, and `model-choices`, with connected hosts also listing saved sessions and their history for the active working directory.
+
+### Patch Changes
+
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+- f2fd911: Listing a pi's models with `cotal models --harness pi` leaves the default model saved in that pi's settings unchanged. The list asks pi only for its models, shows each provider and model once, reports an empty list as empty and a failed read as failed, and reads thinking levels with the function from that pi's own install. A pi older than 0.81.0 lists its models too. A pi installed by its own installer lists the thinking levels of the release its launcher selects, whether the pi on PATH is the launcher or a link to it.
+
 ## 0.206.0
 
 No changes in this release.

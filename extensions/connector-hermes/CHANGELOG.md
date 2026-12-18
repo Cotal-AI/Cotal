@@ -1,5 +1,31 @@
 # @cotal-ai/connector-hermes
 
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- 7505c21: Hermes Gateway chats without a working directory can now request an approval link. Cotal uses the Hermes profile directory to look up the default space for those chats.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+## 0.207.0
+
+### Minor Changes
+
+- 6de4a18: Owners can connect an existing Hermes gateway chat and read that session and its saved transcript in Cotal. Setup installs the opt-in plugin and the connection stays bound to the approved native session.
+- 91899bd: Hermes owners can compact and resume their operator chat, switch how a managed gateway handles busy messages, and manage its configured MCP servers. An adopted profile also supports switching the operator chat's model and effort without changing the profile defaults.
+
+### Patch Changes
+
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+
 ## 0.206.0
 
 No changes in this release.

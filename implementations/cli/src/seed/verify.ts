@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { SEEDED_EXTENSIONS, extensionPackageDir, extensionsDir, hostPackageDir, installedExtensionPackage, isExtensionPathSpec, isReleaseExtension, loadExtensionsManifest, resolveExtensionEntry, type InstalledExtension } from "@cotal-ai/workspace";
 import { cliPackageRoot, seedStorePath, shippedSourceDir } from "./paths.js";
 import { sharedPlacements, type SharedPlacement } from "./shared.js";
+import { lockedPlatforms } from "./libc.generated.js";
 
 /** Check the links installed by the peer binder without changing the extension tree. */
 export function seededPeerLinksCurrent(pkg: string): boolean {
@@ -240,7 +241,7 @@ function lockDiffers(include: (key: string) => boolean = () => true): string | u
     } catch {
       // npm installs an optional package only on a platform its `os`, `cpu` and `libc` lists admit; one
       // the lock records for another platform is absent by npm's own rule, not missing.
-      if (recorded.optional === true && platformExcludesHost(recorded)) continue;
+      if (recorded.optional === true && platformExcludesHost(lockedPlatform(key, recorded))) continue;
       return `${key} is recorded in the prefix lock but not installed`;
     }
     if (actual !== recorded.version) return `${key} is ${String(actual)} on disk and ${recorded.version} in the prefix lock`;
@@ -281,6 +282,16 @@ interface LockEntry {
   readonly os?: unknown;
   readonly cpu?: unknown;
   readonly libc?: unknown;
+  readonly integrity?: unknown;
+}
+
+/** npm 10 drops libc from the lock. Only restore it for a known archive at its own package path. */
+function lockedPlatform(key: string, entry: LockEntry): LockEntry {
+  if (process.platform !== "linux" || entry.libc !== undefined || typeof entry.integrity !== "string") return entry;
+  if (!key.startsWith("node_modules/") || key.includes("..")) return entry;
+  const name = key.slice("node_modules/".length).split("/node_modules/").at(-1);
+  const pinned = lockedPlatforms.get(`${name}@${entry.version}`);
+  return pinned?.integrity === entry.integrity ? { ...entry, libc: pinned.libc } : entry;
 }
 
 /** npm's platform rule for a package (npm-install-checks `checkPlatform`): it is left out of this

@@ -1,5 +1,74 @@
 # @cotal-ai/owner-session
 
+## 0.210.0
+
+### Minor Changes
+
+- 935e7d2: Expose `readBackFresh` when the retained list matches the current process, credential and sent counter. Refresh the list when the host replaces its credential.
+
+### Patch Changes
+
+- b32d6a9: Keep a turn or command's status when the first read-back list shows it has already started or was refused before its reply arrives. Load the refusal reason without sending it again.
+- 2265111: Keep one receipt when a queued turn or command appears in the sent list before its reply. The reply preserves any progress already shown, including cancellation or refusal.
+- 558e21b: Show a steer's final status and read its reason when the sent list updates before the pending reply arrives.
+- 6f3b144: Hide a refusal reason when its code differs from the agent's read-back list. Refresh the list without resending the turn, command or steer.
+- a6f92a0: Keep tracking an accepted message when its cancellation or status check is interrupted. The session can show the later outcome without sending the message or cancellation again.
+- 1e4db78: Keep the final outcome and refusal reason when a cancellation arrives too late, even if the agent exits before another status check.
+- 82ba090: Refresh the sent list when an item detail disagrees while the queue is loading. The session reads the queue order again without resending the item.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b7d4322]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+  - @cotal-ai/core@0.210.0
+
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+
+## 0.208.0
+
+### Patch Changes
+
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+  - @cotal-ai/core@0.208.0
+
+## 0.207.0
+
+### Minor Changes
+
+- c41bdc4: Read and reorder an agent's queued turns without interrupting the turn it is running. Agent endpoint revision 15 adds the owner-only `queue` and `queue-move` commands, and OwnerSession reconciles their order with the `sent` list and sends each move once.
+- 2f0ad18: Send an already queued turn now without sending its words or images again. Agent endpoint revision 14 accepts a queued turn id, preserves that id and prioritizes the turn before stopping the running turn. The owner session exposes `turnNow(id, key)`, and existing text calls keep their original contract pin.
+- b8b8fe5: When the agent's read-back list ends a refused turn, command or steer before the agent's own state reaches the session, the item now carries the agent's reason once it is read. A sent item has an optional `detail` that is `pending` while the one read is out, `loaded` when the agent's message replaces the generic text, `conflict` when the agent names another kind or code, and `unavailable` when the read failed or ran past the session's read deadline. The read is made once and never repeated, and the item keeps its id, kind, code and outcome throughout.
+
+### Patch Changes
+
+- d4176af: A reloaded owner session can cancel a turn or command that is still queued.
+  
+  The session takes on each queued item the read-back list shows and it does not hold, pinned to the process that answered that list, and sends its cancel there. It refuses the cancel without a call once presence shows another process. It never takes on a taken or started item and never sends anything again.
+- Updated dependencies [f13a693]
+- Updated dependencies [468a21c]
+- Updated dependencies [bcab779]
+- Updated dependencies [8f40ec2]
+- Updated dependencies [4d562ac]
+- Updated dependencies [7203267]
+- Updated dependencies [2eb83f3]
+- Updated dependencies [2e29a61]
+- Updated dependencies [d3239b7]
+- Updated dependencies [4545803]
+- Updated dependencies [0fd8187]
+- Updated dependencies [c41bdc4]
+- Updated dependencies [2f0ad18]
+  - @cotal-ai/core@0.207.0
+
 ## 0.206.0
 
 ### Minor Changes

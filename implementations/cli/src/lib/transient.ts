@@ -1,4 +1,4 @@
-import { CotalEndpoint, DEV_OWNER, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
+import { CotalEndpoint, DEV_OWNER, PLUGIN_CHANNEL_ROOT, type ChannelRegistryRead, channelBucket, chatStream, credsClaims, dialerFor, dmStream, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, presenceBucket, standaloneConnectOpts, subjectMatches, taskStream } from "@cotal-ai/core";
 import { CommandFailure, endpointAuth, type Connection } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
@@ -41,6 +41,27 @@ export function batchedRead(conn: Connection, bucket: string): boolean {
   const subject = `$JS.API.DIRECT.GET.KV_${bucket}`;
   const pub = credsClaims(conn.creds).nats?.pub;
   return (pub?.allow ?? []).some((row) => subjectMatches(row, subject)) && !(pub?.deny ?? []).some((row) => subjectMatches(row, subject));
+}
+
+/** Only a confirmed legacy route makes a saved entry under ext an active chat setting.
+ *  Keep the raw registry for edits. This read needs neither presence nor stream inventory. */
+export async function chatRegistryForDisplay(conn: Connection, registry: ChannelRegistryRead): Promise<ChannelRegistryRead> {
+  const reserved = (name: string) => name === PLUGIN_CHANNEL_ROOT || name.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
+  if (!Object.keys(registry.channels ?? {}).some(reserved) && !registry.undecodable?.some(row => reserved(row.key))) return registry;
+  if (!conn.creds && !conn.bearer) return registry;
+  const reader = new CotalEndpoint({
+    space: conn.space, servers: conn.server, ...endpointAuth(conn), card: { kind: "endpoint", name: "channel" },
+    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    readChannelRoutingProjection: true, readOnce: true, transportConnectTimeoutMs: DIAL_TIMEOUT_MS,
+  });
+  reader.on("error", () => {});
+  try {
+    await reader.start();
+    if (reader.channelRoutingMode() === "legacy") return registry;
+    const channels = Object.fromEntries(Object.entries(registry.channels ?? {}).filter(([name]) => !reserved(name)));
+    const undecodable = registry.undecodable?.filter(row => !reserved(row.key));
+    return { defaults: registry.defaults, channels, ...(undecodable?.length ? { undecodable } : {}) };
+  } finally { await reader.stop(); }
 }
 
 /** A JetStream request that no responder answered: the stream it names is not on the broker, or the
@@ -101,7 +122,7 @@ function jetStreamUnanswered(conn: Connection): CommandFailure {
 export async function openTransient(
   values: ConnectValues,
   name: string,
-  opts: { throwOnRefusal?: boolean; senderActor?: string; watch?: boolean; presenceOnly?: boolean; report?: (level: "error" | "warning", e: Error) => void } = {},
+  opts: { throwOnRefusal?: boolean; senderActor?: string; watch?: boolean; presenceOnly?: boolean; readChannelRoutingProjection?: boolean; report?: (level: "error" | "warning", e: Error) => void } = {},
 ): Promise<{ ep: CotalEndpoint; space: string; connection: Connection; readOnce: boolean }> {
   const conn = opts.throwOnRefusal ? await connectOrThrow(values, "operator", { operatorActor: opts.senderActor }) : await resolveConnect(values);
   // Match the principal just minted by this connection's account signer, never a launch identity.
@@ -129,6 +150,7 @@ export async function openTransient(
         registerPresence: false,
         watchPresence: true,
         watchChannels: !opts.presenceOnly,
+        readChannelRoutingProjection: opts.readChannelRoutingProjection,
         readOnce: once,
         transportConnectTimeoutMs: DIAL_TIMEOUT_MS,
         onConnection: () => { opened = true; },

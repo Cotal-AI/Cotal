@@ -51,7 +51,7 @@ import {
   runDriverGrants, runMediatorGrants, runDriverCaller, runOperatorGrants,
   type EpCapability,
 } from "@cotal-ai/core";
-import { authorityWriterGrants, authorityBarrierGrants, barrierExecutorSettlementGrants, calloutReplicaGrants, environmentManagerAdmissionIndexGrants, environmentManagerAdmissionWriterGrants, remoteManagerIssuerGrants } from "../src/authority-client.js";
+import { authorityWriterGrants, authorityBarrierGrants, barrierExecutorSettlementGrants, calloutReplicaGrants, environmentManagerAdmissionIndexGrants, environmentManagerAdmissionWriterGrants, remoteManagerIssuerGrants, serviceCalloutWriterGrants } from "../src/authority-client.js";
 import { retirementExecutorClientGrants } from "../src/retirement-cleaner.js";
 import { drainApplierGrants, drainCancellerGrants, drainReconcilerGrants } from "../src/drain-repair.js";
 import { authAdminListenerGrants } from "../src/auth-admin.js";
@@ -285,6 +285,7 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$KV.cotal_records_d32m.uid.>",
     "$KV.cotal_auth_d32m.sessionconn.*",
     "$KV.cotal_auth_d32m.consent.*",
+    "$KV.cotal_auth_d32m.conn.>",
     // Chat admission and sweep: holder index, owner quota, sweep cursor (exact arity, no `.>`).
     "$KV.cotal_auth_d32m.chatholder.*.*",
     "$KV.cotal_auth_d32m.chatowner.*",
@@ -302,6 +303,30 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$JS.API.DIRECT.GET.KV_cotal_records_d32m.>",
     "$KV.cotal_auth_d32m.natkey.>",
     "$KV.cotal_auth_d32m.sessionconn.*",
+    "$KV.cotal_auth_d32m.conn.>",
+  ], subscribe: ["_INBOX_ibxconn0123456789.>"] },
+  "service-callout-writer": { publish: [
+    "$JS.API.INFO",
+    "$JS.API.STREAM.CREATE.KV_cotal_auth_d32m",
+    "$JS.API.STREAM.CREATE.KV_cotal_records_d32m",
+    "$JS.API.STREAM.UPDATE.KV_cotal_records_d32m",
+    "$JS.API.STREAM.INFO.KV_cotal_auth_d32m",
+    "$JS.API.STREAM.INFO.KV_cotal_records_d32m",
+    "$JS.API.STREAM.MSG.GET.KV_cotal_auth_d32m",
+    "$JS.API.STREAM.MSG.GET.KV_cotal_records_d32m",
+    "$JS.API.DIRECT.GET.KV_cotal_records_d32m",
+    "$JS.API.DIRECT.GET.KV_cotal_records_d32m.>",
+    "$KV.cotal_auth_d32m.gate.>",
+    "$KV.cotal_auth_d32m.cred.>",
+    "$KV.cotal_auth_d32m.bysrc.>",
+    "$KV.cotal_auth_d32m.natkey.>",
+    "$KV.cotal_records_d32m.lifecycle.>",
+    "$KV.cotal_records_d32m.uid.>",
+    "$KV.cotal_auth_d32m.epgate.*.*",
+    "$KV.cotal_auth_d32m.epcred.*.*.*",
+    // The service credential id is a single lifecycle token (the bearer's root credential), so the
+    // connection record it writes has exactly four tokens after `conn.`: no `.>` tail.
+    "$KV.cotal_auth_d32m.conn.*.*.*.*",
   ], subscribe: ["_INBOX_ibxconn0123456789.>"] },
   "environment-admission-index": { publish: [
     "$JS.API.INFO", "$JS.API.STREAM.CREATE.KV_cotal_environment_managers_d32m",
@@ -553,6 +578,7 @@ put("caller", epCallerGrantRows(S, [cap], { owner: "u_abc", actor: "cli", uid: U
 put("serve-rows", epServeGrantRows(S, { endpoint: EP, instanceId: "i".repeat(26), epoch: 3, ephemeralCommands: ["status"] }));
 put("auth-writer", authorityWriterGrants(S, CONN));
 put("callout-replica", calloutReplicaGrants(S, CONN));
+put("service-callout-writer", serviceCalloutWriterGrants(S, CONN));
 put("environment-admission-writer", environmentManagerAdmissionWriterGrants(S, CONN));
 put("environment-admission-index", environmentManagerAdmissionIndexGrants(S, CONN));
 put("remote-manager-issuer", remoteManagerIssuerGrants(S, CONN));
@@ -583,6 +609,14 @@ c("session receipt writes belong to the auth mint writer and callout replica, no
   gen["callout-replica"]!.publish.includes(`$KV.cotal_auth_${S}.sessionconn.*`) &&
   !gen["environment-admission-writer"]!.publish.some((row) => row.includes("sessionconn")) &&
   !gen["remote-manager-issuer"]!.publish.some((row) => row.includes("sessionconn")));
+c("connection record writes belong to the auth mint writer and callout replica, not derived host writers",
+  gen["auth-writer"]!.publish.includes(`$KV.cotal_auth_${S}.conn.>`) &&
+  gen["callout-replica"]!.publish.includes(`$KV.cotal_auth_${S}.conn.>`) &&
+  !gen["environment-admission-writer"]!.publish.some((row) => row.includes(".conn.")) &&
+  !gen["remote-manager-issuer"]!.publish.some((row) => row.includes(".conn.")));
+c("the service callout writer's connection record row is exactly the four-token `conn.*.*.*.*`, never `conn.>`",
+  JSON.stringify(gen["service-callout-writer"]!.publish.filter((row) => row.includes(".conn."))) === JSON.stringify([`$KV.cotal_auth_${S}.conn.*.*.*.*`]),
+  gen["service-callout-writer"]!.publish.filter((row) => row.includes(".conn.")));
 
 // ---- 2. the grep tests over the aggregate -----------------------------------------------------
 console.log("2. the 13.9 normative grep tests");
@@ -684,6 +718,7 @@ for (const [principal, v] of Object.entries(gen)) for (const row of [...v.publis
     "goal-writer:EPF_d32m", "goal-writer:KV_cotal_records_d32m", "goal-writer:KV_cotal_auth_d32m",
     "auth-writer:KV_cotal_auth_d32m", "auth-writer:KV_cotal_records_d32m",
     "callout-replica:KV_cotal_auth_d32m", "callout-replica:KV_cotal_records_d32m", "callout-replica:KV_cotal_sessions_d32m",
+    "service-callout-writer:KV_cotal_auth_d32m", "service-callout-writer:KV_cotal_records_d32m",
     "environment-admission-writer:KV_cotal_auth_d32m", "environment-admission-writer:KV_cotal_records_d32m",
     "environment-admission-index:KV_cotal_environment_managers_d32m",
     "auth-barrier:KV_cotal_auth_d32m", "auth-barrier:KV_cotal_records_d32m",
@@ -746,7 +781,7 @@ const ISSUER_BODY_DIRECT_GET = new Set([
     const bodySelected = tail === undefined || tail === ">";
     if (!bodySelected) continue; // subject-appended, broker-confined
     if (principal === "remote-manager-issuer" && ISSUER_BODY_DIRECT_GET.has(row)) continue;
-    if (stream !== "KV_cotal_records_d32m" || !["auth-writer", "auth-barrier", "environment-admission-writer", "callout-replica"].includes(principal))
+    if (stream !== "KV_cotal_records_d32m" || !["auth-writer", "auth-barrier", "environment-admission-writer", "callout-replica", "service-callout-writer"].includes(principal))
       bad.push(`${principal}: ${row}`);
   }
   c("body-selected Direct-Get exists ONLY as the auth path's records pair (every other tail fully qualified)", bad.length === 0, bad);

@@ -243,6 +243,7 @@ try {
     argvStr.includes('mcp_servers.cotal.bearer_token_env_var="COTAL_MCP_TOKEN"'),
     argv,
   );
+  check("child argv: MCP sign-ins go to the seat's own Codex home, through a launch override", argvStr.includes('mcp_oauth_credentials_store="file"'), argv);
   check(
     "child argv: cotal's own tools are pre-approved (no unanswerable elicitation)",
     argvStr.includes('mcp_servers.cotal.default_tools_approval_mode="approve"'),
@@ -1250,6 +1251,39 @@ try {
   );
   symPeer.kill("SIGTERM");
   await Promise.race([once(symPeer, "exit"), sleep(8_000)]);
+
+  // (10d) an MCP sign-in token another lifecycle left in the seat home that cannot be removed
+  // refuses the launch: Codex runs with the file store, so it would load that token. A folder in
+  // the token file's place stands for a file the host cannot remove.
+  const tokName = "tokenpeer";
+  const tokSlug = `${space}-${tokName}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  const tokKey = createHash("sha256").update(`${space}\u0000${tokName}`).digest("hex").slice(0, 12);
+  const tokHome = join(dir, ".cotal", "codex", `${tokSlug}-${tokKey}`);
+  mkdirSync(join(tokHome, ".credentials.json"), { recursive: true });
+  writeFileSync(join(tokHome, ".credentials.json", "entry"), "foreign");
+  const tokLog = join(dir, "token.log.jsonl");
+  const tokPeer = spawn(TSX, [HOST_ENTRY], {
+    env: {
+      ...cleanEnv,
+      COTAL_SPACE: space,
+      COTAL_NAME: tokName,
+      COTAL_LIFECYCLE_UID: "t".repeat(30),
+      COTAL_SERVERS: servers,
+      COTAL_SUBSCRIBE: "team",
+      COTAL_CODEX_BIN: BIN,
+      COTAL_CODEX_HOME: dir,
+      FAKE_CODEX_LOG: tokLog,
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let tokErr = "";
+  tokPeer.stderr!.setEncoding("utf8");
+  tokPeer.stderr!.on("data", (d: string) => (tokErr += d));
+  const [tokCode] = (await Promise.race([once(tokPeer, "exit"), sleep(30_000).then(() => ["timeout"])])) as [number | null | "timeout"];
+  check("an unremovable foreign MCP token refuses the launch with the file named",
+    tokCode === 1 && tokErr.includes(`cannot remove ${join(tokHome, ".credentials.json")} left by another seat; refusing to start Codex`), [tokCode, tokErr.slice(-400)]);
+  check("no Codex process started for it", readJsonLines<LogEntry>(tokLog).every((e) => e.ev !== "argv"), readJsonLines<LogEntry>(tokLog).length);
+  if (tokCode === "timeout") tokPeer.kill("SIGKILL");
 
   // (10) auth honesty: a codex reporting NO credentials (and no OPENAI_API_KEY) must refuse to
   // join the mesh at startup — never advertise online and fail only at the first model turn.

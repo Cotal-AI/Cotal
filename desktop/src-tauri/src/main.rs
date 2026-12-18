@@ -173,6 +173,11 @@ fn main() {
         println!("{}", cotal_desktop::updater::compiled_config());
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--update") && !cotal_desktop::updater::can_update() {
+        // `cotal update --self` reads exit 2 as a refusal and shows this line.
+        eprintln!("{}", cotal_desktop::updater::UpdateView::disabled().reason.unwrap_or_default());
+        std::process::exit(2);
+    }
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("--remove-login") {
         use windows::{core::w, Win32::System::Registry::{RegDeleteKeyValueW, HKEY_CURRENT_USER}};

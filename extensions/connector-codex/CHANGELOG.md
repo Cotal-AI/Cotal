@@ -1,5 +1,47 @@
 # @cotal-ai/connector-codex
 
+## 0.210.0
+
+### Patch Changes
+
+- 89e798c: Report that Codex 0.172.0 records steers as user messages and sends them on the next model request. Refresh this information when the app-server restarts.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+## 0.207.0
+
+### Minor Changes
+
+- ac0896d: A managed Codex agent's native controls archive its other saved sessions and unarchive its archived ones, as Codex's own `/archive` does. A session Codex reports running offers archive locked, and the agent's own session is never archived.
+- ac0896d: A managed Codex agent lists and runs Codex's `compact` command, as its own `/compact` does, while no turn runs. The command reads started once Codex marks the turn it compacts in. It is refused with arguments, while a turn or another compaction runs, and while a Codex terminal is attached to the conversation.
+- 286727a: A Codex conversation you connected yourself now shows its native controls to its owner: its sessions and their history, the account, rate limits and settings. The owner can also archive and unarchive the folder's other sessions.
+- ac0896d: A managed Codex agent signs in from its native controls to an HTTP MCP server that Codex reports not signed in, as `codex mcp login` does. The agent keeps the token in its own Codex home for one lifecycle, never in the keyring that other Codex homes of the same user read: sign in again after a respawn. The owner gets Codex's sign-in link, valid for 300 seconds, and the action reads applied once Codex reports the sign-in complete.
+- ac0896d: A managed Codex agent's native controls change Response verbosity and Check for updates on startup when they come from the agent's own Codex config. Codex writes the agent's own `config.toml` and reloads it into the running conversation.
+- ac0896d: A managed Codex agent's native controls turn one of its skills on or off, as Codex's own skill switch does. The setting is written to the agent's own Codex home.
+- ac0896d: A managed Codex agent's native controls stop one of its background terminals, as Codex's own background-terminal view does. A terminal that is still the running turn's command is not stopped this way; interrupt the turn instead.
+
+### Patch Changes
+
+- 88de492: A managed Codex agent with no saved Codex login now refuses to start, even when `OPENAI_API_KEY` is set, instead of starting and failing every turn with a 401. Codex's app-server does not read that variable, so the connector's launch check no longer accepts it. Its message now says to run `codex login`, or to save an API key with `printenv OPENAI_API_KEY | codex login --with-api-key`.
+- 8f40ec2: A Codex agent started on this version or later moves to the newer connector when an updated Manager takes it over, without restarting Codex or losing its turn. An agent started on an earlier version keeps the connector it started with.
+- ace9fb4: A managed Codex agent's settings offer a change whenever a write to the agent's own Codex config would decide them, including when the value is Codex's default, not only when the agent's config already sets it. A value from a project or the launch still offers nothing.
+- 5eb00ca: Keep Codex's default TUI settings visible and editable when the attached seat has set only some TUI preferences.
+- ace9fb4: While a Codex TUI is attached to a managed Codex agent, its native controls list and change the TUI's own `/config` settings that take a fixed set of values, such as Animations, Notify when and Copy on select, in the agent's own Codex config.
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+- d3239b7: A Codex agent preserved before its session pointer was recorded resumes its existing conversation when one rollout in the agent's own Codex folder matches the agent's working folder and was written after the agent's recorded start. An OpenCode agent preserved before its session pointer was recorded copies its database files into a new per-lifecycle store after source exit is proved and resumes when one session matches in its event log or copied store. With none, more than one, or a check failure, Codex and OpenCode agents are not resumed and the refusal names the cause. A Claude Code agent preserved before its session pointer was recorded resumes its existing conversation when one session matches in Cotal's own events log for that seat, and resumes in a new conversation while logging the cause when none matches. `@cotal-ai/core` exports `namedSeatHomeDir`, the folder a named agent's private home is kept under.
+- 3c54541: The personal conversation host now lives in connector-core, so other connectors can use it for chats a person opens themselves.
+  
+  Codex keeps the same host and behaviour; it supplies its own rollout publisher to the shared host.
+
 ## 0.206.0
 
 ### Minor Changes

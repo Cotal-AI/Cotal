@@ -120,6 +120,17 @@ const prepared = cotal("space", "create", "opsp", "--root", ".");
 check("fixture: the space is prepared and not started", prepared.status === 0, shown(prepared));
 
 {
+  const pin = "a".repeat(26);
+  const list = cotal("persona", "--on", pin, "--plain");
+  check("remote persona list reports the prepared folder's target refusal before contacting a manager",
+    list.status === 2 && list.stderr.includes("TARGET_UNAVAILABLE") && list.stderr.includes("opsp"), shown(list));
+  const show = cotal("persona", "show", "default", "--space", "opsp", "--on", pin, "--json");
+  check("remote persona show preserves the selected space's refusal in JSON",
+    show.status === 2 && show.envelope?.outcome === "refused" && show.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      show.envelope.target?.space === "opsp", shown(show));
+}
+
+{
   const file = "./Owner's persona.md";
   writeFileSync(join(root, file), "---\nname: example\nrole: reviewer\n---\n");
   const options = ["--name", "example", "--live-only", "--dry-run", "--json"];

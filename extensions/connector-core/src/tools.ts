@@ -23,8 +23,7 @@ function toolResultContent(r: ToolResult) {
   return r.isError ? { content, ...structured, isError: true as const } : { content, ...structured };
 }
 
-/** Register the Cotal tool surface (roster, inbox, send, dm, anycast, status, channels,
- *  channel_info, join, leave, spawn, feedback) on an MCP server. `source` names the
+/** Register the Cotal tools offered to this session on an MCP server. `source` names the
  *  hosting connector for outgoing feedback. `emptyInboxNote` describes a prior hook handoff
  *  only when an ordinary inbox read has no unread items. */
 export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined, inboxScope?: "pull-only"): void {

@@ -45,7 +45,13 @@ npm install -g cotal-ai@<target-version>
 
 ### Windows desktop installation
 
-Use the signed platform installer for Cotal Desktop on any platform. The bundled CLI refuses `cotal update --self`.
+On macOS and Windows, `cotal update --self` in the app's bundled CLI runs the same update as the app's update button, with or without the app window open. It prints each step and ends once the background service runs the new version. If the app or another `cotal update --self` already runs that update, the command waits for it and reports its result. Agents keep running. If an agent or program blocks the update, the command says so and nothing changes. If the update stops before it finishes, or the service does not answer on the new version, the command reports an unconfirmed outcome and exits with 3.
+
+On Windows the setup program replaces the app, and `cotal update --self` cannot wait inside the folder being replaced. It reports that the installer took over and exits. Run `cotal update --self` again to see the result that setup recorded.
+
+The Linux `.deb` and `.rpm` packages have no updater. In the bundled CLI, `cotal update --self` refuses and changes nothing. Install the newer package with `apt` or `dnf`.
+
+On any platform you can instead run the signed platform installer for Cotal Desktop.
 
 On Windows, run the newer `.exe` setup over the existing installation. If it refuses because a service hosts agents or a process uses the bundled runtime, save work, stop the named agents or close the named program, then retry. Newer-version setup restarts a service that was running and checks readiness. A stopped service stays stopped. Check `%LOCALAPPDATA%\CotalSetup\result.json` if the outcome is unclear. If setup left a partial installation, rerun current setup to finish it.
 
@@ -61,7 +67,9 @@ cotal update
 cotal ext list
 ```
 
-If the shell selects the old binary, open a new terminal or use the target installation's absolute launcher path. `cotal update` reconciles installed extensions and harness integrations against the running CLI. `cotal update --check` only reports availability and recorded extension state. Follow the [update reference](cli-installation.mdx#update) for reconciliation refusals. If the connector selection is unreadable, use the reported `cotal ext seed --repair` remedy instead of deleting its records. If you installed the pi extension in your own host, [update that copy separately](connect-pi.mdx#load-the-extension-into-your-own-host).
+If the shell selects the old binary, open a new terminal or use the target installation's absolute launcher path. `cotal update` reconciles installed extensions and harness integrations against the running CLI. `cotal update --check` only reports availability and recorded extension state. Follow the [update reference](cli-installation.mdx#update) for reconciliation refusals. If the connector selection is unreadable, use the reported `cotal ext seed --repair` remedy instead of deleting its records.
+
+`cotal update` refreshes the pi extension installed by `cotal setup`. If you copied the standalone extension yourself, [update that copy separately](connect-more-apps.mdx#load-the-extension-into-your-own-host).
 
 `cotal update --self` selects the validated latest release. A successful exit can still mean the update was [deferred](cli-installation.mdx#update-limits) or activation is pending. Check the reported version, reconciliation result, and `cotal daemon status` if a machine daemon is installed. Self-update does not replace a separately installed broker.
 

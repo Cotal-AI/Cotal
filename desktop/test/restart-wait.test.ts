@@ -21,19 +21,23 @@ test("a service away 29 s says the ordinary restarting line", () => {
 test("a service that has not been away says the ordinary restarting line", () => {
   assert.equal(restartWaitProgress(installed, undefined, undefined)?.text, "Restarting the background service…");
 });
-test("a recorded activation failure from the updater still ends in the failed sentence", () => {
-  const status = { state: "ready", version: "0.197.1", generation: { installed: "0.198.0", running: "0.197.1", waiting: "activation failed: the worker did not start" } };
-  assert.deepEqual(restartWaitProgress(installed, status, undefined), { text: "Couldn't restart the background service.", failed: true });
-  assert.deepEqual(restartWaitProgress(installed, status, 5_000), { text: "Couldn't restart the background service.", failed: true });
+const UNKNOWN = "Cotal couldn't confirm the new version is running.";
+for (const [label, generation] of [
+  ["failure text", { waiting: "activation failed: the worker did not start" }],
+  ["refusal reason", { waiting: "x", reason: "the replacement was refused" }],
+  ["agent hold", { waiting: "running agents hold this restart" }],
+  ["unknown phase", { state: "unknown" }],
+] as const) test(`a legacy ${label} cannot establish the activation phase`, () => {
+  const status = { state: "ready", version: installed.from, generation: { installed: installed.target, running: installed.from, ...generation } };
+  for (const wait of [undefined, 5_000, 45_000, 120_000]) assert.deepEqual(restartWaitProgress(installed, status, wait), { text: UNKNOWN });
 });
-test("a generation reason from the updater still ends in the failed sentence", () => {
-  const status = { state: "ready", version: "0.197.1", generation: { installed: "0.198.0", running: "0.197.1", waiting: "x", reason: "the replacement was refused" } };
-  assert.equal(restartWaitProgress(installed, status, 120_000)?.failed, true);
-});
-test("a waiting line from the daemon is never shown: the plain restart line is, and after 30 s the longer-than-usual line", () => {
-  const status = { state: "ready", version: "0.197.1", generation: { installed: "0.198.0", running: "0.197.1", waiting: "running agents hold this restart" } };
-  assert.doesNotMatch(restartWaitProgress(installed, status, 45_000)?.text ?? "", /Waiting for/);
-  assert.equal(restartWaitProgress(installed, status, 45_000)?.text, "Restarting the background service is taking longer than usual.");
+for (const [state, text] of [
+  ["preparing", "Preparing the Cotal update…"], ["switching", "Switching to the new version of Cotal…"],
+  ["attempt-failed", "Cotal couldn't switch to the new version."], ["retry-pending", "Cotal will try switching versions again."],
+  ["worker-restarting", "Restarting the background service…"],
+]) test(`activation uses the explicit ${state} phase even with conflicting diagnostics`, () => {
+  const status = { state: "ready", version: installed.from, generation: { state, waiting: "activation failed: stale", reason: "old error" } };
+  assert.deepEqual(restartWaitProgress(installed, status, 45_000), { text });
 });
 
 // B: the updater's own record that the new service was started and never answered. The window keys on its two fields, never on text.
@@ -53,8 +57,9 @@ test("the sentence is the same whatever the wait clock says", () => {
 
 test("the old service still answering with another version does not clear the record", () => {
   const shown = restartWaitProgress(unconfirmed, { state: "ready", version: "0.197.1", agents: [], managers: [] }, 61_000);
-  assert.equal(shown?.failed, true);
-  assert.equal(shown?.text, NOT_CONFIRMED);
+  assert.deepEqual(shown, { text: UNKNOWN });
+  assert.equal(appliedUpdateSummary(unconfirmed, installed.target, { ...answering, version: installed.from }), UNKNOWN);
+  assert.deepEqual(restartWaitProgress(unconfirmed, undefined, undefined, false), { text: "Checking the background service…" });
 });
 
 test("the record clears by itself once the service answers on the target version", () => {
@@ -124,10 +129,10 @@ test("the applied-update line says what Home says for a started-unconfirmed rece
 // No verdict from the record until one status read has completed (answered, or ended by its own limit): until then the ordinary line.
 // The read limit these cases rely on is the existing one: a status read is cut off after 150 s (lib.rs timeout_seconds, enforced at app.rs run_held),
 // and the cut-off arrives as an error, which counts as completed.
-test("until one status read has completed, a not-confirmed record shows the ordinary restarting line and no verdict", () => {
+test("until one status read has completed, a not-confirmed record shows the checking line and no verdict", () => {
   for (const receipt of [windowsUnconfirmed, withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!]) {
     const shown = restartWaitProgress(receipt, undefined, undefined, false);
-    assert.equal(shown?.text, "Restarting the background service…");
+    assert.equal(shown?.text, "Checking the background service…");
     assert.notEqual(shown?.failed, true);
   }
   assert.equal(restartWaitProgress(windowsUnconfirmed, undefined, undefined, true)?.text, NOT_CONFIRMED, "after the read it is the verdict");
@@ -135,6 +140,6 @@ test("until one status read has completed, a not-confirmed record shows the ordi
 
 test("the applied-update line follows the same rule before the first status read", () => {
   const record = withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!;
-  assert.equal(appliedUpdateSummary(record, "0.198.0", undefined, undefined, false), "Restarting the background service…");
+  assert.equal(appliedUpdateSummary(record, "0.198.0", undefined, undefined, false), "Checking the background service…");
   assert.equal(appliedUpdateSummary(record, "0.198.0", undefined, undefined, true), NOT_CONFIRMED);
 });

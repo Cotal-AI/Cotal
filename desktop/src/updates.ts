@@ -30,6 +30,7 @@ export function accountHost(provider: string | undefined): string {
 }
 
 const repository = "https://github.com/Cotal-AI/Cotal";
+export const latestReleaseUrl = `${repository}/releases/latest`;
 const versionPattern = /^\d+\.\d+\.\d+$/;
 
 export function newerVersion(latest: string | undefined, current: string): boolean {

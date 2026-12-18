@@ -43,7 +43,7 @@ import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 89;
+const EXPECTED_CELLS = 90;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -490,6 +490,17 @@ async function switching(): Promise<void> {
   check("a mod that cannot serve the switch is internal, outcome unknown", /^internal\/unknown: .*the command mod failed: unused/.test(refusal(silent.reply)), refusal(silent.reply));
 }
 
+/** The model choices /model and /effort offer: the catalog `claude` lists for the login, read once. */
+async function choosing(): Promise<void> {
+  let reads = 0;
+  const chooser = claudeCommands({ feed: () => feed, interrupting: () => undefined, warn: () => {}, bounds: BOUNDS,
+    models: { catalog: async () => { reads++; return CATALOG; } } });
+  const listed = await chooser.listModelChoices!(AbortSignal.timeout(1_000));
+  await chooser.listModelChoices!(AbortSignal.timeout(1_000));
+  check("model choices list each model claude lists with its efforts, reading the catalog once",
+    JSON.stringify(listed) === JSON.stringify([{ model: "opus", variants: ["low", "high"] }, { model: "haiku", variants: [] }]) && reads === 1, [listed, reads]);
+}
+
 async function interrupting(): Promise<void> {
   const { call } = laneOver(dispatcher);
   const ask = async (frame: Record<string, unknown> | undefined): Promise<Reply> => {
@@ -640,6 +651,7 @@ try {
   await published();
   await usageReading();
   await switching();
+  await choosing();
   await interrupting();
   await turningNow();
   await readerLeaves();

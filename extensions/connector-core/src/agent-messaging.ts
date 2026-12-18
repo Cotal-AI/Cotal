@@ -9,6 +9,7 @@ import {
   shownPeerName,
   type AnycastStatus,
   assertValidRole,
+  type Part,
   type Presence,
   type CotalMessage,
 } from "@cotal-ai/core";
@@ -232,17 +233,28 @@ export class AgentMessaging {
 
   // ---- sending -------------------------------------------------------------
 
-  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> {
+  private async requireSendConnection(): Promise<void> {
     try {
       await this.requireConnected();
     } catch (error) {
       throw new Error(`${(error as Error).message}. The message was not sent.`, { cause: error });
     }
+  }
+
+  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> {
+    await this.requireSendConnection();
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
     const msg = await this.port.publish.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
     this.recordSentExcerpt(msg, text);
     return msg;
+  }
+
+  async sendChatParts(channel: string, text: string, parts: Part[]): Promise<number> {
+    await this.requireSendConnection();
+    const { msg, seq } = await this.port.publish.multicastWithAck(text, { channel, parts, chatOnly: true, ...this.stamp().stamp });
+    this.recordSentExcerpt(msg, text);
+    return seq;
   }
 
   /**

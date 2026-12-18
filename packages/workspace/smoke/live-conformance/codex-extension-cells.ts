@@ -10,7 +10,7 @@ const profiles = (root: string) => readdirSync(root, { withFileTypes: true }).fi
 export async function codexExtensionCursorProof(ctx: RunCtx): Promise<CellResult> {
   const root = join(dirname(ctx.cwd), ".cotal", "codex");
   const existing = new Set(profiles(root));
-  const p = await ctx.respawn({ name: "codex-extensions-cursor-proof" });
+  const p = await ctx.respawn({ name: "codex_extensions_cursor_proof" });
   try {
     const added = profiles(root).filter(name => !existing.has(name));
     if (added.length !== 1) return cell(19, NAME, "fail", "could not identify the new disposable Codex profile");

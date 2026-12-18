@@ -480,7 +480,7 @@ async function main(): Promise<void> {
   process.env.COTAL_TOOLS_FILE = toolsFile;
   const journal = eventPlaneArmed(config) ? createTurnJournal(home) : undefined;
   if (journal) process.env.COTAL_HERMES_EVENTS = journal;
-  const unixSidecar = process.platform === "win32" ? undefined : startSidecar(undefined, { managedProfile: !adopt });
+  const unixSidecar = process.platform === "win32" ? undefined : startSidecar(undefined, { managedProfile: !adopt, adoptedProfile: !!adopt });
 
   // A managed gateway's temp files land inside the root a stop removes, not in the shared temp dir.
   const gatewayTmp = managed && join(managed.root, "tmp");
@@ -495,6 +495,7 @@ async function main(): Promise<void> {
     COTAL_TOOLS_FILE: toolsFile,
     // The adapter writes session metadata only on the profile this launch wrote (plugin/cotal/native.py).
     COTAL_HERMES_MANAGED: adopt ? "" : "1",
+    COTAL_HERMES_ADOPTED: adopt ? "1" : "",
     // The adapter branches each new mesh chat from this fork (plugin/cotal/resume.py seed_chat).
     ...(fork ? { COTAL_HERMES_FORK_SESSION: fork.fork } : {}),
   };

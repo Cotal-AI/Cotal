@@ -156,7 +156,7 @@ async function skillRefresh(p: SeatProbe, ctx: RunCtx, before: Extract<NativeCon
 
 async function session(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const before = await read(p, "sessions");
-  const second = await ctx.respawn({ name: "opencode-native-isolation" });
+  const second = await ctx.respawn({ name: "opencode_native_isolation" });
   try {
     const isolated = await read(second, "sessions");
     const owned = before.kind === "sessions" && isolated.kind === "sessions" && before.items.length === 1 && isolated.items.length === 1 &&
@@ -221,7 +221,7 @@ async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean
   const config = (enabled: boolean) => JSON.stringify({ ...JSON.parse(original), compaction: { auto: enabled, keep: { tokens: keep } } });
   writeFileSync(path, config(auto));
   try {
-    const p = await ctx.respawn({ name: `opencode-compaction-${auto ? "on" : "off"}` });
+    const p = await ctx.respawn({ name: `opencode_compaction_${auto ? "on" : "off"}` });
     try {
       const since = Date.now();
       const view = await read(p, "settings");
@@ -277,7 +277,7 @@ async function observeTasks(p: SeatProbe, ms: number, accept: (page: TaskPage) =
 }
 
 async function backgroundCommandTask(ctx: RunCtx): Promise<string | undefined> {
-  const p = await ctx.respawn({ name: "opencode-native-shell-proof" });
+  const p = await ctx.respawn({ name: "opencode_native_shell_proof" });
   const marker = token("PRIVATE-SHELL");
   const release = () => writeFileSync(join(ctx.cwd, `${marker}.release`), "");
   const lock = () => spawnSync("flock", ["-n", "-E", "23", join(ctx.cwd, `${marker}.lock`), "/bin/true"], { stdio: "ignore" }).status;
@@ -315,7 +315,7 @@ async function stoppedOnSameKey(p: SeatProbe, request: { runtimeId: string; key:
 }
 
 async function subagentTask(ctx: RunCtx): Promise<string | undefined> {
-  const childSeat = await ctx.respawn({ name: "opencode-native-task-proof" });
+  const childSeat = await ctx.respawn({ name: "opencode_native_task_proof" });
   try { return await observeSubagentTask(childSeat, ctx); }
   finally { await childSeat.mesh.despawn(childSeat.seat); }
 }
@@ -390,7 +390,7 @@ async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const count = list.ok ? list.data.commands.filter(c => c.target === "command" && c.name === "compact").length : -1;
   if (count !== 1) return result(21, name, "fail", `Compact count ${count}`);
   if (!p.providerSaw || !ctx.delayNextMockReply) return result(21, name, "no-evidence", "the Compact fixture requires the scripted provider");
-  const seat = await ctx.respawn({ name: "opencode-native-compact-proof" });
+  const seat = await ctx.respawn({ name: "opencode_native_compact_proof" });
   try { return await compactFixture(seat, ctx, name); }
   finally { await seat.mesh.despawn(seat.seat); }
 }
@@ -429,7 +429,7 @@ async function compactTurn(p: SeatProbe, ctx: RunCtx, prefix: string): Promise<b
 async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "OpenCode conversation points";
   if (route() !== "mock") return result(27, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
-  const seat = await ctx.respawn({ name: "opencode-native-checkpoint-proof" });
+  const seat = await ctx.respawn({ name: "opencode_native_checkpoint_proof" });
   try { return await checkpointFixture(seat, ctx, name); }
   finally { await seat.mesh.despawn(seat.seat); }
 }

@@ -208,9 +208,10 @@ const codeOnly = (src: string): string => src.replace(/\/\*[\s\S]*?\*\//g, " ").
   const httpJs = codeOnly(readFileSync(join(here, "..", "client", "src", "api", "http.ts"), "utf8"));
   const feedJs = codeOnly(readFileSync(join(here, "..", "client", "src", "api", "feed.ts"), "utf8"));
   const ctlSrc = codeOnly(readFileSync(join(here, "..", "client", "src", "state", "controller.ts"), "utf8"));
+  const bootRefresh = bootJs.includes("controller.refresh(reason)");
   ok("3.7 the boot reads every source through the controller's refresh(), which reads them through refreshAll",
-    bootJs.includes("controller.refresh()") && ctlSrc.includes("refreshAll(") && !/\bfetch\s*\(/.test(bootJs),
-    { boot: bootJs.includes("controller.refresh()"), refreshAll: ctlSrc.includes("refreshAll("), fetch: /\bfetch\s*\(/.test(bootJs) });
+    bootRefresh && ctlSrc.includes("refreshAll(") && !/\bfetch\s*\(/.test(bootJs),
+    { boot: bootRefresh, refreshAll: ctlSrc.includes("refreshAll("), fetch: /\bfetch\s*\(/.test(bootJs) });
   // The shape that caused the wipe, in the files that had it: a response body consumed with no
   // status check. A survivor here is a poll that can still store a refusal as data.
   // BALANCED ARGUMENTS, NOT "ANYTHING BUT A PAREN", and the difference was a live wipe. The first

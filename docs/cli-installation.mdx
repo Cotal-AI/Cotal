@@ -352,8 +352,9 @@ the manager answers on the user bus. A staging process stopped by a signal repor
 If npm is interrupted during connector seeding on Linux, rerun `cotal ext seed --repair` or
 `cotal update --self`. Wait for any remaining npm processes in the reported group to exit first.
 
-A runtime bundled with the desktop app refuses `update --self` before changing its installation.
-Update that app with its signed platform installer so the app, CLI and runtime stay together.
+A runtime bundled with the desktop app does not run npm updates. On macOS and Windows, `update --self` asks the app to run its own update,
+joins one that is already running, and reports its result. The Linux app packages have no updater, so `update --self` refuses there and
+names the package manager. See [update the desktop app](upgrade-cotal.mdx#windows-desktop-installation).
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
@@ -563,10 +564,10 @@ look busy, and the 60 seconds start again. A caller that asks the Manager for it
 second can delay the move this way, and one that keeps requests in flight most of the time can keep it
 from happening while it does.
 
-The move never touches a Manager that hosts an agent, a pending start, a workflow run or a sleeping
-agent, or whose work the service cannot read. Such a Manager stays as it is and is checked again later.
-If the connector check finds a mismatch, or any other check before the stop fails, the old Manager
-keeps answering and its status next step says why. The service tries again after five minutes.
+On Linux, the service can also move a Manager whose terminal seats are held by separate custodians.
+After a staged update, it verifies the package selected by the CLI bootstrap, even if npm still lists
+the earlier version. If that check fails, the old Manager keeps answering and the service retries
+after five minutes. A pending start, a seat held in the Manager process or unreadable work delays the move.
 
 An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
 After the old Manager has left and before the new one has registered, a start pinned to its instance
@@ -1027,6 +1028,12 @@ reading; `--allow-publish` is optional when the session will not post. A credent
 permission joins read-only, and the prompt says so instead of inviting broadcasts. Attempting to
 post confirms that nothing was sent and names the mint with `--allow-publish` for that channel.
 Reading, roster commands and DMs remain available. Use the intended channel in both commands.
+
+For an isolated plugin thread, `join --creds` checks live and history access on the thread’s
+own route before joining. A chat wildcard grants no access to the thread. A reader needs a
+separate plugin post grant to broadcast. Ask the space owner for the missing grant. In a legacy
+space, names under `ext` still use ordinary chat grants.
+
 If the broker rejects a credential for another space, `join` explains how to use the original
 file on its own broker. When the target space is known, it also shows the owner how to mint a
 replacement with a read grant for the landing channel. That grant does not add permission to post.

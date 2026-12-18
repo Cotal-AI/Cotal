@@ -15,7 +15,7 @@ import {
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
 import { connectOrThrow } from "../lib/connect.js";
-import { batchedRead } from "../lib/transient.js";
+import { batchedRead, chatRegistryForDisplay } from "../lib/transient.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 import { canPrompt } from "./meshes-wizard.js";
 import { targetWords, yesRequired } from "../lib/confirmation-required.js";
@@ -152,7 +152,8 @@ export async function channels(args: ParsedArgs): Promise<void> {
   const target = { space: connection.space, ...(name ? { channel: name } : {}) };
   if (!writes) {
     const full = await readChannelRegistry({ ...options, directGet: batchedRead(connection, channelBucket(connection.space)) });
-    const registry = action === "show" ? namedRegistry(full, name!) : action === "defaults" ? defaultsRegistry(full) : full;
+    const registry = action === "defaults" ? defaultsRegistry(full)
+      : await chatRegistryForDisplay(connection, action === "show" ? namedRegistry(full, name!) : full);
     writeResult(presentation, { command: "channel", target, result: { action, name, space: connection.space, registry, scope: "configured channel metadata" } }, (result) => registryView(result, connection.mode === "open", values));
     return;
   }
@@ -179,6 +180,8 @@ export async function channels(args: ParsedArgs): Promise<void> {
     }
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
+    if (error instanceof Error && "code" in error && (error.code === "CHANNEL_PURGE_UNSUPPORTED" || error.code === "CHANNEL_PURGE_ROUTE_UNAVAILABLE"))
+      throw new CommandFailure("refused", error.code === "CHANNEL_PURGE_UNSUPPORTED" ? "UNSUPPORTED" : "TARGET_UNAVAILABLE", `${error.message} Nothing was removed.`, { target });
     if (error instanceof ChannelLabelPurgeError && error.code === "not-found" && absentFromDiscovery)
       await refuseUnknownChannel(name!, values, target, "remove");
     if (error instanceof ChannelLabelPurgeError) throw labelPurgeFailure(error, { space: connection.space, channel: name! }, values.server);
@@ -295,10 +298,10 @@ export async function refuseUnknownChannel(name: string, values: Values, target:
     if (isPublishPermissionDenied(error)) return false;
     throw error;
   }
-  const registered = Object.keys(registry.channels ?? {}).sort();
-  const saved = new Set([...registered, ...(registry.undecodable ?? []).map((entry) => entry.key)]);
-  if (saved.has(name) || (await earlierMessages(values, name)) !== false) return false;
+  const saved = Object.hasOwn(registry.channels ?? {}, name) || registry.undecodable?.some(entry => entry.key === name);
+  if (saved || (await earlierMessages(values, name)) !== false) return false;
   if (action === "purge") return true;
+  const registered = Object.keys((await chatRegistryForDisplay(reader, registry)).channels ?? {}).sort();
   const spelled = registered.find((channel) => channel.toLowerCase() === name.toLowerCase());
   const known = registered.length ? `registered channels: ${registered.map((channel) => `#${channel}`).join(", ")}` : "this space registers no channels";
   const word = spelled === undefined ? undefined : shellWord(spelled.startsWith("-") ? `#${spelled}` : spelled);

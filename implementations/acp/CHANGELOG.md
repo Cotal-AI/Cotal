@@ -1,5 +1,23 @@
 # @cotal-ai/acp
 
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+No changes in this release.
+
+## 0.207.0
+
+### Patch Changes
+
+- d46bbe4: Changing the model or a setting of an agent that has not shown its controls now says whether the agent is asleep, could not be reached, or started recently, instead of always saying it is still starting.
+
 ## 0.206.0
 
 ### Patch Changes

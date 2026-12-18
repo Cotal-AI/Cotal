@@ -90,6 +90,7 @@ try {
   const legacy = await poster.multicast("legacy channel on chat", { channel: legacyPluginName });
   const legacyPage = await poster.channelHistoryPage(legacyPluginName);
   check("a dark space stores and reads the plugin-shaped name on chat", legacyPage.items[0]?.id === legacy.id, legacyPage);
+  check("the dark-space frontier uses the chat sequence domain", await poster.channelFrontier(legacyPluginName) === await poster.chatFrontier());
   let pointerRefusal: unknown;
   try { await poster.readPluginMentionHistory({ channel: legacyPluginName, message: legacy.id, seq: await poster.chatFrontier() }); }
   catch (error) { pointerRefusal = error; }

@@ -197,9 +197,31 @@ class FakeSeat implements SessionTransport {
 
 {
   const seat = new FakeSeat({ turnNow: true });
+  const id = "q".repeat(26), key = "owner-turn-now-001";
+  const receipt = { id, stopped: "interrupted", where: "queued", ahead: 0, as: "user" };
+  let revision = 14;
+  seat.answers.set("describe", () => ({ descriptor: { clusters: [{ document: { urn: "ai.cotal.agent", revision } }] } }));
+  seat.answers.set("turn", () => ({ id }));
+  seat.answers.set("turn-now", () => receipt);
   const s = openSession(seat);
   await tick(); await tick();
   check("serves shows turn-now when presence carries it", s.state().serves.turnNow === true, s.state().serves);
+  await s.turn("send these words later");
+  const promoted = await s.turnNow(id, key);
+  const calls = seat.calls.filter((c) => c.command === "describe" || c.command === "turn-now");
+  check("turnNow describes the pinned process, sends only id and key, and returns its receipt without adding another sent item",
+    calls.map((c) => c.command).join() === "describe,turn-now" && calls.every((c) => c.pin?.uid === UID && c.pin.runtimeId === "rt1")
+    && JSON.stringify(calls[1]?.args) === JSON.stringify({ id, key }) && promoted === receipt
+    && s.state().sent.length === 1 && s.state().sent[0]?.id === id, { calls, promoted, sent: s.state().sent });
+  revision = 13;
+  const older = await s.turnNow(id, key).catch((e: unknown) => e);
+  check("turnNow refuses a revision 13 process before sending the id form", older instanceof NotServed
+    && seat.calls.filter((c) => c.command === "turn-now").length === 1, { older, calls: seat.calls });
+  revision = 14;
+  seat.setPresence({ ...seat.presenceNow!, runtime: { id: "rt2" } });
+  const replaced = await s.turnNow(id, key).catch((e: unknown) => e);
+  check("turnNow does not send an item tracked on a replaced process to the new process", replaced instanceof NotServed
+    && seat.calls.filter((c) => c.command === "turn-now").length === 1, { replaced, calls: seat.calls });
   s.close();
 }
 

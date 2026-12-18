@@ -9,6 +9,7 @@ import { ARTIFACT_FETCH_IMAGE_MAX_BYTES } from "../../connector-core/src/tool-sp
 import { relayedResult } from "../src/host-support.js";
 import { z } from "zod";
 import { jcodeConnector, listJcodeModels, JCODE_READINESS_TIMEOUT_MS } from "../src/index.js";
+import { JCODE_NODE_ENGINES, jcodeNodeRefusal } from "../src/node-floor.js";
 import { createJcodeMapper } from "../src/agui-map.js";
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = <U extends { runId: string }>(r: U | { turn: true } | null): U | null => (r !== null && "runId" in r ? r : null);
@@ -211,8 +212,35 @@ try {
   throws("refuses resume of a session with no readable transcript", () => launch({ space: "s", name: "n", resume: "old" }), /cannot resume session old: no readable transcript/);
   throws("refuses exact-session continuation", () => launch({ space: "s", name: "n", continueSession: "old" }), /continuation/);
   throws("refuses tool sharing", () => launch({ space: "s", name: "n", mcpServers: { extra: { command: "x" } } }), /tool-sharing/);
+  throws("refuses askPermissions", () => launch({ space: "s", name: "n", askPermissions: true }), /askPermissions is not supported/);
+  throws("refuses modes", () => launch({ space: "s", name: "n", modes: { fast: true } }), /modes are not supported/);
+  throws("refuses fixedOptions", () => launch({ space: "s", name: "n", fixedOptions: { mode: ["default"] } }), /fixedOptions are not supported/);
+  check(
+    "launches when askPermissions is false and modes and fixedOptions are empty records",
+    Boolean(launch({ space: "s", name: "n", askPermissions: false, modes: {}, fixedOptions: {} }).command),
+  );
+  check(
+    "declares no prompts, askPermissions, modes or fixedOptions support",
+    jcodeConnector.prompts === undefined &&
+      jcodeConnector.supportsAskPermissions === undefined &&
+      jcodeConnector.supportsModes === undefined &&
+      jcodeConnector.fixedOptions === undefined,
+  );
   throws("refuses unsupported launch options", () => launch({ space: "s", name: "n", launchOptions: { profile: "full" } }), /launch options are not supported/);
   throws("still validates malformed launch option keys", () => launch({ space: "s", name: "n", launchOptions: { "a=b": "x" } }), /not a valid flag name/);
+
+  const declaredEngines = (JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")) as { engines?: { node?: string } }).engines?.node;
+  check("JCODE_NODE_ENGINES reads package.json engines.node as single source of truth", JCODE_NODE_ENGINES === declaredEngines && JCODE_NODE_ENGINES === ">=22.13.0 <23 || >=23.4.0", { JCODE_NODE_ENGINES, declaredEngines });
+  check(
+    "jcodeNodeRefusal refuses Node 22.10-22.12 and 23.0-23.3 naming installed and required versions",
+    ["22.10.0", "22.12.0", "22.12.9", "22.13.0-rc.1", "23.0.0", "23.3.9", "23.4.0-rc.1"].every(
+      (v) => jcodeNodeRefusal(v) === `jcode connector requires Node.js ${JCODE_NODE_ENGINES} (built-in node:sqlite), but the launch runtime is Node.js ${v}`,
+    ),
+  );
+  check(
+    "jcodeNodeRefusal accepts Node >=22.13 <23, >=23.4 and the current runtime",
+    ["22.13.0", "22.99.0", "23.4.0", "24.21.0", process.versions.node].every((v) => jcodeNodeRefusal(v) === undefined),
+  );
 
   const mapperRecord = {
     cursor: "journal:cursor:1",

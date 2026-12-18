@@ -5,9 +5,92 @@ kind: "Reference"
 audience: "integrators"
 ---
 
-The `opencode` connector runs the Cotal bridge as a native plugin inside an OpenCode server.
+The installed `opencode` connector runs a native plugin in a private server for each seat.
 An attached OpenCode TUI uses the session that the plugin drives.
 [Connect OpenCode](connect-opencode.mdx) covers launch procedures.
+
+## Shared headless hosts
+
+The experimental `withSharedOpenCode` entry lets an embedded Linux Manager use one
+OpenCode 2 server for a group of headless seats. The host owns the server, its storage
+and the allowed working directories. Each seat keeps its own mesh connection. Native
+tools and events reach a seat through its working directory and original session ID.
+
+Use a separate store for each workspace, space and owner. A signed-in seat requires
+the Manager's same-owner attestation. The group uses one model and accepts no extra
+capabilities, approval prompts or event publication. It cannot attach a terminal or
+import a private seat.
+
+Shared seats use direct Cotal tools only. They have no Code Mode, native file or
+shell tools. Give them self-contained assignments. Place work that needs a checkout
+on a private Manager. A turn can end without an answer, so check the returned note
+before counting the work as complete.
+
+A slow seat does not delay another seat's events. If a seat loses its event connection,
+its controller exits without marking the conversation as cleanly stopped. If the native
+server exits, all its controllers exit. Check the original session before resuming work.
+
+### Installed Manager
+
+On a dedicated Linux Manager using the built-in PTY runtime, set `managerHost` in
+the [operator config](config-reference.mdx). Use static authentication or a signed-in
+Manager registered to one owner. Use canonical absolute
+paths. Only list working directories you trust to share one native process and its
+OpenCode configuration. Start with an empty Manager. Keep existing Managers running.
+
+```json
+{
+  "connectors": {
+    "opencode": {
+      "managerHost": {
+        "workspace": "/srv/team",
+        "space": "team",
+        "settings": {
+          "headless": true,
+          "admission": "open",
+          "model": "provider/model",
+          "directories": ["/srv/team/one", "/srv/team/two"]
+        }
+      }
+    }
+  }
+}
+```
+
+The Manager reads this setting at startup. It uses its installed connector and the
+OpenCode executable it found on PATH. The workspace and space must both match.
+Launch shared seats with the configured model and events off. Open spaces and pooled
+Managers cannot use either headless mode. A signed-in Manager takes the owner from
+its registration and accepts only that owner's seats.
+
+For unattended coding, replace `admission` in the example with `"mode": "private"`.
+Keep `headless`, `directories` and `model`. Each worker starts its own OpenCode 2
+server with its private store and ordinary tool permissions. It has no terminal
+viewer. Launches that request approval prompts are refused. Leave `managerHost`
+unset on Managers that need interactive terminals.
+
+A remote v1 authority omits the credential expiry required for [sleep](embedding-manager.mdx).
+Headless seats stop with the Manager. An ordinary daemon restart does not preserve them.
+An embedding can save the inventory with `preserveState` and restore it with `resumePreserved`
+after the old Manager and server exit. A running session record alone cannot prove exit.
+Use a separate Manager for new work and keep existing private conversations on their host.
+
+### Changing admission
+
+Set `admission` to `open` to accept new shared seats. Call `stopAdmitting()` to
+start new seats on private servers while the shared seats continue. Restart the
+host with `admission: "drain"` to keep that choice. Stop the shared host only
+after its seats have ended or gone to sleep. A sleeping shared seat needs its
+original store to wake. When you reopen admission, a sleeping private seat
+reopens its original conversation on a private server with its own terminal.
+
+## Restoring an older private seat
+
+If a preserved seat has no recorded session ID or session file, the Manager waits
+for proof that the old process exited before it checks the old OpenCode store.
+Resume on a private Manager. If the Manager cannot identify one conversation,
+it refuses to start the seat. Keep the original store and preservation inventory.
+Starting another seat with the same name creates a new conversation.
 
 ## Native controls [#native-controls]
 
@@ -36,7 +119,7 @@ Browser skill on 2.4.3 when it is listed. A project skill with the same name doe
 Skill descriptions appear on one line, up to 240 Unicode code points. The view omits descriptions
 with path or address syntax and does not show skill paths or bodies.
 
-This dispatcher does not serve limits or hooks. On 2.4.3 it also offers Stop for running background commands.
+This dispatcher does not serve limits. OpenCode reports usage limits through its own API, which the seat does not read. Hooks do not apply: OpenCode 2.4.3 has no user-configured hooks, because its configuration has no hook setting, and its hooks are plugin code. On 2.4.3 the dispatcher also offers Stop for running background commands.
 MCP sign-in uses OpenCode's [Integration API](https://opencode.ai/docs/build/api#tag-integration).
 Open the authorization link in a browser on the execution host. The owner endpoint reports
 completion only after OpenCode confirms that it stored the credentials. User-auth seats do not
@@ -52,6 +135,26 @@ advance the native controls counter. Changes to skills, MCP connection status or
 the launch directory also advance the counter.
 The counter tells the client to read again and carries no row data. Cotal does not offer archive
 or restore actions.
+
+### A chat the person connected [#connected-native]
+
+A chat connected with the [personal plugin](connect-opencode.mdx#personal) reads OpenCode through the
+plugin context OpenCode gives the plugin, never through the server's HTTP API. Its rows cover only the
+chat's own session and its directory.
+
+| Kind | What the chat returns |
+| --- | --- |
+| `sessions` | The chat's own session first, with Rename, then up to 50 saved and 50 archived root sessions of its directory, newest first. A saved session offers Archive, locked while OpenCode reports it running. An archived one offers Unarchive. The chat's own session is never archived. |
+| `history` | Text messages from the chat's own session, from OpenCode's session context. That context starts at the latest compaction, so a compacted session's history begins with a row saying earlier messages were compacted. Another session's history is not read. |
+| `mcp` | Configured servers and their connection state, with no actions. A connected chat does not sign in to MCP servers, so Sign in is not offered. |
+| `extensions` | Plugins and skills, as for a Manager seat, with no actions. |
+| `rules` | Rules on the chat's own session, with no actions. |
+
+Rename takes a non-empty single line, because OpenCode asks a model for a title when it gets an empty
+one. The plugin context offers no message paging, revert, job list, configuration read or credential
+read, so a connected chat does not serve `checkpoints`, `tasks`, `settings`, `accounts` or `limits`.
+Hooks do not apply here either, as for a Manager seat. It offers no MCP, extension, setting or rule change: each would change what every session of
+the person's OpenCode shares, or replace a ruleset the person may be editing.
 
 OpenCode 2.4.3 and 2.5.1 can reload a repaired local plugin without restarting the server. The Extensions view
 refreshes. A managed Cotal seat reattaches to its original native session and history without
@@ -91,9 +194,7 @@ update does not check the session revision.
 
 ## Version support
 
-OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there
-is no plugin to install; the connector auto-wires at spawn. You only need the `opencode` binary
-on your PATH. (Claude Code, by contrast, installs a plugin because its wake channel needs one.)
+Managed launches load the connector when the agent starts. To [connect a chat you opened](connect-opencode.mdx#personal) in OpenCode 2, select OpenCode in `cotal setup` first.
 
 The connector supports two OpenCode lines: 1.x (`opencode-ai` 1.16 and later) and 2.x
 (`@opencode/cli` 2.0 and later). It detects the line from `opencode --version` at spawn. An

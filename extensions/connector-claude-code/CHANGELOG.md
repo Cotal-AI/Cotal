@@ -1,5 +1,40 @@
 # @cotal-ai/connector-claude-code
 
+## 0.210.0
+
+### Patch Changes
+
+- db12cc3: Keep delayed Claude Code reply lines out of another conversation’s activity log when the same reader stays connected.
+- 0a9b5c7: Keep buffered Claude Code reply text from reaching a replacement reader after a reconnect. The saved reply still supplies those lines.
+- c2a65e1: Discard buffered Claude Code reply lines when a conversation ends, even if the next conversation uses the same reader.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+## 0.207.0
+
+### Minor Changes
+
+- 1ec26de: An interactive Claude Code seat now lets its owner read its MCP servers, plugins, permission mode, preferences, permission effects and hook events in Session native controls, preview and restore conversation points, rename its session, and search its model and effort choices. The Cotal command mod reads settings with `$.settings.read`; on Claude Code 2.1.333 or later it also reads the mode, MCP servers and plugins from Claude Code's own state and rewinds through `$.session.load`. Rename runs Claude Code's own `/rename`, and model choices come from the models `claude` lists for the seat's login.
+
+### Patch Changes
+
+- 34053f8: Upgrade running interactive Claude Code seats to a new connector version in place without restarting Claude Code or dropping the MCP connection.
+  
+  Splits the interactive Claude Code seat process into a resident supervisor (`dist/mcp.cjs`) and a swappable worker (`dist/mcp-worker.cjs`) loaded from a verified private copy of the installed seeded version, preserves the authenticated `0600` control socket and `COTAL_CONTROL_KEY` across swaps, enforces strict permission-owner binding, retired hook-reply discard, and negotiated `claude/channel` capability equality, and triggers live connector upgrades for adopted Claude Code seats from the Manager.
+- bcab779: A Claude plugin refresh that cannot run during an update is shown as deferred, with its reason, instead of refreshed. The update still succeeds.
+- 2c02387: Structured Claude Code seats now start on Claude Code 2.1.332 or later, when the session protocol matches. A version below 2.1.332, or an initialization that fails a check, is refused and the message names which check failed.
+- 2e29a61: An agent app installed in a folder that only your account's PATH reaches runs from the Manager with your account's PATH added after the service's, so the programs it starts by name are found. This covers its agents, model list, command list, seat modes, saved sessions, and the Claude Code setup the Manager runs for it, which can install a plugin. The options a connector receives for a launch and for those reads also carry `resolvedPath`, the PATH its binaries were found on; a connector that ignores it behaves as before.
+- 830dd19: Signed-in Claude Code sessions can now find and call services that the owner has granted them access to.
+
 ## 0.206.0
 
 ### Minor Changes

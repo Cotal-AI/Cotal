@@ -36,7 +36,7 @@ export interface CodexSteerTarget {
  *  event binding are built after the agent that owns the dispatcher, and a restart replaces both. */
 export interface CodexSteerHost {
   /** The driver Codex runs under, with the thread it runs now. */
-  readonly driver: () => Pick<AppServerDriver, "thread" | "steerTurn">;
+  readonly driver: () => Pick<AppServerDriver, "thread" | "steerTurn" | "activeBuild">;
   /** The run the event plane displays as open, with the turn that opened it. */
   readonly openRun: () => CodexSteerTarget | undefined;
   /** Whether this seat publishes its activity, so a run is displayed at all. */
@@ -45,7 +45,10 @@ export interface CodexSteerHost {
 
 /** Codex's `steer`. On a seat that publishes no activity it names that as its `unsupported` cause. */
 export function codexSteer(host: CodexSteerHost): SteerDispatcher<CodexSteerTarget> {
+  const measured = () => host.armed && host.driver().activeBuild === "0.172.0";
   return {
+    get as() { return measured() ? "user" as const : undefined; },
+    get reach() { return measured() ? "next-request" as const : undefined; },
     unsupported: () => (host.armed ? undefined : "this Codex seat publishes no activity, so no run is displayed for a steer to name"),
     steerTarget(run: DisplayedRun): CodexSteerTarget {
       const open = host.openRun();

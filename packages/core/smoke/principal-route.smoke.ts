@@ -19,10 +19,10 @@ import {
   agentClusterArtifacts, agentPromptDigest, assertRuntimeToken, buildClusterDocument, checkRequestSubjectAgreement,
   epPrincipalCallerReplyFilter, epPrincipalGrantRows, epPrincipalNoRespondersSubject, epPrincipalOwnerGrantRows,
   epPrincipalReplySubject, epPrincipalRequestSubject, epPrincipalServeFilter, epPrincipalServeGrantRows, epServeGrantRows,
-  isPrincipalAuthority, mintLifecycleUid, parseClusterDocument, parseEndpointRequest, parseEpSubject, permissionsFor,
+  isPrincipalAuthority, mintLifecycleUid, parseClusterDocument, parseEndpointReply, parseEndpointRequest, parseEpSubject, permissionsFor,
   importNativeSubjectPermissions, issuedPermitsPattern, grantOverreach, mintAcceptedToken, mintGeneration, type IssuedCaller,
   principalRouteCommands, isAgentCommandName, EpEnvelopeError, ContractInvalidError, chatHistDurable, assertValidLabel,
-  type EndpointRequest, type EpCaller, type EpCapability, type EpPrincipal, type ParsedEpPrincipalRequest, type PromptContent,
+  type EndpointReply, type EndpointRequest, type EpCaller, type EpCapability, type EpPrincipal, type ParsedEpPrincipalRequest, type PromptContent,
 } from "../src/index.js";
 import * as coreRoot from "../src/index.js";
 import { servePrincipalRoute } from "../src/endpoint-serve.js";
@@ -113,20 +113,20 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 14 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 16 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
-check("the agent cluster is ai.cotal.agent revision 14 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action, native-action-state, model-choices and turn-now",
-  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 14
-  && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now", agentDoc.commands.map((c) => c.name));
+check("the agent cluster is ai.cotal.agent revision 16 with the queue commands",
+  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 16
+  && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move", agentDoc.commands.map((c) => c.name));
 check("every command is ephemeral, untargeted and without modes",
   agentDoc.commands.every((c) => c.class === "ephemeral" && c.targeted === false && c.modes === undefined));
-check("the prompt commands admit owner and grant, and the four command commands, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option the three native commands, model-choices and turn-now admit owner only",
+check("the prompt commands admit owner and grant; the other commands admit owner only",
   agentDoc.commands.map((c) => `${c.name}:${c.authorities?.join("+")}`).join()
-    === "prompts:owner+grant,prompt:owner+grant,prompt-answer:owner+grant,commands:owner,command:owner,command-cancel:owner,command-state:owner,interrupt:owner,set-name:owner,turn:owner,usage:owner,set-model:owner,set-label:owner,sent:owner,sent-item:owner,steer:owner,options:owner,set-option:owner,native-controls:owner,native-action:owner,native-action-state:owner,model-choices:owner,turn-now:owner",
+    === "prompts:owner+grant,prompt:owner+grant,prompt-answer:owner+grant,commands:owner,command:owner,command-cancel:owner,command-state:owner,interrupt:owner,set-name:owner,turn:owner,usage:owner,set-model:owner,set-label:owner,sent:owner,sent-item:owner,steer:owner,options:owner,set-option:owner,native-controls:owner,native-action:owner,native-action-state:owner,model-choices:owner,turn-now:owner,queue:owner,queue-move:owner",
   agentDoc.commands.map((c) => `${c.name}:${c.authorities?.join("+")}`));
-check("capabilities: prompt reads, the answer, the command list, a command run, its cancel as a run, its state as a read, the interrupt, the rename, the turn, the usage read and the model switch as their own, the label as the rename, both sent reads as one, the steer as its own, the settings read and write as their own, the native read, write and action-state read with the action state as a read, the model choices as a model read, and turn-now as its own",
+check("each command names its capability; queue is a sent read and queue-move is a command run",
   agentDoc.commands.map((c) => c.capability).join()
-    === "agent.prompts.read,agent.prompts.read,agent.prompts.answer,agent.commands.read,agent.commands.run,agent.commands.run,agent.commands.read,agent.turn.interrupt,agent.profile.write,agent.turn.start,agent.usage.read,agent.model.write,agent.profile.write,agent.sent.read,agent.sent.read,agent.turn.steer,agent.options.read,agent.options.write,agent.native.read,agent.native.write,agent.native.read,agent.model.read,agent.turn.now",
+    === "agent.prompts.read,agent.prompts.read,agent.prompts.answer,agent.commands.read,agent.commands.run,agent.commands.run,agent.commands.read,agent.turn.interrupt,agent.profile.write,agent.turn.start,agent.usage.read,agent.model.write,agent.profile.write,agent.sent.read,agent.sent.read,agent.turn.steer,agent.options.read,agent.options.write,agent.native.read,agent.native.write,agent.native.read,agent.model.read,agent.turn.now,agent.sent.read,agent.commands.run",
   agentDoc.commands.map((c) => c.capability));
 check("the declared digests are the compiled contracts' closure digests",
   agentDoc.commands.every((c) => AGENT_CONTRACTS[c.name].input.closureDigest === c.inputDigest && AGENT_CONTRACTS[c.name].output.closureDigest === c.outputDigest));
@@ -329,8 +329,8 @@ check("serve rows: subscribe its own head for every runtime, publish replies und
 check("the serve subscribe row has the request's 15 tokens and the reply row the reply's 13",
   serve.sub[0].split(".").length === 15 && serve.pub[0].split(".").length === 13);
 const own = epPrincipalOwnerGrantRows(SPACE, web);
-check("owner rows: describe, prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action, native-action-state, model-choices and turn-now, the caller's own owner pinned in the head",
-  own.pub.join("|") === ["describe", "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices", "turn-now"]
+check("owner rows cover the declared owner commands with the caller's owner pinned in the head",
+  own.pub.join("|") === ["describe", "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices", "turn-now", "queue", "queue-move"]
     .map((cmd) => `${P}.ep.prin.agent.u_alice.*.*.*.${cmd}.owner.u_alice.web.${CUID}.*`).join("|"), own.pub);
 check("owner rows: one reply read with the caller triple pinned", own.sub.join("|") === `${P}.ep.prin-reply.*.*.*.*.*.u_alice.web.${CUID}.*`);
 const grantee: EpCaller = { owner: "u_bob", actor: "builder", uid: UID2 };
@@ -358,10 +358,10 @@ throws("no grant row reads one sent item: sent-item admits owner only", () => ep
 throws("no grant row steers a turn: steer admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["steer"]), "admits");
 throws("no grant row reads settings: options admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["options"]), "admits");
 throws("no grant row writes a setting: set-option admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["set-option"]), "admits");
-for (const cmd of ["native-controls", "native-action", "native-action-state", "model-choices", "turn-now"])
+for (const cmd of ["native-controls", "native-action", "native-action-state", "model-choices", "turn-now", "queue", "queue-move"])
   throws(`no grant row reaches native controls: ${cmd} admits owner only`, () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, [cmd]), "admits");
 check("the (command, word) pairs come from the cluster constant",
-  principalRouteCommands("owner").join() === "describe,prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now"
+  principalRouteCommands("owner").join() === "describe,prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move"
   && principalRouteCommands("grant").join() === "describe,prompts,prompt,prompt-answer" && Object.isFrozen(principalRouteCommands("owner")),
   { owner: principalRouteCommands("owner"), grant: principalRouteCommands("grant") });
 
@@ -379,8 +379,8 @@ check("a managed-agent ledger row gets the serve rows and no caller row",
   prinRows(managed).sort().join("|") === [...serve.pub, ...serve.sub].sort().join("|"), prinRows(managed));
 const interactive = mint({ owner: "u_alice", actor: "web" }, { ledgerKind: "interactive" }, CUID);
 const webServe = epPrincipalServeGrantRows(SPACE, web);
-check("an interactive ledger row gets the serve rows, the twenty-four owner rows and the reply read",
-  own.pub.length === 24 && prinRows(interactive).sort().join("|") === [...webServe.pub, ...webServe.sub, ...own.pub, ...own.sub].sort().join("|"), prinRows(interactive));
+check("an interactive ledger row gets the serve rows, the 26 owner rows and the reply read",
+  own.pub.length === 26 && prinRows(interactive).sort().join("|") === [...webServe.pub, ...webServe.sub, ...own.pub, ...own.sub].sort().join("|"), prinRows(interactive));
 check("an interactive row's owner rows cover its own actor as a target, so the command must refuse a self-answer (R4)",
   (interactive as { pub: { allow: string[] } }).pub.allow.includes(`${P}.ep.prin.agent.u_alice.*.*.*.prompt-answer.owner.u_alice.web.${CUID}.*`));
 check("a callout mint with no ledger kind (a chat session) gets none", prinRows(mint({ owner: "u_alice", actor: "chat" })).length === 0);
@@ -517,7 +517,7 @@ const withRows = await jwtBytes(fixture("interactive"));
 // The interactive form rides the callout's sealed reply, not the CONNECT line, so it is not held to
 // MAX_MINTED_JWT_BYTES (SPEC 13.9). Its size is printed as a synthetic codec fixture, never asserted.
 console.log(`  maximum-capability fixture as an interactive mint (synthetic): ${withRows} JWT bytes, ${withRows - without} of them the rows an interactive row adds`);
-check("the interactive rows add 2 serve rows, 24 owner rows and 1 reply read", prinRows(fixture("interactive")).length - prinRows(fixture()).length === 27,
+check("the interactive rows add 2 serve rows, 26 owner rows and 1 reply read", prinRows(fixture("interactive")).length - prinRows(fixture()).length === 29,
   prinRows(fixture("interactive")).length - prinRows(fixture()).length);
 
 // The two envelopes SPEC 13.9 prices, at maximum lengths (space 64, actor 64, lifecycle uid 32). A
@@ -578,11 +578,50 @@ check("turn-now takes { text, images?, key }: text as turn, a key of 16 to 64 of
   && !nowIn({ text: "hi", key: "k".repeat(65) }) && !nowIn({ text: "hi", key: "bad key with spaces" }) && !nowIn({ text: "x".repeat(262145), key: NOW_KEY })
   && !nowIn({ text: "hi", key: NOW_KEY, run: {} }));
 const NOW_ID = "a".repeat(26);
+check("turn-now also takes a command id and key, without text or images",
+  nowIn({ id: NOW_ID, key: NOW_KEY }) && !nowIn({ id: NOW_ID }) && !nowIn({ key: NOW_KEY })
+  && NOT_IDS.every((id) => !nowIn({ id, key: NOW_KEY }))
+  && !nowIn({ id: NOW_ID, text: "hi", key: NOW_KEY }) && !nowIn({ id: NOW_ID, images: [PNG], key: NOW_KEY }));
 check("turn-now answers { id, stopped, where, ahead?, as }, with ahead exactly when queued",
   nowOut({ id: NOW_ID, stopped: "interrupted", where: "started", as: "user" }) && nowOut({ id: NOW_ID, stopped: "refused", where: "queued", ahead: 1, as: "user" })
   && nowOut({ id: NOW_ID, stopped: "idle", where: "taken", as: "note" }) && !nowOut({ id: NOW_ID, stopped: "idle", where: "queued", as: "user" })
   && !nowOut({ id: NOW_ID, stopped: "idle", where: "started", ahead: 0, as: "user" }) && !nowOut({ id: NOW_ID, stopped: "maybe", where: "started", as: "user" })
   && !nowOut({ id: NOW_ID, stopped: "idle", where: "started" }) && !nowOut({ id: NOW_ID, stopped: "idle", where: "queued", ahead: 9, as: "user" }));
+
+const TURN_NOW_R13_INPUT = "sha256:52e22be7a9c25a41839d0fa3284b09ef183655d60d1175663df165fb6e36a2ab";
+const TURN_NOW_R14_INPUT = "sha256:ee89302eafcf1f8864fd346ad28c3218dccec6101a705ab9171ebdea404b398f";
+check("the current revision retains the revision 14 digest of the two-form turn-now input",
+  agentDoc.commands.find((c) => c.name === "turn-now")?.inputDigest === TURN_NOW_R14_INPUT);
+{
+  let receive!: (err: null, msg: { subject: string; data: Uint8Array }) => void;
+  let answer!: (r: EndpointReply) => void;
+  const nc = {
+    subscribe(_filter: string, opts: { callback: typeof receive }) { receive = opts.callback; return { async drain() {} }; },
+    async flush() {},
+    closed: () => new Promise<never>(() => {}),
+    publish(_subject: string, data: Uint8Array) { answer(parseEndpointReply(JSON.parse(new TextDecoder().decode(data)))); },
+  };
+  const served = servePrincipalRoute(nc as never, SPACE, agent, { endpoint: AGENT_ENDPOINT, cluster: AGENT_CLUSTER,
+    handlers: agentDoc.commands.map(({ name }) => ({ command: name, contract: AGENT_CONTRACTS[name],
+      handler: () => ({ id: NOW_ID, stopped: "idle", where: "queued", ahead: 0, as: "user" }) })),
+  });
+  await served.ready;
+  const subject = epPrincipalRequestSubject(SPACE, { endpoint: AGENT_ENDPOINT, principal: agent, command: "turn-now", authority: "owner", caller: web, nonce: NONCE });
+  const send = (inputDigest: string, args: Record<string, unknown>, outputDigest = AGENT_CONTRACTS["turn-now"].output.closureDigest) => new Promise<EndpointReply>((resolve) => {
+    answer = resolve;
+    receive(null, { subject, data: new TextEncoder().encode(JSON.stringify(envOf({ op: { endpoint: "agent", command: "turn-now", inputDigest, outputDigest }, args }))) });
+  });
+  const text = await send(TURN_NOW_R13_INPUT, { text: "hi", key: NOW_KEY });
+  const oldId = await send(TURN_NOW_R13_INPUT, { id: NOW_ID, key: NOW_KEY });
+  const newId = await send(TURN_NOW_R14_INPUT, { id: NOW_ID, key: NOW_KEY });
+  const mixed = await send(TURN_NOW_R14_INPUT, { id: NOW_ID, text: "hi", key: NOW_KEY });
+  const wrongOutput = await send(TURN_NOW_R13_INPUT, { text: "hi", key: NOW_KEY }, D);
+  check("principal route honors the revision 13 pin for text only and validates the revision 14 queued-id input",
+    text.ok && !oldId.ok && oldId.error.code === "bad-request" && oldId.error.outcome === "not-executed"
+    && newId.ok && !mixed.ok && mixed.error.code === "bad-request" && mixed.error.outcome === "not-executed"
+    && !wrongOutput.ok && wrongOutput.error.code === "contract-mismatch", { text, oldId, newId, mixed, wrongOutput });
+  await served.stop();
+}
 const steerIn = AGENT_CONTRACTS.steer.input.validate;
 const steerArgs = (text: string) => ({ text, run: { threadId: "t", runId: "r" }, key: "k".repeat(16) });
 check("steer refuses empty text", !steerIn(steerArgs("")));

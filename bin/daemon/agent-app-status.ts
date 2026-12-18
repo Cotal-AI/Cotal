@@ -63,9 +63,8 @@ function childEnv(path: string, remove: readonly string[]): NodeJS.ProcessEnv {
 }
 
 /** Run the command once. A spawn or shell failure rejects without its text; a timeout or a signal resolves with no code. */
-function statusRun(command: string, args: readonly string[], path: string, remove: readonly string[]): Promise<StatusRun> {
+function statusRun(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<StatusRun> {
   return new Promise((resolve, reject) => {
-    const env = childEnv(path, remove);
     const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
     const child = spawn(spec.file, spec.args, { env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments });
     const out = sink(STDOUT_MAX), err = sink(STDERR_MAX);
@@ -79,6 +78,21 @@ function statusRun(command: string, args: readonly string[], path: string, remov
       resolve({ code: timedOut ? null : code, out: out.buffer(), outBytes: out.bytes(), err: err.buffer(), errBytes: err.bytes() });
     });
   });
+}
+
+/** A version must be the command's own answer, not a number in a warning or path. */
+export async function installedVersion(name: string, executable: string, path: string): Promise<string | undefined> {
+  const { HOME, USERPROFILE, LOCALAPPDATA, APPDATA, SystemRoot, PATHEXT, TMPDIR, TEMP } = process.env;
+  const run = await statusRun(executable, ["--version"], {
+    HOME, USERPROFILE, LOCALAPPDATA, APPDATA, SystemRoot, PATHEXT, TMPDIR, TEMP, PATH: path,
+    JCODE_NO_AUTO_UPDATE: "1", DISABLE_AUTOUPDATER: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
+  }).catch(() => undefined);
+  if (!run || run.code !== 0 || run.outBytes > STDOUT_MAX) return undefined;
+  const line = run.out.toString("utf8").trim();
+  const match = /^(?:(codex-cli|jcode|opencode|pi) )?v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)(?: \((Claude Code|[0-9a-f]+)\))?$/.exec(line);
+  if (!match || match[2]!.length > 80 || (match[1] && match[1] !== (name === "codex" ? "codex-cli" : name))) return undefined;
+  if (match[3] && name !== (match[3] === "Claude Code" ? "claude" : "jcode")) return undefined;
+  return match[2];
 }
 
 function codexStatus(run: StatusRun): Reading {
@@ -118,7 +132,7 @@ const READINGS: Readonly<Record<string, (run: StatusRun) => AccountReading>> = {
 export async function statusReading(declared: readonly string[], command: string, path: string): Promise<AccountReading> {
   let remove: readonly string[];
   try { remove = providerKeysFor(declared); } catch { return { reading: "unknown" }; }
-  const run = await statusRun(command, declared.slice(1), path, remove);
+  const run = await statusRun(command, declared.slice(1), childEnv(path, remove));
   if (run.code === null) return { reading: "unknown" };
   return (READINGS[declared.join(" ")] ?? ((plain: StatusRun): AccountReading => ({ reading: plain.code === 0 ? "in" : "unknown" })))(run);
 }

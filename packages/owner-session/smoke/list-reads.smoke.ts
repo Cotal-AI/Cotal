@@ -200,4 +200,120 @@ for (const command of ["prompt", "prompt-answer", "prompts"] as const) {
   s.close();
 }
 
+// A refusal reason must belong to the code the kept row reports, even with no text to compare.
+for (const item of [
+  { kind: "turn", images: 1 },
+  { kind: "command", target: "command", name: "compact" },
+  { kind: "steer", preview: "words", key: "steer-key-0123456789", run: { threadId: "thread", runId: "run" } },
+]) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  answerAll(seat, "sent");
+  const list = { ...lists.sent("rt1", 1), items: [{ ...item, id: A, n: 1, at: ts, status: "refused", code: "failed-precondition" }] };
+  seat.answers.set("sent", () => list);
+  const detail = (code: string) => ({ runtime: list.runtime, seq: 1, id: A, ...(item.preview ? { text: item.preview } : {}),
+    state: { kind: "refused", code, message: "reason" } });
+  const s = openSession(seat);
+  await settle();
+  seat.answers.set("sent-item", () => detail("failed-precondition"));
+  const match = await s.sentDetail(A);
+  check(`${item.kind}: the matching refusal shows its reason without refreshing`, match.agrees && match.message === "reason" && s.state().readBackFresh === true && seat.reads("sent") === 1);
+  const refresh = gated(() => list);
+  seat.answers.set("sent", refresh.answer);
+  seat.answers.set("sent-item", () => detail("unavailable"));
+  const mismatch = await s.sentDetail(A);
+  check(`${item.kind}: a different refusal code hides the reason`, !mismatch.agrees && mismatch.message === undefined, mismatch);
+  check(`${item.kind}: freshness is withdrawn while the list is read again`, !s.state().readBackFresh && seat.reads("sent") === 2);
+  refresh.release();
+  await settle();
+  check(`${item.kind}: one refresh keeps the original code without resending`, s.state().readBackFresh === true && s.state().readBack[0]?.item.code === "failed-precondition"
+    && seat.reads("sent") === 2 && seat.reads(item.kind) === 0);
+
+  // The paired read has already taken its list when the detail contradicts it.
+  const order = gated(() => ({ runtime: list.runtime, seq: list.seq, order: [] }));
+  seat.answers.set("queue", order.answer);
+  const opening = s.queueOrder();
+  await settle();
+  check(`${item.kind}: the queue reply is pending after the list`, seat.reads("sent") === 3 && seat.reads("queue") === 1);
+  const conflict = await s.sentDetail(A);
+  check(`${item.kind}: the conflicting detail stays hidden during a queue read`, !conflict.agrees && conflict.message === undefined && !s.state().readBackFresh);
+  order.release();
+  const queue = await opening;
+  check(`${item.kind}: the interrupted pair reads both lists again without resending`, queue.read === "served" && !queue.stale
+    && s.state().readBackFresh === true && seat.reads("sent") === 4 && seat.reads("queue") === 2 && seat.reads(item.kind) === 0);
+  s.close();
+}
+
+// Retained rows and the absence of a stale warning do not establish freshness.
+{
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  answerAll(seat);
+  const s = openSession(seat);
+  check("no fresh list before the first answer", !s.state().readBackFresh);
+  await settle();
+  check("the first matching list is fresh", s.state().readBackFresh === true);
+  const changes: boolean[] = [];
+  // Reconnect also notifies about other lists. Count only changes in freshness.
+  s.subscribe((state) => {
+    const fresh = state.readBackFresh === true;
+    if (changes.at(-1) !== fresh) changes.push(fresh);
+  });
+  const first = gated(() => lists.sent("rt1", 1));
+  const second = gated(() => lists.sent("rt1", 1));
+  seat.answers.set("sent", first.answer);
+  seat.reconnect();
+  check("a reconnect withdraws freshness immediately, without a stale warning or dropping rows",
+    !s.state().readBackFresh && !s.state().readBackStale && s.state().readBack[0]?.item.id === A);
+  seat.answers.set("sent", second.answer);
+  seat.reconnect();
+  first.release();
+  await settle();
+  check("the overtaken answer cannot restore freshness", !s.state().readBackFresh && !changes.includes(true), changes);
+  second.release();
+  await settle();
+  check("the same rows and sequence notify on recovery", changes.join() === "false,true", changes);
+  seat.setPresence({ ...at("rt1", 1), lifecycleUid: "v".repeat(26) });
+  check("the same runtime on another lifecycle does not inherit freshness", !s.state().readBackFresh);
+  seat.setPresence({ status: "offline", lifecycleUid: UID });
+  check("no freshness offline", !s.state().readBackFresh);
+  s.close();
+}
+
+for (const test of ["credential", "answer generation", "answer process", "failed read", "sequence"] as const) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  answerAll(seat);
+  let generation = 0;
+  let notify!: (value: number) => void;
+  const call = seat.call.bind(seat);
+  const s = openSession(Object.assign(seat, {
+    credentialGeneration: () => generation,
+    watchCredential(fn: typeof notify) { notify = fn; return () => {}; },
+    async call(...args: Parameters<typeof call>): Promise<CallAnswer> {
+      const dispatched = generation;
+      const answer = await call(...args);
+      if (args[0] !== "sent" || seat.reads("sent") === 1) return answer;
+      return { data: answer.data, generation: test === "answer generation" ? 99 : dispatched,
+        process: test === "answer process" ? { ...answer.process, uid: "other" } : answer.process };
+    },
+  }));
+  await settle();
+  const gate = gated(() => {
+    if (test === "failed read") throw new Error("offline");
+    return lists.sent("rt1", test === "sequence" ? 2 : 1);
+  });
+  seat.answers.set("sent", gate.answer);
+  if (test === "credential") notify(++generation);
+  else if (test === "sequence") seat.setPresence(at("rt1", 2));
+  else seat.reconnect();
+  check(`${test}: freshness withdrawn during refresh`, !s.state().readBackFresh && seat.reads("sent") === 2);
+  gate.release();
+  await settle();
+  const current = test === "credential" || test === "sequence";
+  check(`${test}: only the current answer restores freshness`, (s.state().readBackFresh === true) === current &&
+    seat.reads("sent") === 2 && s.state().readBack[0]?.item.id === A, s.state().readBackStale);
+  s.close();
+}
+
 finish();

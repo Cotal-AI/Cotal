@@ -23,7 +23,7 @@ import { type IssuedSubjectPermission, type IssuedSubjectPermissions, importNati
 import { isStreamNotFound } from "./jetstream-missing.js";
 import { type NativeConnectionBinding, nativeBindingAfter, nativeConnectionBinding, watchNativeConnection } from "./native-connection.js";
 import { nextHeartbeat } from "./presence-heartbeat.js";
-import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
+import { ChannelRegistryReadRefusedError, projectionReadSubject, readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 import { PLUGIN_CHANNEL_ROOT } from "./plugin-channel-route.js";
 import { PRESENCE_STORAGE } from "./streams.js";
 import { presenceBucket, dmStream, dmDurable, parseSubject } from "./subjects.js";
@@ -121,7 +121,12 @@ export class EndpointConnection {
    *  rail or epoch over the old subscriptions. That requires the full bind path. */
   private async validatePluginChannelProjection(nc: NatsConnection): Promise<boolean> {
     if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed()) return false;
-    if (!this.authed || this.identity.dmOnly || this.identity.card.kind === "endpoint") return true;
+    const optional = this.identity.card.kind === "endpoint";
+    if (!this.authed || this.identity.dmOnly || (optional && !this.identity.readChannelRoutingProjection)) return true;
+    // A scoped observer can bind without a route, but cannot reuse subscriptions from a known route.
+    const mayOmit = optional && !this.admittedProjection.has(nc);
+    const publish = this.conn.watchDeletePermissions.get(nc)?.();
+    if (mayOmit && publish && !issuedPermitsSubject(publish, projectionReadSubject(this.identity.space))) return true;
     let wire = this.projectionWires.get(nc);
     if (!wire) {
       wire = watchNativeConnection(nc, "plugin channel projection");
@@ -141,7 +146,10 @@ export class EndpointConnection {
     } catch {
       return false;
     }
-    if ("error" in result) throw result.error;
+    if ("error" in result) {
+      if (mayOmit && result.error instanceof ChannelRegistryReadRefusedError) return true;
+      throw result.error;
+    }
     const { enabled, epoch } = result.projection;
     if (this.conn.pluginChannelEpoch !== undefined &&
         (epoch !== this.conn.pluginChannelEpoch || enabled !== this.conn.pluginChannelsEnabled))
@@ -152,7 +160,7 @@ export class EndpointConnection {
     return true;
   }
 
-  private channelRoutingMode(): "legacy" | "isolated" | undefined {
+  channelRoutingMode(): "legacy" | "isolated" | undefined {
     const nc = this.conn.nc;
     if (!nc || nc.isClosed() || this.lifecycle.stopped || !this.conn.nativeBound || this.identity.dmOnly) return undefined;
     if (!this.authed) return "legacy";
@@ -165,6 +173,11 @@ export class EndpointConnection {
     } catch {
       return undefined;
     }
+  }
+
+  /** Authenticated publishers may share reserved names only on a confirmed legacy connection. */
+  withholdPluginModes(): boolean {
+    return this.authed && this.channelRoutingMode() !== "legacy";
   }
 
   /** Only the credential presented on this admitted wire can contribute plugin discovery rows. */

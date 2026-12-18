@@ -7,8 +7,8 @@ import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { AGENT_CLUSTER, AGENT_CLUSTER_URN, AGENT_CONTRACTS, AGENT_CMD_NATIVE_CONTROLS, AGENT_ENDPOINT,
-  NATIVE_CONTROLS_NEGOTIATION, nativeControlsContractFor, type NativeControlsNegotiationReason } from "./agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_CONTRACTS, AGENT_ENDPOINT,
+  NATIVE_CONTROLS_NEGOTIATION, nativeControlsContractFor, turnNowTextContract, type NativeControlsNegotiationReason } from "./agent-endpoint.js";
 import { assertDeadline, epPrincipalCall } from "./endpoint-call.js";
 import { EpEnvelopeError, type EndpointReply } from "./endpoint-envelope.js";
 import type { PrincipalServe, PrincipalServeIntent } from "./endpoint-options.js";
@@ -443,17 +443,16 @@ export class EndpointPrincipalServe {
     if (!nc) throw new Error(this.notLiveMsg());
     let deadlineMs = call.deadlineMs;
     let contract = call.contract;
-    if (!contract) {
+    if (!contract && call.endpoint === AGENT_ENDPOINT && call.command === AGENT_CMD_NATIVE_CONTROLS) {
       assertDeadline(deadlineMs);
       const began = performance.now();
-      if (call.endpoint === AGENT_ENDPOINT && call.command === AGENT_CMD_NATIVE_CONTROLS) {
-        contract = await this.nativeReadContract(call);
-        deadlineMs -= Math.floor(performance.now() - began);
-        if (deadlineMs <= 0) throw nativeReadUnavailable("deadline");
-      } else {
-        contract = call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined;
-      }
+      contract = await this.nativeReadContract(call);
+      deadlineMs -= Math.floor(performance.now() - began);
+      if (deadlineMs <= 0) throw nativeReadUnavailable("deadline");
     }
+    const textTurnNow = call.endpoint === AGENT_ENDPOINT && call.command === AGENT_CMD_TURN_NOW && typeof call.args?.text === "string" && call.args.id === undefined;
+    contract ??= (textTurnNow ? turnNowTextContract()
+      : call.command === "describe" ? describeContracts() : call.endpoint === AGENT_ENDPOINT ? AGENT_CONTRACTS[call.command] : undefined);
     if (contract === undefined)
       throw new EpEnvelopeError("bad-request", `no contract is built in for ${call.endpoint}.${call.command}; pass one`, undefined, "not-executed");
     const caller: EpCaller = { owner: this.identity.owner, actor: this.identity.actor, uid: this.requireLifecycleUid("callPrincipal") };

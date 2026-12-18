@@ -59,6 +59,8 @@ import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } fr
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { clearOpencode2Launch, opencode2Launch, pinnedModelRef, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js";
+import { createPersonal, personalModeOn } from "./personal2.js";
+import type { ConnectedOpenCode } from "./native-connected2.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -80,6 +82,7 @@ interface SeatHandle {
 const guard = globalThis as {
   __cotalOpencodeSetup?: SetupState;
   __cotalOpencodeReload?: ReturnType<typeof setTimeout>;
+  __cotalOpencodePersonal?: { personal: ReturnType<typeof createPersonal>; holders: number };
 };
 
 /** 2.x model check: `GET /api/model` lists the configured model directly (no `/provider.all`
@@ -138,7 +141,16 @@ function exitUnlessOpenCodeSetsUp(message: string): void {
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
-  if (!hasIdentity()) return; // no COTAL_* env — a plain `opencode`, stay inert (same rule as 1.x)
+  // A shared server has no seat identity of its own. Its only Cotal tools come from the shared plugin.
+  if (process.env.COTAL_SHARED_ROUTES) return;
+  if (personalModeOn(ctx.options)) return hasIdentity() ? undefined : setupPersonalOnce(ctx);
+  return setupSeat(ctx);
+}
+
+type BindRoot = (id: string, directory: string | undefined) => Promise<void>;
+
+export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise<(() => Promise<void>) | void> {
+  if (!hasIdentity()) return;
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? previous.adopt?.(ctx) : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
@@ -161,7 +173,7 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
     ready: Promise.resolve().then(async () => {
-      seat = await setupSession(ctx, () => void finish());
+      seat = await setupSession(ctx, () => void finish(), bind);
       state.complete = true;
       state.adopt = async (next) => (await seat!.takeover.arrive(next)) === "adopt" ? cleanupOf(next) : undefined;
       return cleanupOf(ctx);
@@ -178,6 +190,33 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
     }
     throw error;
   }
+}
+
+/** The plugin context calls a connected chat's native controls make, when OpenCode offers them all;
+ *  otherwise the chat serves no native controls. */
+function connectedContext(ctx: OpenCode2Context): ConnectedOpenCode | undefined {
+  const c = ctx as unknown as { session?: Record<string, unknown>; mcp?: { list?: unknown }; plugin?: { list?: unknown }; skill?: { list?: unknown } };
+  const fns = [c.session?.get, c.session?.list, c.session?.context, c.session?.update, c.mcp?.list, c.plugin?.list, c.skill?.list];
+  return fns.every((f) => typeof f === "function") ? (ctx as unknown as ConnectedOpenCode) : undefined;
+}
+
+/** One personal host per server process. OpenCode sets the plugin up once per location, so each
+ *  location's context registers the tools, and the host stops only when the last location unloads. */
+async function setupPersonalOnce(ctx: OpenCode2Context): Promise<() => Promise<void>> {
+  if (typeof ctx.session.get !== "function" || typeof ctx.session.prompt !== "function" || typeof ctx.session.context !== "function")
+    throw new Error("Cotal personal chats need OpenCode's plugin session API (get, prompt, context); update OpenCode");
+  const native = connectedContext(ctx);
+  const shared = guard.__cotalOpencodePersonal ??= { personal: createPersonal(ctx as Parameters<typeof createPersonal>[0], { env: process.env, ...(native ? { native } : {}) }), holders: 0 };
+  await shared.personal.register(ctx);
+  shared.holders++;
+  let left = false;
+  return async () => {
+    if (left) return;
+    left = true;
+    if (--shared.holders > 0) return;
+    if (guard.__cotalOpencodePersonal === shared) delete guard.__cotalOpencodePersonal;
+    await shared.personal.stop();
+  };
 }
 
 /** OpenCode answers a reply to an ask it does not hold with a 404, or for a form already
@@ -213,7 +252,7 @@ function closeRunOutOfBand(events: AguiEmitterHolder<Merged<OpenCode2Record>> | 
 }
 
 /** Validate and register one session before queuing its agent start. */
-async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise<SeatHandle> {
+async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot): Promise<SeatHandle> {
   const { serverUrl, serverAuth } = serverAddress();
   const launch = opencode2Launch(serverUrl);
   const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
@@ -251,6 +290,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
     version: process.env.COTAL_OPENCODE_VERSION,
     signal: controller.signal,
     profileOwned: !config.userAuth,
+    credentialCustody: launch.credentialCustody,
+    credentialRefusal: launch.credentialRefusal,
     header: launch.header,
     localDirectory: () => createdDirectory,
     // Use the verified launch-owned root, never a session id seen on the event stream.
@@ -678,11 +719,18 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
   // targets. Prepare and verify a persona's instruction entry before starting the mesh agent. A
   // teardown that lands before the check settles owns what is queued here: it must neither start
   // the stopped agent nor exit the host process over a refusal nobody is waiting for.
-  const resolveRoot = () => resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`);
-  const preparedRoot = persona !== undefined ? modelReady.then(async () => {
+  const resolveRoot = async () => {
+    const root = await resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`, bind ? process.cwd() : undefined);
+    if (bind) {
+      if (!root.id || controller.signal.aborted) throw Error("shared root unavailable");
+      await bind(root.id, root.directory);
+    }
+    return root;
+  };
+  const preparedRoot = persona !== undefined || bind ? modelReady.then(async () => {
     if (controller.signal.aborted) throw controller.signal.reason;
     const root = await resolveRoot();
-    await provisionOpencode2Instructions(opencodeApi, root, config, persona, version, controller.signal);
+    if (persona !== undefined) await provisionOpencode2Instructions(opencodeApi, root, config, persona, version, controller.signal);
     return root;
   }) : undefined;
   const meshReady = (preparedRoot ?? modelReady).then(() => {
@@ -762,7 +810,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
   })();
 
   const controlServer = control && startOpencode2Control({
-    agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi,
+    agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi, credentialCustody: launch.credentialCustody,
     ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && { forkSource: openCodeForkSource({
       signal: controller.signal,
       api: opencodeApi,
@@ -804,7 +852,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void): Promise
     await eventLock?.release().catch((e: Error) => log(`event WAL lock release failed: ${e.message}`));
     // The final session-state write: `status: "quit"`, after the settle bounds; see
     // sleep-gate.ts for the shared shape.
-    persistQuitState(sessionStatePath, sessionID, log);
+    persistQuitState(sessionStatePath, sessionID, log, launch.credentialCustody && agent.quiesced);
     await agent.stop();
   }
   // A once seat that must end itself, because its task's handoff could not be reported, runs the
@@ -829,6 +877,7 @@ function startOpencode2Control(seat: {
   control: NonNullable<ReturnType<typeof opencode2Launch>["control"]>;
   sessionStatePath: ReturnType<typeof opencode2Launch>["sessionStatePath"];
   sessionId(): string | undefined;
+  credentialCustody: boolean;
   forkSource?: ReturnType<typeof openCodeForkSource>;
   tuiEndpoint: ReturnType<typeof opencode2Launch>["tuiEndpoint"];
   opencodeApi: OpenCodeApi;
@@ -848,6 +897,7 @@ function startOpencode2Control(seat: {
     shutdown: seat.shutdown,
     seat: {
       sessionId: seat.sessionId,
+      credentialCustody: seat.credentialCustody,
       inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook() }),
       nativeHook: seat.nativeHook,
       confirmIdle: (id) => confirmSessionIdle2(seat.opencodeApi, id),
