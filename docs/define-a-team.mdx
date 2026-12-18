@@ -135,7 +135,7 @@ agents:
   - { name: builder, agent: opencode, cwd: services/api, share-tools: [tavily] }
 ```
 
-Each entry requires a catalog `name` and an `agent` connector. The agent joins under the persona file's `name:`. Use `role` to override the role or `config` to choose another persona by catalog name or path. A relative `cwd` starts from the manager's workspace. `share-tools` selects shared MCP servers. The CLI refuses unknown keys.
+Each entry requires a catalog `name` and an `agent` connector. The agent joins under the persona file's `name:`. Use `role` to override the role or `config` to choose another persona by catalog name or path. A relative `cwd` starts from the manager's workspace. A Manager the daemon hosts takes only an absolute `cwd` outside its own folder. `share-tools` selects shared MCP servers. The CLI refuses unknown keys.
 
 Use an absolute roster path:
 

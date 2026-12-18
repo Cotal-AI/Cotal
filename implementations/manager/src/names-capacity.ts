@@ -1,6 +1,7 @@
 import { rmSync } from "node:fs";
 import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, removeSeatStore, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
+import { removeEmptyAgentFolder } from "./agent-folder.js";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import type { AttachEndReason } from "./session/index.js";
@@ -251,6 +252,7 @@ export class NamesCapacity {
     // detached, and a failure is logged loudly (never swallowed), not retried. The `agents` guard above
     // makes this fire exactly once per agent across every free path (despawn / self-stop / reap / exit).
     if (!a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence)) {
+      removeEmptyAgentFolder(this.config.agentFolders, { cwd: a.launch.cwd, lifecycleUid: a.lifecycleUid });
       // An inline seat's snapshot goes with the seat on every mesh. An open mesh runs no teardown
       // below, and a preservation cut suppresses this, so a resumed seat still finds its snapshot.
       // Settled means the file is gone or the seat never had one. A removal that failed is left to

@@ -62,7 +62,7 @@ import { readEndpointGateGeneration, deregisterServiceInstance, type ServiceDere
 import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerStopImpact } from "./manager-service-contract.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
-import { normalizeManagerMaxAgents, type ManagerConfig } from "./manager-config.js";
+import { hostingSettings, normalizeManagerMaxAgents, type ManagerConfig, type ManagerHostingOptions } from "./manager-config.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -93,7 +93,7 @@ const RETIREMENT_CONCURRENCY = 8;
  * cut rather than pretending a child is gone. Held in ManagerOptions so fake runtimes can shorten it. */
 const PRESERVE_STOP_TIMEOUT_MS = 10_000;
 
-export interface ManagerOptions {
+export interface ManagerOptions extends ManagerHostingOptions {
   space: string;
   /** Assert the embedding generation matches this Manager. Installed first-party connectors
    *  always use the Manager's captured generation, even when this assertion is omitted. */
@@ -148,8 +148,6 @@ export interface ManagerOptions {
    *  as the published binary does. A library composition leaves this off and resolves only what its
    *  composition root imported — a direct `new Manager()` never implicitly reads the machine manifest. */
   installedExtensions?: boolean;
-  /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
-  machineSetupCommand?: string;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
@@ -848,7 +846,7 @@ export class Manager {
     if (opts.secretStore) this.credentialRenewal.secretStoreIdentity = injectedSecretStoreIdentity(opts.secretStore);
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;
-    config.machineSetupCommand = opts.machineSetupCommand;
+    Object.assign(config, hostingSettings(config.workspaceRoot, opts));
     config.pooled = opts.pooled === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {
