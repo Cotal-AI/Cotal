@@ -8,7 +8,8 @@ import type { ConversationApprovalPending, ConversationGrant, ConversationPendin
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
 import type { CommandFeed } from "./command-feed.js";
-import { claudeCommands, commandTurns } from "./commands.js";
+import { commandTurns } from "./commands.js";
+import { claudeSessionCommands } from "./session-commands.js";
 
 const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
 const PLUMBING_MS = 60_000;
@@ -338,7 +339,10 @@ export function createAppHost(o: AppHostOptions): AppHost {
       let hooks: ClaudeHooks | undefined;
       agent = new MeshAgent(config, env, {
         withholdProcessCwd: true,
-        ...(o.commands ? { commands: claudeCommands({ feed: () => o.commands, interrupting: () => hooks?.interrupting(agent!), warn, onStop: (stop) => agent!.once("stopping", stop), publishes: () => plane?.events !== undefined, steer: { armed: () => plane?.events !== undefined, openTurn: () => plane?.openTurn() }, ...(eventPlaneArmed(config, env) ? { openTurn: () => plane?.openTurn() } : {}) }) } : {}),
+        ...(o.commands ? { commands: claudeSessionCommands({
+          env, armed: eventPlaneArmed(config, env), warn, feed: () => o.commands, agent: () => agent!,
+          interrupting: () => hooks?.interrupting(agent!), publishes: () => plane?.events !== undefined, openTurn: () => plane?.openTurn(),
+        }) } : {}),
       });
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
