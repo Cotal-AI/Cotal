@@ -1056,6 +1056,9 @@ importers:
       dompurify:
         specifier: ^3.4.12
         version: 3.4.12
+      eventsource:
+        specifier: 3.0.7
+        version: 3.0.7
       jsdom:
         specifier: ^29.1.1
         version: 29.1.1(@noble/hashes@2.2.0)

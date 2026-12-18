@@ -20,10 +20,18 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { tmpdir } from "node:os";
+import { createConnection, createServer, type Socket } from "node:net";
+import { once } from "node:events";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CotalEndpoint, eventChannel, isReachable, newIdentity, setupSpaceStreams, type CotalMessage, type Part } from "@cotal-ai/core";
 import { PortInUseError, SMOKE_BROKER_TOKEN, freePort, killAndAwaitExit, onFreePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { EventSource } from "eventsource";
+import { openFeed as browserFeed, type FeedSource } from "../client/src/api/feed.js";
+import { httpApi } from "../client/src/api/http.js";
+import { startDashboard } from "../client/src/state/boot.js";
+import { createStore } from "../client/src/state/store.js";
+import { initialState } from "../client/src/state/types.js";
 import { MAX_HISTORY_LIMIT } from "../src/web.js";
 
 let cells = 0, failed = 0;
@@ -128,8 +136,27 @@ try {
     return { cookie: `cotal_web_session=${session}`, base: `http://127.0.0.1:${port}` };
   });
   const fixture = await startEnabledPluginSpace();
+  // Only the dashboard uses this loopback hop. Drop its transport without stopping the broker,
+  // disconnecting the publisher or touching either browser connection.
+  const sockets = new Set<Socket>();
+  let offline = false;
+  const relay = createServer(client => {
+    if (offline) return client.destroy();
+    const upstream = createConnection(Number(new URL(fixture.servers).port), "127.0.0.1");
+    sockets.add(client);
+    client.on("close", () => { sockets.delete(client); upstream.destroy(); });
+    upstream.on("close", () => client.destroy());
+    client.on("error", () => client.destroy());
+    upstream.on("error", () => upstream.destroy());
+    client.pipe(upstream).pipe(client);
+  });
   try {
-    const { space, servers, channel, chatChannel, hiddenChannel } = fixture;
+    relay.listen(0, "127.0.0.1");
+    await once(relay, "listening");
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("dashboard relay did not bind");
+    const servers = `nats://127.0.0.1:${address.port}`;
+    const { space, channel, chatChannel, hiddenChannel } = fixture;
     const writer = await fixture.mintAgent({ read: [channel], post: [channel, chatChannel] });
     const source = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid,
       channels: [], consume: false, registerPresence: false, card: { kind: "agent", name: "poster" } });
@@ -164,8 +191,49 @@ try {
     ok("activity includes the ordinary control without plugin posts", activity?.status === 200 && activity.body.includes(control.id) &&
       !activity.body.includes(retained.id) && !activity.body.includes(live.id));
     for (const feed of feeds) feed.close();
+
+    // Run the shipped boot and history merge with an EventSource that supplies the test cookie.
+    const pages = [0, 1].map(() => {
+      const state = createStore(structuredClone(initialState));
+      const dash = startDashboard({
+        store: state,
+        api: httpApi((path, init) => fetch(`${shared.base}${path}`, { ...init, headers: { cookie: shared.cookie } })),
+        openFeed: h => browserFeed(h, path => new EventSource(`${shared.base}${path}`, {
+          fetch: (url, init) => fetch(url, { ...init, headers: { ...init.headers, cookie: shared.cookie } }),
+        }) as unknown as FeedSource),
+      });
+      feedsOpen.push({ close: dash.stop });
+      return { ...dash, state };
+    });
+    const both = (check: (s: typeof initialState) => boolean) => pages.every(p => check(p.state.get()));
+    ok("both dashboards are live and have the retained control", await until(() => both(s =>
+      s.connection === "connected" && s.activity.some(e => e.msg.id === control.id))));
+    await Promise.all(pages.map(p => p.controller.open(chatChannel)));
+    await fixture.recreatePluginHistoryAtNextEpoch();
+    if (!sockets.size) throw new Error("dashboard was not connected through the relay");
+    offline = true;
+    for (const socket of sockets) socket.destroy();
+    const missed = await source.multicast("post during observer outage", { channel: chatChannel });
+    ok("both dashboards show the interrupted feed", await until(() => both(s => s.connection === "reconnecting"), 5000));
+    offline = false;
+    await fixture.seedMembership(writer.principal, { live: [chatChannel, channel, "rebound-chat"], durable: [] });
+    ok("both dashboards recover membership without plugin names", await until(() => both(s =>
+      s.connection === "connected" && JSON.stringify(s.membership).includes("rebound-chat") && visible(JSON.stringify(s.membership))), 25_000));
+    const after = await read("activity");
+    ok("the outage post is retained and readable", after?.status === 200 && after.body.includes(missed.id));
+    await Promise.all(pages.map(p => p.controller.refreshChannels()));
+    const next = await source.multicast("post after rebind", { channel: chatChannel });
+    ok("both dashboards receive live chat again", await until(() => both(s => s.activity.some(e => e.msg.id === next.id && "senderId" in e && e.senderId))));
+    ok("Activity and the open channel each show the outage post and both controls once", await until(() => both(s =>
+      [control, missed, next].every(({ id }) => s.activity.filter(e => e.msg.id === id).length === 1 &&
+        s.open?.messages.filter(e => e.msg.id === id).length === 1) && visible(JSON.stringify(s.activity)))));
+    for (const page of pages) page.stop();
     await killAndAwaitExit(webs.pop()!);
-  } finally { await fixture.close(); }
+  } finally {
+    relay.close();
+    for (const socket of sockets) socket.destroy();
+    await fixture.close();
+  }
 
   const web = await bootWeb();
   const W = web.base;
