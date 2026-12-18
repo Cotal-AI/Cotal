@@ -6,7 +6,7 @@
  * lists only what may run remotely, and
  * Claude's list does not say which entries are skills, so every entry is a `command`.
  */
-import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent, type NativeDispatcher } from "@cotal-ai/connector-core";
+import { CommandRefused, turnImagesPrompt, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent, type NativeDispatcher, type TurnImageStore } from "@cotal-ai/connector-core";
 import type { CommandEntry, ModelChoice } from "@cotal-ai/core";
 import type { CommandFeed } from "./command-feed.js";
 import type { ModAnswer } from "./command-frames.js";
@@ -35,6 +35,10 @@ interface ClaudeCommandsOptions {
   warn(msg: string): void;
   /** The seat's image folder (turn-images.ts). Without one, a turn takes no images. */
   imageDir?: string;
+  /** Where a turn's images are held for a session with no image folder: the prompt names the
+   *  reference and the conversation reads them with `cotal_turn_images`. Without either, a turn
+   *  takes no images. */
+  imageStore?: TurnImageStore;
   /** What the seat's model switch reads. Without it the seat does not switch its model. */
   models?: ClaudeModelSwitch;
   /** Hands over what stops the feed's calls to `watch`, to run when the agent stops. */
@@ -100,14 +104,25 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       if (answer.outcome === "started") return;
       throw new CommandRefused(answer.outcome === "not-found" ? "not-found" : "failed-precondition", answer.reason);
     },
-    ...(o.imageDir !== undefined ? { images: true } : {}),
+    ...(o.imageDir !== undefined || o.imageStore ? { images: true } : {}),
+    ...(o.imageStore ? { turnImages: o.imageStore } : {}),
     ...(o.native ? { native: o.native } : {}),
     async turn({ text, images }: AgentTurn) {
       const feed = served();
       const late = `Claude Code did not take the prompt within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
-      const prompt = images.length ? promptWithImages(o.imageDir!, text, images) : text;
-      const answer = expect(await within(feed.request({ op: "prompt", text: prompt }), bounds.runMs, late), "prompt");
-      if (answer.outcome === "refused") throw new CommandRefused("failed-precondition", answer.reason);
+      // The folder is the seat's; a session with none holds the images for its own Cotal tool, and
+      // a refusal there leaves nothing held and sends nothing.
+      const held = images.length && o.imageDir === undefined ? o.imageStore!.hold(images) : undefined;
+      const prompt = !images.length ? text
+        : held !== undefined ? turnImagesPrompt(text, images.length, held)
+          : promptWithImages(o.imageDir!, text, images);
+      try {
+        const answer = expect(await within(feed.request({ op: "prompt", text: prompt }), bounds.runMs, late), "prompt");
+        if (answer.outcome === "refused") throw new CommandRefused("failed-precondition", answer.reason);
+      } catch (e) {
+        if (held !== undefined) o.imageStore!.release(held);
+        throw e;
+      }
     },
     async usage(): Promise<AgentUsage> {
       const late = `the command mod did not report usage within ${bounds.interruptMs / 1000} s`;

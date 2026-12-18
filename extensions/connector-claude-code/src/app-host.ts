@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
@@ -110,7 +110,7 @@ interface Watch {
 export const CODE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([...NATIVE_GATEWAY_TOOLS, ...GATEWAY_ENDPOINT_TOOLS]);
 
 /** An endpoint decides each call from the signed-in conversation's own caller grants. */
-function grantedTools(grant: ConversationGrant, signedIn: boolean): ReadonlySet<string> {
+function grantedTools(grant: ConversationGrant, signedIn: boolean): Set<string> {
   return new Set([
     ...GATEWAY_TOOLS,
     ...(signedIn ? GATEWAY_ENDPOINT_TOOLS : []),
@@ -337,26 +337,35 @@ export function createAppHost(o: AppHostOptions): AppHost {
       config.turnRelay = false;
       if (eventPlaneArmed(config, env) && !binding) throw new Error("this mesh requires a bound native event source");
       let hooks: ClaudeHooks | undefined;
+      // This process cannot give Claude Code a file to read, so a turn's images stay here and the
+      // conversation reads them with `cotal_turn_images` on this connection alone.
+      const images = o.commands ? new TurnImageStore() : undefined;
       agent = new MeshAgent(config, env, {
         withholdProcessCwd: true,
         ...(o.commands ? { commands: claudeSessionCommands({
           env, armed: eventPlaneArmed(config, env), warn, feed: () => o.commands, agent: () => agent!,
           interrupting: () => hooks?.interrupting(agent!), publishes: () => plane?.events !== undefined, openTurn: () => plane?.openTurn(),
+          imageStore: images,
         }) } : {}),
       });
+      if (images) agent.once("stopping", () => images.clear());
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
       if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env);
       // Native ingress owns messages. Lifecycle forwarding has no command-hook reply consumer,
       // so it must not acquire a second delivery hold for context that nobody can receive.
-      hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => turns?.idle() }) : undefined;
+      // The seat reads idle once the turn that held images ended, and the drop runs before the
+      // queue takes the next turn, so a turn that has not started keeps its own.
+      hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => { images?.clear(); turns?.idle(); } }) : undefined;
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
       if (binding) {
         if (plane && transcriptBoundary !== undefined) await plane.prepareConnectedTranscript(binding.path, transcriptBoundary);
         hooks?.adoptTranscript(binding.path, "resume");
       }
-      const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant, !!binding && !!config.userAuth) } : {}) };
+      const tools = reply.grant ? grantedTools(reply.grant, !!binding && !!config.userAuth) : new Set(GATEWAY_TOOLS);
+      if (images) tools.add(TURN_IMAGES_TOOL);
+      const conn: GatewayConnection = { id: randomUUID(), agent, config, tools };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);

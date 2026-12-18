@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import type { MeshAgent } from "@cotal-ai/connector-core";
+import type { MeshAgent, TurnImageStore } from "@cotal-ai/connector-core";
 import type { ClaudeEventPlane } from "./claude-events.js";
 import { claudeCommands } from "./commands.js";
 import type { CommandFeed } from "./command-feed.js";
@@ -19,8 +19,9 @@ function titleCheck(env: NodeJS.ProcessEnv) {
 
 /** The command set of one Claude Code conversation. A seat the Manager launched and a conversation
  *  that joined with `cotal_connect` both build theirs here, so the two serve the same controls: model
- *  switch, native controls, steer and turns. Only the image folder differs, because it is named by
- *  the launch (`turn-images.ts`). */
+ *  switch, native controls, steer and turns. Only where a turn's images go differs: a launch names a
+ *  folder (`turn-images.ts`), and a conversation that joined gets none, so its images are held for
+ *  its own `cotal_turn_images` instead. */
 export function claudeSessionCommands(opts: {
   env: NodeJS.ProcessEnv;
   armed: boolean;
@@ -30,7 +31,10 @@ export function claudeSessionCommands(opts: {
   interrupting: () => (() => Promise<void>) | undefined;
   publishes: () => boolean;
   openTurn: () => ReturnType<ClaudeEventPlane["openTurn"]> | undefined;
+  /** Holds a turn's images for a session with no image folder. */
+  imageStore?: TurnImageStore;
 }) {
+  const imageDir = opts.env[TURN_IMAGES_ENV] || undefined;
   return claudeCommands({
     feed: opts.feed,
     interrupting: opts.interrupting,
@@ -38,7 +42,8 @@ export function claudeSessionCommands(opts: {
     publishes: opts.publishes,
     steer: { armed: opts.publishes, openTurn: opts.openTurn },
     ...(opts.armed ? { openTurn: opts.openTurn } : {}),
-    imageDir: opts.env[TURN_IMAGES_ENV] || undefined,
+    imageDir,
+    ...(imageDir === undefined && opts.imageStore ? { imageStore: opts.imageStore } : {}),
     native: interactiveNative(opts.feed, titleCheck(opts.env)),
     onStop: (stop) => opts.agent().once("stopping", stop),
     models: {

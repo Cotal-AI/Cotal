@@ -26,6 +26,7 @@ import { assertValidName, conversationSelection, MAX_NAME_LENGTH, SELECTION_MAX_
 import { DOCS_VERSION } from "./docs.js";
 import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type CotalToolSpec, type ToolResult } from "./tool-specs.js";
 import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
+import { toolResultContent } from "./tools.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
 import { briefing } from "./briefing.js";
 import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
@@ -141,7 +142,8 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow and
- *  reconnect tools. A connection calls one only when its host lists it in
+ *  reconnect tools, and the images of a turn the connection's own connector holds. A connection
+ *  calls one only when its host lists it in
  *  {@link GatewayConnection.tools}, and the manager or endpoint that serves the call still decides
  *  it from the connection's own grant. `cotal_yield` is not here: a conversation is not a managed
  *  seat, so no run turn is ever addressed to it. */
@@ -155,6 +157,7 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_turn_participate",
   "cotal_yield",
   "cotal_reconnect",
+  "cotal_turn_images",
 ]);
 
 /** The service endpoint tools an embedder may also register: list, describe and invoke the endpoints
@@ -350,9 +353,11 @@ const CONNECTION_ID = z
   .min(1)
   .describe("The connection_id cotal_connect returned in THIS conversation. Never reuse another conversation's.");
 
+/** The one renderer every surface uses (`tools.ts`), with structured content left off, as this one
+ *  has always answered. A tool's images ride it, so a conversation that reads them through the
+ *  gateway gets the image parts a local session gets. */
 function toContent(r: ToolResult) {
-  const content = [{ type: "text" as const, text: r.text }];
-  return r.isError ? { content, isError: true as const } : { content };
+  return toolResultContent(r, false);
 }
 
 const refuse = (text: string) => toContent({ text, isError: true });

@@ -304,7 +304,8 @@ or `cotal_invoke`.
 
 A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_persona`,
 `cotal_personas` and `cotal_despawn` with `spawn`, and `cotal_run`,
-`cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect`.
+`cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect` and
+`cotal_turn_images`, which returns the images of a turn its owner sent this conversation.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
 managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
@@ -858,8 +859,21 @@ A plugin's prompt carries text only, and Claude expands no `@file` mention in it
 turn is written to its own owner-only file in a folder the launch made for the seat, and the prompt
 names it on a line of its own, `[Image 1: <path>]`. The model reads the file with its Read tool. The
 launch lets it read that folder without a permission prompt, and removes the folder once the seat
-ends. A plain Claude Code session that Cotal did not launch has no such folder, so it
-takes no images.
+ends.
+
+A conversation that joined with `cotal_connect` has no such folder, and the process serving it can
+write no file that conversation would be allowed to read. Its images stay in that connection's own
+memory. The prompt carries the owner's words and then one line saying how many images came with
+them and which reference returns them, and the conversation reads them with `cotal_turn_images` on
+its own connection. That read asks for permission in the conversation's own terminal, as any tool
+call there does, and no image reaches the model until someone answers it.
+A reference works on the connection that holds it and for that one turn.
+Another connection's reference, one no connection ever held, and one whose turn has ended each
+return no image and say so. The images are dropped when the turn ends, when the conversation
+disconnects, and 15 minutes after they were taken whatever else happened. One connection holds at
+most 3 MiB of image text at a time, and a turn that would take it past that is refused with nothing
+submitted. Nothing is written to a file, and no log, message, note or presence field carries the
+bytes.
 
 `steer` hands the owner's words to the turn Claude Code is running, on a seat that publishes its
 activity. The run a steer names is the one the event plane shows open, and the connector resolves it

@@ -12,6 +12,7 @@ import type { SentAdmission } from "./sent-store.js";
 import type { SteerDispatcher } from "./steer-lane.js";
 import type { OptionDispatcher } from "./option-lane.js";
 import type { NativeDispatcher } from "./native-lane.js";
+import type { TurnImageStore } from "./turn-image-store.js";
 import { KeyTable, TurnNowStep, type TurnNowLane } from "./turn-now-keys.js";
 import { moveQueue, queueObserver, readQueue } from "./queue-move.js";
 import {
@@ -100,6 +101,10 @@ export interface CommandDispatcher {
   turn?(turn: AgentTurn): Promise<void>;
   /** The harness takes images with a turn. Without it, a `turn` with images is `unimplemented`. */
   readonly images?: boolean;
+  /** Where this connector holds a turn's images, for a harness whose prompt carries text only and
+   *  that reads no file the connector could write. The session reads them back through its own
+   *  Cotal tools, and a host offers `cotal_turn_images` to a connection whose dispatcher has one. */
+  readonly turnImages?: TurnImageStore;
   /** What the harness reports now. A field it has not reported yet is absent. Without it, or while
    *  {@link unsupported} names a cause, `usage` answers `supported: false`. */
   usage?(): Promise<AgentUsage>;
