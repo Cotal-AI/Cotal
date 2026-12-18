@@ -16,7 +16,7 @@
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
   AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
-  AGENT_CLUSTER_URN, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
+  AGENT_CLUSTER_URN, AGENT_COMMAND_STATE_DETAIL, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type QueueMoveOutput, type QueueMoveTarget, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type TurnNowOutput, type UsageOutput,
@@ -26,7 +26,7 @@ import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "
 import { NativeReads, type NativeActionArgs } from "./native-session.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
-import { QueueSession, type QueueState } from "./queue-session.js";
+import { conflictState, QueueSession, type QueueState } from "./queue-session.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
@@ -979,13 +979,25 @@ export class OwnerSession {
       if (!now || now.uid !== pin.uid || now.runtimeId !== pin.runtimeId)
         throw new NotServed("another process now serves the agent, not the one that queued this item, so it was not cancelled");
     }
+    const generation = this.transport.credentialGeneration?.() ?? 0;
     try {
       const out = await this.call<{ state: CommandState }>(command, { id }, pin);
       return this.tracker.update(id, out.state);
     } catch (e) {
       // An aborted observation also reports unavailable, but its outcome is unknown.
       if (e instanceof CallRefused && e.code === "unavailable" && e.outcome === "not-executed") return this.tracker.unanswered(id, e.message);
-      if (e instanceof CallRefused && e.code === "conflict" && command === AGENT_CMD_COMMAND_CANCEL) return this.readItem(id, AGENT_CMD_COMMAND_STATE);
+      if (e instanceof CallRefused && e.code === "conflict" && command === AGENT_CMD_COMMAND_CANCEL) {
+        // The conflict can be the last reply from the process. A cancelled item would have answered ok.
+        const details = e.details?.filter((d) => d.kind === AGENT_COMMAND_STATE_DETAIL);
+        const detail = details?.length === 1 ? details[0] : undefined;
+        if (e.outcome === "not-executed" && e.process?.uid === pin.uid && e.process.runtimeId === pin.runtimeId &&
+            (e.generation ?? generation) === generation && (this.transport.credentialGeneration?.() ?? 0) === generation &&
+            detail && Object.keys(detail).length === 2) {
+          const state = conflictState(detail.state);
+          if (state && state.kind !== "taken" && state.kind !== "cancelled") return this.tracker.update(id, state);
+        }
+        return this.readItem(id, AGENT_CMD_COMMAND_STATE);
+      }
       throw e;
     } finally {
       this.changed();
