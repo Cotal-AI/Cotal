@@ -2397,20 +2397,32 @@ async function pluginHistoryScenario(): Promise<void> {
     assert.deepEqual(registry.streams.map(row => row.stream), [`KV_${channelBucket(space)}`]);
     console.log("plugin history: full backup after switch-off kept chat, plugin history and the pending fan-out; registry stayed separate");
     must("up", "--detach");
+    const deletion = JSON.parse(must("space", "delete", space, "--dry-run", "--json").stdout).result;
+    assert.equal(deletion.effectAttempted, false);
+    for (const stream of [history, chatStream(space)])
+      assert.equal(deletion.streams.find((row: { name: string }) => row.name === stream)?.messages, 1, stream);
+    const preview = JSON.parse(must("history", "clear", "--dry-run", "--json").stdout).result;
+    assert.deepEqual(preview.streams, [chatStream(space)]);
+    assert.equal(preview.purged, false);
+    const text = must("history", "clear", "--dry-run", "--plain").stdout;
     const limits = must("history", "limit", "--plain").stdout;
-    const assertChatOnlyCleared = async () => {
+    const assertHistory = async (chatPosts: number) => {
       const inspector = await fixture();
       try {
         const manager = await jetstreamManager(inspector);
         assert.equal((await manager.streams.info(history!)).state.messages, 1);
-        assert.equal((await manager.streams.info(chatStream(space))).state.messages, 0);
+        assert.equal((await manager.streams.info(chatStream(space))).state.messages, chatPosts);
       } finally { await inspector.close(); }
     };
+    await assertHistory(1);
+    console.log("plugin history: space deletion preview counted both posts and the history preview selected only chat; both posts remain");
+    assert.match(text, /retained chat history/);
+    assert.doesNotMatch(text, /all retained channel history/);
     const cleared = must("history", "clear", "--yes", "--plain").stdout;
-    await assertChatOnlyCleared();
+    await assertHistory(0);
     must("send", "-c", "general", "another ordinary post", "--json");
     const cleaned = must("clean", "history", "--force").stdout;
-    await assertChatOnlyCleared();
+    await assertHistory(0);
     const reported = {
       limits: limits.includes("Plugin channel posts") && limits.includes("Limits unavailable"),
       clear: cleared.includes("Plugin channel history was not purged.") && !cleared.includes("all retained channel history"),
