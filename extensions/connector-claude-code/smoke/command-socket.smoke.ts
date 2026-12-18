@@ -63,7 +63,7 @@ function answer(route: string, frame: unknown): Promise<number | null> {
 }
 
 /** Connect as a hand-written reader and send `hello`; resolves with the first line the server writes. */
-function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply: string; closed: Promise<void> }> {
+function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply: string; received(): string; closed: Promise<void> }> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path);
     const closed = new Promise<void>((done) => socket.on("close", () => done()));
@@ -72,7 +72,7 @@ function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply
     socket.on("connect", () => socket.write(`${JSON.stringify(hello)}\n`));
     socket.on("data", (d: string) => {
       reply += d;
-      if (reply.includes("\n")) resolve({ socket, reply: reply.slice(0, reply.indexOf("\n")), closed });
+      if (reply.includes("\n")) resolve({ socket, reply: reply.slice(0, reply.indexOf("\n")), received: () => reply, closed });
     });
     socket.on("error", reject);
     socket.on("close", () => reject(new Error("the server closed the connection without a reply")));
@@ -166,8 +166,31 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
   check("a reader that replaces it is asked under a new id", again?.op === "stream" && again.id !== ask?.id, again);
   check("reply text under the replaced reader's id is refused, and the sink gets nothing more",
     (await answer(path, { id: ask?.id, op: "deltas", deltas: [delta] })) === 1 && got.length === 1, got);
+  const edges: unknown[] = [];
+  feed.stream((deltas) => got.push(...deltas), (edge) => edges.push(edge));
+  const third = startReader("2.1.330");
+  const current = await third.next();
+  const edge = { attemptId: "compact-1", phase: "started", reason: "auto" };
+  check("a compaction edge under the current stream id reaches the compaction sink, and the helper exits 0",
+    (await answer(path, { id: current?.id, op: "compaction", ...edge })) === 0 && JSON.stringify(edges) === JSON.stringify([edge]), edges);
+  check("a compaction edge under a replaced reader's id is refused and reaches nothing",
+    (await answer(path, { id: again?.id, op: "compaction", ...edge })) === 1 && edges.length === 1, edges);
+  check("a compaction edge with an unknown phase is refused by the helper and reaches nothing",
+    (await answer(path, { id: current?.id, op: "compaction", ...edge, phase: "interrupted" })) === 1 && edges.length === 1, edges);
+  let lostCalls = 0;
+  feed.stream((deltas) => got.push(...deltas), (e) => edges.push(e), () => { lostCalls += 1; });
+  const fourth = startReader("2.1.330");
+  const live = await fourth.next();
+  // Replacing the third reader told the seat once, as the feed does itself; the notices are counted from here.
+  const before = lostCalls;
+  check("a lost-feed notice under a stream id the seat did not ask for is refused and tells the seat nothing",
+    (await answer(path, { id: again?.id, op: "lost" })) === 1 && lostCalls === before, { before, lostCalls });
+  check("a lost-feed notice under the current stream id reaches the seat once, and the helper exits 0",
+    (await answer(path, { id: live?.id, op: "lost" })) === 0 && lostCalls === before + 1, { before, lostCalls });
   first.child.kill("SIGTERM");
   second.child.kill("SIGTERM");
+  third.child.kill("SIGTERM");
+  fourth.child.kill("SIGTERM");
   await until(() => feed.unsupported() !== undefined);
 }
 
@@ -180,10 +203,14 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   check("a refused reader does not say hello again", told === 1, old.stderr());
   old.child.kill("SIGTERM");
 
+  const unsubscribe = feed.streamCompactions("connected-session", () => {}, () => {});
   const skew = await rawHello(path, { op: "hello", mod: "0.0.1", claude: "2.1.400" });
   const cause = `the mod is 0.0.1 and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session`;
   check("a reader of another version is refused with its cause", JSON.stringify(JSON.parse(skew.reply)) === JSON.stringify({ op: "refused", reason: cause }), skew.reply);
-  check("the server ends a refused reader's connection", await within(skew.closed));
+  const closed = await within(skew.closed);
+  check("the server ends a refused reader's connection", closed);
+  check("a reader of another version receives no scoped stream request", closed && skew.received() === `${skew.reply}\n`, skew.received());
+  unsubscribe();
   check("the skew cause stays until a later hello is accepted", feed.unsupported() === cause, feed.unsupported());
 
   const first = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.400" });

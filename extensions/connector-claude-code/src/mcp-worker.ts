@@ -151,7 +151,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   const openCommandSocket = async (): Promise<void> => {
     if (surface.claudePid === undefined) return;
     feed = await openCommandFeed(surface.claudePid, { warn });
-    if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list));
+    if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list), (edge) => plane.compaction(edge), () => plane.feedLost());
   };
 
   return {
