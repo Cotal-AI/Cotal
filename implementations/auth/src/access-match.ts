@@ -1,4 +1,4 @@
-import { channelInAllow } from "@cotal-ai/core";
+import { channelInAllow, patternsOverlap } from "@cotal-ai/core";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessObject, AccessPerson, AccessPrincipal, AccessRule, AccessSelector,
 } from "./access-evaluator.js";
@@ -92,12 +92,17 @@ function sameMet(records: Records, same: readonly string[] | undefined, subject:
   return same.every(name => valuesOf(onSubject, name).some(value => valuesOf(onObject, name).includes(value)));
 }
 
+/** Does the rule's who side and reach match this principal, reading tags through `eligible`? */
+export function whoMatches(records: Records, rule: AccessRule, who: AccessPrincipal, eligible: Eligible): boolean {
+  if (!selectorMatches(records, rule.who, principalObject(who), eligible)) return false;
+  if ("id" in rule.who || rule.reach !== "owner") return true;
+  return who.kind !== "person" && ownerOf(records, who) === rule.authorOwner;
+}
+
 /** Does the rule's selectors, reach and `same` match this subject and object, reading tags through `eligible`? */
 export function ruleMatches(records: Records, rule: AccessRule, who: AccessPrincipal, object: AccessObject, eligible: Eligible): boolean {
-  const subject = principalObject(who);
-  if (!selectorMatches(records, rule.who, subject, eligible)) return false;
-  if (!("id" in rule.who) && rule.reach === "owner" && (who.kind === "person" || ownerOf(records, who) !== rule.authorOwner)) return false;
-  return selectorMatches(records, rule.which, object, eligible) && sameMet(records, rule.same, subject, object, eligible);
+  if (!whoMatches(records, rule, who, eligible)) return false;
+  return selectorMatches(records, rule.which, object, eligible) && sameMet(records, rule.same, principalObject(who), object, eligible);
 }
 
 /** The recorded chain, or undefined for a retired record that carries none. Absent is not an empty chain, which would be a shorter one. */
@@ -134,10 +139,51 @@ function exemptOwner(records: Records, who: AccessPrincipal, action: AccessActio
   return who.kind === "person" && (action === "tags" || action === "access") && isSpaceOwnerNow(records, who.id);
 }
 
+/** A stored forbid of one action, with the entities it is tested against for one subject: the subject and its start chain, less the exempt space owners. */
+export type ForbidRule = { readonly rule: AccessRule; readonly reached: readonly AccessPrincipal[] };
+
+export function forbidRules(records: Records, subject: AccessPrincipal, action: AccessAction): ForbidRule[] {
+  const reached = reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
+  return records.rules.filter(rule => rule.effect === "may-not" && rule.action === action).map(rule => ({ rule, reached }));
+}
+
+/** Does the forbid's who side match any entity it is tested against? */
+export function forbidReaches(records: Records, { rule, reached }: ForbidRule): boolean {
+  return reached.some(who => whoMatches(records, rule, who, readableBy(records, rule)));
+}
+
+/** Does the forbid match this object, through any entity it is tested against? */
+export function forbidHits(records: Records, { rule, reached }: ForbidRule, object: AccessObject): boolean {
+  return reached.some(who => ruleMatches(records, rule, who, object, readableBy(records, rule)));
+}
+
 /** Is any stored forbid applicable to this subject, action and object? No author cap applies to a forbid. */
 export function forbids(records: Records, subject: AccessPrincipal, action: AccessAction, object: AccessObject): boolean {
-  const reached = reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
-  return records.rules.some(rule =>
-    rule.effect === "may-not" && rule.action === action
-    && reached.some(who => ruleMatches(records, rule, who, object, readableBy(records, rule))));
+  return forbidRules(records, subject, action).some(forbid => forbidHits(records, forbid, object));
+}
+
+/** Every concrete channel name the records mention: tagged, or named by an ID. These are the names a tag condition or `same` can match, whether or not a channel exists. */
+export function channelNames(records: Records): string[] {
+  const names = new Set<string>();
+  for (const list of records.assignments.values())
+    for (const assignment of list) if (assignment.object.kind === "channel") names.add(assignment.object.id);
+  const named = (which: AccessSelector): void => {
+    if (which.kind === "channel" && "id" in which && typeof which.id === "string") names.add(which.id);
+  };
+  for (const rule of records.rules) named(rule.which);
+  for (const grant of records.grants) named(grant.which);
+  return [...names].sort();
+}
+
+/** Does the forbid reach some channel under `pattern`? A pattern with no channel-side condition decides it alone; any other form is read through the names the records mention. */
+function forbidOverlaps(records: Records, forbid: ForbidRule, pattern: string): boolean {
+  const { which, same } = forbid.rule;
+  if ("pattern" in which && same === undefined) return patternsOverlap(which.pattern, pattern, records.pluginChannelsEnabled);
+  return channelNames(records).some(name =>
+    channelInAllow([pattern], name, records.pluginChannelsEnabled) && forbidHits(records, forbid, { kind: "channel", id: name }));
+}
+
+/** Does a stored forbid applicable to `who` reach some channel under `pattern`? */
+export function forbidsOver(records: Records, who: AccessPrincipal, action: AccessAction, pattern: string): boolean {
+  return forbidRules(records, who, action).some(forbid => forbidReaches(records, forbid) && forbidOverlaps(records, forbid, pattern));
 }

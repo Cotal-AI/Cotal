@@ -160,6 +160,21 @@ export function subjectPatternCovers(cap: string, pattern: string): boolean {
   return c.length === p.length;
 }
 
+/** Do two NATS subject filters match at least one subject in common? */
+export function subjectsOverlap(a: string, b: string): boolean {
+  const x = a.split("."), y = b.split(".");
+  for (let i = 0; ; i++) {
+    if (x[i] === undefined || y[i] === undefined) return x[i] === y[i];
+    if (x[i] === ">" || y[i] === ">") return true;
+    if (x[i] !== "*" && y[i] !== "*" && x[i] !== y[i]) return false;
+  }
+}
+
+/** Do two policy channel names or patterns share a channel? With the plugin route on, a chat pattern and a plugin pattern never do. */
+export function patternsOverlap(a: string, b: string, pluginChannelsEnabled = false): boolean {
+  return (!pluginChannelsEnabled || sameChannelRail(a, b)) && subjectsOverlap(a, b);
+}
+
 /** Is ACL entry `pattern` within capability list `allow` — covered by SOME single entry? A union of
  *  entries is deliberately NOT considered (`[a.b, a.c]` does not admit `a.*`): per-entry containment
  *  is conservative — it can refuse a technically-covered pattern, never admit an uncovered one —

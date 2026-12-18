@@ -1,7 +1,7 @@
 import { spaceQuiescenceReaderGrants } from "./space-quiescence-resources.js";
 import { eventPayloadReadSubjects, eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
-import { EVENT_CHANNEL_PREFIX } from "./event-channel.js";
-import { spacePrefix, chatSubject, chatWildcard, assertValidChannel, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
+import { channelPolicy } from "./channel-policy.js";
+import { spacePrefix, chatWildcard, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
 import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
@@ -182,6 +182,9 @@ const ISSUABLE_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["agent", "cont
 /** The operator instruments: the only profiles issued with no source and no presence key of their own. */
 const INSTRUMENT_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["control-caller-privileged", "control-caller-admin", "deployer"]);
 
+/** The channel policy inputs of MintOpts. Only the `agent` arm lowers them to rows (SPEC 15.4). */
+const AGENT_CHANNEL_POLICY = ["denySubscribe", "denyPublish", "literalSubscribe", "literalPublish", "eventActors"] as const;
+
 /** An `agent` credential's principal-route rows (SPEC 13.21): serve its own `agent` endpoint under
  *  its own principal and lifecycle, the runtime spanned. A callout mint serves for a ledger row of
  *  either kind, and an interactive row also calls its owner's agents with the `owner` word. A static
@@ -256,6 +259,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   }
   if (opts.principalServe !== undefined && (profile !== "agent" || pr.readerId !== undefined))
     throw new Error(`permissionsFor: principalServe decides a static agent mint's serve rows; a ${profile === "agent" ? "callout" : `"${profile}"`} mint refuses it (SPEC 13.21)`);
+  if (profile !== "agent")
+    for (const input of AGENT_CHANNEL_POLICY)
+      if (opts[input] !== undefined)
+        throw new Error(`permissionsFor: ${input} is agent channel policy and "${profile}" mints no channel rows, so it would be dropped (SPEC 15.4)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
   if (opts.environmentManager) throw new Error(`permissionsFor: environmentManager pins cannot ride ${profile}`);
   if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled); // scoped server-side Plane-3 infra
@@ -535,22 +542,20 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // than mint it agent perms by accident (the no-fallbacks rule; matches the deleted `manager`'s intent).
   if (profile !== "agent")
     throw new Error(`permissionsFor: unhandled profile "${profile}" - add an explicit arm, do not fall through to agent`);
-  const allowPublish = opts.allowPublish ?? []; // post ACL — DEFAULT-DENY (publish must be declared)
-  // Read ACL — DEFAULT-DENY for channels, exactly like allowPublish above. Omitted or empty mints
-  // NO channel row: no per-channel history-consumer create grant and no `chat.*.<ch>` sub.allow.
-  // The DM/presence/anycast/control rows below are unconditional, so a channel-less agent is still
-  // a full mesh participant, reachable by DM and visible on the roster.
-  const allowSubscribe = opts.allowSubscribe ?? [];
-  // Re-assert at the mint chokepoint (covers mint/spawn paths that bypass the file loader): a policy
-  // channel must equal its wire token, or the minted grant would alias the logical ACL.
-  for (const ch of [...allowSubscribe, ...allowPublish]) assertValidChannel(ch);
+  // Post and read ACLs — DEFAULT-DENY (publish must be declared). Omitted or empty mints NO channel
+  // row: no per-channel history-consumer create grant and no `chat.*.<ch>` sub.allow. The DM/presence/
+  // anycast/control rows below are unconditional, so a channel-less agent is still a full mesh
+  // participant, reachable by DM and visible on the roster. channelPolicy re-asserts every channel at
+  // the mint chokepoint: a policy channel must equal its wire token, or the grant would alias the ACL.
+  const mode = opts.pluginChannelsEnabled ? "isolated" : "legacy";
+  const policy = channelPolicy(space, pr, opts, mode);
+  const allowPublish = policy.publish, allowSubscribe = policy.subscribe;
   if (!pr.lifecycleUid)
     throw new Error("permissionsFor(agent): a lifecycleUid is required - the agent's dm/dlv/chathist grants are lifecycle-keyed exact names (SPEC 13.1)");
   const uid = assertLifecycleToken(pr.lifecycleUid);
   const chatHistD = chatHistDurable(pr.owner, pr.actor, uid), dmD = dmDurable(pr.owner, pr.actor, uid);
   const DLV = dlvStream(space), dlvD = dlvDurable(pr.owner, pr.actor, uid); // Plane-3 per-member delivery (bind-only when channel-readable)
   const roles = taskRoles(opts.role, opts.capabilities);
-  const mode = opts.pluginChannelsEnabled ? "isolated" : "legacy";
   const readRoutes = allowSubscribe.map(channel => channelRoute(space, "*", "*", channel, mode));
   const pubAllow = [
     // peer publish — owner+actor identity + channel scope, built from the real builders. Default-deny:
@@ -750,6 +755,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // (cross-role work-stealing). Covers the bare ephemeral form (no trailing token), the
   // named/new-API form, and the old durable form. No create path on either stream.
   const pubDeny = [
+    ...policy.publishDeny,
     `$JS.API.CONSUMER.CREATE.${DM}`,
     `$JS.API.CONSUMER.CREATE.${DM}.>`,
     `$JS.API.CONSUMER.DURABLE.CREATE.${DM}.>`,
@@ -769,7 +775,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // so an open ACL needs no enumeration. This sub.allow grant IS the live read path — there is no
   // per-instance chat durable; the durable backstop is Plane-3 (delivery-daemon fan-out → per-member DELIVER).
   const subChat = readRoutes.map(({ subject }) => subject);
-  const payloadReads = eventPayloadReadSubjects(space, pr.owner, allowSubscribe);
+  const payloadReads = policy.payloadReads;
   if (opts.eventPayloads !== false) pubAllow.push(eventPayloadSubject(space, pr.owner, pr.actor));
   const payloadReaders = Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(pr.readerId ?? pr.connId, i));
   pubAllow.push(
@@ -787,9 +793,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // so the sender's owner is pinned to the person's too. Their payloads already ride the own-owner
   // read above.
   if (opts.ledgerKind === "interactive") {
-    const ownEvents = chatSubject(space, pr.owner, "*", `${EVENT_CHANNEL_PREFIX}${pr.owner}.*`);
-    subChat.push(ownEvents);
-    pubAllow.push(`$JS.API.CONSUMER.CREATE.${CHAT}.${chatHistD}.${ownEvents}`);
+    subChat.push(...policy.ownEvents);
+    pubAllow.push(...policy.ownEvents.map(ownEvents => `$JS.API.CONSUMER.CREATE.${CHAT}.${chatHistD}.${ownEvents}`));
   }
   // Replies to this agent's durable join/leave/list requests ride `ctl.delivery.<o>.<a>.>` (NOT the
   // per-id _INBOX), so the scoped delivery daemon can answer without broad inbox-publish.
@@ -804,7 +809,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // the `ctl.<tier>.<id>.reply.>` subtrees are gone with the ctl rail.
   // A take's reply rides the take's own request subtree, like the delivery control replies.
   const takeReplies = roles.map((role) => `${takeSubject(space, role, pr.owner, pr.actor)}.>`);
-  return { pub: { allow: pubAllow, deny: pubDeny }, sub: { allow: [inbox, deliveryReplies, ...takeReplies, ...livenessReplies, ...subChat, ...payloadReads, ...epSub] } };
+  const subDeny = [...policy.subscribeDeny, ...policy.payloadDeny];
+  return { pub: { allow: pubAllow, deny: pubDeny }, sub: { allow: [inbox, deliveryReplies, ...takeReplies, ...livenessReplies, ...subChat, ...payloadReads, ...epSub], ...(subDeny.length ? { deny: subDeny } : {}) } };
 }
 
 export { INSTRUMENT_PROFILES };

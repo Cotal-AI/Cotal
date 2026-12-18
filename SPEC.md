@@ -10043,9 +10043,16 @@ issuer omits that row and issues allowed per-actor rows, or serves the read thro
 reader. The wide rows are Admin's `cotal.<space>.evp.>` subscribe and `EVP_<space>` consumer
 creates, a principal's own-owner `cotal.<space>.evp.<myOwner>.*` subscribe and `EVP_<space>`
 consumer creates, and an interactive row's `P.chat.<myOwner>.*.events.<myOwner>.*` subscribe and
-its CHAT consumer create (§13.21). Only an exact channel grant of
-`events.<owner>.<actor>` confers the foreign payload reads of §13.19; a tag or pattern compile
-never does.
+its CHAT consumer create (§13.21). Only an exact channel grant of `events.<owner>.<actor>` confers
+the foreign payload reads of §13.19. When the authority compiles a principal's channel rows from
+access grants and rules (this section), it compiles payload rows for that name only for a principal
+with payload authority over it: its owner is `<owner>` or an active space owner, or it holds `read`
+on that exact name through a standing grant, a launch grant or a `may` rule whose `which` is that
+ID, with no channel-side tags and no `same`. A rule's author and represented owner, and a launch
+grant's represented owner and spawner, must hold that authority too. A channel-side tag, a pattern
+or `same` compiles to chat rows and never to payload rows. This section does not change the rows a
+credential gets from a channel list supplied outside that compile, such as an agent file or a
+spawn's persona.
 
 For a `call` forbid, the authority MUST enforce the decision at the broker on every request form
 that can reach the named instance and each listed command, including a preexisting class grant.

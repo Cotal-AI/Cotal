@@ -6,8 +6,9 @@
  */
 
 import { holders } from "./access-grants.js";
-import { forbids, principalKey, type Records } from "./access-match.js";
+import { channelNames, forbids, ownerOf, principalKey, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
+import { rowsFor } from "./access-rows.js";
 
 type PersonKey = string;
 
@@ -110,6 +111,52 @@ function decide(records: Records, query: AccessQuery): AccessDecision {
   if (forbids(records, subject, action, object)) return { subject, action, object, allowed: false, reason: "forbidden" };
   const allowed = holders(records, action, object).has(principalKey(subject));
   return { subject, action, object, allowed, reason: allowed ? "granted" : "ungranted" };
+}
+
+/** The channel rows one action compiles to for a principal, as channel names and patterns (SPEC 15.4). */
+export type ChannelRowSet = {
+  /** Exact `which` IDs the principal holds. Only these may confer a foreign payload read. */
+  readonly exact: readonly string[];
+  /** One name for each match of a channel-side tag condition or `same`. */
+  readonly literals: readonly string[];
+  /** Patterns whose rule has the same effect for every name under them. */
+  readonly patterns: readonly string[];
+  readonly deny: readonly string[];
+};
+
+export type ChannelRows = {
+  readonly read: ChannelRowSet;
+  readonly post: ChannelRowSet;
+  /** The actors of the principal's owner whose event channel a read forbid leaves open. */
+  readonly eventActors: readonly string[];
+};
+
+/** The records of an evaluation without queries, the actors of the principal's owner, and the channels that exist, which orders rows later and changes none. */
+export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
+  readonly ownerActors: readonly string[];
+  readonly existingChannels?: readonly string[];
+};
+
+/**
+ * The live channel rows of one principal, compiled from the records `evaluateAccess` reads, by the
+ * same `decide`, `forbids` and `holders`. Candidate names come from the tag assignments and the exact
+ * IDs in the records, so a channel's existence changes no row. Throws, releasing no row, when any
+ * record or the principal is unreadable.
+ */
+export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRows {
+  const { ownerActors, existingChannels: _existingChannels, ...stored } = input;
+  const snapshot = readInput({ ...stored, queries: [] });
+  const records = readRecords(snapshot);
+  readQueries(records, [{ subject, action: "read", object: { kind: "channel", id: "any" } }]);
+  const names = channelNames(records);
+  const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
+  const owner = ownerOf(records, subject);
+  const open = (actor: string): boolean => !forbids(records, subject, "read", { kind: "channel", id: `events.${owner}.${actor}` });
+  return {
+    read: rowsFor(records, decideOne, subject, "read", names),
+    post: rowsFor(records, decideOne, subject, "post", names),
+    eventActors: ownerActors.filter(open),
+  };
 }
 
 /** One decision per query, in query order. Throws, releasing no decision, when any record is unreadable. */
