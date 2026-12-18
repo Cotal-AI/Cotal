@@ -437,13 +437,17 @@ for (const offset of [0, 9]) {
       seat = new MeshAgent(config, undefined, { handoff });
       seat.on("error", () => {});
       await seat.start();
-      // Join replay may put the first two posts in the pull buffer instead of recall. The inbox
-      // combines both paths. A fresh third post can only come from the restored focus position.
-      await publisher.multicast("after handoff", { channel });
+      // Join replay can put older posts in the pull buffer. Check the fresh post in recall itself.
+      const fresh = await publisher.multicast("after handoff", { channel });
+      const resumed = await seat.recallAmbient();
+      check("the fresh post comes from the restored focus position, outside join replay",
+        resumed.items.some((item) => item.id === fresh.id) && !resumed.droppedChannels.includes(channel) &&
+        !seat.peekInbox().some((item) => item.id === fresh.id));
       const inbox = cotalToolSpecs(config, "smoke").find((t) => t.name === "cotal_inbox")!;
       const result = await inbox.run(seat, config, { peek: true });
       check("the replacement worker keeps the exact thread's focus position",
         seat.attention === "focus" && !result.isError && !result.text.includes("before focus") &&
+        !result.text.includes("could not be recalled completely") &&
         ["first in focus", "second in focus", "after handoff"].every((text) => result.text.split(text).length === 2),
         { buffered: seat.peekInbox().map((item) => item.text), inbox: result.text });
     }
@@ -451,7 +455,7 @@ for (const offset of [0, 9]) {
     try { await seat?.stop(); } finally { await fixture.close(); }
   }
 }
-const EXPECTED_CELLS = 45;
+const EXPECTED_CELLS = 46;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
