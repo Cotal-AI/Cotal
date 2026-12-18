@@ -2278,8 +2278,10 @@ async function pluginHistoryScenario(): Promise<void> {
   try {
     must("up", "--detach", "--server", server, "--space", space);
     const older = join(root, "before-plugin-history");
+    const olderRegistry = join(root, "before-plugin-registry");
     must("down", "--preserve-state");
     must("backup", "create", older, "--json");
+    must("backup", "create", olderRegistry, "--only", "registry", "--json");
     must("up", "--detach");
     const auth = loadSoleSpaceAuth(authDir(root));
     assert.ok(auth);
@@ -2364,11 +2366,14 @@ async function pluginHistoryScenario(): Promise<void> {
     assert.ok(preserved?.state === "ready");
     refuses("backup", "create", artifact, "--plain");
     assert.equal(existsSync(artifact), false);
-    refuses("backup", "restore", older, "--plain");
-    const rolledBack = readMaintenanceJournal(root);
-    assert.ok(rolledBack?.state === "ready");
-    assert.deepEqual(rolledBack.source, preserved.source);
-    assert.ok(!readdirSync(attempts).some((name) => name.endsWith("-clone")), "the previous-store inspection clone was removed");
+    for (const args of [[older], [olderRegistry], [older, "--only", "registry"]]) {
+      refuses("backup", "restore", ...args, "--plain");
+      const rolledBack = readMaintenanceJournal(root);
+      assert.ok(rolledBack?.state === "ready");
+      assert.deepEqual(rolledBack.source, preserved.source);
+      assert.ok(!readdirSync(attempts).some((name) => name.endsWith("-clone")), "the previous-store inspection clone was removed");
+    }
+    console.log("plugin history: full and both registry selections refused the enabled destination and left the preserved cut ready");
     must("up", "--detach");
     const afterRestore = await fixture();
     try {
@@ -2455,6 +2460,10 @@ async function legacyMissingRecordsScenario(): Promise<void> {
   };
   try {
     must("up", "--detach", "--server", server, "--space", space);
+    const registry = join(root, "legacy-registry");
+    must("down", "--preserve-state");
+    must("backup", "create", registry, "--only", "registry", "--plain");
+    must("up", "--detach");
     const auth = loadSoleSpaceAuth(authDir(root));
     assert.ok(auth);
     const records = `KV_${recordsBucket(space)}`;
@@ -2475,6 +2484,9 @@ async function legacyMissingRecordsScenario(): Promise<void> {
     assert.equal(existsSync(artifact), false);
     assert.equal(readMaintenanceJournal(root)?.state, "ready");
     console.log("plugin history: a missing legacy records store still allows local retention and both chat purges");
+    must("backup", "restore", registry, "--plain");
+    assert.equal(readMaintenanceJournal(root)?.state, "active");
+    console.log("plugin history: registry restore accepted a legacy destination without a records store");
   } finally {
     try { run("down", "--yes"); }
     finally {
