@@ -2330,6 +2330,9 @@ async function pluginHistoryScenario(): Promise<void> {
     assertUnchanged();
     refusesWith(refusedArtifact, "backup", "restore", bearing, "--only", "registry", "--plain");
     assertUnchanged();
+    // Stream presence alone cannot turn a never-enabled space into a plugin backup.
+    refusesWith(/space backup inventory mismatch:.*unexpected/, "backup", "create", artifact, "--plain");
+    assert.equal(existsSync(artifact), false);
     must("up", "--detach");
     const stateWriter = await fixture();
     try {
@@ -2372,8 +2375,27 @@ async function pluginHistoryScenario(): Promise<void> {
       const manager = await jetstreamManager(afterRestore);
       assert.equal((await manager.streams.info(history!)).state.messages, 1);
       assert.equal((await manager.streams.info(chatStream(space))).state.messages, 1);
+      const recordsKv = await openRecordsBucket(afterRestore, space);
+      await recordsKv.put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch: 2, enabled: false }));
     } finally { await afterRestore.close(); }
     console.log("plugin history: enabled state was refused and the previous store reopened with both posts after rollback");
+    must("down", "--preserve-state");
+    must("backup", "create", artifact, "--plain");
+    must("backup", "verify", artifact, "--plain");
+    const manifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as BackupManifest;
+    for (const stream of [history, chatStream(space)])
+      assert.equal(manifest.streams.find(row => row.stream === stream)?.state.messages, 1, stream);
+    const checkpoints = JSON.parse(readFileSync(join(artifact, manifest.checkpoints), "utf8")) as PersistentConsumerCheckpoint[];
+    const fanout = checkpoints.find(row => row.stream === history && row.name === PLUGIN_FANOUT_DURABLE);
+    assert.equal(fanout?.ackFloorStreamSequence, 0);
+    assert.equal(fanout?.streamState.messages, 1);
+    refusesWith(refusedArtifact, "backup", "restore", artifact, "--plain");
+    const registryOnly = join(root, "retained-registry");
+    must("backup", "create", registryOnly, "--only", "registry", "--plain");
+    must("backup", "verify", registryOnly, "--plain");
+    const registry = JSON.parse(readFileSync(join(registryOnly, "manifest.json"), "utf8")) as BackupManifest;
+    assert.deepEqual(registry.streams.map(row => row.stream), [`KV_${channelBucket(space)}`]);
+    console.log("plugin history: full backup after switch-off kept chat, plugin history and the pending fan-out; registry stayed separate");
   } finally {
     run("down", "--yes");
     rmSync(root, { recursive: true, force: true });
