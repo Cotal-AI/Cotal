@@ -1,5 +1,6 @@
 /** Personal lifecycle capture uses ordinary command hooks. The native security guard intentionally
  * keeps classic.* out of user modules; it still permits these unchanged command-hook events. */
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -69,6 +70,16 @@ export async function bindPersonalSession(event: Record<string, unknown>, hostPi
   await forward(event, hostPid);
 }
 
+/** What a turn's end tells the host about its final answer: the prompt's id and a SHA-256 of the
+ *  trimmed answer. The host reads the transcript and uses them to tell when that answer is in it.
+ *  The answer does not cross, and neither value is kept in the state file. */
+function turnEnd(event: Record<string, unknown>): Record<string, string> {
+  if (event.hook_event_name !== "Stop" || typeof event.prompt_id !== "string" || !WAKE_ID.test(event.prompt_id)) return {};
+  const said = typeof event.last_assistant_message === "string" ? event.last_assistant_message.trim() : "";
+  if (!said) return {};
+  return { prompt_id: event.prompt_id, last_assistant_sha256: createHash("sha256").update(said).digest("hex") };
+}
+
 /** Only bounded metadata crosses this pipe. Prompts, arguments, results and error details do not. */
 export async function observePersonalHook(value: unknown): Promise<void> {
   if (!value || typeof value !== "object") return;
@@ -88,7 +99,7 @@ export async function observePersonalHook(value: unknown): Promise<void> {
   const target = readRecord(`${file}.host`);
   if (target) {
     if (!Number.isInteger(target.hostPid) || (target.hostPid as number) <= 0) throw new Error("invalid native lifecycle host");
-    await forward(safe, target.hostPid as number);
+    await forward({ ...safe, ...turnEnd(event) }, target.hostPid as number);
   }
   if (event.hook_event_name === "SessionEnd") {
     unlinkSync(file);
