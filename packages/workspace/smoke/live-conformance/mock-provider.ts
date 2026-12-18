@@ -18,7 +18,7 @@
  *  - `THINK` adds a reasoning part before the text (cell 11).
  *  - `FAIL:<status>` answers the request with that HTTP status and an error body, so a harness's turn
  *    ends on a provider error. No cell of the live conformance checklist uses it.
- *  - An image in the request's last user message is answered with `IMAGE-SEEN red` when its first
+ *  - An image in the current prompt or its tool results gets `IMAGE-SEEN red` when its first
  *    pixel is red, which the suite's red PNG is (cell 3). An image earlier in the history does not
  *    count, so a text turn after an image turn is not told it saw one (cell 30).
  *
@@ -41,9 +41,10 @@ export interface SeenRequest {
   /** Tool names the request offered. */
   tools: string[];
   images: number;
+  /** Images attached to the last user message itself. */
   lastImages: number;
-  /** The images of the last user message: what `lastImages` counts and what the reply is planned from. */
-  lastImageUrls: string[];
+  /** Images in that message and the tool results that followed it. */
+  turnImageUrls: string[];
   /** The request's own ask for reasoning, as it sent it, when it sent one. */
   asked?: string;
 }
@@ -109,7 +110,8 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
   const texts: string[] = [];
   const users: string[] = [];
   const images: string[] = [];
-  let lastImageUrls: string[] = [];
+  let lastImages = 0;
+  let turnImageUrls: string[] = [];
   let toolResult = false;
   if (api === "responses" && typeof body.instructions === "string") texts.push(body.instructions);
   if (api === "messages") texts.push(...contentParts(body.system).texts);
@@ -118,17 +120,18 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const t = msg.type as string | undefined;
     // A tool result answers the current turn only when it comes after the turn's user text; one
     // earlier in the history belongs to a finished turn.
-    if (t === "function_call_output" || msg.role === "tool") toolResult = true;
     if (t === "function_call_output" && typeof msg.output === "string") texts.push(msg.output);
     const content = asArray(msg.content);
-    const carriesResult = content.some((p) => (p as Json).type === "tool_result");
-    if (carriesResult) toolResult = true;
     const parts = contentParts(content);
     texts.push(...parts.texts);
     images.push(...parts.images);
-    if ((msg.role === "user" || t === "agent_message") && (parts.texts.length || parts.images.length) && !carriesResult) {
+    if (t === "function_call_output" || msg.role === "tool" || content.some((p) => (p as Json).type === "tool_result")) {
+      toolResult = true;
+      turnImageUrls.push(...parts.images);
+    } else if ((msg.role === "user" || t === "agent_message") && (parts.texts.length || parts.images.length)) {
       users.push(parts.texts.join("\n"));
-      lastImageUrls = parts.images;
+      lastImages = parts.images.length;
+      turnImageUrls = parts.images;
       toolResult = false;
     }
   }
@@ -136,7 +139,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const tool = t as Json;
     return String((tool.function as Json | undefined)?.name ?? tool.name ?? tool.type ?? "");
   }).filter(Boolean);
-  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, lastImages: lastImageUrls.length, lastImageUrls, asked: reasoningAsked(body) };
+  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, lastImages, turnImageUrls, asked: reasoningAsked(body) };
 }
 
 /** Whether the request asked the model for its reasoning: Anthropic `thinking`, OpenAI `reasoning`. */
@@ -232,7 +235,7 @@ function plan(seen: SeenRequest): Plan {
   if (toolMatch && !seen.toolResult) return { chunks: [], delayMs: 0, hold: false, tool: shellAlias(toolMatch[1]!, toolMatch[2]!, seen.tools), think };
   const words: string[] = [];
   if (seen.toolResult) words.push("TOOL-DONE");
-  if (seen.lastImageUrls.length) words.push(seen.lastImageUrls.some(firstPixelRed) ? "IMAGE-SEEN red" : "IMAGE-SEEN other");
+  if (seen.turnImageUrls.length) words.push(seen.turnImageUrls.some(firstPixelRed) ? "IMAGE-SEEN red" : "IMAGE-SEEN other");
   // A harness that describes an image with its own vision call first (Hermes) hands the model that
   // description instead of the image; the model answers from it.
   else if (/IMAGE-SEEN red/.test(last)) words.push("IMAGE-SEEN red");
