@@ -17,7 +17,8 @@ import {
   effectiveReplay,
   readChannelRegistry,
   channelBucket,
-  chatStream,
+  channelRoute,
+  PLUGIN_CHANNEL_ROOT,
   dmStream,
   taskStream,
   dialerFor,
@@ -507,7 +508,8 @@ export async function send(args: ParsedArgs): Promise<void> {
     if (body.file !== undefined) closeSync(body.fd);
     throw tooLarge(budget.limit, body.size, { space: budget.space, mode: input.mode, destination: input.target });
   }
-  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, presenceOnly: input.mode !== "msg", report: (level) => {
+  const reserved = input.mode === "msg" && input.target.split(".", 1)[0] === PLUGIN_CHANNEL_ROOT;
+  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, presenceOnly: input.mode !== "msg", readChannelRoutingProjection: reserved, report: (level) => {
     warnings.push({ code: level === "error" ? "SENDER_CONNECTION_WARNING" : "SENDER_WARNING", target: { destination: input.target }, message: "The transient sender reported a connection or delivery warning; its receipt confirms only the stated storage outcome." });
   } });
   const { ep, space, connection } = opened;
@@ -521,11 +523,18 @@ export async function send(args: ParsedArgs): Promise<void> {
   } | undefined;
   let failure: unknown;
   try {
-    // A channel post is stored on the chat stream, a direct message on the DM stream, and a role
-    // send on the task stream. Refuse known blockers on that stream before publication. If the
-    // read failed, only the publish can establish storage. An open space that runs elsewhere
-    // gets its streams from its first participant, which may be this send (#7045).
-    const storedOn = input.mode === "msg" ? chatStream(space) : input.mode === "dm" ? dmStream(space) : taskStream(space);
+    // Only reserved names depend on the connection's routing decision.
+    const mode = reserved ? ep.channelRoutingMode() : "legacy";
+    if (mode === undefined)
+      throw new CommandFailure("refused", "PERMISSION_DENIED", "the channel route is unknown", { target });
+    let storedOn: string;
+    try {
+      storedOn = input.mode === "msg" ? channelRoute(space, "*", "*", input.target, mode).stream
+        : input.mode === "dm" ? dmStream(space) : taskStream(space);
+    } catch (error) {
+      throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message, { target });
+    }
+    // If the stream read fails, only the publish can establish storage.
     if (spaceStreamsExpected(space, connection.mode)) {
       const state = await streamStateAt(connection, storedOn);
       if (state === "missing") throw streamsAbsent(connection);
@@ -540,7 +549,7 @@ export async function send(args: ParsedArgs): Promise<void> {
     if (bytes > ep.maxPayload) throw tooLarge(ep.maxPayload, bytes, target);
     let policy: NonNullable<typeof receipt>["channelPolicy"] = null;
     let registered: string[] = [];
-    if (input.mode === "msg") {
+    if (input.mode === "msg" && mode === "legacy") {
       try {
         // One Direct Get where the credential may, as the transient endpoint reads: the default scan's
         // consumer outlives the send by five minutes (#4091). A user bearer, or a credential with no
@@ -566,6 +575,8 @@ export async function send(args: ParsedArgs): Promise<void> {
       mentions.push(peer.card.name);
     }
     const peer = input.mode === "dm" ? await directPeer(opened, input.target, "to", values) : undefined;
+    if (reserved && ep.channelRoutingMode() !== mode)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the channel route changed before publication; no message was sent", { target });
     let messageId: string;
     let sequence: number | null = null;
     try {
@@ -579,6 +590,10 @@ export async function send(args: ParsedArgs): Promise<void> {
     } catch (error) {
       if (payloadRefused(error)) throw tooLarge(ep.maxPayload, bytes, target);
       if (isPublishPermissionDenied(error)) {
+        if (mode === "isolated")
+          throw new CommandFailure("refused", "PERMISSION_DENIED", `#${input.target}: ${publishRefusal}`, {
+            target: { ...target, post: null }, remedy: `use a credential authorized to post to #${input.target} in ${space}`,
+          });
         if (input.mode === "msg") throw await channelDenied(input.target, target, connection, registered, values.creds !== undefined ? connection.creds : undefined);
         const destination = input.mode === "ask" ? `role ${input.target}` : input.target;
         const useAuthorized = `use a credential that may send to ${destination} in ${space}`;

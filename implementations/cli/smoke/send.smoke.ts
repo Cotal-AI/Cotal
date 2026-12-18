@@ -55,10 +55,11 @@ import {
 import { killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 138 : 140;
+const EXPECTED = process.platform === "win32" ? 141 : 143;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -174,6 +175,35 @@ try {
     if (!ready) await wait(100);
   }
   check("the owned broker is ready before any endpoint connects", ready, servers);
+
+  const fixture = await startEnabledPluginSpace();
+  try {
+    const { channel, hiddenChannel, chatChannel } = fixture;
+    const sender = await fixture.mintAgent({ post: [channel, chatChannel] });
+    const reader = await fixture.mintAgent({ read: [channel, hiddenChannel, chatChannel] });
+    const viewer = fixture.endpoint({ creds: reader.creds, lifecycleUid: reader.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { kind: "agent", name: "reader" } });
+    await viewer.start();
+    const file = join(home, "thread-sender.creds");
+    writeFileSync(file, sender.creds, { mode: 0o600 });
+    const send = async (target: string) => {
+      const r = await run(["send", "-c", target, "test message", "--space", fixture.space, "--server", fixture.servers, "--creds", file, "--json"]);
+      const reply = JSON.parse(r.stdout);
+      const { items: rows } = await viewer.channelHistoryPage(target, { limit: 2 });
+      const stored = r.code === 0 && reply.result?.stored && rows.length === 1 && rows[0].id === reply.result.messageId;
+      return { stored, reply, rows: rows.length, code: r.code };
+    };
+    const plugin = await send(channel);
+    check("a plugin send matches its retained post and carries no ordinary registry policy",
+      plugin.stored && plugin.reply.result.channelPolicy === null && !plugin.reply.warnings.some((w: { code: string }) => w.code === "CHANNEL_UNREGISTERED"), plugin);
+    const ordinary = await send(chatChannel);
+    check("the same credential still posts to ordinary chat with its registry policy",
+      ordinary.stored && ordinary.reply.result.channelPolicy?.registered === true, ordinary);
+    const denied = await send(hiddenChannel);
+    check("a different plugin destination is refused without storing a post or offering a chat mint",
+      denied.code === 2 && denied.reply.error?.code === "PERMISSION_DENIED" && denied.rows === 0 &&
+      !denied.reply.error.remedy?.includes("auth mint"), denied);
+  } finally { await fixture.close(); }
 
   const provisionerCreds = await mintProvisionerCreds();
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
