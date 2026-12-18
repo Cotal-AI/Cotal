@@ -22,6 +22,8 @@ const A = "a".repeat(26);
 
 class FakeSeat implements SessionTransport {
   readonly seat = { owner: "u_alice", actor: "coder" };
+  generation = 0;
+  credentialGeneration() { return this.generation; }
   presenceNow: SeatPresence | undefined;
   calls: { command: string; args: Record<string, unknown>; pin?: ProcessPin }[] = [];
   answers = new Map<string, (pin?: ProcessPin, args?: Record<string, unknown>) => unknown>();
@@ -30,7 +32,8 @@ class FakeSeat implements SessionTransport {
     this.calls.push({ command, args, ...(pin ? { pin } : {}) });
     const answer = this.answers.get(command);
     if (!answer) throw new CallRefused(`no handler for ${command}`, "unimplemented", "not-executed", pin);
-    return { data: await answer(pin, args), process: pin! };
+    const generation = this.generation;
+    return { data: await answer(pin, args), process: pin!, generation };
   }
   presence() { return this.presenceNow; }
   watchPresence(onChange: () => void) { this.presenceListeners.add(onChange); return () => void this.presenceListeners.delete(onChange); }
@@ -115,6 +118,58 @@ for (const [what, next] of [["runtime", at("rt2", 2)], ["lifecycle", at("rt1", 2
   check("an adopted turn and command show once each, as queued", s.state().sent.length === 2 && s.state().sent.every((i) => i.state.kind === "queued" || i.state.kind === "cancelled"), s.state().sent);
   check("no turn, command or steer is ever sent again", sends.length === 0, sends);
   s.close();
+}
+
+// A fresh list can show the accepted write before the reply names its id.
+for (const kind of ["turn", "command"] as const) {
+  for (const order of ["queued", "started", "refused", "cancelled", "prior", "concurrent", "lost", "other kind", "other runtime", "other lifecycle", "credential"] as const) {
+    const seat = new FakeSeat();
+    const rowKind = order === "other kind" ? (kind === "turn" ? "command" : "turn") : kind;
+    const row = (status: string) => rowKind === "turn" ? turnRow(A, 1, status)
+      : { id: A, n: 1, kind: "command", status, at: ts, target: "command", name: "review" };
+    seat.presenceNow = at("rt1", 1);
+    seat.answers.set("sent", () => list("rt1", 1, order === "prior" ? [row("queued")] : []));
+    let resolve!: (out: { id: string }) => void, reject!: (e: Error) => void;
+    const reply = new Promise<{ id: string }>((ok, fail) => { resolve = ok; reject = fail; });
+    seat.answers.set(kind, () => reply);
+    seat.answers.set("command-cancel", () => ({ state: { kind: "cancelled" } }));
+    const s = openSession(seat, { now: () => 1 });
+    await settle();
+    const send = () => kind === "turn" ? s.turn("words 1") : s.run({ target: "command", name: "review" });
+    const writes = order === "concurrent" ? [send(), send()] : [send()];
+    if (order !== "prior") {
+      const runtime = order === "other runtime" ? "rt2" : "rt1";
+      seat.presenceNow = at(runtime, 2, order === "other lifecycle" ? "v".repeat(26) : UID);
+      seat.answers.set("sent", () => list(runtime, 2, [row("queued")]));
+      await s.refreshSent();
+    }
+    if (order === "started" || order === "refused") {
+      seat.presenceNow = at("rt1", 3);
+      const final = order === "started" ? row(order) : { ...row(order), code: "failed-precondition" };
+      seat.answers.set("sent", () => list("rt1", 3, [final]));
+      await s.refreshSent();
+    }
+    if (order === "cancelled") await s.cancel(A);
+    const status = order === "started" || order === "refused" || order === "cancelled" ? order : "queued";
+    check(`${kind} ${order}: the list got there first`, s.state().sent[0]?.state.kind === status, s.state().sent);
+    if (order === "credential") seat.generation++;
+    if (order === "lost") reject(new Error("no reply"));
+    else resolve({ id: A });
+    const results = await Promise.allSettled(writes);
+    const accepted = results.filter((r) => r.status === "fulfilled");
+    const expected = order === "queued" || status !== "queued" || order === "concurrent" ? 1 : 0;
+    const items = s.state().sent;
+    check(`${kind} ${order}: only one matching reply can claim the new row, without replay or regression`,
+      accepted.length === expected && accepted.every(({ value }) => value.id === A && value.state.kind === status) &&
+      items.length === 1 + writes.length - expected && items.filter((i) => i.state.kind === "lost").length === writes.length - expected &&
+      seat.sentTo(kind).length === writes.length, { results, items });
+    if (order === "queued") {
+      await s.cancel(A);
+      const cancels = seat.sentTo("command-cancel");
+      check(`${kind}: the original queued id still cancels once`, cancels.length === 1 && cancels[0]?.args.id === A && cancels[0]?.pin?.runtimeId === "rt1", cancels);
+    }
+    s.close();
+  }
 }
 
 finish();

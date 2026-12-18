@@ -198,8 +198,10 @@ export class OwnerSession {
   /** Lists asked for again while their read was out; the read in progress reads once more. */
   private readonly again = new Set<string>();
   private readonly pins = new Map<string, ProcessPin>();
-  /** Items taken on from the read-back list rather than sent by this session. */
-  private readonly adopted = new Set<string>();
+  /** A send can claim a row first seen during that call, once. Keep the cancel pin check even
+   *  after the reply arrives. The tracker drops this entry with the item. */
+  private readonly adopted = new Map<string, { order: number; claimed: boolean }>();
+  private adoptionOrder = 0;
   private readonly native: NativeReads;
   private readonly queue: QueueSession;
   private readonly listeners = new Set<(s: SessionState) => void>();
@@ -446,7 +448,7 @@ export class OwnerSession {
       if (!kept || row.status !== "queued" || row.kind === "steer") continue;
       if (!this.tracker.adopt(row.id, row.kind, row.kind === "turn" ? row.preview ?? "" : row.name, this.now())) continue;
       this.pins.set(row.id, pin);
-      this.adopted.add(row.id);
+      this.adopted.set(row.id, { order: ++this.adoptionOrder, claimed: false });
     }
   }
 
@@ -871,19 +873,34 @@ export class OwnerSession {
 
   /** Send a `turn` or `command` and track the id its reply names. A refusal whose effect is
    *  `executed` or `unknown`, a rejection that is not a {@link CallRefused} (whose effect is not
-   *  known), and a reply that names no id or an id already held each leave the item in `sent` as
-   *  `lost` and reject. Only a refusal that did not execute leaves no item. */
+   *  known), and a reply that names no id or repeats an earlier send each leave the item in `sent`
+   *  as `lost` and reject. Only a refusal that did not execute leaves no item. */
   private async send(kind: SentKind, label: string, command: string, args: Record<string, unknown>, pin: ProcessPin): Promise<SentItem> {
-    let data: unknown;
+    const before = this.adoptionOrder;
+    const generation = this.transport.credentialGeneration?.();
+    let answer;
     try {
-      data = await this.call<unknown>(command, args, pin);
+      answer = await this.transport.call(command, args, pin);
     } catch (e) {
       const outcome = e instanceof CallRefused ? e.outcome : "unknown";
       if (outcome !== "not-executed") this.unconfirmed(kind, label, `${outcome === "executed" ? "the agent took it but its reply failed" : "it may have been queued"}: ${(e as Error).message}`);
       throw e;
     }
+    const { data } = answer;
     const id = typeof data === "object" && data !== null && typeof (data as { id?: unknown }).id === "string" && (data as { id: string }).id.length > 0 ? (data as { id: string }).id : undefined;
-    if (id !== undefined && !this.tracker.get(id)) return this.track(id, kind, label, pin);
+    if (id !== undefined) {
+      const held = this.tracker.get(id);
+      if (!held) return this.track(id, kind, label, pin);
+      const row = this.adopted.get(id);
+      const source = this.pins.get(id);
+      if (row && row.order > before && !row.claimed && held.kind === kind &&
+          source?.uid === pin.uid && source.runtimeId === pin.runtimeId &&
+          answer.process.uid === pin.uid && answer.process.runtimeId === pin.runtimeId &&
+          generation === this.transport.credentialGeneration?.() && (answer.generation === undefined || answer.generation === generation)) {
+        row.claimed = true;
+        return held;
+      }
+    }
     const why = id === undefined ? "the agent took it but its reply named no item id" : `the agent took it but its reply named ${id}, which an earlier item already has`;
     this.unconfirmed(kind, label, why);
     throw new Error(`the ${kind} cannot be followed: ${why}`);
