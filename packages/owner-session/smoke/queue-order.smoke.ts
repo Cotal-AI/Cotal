@@ -86,8 +86,11 @@ const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(
   seat.move = () => new Promise((resolve) => { answer = resolve; });
   const pending = session.queueMove(last, { to: "front" }).catch(() => {});
   await settle();
+  assert.equal(session.state().readBackFresh, true);
   seat.replaceCredential();
+  assert.equal(session.state().readBackFresh, undefined);
   await settle();
+  assert.equal(session.state().readBackFresh, true);
   assert.equal(session.state().queue.attempt?.status, "unknown");
   answer({ id: last, runtime, seq: seat.seq, order: seat.answerOrder });
   await pending;
