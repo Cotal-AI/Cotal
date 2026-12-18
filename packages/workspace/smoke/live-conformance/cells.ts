@@ -5,7 +5,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { STEER_STATE_DETAIL, steerState } from "@cotal-ai/owner-session";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
@@ -204,8 +204,9 @@ export interface RunCtx {
   readonly codexVersion?: string;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
-  /** The first turn's token and reply text, for history replay (cell 9). */
-  first?: { token: string; at: number };
+  /** Receipts from cells 2 and 3 for the second owner's read in cell 13. */
+  commandId?: string;
+  first?: { id: string; token: string; at: number };
   /** The turn cell 6 queued behind a running one, which cell 7 expects to run after the interrupt. */
   queued?: { id: string; token: string };
   /** Spawn another seat of this harness with extra launch fields, for cells 10 and 11. */
@@ -251,6 +252,7 @@ export const CELLS: [number, string, Cell][] = [
     const t = token("CMD");
     const sent = await call<{ id: string }>(p, "command", { target: pick.target, name: pick.name, ...(pick.args ? { args: pick.args(t) } : {}) });
     if (!sent.ok) return cell(2, "commands", "fail", `command ${pick.name} refused: ${sent.code}: ${sent.error}`);
+    ctx.commandId = sent.data.id;
     const settled = await until(() => (pick.expectToken ? anyRunHas(p, at, t) : runStarts(p, at).length > 0 || undefined), pick.expectToken ? ctx.turnMs : 5_000);
     // A command the harness answers without a turn (Jcode's rename) settles in command-state only.
     let kind = "unread";
@@ -267,7 +269,7 @@ export const CELLS: [number, string, Cell][] = [
     const text = p.harness.prompt(`Reply with exactly this token and nothing else: ${t}`, `ECHO:${t}`);
     const r = await turnFor(p, text, t, ctx.turnMs);
     if (!r.sent.ok) return r.sent.code === "unimplemented" ? notServed(3, "turn", `${r.sent.code}: ${r.sent.error}`) : cell(3, "turn", "fail", `turn refused: ${r.sent.code}: ${r.sent.error}`);
-    ctx.first = { token: t, at: r.at };
+    ctx.first = { id: r.sent.data.id, token: t, at: r.at };
     const saw = p.providerSaw?.(0).some((s) => s.includes(t));
     if (!r.replied) return cell(3, "turn", "fail", `no reply with the token in ${ctx.turnMs} ms${saw === false ? "; the provider never saw it" : ""}`);
     await until(() => idle(p), 30_000);
@@ -438,18 +440,29 @@ export const CELLS: [number, string, Cell][] = [
     return cell(12, "payloads", payload && paired ? "pass" : "fail", payload ? `payload frame ${types} names the file; paired tool marker: ${paired}` : `no payload frame names ${file}; tool ran: ${ctx.fileExists(file)}`);
   }],
 
-  [13, "sent: the turn and a command read back from a second connection", async (p, ctx) => {
-    const s = await call<SentOutput>(p, "sent");
-    if (!s.ok) return s.code === "unimplemented" ? notServed(13, "sent", `${s.code}: ${s.error}`) : cell(13, "sent", "fail", `${s.code}: ${s.error}`);
-    const items = s.data.items;
-    const wholes = items.length + s.data.dropped === s.data.accepted;
-    const turn = items.find((i): i is Extract<SentItem, { kind: "turn" }> => i.kind === "turn" && (i.preview ?? "").includes(ctx.first?.token ?? "\u0000"));
-    const command = items.find((i) => i.kind === "command");
-    if (!turn) return cell(13, "sent", "fail", `${items.length} items; the first turn is not among them`);
-    const detail = await call<{ state: { kind: string }; text?: string }>(p, "sent-item", { id: turn.id });
-    const placed = turn.run ? `placed at run ${turn.run.runId}` : "unplaced";
-    const ok = wholes && detail.ok && (detail.data.text ?? "").includes(ctx.first!.token) && turn.status === "started";
-    return cell(13, "sent", ok ? "pass" : "fail", `${items.length} items (whole: ${wholes}); turn ${turn.status}, ${placed}; ${command ? `command ${command.name} ${command.status}${"output" in command && command.output ? " with output" : ", no output"}` : "no command item"}`);
+  [13, "sent: a second owner connection reads back the turn and any submitted command", async (p, ctx) => {
+    const { first, commandId } = ctx;
+    if (!first) return cell(13, "sent", "fail", "no turn receipt from cell 3");
+    const runtime = p.mesh.presence(p.seat)?.runtime?.id;
+    if (!runtime) return cell(13, "sent", "fail", "the original seat has no runtime");
+    const mesh = await ctx.connectOwner();
+    if (mesh === p.mesh) return cell(13, "sent", "fail", "reused the original owner connection");
+    try {
+      if (!await until(() => mesh.presence(p.seat)?.runtime?.id === runtime, 10_000))
+        return cell(13, "sent", "fail", "no second owner connection to the original runtime");
+      const other = { ...p, mesh };
+      const s = await call<SentOutput>(other, "sent");
+      if (!s.ok) return s.code === "unimplemented" ? notServed(13, "sent", `${s.code}: ${s.error}`) : cell(13, "sent", "fail", `${s.code}: ${s.error}`);
+      const { items, dropped, accepted } = s.data;
+      const turn = items.find((i) => i.id === first.id);
+      const command = items.find((i) => i.id === commandId);
+      if (turn?.kind !== "turn" || !turn.preview?.includes(first.token)) return cell(13, "sent", "fail", "the first turn does not match its receipt");
+      if (commandId !== undefined && command?.kind !== "command") return cell(13, "sent", "fail", "the command receipt is missing");
+      const detail = await call<SentItemOutput>(other, "sent-item", { id: first.id });
+      const ok = s.data.runtime.id === runtime && items.length + dropped === accepted && turn.status === "started" &&
+        detail.ok && detail.data.runtime.id === runtime && detail.data.id === first.id && detail.data.state.kind === "started" && detail.data.text?.includes(first.token);
+      return cell(13, "sent", ok ? "pass" : "fail", `${items.length} items; turn ${turn.status}, detail ${detail.ok ? detail.data.state.kind : detail.code}; ${command?.kind === "command" ? `command ${command.name} ${command.status}` : "no command submitted"}`);
+    } finally { await mesh.close(); }
   }],
 
   [14, "steer joins the running turn; stale and idle steers are refused", async (p, ctx) => {
