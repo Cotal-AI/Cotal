@@ -993,8 +993,11 @@ describe('reader and helper', () => {
         expect(record.prompts).toHaveLength(1)
         const streamed = ask({ op: 'stream' })
         await clock.settle()
-        await $.classic.MessageDisplay({ turn_id: 't', prompt_id: 'p', message_id: 'm', index: 0, final: true, delta: 'reply' })
-        expect(await streamed).toEqual({ id: 'r2', op: 'deltas', deltas: [{ key: 'stream:p:1', text: 'reply' }] })
+        await $.classic.MessageDisplay({ session_id: 'other-session', transcript_path: '/work/other-session.jsonl', turn_id: 't', prompt_id: 'p', message_id: 'm', index: 0, final: true, delta: 'foreign' })
+        await clock.settle()
+        expect(record.helper).toHaveLength(1)
+        await $.classic.MessageDisplay({ session_id: 'sdk-session', transcript_path: '/work/sdk-session.jsonl', turn_id: 't', prompt_id: 'p', message_id: 'm', index: 0, final: true, delta: 'reply' })
+        expect(await streamed).toEqual({ id: 'r2', op: 'deltas', deltas: [{ session: 'sdk-session', transcript: '/work/sdk-session.jsonl', key: 'stream:p:1', text: 'reply' }] })
         expect(record.helper[1]).toEqual([node, record.reader[0]![1], 'answer', ROUTE])
       }
     })
