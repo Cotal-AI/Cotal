@@ -8299,6 +8299,20 @@ follows it with `command-state` as it follows any command.
 While the agent waits for its harness to run commands, the first command reads `queued`. An agent
 that never serves its endpoint never runs it, and `command-state` then gets no answer.
 
+**Installed application versions.** Manager revision 66 adds the untargeted ephemeral command
+`agent-apps` with capability `manager.agent-apps`. Only an explicit `agent-apps` scope on a
+`manager-caller` view may mint the command for its one instance. Standing credentials, `spawn`,
+`run` and `admin` do not confer it. The Manager MUST check its registered owner against the
+broker-authenticated caller and require the instance route. Its computer service MUST verify its
+own ownership and that the requesting Manager is still the serving process for that space and
+instance before probing applications. A missing service or failed check MUST NOT yield an empty list.
+
+The closed request is `{ op: "list" }`. The reply is `{ apps: [...] }`. Each row contains `name`
+and `state`. Only `installed` carries a `version`, read from the selected application on this
+request. `missing` means the executable was not found. `unreported` means the version could not
+be established. The service MUST NOT run sign-in checks, inspect chats or install software for
+this read. No executable, argument, path or account detail travels in the request or reply.
+
 **Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
 and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
 contract (§13.6). A connector lists saved stores only when it implements `Connector.sessions`.

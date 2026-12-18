@@ -3,6 +3,7 @@ import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
 import { runMachineManager, type ApplicationPathRead } from "@cotal-ai/manager";
 import { bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
+import { agentAppVersionsViaDaemon } from "./client.js";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { ApplicationPathProbeError, discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
@@ -51,19 +52,23 @@ const command: Command = {
     const provider = resolveAuthProvider();
     const authority = provider.managerServiceAuthority;
     if (!authority) throw new CommandFailure("refused", "UNSUPPORTED", "the auth provider does not support hosted Manager authority");
+    const paths = args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home);
     const unit = typeof supervised === "string" && typeof args.values.space === "string" ? await serveManagerUnit(home, args.values.space,
-      args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home), expected, supervised, undefined, supervisorPins(args.values)) : undefined;
+      paths, expected, supervised, undefined, supervisorPins(args.values)) : undefined;
     const channel = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
     const space = args.values.space;
-    const control = { ...channel, beforeIdentityCreate: () => {
-      if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
-      channel.send({ kind: "manager-refusal", reason: STALE_MANAGER_CLEANUP, terminal: true, code: "manager-cleanup-repair-required" });
-      throw new Error(STALE_MANAGER_CLEANUP);
-    }, localWithdrawal: () => {
-      const target = unit?.withdrawalTarget();
-      const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
-      return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
-    } };
+    const control = { ...channel,
+      readAgentApps: (space: string, instance: string) => agentAppVersionsViaDaemon(paths, space, instance),
+      beforeIdentityCreate: () => {
+        if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
+        channel.send({ kind: "manager-refusal", reason: STALE_MANAGER_CLEANUP, terminal: true, code: "manager-cleanup-repair-required" });
+        throw new Error(STALE_MANAGER_CLEANUP);
+      }, localWithdrawal: () => {
+        const target = unit?.withdrawalTarget();
+        const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
+        return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
+      },
+    };
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });

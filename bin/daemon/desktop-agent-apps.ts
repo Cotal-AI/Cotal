@@ -11,7 +11,7 @@ import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type Ex
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
 import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
-import { statusReading } from "./agent-app-status.js";
+import { installedVersion, statusReading } from "./agent-app-status.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
@@ -222,6 +222,23 @@ function pendingCodexReplacement(folder: string) {
   if (!root) return;
   const identity = codexReplacementIdentity(folder, root);
   if (identity) return { folder, identity };
+}
+
+/** Read only the official harness executables. Never run a sign-in, setup or chat probe here. */
+export async function agentAppVersions(checkTarget: () => void): Promise<import("./protocol.js").AgentAppVersions> {
+  const path = await accountPath();
+  checkTarget();
+  const apps = declaredApps().filter(app => Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg);
+  if (new Set(apps.map(app => app.name)).size !== apps.length) throw new Error("Ambiguous application inventory");
+  return { apps: await Promise.all(apps.map(async app => {
+    const { name } = app;
+    // Hermes is provisioned at launch. Its required binary is uv, whose version says nothing about Hermes.
+    if (name === "hermes" || app.requires[0] !== name) return { name, state: "unreported" as const };
+    const executable = resolveOnPath(desktopAppBinary(app, name), { ...process.env, PATH: path });
+    if (!executable) return { name, state: "missing" as const };
+    const version = await installedVersion(name, executable, path);
+    return version ? { name, state: "installed" as const, version } : { name, state: "unreported" as const };
+  })) };
 }
 
 /** Every agent application and where it stands on this account. */

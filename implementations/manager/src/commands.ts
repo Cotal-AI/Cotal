@@ -382,6 +382,7 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl): vo
 }
 
 export interface MachineManagerControl {
+  readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
   readonly localWithdrawal?: () => boolean;
@@ -815,6 +816,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
       ...(readApplicationPath ? { readApplicationPath } : {}),
+      ...(control?.readAgentApps ? { readAgentApps: control.readAgentApps } : {}),
       ...(control ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],

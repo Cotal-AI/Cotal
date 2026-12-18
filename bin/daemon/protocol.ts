@@ -22,7 +22,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -34,6 +34,7 @@ export const CONNECTOR_SETUP_REFUSAL = "hosted connector reconciliation failed";
 
 /** The fields each op takes besides `v`, `id` and `op`. Required ones must be present. */
 const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readonly optional: readonly string[] }> = {
+  "agent-app-versions": { required: ["space", "instanceId", "pid"], optional: [] },
   "agent-apps": { required: ["appVersion"], optional: ["refresh"] },
   "agent-app-install": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: [] },
@@ -73,7 +74,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 
 /** Whether each op may ask to acknowledge its final result. Every op is named, so a new op is a choice its writer makes. */
 const TAKES_ACK: Record<DaemonOp, boolean> = {
-  "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
+  "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
   "daemon-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
@@ -102,6 +103,7 @@ export type AgentRowRequest = { readonly space: string; readonly lifecycleUid: s
 export const isAgentLifecycleUid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
 
 export type DaemonRequest =
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "agent-app-versions"; readonly space: string; readonly instanceId: string; readonly pid: number }
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly appVersion: string } & AgentAppRequest)
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true }
@@ -340,8 +342,12 @@ export interface DaemonSpaces {
 type Envelope = { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string | null };
 /** The reply to `service-hold-admission`: the status snapshot plus the hold's token, which only the holder ever receives. */
 export type ServiceHoldResult = DaemonStatus & { readonly holdToken: string };
+export type AgentAppVersions = { apps: Array<{ name: string } & (
+  | { state: "installed"; version: string }
+  | { state: "missing" | "unreported" }
+)> };
 export type DaemonResponse =
-  | (Envelope & { readonly ok: true; readonly result: AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
+  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | { readonly argv: readonly string[] } })
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown> } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
@@ -406,6 +412,12 @@ function ackFieldRefusal(obj: Record<string, unknown>, op: DaemonOp): string | u
 function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): ParsedRequest {
   const v = DAEMON_PROTOCOL_VERSION;
   const appVersion = typeof obj.appVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(obj.appVersion) ? obj.appVersion : undefined;
+  if (op === "agent-app-versions") {
+    const { space, instanceId, pid } = obj;
+    if (!isDaemonSpaceName(space) || typeof instanceId !== "string" || !ID_PATTERN.test(instanceId) || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0)
+      return bad(id, "invalid hosted Manager identity");
+    return { ok: true, request: { v, id, op, space, instanceId, pid } };
+  }
   if (op === "agent-apps") {
     if (!appVersion) return bad(id, "invalid desktop version");
     if (obj.refresh !== undefined && typeof obj.refresh !== "boolean") return bad(id, "refresh must be a boolean");

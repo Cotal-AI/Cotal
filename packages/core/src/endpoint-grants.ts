@@ -251,6 +251,8 @@ export const CHAT_SESSION_COMMANDS = Object.freeze(["chat-session-open", "chat-s
 /** The actor capability that grants one pinned Manager's machine-vitals read. */
 export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
+/** Dedicated scope and command for a single computer's application inventory. */
+export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
 export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */

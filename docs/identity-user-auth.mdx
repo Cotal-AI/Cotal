@@ -39,6 +39,14 @@ channels; scope `spawn,run,tags,role:default`, so it may spawn, start workflow r
 three left off and no `--full` is refused.
 No ledger row, no access; there is no allow-by-default.
 
+With the separate `agent-apps` scope, the computer's owner can ask its hosted Manager for
+[installed application versions](mesh-commands.mdx#manager-agent-apps). Choose the Manager
+instance and send `{ "op": "list" }`. The service checks its own installation and reads each
+version again. A missing executable reads `missing`. A version it cannot verify reads `unreported`.
+Hermes uses `uv` to prepare its environment at launch, so the service leaves the Hermes version
+unreported. The read does not sign in, open chats or install anything. `--full` alone does not
+include this scope.
+
 `cotal login` also records a handle from what the IdP gives: its preferred user name, else the part
 of its email before the `@`, else its name, the first that is a valid chat name. A
 [chat session](cli-messaging-reference.mdx#chat) appears under it unless you choose another name. The email
