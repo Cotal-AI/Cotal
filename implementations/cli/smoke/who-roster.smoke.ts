@@ -575,9 +575,9 @@ try {
   const chatOnly = await mintCreds(auth, newIdentity(), "agent", { lifecycleUid: mintLifecycleUid(),
     allowSubscribe: [">"], allowPublish: [">"], pluginChannelsEnabled: true });
   writeFileSync(pluginFile, chatOnly, { mode: 0o600 });
-  const chatPlain = await run(["whoami", "--creds", pluginFile, "--plain"]);
-  check("plain whoami limits a wildcard read to chat", chatPlain.status === 0 && /^\s*read:\s+all chat\s*$/m.test(chatPlain.stdout));
-  check("plain whoami limits a wildcard post to chat", chatPlain.status === 0 && /^\s*post:\s+all chat\s*$/m.test(chatPlain.stdout));
+  const wildcardPlain = await run(["whoami", "--creds", pluginFile, "--plain"]);
+  check("plain whoami limits a wildcard read to chat", wildcardPlain.status === 0 && /^\s*read:\s+all chat\s*$/m.test(wildcardPlain.stdout));
+  check("plain whoami limits a wildcard post to chat", wildcardPlain.status === 0 && /^\s*post:\s+all chat\s*$/m.test(wildcardPlain.stdout));
   const chatJson = await run(["whoami", "--creds", pluginFile, "--json"]);
   check("JSON keeps the chat wildcard read value", chatJson.status === 0 && chatJson.envelope?.result?.read === "all");
   check("JSON keeps the chat wildcard post value", chatJson.status === 0 && chatJson.envelope?.result?.post === "all");
