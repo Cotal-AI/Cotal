@@ -98,7 +98,6 @@ function contentParts(content: unknown): { texts: string[]; images: string[] } {
     const url = (part.image_url as Json | string | undefined);
     const imageUrl = typeof url === "string" ? url : typeof (url as Json | undefined)?.url === "string" ? ((url as Json).url as string) : undefined;
     if (imageUrl) images.push(imageUrl);
-    if (part.type === "input_image" && typeof part.image_url === "string") images.push(part.image_url);
     const src = part.source as Json | undefined;
     if (part.type === "image" && typeof src?.data === "string") images.push(`data:${src.media_type};base64,${src.data}`);
   }
@@ -127,7 +126,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const parts = contentParts(content);
     texts.push(...parts.texts);
     images.push(...parts.images);
-    if ((msg.role === "user" || t === "agent_message") && parts.texts.length && !carriesResult) {
+    if ((msg.role === "user" || t === "agent_message") && (parts.texts.length || parts.images.length) && !carriesResult) {
       users.push(parts.texts.join("\n"));
       lastImageUrls = parts.images;
       toolResult = false;
