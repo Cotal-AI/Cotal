@@ -327,6 +327,24 @@ function spawnCells(r: Rig): Cell[] {
         ["no handoff is consumed by a refusal: the handoff reads consumed only when the row exists", () => must(row !== undefined || !consumed, "the handoff was consumed and no row was written")],
       ]);
     } },
+    { id: "E2-spawn-tags", label: "through stock's enrollManagedAgent: a broken-edge attested agent that is issued no tags cannot hand tags to a new child; the enrollment is refused, no row is written, and its own row is byte for byte", run: async () => {
+      const f = await doorChild(r);
+      f.breakLink();
+      precondition(!await f.chainHolds(), "the fixture did not break the recorded edge");
+      precondition(f.row.scope.includes(TAGS_CAPABILITY), "the broken-edge agent's stored row does not hold tags, so there is nothing to withhold");
+      const own = await ask(f, false);
+      precondition(issuedWithoutTags(own), `the broken-edge agent itself was not issued its scope without tags: ${scopeOf(own)}`);
+      const before = r.rowBytes(f.row.actor);
+      const s = await r.start(f.row, { target: { capabilities: ["run", "tags"], role: undefined } });
+      const enrolled = await attempt(() => r.enroll(s.request));
+      const row = findManagedActor(r.dir, r.owner, s.actor), consumed = await childHandoffWasConsumed(r.handoffs, r.space, s.subject);
+      await inner("E2-spawn-tags", 4, [
+        ["the enrollment asking for tags is refused", () => must(!enrolled.ok, `enrolled a child holding [${row?.scope.join(", ") ?? ""}]`)],
+        ["no row is written for the refused child", () => must(row === undefined, `a row was written with scope [${row?.scope.join(", ") ?? ""}]`)],
+        ["the broken-edge agent's own row is byte for byte", () => must(r.rowBytes(f.row.actor) === before, "its row changed")],
+        ["no handoff is consumed by the refusal", () => must(!consumed, "the handoff was consumed and no row was written")],
+      ]);
+    } },
   ];
 }
 

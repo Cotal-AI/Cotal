@@ -496,6 +496,12 @@ export function assertWithinSpawnerGrant(
       throw new SpawnerGrantRefusal(
         `agent "${childKey}" cannot be delegated by spawner "${parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
       );
+    // A spawner whose recorded parent link no longer verifies is issued its scope without `tags`, so it cannot hand `tags` to a new child either.
+    if (boundary === "spawn" && !deep && !admin && child.scope.includes(TAGS_CAPABILITY) && parent.scope.includes(TAGS_CAPABILITY) &&
+        !edgeVerifies((owner, actor) => findActorUnified(dir, owner, actor), dir, parent, pluginChannelsEnabled))
+      throw new SpawnerGrantRefusal(
+        `agent "${leaf}" would exceed its spawner's grant - spawner "${parentKey}" no longer holds "${TAGS_CAPABILITY}" because its recorded parent link no longer verifies; spawn the agent without "${TAGS_CAPABILITY}"`,
+      );
     const { overScope, overSub, overPub, needRole } = overreachOf(parent, child, pluginChannelsEnabled);
     if (overScope.length || overSub.length || overPub.length || needRole) {
       const wrongs = describeOverreach({ overScope, overSub, overPub, needRole }, parent, child.role);
@@ -1018,10 +1024,16 @@ interface AuthorizedAgentExchange {
 /** Whether the recorded parent edge of a row verifies against the parent's original grant occurrence. A row with no edge has nothing to verify. Only a refusal of the
  *  edge itself answers false; a record that cannot be read throws, so it is never taken for a broken edge. A later grant to the same parent does not repair the edge. */
 function recordedEdgeHolds(dir: string, row: ActorRow, pluginChannelsEnabled: boolean): boolean {
+  if (row.originalDelegation === undefined) return true;
+  return withManagedGrantTransaction(dir, tx => edgeVerifies(tx.read, dir, row, pluginChannelsEnabled));
+}
+
+/** `recordedEdgeHolds` over a reader the caller supplies, for a check that may already run inside a managed grant transaction. */
+function edgeVerifies(read: Parameters<typeof assertManagedParentContinuity>[0], dir: string, row: ActorRow, pluginChannelsEnabled: boolean): boolean {
   const edge = row.originalDelegation;
   if (edge === undefined) return true;
   try {
-    withManagedGrantTransaction(dir, tx => { assertManagedParentContinuity(tx.read, edge.space, edge, pluginChannelsEnabled, assertWithinRunDelegation, dir); });
+    assertManagedParentContinuity(read, edge.space, edge, pluginChannelsEnabled, assertWithinRunDelegation, dir);
     return true;
   } catch (error) {
     if (error instanceof SpawnerGrantRefusal || (error instanceof EpEnvelopeError && error.code === "permission-denied")) return false;
