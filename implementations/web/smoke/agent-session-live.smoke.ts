@@ -32,6 +32,7 @@ import { httpApi } from "../client/src/api/http.js";
 import { startDashboard } from "../client/src/state/boot.js";
 import { createStore } from "../client/src/state/store.js";
 import { initialState } from "../client/src/state/types.js";
+import { gate } from "./controller-harness.js";
 import { MAX_HISTORY_LIMIT } from "../src/web.js";
 
 let cells = 0, failed = 0;
@@ -193,12 +194,21 @@ try {
     for (const feed of feeds) feed.close();
 
     // Run the shipped boot and history merge with an EventSource that supplies the test cookie.
-    const pages = [0, 1].map(() => {
-      let attempts = 0;
+    const releaseReads = gate<void>();
+    let delayReads = false;
+    const pages = ["activity", "history"].map(readName => {
+      let attempts = 0, held = false;
       const state = createStore(structuredClone(initialState));
       const dash = startDashboard({
         store: state,
-        api: httpApi((path, init) => fetch(`${shared.base}${path}`, { ...init, headers: { cookie: shared.cookie } })),
+        api: httpApi(async (path, init) => {
+          const response = await fetch(`${shared.base}${path}`, { ...init, headers: { cookie: shared.cookie } });
+          if (delayReads && !held && String(path).includes(`/${readName}?`)) {
+            held = true;
+            await releaseReads.promise;
+          }
+          return response;
+        }),
         openFeed: h => browserFeed(h, path => new EventSource(`${shared.base}${path}`, {
           fetch: (url, init) => {
             attempts++;
@@ -207,7 +217,7 @@ try {
         }) as unknown as FeedSource),
       });
       feedsOpen.push({ close: dash.stop });
-      return { ...dash, state, retried: () => attempts > 1 };
+      return { ...dash, state, retried: () => attempts > 1, held: () => held };
     });
     const both = (check: (s: typeof initialState) => boolean) => pages.every(p => check(p.state.get()));
     ok("both dashboards are live and have the retained control", await until(() => both(s =>
@@ -232,6 +242,29 @@ try {
     ok("Activity and the open channel each show the outage post and both controls once", await until(() => both(s =>
       [control, missed, next].every(({ id }) => s.activity.filter(e => e.msg.id === id).length === 1 &&
         s.open?.messages.filter(e => e.msg.id === id).length === 1) && visible(JSON.stringify(s.activity)))));
+    // A second interruption, this time on the same routing epoch. Delay real responses from
+    // before the cut: Activity on one page and the open channel on the other.
+    delayReads = true;
+    const oldReads = Promise.all([pages[0]!.controller.refresh(), pages[1]!.controller.open(chatChannel)]);
+    ok("both pre-cut responses are in flight", await until(() => pages.every(p => p.held())));
+    offline = true;
+    for (const socket of sockets) socket.destroy();
+    const overlap = await source.multicast("post behind pending reads", { channel: chatChannel });
+    ok("both pages see the second interruption", await until(() => both(s => s.connection === "reconnecting")));
+    offline = false;
+    ok("the feed reopens while the pre-cut responses are still held", await until(() => both(s => s.connection === "connected"), 25_000));
+    const fence = await source.multicast("live after second reconnect", { channel: chatChannel });
+    ok("both reopened feeds deliver the live marker", await until(() => both(s => s.activity.some(e => e.msg.id === fence.id && "senderId" in e && e.senderId))));
+    ok("the page with pending channel history has completed its Activity catch-up", await until(() =>
+      pages[1]!.state.get().activity.some(e => e.msg.id === overlap.id)));
+    releaseReads.resolve();
+    await oldReads;
+    ok("older reads cannot absorb the reconnect catch-up", await until(() => both(s =>
+      [overlap, fence].every(({ id }) => s.activity.filter(e => e.msg.id === id).length === 1 &&
+        s.open?.messages.filter(e => e.msg.id === id).length === 1))), pages.map(p => ({
+          activity: p.state.get().activity.filter(e => e.msg.id === overlap.id).length,
+          channel: p.state.get().open?.messages.filter(e => e.msg.id === overlap.id).length,
+        })));
     for (const page of pages) page.stop();
     await killAndAwaitExit(webs.pop()!);
   } finally {
