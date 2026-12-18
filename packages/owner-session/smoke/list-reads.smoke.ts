@@ -210,7 +210,11 @@ for (const command of ["prompt", "prompt-answer", "prompts"] as const) {
   await settle();
   check("the first matching list is fresh", s.state().readBackFresh === true);
   const changes: boolean[] = [];
-  s.subscribe((state) => changes.push(state.readBackFresh === true));
+  // Reconnect also notifies about other lists. Count only changes in freshness.
+  s.subscribe((state) => {
+    const fresh = state.readBackFresh === true;
+    if (changes.at(-1) !== fresh) changes.push(fresh);
+  });
   const first = gated(() => lists.sent("rt1", 1));
   const second = gated(() => lists.sent("rt1", 1));
   seat.answers.set("sent", first.answer);
