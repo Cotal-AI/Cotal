@@ -19,6 +19,8 @@ let last = -Infinity;
 
 // The seat asks once per reader it accepts; its latest ask names where the text goes.
 export function streamTo(request, node) {
+  // Unsent lines belong to the previous reader. The saved reply still carries them.
+  pending = [];
   target = { route: request.route, id: request.id, node };
 }
 
@@ -80,8 +82,9 @@ async function send($) {
 
 export function register(on) {
   on('classic.MessageDisplay', async ($, e, next) => {
+    const reader = target;
     const shown = await next(e);
-    collect($, e);
+    if (reader === target) collect($, e);
     return shown;
   });
 }
