@@ -890,7 +890,23 @@ output, up to 65,536 characters; a command that starts a turn or opens a panel h
 Claude Code draws `/context` as a panel, so with no arguments its output is the session's context and
 cost totals, such as `Context: 24000 of 200000 tokens`. One that Claude has not started
 within 30 s, such as one a panel or dialog at the seat holds, reads `unknown`, and it may still run
-once the panel closes. After the person at the seat stops a turn with Escape or Stop, Claude refuses
+once the panel closes.
+
+`/compact` reads `started` once Claude Code said how its compaction ended, and its output is one
+line the connector writes:
+
+- `Compacted the conversation.`
+- `Claude Code skipped the compaction. The conversation is unchanged.`
+- `The compaction failed in Claude Code.`
+
+The summary, the instructions, the skip reason, the error text, the token counts and anything
+`/compact` itself printed are not in it. The plugin's `session.compact` hook reports the compaction
+the command started in the main conversation. When Claude Code begins none within 10 s of the
+command's return, or the one it began has not ended 240 s after that return, the command reads
+`started` with no output, as a command whose result is not known. A `/compact` with no answer within
+300 s reads `unknown`. While one `/compact` waits, a second one runs and reads `started` with no
+output. A `/compact` typed at the seat in the moment a remote one starts reads the same to the
+plugin, so the line then describes whichever compaction Claude Code ran first. After the person at the seat stops a turn with Escape or Stop, Claude refuses
 commands from a mod until that person sends input, so a command then ends `refused` with
 `failed-precondition` and `waiting for local input`. A command Claude dropped from its queue at such a
 stop ends the same way with `dropped by a local Stop`. An organization's mod cannot run a command a

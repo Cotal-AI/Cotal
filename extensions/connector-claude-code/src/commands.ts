@@ -16,8 +16,10 @@ import { promptWithImages } from "./turn-images.js";
 import { usageOutput } from "./usage-output.js";
 
 /** How long Claude Code has to start a command or take a prompt, and the mod to stop a turn. A panel
- *  or dialog open at the seat holds a command's start until someone there closes it. */
-const BOUNDS = { runMs: 30_000, interruptMs: 10_000 };
+ *  or dialog open at the seat holds a command's start until someone there closes it. `/compact` has
+ *  longer: the mod answers it once Claude Code said how the compaction ended, and waits up to 240 s
+ *  after the command returned for that. */
+const BOUNDS = { runMs: 30_000, interruptMs: 10_000, compactMs: 300_000 };
 
 /** How long a started command's turn has to show in presence before the next command goes. The
  *  turn's prompt hook relays from a process of its own, after the mod's answer. */
@@ -109,8 +111,11 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       return commands.map((c) => ({ name: c.name, target: "command", description: c.description, inputHint: c.argumentHint }));
     },
     async dispatch({ name, args }) {
-      const late = `Claude Code did not start /${name} within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
-      const answer = expect(await within(served().request({ op: "run", command: name, args }), bounds.runMs, late), "run");
+      const compact = name === "compact";
+      const late = compact
+        ? `Claude Code did not say how /compact ended within ${bounds.compactMs / 1000} s. A panel or dialog open at the seat holds a command until someone there closes it, and a long compaction may still run`
+        : `Claude Code did not start /${name} within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
+      const answer = expect(await within(served().request({ op: "run", command: name, args }), compact ? bounds.compactMs : bounds.runMs, late), "run");
       if (answer.outcome === "started") {
         if (answer.output !== undefined) return { output: answer.output };
         // Claude Code draws /context as a panel and hands a mod no text for it. The command ran, so a

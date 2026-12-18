@@ -73,6 +73,18 @@ const MAX_OUTPUT = 65536;
 // How long an interrupt waits for the aborted turn to complete.
 const COMPLETE_MS = 2000;
 
+// How long a remote /compact waits, from the command's return, for Claude Code to begin its
+// compaction and for a compaction that began to end.
+const COMPACT_BEGIN_MS = 10_000;
+const COMPACT_END_MS = 240_000;
+// What a remote /compact answers once Claude Code said how its compaction ended. The mod writes these
+// lines itself: the summary, the instructions, the skip reason, the error and the sizes are never read.
+const COMPACTIONS = {
+  completed: 'Compacted the conversation.',
+  skipped: 'Claude Code skipped the compaction. The conversation is unchanged.',
+  failed: 'The compaction failed in Claude Code.',
+};
+
 const described = new Map();
 let turnId;
 // How many main turns have started in this session, so a reader can tell that one ran between two
@@ -103,6 +115,11 @@ const SETTLES_MAX = 256;
 let handing = false;
 // The main turn whose end went to the hooks beneath with no words waiting. It takes no more.
 let ending;
+// The remote /compact waiting to hear how its compaction ended: `{ began, report }`. Claude Code
+// hands a mod no result for a command, so the `session.compact` hook below reports the first
+// compaction of the main conversation the person's /compact starts while one waits. One typed at the
+// seat in that moment reads the same to a mod.
+let compaction;
 
 // What the model reads above the owner's words.
 export const STEER_NOTE = 'Cotal: your owner sent this from their Session while you work on this turn.';
@@ -167,15 +184,47 @@ async function run($, { command: name, args }) {
   if (!commands.some((entry) => entry.name === name)) return { op: 'run', outcome: 'not-found', reason: `no command named /${name} in this session` };
   const reason = refusal(commands, name);
   if (reason) return { op: 'run', outcome: 'refused', reason };
+  // One /compact waits at a time. A second one runs and answers with no word on how it ended.
+  const watch = name === 'compact' && compaction === undefined ? watchCompaction() : undefined;
   let ran;
   try {
     ran = await $.command.run({ command: name, args });
   } catch (error) {
+    if (compaction === watch) compaction = undefined;
     return rejected('run', messageOf(error));
+  }
+  if (name === 'compact') {
+    // What /compact itself printed is not relayed: a mod cannot tell it from the summary.
+    const ended = watch && await compacted($, watch);
+    return { op: 'run', outcome: 'started', ...(ended ? { output: COMPACTIONS[ended] } : {}) };
   }
   // A command that opens a panel or starts a turn prints nothing, and its answer carries no output.
   const printed = typeof ran?.text === 'string' && ran.text !== '' ? clip(ran.text, MAX_OUTPUT) : undefined;
   return { op: 'run', outcome: 'started', ...(printed !== undefined ? { output: printed } : {}) };
+}
+
+function watchCompaction() {
+  const watch = { began: false };
+  watch.ended = new Promise((resolve) => { watch.report = resolve; });
+  compaction = watch;
+  return watch;
+}
+
+// How the watched compaction ended: 'completed', 'skipped' or 'failed'. Undefined when Claude Code
+// began none within COMPACT_BEGIN_MS of the command's return, or the one it began has not ended
+// COMPACT_END_MS after that return.
+function compacted($, watch) {
+  return new Promise((resolve) => {
+    const give = (ended) => {
+      begin.cancel();
+      end.cancel();
+      if (compaction === watch) compaction = undefined;
+      resolve(ended);
+    };
+    const begin = $.clock.after(COMPACT_BEGIN_MS, () => { if (!watch.began) give(undefined); });
+    const end = $.clock.after(COMPACT_END_MS, () => give(undefined));
+    void watch.ended.then(give);
+  });
 }
 
 const isPrompt = (message) => message.role === 'user' && message.text && !message.toolResults?.length;
@@ -579,6 +628,23 @@ export function register(on) {
     if (steers.length > 0 && (await handOver($)) > 0) return { block: STEER_AT_END };
     ending = turnId;
     return next(e);
+  });
+  // The person's /compact on the main conversation, for the remote run that waits on it. Every
+  // other compaction passes through untouched, and so does this one's result. The matcher sets this
+  // hook apart from stream.js's, which the same module registers.
+  on('session.compact', { trigger: 'manual' }, async ($, e, next) => {
+    const watch = compaction;
+    if (e.agentId !== undefined || !watch || watch.began) return next(e);
+    watch.began = true;
+    let result;
+    try {
+      result = await next(e);
+    } catch (error) {
+      watch.report('failed');
+      throw error;
+    }
+    watch.report(result?.skip !== undefined ? 'skipped' : 'completed');
+    return result;
   });
   on('turn.complete', { turnId: /./ }, async ($, e, next) => {
     const completed = await next(e);
