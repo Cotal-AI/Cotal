@@ -416,6 +416,11 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   `credentialGeneration()` and `watchCredential()`, and includes the dispatch generation on answers
   and refusals. The session drops the old order and refreshes under the new credential. A pending
   move becomes `unknown` and its later answer is ignored.
+- `state().readBackFresh === true` means the kept rows in `readBack` match the current process,
+  credential generation and advertised `sent` counter. A reconnect or credential change clears
+  the flag until the session reads the list again, even if the rows stay the same. A missing
+  `readBackStale` warning alone does not establish freshness. Check `kept` on each row and match
+  a steer by its key, run and original process. A lost reply never authorizes a retry.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process

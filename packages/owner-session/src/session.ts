@@ -81,6 +81,9 @@ export interface SessionState {
   /** What the seat's read-back store keeps (SPEC 13.22), read from `sent` whenever presence shows
    *  it changed, with rows the store has evicted marked so. Empty while the seat serves no `sent`. */
   readonly readBack: readonly SentRow[];
+  /** The kept rows match the current process, credential generation and advertised sent counter.
+   *  Absent until a valid read catches up, including after a reconnect. */
+  readonly readBackFresh?: true;
   /** Why the read-back list may be out of date. Never shown as an empty list. */
   readonly readBackStale?: string;
   readonly queue: QueueState;
@@ -240,15 +243,16 @@ export class OwnerSession {
     this.stops = [transport.watchPresence(() => this.presenceChanged()), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
     if (transport.watchReconnect) this.stops.push(transport.watchReconnect(() => this.reconnected()));
     if (transport.watchCredential) this.stops.push(transport.watchCredential((generation) => {
+      this.sentList.invalidate();
       this.queue.credential(generation);
       this.changed();
-      void this.queue.refresh();
+      void this.refreshSent();
     }));
   }
 
   private presenceChanged(): void {
     this.queue.presence(true);
-    this.observePresence();
+    this.changed();
     void this.refreshPrompts();
     void this.refreshSent();
     void this.refreshOptions();
@@ -383,6 +387,7 @@ export class OwnerSession {
     this.queue.invalidate("the host reconnected");
     this.optionList.invalidate();
     this.native.readAgain();
+    this.changed();
     void this.loadHistory();
     void this.refreshPrompts();
     void this.refreshSent();
@@ -405,12 +410,13 @@ export class OwnerSession {
       ticket: () => list.ticket,
       read: async (pin, ticket) => {
         const generation = this.transport.credentialGeneration?.() ?? 0;
-        const out = await this.read<SentOutput>(AGENT_CMD_SENT, pin);
+        const answer = await within(this.transport.call(AGENT_CMD_SENT, {}, pin), this.readDeadlineMs, "the agent's sent read");
         if (this.queue.active) return;
-        // A reply that lands once presence shows no read-back list answers for a process that is gone,
-        // and one from another runtime than presence shows now is dropped by the list.
+        if (answer.process.uid !== pin.uid || answer.process.runtimeId !== pin.runtimeId ||
+            (answer.generation ?? generation) !== generation || generation !== (this.transport.credentialGeneration?.() ?? 0))
+          throw new Error("the sent reply came from another process or credential");
         if (!servesOf(this.observePresence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
-        this.takeSent(out, pin, ticket, generation);
+        this.takeSent(answer.data as SentOutput, pin, ticket, generation);
       },
       failed: (e) => { if (!this.queue.active) list.failed(messageOf(e)); },
       conflict: () => list.conflict,
@@ -493,7 +499,10 @@ export class OwnerSession {
     this.observePresence();
     if (!this.sentList.holds(pin.runtimeId)) throw new Error(`the read-back copy of ${id} came from a process that is no longer the agent's`);
     const detail = this.sentList.detail(id, out);
-    if (!detail.agrees) void this.refreshSent();
+    if (!detail.agrees) {
+      this.changed();
+      void this.refreshSent();
+    }
     return detail;
   }
 
@@ -841,7 +850,8 @@ export class OwnerSession {
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
       frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
-      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
+      sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentFresh(process) ? { readBackFresh: true } : {}),
+      ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
       native: this.native.state(),
       queue: this.queue.state(),
@@ -872,15 +882,19 @@ export class OwnerSession {
     return (await this.transport.call(command, args, pin)).data as T;
   }
 
+  private sentFresh(current: ProcessPin | undefined): boolean {
+    const source = this.sentSource;
+    return !this.closed && current !== undefined && source?.pin.uid === current.uid &&
+      source.pin.runtimeId === current.runtimeId && source.generation === (this.transport.credentialGeneration?.() ?? 0) &&
+      this.sentList.holds(current.runtimeId) && !this.sentList.dirty;
+  }
+
   /** Only a fresh list from the same process and credential can advance a late reply. */
   private currentSentRow(id: string, pin: ProcessPin, generation: number) {
     if (this.closed) return;
     const current = pinOf(this.observePresence());
-    const source = this.sentSource;
     if (current?.uid === pin.uid && current.runtimeId === pin.runtimeId &&
-        source?.pin.uid === pin.uid && source.pin.runtimeId === pin.runtimeId &&
-        source.generation === generation && generation === (this.transport.credentialGeneration?.() ?? 0) &&
-        this.sentList.holds(pin.runtimeId) && !this.sentList.dirty) return this.sentList.row(id);
+        this.sentSource?.generation === generation && this.sentFresh(current)) return this.sentList.row(id);
   }
 
   /** Send a `turn` or `command` and track the id its reply names. A refusal whose effect is

@@ -200,4 +200,72 @@ for (const command of ["prompt", "prompt-answer", "prompts"] as const) {
   s.close();
 }
 
+// Retained rows and the absence of a stale warning do not establish freshness.
+{
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  answerAll(seat);
+  const s = openSession(seat);
+  check("no fresh list before the first answer", !s.state().readBackFresh);
+  await settle();
+  check("the first matching list is fresh", s.state().readBackFresh === true);
+  const changes: boolean[] = [];
+  s.subscribe((state) => changes.push(state.readBackFresh === true));
+  const first = gated(() => lists.sent("rt1", 1));
+  const second = gated(() => lists.sent("rt1", 1));
+  seat.answers.set("sent", first.answer);
+  seat.reconnect();
+  check("a reconnect withdraws freshness immediately, without a stale warning or dropping rows",
+    !s.state().readBackFresh && !s.state().readBackStale && s.state().readBack[0]?.item.id === A);
+  seat.answers.set("sent", second.answer);
+  seat.reconnect();
+  first.release();
+  await settle();
+  check("the overtaken answer cannot restore freshness", !s.state().readBackFresh && !changes.includes(true), changes);
+  second.release();
+  await settle();
+  check("the same rows and sequence notify on recovery", changes.join() === "false,true", changes);
+  seat.setPresence({ ...at("rt1", 1), lifecycleUid: "v".repeat(26) });
+  check("the same runtime on another lifecycle does not inherit freshness", !s.state().readBackFresh);
+  seat.setPresence({ status: "offline", lifecycleUid: UID });
+  check("no freshness offline", !s.state().readBackFresh);
+  s.close();
+}
+
+for (const test of ["credential", "answer generation", "answer process", "failed read", "sequence"] as const) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("rt1", 1);
+  answerAll(seat);
+  let generation = 0;
+  let notify!: (value: number) => void;
+  const call = seat.call.bind(seat);
+  const s = openSession(Object.assign(seat, {
+    credentialGeneration: () => generation,
+    watchCredential(fn: typeof notify) { notify = fn; return () => {}; },
+    async call(...args: Parameters<typeof call>): Promise<CallAnswer> {
+      const dispatched = generation;
+      const answer = await call(...args);
+      if (args[0] !== "sent" || seat.reads("sent") === 1) return answer;
+      return { data: answer.data, generation: test === "answer generation" ? 99 : dispatched,
+        process: test === "answer process" ? { ...answer.process, uid: "other" } : answer.process };
+    },
+  }));
+  await settle();
+  const gate = gated(() => {
+    if (test === "failed read") throw new Error("offline");
+    return lists.sent("rt1", test === "sequence" ? 2 : 1);
+  });
+  seat.answers.set("sent", gate.answer);
+  if (test === "credential") notify(++generation);
+  else if (test === "sequence") seat.setPresence(at("rt1", 2));
+  else seat.reconnect();
+  check(`${test}: freshness withdrawn during refresh`, !s.state().readBackFresh && seat.reads("sent") === 2);
+  gate.release();
+  await settle();
+  const current = test === "credential" || test === "sequence";
+  check(`${test}: only the current answer restores freshness`, (s.state().readBackFresh === true) === current &&
+    seat.reads("sent") === 2 && s.state().readBack[0]?.item.id === A, s.state().readBackStale);
+  s.close();
+}
+
 finish();
