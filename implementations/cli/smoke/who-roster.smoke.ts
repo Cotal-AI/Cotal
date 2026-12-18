@@ -26,6 +26,7 @@ import type { AddressInfo } from "node:net";
 import {
   CotalEndpoint,
   channelBucket,
+  PLUGIN_CHANNEL_ROOT,
   createSpaceAuth,
   credsClaims,
   credsFromJwt,
@@ -558,6 +559,40 @@ try {
     asAgent.status === 0 && asAgent.envelope?.completeness === "complete" && agentResult?.kind === "credential" && agentResult.space === space && agentResult.profile === "agent" &&
       agentResult.principal === `local.${agentId.id}` && agentResult.lifecycleUid === agentUid && JSON.stringify(agentResult.read) === JSON.stringify(["general", "team.>"]) &&
       JSON.stringify(agentResult.post) === JSON.stringify(["general"]) && agentResult.dms === "own" && agentResult.expired === false, shown(asAgent));
+  const thread = `${PLUGIN_CHANNEL_ROOT}.fixture.issue`;
+  const family = `${PLUGIN_CHANNEL_ROOT}.fixture.>`;
+  const pluginFile = join(home, "whoami-plugin.creds");
+  const report = async (read: string[], post: string[], enabled: boolean) => {
+    const credential = await mintCreds(auth, newIdentity(), "agent", { lifecycleUid: mintLifecycleUid(),
+      allowSubscribe: read, allowPublish: post, pluginChannelsEnabled: enabled });
+    writeFileSync(pluginFile, credential, { mode: 0o600 });
+    const r = await run(["whoami", "--creds", pluginFile, "--json"]);
+    const grants = r.envelope?.result;
+    check(`whoami reports ${enabled ? "isolated" : "legacy"} claims for read ${read.join()} and post ${post.join()}`,
+      r.status === 0 && grants?.space === space && JSON.stringify(grants.read) === JSON.stringify(read) &&
+      JSON.stringify(grants.post) === JSON.stringify(post), { status: r.status, read: grants?.read, post: grants?.post });
+  };
+  await report([thread], [family], false);
+  await report([thread], [family], true);
+  await report([">", family], ["general", thread], true);
+  const pluginPlain = await run(["whoami", "--creds", pluginFile, "--plain"]);
+  check("plain whoami shows plugin grants alongside ordinary chat without claiming live access",
+    pluginPlain.status === 0 && pluginPlain.stdout.includes(`all chat, ${family}`) && pluginPlain.stdout.includes(thread) &&
+    pluginPlain.stdout.includes("no broker is contacted"));
+  // The file is inspected offline. A denied family and another actor's post are not this agent's grants.
+  const source = credsClaims(readFileSync(pluginFile, "utf8")).nats!;
+  const other = newIdentity();
+  const fixtureSigner = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+  try {
+    const jwt = await encodeUser("agent", fromPublic(other.id), fromPublic(auth.account.pub), {
+      pub: source.pub, sub: { allow: source.sub!.allow, deny: source.sub!.allow },
+      tags: ["owner:local", `actor:${other.id}`, `principal:local.${other.id}`],
+    }, { signer: fixtureSigner, exp: Math.floor(Date.now() / 1000) + 600 });
+    writeFileSync(pluginFile, credsFromJwt(jwt, other), { mode: 0o600 });
+  } finally { fixtureSigner.clear(); }
+  const excluded = await run(["whoami", "--creds", pluginFile, "--json"]);
+  check("whoami omits denied plugin reads and another actor's plugin posts",
+    excluded.status === 0 && !excluded.stdout.includes(family) && !excluded.stdout.includes(thread));
   for (const [profile, dms] of [["observer", "none"], ["admin", "all"]] as const) {
     const file = join(home, `whoami-${profile}.creds`);
     const credential = await mintCreds(auth, newIdentity(), profile);
