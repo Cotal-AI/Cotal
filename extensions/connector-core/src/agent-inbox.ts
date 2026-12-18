@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta } from "@cotal-ai/core";
+import { channelInAllow, isConcreteChannel, PLUGIN_CHANNEL_ROOT, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
@@ -8,6 +8,8 @@ import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, Id
 import type { AgentInboxHandoffState } from "./agent-handoff.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox-model.js";
+
+const reserved = (channel: string) => channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
 
 /** Session-local inbox, delivery ownership, attention policy and focus recall. */
 export class AgentInbox {
@@ -153,6 +155,8 @@ export class AgentInbox {
   /** Chat-stream frontier captured when this agent entered `focus` — recall surfaces ambient
    *  published after it ("since you entered focus"). Undefined unless in focus. */
   private focusSince?: number;
+  private focusRoute?: AgentInboxHandoffState["focusRoute"];
+  private pluginFocusSince = new Map<string, number>();
   private enteringFocus = false;
   /** The receive-key namespace secret (#624): a per-session random value minted at construction,
    *  never written to any wire or log. Minted receive keys are `${secret}.${seq}`, so they are
@@ -531,7 +535,7 @@ export class AgentInbox {
       if (episode === this.focusIdless) this.focusRecallUnsafeChannels.add(tally.channel);
     };
     const copy: IdlessCopy = { epoch: this.idlessEpoch, ready: Promise.resolve() };
-    copy.ready = this.port.read.chatFrontier().then((frontier) => {
+    copy.ready = this.port.read.channelFrontier(tally.channel).then((frontier) => {
       if (drops === this.transportDrops) copy.frontier = frontier;
       else unbounded();
     }, unbounded);
@@ -1293,7 +1297,19 @@ export class AgentInbox {
       this.focusRecallUnsafeChannels.clear();
       this.enteringFocus = this._attention !== "focus";
       try {
-        this.focusSince = await this.port.read.chatFrontier();
+        const route = this.port.read.channelRoutingMode();
+        const chat = await this.port.read.chatFrontier();
+        const plugin = new Map<string, number>();
+        if (route === "isolated") {
+          for (const channel of this.port.read.joinedChannels()) {
+            if (reserved(channel) && isConcreteChannel(channel))
+              plugin.set(channel, await this.port.read.channelFrontier(channel));
+          }
+        }
+        if (route !== this.port.read.channelRoutingMode()) throw new Error("channel routing changed while entering focus");
+        this.focusSince = chat;
+        this.focusRoute = route;
+        this.pluginFocusSince = plugin;
       } catch (error) {
         this.enteringFocus = false;
         this.focusExcludedIds.clear();
@@ -1307,6 +1323,8 @@ export class AgentInbox {
     } else {
       this.enteringFocus = false;
       this.focusSince = undefined;
+      this.focusRoute = undefined;
+      this.pluginFocusSince.clear();
       this.focusExcludedIds.clear();
       this.focusIdless = new Map();
       this.focusIdlessEntries = 0;
@@ -1352,9 +1370,12 @@ export class AgentInbox {
         droppedChannels.push(channel);
         continue;
       }
+      const route = this.focusRoute;
+      const sameRoute = () => !reserved(channel) || (route !== undefined && route === this.port.read.channelRoutingMode());
+      const since = reserved(channel) && route === "isolated" ? this.pluginFocusSince.get(channel) : this.focusSince;
       const tallies = this.focusIdless;
       let epoch = 0;
-      let read!: Awaited<ReturnType<LogicPort["read"]["recallChannel"]>>;
+      let read: Awaited<ReturnType<LogicPort["read"]["recallChannel"]>> | undefined;
       // #662: a copy settled while a read runs may or may not be in it, so the read is retried with
       // that copy settled first, a bounded number of times.
       for (let attempt = 1; attempt <= IDLESS_READS; attempt++) {
@@ -1362,24 +1383,22 @@ export class AgentInbox {
         // The read starts after every copy settled before it knows its frontier, so a copy it
         // cannot bind is behind the focus start or out of retention.
         await this.idlessReady(tallies, channel);
-        read = await this.port.read.recallChannel(channel, this.focusSince);
+        if (since === undefined || !sameRoute()) break;
+        read = await this.port.read.recallChannel(channel, since);
         if (read.unanswered) break;
         await this.idlessReady(tallies, channel); // copies settled during the read
-        const unsure = read.messages.some(
-          (m, i) => m.id === "" && this.idlessUnsure(tallies.get(idlessDigest(m)), epoch, read.seqs[i]),
+        const { messages, seqs } = read;
+        const unsure = messages.some(
+          (m, i) => m.id === "" && this.idlessUnsure(tallies.get(idlessDigest(m)), epoch, seqs[i]),
         );
         if (!unsure) break;
       }
-      const { messages, seqs, dropped, unanswered } = read;
-      // A read that did not answer says nothing about what the channel retains, so nothing settles.
-      if (unanswered) {
+      // A missing position, an unanswered read or a change of stream cannot settle any copies.
+      if (!read || read.unanswered || !sameRoute() || this.focusRecallUnsafeChannels.has(channel)) {
         droppedChannels.push(channel);
         continue;
       }
-      if (this.focusRecallUnsafeChannels.has(channel)) {
-        droppedChannels.push(channel);
-        continue;
-      }
+      const { messages, seqs, dropped } = read;
       // #662: each copy settled before the read is bound to one retained stream copy at or below its
       // frontier. A copy no settled copy is bound to was never received (a reconnect gap) or was
       // evicted; it is handed back into the inbox, which acks each by receive key, since the recall
@@ -1439,7 +1458,8 @@ export class AgentInbox {
       handledIdsPrev: [...this.handledIdsPrev],
       attention: this._attention,
       channelModes: [...this.channelModes.entries()],
-      ...(this.focusSince !== undefined ? { focusSince: this.focusSince } : {}),
+      ...(this.focusSince !== undefined ? { focusSince: this.focusSince, focusRoute: this.focusRoute } : {}),
+      ...(this.pluginFocusSince.size ? { pluginFocusSince: [...this.pluginFocusSince] } : {}),
       recallCursor: { ...this._recallCursor },
       aheadDelivered: [...this.aheadDelivered],
       surfacedIds: [...surfacedIds],
@@ -1452,6 +1472,8 @@ export class AgentInbox {
     this._attention = state.attention;
     this.channelModes = new Map(state.channelModes);
     this.focusSince = state.focusSince;
+    this.focusRoute = state.focusRoute;
+    this.pluginFocusSince = new Map(state.pluginFocusSince);
     this._recallCursor = { ...state.recallCursor };
     this.aheadDelivered = new Set(state.aheadDelivered);
     for (const id of state.surfacedIds) {
