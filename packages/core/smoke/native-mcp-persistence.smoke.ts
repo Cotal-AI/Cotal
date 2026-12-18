@@ -13,7 +13,7 @@ const current = AGENT_CONTRACTS[command]!;
 const legacy = nativeControlsContractFor();
 const registered = AGENT_CLUSTER.commands.find(row => row.name === command)!;
 const shippedInput = "sha256:db5901640d135e751eeae5123cac98a69d2873e5a7be7eae4d82f41fc329c0da";
-check("the stock and revision 14 native-controls output pins match their published digests",
+check("the stock and revision 16 native-controls output pins match their expected digests",
   legacy.input.closureDigest === shippedInput && current.input.closureDigest === shippedInput && registered.inputDigest === shippedInput &&
   legacy.output.closureDigest === "sha256:cc06f5d1402d1f39cff87f4ce35fc5f568f6afb150c53b2f2ed582906b95b1d8" &&
   current.output.closureDigest === "sha256:b64e98099f5a01757da64291a9395bb678d77e361369d6af2b093d52f402d42a" &&
@@ -147,7 +147,7 @@ for (const [mode, reason] of [["missing", "unreadable"], ["refused", "refused"],
 describeMode = undefined;
 await serving.stop();
 let addressed = { ...principal, runtimeId: "runtime-legacy" };
-const oldCluster = buildClusterDocument(AGENT_CLUSTER.urn, 13, AGENT_COMMANDS.map(def => def.name === command
+const oldCluster = buildClusterDocument(AGENT_CLUSTER.urn, 15, AGENT_COMMANDS.map(def => def.name === command
   ? { ...def, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : def));
 const oldSeatFor = (space: string, seat: typeof principal) => servePrincipalRoute(broker, space, seat, { endpoint: AGENT_ENDPOINT, cluster: oldCluster,
   handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: name === command ? legacy : AGENT_CONTRACTS[name]!,
@@ -171,5 +171,5 @@ for (const [name, seat, space] of [
     outputPins.slice(-2).every(pin => pin === legacy.output.closureDigest));
   await oldSeat.stop();
 }
-console.log(`native-controls output pins: legacy=${legacy.output.closureDigest} revision14=${current.output.closureDigest}`);
+console.log(`native-controls output pins: legacy=${legacy.output.closureDigest} revision${AGENT_CLUSTER.revision}=${current.output.closureDigest}`);
 finish();

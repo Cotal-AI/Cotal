@@ -256,7 +256,7 @@ const nativeControlsOutput = (mcp: unknown) => freeze({ oneOf: [
   })),
 ] });
 export const AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA = nativeControlsOutput(ROWS.mcp);
-/** Closed MCP offers pinned by clients through agent cluster revision 13. */
+/** Closed MCP offers pinned by clients through agent cluster revision 15. */
 export const AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA = nativeControlsOutput(mcpRow(false));
 
 const EMPTY_ARGS = closed([], {});
