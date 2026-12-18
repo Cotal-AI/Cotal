@@ -778,8 +778,8 @@ machine identity, those files can derive the actor credential for the ordinary e
 is revoked. Protect the backup as a credential. Disconnect conversations you no longer use. An
 approval can last until disconnect, sign-out or revocation, with no idle expiry on the client.
 `cotal logout` attempts to retire saved conversations for that account and provider, including records
-without a known account, before clearing its login and registrations. It names any retirement it cannot confirm. Resume requires an unexpired local
-sign-in for the account that requested the approval. `cotal meshes rm` and `cotal space forget`
+without a known account, before clearing its login and registrations. It names any retirement it cannot confirm. Resume requires a local
+sign-in for the account that requested the approval, which the provider still accepts. `cotal meshes rm` and `cotal space forget`
 leave the resumable identities live at their authorities.
 
 `cotal app-identity reap` checks saved records for the selected mesh whose server process no longer

@@ -50,7 +50,8 @@ if (process.argv[2] === "child-renewal") {
     (availabilityOnly ? ["availability"] : ["reconnect", "availability", "disconnect", "revoke", "mismatch"]).map((group) => `restart:${host}:${group}`));
   const startupModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD || process.env.NATIVE_RESTART_CLAUDE_PLUGIN
     ? [] : ["startup-conflict"];
-  const modes = process.argv.includes("--startup-conflict") ? ["startup-conflict"]
+  const modes = process.argv.includes("--restart-sign-in") ? ["restart:claude:reconnect", "restart:codex:reconnect", "restart:claude:availability"]
+    : process.argv.includes("--startup-conflict") ? ["startup-conflict"]
     : availabilityOnly ? restartModes
     : process.argv.includes("--restart-matrix") ? [...startupModes, ...restartModes]
     : process.argv.includes("--retry-signout") ? ["retry-signout"]
@@ -116,7 +117,8 @@ if (process.argv[2] === "child-renewal") {
   const loginSigner = await generateKeyPair("EdDSA");
   let retirementAttemptsAtRevocation = 0;
   const idp = createServer((req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
+    const rejected = req.url === "/auth/token" && !authority.availability.humanSession;
+    res.writeHead(rejected ? 401 : 200, { "content-type": "application/json" });
     if (req.method === "POST" && req.url === "/auth/sign-out") {
       idpSignOuts++;
       retirementAttemptsAtRevocation = counts.retirementAttempts;
@@ -125,7 +127,8 @@ if (process.argv[2] === "child-renewal") {
     }
     else if (mode === "retry-signout" && req.url === "/auth/device/code") res.end(JSON.stringify({ device_code: "test-device", user_code: "TEST", verification_uri: `${idpUrl}/approve`, verification_uri_complete: `${idpUrl}/approve?user_code=TEST`, expires_in: 30, interval: 1 }));
     else if (mode === "retry-signout" && req.url === "/auth/device/token") res.end(JSON.stringify({ access_token: human, expires_in: 900 }));
-    else if (mode === "retry-signout" && req.url === "/auth/token") {
+    else if (rejected) res.end("{}");
+    else if (req.url === "/auth/token") {
       void new SignJWT({ sub: "recovery-fixture-human" }).setProtectedHeader({ alg: "EdDSA" }).setIssuedAt().setExpirationTime("10m").sign(loginSigner.privateKey).then(token => res.end(JSON.stringify({ token })));
     } else res.end(jwks);
   });
@@ -882,8 +885,10 @@ if (process.argv[2] === "child-renewal") {
         previousAccountConversationsNotice(home, idpUrl, "different-recovery-account") === undefined,
         { switchNotice, cloudDefaultNotice, cloudAltNotice });
       saveIdpSession(home, idpUrl, { ...login, expiresAt: 1 });
+      authority.availability.humanSession = false;
       const expired = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });
-      check("an expired login cannot resume a ready approval", expired.error && expired.text.includes("Sign in again") && actorOf(recoverySession) === oldActor, expired.text);
+      check("a login the provider rejects cannot resume a ready approval", expired.error && expired.text.includes("Sign in again") && actorOf(recoverySession) === oldActor, expired.text);
+      authority.availability.humanSession = true;
       saveIdpSession(home, idpUrl, login);
       authority.availability.resumeReply = { status: 429, retryAfter: "37" };
       const throttled = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });

@@ -901,15 +901,22 @@ function conversationLogin(idp: string) {
   return conversationLogoutLogin(normalizeIdpUrl(idp)) ?? requireIdpSession(idpSessionDir(), idp);
 }
 
-function signedInConversationKey(idp: string, session: ReturnType<typeof conversationLogin>): string {
-  const key = conversationAccountKey(idp, session.sub);
-  if (!key || session.expiresAt <= Date.now() / 1000) throw new Error("there is no unexpired sign-in with a known account");
-  return key;
-}
-
 const conversationAccount: ConversationAccount = {
   kind: "conversation-account", name: AUTH_PROVIDER_NAME,
-  key(idp) { return signedInConversationKey(idp, conversationLogin(idp)); },
+  async key(idp) {
+    const session = conversationLogoutLogin(normalizeIdpUrl(idp)) ?? loadIdpSession(idpSessionDir(), normalizeIdpUrl(idp));
+    const key = session && conversationAccountKey(idp, session.sub);
+    if (!key) return undefined;
+    // The cached expiry is advisory (IdpSession). Once it has passed, the provider decides.
+    if (session.expiresAt <= Date.now() / 1000) {
+      try { await fetchIdpJwt(idp, session.token, undefined, true); }
+      catch (error) {
+        if (error instanceof IdpSessionRejectedError) return undefined;
+        throw error;
+      }
+    }
+    return key;
+  },
   async request(key, input) { return sendConversationIdentity(input, key); },
 };
 
@@ -918,7 +925,7 @@ async function sendConversationIdentity({ url, idpUrl, method, body, signal }: P
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash)
     throw new Error("conversation identity authority must use HTTPS without userinfo or a fragment");
   const session = conversationLogin(idpUrl);
-  if (key !== undefined && signedInConversationKey(idpUrl, session) !== key)
+  if (key !== undefined && conversationAccountKey(idpUrl, session.sub) !== key)
     throw new Error("the sign-in changed to another account before the request; nothing was sent");
   let response: Response;
   try {

@@ -34,8 +34,10 @@ export interface CredentialAction extends Extension {
 /** Local account binding for a resumable conversation, registered under its auth provider name. */
 export interface ConversationAccount extends Extension {
   readonly kind: "conversation-account";
-  /** Return an opaque key for the current unexpired login's subject, or throw if it has none. */
-  key(idp: string): string;
+  /** Resolve an opaque key for the signed-in account. Resolve nothing when there is no sign-in, it
+   *  names no account, or its provider rejects it. Reject when the provider had to be asked and
+   *  could not be. A cached expiry decides nothing by itself. */
+  key(idp: string): Promise<string | undefined>;
   /** Authenticate with the same session whose subject matches the saved key, or send nothing. */
   request(key: string, input: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0]): Promise<{ status: number; body: unknown }>;
 }
