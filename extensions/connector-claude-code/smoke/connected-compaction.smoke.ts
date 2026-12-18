@@ -61,7 +61,7 @@ function runHelper(argv: string[], stdin: string, env: NodeJS.ProcessEnv): Promi
   });
 }
 
-function makeCompaction(route: string, stream: StreamRequest, env: NodeJS.ProcessEnv) {
+function makeCompaction(route: string, stream: StreamRequest, transcriptPath: string, env: NodeJS.ProcessEnv) {
   const replies: string[] = [];
   const exits: number[] = [];
   let session = SESSION;
@@ -83,7 +83,9 @@ function makeCompaction(route: string, stream: StreamRequest, env: NodeJS.Proces
     replies, exits,
     loseEnd: () => { loseEnd = true; },
     setSession: (id: string) => { session = id; },
-    display: (prompt: string) => hooks.get("classic.MessageDisplay")!($, { prompt_id: prompt, message_id: "m", delta: DELTA }, async () => undefined),
+    display: (prompt: string) => hooks.get("classic.MessageDisplay")!($, {
+      session_id: session, transcript_path: transcriptPath, prompt_id: prompt, message_id: "m", delta: DELTA,
+    }, async () => undefined),
     run: (agentId?: string) => hooks.get("session.compact")!($, { trigger: "auto", agentId, messages: [{ role: "user", text: CONTENT }] },
       async () => ({ messages: [{ role: "user", text: SUMMARY }] })),
   };
@@ -129,7 +131,7 @@ async function connected() {
     const conn = await host.open("local", ACTOR, SESSION);
     const stream = await withDeadline(mod.next(), 5_000, "compaction stream request");
     assert(stream?.op === "stream" && stream.binding?.session === SESSION, "the bound connection requested its compaction stream");
-    const hook = makeCompaction(route, stream, env);
+    const hook = makeCompaction(route, stream, transcript, env);
     for (const n of [1, 2]) {
       const prompt = `prompt-${n}`;
       const entry = (fields: Record<string, unknown>) => appendFileSync(transcript,
