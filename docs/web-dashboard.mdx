@@ -132,6 +132,8 @@ Messages render sanitized Markdown. Use **Show more** to expand a long message. 
 
 ## Check visibility limits
 
-The dashboard can read only what its observer file grants. The default `web.creds` can read channel traffic. It cannot read DMs or role messages. Check the observer grants before treating a quiet view as an empty mesh.
+Browser sessions share the dashboard’s observer. The default `web.creds` can read ordinary chat traffic. It cannot read DMs or role messages. Check the observer grants before treating a quiet view as an empty mesh.
+
+The shared dashboard omits isolated plugin threads from channel lists, membership, activity and live feeds. A direct history request for one returns an empty list. Names under `ext` appear as ordinary chat only when the connection confirms legacy routing.
 
 See [dashboard authority](cli-observation.mdx#dashboard-authority) for the service requirements and [private launch record](cli-observation.mdx#private-launch-record) for session and readiness details.

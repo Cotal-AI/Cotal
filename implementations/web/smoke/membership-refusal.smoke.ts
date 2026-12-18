@@ -75,6 +75,8 @@ import { createStore } from "../client/src/state/store.js";
 import { initialState, type DashboardState } from "../client/src/state/types.js";
 // `writeFeed` is what the lifted `send` calls, so it goes into the context as the module exports it.
 import { MEMBERSHIP_READ_FAILED, writeFeed, writeOpening } from "../src/web.js";
+import { sharedChannels } from "../src/web-read.js";
+const shared = sharedChannels(() => "legacy");
 
 let pass = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -150,7 +152,7 @@ const serve = async (readMembership: () => Promise<unknown>): Promise<Recorded> 
   const ctx: Record<string, unknown> = {
     path: "/api/membership",
     res,
-    ep: { readMembership },
+    ep: { readMembership }, shared,
     MEMBERSHIP_READ_FAILED,
     globalThis: undefined,
     console,
@@ -373,7 +375,7 @@ const okBytes = await (async () => {
     `${sseSend};\n${sseBroadcast}\nglobalThis.__run = async () => { ${ssePush}; };`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const c: Record<string, unknown> = {
-    ep: { readMembership: async () => ({ members: [] }) },
+    ep: { readMembership: async () => ({ members: [] }) }, shared,
     clients: new Set([client]), res: client,
     MEMBERSHIP_READ_FAILED, writeFeed, globalThis: undefined, console,
   };
