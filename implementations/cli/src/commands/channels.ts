@@ -180,6 +180,8 @@ export async function channels(args: ParsedArgs): Promise<void> {
     }
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
+    if (error instanceof Error && "code" in error && (error.code === "CHANNEL_PURGE_UNSUPPORTED" || error.code === "CHANNEL_PURGE_ROUTE_UNAVAILABLE"))
+      throw new CommandFailure("refused", error.code === "CHANNEL_PURGE_UNSUPPORTED" ? "UNSUPPORTED" : "TARGET_UNAVAILABLE", `${error.message} Nothing was removed.`, { target });
     if (error instanceof ChannelLabelPurgeError && error.code === "not-found" && absentFromDiscovery)
       await refuseUnknownChannel(name!, values, target, "remove");
     if (error instanceof ChannelLabelPurgeError) throw labelPurgeFailure(error, { space: connection.space, channel: name! }, values.server);

@@ -55,6 +55,8 @@ import { readStream } from "./stream-read.js";
 import { addUnlessSettled } from "./settled-adds.js";
 import { createEndpointStreams } from "./endpoint-binding.js";
 import { spacePluginStreams } from "./space-deletion-targets.js";
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
+import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 import {
   PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, channelRoute, pluginChannelFilter, pluginChannelStream,
 } from "./plugin-channel-route.js";
@@ -1221,9 +1223,24 @@ export async function clearChannel(opts: {
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
   const principal = opts.bearer && decodeBearerPrincipal(opts.bearer);
   const userConnId = principal ? userInboxConnId(principal.owner, principal.actor) : undefined;
-  const nc = await connectOperation(opts.servers, { ...opts, userConnId });
+  // A chat purger cannot remove a plugin post. The projection can veto the chat path,
+  // never select a privileged plugin purge. Keep the check and purge on one connection.
+  const checkChat = !opts.pluginChannels && !!(opts.creds || opts.bearer) && isRoutedPluginChannel(true, opts.channel);
+  const nc = await connectOperation(opts.servers, { ...opts, userConnId }, checkChat ? { reconnect: false } : undefined);
   let staticLabels: NatsConnection | undefined;
   try {
+    let epoch: number | undefined;
+    const confirmChatRoute = async () => {
+      const route = await readPluginChannelRouteProjection(nc, opts.space).catch((cause: unknown) => {
+        throw Object.assign(new Error("The channel registry routing projection could not be verified.", { cause }), { code: "CHANNEL_PURGE_ROUTE_UNAVAILABLE" });
+      });
+      if (route.enabled)
+        throw Object.assign(new Error("The channel registry routes this thread to isolated plugin history. A chat purge cannot remove it."), { code: "CHANNEL_PURGE_UNSUPPORTED" });
+      if (epoch !== undefined && route.epoch !== epoch)
+        throw Object.assign(new Error("The channel routing epoch changed during the purge."), { code: "CHANNEL_PURGE_ROUTE_UNAVAILABLE" });
+      epoch = route.epoch;
+    };
+    if (checkChat) await confirmChatRoute();
     const jsm = await jetstreamManager(nc);
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {
       const purged = await purgePluginHistoryFilter(jsm, opts.space, route.subject);
@@ -1246,6 +1263,7 @@ export async function clearChannel(opts: {
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
+      if (checkChat) await confirmChatRoute();
       const reply = await jsm.streams.purge(chatStream(opts.space), {
         filter: chatSubject(opts.space, "*", "*", opts.channel),
       });
@@ -1259,6 +1277,7 @@ export async function clearChannel(opts: {
     try {
       const registry = await new Kvm(nc).open(channelBucket(opts.space));
       if ((await registry.get(opts.channel))?.operation === "PUT") {
+        if (checkChat) await confirmChatRoute();
         await registry.delete(opts.channel);
         removed = true;
       }
@@ -1271,6 +1290,9 @@ export async function clearChannel(opts: {
       throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, undefined,
         "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.", undefined, "lost");
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
+    if (checkChat && (labels === "writable" || (labels === "cleared" && !existingOnly && servicePurge))) {
+      await confirmChatRoute().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
+    }
     // An edit admitted between the first fence and the deletions can still commit. Nothing was there to
     // edit when discovery found no card and no history, so that purge has no window to close.
     if (labels === "cleared" && !existingOnly && servicePurge)

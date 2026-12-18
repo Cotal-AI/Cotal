@@ -91,6 +91,7 @@ export async function startEnabledPluginSpace() {
       return { creds, lifecycleUid, owner: DEV_OWNER, actor, principal };
     };
     const mintObserver = () => mintCreds(auth, newIdentity(), "observer", { pluginChannelsEnabled: true });
+    const mintChannelPurger = () => mintCreds(auth, newIdentity(), "channel-purger", { pluginChannelsEnabled: true });
     /** Seed the display-only feed, not the durable members registry. The write uses no system connection. */
     const seedMembership = async (id: string, row: Pick<ChannelMembership, "live" | "durable">) => {
       if (!parsePrincipalKey(id)) throw new Error("fixture membership requires an agent principal key");
@@ -130,7 +131,7 @@ export async function startEnabledPluginSpace() {
       await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), new TextEncoder().encode(JSON.stringify({ version: 1, enabled: true, epoch: 2 })));
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 2 }));
     };
-    return { servers, space, channel, hiddenChannel, chatChannel, endpoint, mintAgent, mintObserver, seedMembership, startDelivery, removePluginHistory, writeAuthority,
+    return { servers, space, channel, hiddenChannel, chatChannel, endpoint, mintAgent, mintObserver, mintChannelPurger, seedMembership, startDelivery, removePluginHistory, writeAuthority,
       recreatePluginHistoryAtNextEpoch, provisioner, jsm, close };
   } catch (error) {
     await close();
