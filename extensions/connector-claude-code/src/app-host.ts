@@ -9,6 +9,7 @@ import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
 import type { CommandFeed } from "./command-feed.js";
 import { commandTurns } from "./commands.js";
+import { serveLinkedPrompts, type LinkedPromptServer, type LiveConnection } from "./linked-prompts.js";
 import { claudeSessionCommands } from "./session-commands.js";
 
 const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -59,6 +60,8 @@ interface Held {
   retireRequested?: boolean;
   session?: string;
   hooks?: ClaudeHooks;
+  /** The control endpoint this conversation's own hook holds a tool permission on. */
+  prompts?: LinkedPromptServer;
   plane?: ReturnType<typeof createClaudeEventPlane>;
   closing?: Promise<boolean>;
   stopped?: boolean;
@@ -265,6 +268,25 @@ export function createAppHost(o: AppHostOptions): AppHost {
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
   };
+  /** Serve this conversation's tool permissions on a control endpoint of its own, which only this
+   *  session's hook can read the key of. The desk is read when a permission opens and again when
+   *  its answer arrives, so a connection stopped, retired or re-bound in between answers nothing. */
+  const offerPrompts = async (id: string, binding: NativeBinding, space: string, label: string, images?: TurnImageStore): Promise<void> => {
+    if (process.platform === "win32") return; // prompts are not served there, and the hook knows it
+    // The id this reads back is the one the conversation's own tool calls carry, so the turn-image
+    // rule compares against the connection the host holds now rather than one captured at startup.
+    const live = (): LiveConnection | undefined => {
+      const h = held.get(id);
+      if (!h || h.stopped || h.closing || h.session !== binding.session) return undefined;
+      if (bindings.get(binding.session)?.path !== binding.path) return undefined;
+      const desk = h.conn.agent.prompts;
+      return desk ? { id: h.conn.id, desk } : undefined;
+    };
+    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}) });
+    const current = held.get(id);
+    if (current && !current.closing) current.prompts = server;
+    else server.close();
+  };
   const open = async (name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string): Promise<GatewayConnection> => {
     // The native hook binds this conversation before the connect call. It does not put the session
     // into the call's arguments: a host that blocks a hook for changing tool input would refuse the
@@ -368,6 +390,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       const conn: GatewayConnection = { id: randomUUID(), agent, config, tools };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
+      if (binding) await offerPrompts(conn.id, binding, config.space, config.name, images);
       if (binding && hooks) await hooks.handle(agent, binding.event);
       const current = held.get(conn.id);
       if (binding && current && !current.closing && !agent.stopping) {
@@ -394,6 +417,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (!release) h.retireRequested = true;
     if (h.closing) return h.closing;
     h.closing = (async () => {
+      h.prompts?.close();
+      h.prompts = undefined;
       if (!h.stopped) {
         detachCompactions(id);
         await closePlane(h.plane);
@@ -437,6 +462,9 @@ export function createAppHost(o: AppHostOptions): AppHost {
       bindings.set(session, { session, path, event: bound });
       for (const [id, h] of held) {
         if (h.session !== session || h.stopped) continue;
+        // The personal pipe carries metadata only, which is all the evidence rule reads: a turn's
+        // end and the session's end close a permission nobody answered here.
+        h.prompts?.observe(bound);
         // The gateway owns peer inbox consumption. An authorized run turn is the sole lifecycle
         // payload: send the hook's exact context through the bound native reader, then feed the
         // delivery verdict back to the existing two-phase turn correlation.

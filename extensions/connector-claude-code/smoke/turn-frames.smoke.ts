@@ -15,6 +15,10 @@
  * No broker and no relay process: the shipped handle + onReply are driven directly with
  * synthesized frames over a scripted endpoint. Run: pnpm smoke:claude-turn-frames
  */
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MeshAgent } from "@cotal-ai/connector-core";
 import type { AgentConfig, HookEvent } from "@cotal-ai/connector-core";
 import { createClaudeHandle } from "../src/hooks.js";
@@ -118,7 +122,44 @@ console.log("4 — a turn that ends on StopFailure yields blocked with claude's 
   check("...and presence carries the same text in a model condition", condition?.code === "model" && condition.source === "model_not_found" && condition.message === text, conditions);
 }
 
-const EXPECTED_CELLS = 12;
+// A turn end settled after its hook was answered, as a linked conversation's is. A fault while it
+// is settled must not leave the run open, the seat busy or the queue waiting.
+{
+  const dir = mkdtempSync(join(tmpdir(), "turn-frames-"));
+  const path = join(dir, "session.jsonl");
+  writeFileSync(path, [
+    { type: "user", uuid: "u", promptId: "p-1", message: { content: "prompt" } },
+    { type: "assistant", uuid: "a", message: { id: "m", content: [{ type: "text", text: "done" }] } },
+  ].map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+  const ep = (agent as unknown as { ep: { setStatus: (...a: unknown[]) => Promise<void> } }).ep;
+  const statuses: unknown[] = [];
+  const prior = ep.setStatus;
+  ep.setStatus = async (...a) => { statuses.push(a[0]); };
+  const closes: unknown[] = [];
+  let faulty = false;
+  let idles = 0;
+  const holder = {
+    adopt() {},
+    flush() { if (faulty) { faulty = false; throw new Error("fault"); } },
+    closeRun: async (_timestamp: number, _error?: unknown, position?: string) => { closes.push(position); },
+    sourceEnd: () => Promise.resolve("at-1"),
+  };
+  const linked = createClaudeHandle({ events: () => holder, delivery: false, turns: true, replyFirst: true, idle: () => { idles++; } });
+  await linked.handle(agent, { hook_event_name: "SessionStart", transcript_path: path, source: "resume" });
+  await linked.handle(agent, { hook_event_name: "UserPromptSubmit", transcript_path: path, prompt_id: "p-1" });
+  faulty = true;
+  const answered = await linked.handle(agent, {
+    hook_event_name: "Stop", transcript_path: path, prompt_id: "p-1", last_assistant_sha256: createHash("sha256").update("done").digest("hex"),
+  });
+  await linked.handle(agent, { hook_event_name: "PostToolUse", transcript_path: path }); // waits for the turn end before it
+  check("a fault while a deferred turn end is settled still closes the run at the checked position",
+    JSON.stringify(answered) === "{}" && closes.length === 1 && closes[0] === "at-1", closes);
+  check("...and leaves the seat idle and the queue told", idles === 1 && statuses.at(-1) === "idle", { idles, statuses });
+  ep.setStatus = prior;
+  rmSync(dir, { recursive: true, force: true });
+}
+
+const EXPECTED_CELLS = 14;
 const ran = pass + fail;
 console.log(`\nturn-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

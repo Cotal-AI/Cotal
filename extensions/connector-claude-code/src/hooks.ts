@@ -822,7 +822,18 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           const answer = events() ? stopAnswer(ev) : undefined;
           const holder = events();
           if (answer && deps.replyFirst && adoptedTranscript !== undefined && holder?.sourceEnd) {
-            ending = ending.then(async () => finish(await settleStop(answer, () => holder.sourceEnd?.()))).catch(() => {});
+            ending = ending.then(async () => {
+              const position = await settleStop(answer, () => holder.sourceEnd?.());
+              try {
+                await finish(position);
+              } catch {
+                // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
+                // still closed where it was checked, the seat still reads idle and the queue is told.
+                if (position !== null) await closeEvents(stoppedAt, undefined, position);
+                await safeStatus(agent, "idle");
+                deps.idle?.();
+              }
+            }).catch(() => {});
             return {};
           }
           if (answer) await waitForStopText(answer);

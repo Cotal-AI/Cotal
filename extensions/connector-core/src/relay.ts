@@ -131,6 +131,23 @@ function done(out: string, confirm?: (then: () => void) => void): void {
  *  the only kind the relay forwards. */
 export type LocalHookAnswer = (event: unknown, session: { managed: boolean }) => Record<string, unknown> | undefined;
 
+/**
+ * How one event of a session the launcher did not start is relayed. Such a session carries no
+ * launch material, so without this nothing of it is relayed at all. A host that serves one of its
+ * conversations writes an endpoint for that exact session; this names it and turns the proven reply
+ * into the hook's output, which is how a reply in a shape of the host's own never reaches the
+ * runtime unread.
+ */
+export interface PersonalRelay {
+  /** The endpoint this event is held on. Dialed and proved exactly as a launched session's is. */
+  readonly endpoint: ControlEndpoint;
+  /** Fields the request carries beside the event. */
+  readonly request?: Record<string, unknown>;
+  /** The hook's output for one proven reply, or `""` to answer nothing. A reply that answers
+   *  nothing sends no receipt, so the server scores it undelivered. */
+  output(reply: string): string;
+}
+
 export interface HookRelayOptions {
   /** Events the connector holds until someone answers them, such as a tool permission. The 2 s
    *  deadline still bounds the dial and the server's proof of a held event, and ends once its request
@@ -138,6 +155,8 @@ export interface HookRelayOptions {
   readonly holds?: (event: unknown) => boolean;
   /** Add host-local hook output without changing the connector's reply or delivery receipt. */
   readonly decorate?: (event: unknown, reply: string) => string;
+  /** Relay this event of an unmanaged session over the endpoint a host wrote for its session. */
+  readonly personal?: (event: unknown) => PersonalRelay | undefined;
 }
 
 /** Relay one hook event from stdin to the connector's control socket and print the reply. `answer`
@@ -148,7 +167,7 @@ export async function runHookRelay(
   opts: HookRelayOptions = {},
 ): Promise<void> {
   const managed = hasIdentity();
-  if (!managed && !answer && !observe) return done(""); // plain session with nothing to answer — no-op
+  if (!managed && !answer && !observe && !opts.personal) return done(""); // plain session with nothing to answer — no-op
   const raw = (await readStdin()).trim() || "{}";
   let event: unknown = {};
   try {
@@ -168,29 +187,48 @@ export async function runHookRelay(
   }
   if (local) return done(output(JSON.stringify(local)));
   try { await observe?.(event, { managed }); } catch { /* observation cannot block a native hook */ }
-  if (!managed) return done(output("")); // plain session, not a managed one — no connector to relay to
   // The socket path comes from the launch env; the key and version come from the launch-material
   // file that env points at (the same file the in-agent server reads), never recomputed from public
   // identity. A malformed or missing material file, or a version this build does not speak, THROWS
   // from controlFromEnv, and a hook that throws is a hook that blocked the session, so it is caught
   // here and treated as "no control session": fail open is this relay's whole contract.
   let control: ControlEndpoint | undefined;
-  try {
-    control = controlFromEnv();
-  } catch {
-    warnOnce(
-      "this session's control endpoint could not be resolved: the launch material is missing, " +
-        "unreadable, readable beyond its owner, malformed, from another release, or contradicted by direct COTAL_ variables. " +
-        "Lifecycle relays are disabled for this session, so presence will not advance and queued peer " +
-        "messages will not be injected. Check COTAL_LAUNCH_MATERIAL and COTAL_CONTROL_SOCKET.",
-    );
-    return done(output(""));
+  let personal: PersonalRelay | undefined;
+  if (managed) {
+    try {
+      control = controlFromEnv();
+    } catch {
+      warnOnce(
+        "this session's control endpoint could not be resolved: the launch material is missing, " +
+          "unreadable, readable beyond its owner, malformed, from another release, or contradicted by direct COTAL_ variables. " +
+          "Lifecycle relays are disabled for this session, so presence will not advance and queued peer " +
+          "messages will not be injected. Check COTAL_LAUNCH_MATERIAL and COTAL_CONTROL_SOCKET.",
+      );
+      return done(output(""));
+    }
+  } else {
+    // A session the launcher did not start has no launch material and never reads one. It is
+    // relayed only over an endpoint a host wrote for this exact session, and only for the events
+    // that host serves; anything else leaves the session alone, as before.
+    try {
+      personal = opts.personal?.(event);
+    } catch {
+      /* a lookup that throws relays nothing */
+    }
+    if (!personal) return done(output(""));
+    control = personal.endpoint;
   }
   // No control endpoint AT ALL is not warned about: the MCP server refuses that session at startup
   // and names the missing pair, and warning here would repeat it on every hook and teach the
   // operator to ignore the channel.
   if (!control) return done(output(""));
   const endpoint = control;
+  const relay = personal;
+  const answered = (reply: string): string => {
+    if (!relay) return reply;
+    try { return relay.output(reply); }
+    catch { return ""; } // a reply the hook cannot read is no answer, never a decision it guessed
+  };
   let held = false;
   try {
     held = opts.holds?.(event) === true;
@@ -284,10 +322,12 @@ export async function runHookRelay(
         clientExchange(
           candidate,
           endpoint,
-          { event, handoff: true },
+          { ...relay?.request, event, handoff: true },
           (result) => {
             if (settled || sock !== candidate) return;
-            if (result.ok) return finishWithReceipt(result.reply, result.receipt, candidate);
+            // A personal reply the hook does not take prints nothing, and `done` sends the receipt
+            // only after printed output, so that reply is never confirmed to its server.
+            if (result.ok) return finishWithReceipt(answered(result.reply), result.receipt, candidate);
             // Once the request has been written the server may have handled it, so say so rather
             // than claim nothing happened. Either way nothing is retried and no reply is used.
             if (result.requestSent) return unanswered();
