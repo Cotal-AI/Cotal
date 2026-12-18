@@ -42,6 +42,9 @@ const uses: [string, (port: LogicPort, owner: Owner) => unknown][] = [
   ["presence.setStatus", (p) => p.presence.setStatus("working")],
   ["read.roster", (p) => p.read.roster()],
   ["read.principal", (p) => p.read.principal()],
+  ["read.channelRoutingMode", (p) => p.read.channelRoutingMode()],
+  ["read.channelFrontier", (p) => p.read.channelFrontier("ext.sample.thread")],
+  ["call.readPluginMentionHistory", (p) => p.call.readPluginMentionHistory({ channel: "ext.sample.thread", message: "m", seq: 1 })],
   ["call.invokeService", (p) => p.call.invokeService("manager", "ps")],
   ["call.tap", (p) => p.call.tap(() => {}, "x")],
   ["receipt", (p, o) => p.receipt(o.refer(delivery), "surfaced")],
@@ -74,7 +77,10 @@ try {
     const retired = owner.port();
     owner.retire?.(retired);
     const before = touched.length;
-    const result = await outcome(() => use(retired, owner));
+    let answer: unknown;
+    const result = await outcome(() => (answer = use(retired, owner)));
+    if (name === "read.channelFrontier" || name === "call.readPluginMentionHistory")
+      check(`2 ${name} returns a rejected promise rather than throwing`, answer instanceof Promise);
     check(`2 ${name} on a retired port is refused`, result instanceof Error && /retired/.test(result.message), { result: String(result) });
     check(`2 ${name} on a retired port touches no endpoint member`, touched.length === before, { touched: touched.slice(before) });
     check(`2 ${name} refusal is logged once with the port's generation`, logs.length === 1 && /generation \d+/.test(logs[0] ?? ""), { logs });
