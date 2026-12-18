@@ -101,7 +101,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     async dispatch({ name, args }) {
       const late = `Claude Code did not start /${name} within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
       const answer = expect(await within(served().request({ op: "run", command: name, args }), bounds.runMs, late), "run");
-      if (answer.outcome === "started") return;
+      if (answer.outcome === "started") return answer.output !== undefined ? { output: answer.output } : undefined;
       throw new CommandRefused(answer.outcome === "not-found" ? "not-found" : "failed-precondition", answer.reason);
     },
     ...(o.imageDir !== undefined || o.imageStore ? { images: true } : {}),

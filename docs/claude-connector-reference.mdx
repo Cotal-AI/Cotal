@@ -837,7 +837,8 @@ panel or a settings write: `/context`, `/compact`, `/init`, `/security-review`, 
 
 The connector starts a queued command only while the seat runs no turn and waits on no dialog, as its
 presence shows. A command reads `started` once Claude started it: a prompt command or a skill once
-its turn started, and a command that prints text once it printed. One that Claude has not started
+its turn started, and a command that prints text once it printed. What it printed is the command's
+output, up to 65,536 characters; a command that starts a turn or opens a panel has none. One that Claude has not started
 within 30 s, such as one a panel or dialog at the seat holds, reads `unknown`, and it may still run
 once the panel closes. After the person at the seat stops a turn with Escape or Stop, Claude refuses
 commands from a mod until that person sends input, so a command then ends `refused` with

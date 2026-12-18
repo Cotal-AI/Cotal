@@ -69,7 +69,7 @@ export type EnginePlugin = EngineRow<"enabled" | "disabled" | "failed">;
 
 export type ModAnswer =
   | { id: RequestId; op: "list"; commands: ModCommand[] }
-  | { id: RequestId; op: "run"; outcome: "started" }
+  | { id: RequestId; op: "run"; outcome: "started"; output?: string }
   | { id: RequestId; op: "run"; outcome: "refused" | "not-found"; reason: string }
   | { id: RequestId; op: "interrupt"; outcome: "interrupted" | "idle"; reason?: string }
   | { id: RequestId; op: "prompt"; outcome: "submitted" }
@@ -132,6 +132,8 @@ const EFFORT = /^[a-z]{1,16}$/;
 const MAX_COMMANDS = 2048;
 const MAX_TEXT = 4096;
 const MAX_REASON = 2000;
+/** What a run command printed, in code points. */
+const MAX_OUTPUT = 65536;
 /** `stream:<prompt id>:<n>`, as `claudeStreamKey` builds it. */
 const STREAM_KEY = /^stream:[0-9A-Za-z-]{1,64}:[1-9][0-9]{0,5}$/;
 const MAX_DELTAS = 256;
@@ -250,8 +252,10 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     commands(f.commands);
   },
   run(f) {
-    if (f.outcome === "started") only(f, ["id", "op", "outcome"]);
-    else {
+    if (f.outcome === "started") {
+      only(f, ["id", "op", "outcome", "output"]);
+      if (Object.hasOwn(f, "output")) text(f.output, "output", 1, MAX_OUTPUT);
+    } else {
       only(f, ["id", "op", "outcome", "reason"]);
       oneOf(f.outcome, ["refused", "not-found"], "outcome");
       text(f.reason, "reason", 1, MAX_REASON);
