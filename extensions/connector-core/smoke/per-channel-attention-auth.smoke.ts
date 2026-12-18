@@ -12,6 +12,7 @@
  *   - presence mirror: Pubby (separate creds) reads Otto's attention + channelModes over the wire;
  *   - reset on restart: a fresh agent seeds from config only.
  * Run: pnpm smoke:channel-attention:auth
+ * Add --idle-five-minutes to leave the plugin reader offline past the catch-up threshold.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -624,11 +625,41 @@ for (const offset of [0, 9]) {
     const info = await run(both, "cotal_channel_info", { channel });
     check("plugin info describes the history policy without implying an invented channel",
       !info.isError && info.text.includes("no shared registry entry") && !info.text.includes("invented"), info.text);
+
+    const away = await start("away", [channel], [], [channel]);
+    const readerId = away.id;
+    await away.stop();
+    const missed = await both.ep.multicast("post while away", { channel });
+    if (process.argv.includes("--idle-five-minutes")) {
+      await sleep(301_000);
+      check("the reader stayed offline for more than five minutes after the post", Date.now() - missed.ts > 300_000);
+    }
+    const back = new MeshAgent(away.config);
+    seats.push(back);
+    back.on("error", () => {});
+    await back.start();
+    const caught = back.peekInbox("pull-only").filter((item) => item.id === missed.id);
+    check("a returning reader gets the missed plugin post once as history without a wake",
+      back.id === readerId && caught.length === 1 && caught[0].historical && caught[0].channel === channel && back.pendingWake() === 0);
+    const history = await run(back, "cotal_inbox");
+    const drained = await run(back, "cotal_inbox");
+    check("the public inbox frames the missed post as history and drains it once",
+      !history.isError && history.text.split("\n").some((line) => line.includes("(history)") && line.includes("post while away")) &&
+      history.text.split("post while away").length === 2 && !drained.isError && !drained.text.includes("post while away"));
+    await back.setChannelMode(channel, "quiet");
+    chat.drainInbox();
+    const ambient = await both.ep.multicast("quiet live post", { channel });
+    const control = await both.ep.multicast("ordinary control", { channel: chatChannel });
+    for (let i = 0; i < 50 && (!back.inboxCount() || !chat.inboxCount()); i++) await sleep(100);
+    check("a quiet live plugin post remains available without a wake",
+      back.peekInbox("pull-only").some((item) => item.id === ambient.id && !item.historical) && back.pendingWake() === 0);
+    check("a CHAT wildcard wakes for ordinary chat alone despite a separate plugin read grant",
+      chat.inboxCount() === 1 && chat.peekInbox("automatic")[0]?.id === control.id && chat.pendingWake() === 1);
   } finally {
     try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
   }
 }
-const EXPECTED_CELLS = 71;
+const EXPECTED_CELLS = process.argv.includes("--idle-five-minutes") ? 76 : 75;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
