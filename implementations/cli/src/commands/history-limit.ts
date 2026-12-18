@@ -2,7 +2,7 @@ import * as prompts from "../lib/prompts.js";
 import {
   HISTORY_NO_COUNT, HistoryLimitChanged, HistoryLimitUpdateUnknown, describeHistoryLimit, dialerFor, dlvDurable, formatChatAge, historyAgeProblem, historyLimitOf, historyLimitProblem,
   historyLimitStreamName, isPrincipalOwnerToken, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, parseDinboxPrincipal, parseDuration, parseSubject, requireBrokerFloor,
-  readPluginMaintenanceState, setHistoryLimit, spacePluginStreams, standaloneConnectOpts, validateCanonicalBackupStreamConfig,
+  setHistoryLimit, spacePluginStreams, standaloneConnectOpts, validateCanonicalBackupStreamConfig,
   type HistoryLimit, type HistoryLimitStream,
 } from "@cotal-ai/core";
 import { JetStreamApiError, jetstreamManager, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
@@ -10,6 +10,7 @@ import { ConfirmationRequired, CommandFailure, authDir, brokerAddressForDisplay,
 import { canPrompt } from "./meshes-wizard.js";
 import { yesRequired } from "../lib/confirmation-required.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
+import { pluginHistoryState } from "../lib/plugin-history.js";
 
 interface Values {
   space?: string;
@@ -201,7 +202,7 @@ export async function historyLimit(values: Values): Promise<void> {
   try {
     requireBrokerFloor(nc);
     const jsm = await jetstreamManager(nc, { checkAPI: false });
-    const pluginChannels = selected.mode !== "open" && (await readPluginMaintenanceState(nc, selected.space)).state.enabled;
+    const pluginHistory = selected.mode === "open" ? "none" : await pluginHistoryState(nc, selected.space);
     // Every requested stream is read and checked before the first write, so a refusal on a later
     // stream never comes after an earlier one changed.
     const rows: Row[] = [];
@@ -225,13 +226,14 @@ export async function historyLimit(values: Values): Promise<void> {
     const readAt = new Date();
     const limitRows = (rowsOf: readonly Row[], pick: (row: Row) => HistoryLimit): [string, string][] => rowsOf.map((row) => [LABEL[row.kind], describeHistoryLimit(row.kind, pick(row))]);
     if (readOnly) {
-      const plugins = pluginChannels ? await Promise.all(spacePluginStreams(selected.space).map(async (stream) => {
+      const plugins = pluginHistory === "enabled" ? await Promise.all(spacePluginStreams(selected.space).map(async (stream) => {
         const { config } = await jsm.streams.info(stream);
         validateCanonicalBackupStreamConfig(selected.space, stream, config as unknown as Record<string, unknown>);
         return { stream, limit: "plugin-history" as const, holds: historyLimitOf(config as unknown as Record<string, unknown>) };
       })) : [];
       const native = [...rows.map((row) => ({ stream: row.stream, limit: row.kind, holds: view(row.from) })), ...plugins.map((row) => ({ ...row, holds: view(row.holds) }))];
       const labels: [string, string][] = plugins.map((row) => ["Plugin channel posts", describeHistoryLimit(row.limit, row.holds)]);
+      if (pluginHistory === "retained") labels.push(["Plugin channel posts", "Retained separately. Limits unavailable while plugin channels are off."]);
       writeResult(presentation, { command: "history", target, result: { kind: "history-limits", streams: native } }, (): Report => ({ sections: [{ title: "History limits", blocks: [{ kind: "fields", rows: [["Space", selected.space], ...limitRows(rows, (row) => row.from), ...labels] }] }] }));
       return;
     }

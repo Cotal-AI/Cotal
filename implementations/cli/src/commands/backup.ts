@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 import { drainAndClose } from "@cotal-ai/core";
+import { pluginHistoryState } from "../lib/plugin-history.js";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
@@ -8,7 +9,6 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   downloadStreamSnapshot,
   oneLine,
-  readPluginMaintenanceState,
   validateCanonicalBackupStreamConfig,
   validateBackupStreamState,
   validatePersistentConsumerInventory,
@@ -198,10 +198,7 @@ async function inspectionConnection(broker: IsolatedBroker, space: string, selec
   const stateReader = await connectIsolatedBroker(broker, broker.initialLogin);
   let pluginChannels: boolean;
   try {
-    // A switch-off retains the history stream. Only the protected record can require it;
-    // a stray stream in a never-enabled space must still fail the inventory check.
-    const { state } = await readPluginMaintenanceState(stateReader, space);
-    pluginChannels = state.enabled || state.epoch > 0;
+    pluginChannels = await pluginHistoryState(stateReader, space) !== "none";
   } finally { await drainAndClose(stateReader).catch(() => {}); }
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "inspect", selection: selected, pluginChannels } });
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };

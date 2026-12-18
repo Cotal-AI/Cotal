@@ -1,5 +1,6 @@
 import * as prompts from "../lib/prompts.js";
-import { chatStream, dmStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, readPluginMaintenanceState, standaloneConnectOpts } from "@cotal-ai/core";
+import { chatStream, dmStream, dialerFor, isPublishPermissionDenied, isStreamNotFound, mintCreds, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { pluginHistoryState } from "../lib/plugin-history.js";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { ConfirmationRequired, CommandFailure, recordOperationSpace, brokerAddressForDisplay, codeSpan, connectOrThrow, connectSpace, credentialRefusalMessage, findCotalRoot, findMesh, hasUserAuthState, isConnectRefusal, isWorkspaceTargetError, oneLine, presentationOf, resolveMeshTarget, userViewAuth, writeResult, type Connection, type Presentation, type Report } from "@cotal-ai/workspace";
 import { canPrompt } from "./meshes-wizard.js";
@@ -31,7 +32,7 @@ export async function hasLocalPluginHistory(conn: Connection): Promise<boolean> 
   if (!conn.auth || !conn.root) return false;
   const creds = await mintCreds(conn.auth, newIdentity(), "provisioner");
   const nc = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ creds, tls: conn.tls }), maxReconnectAttempts: 0 });
-  try { return (await readPluginMaintenanceState(nc, conn.space)).state.enabled; }
+  try { return await pluginHistoryState(nc, conn.space) !== "none"; }
   finally { await nc.close(); }
 }
 
