@@ -198,7 +198,10 @@ async function inspectionConnection(broker: IsolatedBroker, space: string, selec
   const stateReader = await connectIsolatedBroker(broker, broker.initialLogin);
   let pluginChannels: boolean;
   try {
-    pluginChannels = (await readPluginMaintenanceState(stateReader, space)).state.enabled;
+    // A switch-off retains the history stream. Only the protected record can require it;
+    // a stray stream in a never-enabled space must still fail the inventory check.
+    const { state } = await readPluginMaintenanceState(stateReader, space);
+    pluginChannels = state.enabled || state.epoch > 0;
   } finally { await drainAndClose(stateReader).catch(() => {}); }
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "inspect", selection: selected, pluginChannels } });
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
