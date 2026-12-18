@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 15 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 16 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -26,7 +26,7 @@ export * from "./agent-queue-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 15;
+export const AGENT_CLUSTER_REVISION = 16;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -47,6 +47,8 @@ export const AGENT_CMD_STEER = "steer";
 export const AGENT_CMD_OPTIONS = "options";
 export const AGENT_CMD_SET_OPTION = "set-option";
 export const AGENT_CMD_NATIVE_CONTROLS = "native-controls";
+export const NATIVE_CONTROLS_NEGOTIATION = "ai.cotal.agent.native-controls-negotiation";
+export type NativeControlsNegotiationReason = "unreadable" | "no-common" | "refused" | "deadline";
 export const AGENT_CMD_NATIVE_ACTION = "native-action";
 export const AGENT_CMD_NATIVE_ACTION_STATE = "native-action-state";
 export const AGENT_CMD_MODEL_CHOICES = "model-choices";
@@ -862,7 +864,7 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 15. Every command is untargeted. Only the prompt commands admit
+/** The command rows of revision 16. Every command is untargeted. Only the prompt commands admit
  *  both authority words. All other commands admit owner authority only. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },

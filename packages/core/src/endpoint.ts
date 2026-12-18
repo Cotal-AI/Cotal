@@ -1853,6 +1853,8 @@ export class CotalEndpoint extends EventEmitter {
     args?: Record<string, unknown>;
     deadlineMs: number;
     contract?: { input: CompiledContract; output: CompiledContract };
+    /** Output digests accepted by the downstream native-controls reader; omission selects legacy. */
+    readerAccepts?: readonly string[];
     signal?: AbortSignal;
   }): Promise<EndpointReply> {
     return this.principalServe.callPrincipal(call);

@@ -62,9 +62,16 @@ export const AGENT_NATIVE_RECORDS_MAX = 256;
 export const AGENT_NATIVE_COUNT_MAX = 2 ** 31 - 1;
 
 export type NativeScope = "session" | "project" | "profile" | "managed";
-export type NativeActionOffer =
-  | { action: NativeActionName; availability: "enabled" }
-  | { action: NativeActionName; availability: "locked"; reason: string };
+const MCP_PERSISTENCE_ACTIONS = ["mcp-enable", "mcp-disable", "mcp-remove"] as const;
+type McpPersistenceAction = (typeof MCP_PERSISTENCE_ACTIONS)[number];
+const MCP_PERSISTENCE = ["session", "saved"] as const;
+export type NativeActionOffer = (
+  | { action: NativeActionName; persistence?: never }
+  | { action: McpPersistenceAction; persistence: (typeof MCP_PERSISTENCE)[number] }
+) & (
+  | { availability: "enabled" }
+  | { availability: "locked"; reason: string }
+);
 
 interface NativeRowBase {
   /** Opaque, connector-issued, 16 to 96 base64url characters. Never a path or a native id. */
@@ -168,29 +175,40 @@ const BOOL = { type: "boolean" };
 const HISTORY_TEXT = { type: "string", pattern: `^[^\\x00-\\x09\\x0b-\\x1f\\x7f-\\x9f\\p{Cf}\\p{Cs}\\p{Co}\\p{Cn}\\u2028\\u2029]{0,${AGENT_NATIVE_HISTORY_TEXT_MAX}}$` };
 
 const actionsOf = (kind: NativeKind): NativeActionName[] => AGENT_NATIVE_ACTIONS.filter((a) => AGENT_NATIVE_ACTION_KINDS[a] === kind);
-const offers = (names: readonly NativeActionName[]) => {
-  const action = { enum: [...names] };
+const canReportPersistence = (action: NativeActionName): action is McpPersistenceAction =>
+  (MCP_PERSISTENCE_ACTIONS as readonly NativeActionName[]).includes(action);
+const offers = (names: readonly NativeActionName[], persistence = false) => {
+  const variants = (actions: readonly NativeActionName[], extra: Record<string, unknown> = {}) => {
+    const action = { enum: [...actions] };
+    return [
+      closed(["action", "availability"], { action, availability: { const: "enabled" }, ...extra }),
+      closed(["action", "availability", "reason"], { action, availability: { const: "locked" }, reason: line(240), ...extra }),
+    ];
+  };
+  const annotated = persistence ? names.filter(canReportPersistence) : [];
+  const other = persistence ? names.filter(action => !canReportPersistence(action)) : names;
   return {
     type: "array", maxItems: names.length === 0 ? 0 : AGENT_NATIVE_OFFERS_MAX,
     items: { oneOf: [
-      closed(["action", "availability"], { action, availability: { const: "enabled" } }),
-      closed(["action", "availability", "reason"], { action, availability: { const: "locked" }, reason: line(240) }),
+      ...variants(other),
+      ...(annotated.length ? variants(annotated, { persistence: { enum: [...MCP_PERSISTENCE] } }) : []),
     ] },
   };
 };
-const row = (kind: NativeKind, required: string[], properties: Record<string, unknown>, offered: readonly NativeActionName[] = actionsOf(kind)) =>
+const row = (kind: NativeKind, required: string[], properties: Record<string, unknown>, offered: readonly NativeActionName[] = actionsOf(kind), persistence = false) =>
   closed(["id", "title", "scope", "actions", ...required], {
-    id: RESOURCE_ID, title: line(120), description: line(240), scope: SCOPE, actions: offers(offered), ...properties,
+    id: RESOURCE_ID, title: line(120), description: line(240), scope: SCOPE, actions: offers(offered, persistence), ...properties,
   });
 const MCP_TRANSPORT = { enum: ["stdio", "http", "sse", "sdk", "other"] };
+const mcpRow = (persistence: boolean) => ({ oneOf: [
+  row("mcp", ["origin", "transport", "connection"], {
+    origin: { const: "configured" }, transport: MCP_TRANSPORT,
+    connection: { enum: ["connected", "connecting", "disconnected", "failed", "needs-auth", "disabled", "unknown"] }, enabled: BOOL, tools: COUNT,
+  }, actionsOf("mcp").filter((a) => a !== "mcp-add"), persistence),
+  row("mcp", ["origin", "transport", "connection"], { origin: { const: "catalog" }, transport: MCP_TRANSPORT, connection: { const: "unknown" } }, ["mcp-add"]),
+] });
 const ROWS: Record<NativeKind, unknown> = {
-  mcp: { oneOf: [
-    row("mcp", ["origin", "transport", "connection"], {
-      origin: { const: "configured" }, transport: MCP_TRANSPORT,
-      connection: { enum: ["connected", "connecting", "disconnected", "failed", "needs-auth", "disabled", "unknown"] }, enabled: BOOL, tools: COUNT,
-    }, actionsOf("mcp").filter((a) => a !== "mcp-add")),
-    row("mcp", ["origin", "transport", "connection"], { origin: { const: "catalog" }, transport: MCP_TRANSPORT, connection: { const: "unknown" } }, ["mcp-add"]),
-  ] },
+  mcp: mcpRow(true),
   extensions: row("extensions", ["category"], {
     category: { enum: ["plugin", "skill", "extension", "output-style"] }, enabled: BOOL, version: line(80), origin: { enum: ["installed", "catalog", "builtin"] },
   }),
@@ -227,16 +245,19 @@ export const AGENT_NATIVE_CONTROLS_INPUT_SCHEMA = freeze({ oneOf: [
   closed(["runtimeId", "kind", "resourceId"], { runtimeId: RUNTIME_ID, kind: { const: "history" }, resourceId: RESOURCE_ID, cursor: CURSOR, limit: LIMIT }),
   closed(["runtimeId", "kind"], { runtimeId: RUNTIME_ID, kind: { enum: NON_HISTORY }, cursor: CURSOR, limit: LIMIT }),
 ] });
-export const AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA = freeze({ oneOf: [
+const nativeControlsOutput = (mcp: unknown) => freeze({ oneOf: [
   closed(["runtime", "kind", "revision", "items"], {
     runtime: RUNTIME, kind: { const: AGENT_NATIVE_CATALOG }, revision: REVISION,
     items: { type: "array", maxItems: AGENT_NATIVE_KINDS.length, items: closed(["kind", "writable"], { kind: { enum: [...AGENT_NATIVE_KINDS] }, writable: BOOL }) },
   }),
   ...AGENT_NATIVE_KINDS.map((kind) => closed(["runtime", "kind", "revision", "items"], {
     runtime: RUNTIME, kind: { const: kind }, revision: REVISION,
-    items: { type: "array", maxItems: AGENT_NATIVE_LIMIT_MAX, items: ROWS[kind] }, nextCursor: CURSOR,
+    items: { type: "array", maxItems: AGENT_NATIVE_LIMIT_MAX, items: kind === "mcp" ? mcp : ROWS[kind] }, nextCursor: CURSOR,
   })),
 ] });
+export const AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA = nativeControlsOutput(ROWS.mcp);
+/** Closed MCP offers pinned by clients through agent cluster revision 15. */
+export const AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA = nativeControlsOutput(mcpRow(false));
 
 const EMPTY_ARGS = closed([], {});
 const ARGS: Partial<Record<NativeActionName, unknown>> = {

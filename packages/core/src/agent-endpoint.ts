@@ -1,5 +1,5 @@
 /**
- * The `agent` endpoint, revision 15 (SPEC 13.22): the fixed command set an agent serves about itself
+ * The `agent` endpoint, revision 16 (SPEC 13.22): the fixed command set an agent serves about itself
  * on the principal route (SPEC 13.21). `prompts`, `prompt` and `prompt-answer` serve the questions
  * an agent's harness stops to ask: a tool permission, a question, a plan, a form. `commands` lists
  * the harness commands and skills the agent runs, `command` queues one, `command-cancel` cancels a
@@ -27,6 +27,7 @@ import type { ContractClosureManifest } from "./contract-manifest.js";
 import { compileContract, serviceContractTable, singleDocumentClosure, type CompiledContract } from "./schema-profile.js";
 import type { BrowserContractSource } from "./browser-validators-build.js";
 import { AGENT_CLUSTER_REVISION, AGENT_CLUSTER_URN, AGENT_CMD_TURN_NOW, AGENT_COMMANDS, AGENT_TURN_NOW_R13_INPUT_SCHEMA, type PromptContent } from "./agent-endpoint-schema.js";
+import { AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } from "./agent-native-schema.js";
 
 export * from "./agent-endpoint-schema.js";
 
@@ -49,6 +50,27 @@ const TABLE = serviceContractTable(AGENT_COMMANDS);
 
 /** The compiled input and output pair per command, compiled on first access. */
 export const AGENT_CONTRACTS = TABLE.contracts;
+
+const LEGACY_NATIVE_CONTROLS = serviceContractTable([{
+  name: "native-controls", input: AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA,
+}]).contracts;
+
+/** Legacy is the common contract. The current pin needs both runtime discovery and reader opt-in. */
+export function nativeControlsContractFor(opts?: { seatOutputDigest?: string; readerAccepts?: undefined }):
+  Readonly<{ input: CompiledContract; output: CompiledContract }>;
+export function nativeControlsContractFor(opts: { seatOutputDigest?: string; readerAccepts?: readonly string[] }):
+  Readonly<{ input: CompiledContract; output: CompiledContract }> | undefined;
+export function nativeControlsContractFor(opts: { seatOutputDigest?: string; readerAccepts?: readonly string[] } = {}):
+  Readonly<{ input: CompiledContract; output: CompiledContract }> | undefined {
+  const current = AGENT_CONTRACTS["native-controls"]!;
+  const legacy = LEGACY_NATIVE_CONTROLS["native-controls"]!;
+  if (opts.readerAccepts === undefined) return legacy;
+  if (opts.seatOutputDigest === current.output.closureDigest && opts.readerAccepts.includes(opts.seatOutputDigest)) return current;
+  // A seat advertising the current digest also serves the legacy pin.
+  if ((opts.seatOutputDigest === current.output.closureDigest || opts.seatOutputDigest === legacy.output.closureDigest) &&
+      opts.readerAccepts.includes(legacy.output.closureDigest)) return legacy;
+  return undefined;
+}
 
 let turnNowText: (typeof AGENT_CONTRACTS)[string] | undefined;
 

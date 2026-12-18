@@ -7312,9 +7312,9 @@ publish is `permission-denied`, `not-executed`. A refused reply read is `permiss
 outcome is `not-executed` only when the publish was refused too, else `unknown`; it is still
 `permission-denied` when the deadline passes before the caller learns whether the publish was
 refused. A deadline is
-`deadline-exceeded`, `unknown`. The caller does not call `describe` first: it embeds the cluster
-artifacts and pins their digests, and calls `describe` only to learn which revision an agent serves
-after a `contract-mismatch`.
+`deadline-exceeded`, `unknown`. The caller embeds the cluster artifacts and pins their digests.
+It can call `describe` to learn which revision an agent serves after a `contract-mismatch`.
+The commands in §13.22 that require discovery call `describe` before the command instead.
 
 The sentinel is safe because a serving credential may publish only under its own literal
 `<pOwner>.<pActor>.<pUid>` with endpoint `agent`. `_nr` is neither, and no row can name it, so no
@@ -7362,7 +7362,7 @@ about the harness commands and skills it runs, about its turns, about what its h
 its usage, about the model it runs, about its display name and label, about what its owner sent
 it, about the turn it is running, about its harness's settings, and about its harness's native
 controls. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 15, every schema closed and frozen, nothing published
+cluster URN `ai.cotal.agent`, revision 16, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
@@ -7386,6 +7386,19 @@ against the revision 13 schema for the text form. A caller uses `describe` to le
 the agent serves before using the `id` form. Revision 15 adds `queue` and `queue-move`; no earlier
 digest changes, and a caller calls them without `describe` first. An agent that serves an earlier
 revision answers a command it lacks with `unimplemented`, `not-executed`.
+
+Revision 16 adds optional MCP action persistence to the `native-controls` output. Only that output
+digest changes. The revision 11 through 15 `native-controls` output digest remains accepted on the
+principal route; a call pinning it gets the closed reply without persistence. A caller uses the
+revision 16 output pin only if the inline cluster returned by principal `describe` on the addressed
+runtime declares that digest and the downstream reader accepts it. A reader that sends no opt-in
+pins legacy without discovery on every page, including pages returned from a cache. An opting-in
+reader with no verified common digest gets `unavailable`, `not-executed`, with detail
+`{ kind: "ai.cotal.agent.native-controls-negotiation", reason }`. The reason is `unreadable` for a
+missing or invalid description, `no-common` for no shared digest, `refused` for a discovery refusal,
+or `deadline` when discovery exceeds its budget. The caller may cache only verified results for the
+addressed space, principal, lifecycle, runtime and authority; it never retries a refused native read
+to negotiate a pin.
 
 | Command | Capability | Args | Output |
 | --- | --- | --- | --- |
@@ -8163,6 +8176,13 @@ character, except that history `text` keeps newlines. A timestamp has the one fo
 a count is 0 to 2^31 - 1, a measured number 0 to 2^53 - 1, and a `percent` 0 to 100. An optional
 field is absent when the harness does not know it, never a made-up false or zero. A row carries no
 URL, configuration, header, email, workspace id, credential, command text, raw native id or path.
+
+An `mcp-enable`, `mcp-disable`, or `mcp-remove` action offer MAY include
+`persistence: "session" | "saved"`. `session` means the effect applies to the running harness session
+or process without a saved configuration change. `saved` means the harness writes the effect to its
+configuration so it survives a restart. Absence means the persistence is not known. Other action
+offers omit this field. The field describes the effect if the action is applied; it does not change
+action arguments, admission, or settlement.
 
 `kind: "catalog"` takes no `resourceId`, `cursor` or `limit` and lists the kinds the seat serves, in
 the table's order, as `{ kind, writable }`; `writable` says the connector carries out at least one
@@ -10802,6 +10822,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-18 | **Native MCP actions say whether their effect lasts (§13.21, §13.22), additive.** The `agent` endpoint is revision 16. An `mcp-enable`, `mcp-disable` or `mcp-remove` offer in the `native-controls` output may carry `persistence: "session" \| "saved"`; absence means the persistence is not known, and other offers omit it. Only the `native-controls` output digest changes. The revision 11 through 15 output digest stays accepted on the principal route and gets the reply without persistence. A caller uses the revision 16 pin only when the addressed runtime's `describe` declares it and its reader opts in; otherwise it pins the earlier digest, and an opting-in reader with no verified common digest gets `unavailable`, `not-executed`, with an `ai.cotal.agent.native-controls-negotiation` detail. Other commands, their digests and presence are unchanged. |
 | 2026-12-18 | **A connector publishes context compaction inside a run (§13.19), additive.** The reviewed `cotal.*` `CUSTOM` names gain `cotal.context.compaction`, whose closed value is `{ attemptId, phase, reason? }` with `phase` one of `started`, `completed`, `failed` and `skipped`. It rides the event channel inside the open run, the frame envelope and protocol string are unchanged, and no registered schema in `spec/cotal.schema.json` changes. |
 | 2026-12-17 | **Entities in the access model (§13.15, §14.8, §15), changes the unimplemented §15 record shapes and adds an optional field to the run admission, which a reader that predates it refuses.** §15.1 names every subject, object, writer and start chain entry as an entity `{ kind, id }` and reads each kind's id, acting status, credential binding, owner and live condition from one kind registry; a reader refuses an unlisted or reserved kind, and a later kind adds a row, not a rule shape. `software` (services, plugins and tools) is reserved, and `endpoint` acts only through its serving agent until a revision defines its binding. Each row also names whom an acting entity acts for and which person key owns the entity. `addedBy` and `author` are `{ kind, id }`, `who` selects any kind that acts, and `access` targets any kind that acts. `owner` reach covers the entities the author's person owns, which never includes a person, and an exact `who` forbid matches whatever its reach. The child's managed row records one immutable `startChain` of entities in place of `spawnerChain` and `spawnerPerson`, and enablement refuses a live row without it. No entity other than a space owner acting as a person may remove a forbid that applies to it or edit any assignment such a forbid reads. A cut is a forbid on one exact agent. Besides the ordinary writers, an entity in the agent's `startChain` or a holder of the new `manage` action, which space owners hold and only they grant, may write one, never the agent or its descendants; a cut is removed or read only by its author, the author's starters, an agent author's owner acting as a person, or a space owner acting as a person, and only while that caller could still write a cut on the agent; a tag edit that a cut reads needs the same authority. Only a space-reach rule may select people in `who`. An agent has one start chain, set at the first committed launch of its permanent ID, copied unchanged to any later lifecycle linked to that ID, found by permanent ID and never by alias, and readable after its lifecycles end, an alias is reused or the identity is revoked; only a linker whose own non-empty launch chain lies within that chain, or a launch with no starting entity for a chain of `[]`, may link a later lifecycle of an agent that has a chain, an agent with no chain is relinked only while policy is not enabled, no link is made while the current lifecycle has a live row or names a lifecycle UID another identity record's current link names, and the chain is never repaired; a run's starter entity is resolved once at admission, from the caller's identity link before its row kind, refused as `unavailable` when unreadable or ambiguous, and recorded as the admission's new optional `starter` (§14.8), which its spawns' chains begin with, and a forbid reached through a chain tests its subject-side conditions on the matched entity. A start chain holds only acting entities, never the child or a repeat, and a child whose spawner has no permanent agent ID or no recorded `startChain` records none; once policy is enabled such a child is refused, and a live agent with no recorded `startChain` cannot connect or exchange. No writer stored the earlier shapes, and this revision still defines no management endpoint and enables no writes. |
 | 2026-12-16 | **Read and reorder an agent's queue (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 15. `queue` lists the queued items in the lane's take order with the read-back store's `runtime` and `seq`, and names a held launch command apart; `queue-move` moves a queued turn before another or to the front or back of its part of the queue, never ahead of the launch command, and stops no turn. A repeat under the same `key` answers the first `ok` answer, in a key table of its own; envelope repeats are scoped to the caller. The read-back store's `seq` also moves when the take order changes, a `turn-now` promotion and the first command's release included, and its reserve is 293 steps. The `command-state` detail gains `id` on `queue-move`, and `queue-limit` is new. Both serve only where the mesh authenticates the owner. An interactive mint and a static `agent-caller` mint gain their `owner` rows, and the Appendix B interactive list gains `turn-now` as well. Earlier commands, their digests and presence fields are unchanged. |

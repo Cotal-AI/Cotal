@@ -392,7 +392,7 @@ cluster document, its closure digest and each distinct schema root.
 ### Owner session reader [#owner-session-reader]
 
 `@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
-cluster revision 15. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+cluster revision 16. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
 takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
 `turnNow`, `steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
 `setModel`, `options`, `setOption`, `sentDetail`, `queueOrder`, `queueMove` and `usage`:
@@ -520,6 +520,12 @@ At agent revision 11 the session reads and acts on the agent's native controls
   again.
 - `readNativeActionState(key)` reads how far an action this session sent got, from the process
   that took it.
+
+With revision 16, an `mcp-enable`, `mcp-disable`, or `mcp-remove` offer may say `persistence: "session"`
+for a runtime-only effect or `persistence: "saved"` for a change saved to harness configuration.
+A missing value means the effect's persistence is unknown. A transport uses the new output digest
+only when the reader accepts it and the addressed process declares it in `describe`. Include the
+selected digest in any page cache key. Readers that do not opt in use the original output digest.
 
 The session keeps these rules:
 
