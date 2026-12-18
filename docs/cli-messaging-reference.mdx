@@ -875,6 +875,8 @@ server's storage limit bounds a stream, and a full store refuses new messages.
 With no limit flag, `history limit` only reads. It prints the limit each of the four streams holds,
 writes nothing, and asks for no `--yes`. `result.kind` is `history-limits`, and each
 `result.streams[]` entry names its stream and the `holds` limit, with `null` for no age or no count.
+After plugin channels are switched off, the local text report notes that plugin history is retained
+separately. The command cannot read its limits, so the JSON list contains only the streams it read.
 
 `--force` is refused. Omit it from history reads, including reads of the current limits. When
 setting limits, use `--yes` to confirm without prompting and keep the target and limit flags.
@@ -974,7 +976,7 @@ skips every message at that time. The overlap replays those messages. Skip only 
 processed, comparing `id` in the snapshot's `data.items` and `data.id` in live events.
 Raise `--limit` if the snapshot's window may omit retained messages after the cutoff.
 
-`history clear` purges retained history from every channel in the space it targets; `--dms` extends
+`history clear` purges ordinary chat history across the space it targets; `--dms` extends
 it to direct-message history. It refuses extra channel names, read filters and `--follow` before
 purging. These inputs cannot narrow a clear operation. It is the same operation as [`clean history`](cli-shutdown.mdx#clean). On a user-auth mesh the purge rides a short-lived
 purger view over your login, which needs ledger scope `admin` ([Identity & auth](identity-authority.mdx)).
@@ -1026,8 +1028,8 @@ candidate IDs and refusals in one receipt. Without `--json`, it keeps its earlie
 
 ## Clearing retained history [#clearing-retained-history]
 
-`history clear` purges all retained channel history in the space it targets: `--space`, else this
-folder's space, else the selected one. It takes no channel argument. `--dms` also requests DM
+`history clear` purges ordinary chat history in the space it targets: `--space`, else this
+folder's space, else the selected one. It leaves retained plugin history in place. It takes no channel argument. `--dms` also requests DM
 history under the existing purger authority. In a terminal, confirmation names the space, broker
 and space-wide scope and defaults to cancellation. Scripts and `--json` require `--yes`. The refusal
 for a missing `--yes` keeps your target, scope and output format in both suggested commands.

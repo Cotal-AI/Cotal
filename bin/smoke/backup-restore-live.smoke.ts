@@ -2396,6 +2396,28 @@ async function pluginHistoryScenario(): Promise<void> {
     const registry = JSON.parse(readFileSync(join(registryOnly, "manifest.json"), "utf8")) as BackupManifest;
     assert.deepEqual(registry.streams.map(row => row.stream), [`KV_${channelBucket(space)}`]);
     console.log("plugin history: full backup after switch-off kept chat, plugin history and the pending fan-out; registry stayed separate");
+    must("up", "--detach");
+    const limits = must("history", "limit", "--plain").stdout;
+    const assertChatOnlyCleared = async () => {
+      const inspector = await fixture();
+      try {
+        const manager = await jetstreamManager(inspector);
+        assert.equal((await manager.streams.info(history!)).state.messages, 1);
+        assert.equal((await manager.streams.info(chatStream(space))).state.messages, 0);
+      } finally { await inspector.close(); }
+    };
+    const cleared = must("history", "clear", "--yes", "--plain").stdout;
+    await assertChatOnlyCleared();
+    must("send", "-c", "general", "another ordinary post", "--json");
+    const cleaned = must("clean", "history", "--force").stdout;
+    await assertChatOnlyCleared();
+    const reported = {
+      limits: limits.includes("Plugin channel posts") && limits.includes("Limits unavailable"),
+      clear: cleared.includes("Plugin channel history was not purged.") && !cleared.includes("all retained channel history"),
+      clean: cleaned.includes("Plugin channel history was not purged."),
+    };
+    assert.deepEqual(reported, { limits: true, clear: true, clean: true });
+    console.log("plugin history: local limits and both chat cleanup receipts account for retained plugin history");
   } finally {
     run("down", "--yes");
     rmSync(root, { recursive: true, force: true });
