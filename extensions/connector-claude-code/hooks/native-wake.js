@@ -1,4 +1,5 @@
 import { startCommandReader } from './commands.js';
+import { endStreamSession } from './stream.js';
 import { release as releaseHold, resume as resumeHold } from './hold.js';
 
 const WAKE = /^Cotal: a new message for connection_id ([A-Za-z0-9_-]{1,128})\. Read it with cotal_inbox\.$/;
@@ -359,6 +360,7 @@ export function register(on) {
     return completed;
   });
   on('session.end', async ($, e, next) => {
+    endStreamSession();
     await releaseHold($);
     await reader?.return();
     reader = undefined;
