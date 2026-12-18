@@ -3,6 +3,7 @@
  * what the broker does with them.
  *
  *  A0  every (subject, action, name) of one fixture agrees between the compiled rows and evaluateAccess
+ *  Y2  an author who holds proj.a.> inside a rule on proj.> gets the narrower pattern row and no wider one
  *  L1  a post forbid is a publish deny, and the post is refused
  *  L2  a read forbid is a subscribe deny: literal refused, wildcard admitted and filtered
  *  L3  an empty allow list is no channel access
@@ -15,7 +16,7 @@
  *  F2  a non-agent profile refuses each of the five channel policy inputs
  *  L6  a channel-side tag condition and `same` give one literal row per matching name
  *  L6b a channel's existence changes no row
- *  L7  with no policy, every credential path mints the object it minted before
+ *  L7  with no policy, every credential path mints the object it minted before, key by key against the recorded digests
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
@@ -39,6 +40,7 @@ import {
   channelPattern, channelTags, compileInput, emptyFixture, launch, mini, person, personId, standing,
   type Fixture, type Mini,
 } from "./_access-lowering-fixture.js";
+import { L7_RECORDED, keyedDiff } from "./_access-l7-recorded.js";
 import {
   compileChannelRows, evaluateAccess, type AccessAction, type AccessPrincipal, type AccessQuery, type AccessTarget, type ChannelRows, type ChannelRowSet,
 } from "../src/access-evaluator.js";
@@ -140,6 +142,33 @@ await cell("A0 agreement with evaluateAccess", ck => {
   ck.eq("(i) no name the rows allow that evaluateAccess denies", breaches, []);
   ck.eq("(ii) the rows-deny-only list is the predicted one", denied, PREDICTED_A0_II);
   ck.ok("both outcomes occur", allowedBoth > 0 && deniedBoth > 0);
+});
+
+// ---- Y2 ----------------------------------------------------------------------------------------
+
+const N1_NAMES = ["proj.a.x", "proj.a.ghost", "proj.a.b.c", "proj.a", "proj.b.x", "proj.b.a.y", "proj.x", "proj.b"];
+
+await cell("Y2 an author who holds proj.a.> inside a rule on proj.> gets the narrower row", ck => {
+  const { f, subjects } = a0Space();
+  const y2 = subjects.find(s => s.label === "y2");
+  assert.ok(y2 !== undefined, "y2 is in the fixture");
+  const rows = compileChannelRows(compileInput(f), agent(y2.agentUid));
+  ck.eq("the one read pattern is the narrower one", rows.read.patterns, ["proj.a.>"]);
+  ck.ok("no read row is the wider pattern", ![...rows.read.patterns, ...rows.read.literals, ...rows.read.exact].includes("proj.>"));
+  ck.eq("no exact, literal or deny read row, and no post row", [rows.read.exact, rows.read.literals, rows.read.deny, rows.post], [[], [], [], { exact: [], literals: [], patterns: [], deny: [] }]);
+  const queries: AccessQuery[] = N1_NAMES.map(name => ({ subject: agent(y2.agentUid), action: "read", object: channelObject(name) }));
+  const decisions = evaluateAccess(accessInput(f, queries));
+  ck.eq("one decision per name", decisions.length, N1_NAMES.length);
+  const disagree: string[] = [];
+  let allowed = 0;
+  decisions.forEach((decision, i) => {
+    const name = N1_NAMES[i] ?? "";
+    if (rowAllows(rows.read, name) !== decision.allowed) disagree.push(`${name} (evaluateAccess: ${decision.reason})`);
+    if (decision.allowed) allowed++;
+  });
+  console.log(`    N1 checked ${N1_NAMES.length} names under proj.>: ${allowed} allowed by evaluateAccess, ${disagree.length} disagreements`);
+  ck.eq("the rows and evaluateAccess agree on every name", disagree, []);
+  ck.eq("the allowed names are those under proj.a.>", N1_NAMES.filter((_, i) => decisions[i]?.allowed === true), ["proj.a.x", "proj.a.ghost", "proj.a.b.c"]);
 });
 
 // ---- the broker, for L1 and L2 ----------------------------------------------------------------
@@ -641,43 +670,57 @@ const publicRows = async (): Promise<unknown> => {
 };
 
 const L7_SITES: readonly (readonly [string, () => Promise<unknown>])[] = [
-  ["permissions.ts:188 session-caller", viaCallout({ view: "session-caller", session: { endpoint: "manager", sessionId: L7_SESSION, epoch: 7, exp: SESSION_END } }, [])],
-  ["permissions.ts:194 transfer-writer", viaCallout({ view: "transfer-writer", transferWriter: { instanceId: L7_IID, hex: "0".repeat(64) } }, ["admin"])],
-  ["permissions.ts:196 channel-purger", viaCallout({ view: "channel-purger" }, ["admin"])],
-  ["permissions.ts:201 dm-reader", viaCallout({ view: "dm-reader" }, [])],
-  ["permissions.ts:206 manager-caller", viaCallout({ view: "manager-caller", managerInstanceId: L7_IID }, ["spawn"])],
-  ["permissions.ts:222 view", viaCallout({ view: "admin" }, ["admin"])],
-  ["permissions.ts:243 agent", viaCallout({}, [])],
-  ["grant-bound.ts:106 grantOverreach", async () => grantOverreach(SPACE, L7_CALLER, channelCeiling(SPACE, L7_CALLER, ["general", "ops.>"], ["general"]),
+  ["permissions.ts session-caller", viaCallout({ view: "session-caller", session: { endpoint: "manager", sessionId: L7_SESSION, epoch: 7, exp: SESSION_END } }, [])],
+  ["permissions.ts transfer-writer", viaCallout({ view: "transfer-writer", transferWriter: { instanceId: L7_IID, hex: "0".repeat(64) } }, ["admin"])],
+  ["permissions.ts channel-purger", viaCallout({ view: "channel-purger" }, ["admin"])],
+  ["permissions.ts dm-reader", viaCallout({ view: "dm-reader" }, [])],
+  ["permissions.ts manager-caller", viaCallout({ view: "manager-caller", managerInstanceId: L7_IID }, ["spawn"])],
+  ["permissions.ts view", viaCallout({ view: "admin" }, ["admin"])],
+  ["permissions.ts agent", viaCallout({}, [])],
+  ["grant-bound.ts grantOverreach", async () => grantOverreach(SPACE, L7_CALLER, channelCeiling(SPACE, L7_CALLER, ["general", "ops.>"], ["general"]),
     { allowSubscribe: ["general", "extra"], allowPublish: ["general"], role: "worker", capabilities: ["spawn"] })],
-  ["grant-bound.ts:129 channelCeiling", async () => channelCeiling(SPACE, L7_CALLER, ["general", "ops.>"], ["general"])],
-  ["provision-jwt.ts:769 mintCreds", mintedRows],
-  ["provision-jwt.ts:853 listing mint rows (a binding on permissionsFor)", async () => permissionsFor("agent", SPACE, PR, { lifecycleUid: UID, allowSubscribe: ["general"], listing: { generation: "a".repeat(32), acceptedToken: "b".repeat(32) } })],
-  ["provision-jwt.ts:928 mintPublicUserJwt", publicRows],
-  ["workspace endpoint-caller.ts:129 standalone caller", async () => permissionsFor("agent", SPACE, { ...PR, connId: "standaloneid0123" }, { lifecycleUid: UID, capabilities: [], endpointCapabilities: [{ endpoint: "tools", command: "run" }], allowSubscribe: ["general"], allowPublish: ["general"] })],
+  ["grant-bound.ts channelCeiling", async () => channelCeiling(SPACE, L7_CALLER, ["general", "ops.>"], ["general"])],
+  ["provision-jwt.ts mintCreds", mintedRows],
+  ["provision-jwt.ts listing mint rows (a binding on permissionsFor)", async () => permissionsFor("agent", SPACE, PR, { lifecycleUid: UID, allowSubscribe: ["general"], listing: { generation: "a".repeat(32), acceptedToken: "b".repeat(32) } })],
+  ["provision-jwt.ts mintPublicUserJwt", publicRows],
+  ["workspace endpoint-caller.ts standalone caller", async () => permissionsFor("agent", SPACE, { ...PR, connId: "standaloneid0123" }, { lifecycleUid: UID, capabilities: [], endpointCapabilities: [{ endpoint: "tools", command: "run" }], allowSubscribe: ["general"], allowPublish: ["general"] })],
 ];
 
 await cell("L7 no policy, byte-identical credentials", async ck => {
   const profiles = Object.entries(PROFILE_MINTS);
   ck.eq("every Profile member has a digest", profiles.length, 52);
   ck.eq("and every call site", L7_SITES.length, 13);
-  const lines: string[] = [];
+  const digests = new Map<string, string>();
+  const put = (key: string, first: string, again: string): void => {
+    ck.eq(`${key} mints the same object twice`, again, first);
+    ck.ok(`${key} has one digest`, !digests.has(key));
+    digests.set(key, first);
+  };
   for (const [name, make] of profiles) {
     const first = sha(make().map(mint => ({ name: mint.name, permissions: mint.permissions })));
-    const again = sha(make().map(mint => ({ name: mint.name, permissions: mint.permissions })));
-    ck.eq(`profile ${name} mints the same object twice`, again, first);
-    lines.push(`profile ${name} sha256 ${first}`);
+    put(`profile ${name}`, first, sha(make().map(mint => ({ name: mint.name, permissions: mint.permissions }))));
   }
   for (const [name, mint] of L7_SITES) {
     const first = sha(await mint());
-    ck.eq(`site ${name} mints the same object twice`, sha(await mint()), first);
-    lines.push(`site ${name} sha256 ${first}`);
+    put(`site ${name}`, first, sha(await mint()));
   }
-  const ordered = sha(lines);
+  const lines = [...digests].map(([key, digest]) => `${key} sha256 ${digest}`);
   for (const line of lines) console.log(`    L7 ${line}`);
-  console.log(`    L7 ordered sha256 ${ordered}`);
+  console.log(`    L7 ordered sha256 ${sha(lines)}`);
   console.log(`    L7 checked ${lines.length + 1} digests`);
   ck.eq("52 profiles, 13 sites", lines.length, 65);
+  const recorded = new Map(L7_RECORDED.map(({ key, digest }): [string, string] => [key, digest]));
+  ck.eq("the recorded table holds 65 distinct keys", recorded.size, 65);
+  const diff = keyedDiff(recorded, digests);
+  for (const key of diff.different) console.log(`    L7 different: ${key}`);
+  ck.eq("no recorded key is missing", diff.missing, []);
+  ck.eq("no key is added", diff.extra, []);
+  ck.eq("no key mints a different object than the S1c-1 baseline recorded", diff.different, []);
+  const probe = new Map(recorded);
+  probe.delete("profile agent");
+  probe.set("profile extra", "0".repeat(64));
+  probe.set("profile observer", "1".repeat(64));
+  ck.eq("keyedDiff names a missing, an extra and a different key", keyedDiff(recorded, probe), { missing: ["profile agent"], extra: ["profile extra"], different: ["profile observer"] });
 });
 
 finish();
