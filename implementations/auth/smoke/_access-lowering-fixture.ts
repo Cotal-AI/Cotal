@@ -41,6 +41,7 @@ export const channelPattern = (pattern: string): AccessSelector => ({ kind: "cha
 export const channelId = (id: string): AccessSelector => ({ kind: "channel", id });
 export const channelTags = (...tags: string[]): AccessSelector => ({ kind: "channel", tags });
 export const agentId = (id: string): AccessSelector => ({ kind: "agent", id });
+export const personId = (id: string): AccessSelector => ({ kind: "person", id });
 export const agentTags = (...tags: string[]): AccessSelector => ({ kind: "agent", tags });
 
 export function addPerson(f: Fixture, spaceOwner = false): string {
@@ -49,15 +50,24 @@ export function addPerson(f: Fixture, spaceOwner = false): string {
   return key;
 }
 
+/** `chain` lists the entities that started this one, nearest first. */
+export function addAgentFrom(f: Fixture, owner: string, chain: readonly AccessEntry[]): string {
+  const agentUid = token("ag_");
+  f.agents.push({ agentUid, owner, active: true, startChain: chain });
+  return agentUid;
+}
+
 /** `chain` lists the agents that started this one, nearest first. */
 export function addAgent(f: Fixture, owner: string, chain: readonly string[] = []): string {
-  const agentUid = token("ag_");
-  f.agents.push({ agentUid, owner, active: true, startChain: chain.map((id): AccessEntry => ({ kind: "agent", id })) });
-  return agentUid;
+  return addAgentFrom(f, owner, chain.map((id): AccessEntry => ({ kind: "agent", id })));
 }
 
 export function standing(f: Fixture, principal: AccessPrincipal, action: AccessAction, which: AccessTarget): void {
   f.grants.push({ source: "standing", principal, action, which });
+}
+
+export function launch(f: Fixture, principal: AccessPrincipal, action: AccessAction, which: AccessTarget): void {
+  f.grants.push({ source: "launch", principal, action, which });
 }
 
 export type RuleSpec = {
@@ -68,6 +78,7 @@ export type RuleSpec = {
   readonly author: AccessPrincipal;
   readonly authorOwner: string;
   readonly same?: readonly string[];
+  readonly reach?: "space" | "owner";
 };
 
 export function addRule(f: Fixture, spec: RuleSpec): void {
@@ -81,7 +92,7 @@ export function addRule(f: Fixture, spec: RuleSpec): void {
     effect: spec.effect,
     author: spec.author,
     authorOwner: spec.authorOwner,
-    reach: "owner",
+    reach: spec.reach ?? "owner",
     spaceOwnerTags: false,
     createdAt: 1_700_000_000_000,
   });

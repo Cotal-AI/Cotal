@@ -9,6 +9,7 @@
  *  L4  with the plugin route on, a `>` read lowers to chat subjects only
  *  L5  a read forbid on an event channel denies its payload rail and drops the wide rows it overlaps
  *  L5b only an exact grant of an event channel reads a foreign payload rail
+ *  B1  an exact read compiles to payload rows only for a principal with payload authority (N1-N5 refuse, P1-P3 confer)
  *  F1x a wildcard-first read forbid denies the payload rail of an exact grant it covers
  *  F1o a wildcard-first read forbid replaces the wide own-owner payload row
  *  F2  a non-agent profile refuses each of the five channel policy inputs
@@ -34,11 +35,12 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, te
 import { PROFILE_MINTS } from "../../../packages/core/smoke/_profile-permissions.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
-  NON_AGENT_MINTS, a0Space, accessInput, addPerson, addTag, agent, agentObject, aliceRule, channelId, channelObject, channelPattern, channelTags, compileInput, mini,
-  type Mini,
+  NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
+  channelPattern, channelTags, compileInput, emptyFixture, launch, mini, person, personId, standing,
+  type Fixture, type Mini,
 } from "./_access-lowering-fixture.js";
 import {
-  compileChannelRows, evaluateAccess, type AccessAction, type AccessQuery, type ChannelRows, type ChannelRowSet,
+  compileChannelRows, evaluateAccess, type AccessAction, type AccessPrincipal, type AccessQuery, type AccessTarget, type ChannelRows, type ChannelRowSet,
 } from "../src/access-evaluator.js";
 import { calloutPermissions, type SessionVerifier } from "../src/permissions.js";
 import type { UserTokenActor, ValidatedUserToken } from "../src/token.js";
@@ -344,6 +346,113 @@ await cell("L5b only an exact grant reads a foreign payload rail", ck => {
   ck.eq("an exact grant gives the evp subscribe row and the EVP creates", [granted.sub.allow.includes(evp), evpCreates(granted.pub.allow, SPACE, evp).length], [true, HISTORY_READERS]);
   ck.eq("the reader names are the connection's", evpCreates(granted.pub.allow, SPACE, evp).map(row => row.split(".")[5]).sort(),
     Array.from({ length: HISTORY_READERS }, (_, i) => historyReaderConsumer(PR.connId, i)).sort());
+});
+
+// ---- B1 ----------------------------------------------------------------------------------------
+
+type B1Want = { readonly exact: readonly string[]; readonly literals: readonly string[]; readonly patterns: readonly string[] };
+
+const eventsPattern: AccessTarget = { kind: "channel", pattern: "events.>" };
+const exactTarget = (name: string): AccessTarget => ({ kind: "channel", id: name });
+
+/** owner_o, a plain member who reads `events.>`, and the name `events.<owner_o>.bot`. */
+function b1Space(): { f: Fixture; owner: string; name: string } {
+  const f = emptyFixture();
+  const owner = addPerson(f);
+  standing(f, person(owner), "read", eventsPattern);
+  return { f, owner, name: eventName(owner, "bot") };
+}
+
+function b1Check(ck: Ck, label: string, f: Fixture, name: string, subject: AccessPrincipal, credentialOwner: string, want: B1Want): void {
+  const [decision] = evaluateAccess(accessInput(f, [{ subject, action: "read", object: channelObject(name) }]));
+  ck.eq(`${label}: evaluateAccess allows the read`, [decision?.allowed, decision?.reason], [true, "granted"]);
+  const rows = compileChannelRows(compileInput(f), subject);
+  ck.eq(`${label}: exact, literal and pattern rows`, [[...rows.read.exact], [...rows.read.literals], [...rows.read.patterns]], [want.exact, want.literals, want.patterns]);
+  ck.eq(`${label}: no read deny`, [...rows.read.deny], []);
+  const lowered = rowsOf(permissionsFor("agent", SPACE, { ...PR, owner: credentialOwner }, { ...optsFor(rows), lifecycleUid: UID }));
+  const evp = eventPayloadSubject(SPACE, name.split(".")[1] ?? "", "bot");
+  const payload = want.exact.includes(name);
+  ck.ok(`${label}: the chat row for the name is present`, lowered.sub.allow.includes(chatSubject(SPACE, "*", "*", name)));
+  ck.eq(`${label}: evp subscribe row and EVP creates`, [lowered.sub.allow.includes(evp), evpCreates(lowered.pub.allow, SPACE, evp).length], [payload, payload ? HISTORY_READERS : 0]);
+  console.log(`    ${label} checked ${name}: exact ${JSON.stringify(want.exact)}, literals ${JSON.stringify(want.literals)}, evp row ${payload}`);
+}
+
+const refused = (name: string): B1Want => ({ exact: [], literals: [name], patterns: [] });
+const conferred = (name: string): B1Want => ({ exact: [name], literals: [], patterns: [] });
+
+await cell("N1 a pattern holder's own exact rule confers no payload read", ck => {
+  const { f, name } = b1Space();
+  const q = addPerson(f);
+  standing(f, person(q), "read", eventsPattern);
+  addRule(f, { who: personId(q), action: "read", which: channelId(name), effect: "may", author: person(q), authorOwner: q, reach: "space" });
+  b1Check(ck, "N1", f, name, person(q), q, { exact: [], literals: [name], patterns: ["events.>"] });
+});
+
+await cell("N2 a pattern holder's exact rule for its agent confers no payload read", ck => {
+  const { f, name } = b1Space();
+  const q = addPerson(f);
+  standing(f, person(q), "read", eventsPattern);
+  const x = addAgent(f, q);
+  addRule(f, { who: agentId(x), action: "read", which: channelId(name), effect: "may", author: person(q), authorOwner: q });
+  b1Check(ck, "N2", f, name, agent(x), q, refused(name));
+});
+
+await cell("N3 the represented owner is bounded", ck => {
+  const { f, owner, name } = b1Space();
+  const r = addPerson(f);
+  standing(f, person(r), "read", eventsPattern);
+  const y = addAgent(f, r);
+  addRule(f, { who: agentId(y), action: "read", which: channelId(name), effect: "may", author: person(owner), authorOwner: owner, reach: "space" });
+  b1Check(ck, "N3", f, name, agent(y), r, refused(name));
+});
+
+await cell("N4 a launch grant is bounded by its spawner", ck => {
+  const { f, name } = b1Space();
+  const m = addPerson(f), q = addPerson(f);
+  standing(f, person(m), "read", exactTarget(name));
+  standing(f, person(q), "read", eventsPattern);
+  const s1 = addAgent(f, q);
+  standing(f, agent(s1), "read", eventsPattern);
+  const l = addAgent(f, m, [s1]);
+  launch(f, agent(l), "read", exactTarget(name));
+  b1Check(ck, "N4", f, name, agent(l), m, refused(name));
+});
+
+await cell("N5 a launch grant is bounded by its represented owner", ck => {
+  const { f, name } = b1Space();
+  const q = addPerson(f);
+  standing(f, person(q), "read", eventsPattern);
+  const l2 = addAgentFrom(f, q, [{ kind: "person", id: q }]);
+  launch(f, agent(l2), "read", exactTarget(name));
+  b1Check(ck, "N5", f, name, agent(l2), q, refused(name));
+});
+
+await cell("P1 a standing exact grant confers the payload read", ck => {
+  const { f, name } = b1Space();
+  const r = addPerson(f);
+  const z = addAgent(f, r);
+  standing(f, agent(z), "read", exactTarget(name));
+  b1Check(ck, "P1", f, name, agent(z), r, conferred(name));
+});
+
+await cell("P2 a rule chain rooted in a standing exact grant confers the payload read", ck => {
+  const { f, owner, name } = b1Space();
+  const s = addPerson(f);
+  standing(f, person(s), "read", exactTarget(name));
+  const w = addAgent(f, s);
+  addRule(f, { who: agentId(w), action: "read", which: channelId(name), effect: "may", author: person(owner), authorOwner: owner, reach: "space" });
+  b1Check(ck, "P2", f, name, agent(w), s, conferred(name));
+});
+
+await cell("P3 a launch grant within both bounds confers the payload read", ck => {
+  const { f, name } = b1Space();
+  const m = addPerson(f);
+  standing(f, person(m), "read", exactTarget(name));
+  const s2 = addAgent(f, m);
+  standing(f, agent(s2), "read", exactTarget(name));
+  const l3 = addAgent(f, m, [s2]);
+  launch(f, agent(l3), "read", exactTarget(name));
+  b1Check(ck, "P3", f, name, agent(l3), m, conferred(name));
 });
 
 // ---- F1 ----------------------------------------------------------------------------------------
