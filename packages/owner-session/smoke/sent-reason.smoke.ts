@@ -61,6 +61,8 @@ const PRECISE_UNKNOWN = { kind: "unknown", code: "internal", message: "the harne
 class FakeSeat implements SessionTransport {
   readonly seat = { owner: "u_alice", actor: "coder" };
   presenceNow: SeatPresence | undefined = at(1);
+  generation = 0;
+  credentialGeneration() { return this.generation; }
   calls: { command: string; args: Record<string, unknown>; pin?: ProcessPin }[] = [];
   answers = new Map<string, (args: Record<string, unknown>) => unknown | Promise<unknown>>();
   private presenceListeners = new Set<() => void>();
@@ -385,6 +387,51 @@ for (const [label, wrong] of [
     stateOf(r.item())?.message === SEATS && r.seat.count("sent-item") === 0 && detailState(r.item()) === undefined, { reads: r.seat.count("sent-item"), item: r.item() });
   check("command, state first: the item reaches its final outcome once", JSON.stringify(finals(r.emitted)) === JSON.stringify(["refused/failed-precondition"]), finals(r.emitted));
   r.s.close();
+}
+
+// The list can settle a steer before the call reports that it was pending.
+for (const test of ["started", "refused", "unknown", "key", "thread", "run", "process", "credential", "stale", "evicted"] as const) {
+  const seat = new FakeSeat();
+  seat.answers.set("sent", () => list(1));
+  let reject!: (e: Error) => void;
+  const pending = new Promise<never>((_, fail) => { reject = fail; });
+  seat.answers.set("steer", () => pending);
+  const reason = test === "unknown" ? PRECISE_UNKNOWN : PRECISE;
+  seat.answers.set("sent-item", () => detailOf(reason, STEER_ID));
+  const s = openSession(seat);
+  await settle();
+  const send = s.steer(WORDS, RUN).catch((e: unknown) => e);
+  const key = seat.calls.find((c) => c.command === "steer")!.args.key;
+  const run = { threadId: test === "thread" ? "other" : RUN.threadId, runId: test === "run" ? "other" : RUN.runId };
+  const state = test === "started" ? startedRow : test === "unknown" ? { ...unknownRow, code: "internal" } : refusedRow;
+  seat.answers.set("sent", () => list(2, { ...steerRow(STEER_ID), key: test === "key" ? "k".repeat(20) : key, run, ...state }));
+  seat.presenceNow = test === "process" ? { ...at(2), lifecycleUid: "v".repeat(26) } : at(2);
+  await s.refreshSent();
+  check(`${test}: a valid steer row arrived before the reply`, s.state().readBack.some((r) => r.kept && r.item.id === STEER_ID), s.state().readBack);
+  if (test === "process") seat.presenceNow = at(2); // Only the list came from the other lifecycle.
+  if (test === "credential") seat.generation++;
+  if (test === "stale" || test === "evicted") {
+    seat.presenceNow = at(3);
+    seat.answers.set("sent", () => {
+      if (test === "stale") throw new Error("offline");
+      return { ...list(3), accepted: 1, dropped: 1 };
+    });
+    await s.refreshSent();
+  }
+  const refusal = new CallRefused("pending", "unavailable", "unknown", { uid: UID, runtimeId: "rt1" },
+    [{ kind: "ai.cotal.agent.steer-state", id: STEER_ID, state: "pending" }]);
+  reject(refusal);
+  const error = await send;
+  const expected = test === "started" || test === "refused" || test === "unknown" ? test : "taken";
+  const receipt = s.state().sent[0];
+  check(`${test}: the pending exception keeps the matching receipt at its latest state`, error === refusal &&
+    receipt?.id === STEER_ID && receipt.steer?.key === key && receipt.state.kind === expected, receipt);
+  await settle();
+  const item = s.state().sent[0];
+  const detail = expected === "refused" || expected === "unknown";
+  check(`${test}: one write and only the owed reason read`, seat.count("steer") === 1 && s.state().sent.length === 1 &&
+    seat.count("sent-item") === (detail ? 1 : 0) && (!detail || (item?.detail === "loaded" && "message" in item.state && item.state.message === reason.message)), item);
+  s.close();
 }
 
 finish();

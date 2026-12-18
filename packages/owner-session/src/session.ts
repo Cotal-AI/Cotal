@@ -192,6 +192,7 @@ export class OwnerSession {
   private readonly tracker = new SentTracker(undefined, (id) => { this.pins.delete(id); this.adopted.delete(id); });
   private readonly steerKeys: SteerKeys;
   private readonly sentList = new SentList();
+  private sentSource?: { pin: ProcessPin; generation: number };
   private readonly optionList = new OptionList();
   private readingOptions = false;
   private readingSent = false;
@@ -403,27 +404,33 @@ export class OwnerSession {
       },
       ticket: () => list.ticket,
       read: async (pin, ticket) => {
+        const generation = this.transport.credentialGeneration?.() ?? 0;
         const out = await this.read<SentOutput>(AGENT_CMD_SENT, pin);
         if (this.queue.active) return;
         // A reply that lands once presence shows no read-back list answers for a process that is gone,
         // and one from another runtime than presence shows now is dropped by the list.
         if (!servesOf(this.observePresence()).sent) throw new Error("the agent answered once presence showed it serves no read-back list");
-        this.takeSent(out, pin, ticket);
+        this.takeSent(out, pin, ticket, generation);
       },
       failed: (e) => { if (!this.queue.active) list.failed(messageOf(e)); },
       conflict: () => list.conflict,
     });
   }
 
-  private takeSent(out: SentOutput, pin: ProcessPin, ticket = this.sentList.ticket): string | undefined {
+  private takeSent(out: SentOutput, pin: ProcessPin, ticket = this.sentList.ticket, generation = this.transport.credentialGeneration?.() ?? 0): string | undefined {
     const why = this.sentList.take(out, ticket);
     if (why !== undefined) return why;
+    this.sentSource = { pin, generation };
     this.queue.noteSent(out);
     this.adoptQueued(pin);
-    const ended = this.tracker.reconcile(this.sentList.rows().filter((r) => r.kept).map((r) => r.item));
+    this.reconcileSent(out.items);
+    return undefined;
+  }
+
+  private reconcileSent(rows: SentOutput["items"]): void {
+    const ended = this.tracker.reconcile(rows);
     if (ended.length !== 0) this.changed();
     for (const id of ended) void this.readReason(id);
-    return undefined;
   }
 
   /** Read the queue and its read-back list together. Subsequent refreshes keep the pair current. */
@@ -583,6 +590,7 @@ export class OwnerSession {
     // The key and where it went live in `steerKeys`, apart from the rows shown, so a row dropped from
     // the display never turns a lookup into a new steer. A new steer reserves its key before it is
     // sent; asking again needs a key the session still holds, idle, on the same process and in time.
+    const generation = this.transport.credentialGeneration?.() ?? 0;
     const fresh = key === undefined;
     const k = key ?? steerKey();
     const record = fresh ? this.steerKeys.reserve(k, current, text, run) : this.steerKeys.again(k, current, text, run);
@@ -598,7 +606,7 @@ export class OwnerSession {
       // before the hand-over (not executed, no detail) binds none (SPEC 13.22). Anything else says
       // nothing about the hand-over: the key is kept but is no lookup.
       this.steerKeys.settle(k, own ? "bound" : refused?.outcome === "not-executed" && refused.details === undefined ? "free" : "unknown");
-      if (own) this.steered(own.id, text, own.state, steer, pin);
+      if (own) this.steered(own.id, text, own.state, steer, pin, generation);
       else if ((refused?.outcome ?? "unknown") !== "not-executed" && !this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, e as Error);
       throw e;
     }
@@ -608,7 +616,7 @@ export class OwnerSession {
       if (!this.tracker.byKey(k)) this.unconfirmedSteer(text, steer, new Error("its reply named no item id"));
       throw new Error("the steer cannot be followed: the agent took it but its reply named no item id");
     }
-    return this.steered(id, text, { kind: "started" }, steer, pin);
+    return this.steered(id, text, { kind: "started" }, steer, pin, generation);
   }
 
   /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
@@ -916,11 +924,26 @@ export class OwnerSession {
     this.changed();
   }
 
-  private steered(id: string, text: string, state: CommandState, steer: NonNullable<SentItem["steer"]>, pin: ProcessPin): SentItem {
+  private steered(id: string, text: string, state: CommandState, steer: NonNullable<SentItem["steer"]>, pin: ProcessPin, generation: number): SentItem {
     this.pins.set(id, pin);
     const item = this.tracker.steered(id, text, this.now(), state, steer);
+    // The list may already have settled this steer while its pending reply was in flight.
+    // Reconcile before notifying listeners, without asking the agent to steer again.
+    if (item.state.kind === "taken" && item.steer?.key === steer.key && !this.closed) {
+      const current = pinOf(this.observePresence());
+      const source = this.sentSource;
+      const row = this.sentList.row(id);
+      if (current?.uid === pin.uid && current.runtimeId === pin.runtimeId &&
+          source?.pin.uid === pin.uid && source.pin.runtimeId === pin.runtimeId &&
+          source.generation === generation && generation === (this.transport.credentialGeneration?.() ?? 0) &&
+          this.sentList.holds(pin.runtimeId) && !this.sentList.dirty &&
+          row?.kind === "steer" && row.key === steer.key &&
+          row.run?.threadId === steer.run.threadId && row.run.runId === steer.run.runId) {
+        this.reconcileSent([row]);
+      }
+    }
     this.changed();
-    return item;
+    return this.tracker.get(id) ?? item;
   }
 
   /** Read or cancel a sent item at the process that queued it. No process answering, for an item
