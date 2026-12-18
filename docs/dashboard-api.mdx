@@ -713,7 +713,7 @@ Content type: `application/json`.
 GET /feed
 ```
 
-Open a Server-Sent Events stream. Each frame has event: \<name> and data: \<JSON>, followed by a blank line. The initial frames contain roster and presence-view, then membership or membership-read-failed. Later frames carry roster, presence-view, membership, membership-read-failed and message updates. The stream provides no event IDs or replay cursor; reconnect and read history for backfill. An unhandled request failure after headers have been sent closes the stream. Membership read failures are sent as events and leave the stream open. The schemas under x-sse-events describe decoded data payloads.
+Open a Server-Sent Events stream. Each frame has event: \<name> and data: \<JSON>, followed by a blank line. The initial frames contain roster and presence-view, then membership or membership-read-failed. Later frames carry roster, presence-view, membership, membership-read-failed and message updates. If the observer loses its broker connection, the server ends the stream and waits for live subscriptions before opening a new one. The stream provides no event IDs or replay cursor; reconnect and read history for backfill. An unhandled request failure after headers have been sent closes the stream. Membership read failures are sent as events and leave the stream open. The schemas under x-sse-events describe decoded data payloads.
 
 | Event                    | JSON data                                                                            |
 | ------------------------ | ------------------------------------------------------------------------------------ |

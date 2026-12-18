@@ -117,6 +117,7 @@ Use **Load earlier** to read more retained work, up to 2,000 events. If Work rep
 
 ### Interpret incomplete data
 
+- `Reconnecting` can mean the dashboard lost its connection to the broker. Once live updates resume, the browser reads recent activity and the open channel again. Older posts may fall outside those history windows.
 - `stale` means a source stopped updating or could not be read. The page keeps the last successful data. Check the indicator for the reason. A connected browser can still show a stale roster if the observer stops receiving presence.
 - `partial: activity` means some history sources did not answer. Check the indicator for the missing sources and their reasons.
 - A channel opens with its newest 200 messages. If the dashboard finds older retained posts, copy the displayed `cotal history` command to read further back.

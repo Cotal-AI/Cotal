@@ -194,16 +194,20 @@ try {
 
     // Run the shipped boot and history merge with an EventSource that supplies the test cookie.
     const pages = [0, 1].map(() => {
+      let attempts = 0;
       const state = createStore(structuredClone(initialState));
       const dash = startDashboard({
         store: state,
         api: httpApi((path, init) => fetch(`${shared.base}${path}`, { ...init, headers: { cookie: shared.cookie } })),
         openFeed: h => browserFeed(h, path => new EventSource(`${shared.base}${path}`, {
-          fetch: (url, init) => fetch(url, { ...init, headers: { ...init.headers, cookie: shared.cookie } }),
+          fetch: (url, init) => {
+            attempts++;
+            return fetch(url, { ...init, headers: { ...init.headers, cookie: shared.cookie } });
+          },
         }) as unknown as FeedSource),
       });
       feedsOpen.push({ close: dash.stop });
-      return { ...dash, state };
+      return { ...dash, state, retried: () => attempts > 1 };
     });
     const both = (check: (s: typeof initialState) => boolean) => pages.every(p => check(p.state.get()));
     ok("both dashboards are live and have the retained control", await until(() => both(s =>
@@ -215,8 +219,9 @@ try {
     for (const socket of sockets) socket.destroy();
     const missed = await source.multicast("post during observer outage", { channel: chatChannel });
     ok("both dashboards show the interrupted feed", await until(() => both(s => s.connection === "reconnecting"), 5000));
-    offline = false;
+    ok("both clients retry while the observer is offline", await until(() => pages.every(p => p.retried())));
     await fixture.seedMembership(writer.principal, { live: [chatChannel, channel, "rebound-chat"], durable: [] });
+    offline = false;
     ok("both dashboards recover membership without plugin names", await until(() => both(s =>
       s.connection === "connected" && JSON.stringify(s.membership).includes("rebound-chat") && visible(JSON.stringify(s.membership))), 25_000));
     const after = await read("activity");
