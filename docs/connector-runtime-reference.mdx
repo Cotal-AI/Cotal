@@ -242,6 +242,11 @@ The shared connector marks a newly received durable channel copy historical when
 component. The component owns pending deliveries and their timers. Connector integrations keep
 using the same `MeshAgent` methods and exported inbox types.
 
+When focus starts, the inbox records the CHAT position and a separate position for each concrete
+plugin channel on EXT. If a position read fails, the connector refuses to enter focus. A worker
+handoff preserves the positions. If the route later changes or a newly joined plugin channel has
+no starting position, recall lists the affected channel in `droppedChannels`.
+
 The connector acknowledges a durable message at its integration's handoff boundary.
 For Claude hooks, a clean stdout-write receipt commits the batch. That receipt proves OS acceptance, not that the model read or applied it.
 See [Hook acknowledgement](claude-connector-reference.mdx#hook-acknowledgement).

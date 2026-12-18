@@ -36,6 +36,7 @@ import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
 import type { InboxItem } from "../src/agent.js";
 import { pickFreePort } from "./_free-port.js";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await pickFreePort();
@@ -402,7 +403,59 @@ try {
   rmSync(dir, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
-const EXPECTED_CELLS = 40;
+// Both directions matter: a smaller CHAT position repeats old plugin posts, a larger one skips new posts.
+for (const offset of [0, 9]) {
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel, chatChannel } = fixture;
+  let seat: MeshAgent | undefined;
+  try {
+    const reader = await fixture.mintAgent({ read: [channel] });
+    const writer = await fixture.mintAgent({ post: [channel, chatChannel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { name: "thread-writer", kind: "agent" } });
+    await publisher.start();
+    seat = new MeshAgent({ name: "thread-reader", servers, space, kind: "agent", tls: false, id: reader.actor,
+      creds: reader.creds, lifecycleUid: reader.lifecycleUid, subscribe: [channel], allowSubscribe: [channel], allowPublish: [] });
+    seat.on("error", () => {});
+    await seat.start();
+    const old = await publisher.multicast("before focus", { channel });
+    for (let i = 0; i < 50 && !seat.inboxCount(); i++) await sleep(100);
+    for (let i = 0; i < offset; i++) await publisher.multicast(`chat ${i}`, { channel: chatChannel });
+    check(`CHAT ${offset}: the reader drained the prior thread post at EXT 1`,
+      seat.drainInbox().some((item) => item.id === old.id) && await seat.ep.chatFrontier() === offset &&
+      await seat.ep.channelFrontier(channel) === 1);
+    await seat.setAttention("focus");
+    const first = await publisher.multicast("first in focus", { channel });
+    const second = await publisher.multicast("second in focus", { channel });
+    const recall = await seat.recallAmbient();
+    check(`CHAT ${offset}: focus returns only the two newer posts on the exact plugin thread`,
+      recall.items.length === 2 && recall.items[0]?.id === first.id && recall.items[1]?.id === second.id &&
+      !recall.droppedChannels.includes(channel), { texts: recall.items.map((item) => item.text), dropped: recall.droppedChannels });
+    if (offset === 9) {
+      const config = seat.config;
+      const handoff = JSON.parse(JSON.stringify(await seat.suspendForHandoff()));
+      seat = new MeshAgent(config, undefined, { handoff });
+      seat.on("error", () => {});
+      await seat.start();
+      // Join replay can put older posts in the pull buffer. Check the fresh post in recall itself.
+      const fresh = await publisher.multicast("after handoff", { channel });
+      const resumed = await seat.recallAmbient();
+      check("the fresh post comes from the restored focus position, outside join replay",
+        resumed.items.some((item) => item.id === fresh.id) && !resumed.droppedChannels.includes(channel) &&
+        !seat.peekInbox().some((item) => item.id === fresh.id));
+      const inbox = cotalToolSpecs(config, "smoke").find((t) => t.name === "cotal_inbox")!;
+      const result = await inbox.run(seat, config, { peek: true });
+      check("the replacement worker keeps the exact thread's focus position",
+        seat.attention === "focus" && !result.isError && !result.text.includes("before focus") &&
+        !result.text.includes("could not be recalled completely") &&
+        ["first in focus", "second in focus", "after handoff"].every((text) => result.text.split(text).length === 2),
+        { buffered: seat.peekInbox().map((item) => item.text), inbox: result.text });
+    }
+  } finally {
+    try { await seat?.stop(); } finally { await fixture.close(); }
+  }
+}
+const EXPECTED_CELLS = 46;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
