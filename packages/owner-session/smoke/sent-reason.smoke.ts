@@ -61,6 +61,8 @@ const PRECISE_UNKNOWN = { kind: "unknown", code: "internal", message: "the harne
 class FakeSeat implements SessionTransport {
   readonly seat = { owner: "u_alice", actor: "coder" };
   presenceNow: SeatPresence | undefined = at(1);
+  generation = 0;
+  credentialGeneration() { return this.generation; }
   calls: { command: string; args: Record<string, unknown>; pin?: ProcessPin }[] = [];
   answers = new Map<string, (args: Record<string, unknown>) => unknown | Promise<unknown>>();
   private presenceListeners = new Set<() => void>();
@@ -388,7 +390,7 @@ for (const [label, wrong] of [
 }
 
 // The list can settle a steer before the call reports that it was pending.
-for (const test of ["started", "refused", "unknown", "key", "thread", "run", "process", "stale", "evicted"] as const) {
+for (const test of ["started", "refused", "unknown", "key", "thread", "run", "process", "credential", "stale", "evicted"] as const) {
   const seat = new FakeSeat();
   seat.answers.set("sent", () => list(1));
   let reject!: (e: Error) => void;
@@ -406,6 +408,8 @@ for (const test of ["started", "refused", "unknown", "key", "thread", "run", "pr
   seat.presenceNow = test === "process" ? { ...at(2), lifecycleUid: "v".repeat(26) } : at(2);
   await s.refreshSent();
   check(`${test}: a valid steer row arrived before the reply`, s.state().readBack.some((r) => r.kept && r.item.id === STEER_ID), s.state().readBack);
+  if (test === "process") seat.presenceNow = at(2); // Only the list came from the other lifecycle.
+  if (test === "credential") seat.generation++;
   if (test === "stale" || test === "evicted") {
     seat.presenceNow = at(3);
     seat.answers.set("sent", () => {
