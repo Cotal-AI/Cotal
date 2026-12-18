@@ -439,7 +439,8 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   with the steer's own state `pending`. The call still rejects if the current read-back list
   already shows `started`, `refused` or `unknown` for that steer. In that case the session shows
   the final state by the time the caller handles the rejection. Otherwise it shows `taken` until
-  the seat reports the outcome. `Serves` carries `steerReach` and `steerAs` while the seat serves
+  the seat reports the outcome. In either order, the list settles a steer only when its id, key,
+  thread, run and original process match. `Serves` carries `steerReach` and `steerAs` while the seat serves
   steer and says so. A steer keeps its key. Asking again with it is a lookup only once
   the agent has answered for that key, with the steer's item or its own state: the agent binds a key
   when it hands the words over, and then answers what it answered first without handing them over
