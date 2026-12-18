@@ -154,7 +154,10 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
       };
       return { exchangeMessage, transport };
     }
-    return { space, participant, close, openPeer, idpUrl, seatBearerUrl: seatBearerSeconds ? `${origin}/fixture-seat-bearer` : undefined, async readManagerLease(instanceId) {
+    return { space, participant, close, openPeer, idpUrl, servers, publicUrl: service.publicUrl.replace(/\/$/, ''), sentinelCreds: discovery.sentinelCreds, owner,
+      async idpToken() { return (await (await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${session}` } })).json()).token; },
+      grant(actor, scope) { grantActor(authState, { owner, actor, scope: [...scope], allowSubscribe: [], allowPublish: [] }); },
+      seatBearerUrl: seatBearerSeconds ? `${origin}/fixture-seat-bearer` : undefined, async readManagerLease(instanceId) {
       if (!leaseReader) {
         const lifecycleUid = mintLifecycleUid();
         leaseReader = new CotalEndpoint({ space, servers, lifecycleUid,

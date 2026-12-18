@@ -24,6 +24,7 @@
  * today.
  *
  * Capability labels (describe/grant vocabulary, one per tier class):
+ *   manager.agent-apps list installed versions on this exact Manager's computer
  *   manager.vitals read host CPU, memory and filesystem capacity on this exact Manager
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
@@ -134,6 +135,25 @@ const STOP_IMPACT_SCHEMA = {
       },
     },
   },
+} as const;
+
+const AGENT_APPS_INPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["op"], properties: { op: { const: "list" } },
+} as const;
+const AGENT_APPS_OUTPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["apps"],
+  properties: { apps: { type: "array", maxItems: 64, items: {
+    type: "object", additionalProperties: false, required: ["name", "state"],
+    properties: {
+      name: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      state: { enum: ["installed", "missing", "unreported"] },
+      version: { type: "string", maxLength: 80, pattern: "^[0-9][0-9A-Za-z.+-]{0,79}$" },
+    },
+    oneOf: [
+      { properties: { state: { const: "installed" } }, required: ["version"] },
+      { properties: { state: { enum: ["missing", "unreported"] } }, not: { required: ["version"] } },
+    ],
+  } } },
 } as const;
 
 const VITALS_OUTPUT_SCHEMA = {
@@ -867,6 +887,7 @@ const SET_LIMITS_OUTPUT = {
 } as const;
 
 const ROWS: CommandRow[] = [
+  { name: "agent-apps", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
   { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
   { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
   { name: "ps", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
@@ -1165,9 +1186,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  64 = `show-persona` reports the template's pinned variant when it has one.
  *
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
- *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it. */
+ *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
+ *
+ *  66 = `agent-apps` reads installed application versions from the owning service. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1219,6 +1242,7 @@ export function managerBrowserContractSource(): BrowserContractSource {
  *  the command's output value (the compiled output contract validates it at the serve boundary).
  *  Kept as a narrow interface so the contract module stays broker-free. */
 interface ManagerServiceHandlers {
+  agentApps(ctx: EpServeContext): Promise<unknown>;
   vitals(ctx: EpServeContext): ManagerVitals | Promise<ManagerVitals>;
   status(ctx: EpServeContext): ManagerStatus | Promise<ManagerStatus>;
   ps(ctx: EpServeContext): unknown | Promise<unknown>;

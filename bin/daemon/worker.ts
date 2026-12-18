@@ -24,7 +24,7 @@ import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
-import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
+import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import type { ManagerControl } from "./manager-unit.js";
 
@@ -222,6 +222,27 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
   };
 }
 
+async function readAppVersions(req: Extract<WorkerRequest, { op: "agent-app-versions" }>, { managers, opts }: WorkerRequestDependencies, connection: WorkerConnection) {
+  const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
+  const checkTarget = () => {
+    const current = managers.status(req.space);
+    if (connection.disconnect?.closed() || current.state !== "answering" || current.instanceId !== req.instanceId || current.pid !== req.pid || !managers.hasLiveChild(req.space))
+      throw new Error("Manager is no longer current");
+  };
+  let result;
+  try {
+    checkTarget();
+    const owner = await opts.stopAllowed?.();
+    if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) throw new Error("Service ownership is unconfirmed");
+    checkTarget();
+    result = await agentAppVersions(checkTarget);
+    checkTarget();
+  } catch {
+    return connection.write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "Application inventory unavailable." } });
+  }
+  return connection.write({ ...base, ok: true, result });
+}
+
 function workerRequests(deps: WorkerRequestDependencies) {
   const { opts, machineHome, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, status, snapshotStatus, observeRequest, resumed } = deps;
   const log = opts.log ?? (() => {});
@@ -234,6 +255,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       counters.requestsRefused++;
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
+    if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
     if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {

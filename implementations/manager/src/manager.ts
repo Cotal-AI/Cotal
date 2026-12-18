@@ -150,6 +150,8 @@ export interface ManagerOptions {
   installedExtensions?: boolean;
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
+  /** Only the machine service can answer for the applications on this computer. */
+  readAgentApps?: (space: string, instanceId: string) => Promise<unknown>;
   /** Optional, same-user application PATH reader supplied by the hosted composition root. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
@@ -849,6 +851,7 @@ export class Manager {
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
+    config.readAgentApps = opts.readAgentApps;
     config.pooled = opts.pooled === true;
     config.execution = opts.execution === "none" ? "none" : "runtime";
     if (!this.config.remoteAuthority) {

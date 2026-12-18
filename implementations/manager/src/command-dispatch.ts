@@ -339,6 +339,7 @@ export class CommandDispatch {
       return a;
     };
     return managerCommandDefs({
+      agentApps: (ctx) => this.serveGated(ctx, () => this.serveAgentApps(ctx)),
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
       setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),
       status: (ctx) => this.serveStatus(ctx),
@@ -573,6 +574,16 @@ export class CommandDispatch {
         return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
       })),
     });
+  }
+
+  private async serveAgentApps({ subject }: EpServeContext): Promise<unknown> {
+    const authority = this.remoteAuthority;
+    if (!authority || !this.config.readAgentApps || this.config.execution === "none" || this.config.pooled)
+      throw new EpEnvelopeError("unimplemented", "This Manager cannot read applications from an owned computer service.", undefined, "not-executed");
+    if (subject.route !== "inst" || subject.instanceId !== this.managerInstanceId || subject.instanceId !== authority.instanceId || subject.caller.owner !== authority.owner)
+      throw new EpEnvelopeError("permission-denied", "Only the owner can read applications on this Manager instance.", undefined, "not-executed");
+    try { return await this.config.readAgentApps(this.config.space, subject.instanceId); }
+    catch { throw new EpEnvelopeError("unavailable", "The computer service could not confirm application versions."); }
   }
 
   /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */
