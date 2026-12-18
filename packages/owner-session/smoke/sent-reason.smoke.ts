@@ -389,6 +389,50 @@ for (const [label, wrong] of [
   r.s.close();
 }
 
+// No queued row was ever visible. Only the matching reply can start tracking this item.
+for (const kind of ["turn", "command"] as const) {
+  for (const test of ["taken", "started", "cancelled", "refused", "unknown", "prior", "other kind", "process", "credential", "stale", "evicted"] as const) {
+    const seat = new FakeSeat();
+    const reason = test === "unknown" ? PRECISE_UNKNOWN : PRECISE;
+    const status = test === "taken" || test === "started" || test === "cancelled" ? { status: test }
+      : { status: reason.kind, code: reason.code };
+    const command = (kind === "command") !== (test === "other kind");
+    const row = command ? { ...commandRow(Q), ...status } : status;
+    seat.answers.set("sent", () => list(1, test === "prior" ? row : undefined));
+    seat.answers.set("sent-item", () => detailOf(reason));
+    const reply = gated(() => ({ id: Q }));
+    seat.answers.set(kind, reply.answer);
+    const s = openSession(seat);
+    await settle();
+    const observed: string[] = [];
+    s.subscribe(({ sent }) => { if (sent[0]) observed.push(sent[0].state.kind); });
+    const send = kind === "turn" ? s.turn(WORDS) : s.run({ target: "command", name: "review" });
+    seat.presenceNow = test === "process" ? { ...at(2), lifecycleUid: "v".repeat(26) } : at(2);
+    seat.answers.set("sent", () => list(2, row));
+    await s.refreshSent();
+    check(`${kind} ${test}: first status visible only in read-back`, s.state().readBack[0]?.item.status === status.status && !observed.length);
+    if (test === "process") seat.presenceNow = at(2);
+    if (test === "credential") seat.generation++;
+    if (test === "stale" || test === "evicted") seat.presenceNow = at(3);
+    if (test === "evicted") {
+      seat.answers.set("sent", () => ({ ...list(3), accepted: 1, dropped: 1 }));
+      await s.refreshSent();
+    }
+    reply.release();
+    const [result] = await Promise.allSettled([send]);
+    const expected = test === "prior" ? "lost" : test === "taken" || test === "started" || test === "cancelled" || test === "refused" || test === "unknown" ? test : "queued";
+    const detail = expected === "refused" || expected === "unknown";
+    await settle();
+    const item = s.state().sent[0];
+    check(`${kind} ${test}: the reply and first notification agree with the matching status`,
+      (test === "prior" ? result.status === "rejected" : result.status === "fulfilled" && result.value.id === Q && result.value.state.kind === expected) &&
+      observed[0] === expected && item?.state.kind === expected, { result, observed, item });
+    check(`${kind} ${test}: one write and only the owed reason read`, seat.count(kind) === 1 && s.state().sent.length === 1 &&
+      seat.count("sent-item") === (detail ? 1 : 0) && (!detail || (item?.detail === "loaded" && "message" in item.state && item.state.message === reason.message)), item);
+    s.close();
+  }
+}
+
 // The list can settle a steer before the call reports that it was pending.
 for (const test of ["started", "refused", "unknown", "key", "thread", "run", "process", "credential", "stale", "evicted"] as const) {
   const seat = new FakeSeat();
