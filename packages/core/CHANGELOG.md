@@ -1,5 +1,19 @@
 # @cotal-ai/core
 
+## 0.210.0
+
+### Minor Changes
+
+- 773f5f9: A computer's owner can use the dedicated `agent-apps` scope to read installed harness versions from its hosted Manager. The read checks the running service and does not check sign-in or change any applications.
+
+### Patch Changes
+
+- 7b4ee24: The listing release fence now awaits the connect recheck, so a listing whose parent edge breaks before it commits is refused cleanly. readAcceptedRow reads the Direct Get status code: a missing row is refused as permission-denied, and any other failed read or an empty body throws instead of a JSON parse error.
+- 8251589: Expose the current channel route and the stream position for a channel. Endpoint observers can opt in to reading the route with their existing permissions.
+- b7d4322: Refuse a chat purge of an isolated plugin thread before changing history, labels or saved settings. For reserved chat names, verify that the same legacy routing epoch still applies before each cleanup step.
+- 5c12727: Use the space's channel route when joining, listing and posting to plugin threads. Chat wildcards no longer select plugin threads as destinations. Show that plugin joins use retained history. Keep plugin attention preferences local, so the roster no longer names muted plugin threads in its hints to senders.
+- 3c38fe9: Signed-in endpoints can list their current grants after `CotalEndpoint.reconnect()` even when the bearer has not changed.
+
 ## 0.209.0
 
 ### Minor Changes

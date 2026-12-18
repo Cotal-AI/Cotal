@@ -1,5 +1,61 @@
 # cotal-ai
 
+## 0.210.0
+
+### Minor Changes
+
+- 773f5f9: A computer's owner can use the dedicated `agent-apps` scope to read installed harness versions from its hosted Manager. The read checks the running service and does not check sign-in or change any applications.
+- 696e30b: An agent has one start chain, set at the first launch of its permanent ID and copied unchanged to any later lifecycle; it is found by permanent ID, never by alias, and stays readable after lifecycles end, an alias is reused or the identity is revoked. Only a linker whose own non-empty launch chain lies within that chain, or a launch with no starting entity for an agent whose chain is empty, may link a later lifecycle of an agent that has a chain; an agent with no chain is relinked only while policy is not enabled; no link is made while the agent's current lifecycle has a live row, or to a lifecycle another agent's identity already names; and a chain is never repaired. A run's starter entity is resolved once when the run is admitted, from the identity link of the caller's lifecycle before its ledger row kind, and recorded on the admission as the new optional `starter`, so a run's helpers carry its agent and that agent's chain after the agent restarts. A reader that predates `starter` refuses an admission carrying it. A forbid reached through a start chain tests its subject-side conditions on the matched entity.
+
+### Patch Changes
+
+- f08f3ef: Include retained plugin history and its delivery checkpoint in full backups after switch-off. Registry-only backups still omit messages. Restoring plugin history remains unsupported.
+- 6966f9e: Name chat history in the offline clear preview. Clearing chat leaves retained plugin posts in place, while the space deletion preview counts them.
+- 3585401: Tell local operators when plugin history remains after clearing chat. Show that its limits are unavailable while plugin channels are off.
+- 90f8423: Verify the selected CLI generation before moving a hosted Manager with custodied seats. A staged update can leave npm listing the previous version.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [f08f3ef]
+- Updated dependencies [8251589]
+- Updated dependencies [23e1b2d]
+- Updated dependencies [97b7847]
+- Updated dependencies [6966f9e]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b32d6a9]
+- Updated dependencies [2265111]
+- Updated dependencies [558e21b]
+- Updated dependencies [029e593]
+- Updated dependencies [b7d4322]
+- Updated dependencies [3ced3c3]
+- Updated dependencies [205cac2]
+- Updated dependencies [99e8919]
+- Updated dependencies [3585401]
+- Updated dependencies [e62870e]
+- Updated dependencies [97eb66a]
+- Updated dependencies [73f6480]
+- Updated dependencies [8723500]
+- Updated dependencies [6b7aa46]
+- Updated dependencies [0b354cb]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+- Updated dependencies [6f3b144]
+- Updated dependencies [a6f92a0]
+- Updated dependencies [1e4db78]
+- Updated dependencies [82ba090]
+- Updated dependencies [935e7d2]
+- Updated dependencies [a2cc2ef]
+- Updated dependencies [512a84d]
+  - @cotal-ai/core@0.210.0
+  - @cotal-ai/auth@0.210.0
+  - @cotal-ai/cli@0.210.0
+  - @cotal-ai/connector-core@0.210.0
+  - @cotal-ai/manager@0.210.0
+  - @cotal-ai/owner-session@0.210.0
+  - @cotal-ai/workspace@0.210.0
+  - @cotal-ai/delivery@0.210.0
+  - @cotal-ai/registry@0.210.0
+  - @cotal-ai/runtime@0.210.0
+  - @cotal-ai/seat@0.210.0
+
 ## 0.209.0
 
 ### Patch Changes

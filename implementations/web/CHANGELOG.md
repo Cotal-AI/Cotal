@@ -1,5 +1,13 @@
 # @cotal-ai/web
 
+## 0.210.0
+
+### Patch Changes
+
+- 0c1eb12: Show a reconnecting dashboard when its observer loses the broker connection. Read recent activity and the open channel again when live updates resume.
+- 8e051fb: Refresh recent messages after a dashboard reconnect even if a history request from before the interruption is still in flight.
+- 4e4e361: Keep isolated plugin channels out of shared dashboard history, channel lists, roster preferences, membership and live feeds. Preserve ordinary chat under the same names in legacy spaces.
+
 ## 0.209.0
 
 No changes in this release.
