@@ -7289,9 +7289,9 @@ publish is `permission-denied`, `not-executed`. A refused reply read is `permiss
 outcome is `not-executed` only when the publish was refused too, else `unknown`; it is still
 `permission-denied` when the deadline passes before the caller learns whether the publish was
 refused. A deadline is
-`deadline-exceeded`, `unknown`. The caller does not call `describe` first: it embeds the cluster
-artifacts and pins their digests, and calls `describe` only to learn which revision an agent serves
-after a `contract-mismatch`.
+`deadline-exceeded`, `unknown`. The caller embeds the cluster artifacts and pins their digests.
+It can call `describe` to learn which revision an agent serves after a `contract-mismatch`.
+The commands in §13.22 that require discovery call `describe` before the command instead.
 
 The sentinel is safe because a serving credential may publish only under its own literal
 `<pOwner>.<pActor>.<pUid>` with endpoint `agent`. `_nr` is neither, and no row can name it, so no
