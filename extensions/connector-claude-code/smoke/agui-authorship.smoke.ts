@@ -29,7 +29,12 @@
  *
  * Run: npx tsx extensions/connector-claude-code/smoke/agui-authorship.smoke.ts
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { turnImagesPrompt } from "@cotal-ai/connector-core";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
+import { promptWithImages } from "../src/turn-images.js";
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = (r: ReturnType<ReturnType<typeof createClaudeMapper>["map"]>) => (r !== null && "runId" in r ? r : null);
 
@@ -190,8 +195,74 @@ const mapAll = (entries: ClaudeEntry[]) => {
   c("an owner's turn publishes its words", JSON.stringify(events).includes(MINE));
 }
 
+// An owner's turn with images. The connector hands Claude Code the images in text it writes after
+// the owner's words: one line naming the held reference on a linked conversation, one line per file
+// on a launched seat. That text is the connector's and names a reference or a local path, so the
+// plane publishes the owner's words alone and says how many images came with them.
+{
+  const ownerTurn = (uuid: string, text: string): ClaudeEntry =>
+    mk({ uuid, type: "user", origin: { kind: "plugin", name: "cotal", asUser: true }, promptSource: "system", message: { content: [{ type: "text", text }] } } as never);
+  const typed = (uuid: string, content: unknown): ClaudeEntry =>
+    mk({ uuid, type: "user", origin: { kind: "human" }, promptSource: "typed", message: { role: "user", content } } as never);
+  const said = (events: Record<string, unknown>[]): string[] =>
+    events.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => String(e.delta));
+  const images = (events: Record<string, unknown>[]): unknown =>
+    (events.find((e) => e.type === "RUN_STARTED")?.cotal as Record<string, unknown> | undefined)?.images;
+  const WORDS = "what is this?\n\nlook at the corner";
+  const REFERENCE = `turn-images-${"ab".repeat(16)}`;
+  const GIF = { mimeType: "image/gif" as const, data: "R0lGODlhAQABAAAAACw=" };
+  const dir = mkdtempSync(join(tmpdir(), `cotal-claude-images-${"cd".repeat(16)}-`));
+  try {
+    const linked = mapAll([ownerTurn("linked", turnImagesPrompt(WORDS, 2, REFERENCE))]).events;
+    c("a linked owner turn with images publishes the owner's words alone", JSON.stringify(said(linked)) === JSON.stringify([WORDS]), said(linked).map((t) => t.length));
+    c("...and neither the reference nor the handoff line reaches the wire", !JSON.stringify(linked).includes(REFERENCE) && !JSON.stringify(linked).includes("came with this message"));
+    c("...and its run says two images came with it", images(linked) === 2, images(linked));
+
+    const linkedAlone = mapAll([ownerTurn("linked-alone", turnImagesPrompt("", 1, REFERENCE))]).events;
+    c("a linked owner turn of an image alone publishes no text message",
+      linkedAlone.some((e) => e.type === "RUN_STARTED") && !linkedAlone.some((e) => String(e.type).startsWith("TEXT_MESSAGE")), linkedAlone.map((e) => e.type));
+    c("...and its run says one image came with it", images(linkedAlone) === 1 && !JSON.stringify(linkedAlone).includes(REFERENCE), images(linkedAlone));
+
+    const launched = mapAll([ownerTurn("launched", promptWithImages(dir, WORDS, [GIF, GIF]))]).events;
+    c("a launched owner turn with images publishes the owner's words alone", JSON.stringify(said(launched)) === JSON.stringify([WORDS]), said(launched).map((t) => t.length));
+    c("...and no file path reaches the wire", !JSON.stringify(launched).includes(dir) && !JSON.stringify(launched).includes("[Image "));
+    c("...and its run says two images came with it", images(launched) === 2, images(launched));
+
+    const launchedAlone = mapAll([ownerTurn("launched-alone", promptWithImages(dir, "", [GIF]))]).events;
+    c("a launched owner turn of an image alone publishes no text message and counts one image",
+      images(launchedAlone) === 1 && !launchedAlone.some((e) => String(e.type).startsWith("TEXT_MESSAGE")) && !JSON.stringify(launchedAlone).includes(dir),
+      launchedAlone.map((e) => e.type));
+
+    // Only the connector's own submission is read this way. The same text typed at the keyboard is
+    // the person's, and an owner's words that only resemble the connector's lines stay whole.
+    const handoff = turnImagesPrompt(WORDS, 2, REFERENCE);
+    const atKeyboard = mapAll([typed("typed-handoff", handoff)]).events;
+    c("the same text typed at the keyboard is published as typed, with no image count",
+      JSON.stringify(said(atKeyboard)) === JSON.stringify([handoff]) && images(atKeyboard) === undefined, images(atKeyboard));
+    for (const [label, text] of [
+      ["a count line with no reference", `${WORDS}\n\n2 images came with this message.`],
+      ["a count that does not match its wording", turnImagesPrompt(WORDS, 2, REFERENCE).replace("2 images", "1 images")],
+      ["an image line that names no file of a seat's image folder", `${WORDS}\n\n[Image 1: cat.png]`],
+      ["image lines that do not count from one", promptWithImages(dir, WORDS, [GIF, GIF]).replace("[Image 1: ", "[Image 3: ")],
+      ["the connector's line followed by more words", `${handoff}\n\nand one more thing`],
+    ] as const) {
+      const kept = mapAll([ownerTurn(`kept-${label}`, text)]).events;
+      c(`an owner's words stay whole: ${label}`, JSON.stringify(said(kept)) === JSON.stringify([text]) && images(kept) === undefined, images(kept));
+    }
+    c("an owner turn with no image carries no image count", images(mapAll([ownerTurn("plain", MINE)]).events) === undefined);
+
+    // A prompt typed with images attached: the count of its image blocks, bounded as a turn's is.
+    const block = { type: "image", source: { type: "base64", media_type: "image/gif", data: GIF.data } };
+    const attached = mapAll([typed("attached", [block, { type: "text", text: MINE }])]).events;
+    c("a typed prompt with an image attached says one image and keeps its words", images(attached) === 1 && JSON.stringify(said(attached)) === JSON.stringify([MINE]), images(attached));
+    c("a typed prompt with more images than a turn may carry reports that bound", images(mapAll([typed("many", Array.from({ length: 20 }, () => block))]).events) === 16);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // Keep the cell count explicit so a deleted case cannot silently reduce coverage.
-const EXPECTED = 22;
+const EXPECTED = 40;
 c(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 
 console.log(`agui-authorship smoke: ${pass} passed, ${fail} failed`);

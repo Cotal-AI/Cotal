@@ -46,7 +46,7 @@ export {
   type AgentCommand, type AgentTurn, type AgentUsage, type CommandDispatch, type CommandDispatcher, type CommandQueue,
 } from "./agent-commands.js";
 export {
-  TURN_IMAGES_MAX_BYTES, TURN_IMAGES_MAX_MS, TURN_IMAGES_NOT_HELD, TURN_IMAGES_TOOL, TurnImageStore, turnImagesPrompt,
+  TURN_IMAGES_MAX_BYTES, TURN_IMAGES_MAX_MS, TURN_IMAGES_NOT_HELD, TURN_IMAGES_TOOL, TurnImageStore, splitTurnImagesPrompt, turnImagesPrompt,
   type TurnImageBounds,
 } from "./turn-image-store.js";
 export { firstCommandEnv } from "./first-command.js";
