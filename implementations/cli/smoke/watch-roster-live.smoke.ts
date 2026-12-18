@@ -64,7 +64,25 @@ try {
         check("the observer inventory omits a plugin name present in the registry but outside its grants",
           !watch.out.includes(fixture.hiddenChannel), snapshots(watch).at(-1)?.channels);
       } finally { await killAndAwaitExit(watch.child); }
+      const inventory = cli("inventory", ["channel", "--creds", file, "--json"], env, fixture);
+      const [code] = await once(inventory.child, "close", { signal: AbortSignal.timeout(20_000) });
+      check("the channel registry inventory shows the ordinary entry without the isolated plugin name",
+        code === 0 && inventory.out.includes(fixture.chatChannel) && !inventory.out.includes(fixture.hiddenChannel), inventory.out);
+      const shown = cli("isolated-show", ["channel", "show", fixture.hiddenChannel, "--creds", file, "--json"], env, fixture);
+      const [shownCode] = await once(shown.child, "close", { signal: AbortSignal.timeout(20_000) });
+      check("channel show does not apply the stale per-thread replay override",
+        shownCode === 0 && !Object.hasOwn(JSON.parse(shown.out).result.registry.channels, fixture.hiddenChannel), shown.out);
     } finally { unlinkSync(file); }
+    const sender = await fixture.mintAgent({ post: ["new-chat"] });
+    const senderFile = join(home, "sender.creds");
+    writeFileSync(senderFile, sender.creds, { mode: 0o600 });
+    try {
+      const post = cli("new-chat", ["send", "-c", "new-chat", "hello", "--creds", senderFile, "--json"], env, fixture);
+      const [code] = await once(post.child, "close", { signal: AbortSignal.timeout(20_000) });
+      check("an unregistered chat warning lists ordinary names without the isolated plugin name",
+        code === 0 && post.out.includes("CHANNEL_UNREGISTERED") && post.out.includes(fixture.chatChannel) &&
+        !post.out.includes(fixture.hiddenChannel), post.out);
+    } finally { unlinkSync(senderFile); }
   } finally { await fixture.close(); }
 
   await setupSpaceStreams({ servers: server, space });

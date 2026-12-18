@@ -685,7 +685,11 @@ root's default `.cotal/channels.json` would undo at the next start warns that it
 Inspects and edits the channel registry: replay and delivery policy, description, and joiner instructions. `live` has no per-member backstop; it does not disable ACL-bounded retained history. Changing a channel's delivery class does not settle already pending durable copies. `--delivery durable` requires a registered static-auth or user-auth space; an open or unregistered target has no established delivery-service support. A recorded auth mode does not prove that daemon is currently healthy. ACL
 semantics (who may read or post) are set at mint / provision time, not here; see
 [Channels and permissions](channels-and-permissions.mdx). The inventory is bare `cotal channel`;
-there is no `list` subcommand. On a user-auth mesh, the inventory rides your own login as is; `set` and `defaults` edit the registry over a short-lived
+there is no `list` subcommand. The inventory, `channel show` and suggested chat names include
+settings under `ext` only when the space uses legacy routing. Isolated plugin threads use the
+space replay defaults. A saved chat setting cannot make a plugin thread discoverable.
+
+On a user-auth mesh, the inventory rides your own login as is; `set` and `defaults` edit the registry over a short-lived
 channel-writer view, which needs ledger scope `admin` ([Identity & auth](identity-authority.mdx)).
 On a remote user-auth mesh that view is served by the public exchange; space-history `purger`
 and the read-only admin view are not.
