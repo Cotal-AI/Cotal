@@ -39,7 +39,7 @@
     {
       "name": "H2 the pattern rows are dropped",
       "file": "extensions/connector-core/src/agent-channels.ts",
-      "find": "      if (isConcreteChannel(pattern)) continue;\n",
+      "find": "      if (isConcreteChannel(pattern) || !visible(pattern)) continue;\n",
       "replace": "      continue;\n",
       "expectRed": "the family follow is a row of its own, joined, with its membership's health active",
       "cell": "the family follow is a row of its own, joined, with its membership's health active",

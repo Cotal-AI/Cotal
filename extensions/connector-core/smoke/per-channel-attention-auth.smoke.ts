@@ -569,6 +569,13 @@ for (const offset of [0, 9]) {
     const mixed = await start("mixed", [channel, chatChannel], [">"], [channel, chatChannel]);
     const chat = await start("chat", [">", channel], [">"], [">"]);
     const limited = await start("limited", [">"], [">"], []);
+    const service = await fixture.mintAgent({ read: [channel, chatChannel] });
+    const unbound = fixture.endpoint({ creds: service.creds, lifecycleUid: service.lifecycleUid, consume: false,
+      card: { name: "no-route", kind: "endpoint" }, channelModes: { [channel]: "quiet", [chatChannel]: "muted" } });
+    await unbound.start();
+    const unrevealed = (await both.ep.readPresence()).find((p) => p.card.id === unbound.card.id)?.channelModes;
+    check("an endpoint without a routing read shares only ordinary attention",
+      unbound.channelRoutingMode() === undefined && unrevealed?.[chatChannel] === "muted" && !Object.hasOwn(unrevealed, channel), unrevealed);
     const observer = await start("observer", [channel, chatChannel], [], [], "endpoint");
     const modes = (await both.ep.readPresence()).find((p) => p.card.id === observer.id)?.channelModes;
     check("endpoint cards read the broker route", observer.ep.channelRoutingMode() === "isolated");
@@ -621,7 +628,7 @@ for (const offset of [0, 9]) {
     try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
   }
 }
-const EXPECTED_CELLS = 70;
+const EXPECTED_CELLS = 71;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

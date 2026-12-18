@@ -175,10 +175,9 @@ export class EndpointConnection {
     }
   }
 
-  /** A routing reader may share reserved chat names only on a confirmed legacy connection. */
+  /** Authenticated publishers may share reserved names only on a confirmed legacy connection. */
   withholdPluginModes(): boolean {
-    return this.authed && (this.identity.card.kind !== "endpoint" || this.identity.readChannelRoutingProjection) &&
-      this.channelRoutingMode() !== "legacy";
+    return this.authed && this.channelRoutingMode() !== "legacy";
   }
 
   /** Only the credential presented on this admitted wire can contribute plugin discovery rows. */

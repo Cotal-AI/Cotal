@@ -93,8 +93,8 @@ export class AgentSupervision {
         return { ok: false, error: `join: ${(e as Error).message}` };
       }
       if (!isConcreteChannel(ch)) return { ok: false, error: `join: "${ch}" must be a concrete channel (no wildcard)` };
-      const route = this.port.read.channelRoutingMode();
-      if (hasPluginRoot(ch) && route === undefined) return { ok: false, error: ROUTING_UNKNOWN };
+      const route = hasPluginRoot(ch) ? this.port.read.channelRoutingMode() : "legacy";
+      if (route === undefined) return { ok: false, error: ROUTING_UNKNOWN };
       if (!channelInAllow(this.config.allowSubscribe, ch, route === "isolated"))
         return { ok: false, error: `join: "${ch}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]; a spawn can only hand on channels you may read yourself` };
     }
