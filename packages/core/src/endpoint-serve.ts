@@ -107,6 +107,7 @@ interface ServedCommand<C> {
   previousInput?: CompiledContract;
   validate: { args: ContractValidator; output: ContractValidator };
   handler: (ctx: C) => Promise<unknown> | unknown;
+  projectOutput?: (data: unknown) => unknown;
 }
 
 /** A service-route command. `targeted`/`targetModes` are its REGISTERED §13.2/§13.7 admission
@@ -378,8 +379,9 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       await def.handler(ctx);
       return; // cast: the responder MUST NOT reply (§13.5)
     }
-    const data = await def.handler(ctx);
+    let data = await def.handler(ctx);
     returned = true;
+    if (def.projectOutput) data = def.projectOutput(data);
     // §13.7: the reply validates against the output schema BEFORE it is published, under the
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
     // reaches the caller as success.
@@ -821,8 +823,7 @@ function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, c
     ...current,
     digests: { input: digests.input, output: output.closureDigest },
     validate: { args: current.validate.args, output: output.validate },
-    async handler(ctx) {
-      const data = await current.handler(ctx);
+    projectOutput(data) {
       assertOutputValid(current.validate.output, data);
       const page = data as NativeControlsOutput;
       return page.kind === "mcp" ? {

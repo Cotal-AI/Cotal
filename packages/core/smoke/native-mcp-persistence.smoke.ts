@@ -39,6 +39,7 @@ let answer!: (value: EndpointReply) => void;
 let receiveReply: typeof receive | undefined;
 let reads = 0;
 let describes = 0;
+let offered = page([annotated, saved]);
 let describeMode: "missing" | "refused" | "timeout" | undefined;
 let describeReply = false;
 let outputPins: string[] = [];
@@ -79,7 +80,7 @@ const broker = {
   },
 } as unknown as NatsConnection;
 const serving = servePrincipalRoute(broker, "fixture", principal, { endpoint: AGENT_ENDPOINT, cluster: AGENT_CLUSTER,
-  handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: AGENT_CONTRACTS[name]!, handler: () => { reads++; return page([annotated, saved]); } })),
+  handlers: AGENT_CLUSTER.commands.map(({ name }) => ({ command: name, contract: AGENT_CONTRACTS[name]!, handler: () => { reads++; return offered; } })),
 });
 await serving.ready;
 async function call(contract: typeof legacy, outputDigest?: string): Promise<EndpointReply> {
@@ -101,6 +102,11 @@ check("the current pin receives the annotated offers",
   newReply.ok && current.output.validate(newReply.data) && JSON.stringify(newReply.data).includes('"persistence":"saved"'));
 const mismatch = await call(current, `sha256:${"c".repeat(64)}`);
 check("an unknown output pin is refused before dispatch", !mismatch.ok && mismatch.error.code === "contract-mismatch" && reads === 2);
+offered = page([{ ...annotated, persistence: "unknown" }]);
+const invalidLegacy = await call(legacy);
+check("legacy projection reports invalid connector data after dispatch",
+  !invalidLegacy.ok && invalidLegacy.error.code === "internal" && invalidLegacy.error.outcome === "executed" && reads === 3);
+offered = page([annotated, saved]);
 const reader = (target: typeof principal, space = "fixture") => {
   const endpoint = new EndpointPrincipalServe(
     { space, owner: caller.owner, actor: caller.actor, card: { name: "Web" } } as ConstructorParameters<typeof EndpointPrincipalServe>[0],
