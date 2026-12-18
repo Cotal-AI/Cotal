@@ -66,6 +66,32 @@ const list = (runtime: string, seq: number, items: unknown[]) => ({ runtime: { i
   s.close();
 }
 
+// An interrupted observation and an absent process both report unavailable, with different outcomes.
+for (const command of ["command-cancel", "command-state"]) {
+  for (const outcome of ["unknown", "not-executed"] as const) {
+    const seat = new FakeSeat();
+    seat.presenceNow = at("rt1", 1);
+    seat.answers.set("sent", () => list("rt1", 1, [turnRow(A, 1, "queued")]));
+    const failure = new CallRefused("no reply", "unavailable", outcome, { uid: UID, runtimeId: "rt1" });
+    seat.answers.set(command, () => { throw failure; });
+    const s = openSession(seat);
+    await settle();
+    const answer = await (command === "command-cancel" ? s.cancel(A) : s.follow(A)).catch((e: unknown) => e);
+    if (outcome === "not-executed") {
+      check(`${command}: no responder leaves the unfinished item lost`, s.state().sent[0]?.state.kind === "lost");
+    } else {
+      check(`${command}: an interrupted call rejects without losing the queued id`, answer === failure && s.state().sent[0]?.state.kind === "queued");
+      const status = command === "command-cancel" ? "cancelled" : "started";
+      seat.answers.set("sent", () => list("rt1", 2, [turnRow(A, 1, status)]));
+      seat.setPresence({ ...at("rt1", 2), sent: { seq: 2, waiting: 0 } });
+      await settle();
+      check(`${command}: the later list settles the original item`, s.state().sent.length === 1 && s.state().sent[0]?.id === A && s.state().sent[0]?.state.kind === status);
+    }
+    check(`${command} ${outcome}: no retry or resubmission`, seat.sentTo(command).length === 1 && seat.sentTo("turn").length === 0);
+    s.close();
+  }
+}
+
 // ── the process that queued it was replaced: the cancel is refused here, with no call ──
 for (const [what, next] of [["runtime", at("rt2", 2)], ["lifecycle", at("rt1", 2, "v".repeat(26))]] as const) {
   const seat = new FakeSeat();

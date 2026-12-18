@@ -424,6 +424,9 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - `sentDetail(id)` returns `agrees: false` and omits the message when the status or refusal code
   differs from the kept row. The session reads the list again without resending the item.
   If the queue is open, it refreshes both the list and the order, even during a pending queue read.
+- If `cancel(id)` or `follow(id)` is interrupted with an unknown outcome, the call rejects and the
+  session keeps tracking the accepted item. A later list or status read can settle it. If no process
+  answers (`unavailable` with `not-executed`), an unfinished item becomes `lost`.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
