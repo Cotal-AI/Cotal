@@ -21,6 +21,7 @@ import type {
   MessageMeta,
   MulticastOptions,
   Part,
+  PluginMentionPointer,
   Presence,
   PresenceCondition,
   PresenceStatus,
@@ -115,12 +116,15 @@ export interface LogicPort {
     deliveryLease(shard: number): Promise<DeliveryLeaseInfo | undefined>;
     deliveryLeaseHolder(shard: number): Promise<string | undefined>;
     chatFrontier(): Promise<number>;
+    channelRoutingMode(): "legacy" | "isolated" | undefined;
+    channelFrontier(channel: string): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */
     maxPayload(): number;
   };
 
   readonly call: {
+    readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined>;
     joinChannel(channel: string): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }>;
     leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }>;
     invokeService(
