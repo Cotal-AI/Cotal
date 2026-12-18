@@ -144,16 +144,17 @@ export class DeltaJournal {
   /**
    * Write `value`, a record the connector defines, for something its harness reports and never
    * saves. The line is written at once, with the deltas still pending, so the merged source hands
-   * the record back by the harness position it was written at.
+   * the record back by the harness position it was written at. False when the line could not be
+   * written, which `onError` has then been told.
    */
-  record(value: unknown): void {
+  record(value: unknown): boolean {
     if (this.fd === undefined) throw new Error(`delta journal: ${this.opts.path} is closed`);
     if (JSON.stringify(value) === undefined) throw new Error("delta journal: a record must be a JSON value");
     clearTimeout(this.timer);
     this.timer = undefined;
     const deltas = this.pending;
     this.pending = [];
-    this.writeLine(deltas, undefined, [value]);
+    return this.writeLine(deltas, undefined, [value]);
   }
 
   /** Drop what is pending and release the file. */
@@ -176,8 +177,8 @@ export class DeltaJournal {
     if (deltas.length > 0) this.writeLine(deltas);
   }
 
-  private writeLine(deltas: StreamDelta[], ends?: string[], records?: unknown[]): void {
-    if (this.fd === undefined) return;
+  private writeLine(deltas: StreamDelta[], ends?: string[], records?: unknown[]): boolean {
+    if (this.fd === undefined) return false;
     try {
       this.lastWrite = performance.now();
       const record: Omit<DeltaRecord, "anchor" | "ts"> = { deltas, ...(ends ? { ends } : {}), ...(records ? { records } : {}) };
@@ -185,8 +186,9 @@ export class DeltaJournal {
       for (let at = 0; at < line.length; ) at += writeSync(this.fd, line, at);
     } catch (e) {
       this.opts.onError(e as Error);
-      return;
+      return false;
     }
     this.opts.onWrite();
+    return true;
   }
 }

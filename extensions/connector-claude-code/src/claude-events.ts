@@ -8,7 +8,7 @@ import {
 import { createClaudeMapper, type ClaudeEntry, type ClaudeMapper } from "./agui-map.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
 import { ClaudeStreamPrimer, OrderedTranscript, StreamJournal } from "./claude-stream.js";
-import type { ModDelta } from "./command-frames.js";
+import type { ModCompaction, ModDelta } from "./command-frames.js";
 
 /** The session's AG-UI emitter holder, over the transcript merged with the delta journal. Before it
  *  closes a turn's run, it ends the streams of the turn no saved entry closed, so their end is read
@@ -30,12 +30,17 @@ export interface ClaudeEventPlane {
   openTurn(): { threadId: string; runId: string; promptId: string } | undefined;
   /** Journal reply text the mod relayed. Dropped until the plane has adopted its transcript. */
   deltas(list: readonly ModDelta[]): void;
+  /** Journal one edge of a compaction the mod relayed. Dropped until the plane has adopted its transcript. */
+  compaction(edge: ModCompaction): void;
+  /** Persist the connected transcript and journal boundary before adopting the transcript. */
+  prepareConnectedTranscript(path: string, cut: string): Promise<void>;
+  /** The mod's reader was replaced or went away: the compactions open lose their feed. */
+  feedLost(): void;
   stop(): void;
 }
 
 /** The managed and personal native paths use the same transcript, WAL and recovery semantics. */
-export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, env: NodeJS.ProcessEnv,
-  initialSource?: DurableSource<ClaudeEntry>): ClaudeEventPlane {
+export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, env: NodeJS.ProcessEnv): ClaudeEventPlane {
   const stop = new AbortController();
   const waitLive = (): Promise<void> => new Promise((resolve, reject) => {
     const release = () => {
@@ -54,23 +59,29 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   const own = agent.eventPlane.principal();
   const principal = principalKey(own.owner, own.actor).key;
   const workspaceRoot = resolveEventsStateRoot(env);
-  let source = initialSource;
+  const walDir = (threadId: string) => ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
+  const openWal = (walPath: string, threadId: string) => EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
+  let source: DurableSource<ClaudeEntry> | undefined;
+  let connectedSource: DeltaMergedSource<ClaudeEntry> | undefined;
   let mapper: ClaudeMapper | undefined;
   let thread: string | undefined;
   let streamPrimer: ClaudeStreamPrimer | undefined;
   const journal = new StreamJournal({
-    path: async (threadId) => (await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId })).deltaJournalPath,
+    path: async (threadId) => (await walDir(threadId)).deltaJournalPath,
     wake: (path) => events.flush(path),
   });
   stop.signal.addEventListener("abort", () => journal.close());
   const events = new ClaudeEventHolder(async (transcriptPath, sessionSource) => {
     const s = await journal.open(transcriptPath);
-    const merged = new DeltaMergedSource(new OrderedTranscript(source ??= await createBoundClaudeTranscriptSource(transcriptPath, sessionSource), transcriptPath), s.journalPath);
+    const merged = connectedSource ?? new DeltaMergedSource(
+      new OrderedTranscript(source ??= await createBoundClaudeTranscriptSource(transcriptPath, sessionSource), transcriptPath),
+      s.journalPath,
+    );
     await waitLive();
     const threadId = basename(transcriptPath, ".jsonl");
-    const { walPath, subjectPath } = await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId });
+    const { walPath, subjectPath } = await walDir(threadId);
     const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
-    const wal = await EventWal.open(walPath, { space: config.space, threadId, principal, subjectMayExist: false });
+    const wal = await openWal(walPath, threadId);
     const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
     const cursor = wal.frontier.sourceCursor;
     const stream = {
@@ -81,6 +92,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     const unmeasured = new Set<string>();
     thread = threadId;
     mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream,
+      lostCompactionEnd: (attemptId) => journal.lost(attemptId),
       onUnmeasured: (what) => {
         if (unmeasured.has(what)) return;
         unmeasured.add(what);
@@ -100,6 +112,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
       return new DeltaMergedSource(s.transcript, s.journalPath).end();
     },
     onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
+    endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
     waitLive,
   });
   events.endStreams = () => journal.endStreams();
@@ -110,6 +123,19 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
       return turn && thread !== undefined ? { threadId: thread, ...turn } : undefined;
     },
     deltas: (list) => journal.deltas(list),
+    compaction: (edge) => journal.compaction(edge),
+    async prepareConnectedTranscript(path, cut) {
+      const { transcript, journalPath } = await journal.open(path);
+      const merged = new DeltaMergedSource(transcript, journalPath);
+      const threadId = basename(path, ".jsonl");
+      const { walPath } = await walDir(threadId);
+      const wal = await openWal(walPath, threadId);
+      // Checkpoint both positions before the command mod can journal the first edge.
+      if (wal.pending === null && wal.frontier.sourceCursor === undefined)
+        await wal.advanceCursorOnly(merged.start(cut));
+      connectedSource = merged;
+    },
+    feedLost: () => journal.feedLost(),
     stop: () => stop.abort(),
   };
 }

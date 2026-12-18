@@ -42,6 +42,7 @@
  */
 import { AGUI_EVENT_TYPE, AGUI_FRAME_KIND, isAguiFramePart, registry, type Part, type PartRenderer } from "@cotal-ai/core";
 import { RUN_STARTED_EVENT, TOOL_RESULT_EVENT, runStartedValue, toolResultValue } from "./agui.js";
+import { COMPACTION_EVENT, CompactionLines, compactionLine, compactionValue } from "./agui-compaction.js";
 
 /** One event, as untrusted input. Every read is guarded; nothing here trusts a producer. */
 type LooseEvent = Record<string, unknown>;
@@ -116,6 +117,7 @@ function renderEvents(events: readonly LooseEvent[]): string[] {
   const reasoning = new Map<string, string>();
   const toolName = new Map<string, string>();
   const toolArgs = new Map<string, string>();
+  const compactions = new CompactionLines();
 
   /**
    * Emit a payload as lines, prefixing EVERY line, not just the first.
@@ -227,8 +229,16 @@ function renderEvents(events: readonly LooseEvent[]): string[] {
         // the same way; any other shape is the plain custom line too.
         const marker = e.name === TOOL_RESULT_EVENT ? toolResultValue(e.value) : undefined;
         const started = e.name === RUN_STARTED_EVENT ? runStartedValue(e.value) : undefined;
+        // A marker whose event carries `rawEvent` fails the closed shape, as it does in the producer, and is drawn
+        // as the plain custom line.
+        const compaction = e.name === COMPACTION_EVENT && !("rawEvent" in e) ? compactionValue(e.value) : undefined;
         if (marker !== undefined) emit(RESULT_PREFIX, CONT, marker.isError ? "failed" : "done");
         else if (started !== undefined) emit(RESULT_PREFIX, CONT, `started run ${started.runId}`);
+        else if (compaction !== undefined) {
+          const put = compactions.place(compaction, lines.length);
+          if (put === "add") emit("• ", CONT, compactionLine(compaction));
+          else if (put !== "skip") lines[put.replace] = `• ${compactionLine(compaction)}`;
+        }
         else emit("• ", CONT, `custom ${str(e.name) ?? "(unnamed)"}`);
         break;
       }

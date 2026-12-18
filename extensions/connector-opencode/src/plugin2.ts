@@ -39,6 +39,7 @@ import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
 import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
+import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
 import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
 import { buildCotalTools2 } from "./tools.js";
@@ -342,7 +343,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
    * an interrupted execution's, which {@link completeTurn} closes out of band. The emitter starts on
    * the first adopt and the holder starts it again after a failure, from the same source.
    */
-  function eventHolder(): { holder: AguiEmitterHolder<Merged<OpenCode2Record>>; stream: OpenCode2DeltaStream } {
+  function eventHolder(): { holder: AguiEmitterHolder<Merged<OpenCode2Record>>; stream: OpenCode2DeltaStream; compaction: OpenCode2Compaction } {
     let harness: OpenCode2SessionSource | undefined;
     let merged: DeltaMergedSource<OpenCode2Record> | undefined;
     let bound: BoundStartSource<Merged<OpenCode2Record>> | undefined;
@@ -376,14 +377,20 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         // A re-established plane starts with the log's run open, so the mapper continues it.
         const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
         const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
-        mapper = createOpenCode2Mapper({ threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, seed });
+        mapper = createOpenCode2Mapper({
+          threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, seed,
+          lostCompactionEnd: (attemptId) => compaction.lost(attemptId), compactionCloses: () => compaction.closed,
+        });
         return AguiEmitter.start<Merged<OpenCode2Record>>({
           endpoint: agent.eventPlane.events(),
           withholdPayloads: config.eventPayloadsWithheld,
           wal,
           subjectFrontier,
           // A position a seat saved on a fork's notice is repaired once, at this start's first read.
-          source: new ForkNoticeRepair(bound, merged!, sessionPage(id), { known: brackets !== null, run: brackets?.run !== undefined }, repairs, log),
+          source: afterCompaction(
+            new ForkNoticeRepair(bound, merged!, sessionPage(id), { known: brackets !== null, run: brackets?.run !== undefined }, repairs, log),
+            () => compaction.settle(),
+          ),
           map: withUserRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(id, messageId, runId)),
           onUnreadable: (gap) =>
             log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
@@ -400,10 +407,21 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
           stream.turnEnded(end);
           return merged.start(end);
         },
-        onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
+        onRunClosed: (runId) => {
+          mapper?.forgetOpenRun(runId);
+          compaction.runClosed();
+        },
+        endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
       },
     );
-    return { holder, stream };
+    const compaction: OpenCode2Compaction = new OpenCode2Compaction({
+      session: () => stream.session,
+      since: () => stream.since,
+      write: (record, anchor) => stream.record(record, anchor),
+      newest: async () => newestCompaction(opencodeApi, stream.session),
+      warn: log,
+    });
+    return { holder, stream, compaction };
   }
   const plane = eventsArmed ? eventHolder() : undefined;
   const events = plane?.holder;
@@ -627,7 +645,10 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     asks.turnEnded();
     // OpenCode records no `idle` for an execution a rejected permission or a dismissed question
     // interrupted (measured on 2.0.24), so its run closes here, after a flush maps its last records.
-    if (ev.type === "session.execution.interrupted") turnEnd = closeRunOutOfBand(events);
+    if (ev.type === "session.execution.interrupted") {
+      await plane?.compaction.settle();
+      turnEnd = closeRunOutOfBand(events);
+    }
     const carried = new Set(batch.keys);
     settle();
     replyCheck.ended(succeeded);
@@ -922,7 +943,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   commands: { event(type: string): void };
   modes?: { event(type: string, data: Record<string, unknown>): void };
   native: { event(ev: OpenCode2Event): void };
-  plane?: { stream: { event(ev: OpenCode2Event): void } };
+  plane?: { stream: { event(ev: OpenCode2Event): void }; compaction: { event(ev: OpenCode2Event): void } };
   asks: { event(type: string, data: Record<string, unknown>): void };
   events?: { path?: string; flush(id: string): void };
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
@@ -943,6 +964,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
       seat.modes?.event(ev.type, data);
       seat.native.event(ev);
       seat.plane?.stream.event(ev);
+      seat.plane?.compaction.event(ev);
       seat.asks.event(ev.type, data);
       await dispatchOpencode2Event(ev, data, seat, state);
     }

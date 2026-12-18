@@ -38,13 +38,20 @@ export type CommandAsk =
 
 export type CommandRequest = CommandAsk & { id: RequestId };
 
-/** Asks the mod to relay the reply text the session streams, as `deltas` answers under this id. The
- *  server sends it once to each reader it accepts, and only a seat that journals the text does. */
-export interface StreamRequest { id: RequestId; op: "stream" }
+/** Without a binding, relay reply deltas and compaction edges for a launched seat. With a binding,
+ *  relay only compaction edges from that conversation. The binding id lives across reader reconnects
+ *  but changes on a new mesh connection. `unstream` releases the matching request. */
+export type StreamRequest =
+  | { id: RequestId; op: "stream"; binding?: { session: string; id: RequestId } }
+  | { id: RequestId; op: "unstream" };
 
 /** Lines of reply text Claude Code showed, under the journal key the mod numbered them with
  *  (`claude-stream.ts`). */
 export interface ModDelta { session: string; transcript: string; key: string; text: string }
+
+/** One edge of an automatic compaction the session's `session.compact` hook wraps: the mod's own
+ *  attempt id, the phase, and the trigger Claude Code reported. */
+export interface ModCompaction { attemptId: string; phase: "started" | "completed" | "failed" | "skipped"; reason?: "auto" | "manual" }
 
 /** The first line of a reader connection. `mod` is the connector version the reader was built
  *  from; `claude` is the version of the Claude Code session it runs in. */
@@ -98,6 +105,10 @@ export type ModAnswer =
   | { id: RequestId; op: "rename"; outcome: "refused"; reason: string }
   /** Any number of these answer one {@link StreamRequest}. */
   | { id: RequestId; op: "deltas"; deltas: ModDelta[] }
+  /** One edge of a compaction, under the same stream id as `deltas`. */
+  | ({ id: RequestId; op: "compaction" } & ModCompaction)
+  /** The mod could not deliver an edge of a compaction: the attempts the seat has open lost their feed. */
+  | { id: RequestId; op: "lost" }
   | { id: RequestId; op: "error"; reason: string };
 
 export type ModFrame = ModHello | ModAnswer;
@@ -124,6 +135,7 @@ const MAX_REASON = 2000;
 /** `stream:<prompt id>:<n>`, as `claudeStreamKey` builds it. */
 const STREAM_KEY = /^stream:[0-9A-Za-z-]{1,64}:[1-9][0-9]{0,5}$/;
 const MAX_DELTAS = 256;
+const ATTEMPT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 type Fields = Record<string, unknown>;
 
@@ -349,6 +361,17 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
       matches(d.key, STREAM_KEY, "key");
       if (typeof d.text !== "string" || d.text === "") refuse("a delta's text is not a non-empty string");
     }
+  },
+  compaction(f) {
+    only(f, ["id", "op", "attemptId", "phase", "reason"]);
+    matches(f.id, ID, "id");
+    matches(f.attemptId, ATTEMPT_ID, "attemptId");
+    oneOf(f.phase, ["started", "completed", "failed", "skipped"], "phase");
+    if (Object.hasOwn(f, "reason")) oneOf(f.reason, ["auto", "manual"], "reason");
+  },
+  lost(f) {
+    only(f, ["id", "op"]);
+    matches(f.id, ID, "id");
   },
   error(f) {
     only(f, ["id", "op", "reason"]);

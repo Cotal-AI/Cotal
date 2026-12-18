@@ -3,11 +3,10 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
-import { createBoundClaudeTranscriptSource } from "./agui-source.js";
 import type { CommandFeed } from "./command-feed.js";
 import { claudeCommands, commandTurns } from "./commands.js";
 
@@ -172,6 +171,12 @@ export function createAppHost(o: AppHostOptions): AppHost {
   const bindings = new Map<string, NativeBinding>();
   const pending = new Map<string, string>();
   const watches = new Map<string, Watch>();
+  let compactions: { connectionId: string; detach: () => void } | undefined;
+  const detachCompactions = (connectionId: string): void => {
+    if (compactions?.connectionId !== connectionId) return;
+    compactions.detach();
+    compactions = undefined;
+  };
   // A native refusal notice carries no server text. Reading its approval handle returns this
   // saved explanation without issuing another request or asking for another approval.
   const refusals = new Map<string, { name: string; id: string; error: string }>();
@@ -322,7 +327,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     let plane: ReturnType<typeof createClaudeEventPlane> | undefined;
     try {
       // Approval can take minutes. Do not publish the conversation's pre-approval transcript later.
-      const source = binding ? await createBoundClaudeTranscriptSource(binding.path, "resume") : undefined;
+      const transcriptBoundary = binding ? await new JsonlFileSource(binding.path).end() : undefined;
       const env = launchEnv(o.env, reply.env);
       const config = configFromEnv(env);
       config.connector = "claude";
@@ -337,17 +342,29 @@ export function createAppHost(o: AppHostOptions): AppHost {
       });
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
-      if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env, source);
+      if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env);
       // Native ingress owns messages. Lifecycle forwarding has no command-hook reply consumer,
       // so it must not acquire a second delivery hold for context that nobody can receive.
       hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => turns?.idle() }) : undefined;
-      hooks?.adoptTranscript(binding!.path, "resume");
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
+      if (binding) {
+        if (plane && transcriptBoundary !== undefined) await plane.prepareConnectedTranscript(binding.path, transcriptBoundary);
+        hooks?.adoptTranscript(binding.path, "resume");
+      }
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant, !!binding && !!config.userAuth) } : {}) };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);
+      const current = held.get(conn.id);
+      if (binding && current && !current.closing && !agent.stopping) {
+        // The feed belongs to the Claude process. Only the current binding may receive its edges.
+        compactions?.detach();
+        compactions = plane && o.commands ? {
+          connectionId: conn.id, detach: o.commands.streamCompactions(binding.session, plane.compaction, plane.feedLost),
+        } : undefined;
+        if (compactions) agent.once("stopping", () => detachCompactions(conn.id));
+      }
       if (config.userAuth) reap(config.space);
       return conn;
     } catch (error) {
@@ -365,6 +382,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (h.closing) return h.closing;
     h.closing = (async () => {
       if (!h.stopped) {
+        detachCompactions(id);
         await closePlane(h.plane);
         await h.conn.agent.stop();
         h.stopped = true;

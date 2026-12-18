@@ -628,13 +628,13 @@ refuses("a provider id reused across two observations is refused as a re-open",
   /re-opened "msg_provider_01" while already open/);
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 5. THE `cotal.*` CUSTOM TABLE HOLDS TWO MEMBERS: THE CONTENT-FREE TOOL RESULT MARKER AND THE RUN
-//    REFERENCE (SPEC 13.19)
+// 5. THE `cotal.*` CUSTOM TABLE (SPEC 13.19)
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // The names are spelled out rather than compared with the exported constants, because consumers key
 // on the literals and a renamed constant would otherwise pass against itself.
-c("the CUSTOM table holds only cotal.toolResult and cotal.runStarted",
-  COTAL_CUSTOM_EVENTS.length === 2 && COTAL_CUSTOM_EVENTS[0] === "cotal.toolResult" && COTAL_CUSTOM_EVENTS[1] === "cotal.runStarted", COTAL_CUSTOM_EVENTS);
+c("the CUSTOM table holds only the tool result, run reference and compaction markers",
+  COTAL_CUSTOM_EVENTS.length === 3 && COTAL_CUSTOM_EVENTS[0] === "cotal.toolResult" &&
+  COTAL_CUSTOM_EVENTS[1] === "cotal.runStarted" && COTAL_CUSTOM_EVENTS[2] === "cotal.context.compaction", COTAL_CUSTOM_EVENTS);
 const reference = runStartedReference({ toolCallId: "tc-run", runId: "run-0123456789abcdef0123456789abcdef", timestamp: TS });
 c("the real CustomEventSchema accepts the run reference", CustomEventSchema.safeParse(reference).success === true,
   CustomEventSchema.safeParse(reference).error?.issues);
