@@ -436,6 +436,9 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
   age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
   clock set back never makes an expired key young.
+- A turn or command can appear as `queued` in the read-back list before its reply arrives.
+  The first matching reply keeps that item and any later status it already shows. An id the
+  session held before the call or a second reply naming the same id cannot confirm a new send.
 - The read-back list ends an item with a status and a code and no message. When it ends a turn,
   command or steer as `refused` or `unknown` before the agent's own state has reached the session,
   the item shows the generic text, and the session reads the agent's own reason once with the
