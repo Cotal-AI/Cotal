@@ -290,15 +290,15 @@ async function provisionOnSpace(
 async function provisionRequest(
   target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false,
 ): Promise<UserAppResult | { signedInLate: string }> {
-  const store = workspaceSecretStore(target.root);
-  const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(store, target.space);
   const selected = selectSavedApproval(target.space, session, name, selection);
   let { dir } = selected;
   const saved = selected.record;
+  const registered = target;
   if (saved?.remote && saved.session === session) {
     if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
-    if (hasIssuedApproval(saved) && saved.trust !== trust(target)) throw new Error(RESUME_UNAVAILABLE);
+    if (hasIssuedApproval(saved)) target = await resumeRegistration(saved, target);
   }
+  const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(workspaceSecretStore(target.root), target.space);
   const authority = infra ? undefined : await discoverConversationAuthority(target).catch((error: unknown) => {
     if (saved?.proof && saved.state === "ready")
       throw new Error(`Conversation identity discovery did not confirm the saved authority. The saved identity was retained. ${oneLine((error as Error).message)}${FRESH_CONVERSATION}`, { cause: error });
@@ -316,6 +316,7 @@ async function provisionRequest(
   privateDir(root);
   const expected = { name, session, trust: trust(target), selection };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
+  if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
   let { reason, resumed } = prepared;
   let replaces: string | undefined;
   let heldName = HELD_APPROVAL_NAME;
@@ -547,6 +548,37 @@ const FRESH_CONVERSATION = " If the problem persists, use a new conversation to 
 const RESUME_RETRY_MS = 10_000;
 const RESUME_UNAVAILABLE = `The space does not currently offer resume at the saved authority and trust pins. The saved identity was retained.${FRESH_CONVERSATION}`;
 
+/** The registration an issued approval resumes at: the one this computer now records while its
+ *  trust matches, and otherwise the one the person approved. Two addresses are never the same
+ *  address: the original pins are taken only when they hash to the saved trust, and anything else
+ *  refuses here rather than connecting somewhere the approval never saw. The approved registration
+ *  carries a resume of that approval and nothing else, so a record that cannot resume is refused
+ *  here and {@link provisionRequest} refuses every other outcome before it writes or sends. */
+async function resumeRegistration(record: SavedIdentity, current: MeshTarget): Promise<MeshTarget> {
+  if (trust(current) === record.trust) return current;
+  if (!record.proof || !matchesResumeBinding(record, record.proof)) throw new Error(RESUME_UNAVAILABLE);
+  const pins = record.retirementTarget ?? await rebuiltOriginalPins(record, current);
+  const original = pins ? { ...current, ...pins } : undefined;
+  if (!original || trust(original) !== record.trust) throw new Error(RESUME_UNAVAILABLE);
+  return original;
+}
+
+/** A record saved before original pins were stored names its registration only through the exchange
+ *  its identity was issued at. Read that registration from the exchange's own discovery document,
+ *  under the pinned-fetch rules, and keep the one credential path the rebuilt pins name. */
+async function rebuiltOriginalPins(record: SavedIdentity, current: MeshTarget): Promise<RetirementTarget | undefined> {
+  const exchange = record.remote?.material?.exchangeUrl;
+  if (!exchange) return undefined;
+  try {
+    const response = await pinnedFetch(discoveryDocumentUrl(new URL(exchange)).href, "the original conversation registration");
+    if (!response.ok) return undefined;
+    const checked = await checkDiscoveryDocument(response);
+    if (!checked.ok) return undefined;
+    const { space, server, tlsRequired, userAuth } = checked.value;
+    return { space, root: record.root, server, tlsRequired, userAuth: { ...current.userAuth, ...userAuth } };
+  } catch { return undefined; }
+}
+
 function savedApprovalDescription(record: SavedIdentity): string | undefined {
   const decision = record.remote?.material?.approval;
   if (!decision) return undefined;
@@ -561,8 +593,8 @@ function savedApprovalDescription(record: SavedIdentity): string | undefined {
 async function savedSpaceCanResume(record: SavedIdentity): Promise<boolean> {
   if (!record.accountKey || !record.proof || !record.remote?.material || !resumeToken({ ...record, proof: record.proof })) return false;
   try {
-    const target = await resolveTargetOrThrow({ space: record.space, readOnly: true });
-    if (trust(target) !== record.trust || !await isReachable(target.server)) return false;
+    const target = await resumeRegistration(record, await resolveTargetOrThrow({ space: record.space, readOnly: true }));
+    if (!await isReachable(target.server)) return false;
     const authority = requireResumeAuthority(record, await discoverConversationAuthority(target));
     checkConversationMaterial(record.remote.material, authority, record.requestId, record.selection, approvalExpectation(record.remote));
     return true;
