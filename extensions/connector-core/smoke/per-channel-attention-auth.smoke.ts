@@ -437,9 +437,15 @@ for (const offset of [0, 9]) {
       seat = new MeshAgent(config, undefined, { handoff });
       seat.on("error", () => {});
       await seat.start();
-      const resumed = await seat.recallAmbient();
+      // Join replay may put the first two posts in the pull buffer instead of recall. The inbox
+      // combines both paths. A fresh third post can only come from the restored focus position.
+      await publisher.multicast("after handoff", { channel });
+      const inbox = cotalToolSpecs(config, "smoke").find((t) => t.name === "cotal_inbox")!;
+      const result = await inbox.run(seat, config, { peek: true });
       check("the replacement worker keeps the exact thread's focus position",
-        resumed.items.length === 2 && resumed.items[0]?.id === first.id && resumed.items[1]?.id === second.id);
+        seat.attention === "focus" && !result.isError && !result.text.includes("before focus") &&
+        ["first in focus", "second in focus", "after handoff"].every((text) => result.text.split(text).length === 2),
+        { buffered: seat.peekInbox().map((item) => item.text), inbox: result.text });
     }
   } finally {
     try { await seat?.stop(); } finally { await fixture.close(); }
