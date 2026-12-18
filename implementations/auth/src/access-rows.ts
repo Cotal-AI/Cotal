@@ -66,7 +66,7 @@ function nameRows(records: Records, decide: Decide, subject: AccessPrincipal, ac
     const object = { kind: "channel" as const, id: name };
     if (!decide({ subject, action, object }).allowed) continue;
     const { grants, rules } = sourcesAt(records, action, subject, object);
-    if ((grants.some(grant => "id" in grant.which) || rules.some(rule => "id" in rule.which)) && carriesPayload(records, subject, action, object)) exact.push(name);
+    if ((grants.some(grant => "id" in grant.which) || rules.some(rule => "id" in rule.which && rule.same === undefined)) && carriesPayload(records, subject, action, object)) exact.push(name);
     else if (rules.some(rule => uniformPattern(rule) === undefined) || !channelInAllow(patterns, name, records.pluginChannelsEnabled)) literals.push(name);
   }
   return { exact: sorted(exact), literals: sorted(literals) };
