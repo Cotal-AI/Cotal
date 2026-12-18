@@ -13,14 +13,18 @@ import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { stalledInboxNotice } from "./tool-specs-inbox.js";
 
-/** A tool result as MCP content: its text, its structured data as text too, and its images. */
-function toolResultContent(r: ToolResult) {
+/** A tool result as MCP content: its text, its images, and, where the host takes it, its structured
+ *  data as text too. The one renderer for every surface, so a result's images cannot reach the
+ *  model on one and be dropped on another. `structured` is off for the remote gateway, whose
+ *  clients have never been sent `structuredContent` or the JSON text beside it. */
+export function toolResultContent(r: ToolResult, structured = true) {
   const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
   // Structured content rides with its JSON as text too, for clients that read only the text.
-  if (r.structured) content.push({ type: "text" as const, text: JSON.stringify(r.structured) });
+  const data = structured ? r.structured : undefined;
+  if (data) content.push({ type: "text" as const, text: JSON.stringify(data) });
   for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
-  const structured = r.structured ? { structuredContent: r.structured } : {};
-  return r.isError ? { content, ...structured, isError: true as const } : { content, ...structured };
+  const extra = data ? { structuredContent: data } : {};
+  return r.isError ? { content, ...extra, isError: true as const } : { content, ...extra };
 }
 
 /** Register the Cotal tools offered to this session on an MCP server. `source` names the

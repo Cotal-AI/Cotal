@@ -2,7 +2,8 @@
  * the Manager launched. It runs the connected Claude host, its command socket and a local broker.
  * Identity issuance and Claude Code are fixtures. The switch itself is covered where the dispatcher is
  * driven directly (`command-dispatcher.smoke.ts`); this suite proves the linked path builds that
- * dispatcher with the model switch in it. */
+ * dispatcher with the model switch in it, and with the store that makes a turn's images readable
+ * through the conversation's own tool (`linked-turn-images.smoke.ts`). */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -57,7 +58,7 @@ async function linked() {
   try {
     await observer.start();
     await host.nativeEvent({ hook_event_name: "SessionStart", session_id: SESSION, transcript_path: transcript, source: "startup" });
-    await host.open("local", ACTOR, SESSION);
+    const conn = await host.open("local", ACTOR, SESSION);
     const advertised = await withDeadline((async () => {
       for (;;) {
         const served = shown()?.agentEndpoint;
@@ -68,7 +69,8 @@ async function linked() {
     assert(advertised, "the linked conversation advertised its controls");
     check("a linked conversation advertises turn and interrupt", advertised.turn === true && advertised.interrupt === true, advertised);
     check("a linked conversation advertises the model switch", advertised.setModel === true, advertised);
-    check("a linked conversation with no image folder advertises no images", advertised.images === false, advertised);
+    check("a linked conversation with no image folder advertises images, which it holds for its own tool", advertised.images === true, advertised);
+    check("...and is offered the tool that returns them", conn.tools?.has("cotal_turn_images") === true, [...(conn.tools ?? [])]);
   } finally {
     reader.close();
     feed.close();

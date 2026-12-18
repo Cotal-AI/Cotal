@@ -24,6 +24,8 @@ import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
 import { artifactFetchSpec, artifactSendSpec, artifactsOffered } from "./tool-specs-artifacts.js";
+import { turnImagesSpec } from "./tool-specs-turn-images.js";
+import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -1132,9 +1134,13 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return [...specs, artifactFetchSpec(env), artifactSendSpec(env)]
+  return [...specs, artifactFetchSpec(env), artifactSendSpec(env), turnImagesSpec()]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
+    // A turn's images are read back only where a host lists the tool for a connection whose
+    // connector holds them. A seat a manager launched is handed the images themselves, so a host
+    // that names no tool set offers nothing here.
+    .filter((spec) => spec.name !== TURN_IMAGES_TOOL || offered?.has(TURN_IMAGES_TOOL) === true)
     .filter((spec) => artifactsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
     .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
 }
