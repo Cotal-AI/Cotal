@@ -974,8 +974,9 @@ same way. The saved text is always the text of record. Lines that arrive after t
 saved publish nothing. A saved text that does not begin with what streamed under its number ends
 the streamed message, and the saved text is then published as a message of its own. A turn's end
 also ends a stream no saved text closed. A subagent's reply does not stream, and neither does a
-reply while no mod serves the session. If the command reader reconnects, the mod discards lines
-still waiting for the old reader. The saved reply supplies that text.
+reply while no mod serves the session. The mod discards unsent lines when the command reader
+reconnects or the conversation ends. This also applies when `/clear` or `/resume` keeps the same
+reader. The saved reply supplies that text in the original conversation.
 
 An assistant text that Claude Code's terminal shows nothing for publishes nothing. These are
 "No response requested.", which Claude Code writes when it closes a turn itself, as on a resume

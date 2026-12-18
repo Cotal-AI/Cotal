@@ -24,6 +24,15 @@ export function streamTo(request, node) {
   target = { route: request.route, id: request.id, node };
 }
 
+// /clear and /resume can keep the reader. Retain its route but invalidate outstanding display hooks.
+export function endStreamSession() {
+  if (target) streamTo(target, target.node);
+  timer?.cancel();
+  timer = undefined;
+  prompt = undefined;
+  keys.clear();
+}
+
 export function keyOf(e) {
   if (e.prompt_id !== prompt) {
     prompt = e.prompt_id;

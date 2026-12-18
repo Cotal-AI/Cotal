@@ -230,25 +230,35 @@ console.log("\nthe mod's relay");
     relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["/bundled runtime/cotal-node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
     relayed.map((r) => r.argv));
 
-  // Hold the first helper's answer so the next line stays pending while the reader changes.
+  let end: Handler | undefined;
+  const wake = await import(new URL("../hooks/native-wake.js", import.meta.url).href);
+  wake.register((event: string, h: Handler) => { if (event === "session.end") end = h; });
+  const session = { session: { id: async () => "old" }, state: { get: async () => ({}), set: async () => ({}) } };
   const replacement = { route: relayed[0]!.argv[3]!, id: "zyxwvutsrqponmlkjihgfedcba" };
   const run = $.process.run;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  $.process.run = async (...args) => { const result = await run(...args); await held; return result; };
-  const message = { prompt_id: Q, message_id: "m-d" };
-  await flush({ ...message, delta: "first" });
-  await flush({ ...message, delta: "pending" });
-  await handler!($, { ...message, delta: "in hook" }, async () => {
-    streamTo(replacement, "/bundled runtime/cotal-node");
-    return {};
-  });
-  await flush({ prompt_id: P, message_id: "m-e", delta: "fresh" });
-  release();
-  await new Promise((r) => setTimeout(r, 500));
-  const received = relayed.filter((r) => r.frame.id === replacement.id).flatMap((r) => r.frame.deltas);
-  check("a replacement reader gets only its own text, including when a display hook was awaiting next",
-    same(received, [{ key: k1, text: "fresh" }]), received);
+  for (const change of ["reader replacement", "clear on the same reader"]) {
+    // Hold the first answer so a buffered line and an unfinished hook span the change.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    $.process.run = async (...args) => { const result = await run(...args); await held; return result; };
+    const message = { prompt_id: Q, message_id: "m-d" };
+    await flush({ ...message, delta: "first" });
+    const before = relayed.length;
+    await flush({ ...message, delta: "pending" });
+    await handler!($, { ...message, delta: "in hook" }, async () => {
+      if (change === "reader replacement") streamTo(replacement, "/bundled runtime/cotal-node");
+      else await end!(session, { reason: "clear" }, async () => ({}));
+      return {};
+    });
+    const nextPrompt = change === "reader replacement" ? P : Q;
+    await flush({ prompt_id: nextPrompt, message_id: "m-e", delta: "fresh" });
+    release();
+    await new Promise((r) => setTimeout(r, 500));
+    const received = relayed.slice(before).map((r) => r.frame);
+    check(`${change}: only fresh text reaches the reader`, same(received, [
+      { id: replacement.id, op: "deltas", deltas: [{ key: claudeStreamKey(nextPrompt, 1), text: "fresh" }] },
+    ]), received);
+  }
 }
 
 console.log("\nthe structured Claude stream");
