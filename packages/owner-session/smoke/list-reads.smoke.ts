@@ -228,6 +228,19 @@ for (const item of [
   await settle();
   check(`${item.kind}: one refresh keeps the original code without resending`, s.state().readBackFresh === true && s.state().readBack[0]?.item.code === "failed-precondition"
     && seat.reads("sent") === 2 && seat.reads(item.kind) === 0);
+
+  // The paired read has already taken its list when the detail contradicts it.
+  const order = gated(() => ({ runtime: list.runtime, seq: list.seq, order: [] }));
+  seat.answers.set("queue", order.answer);
+  const opening = s.queueOrder();
+  await settle();
+  check(`${item.kind}: the queue reply is pending after the list`, seat.reads("sent") === 3 && seat.reads("queue") === 1);
+  const conflict = await s.sentDetail(A);
+  check(`${item.kind}: the conflicting detail stays hidden during a queue read`, !conflict.agrees && conflict.message === undefined && !s.state().readBackFresh);
+  order.release();
+  const queue = await opening;
+  check(`${item.kind}: the interrupted pair reads both lists again without resending`, queue.read === "served" && !queue.stale
+    && s.state().readBackFresh === true && seat.reads("sent") === 4 && seat.reads("queue") === 2 && seat.reads(item.kind) === 0);
   s.close();
 }
 
