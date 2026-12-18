@@ -983,7 +983,8 @@ export class OwnerSession {
       const out = await this.call<{ state: CommandState }>(command, { id }, pin);
       return this.tracker.update(id, out.state);
     } catch (e) {
-      if (e instanceof CallRefused && e.code === "unavailable") return this.tracker.unanswered(id, e.message);
+      // An aborted observation also reports unavailable, but its outcome is unknown.
+      if (e instanceof CallRefused && e.code === "unavailable" && e.outcome === "not-executed") return this.tracker.unanswered(id, e.message);
       if (e instanceof CallRefused && e.code === "conflict" && command === AGENT_CMD_COMMAND_CANCEL) return this.readItem(id, AGENT_CMD_COMMAND_STATE);
       throw e;
     } finally {
