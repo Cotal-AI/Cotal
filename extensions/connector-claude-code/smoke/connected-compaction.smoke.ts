@@ -44,8 +44,9 @@ function reader(route: string) {
       for (;;) {
         const line = await lines.next();
         assert(!line.done, "command reader closed before the request");
-        const frame = JSON.parse(line.value) as StreamRequest | { op: "ready" };
-        if (frame.op !== "ready") return frame;
+        // The connection also asks the mod for its native policy; this reader answers only for the stream.
+        const frame = JSON.parse(line.value) as StreamRequest | { op: "ready" | "policy" };
+        if (frame.op === "stream" || frame.op === "unstream") return frame;
       }
     },
   };
