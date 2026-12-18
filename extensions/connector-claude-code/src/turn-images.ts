@@ -13,6 +13,8 @@ import type { TurnImage } from "@cotal-ai/core";
 export const TURN_IMAGES_ENV = "COTAL_CLAUDE_TURN_IMAGES";
 
 const EXTENSION: Record<TurnImage["mimeType"], string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+/** The start of the image folder's name, before the launch's own random part. */
+const FOLDER_PREFIX = "cotal-claude-images-";
 
 /** Make the seat's image folder as a launch artifact, which the launcher removes once the seat has
  *  exited. Returns the env that names it, and the `claude` flags that let the model read it without
@@ -20,7 +22,7 @@ const EXTENSION: Record<TurnImage["mimeType"], string> = { "image/png": "png", "
  *  Windows, where the seat serves no commands. */
 export function imageFolder(artifacts: string[]): { env: Record<string, string>; args: string[] } {
   if (process.platform === "win32") return { env: {}, args: [] };
-  const dir = mkdtempSync(join(tmpdir(), `cotal-claude-images-${randomBytes(16).toString("hex")}-`));
+  const dir = mkdtempSync(join(tmpdir(), `${FOLDER_PREFIX}${randomBytes(16).toString("hex")}-`));
   artifacts.push(dir);
   // A permission rule names an absolute path with a leading `//`.
   return { env: { [TURN_IMAGES_ENV]: dir }, args: ["--allowedTools", `Read(/${dir}/**)`] };
@@ -41,4 +43,22 @@ export function promptWithImages(dir: string, text: string, images: readonly Tur
     return `[Image ${i + 1}: ${path}]`;
   });
   return [...(text ? [text] : []), ...named].join("\n\n");
+}
+
+/** One line {@link promptWithImages} writes: its number, then a file of an image folder whose name
+ *  ends in that number. The first group is the number and the second the path up to it. */
+const IMAGE_LINE = new RegExp(`^\\[Image (\\d{1,2}): (.*/${FOLDER_PREFIX}[0-9a-f]{32}-[^/]+/[0-9a-f]{16})-\\1\\.(?:${Object.values(EXTENSION).join("|")})\\]$`);
+
+/**
+ * The owner's words and the image count of a prompt {@link promptWithImages} built, or undefined for
+ * any other text: the last lines name files of one image folder under one stem, counted from one.
+ * The event mapper uses it to publish the owner's words and not the paths written under them.
+ */
+export function splitPromptWithImages(prompt: string): { text: string; count: number } | undefined {
+  const parts = prompt.split("\n\n");
+  const count = Number(IMAGE_LINE.exec(parts.at(-1)!)?.[1] ?? 0);
+  if (count < 1 || count > parts.length) return undefined;
+  const lines = parts.slice(-count).map((line) => IMAGE_LINE.exec(line));
+  if (!lines.every((found, i) => found && Number(found[1]) === i + 1 && found[2] === lines[0]![2])) return undefined;
+  return { text: parts.slice(0, -count).join("\n\n"), count };
 }

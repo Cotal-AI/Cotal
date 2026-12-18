@@ -932,6 +932,13 @@ most 3 MiB of image text at a time, and a turn that would take it past that is r
 submitted. Nothing is written to a file, and no log, message, note or presence field carries the
 bytes.
 
+The lines the connector writes under the owner's words are for the model. The event plane publishes
+the owner's words as they were sent, with no path and no reference, and the turn's `RUN_STARTED`
+carries `cotal.images`, the number of images that came with it, from 1 to 16. A turn of images alone
+publishes no text message, so that count is what a viewer has to show for it. A prompt typed at the
+keyboard with images attached carries the same count, and reports 16 for more than that. The same
+lines typed at the keyboard are the person's own text and are published as typed.
+
 `steer` hands the owner's words to the turn Claude Code is running, on a seat that publishes its
 activity. The run a steer names is the one the event plane shows open, and the connector resolves it
 to the prompt whose transcript record opened that run. The mod takes the words only while a main turn

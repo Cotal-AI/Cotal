@@ -161,6 +161,14 @@ export interface CotalMeta {
    * enumeration built from a smaller sample misses, and missing it throws in production.
    */
   turnSource?: "human" | "channel" | "notification" | "sdk" | "auto-continuation" | "unknown";
+  /**
+   * How many images came with the prompt that began this run, on its `RUN_STARTED` only: an integer
+   * from 1 to `AGENT_TURN_IMAGES_MAX`, and absent when none did. A count and nothing else: no path,
+   * no reference, no media type and no bytes. A prompt typed with more images attached than a turn
+   * may carry reports that bound. It is what a viewer shows for a turn whose only content was
+   * images, which publishes no text message.
+   */
+  images?: number;
   /** What was cut to fit the wire, and how big it was. Set only by the sizing path. */
   truncated?: { field: string; originalBytes: number };
   /**

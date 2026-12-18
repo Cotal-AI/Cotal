@@ -109,3 +109,21 @@ export function turnImagesPrompt(text: string, count: number, reference: string)
     `${count} ${one ? "image" : "images"} came with this message. Read ${one ? "it" : "them"} with the ${TURN_IMAGES_TOOL} tool on this conversation's own connection, reference ${reference}.`,
   ].join("\n\n");
 }
+
+/** The last line {@link turnImagesPrompt} writes, read for its count and its reference. */
+const HANDOFF_LINE = new RegExp(`^(\\d{1,2}) images? came with this message\\. .* reference (${REFERENCE_PREFIX}[0-9a-f]{32})\\.$`);
+
+/**
+ * The owner's words and the image count of a prompt {@link turnImagesPrompt} built, or undefined for
+ * any other text. The prompt is rebuilt from what was read and compared, so only that function's
+ * own output is taken apart. A connector that publishes a turn's prompt uses this to publish the
+ * owner's words and not the line it wrote under them.
+ */
+export function splitTurnImagesPrompt(prompt: string): { text: string; count: number } | undefined {
+  const at = prompt.lastIndexOf("\n\n");
+  const text = at < 0 ? "" : prompt.slice(0, at);
+  const found = HANDOFF_LINE.exec(at < 0 ? prompt : prompt.slice(at + 2));
+  if (!found) return undefined;
+  const count = Number(found[1]);
+  return count >= 1 && turnImagesPrompt(text, count, found[2]!) === prompt ? { text, count } : undefined;
+}

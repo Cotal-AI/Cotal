@@ -103,9 +103,12 @@ import {
   reasoningMessageStart,
   reasoningMessageContent,
   reasoningMessageEnd,
+  splitTurnImagesPrompt,
 } from "@cotal-ai/connector-core";
+import { AGENT_TURN_IMAGES_MAX } from "@cotal-ai/core";
 import { hiddenText, mapStreamLine, savedText, type ClaudeStreamState } from "./claude-stream.js";
 import { claudeToolView } from "./tool-views.js";
+import { splitPromptWithImages } from "./turn-images.js";
 
 /** `cotal` carrying a tool call's view, or nothing when it has none. */
 const viewMeta = (view: ReturnType<typeof claudeToolView>) => (view ? { cotal: { view } } : {});
@@ -655,10 +658,23 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
        * not define, and a placeholder string is one edit away from being a real delta again.
        */
       const selfAuthored = opening.body;
+      // An owner's turn with images reaches Claude Code as the owner's words followed by text this
+      // connector wrote: a line naming a held reference, or a line per image file. That text is
+      // the connector's and names a reference or a local path, so the plane carries the words
+      // alone. Only the plugin's own submission as the user is read this way: the same text typed
+      // at the keyboard is the person's.
+      const handed = selfAuthored && entry.origin?.kind === "plugin" && entry.origin.name === "cotal" && entry.origin.asUser === true
+        ? splitTurnImagesPrompt(promptText) ?? splitPromptWithImages(promptText)
+        : undefined;
+      const words = handed ? handed.text : promptText;
+      // How many images came with the prompt: the connector's own count, or the image blocks of a
+      // prompt typed with images attached. A count and nothing else, bounded as a turn's is.
+      const attached = Array.isArray(content) ? content.filter((b) => b.type === "image").length : 0;
+      const images = selfAuthored ? Math.min(handed ? handed.count : attached, AGENT_TURN_IMAGES_MAX) : 0;
       // An attachment-only prompt has no text to carry. The run still opens, because a turn still
       // began, but an empty `TEXT_MESSAGE_CONTENT` would assert the person said nothing rather than
       // that they sent something this plane does not carry.
-      const carriesBody = selfAuthored && promptText.length > 0;
+      const carriesBody = selfAuthored && words.length > 0;
       // The previous run's close rides the SAME unit as this run's open. They are one observation
       // of the source and must not be split across frames: a frame names ONE run (`packUnits`), so
       // returning them together lets the packer flush at the boundary, while returning them
@@ -673,12 +689,12 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
             threadId: opts.threadId,
             runId,
             timestamp: ts,
-            cotal: { runIdSource: "connector", turnSource, ...arrivalMeta },
+            cotal: { runIdSource: "connector", turnSource, ...(images > 0 ? { images } : {}), ...arrivalMeta },
           }),
           ...(carriesBody
             ? [
                 textMessageStart({ messageId, timestamp: ts, role: "user", ...(arrivalMeta ? { cotal: arrivalMeta } : {}) }),
-                textMessageContent({ messageId, delta: promptText, timestamp: ts }),
+                textMessageContent({ messageId, delta: words, timestamp: ts }),
                 textMessageEnd({ messageId, timestamp: ts }),
               ]
             : []),
