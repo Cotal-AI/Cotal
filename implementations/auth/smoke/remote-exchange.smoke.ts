@@ -122,8 +122,8 @@ const { Kvm } = await import("@nats-io/kv");
 const { connect } = await import("@nats-io/transport-node");
 const { authDir, createManagerInstanceIdentity, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const {
-  cotalAuthProvider, establishIdpSession, grantActor, grantManagedActor, revokeManagedActor,
-  loadAuthServiceInfo, loadCalloutAuth, newActorToken,
+  cotalAuthProvider, establishIdpSession, findManagedActor, grantActor, grantManagedActor, loadActorLedger, revokeManagedActor,
+  loadAuthServiceInfo, loadCalloutAuth, newActorToken, remoteManagerCurrentRegistrationProof,
 } = await import("@cotal-ai/auth");
 const { createLocalJWKSet, decodeJwt, jwtVerify } = await import("jose");
 type DeviceLoginPrompt = import("@cotal-ai/auth").DeviceLoginPrompt;
@@ -221,7 +221,7 @@ try {
   check("user-auth broker is reachable", up);
   const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers: SERVER, space: SPACE, creds: provCreds });
-  const putManager = async (args: { instanceId: string; principal: string; owner: string; epoch?: number; registered?: boolean; state?: "open" | "frozen" | "retired" }) => {
+  const putManager = async (args: { instanceId: string; principal: string; owner: string; epoch?: number; registered?: boolean; state?: "open" | "frozen" | "retired" }): Promise<number> => {
     const id = newIdentity();
     const nc = await connect({ servers: SERVER, ...standaloneConnectOpts({ creds: await mintCreds(auth, id, "endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: args.instanceId } }), tls: false }) });
     try {
@@ -235,6 +235,7 @@ try {
       }
       const state = args.state ?? "open";
       await authKv.put(`epgate.manager.${args.instanceId}`, new TextEncoder().encode(JSON.stringify({ state, generation: 1, processEpoch: args.epoch ?? 1, registrationRevision: revision, nameAuthorityRevision: 0, principal: args.principal, ...(state === "open" ? {} : { op: { opId: mintLifecycleUid(), kind: state === "retired" ? "retirement" : "takeover" } }) })));
+      return revision;
     } finally {
       await nc.drain();
     }
@@ -652,7 +653,7 @@ try {
   const VED = `${LOOPBACK}/manager-service-authority/verify-enrollment`;
   const vedInstance = mintLifecycleUid();
   const vedServe = remoteManagerActors(vedInstance).serve;
-  await putManager({ instanceId: vedInstance, principal: `${OWNER}.${vedServe}`, owner: OWNER, epoch: 3 });
+  const vedRevision = await putManager({ instanceId: vedInstance, principal: `${OWNER}.${vedServe}`, owner: OWNER, epoch: 3 });
   const vedIdentities = Object.fromEntries(["supervisor", "executor", "serve", "goalWriter", "sessionLedger"].map((n) => [n, { id: newIdentity().id }]));
   const vedRequest = (overrides: Record<string, unknown> = {}) => ({
     v: 1, kind: "manager-managed-agent-enrollment", space: SPACE, actor: "cli",
@@ -738,6 +739,76 @@ try {
   const runtimeDispatched = await post(`${LOOPBACK}/manager-service-authority`, { idpToken: idpJwt, request: vedRuntime("manager-managed-agent-runtime-create") }, capHdr);
   check("the typed manager-authority route refuses a runtime kind (host interception owns it)",
     runtimeDispatched.status === 403 && /runtime create and status must be handled by host platform interception/.test(String(runtimeDispatched.body.error)), runtimeDispatched);
+  // ---------- the enrollment commit door: D1a, D1b, D8, D9, D10, D15, D17 ----------
+  // These need the real loopback route: a function rig cannot show a 400 on an unknown field, the origin refusal or an output field on the door's answer.
+  // Each check is its own printed line, and the tail count pins the total.
+  console.log("A4) the commit door: the answer, the closed inputs and the refusals before the body is read");
+  const d1Actor = "d1door";
+  const d1Identities = { supervisor: { id: newIdentity().id }, executor: { id: newIdentity().id }, serve: { id: newIdentity().id },
+    goalWriter: { id: newIdentity().id }, sessionLedger: { id: newIdentity().id } };
+  const d1Request = () => {
+    const mlu = mintLifecycleUid();
+    return vedRequest({
+      managerLifecycleUid: mlu,
+      identities: d1Identities,
+      registrationProof: remoteManagerCurrentRegistrationProof(auth.account.signingSeed, OWNER,
+        { space: SPACE, actor: "cli", instanceId: vedInstance, managerLifecycleUid: mlu, identities: d1Identities }, { registrationRevision: vedRevision, processEpoch: 3 }),
+      target: { actor: d1Actor, tokenHash: newActorToken().tokenHash, allowSubscribe: ["general"] },
+    });
+  };
+  const d1Rows = loadActorLedger(dir).length;
+  const d1a = await post(VED, { owner: OWNER, request: d1Request() }, capHdr);
+  check("D1a a verify without commit answers 200 with today's fields",
+    d1a.status === 200 && d1a.body.authorized === true && d1a.body.owner === OWNER && d1a.body.actor === d1Actor && d1a.body.instanceId === vedInstance &&
+      d1a.body.serveEpoch === 3 && d1a.body.parent === `${OWNER}.cli`, d1a);
+  check("D1a the answer carries no commit field", ["committed", "wrote", "final", "lifecycleUid"].every((k) => !(k in d1a.body)), d1a.body);
+  check("D1a a verify without commit writes nothing: no managed row and no new ledger row",
+    findManagedActor(dir, OWNER, d1Actor) === undefined && loadActorLedger(dir).length === d1Rows, { rows: loadActorLedger(dir).length, before: d1Rows });
+  check("D1b the answer carries attested as a boolean", typeof d1a.body.attested === "boolean", d1a.body);
+
+  const namesCommitNotUnknown = (r: Reply) => r.status === 400 && /commit/.test(String(r.body.error)) && !/unknown field "commit"/.test(String(r.body.error));
+  const commitFor = { lifecycleUid: mintLifecycleUid() };
+  const d8Prepare = { v: 1, kind: "manager-managed-agent-prepare-retirement", space: SPACE, actor: "cli", instanceId: vedInstance, managerLifecycleUid: mintLifecycleUid(),
+    requestId: `prepare${mintLifecycleUid()}`, registrationProof: `sha256:${"f".repeat(64)}`, serveEpoch: 3, target: { owner: OWNER, actor: "enrolled", lifecycleUid: agentLifecycleUid },
+    opId: managedRetirementOpId(agentLifecycleUid), identities: vedIdentities };
+  for (const [what, request] of [["prepare-retirement", d8Prepare], ["runtime-create", vedRuntime("manager-managed-agent-runtime-create")], ["runtime-status", vedRuntime("manager-managed-agent-runtime-status")]] as const) {
+    const d8 = await post(VED, { owner: OWNER, request, commit: commitFor }, capHdr);
+    check(`D8 commit with kind ${what} is a 400 that names the commit, not an unknown field`, namesCommitNotUnknown(d8), d8);
+  }
+
+  for (const [key, extra] of [["edge", { edge: {} }], ["parent", { parent: `${OWNER}.cli` }], ["custody", { custody: { kind: "foreground" } }],
+    ["tokenHash", { tokenHash: "a".repeat(64) }], ["scope", { scope: ["supervise"] }]] as const) {
+    const d9 = await post(VED, { owner: OWNER, request: d1Request(), commit: { ...commitFor, ...extra } }, capHdr);
+    check(`D9 commit carrying ${key} is a 400 that names ${key}`,
+      d9.status === 400 && String(d9.body.error).includes(key) && !/unknown field "commit"/.test(String(d9.body.error)), d9);
+  }
+  const d9Narrower = await post(VED, { owner: OWNER, request: d1Request(), commit: { ...commitFor, narrower: { bogus: 1 } } }, capHdr);
+  check("D9 a narrower carrying an unknown key is a 400 that names the key",
+    d9Narrower.status === 400 && String(d9Narrower.body.error).includes("bogus") && !/unknown field "commit"/.test(String(d9Narrower.body.error)), d9Narrower);
+
+  const d10Body = { owner: OWNER, request: d1Request(), commit: commitFor };
+  check("D10 a missing capability is refused 401 with a commit in the body", (await post(VED, d10Body)).status === 401);
+  check("D10 a wrong capability is refused 401 with a commit in the body", (await post(VED, d10Body, { authorization: "Bearer wrong" })).status === 401);
+  check("D10 a browser origin is refused 403 with a commit in the body", (await post(VED, d10Body, { ...capHdr, origin: "https://evil.example" })).status === 403);
+  check("D10 a missing capability is refused 401 before an unreadable body is read", (await post(VED, "{not json")).status === 401);
+
+  const d15 = await post(VED, { owner: OWNER, request: d1Request(), lifecycleUid: mintLifecycleUid() }, capHdr);
+  check("D15 an unknown top-level field is refused 400 naming the field: the sentence an old host answers for commit", d15.status === 400 && /unknown field "lifecycleUid"/.test(String(d15.body.error)), d15);
+  check("D15 the refusal answers no commit field", !("committed" in d15.body) && !("wrote" in d15.body), d15.body);
+
+  const d15Edge = await post(VED, { owner: OWNER, request: d1Request(), edge: {} }, capHdr);
+  check("D15 an old host answers a field it does not know with the 400 naming it; pinned on a top-level edge, which the door never takes",
+    d15Edge.status === 400 && d15Edge.body.error === 'managed agent enrollment verification carries the unknown field "edge"', d15Edge);
+  const d2l = await post(VED, { owner: OWNER, request: d1Request(), commit: { lifecycleUid: mintLifecycleUid() } }, capHdr);
+  check("D2L the live door routes commit into the write: commit with no spawn is refused 412 failed-precondition, not 400", d2l.status === 412 && /spawn/.test(String(d2l.body.error)), d2l);
+  check("D2L nothing is claimed or written by it: no managed row and no new ledger row",
+    findManagedActor(dir, OWNER, d1Actor) === undefined && loadActorLedger(dir).length === d1Rows, { rows: loadActorLedger(dir).length, before: d1Rows });
+
+  const d17 = await post(VED, { owner: OWNER, request: d1Request() }, capHdr);
+  check("D17 attested is false for a request with no spawn", d17.status === 200 && d17.body.attested === false, d17);
+  check("D17 computing it writes nothing: no managed row and no new ledger row",
+    findManagedActor(dir, OWNER, d1Actor) === undefined && loadActorLedger(dir).length === d1Rows, { rows: loadActorLedger(dir).length, before: d1Rows });
+
   // The SHIPPED client: the registered provider resolves this space's endpoint, mints a fresh IdP JWT
   // from the cached login, and posts over the real transport. A stock host answers unimplemented, and
   // the client surfaces that refusal rather than returning a body.
@@ -883,7 +954,7 @@ try {
 }
 
 // Counts, not just "no failures": a cell that stops running stops protecting anything.
-const EXPECTED = 127;
+const EXPECTED = 151;
 console.log(`\nremote-exchange smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED) {
   console.log(`  ✗ FAIL: expected ${EXPECTED} cells, ran ${pass + fail} - a cell was added or silently skipped`);

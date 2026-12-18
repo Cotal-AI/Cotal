@@ -93,6 +93,7 @@ import {
   eventsGrantFor,
   activityBackfill,
   fixedReaderActivity,
+  sharedChannels,
 } from "./web-read.js";
 export {
   MEMBERSHIP_READ_FAILED,
@@ -483,6 +484,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       ? { bearer: user.source, sentinelCreds: user.sentinelCreds, card: { owner: user.owner, actor: user.actor, name: "web", kind: "endpoint" as const } }
       : { creds: conn.creds, card: { name: "web", kind: "endpoint" as const } }),
     channels: [],
+    readChannelRoutingProjection: true,
     consume: false, // observer: reads via tap + history + presence-watch, binds no durables
     registerPresence: false,
     watchPresence: true,
@@ -490,16 +492,35 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   const reportEndpoint = (e: Error) => console.error(c.red(lifecycle ? `! native dashboard endpoint reported an error (${errorClassForLog(e)}); diagnostic body omitted` : "! " + e.message));
   ep.on("error", reportEndpoint);
   ep.on("warning", (e: Error) => console.error(c.yellow(lifecycle ? `! native dashboard endpoint reported a warning (${errorClassForLog(e)}); diagnostic body omitted` : "! " + e.message)));
+  // EventSource reopens a finished stream. Its open handler reads recent history and watches
+  // the selected agents again. A native reconnect restores subscriptions on the same binding;
+  // a replacement socket still needs the full bind before the live taps are back.
+  const clients = new Set<ServerResponse>();
+  const waiting = new Set<() => void>();
+  let bound = false, transport = false, shuttingDown = false;
+  const updateFeeds = () => {
+    if (bound && transport) {
+      for (const resume of waiting) resume();
+    } else {
+      for (const res of clients) if (!res.writableEnded) res.end();
+    }
+  };
+  ep.on("connection", ({ connected }: { connected: boolean }) => { bound = connected; updateFeeds(); });
+  ep.on("transport", ({ connected }: { connected: boolean }) => { transport = connected; updateFeeds(); });
   await ep.start();
+  const shared = sharedChannels(() => ep.channelRoutingMode());
 
   // The dashboard does not yet have a manager/session-store observer. Carry the absence as data so
   // the client can say so honestly without deriving progress from the heartbeat.
-  const rosterSnapshot = () => ep.getRoster().map((presence) => ({
-    ...presence,
-    progress: presence.status === "working" ? { kind: "unknown" as const } : undefined,
-  }));
+  const rosterSnapshot = () => ep.getRoster().map((presence) => {
+    const modes = presence.channelModes && Object.entries(presence.channelModes).filter(([channel]) => shared.visible(channel));
+    return {
+      ...presence,
+      channelModes: modes?.length ? Object.fromEntries(modes) : undefined,
+      progress: presence.status === "working" ? { kind: "unknown" as const } : undefined,
+    };
+  });
 
-  const clients = new Set<ServerResponse>();
   const send = (res: ServerResponse, event: string, data: unknown, kind?: FeedWrite) =>
     writeFeed(res, event, data, kind);
   const broadcast = (event: string, data: unknown) => {
@@ -530,7 +551,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     // A rejected membership read clears `lastMembership` and broadcasts `MEMBERSHIP_READ_FAILED`;
     // swallowing it would leave the graph showing its last good snapshot as current.
     void ep.readMembership()
-      .then((m) => { lastMembership = m; broadcast("membership", m); })
+      .then((m) => { lastMembership = m; broadcast("membership", shared.membership(m)); })
       .catch((e) => { lastMembership = undefined; broadcast(MEMBERSHIP_READ_FAILED, { reason: (e as Error).message }); });
   }, 150);
   // The daemon rewrites the heartbeat key every poll with nothing else changed; re-reading the whole
@@ -540,7 +561,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (change.type === "replayed") return;
     if (change.type === "heartbeat" && change.update && lastMembership) {
       lastMembership = { ...lastMembership, asOf: change.asOf };
-      broadcast("membership", lastMembership);
+      broadcast("membership", shared.membership(lastMembership));
       return;
     }
     pushMembership();
@@ -563,6 +584,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       return;
     }
     const { mode, senderId, channel, msg } = verdict.data;
+    if (mode === "chat" && (channel === undefined || !shared.visible(channel))) return;
     broadcast("message", { mode, senderId, channel, msg });
   };
   const fixedClaims = conn.creds ? credsClaims(conn.creds) : undefined;
@@ -638,6 +660,20 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       return getOnly(res);
 
     if (path === "/feed") {
+      // Sending headers now would tell the browser to start its catch-up read too early.
+      // A non-200 response would stop EventSource retrying altogether.
+      while ((!bound || !transport) && !shuttingDown && !res.destroyed) {
+        await new Promise<void>((resolve) => {
+          const resume = () => {
+            waiting.delete(resume);
+            res.off("close", resume);
+            resolve();
+          };
+          waiting.add(resume);
+          res.once("close", resume);
+        });
+      }
+      if (shuttingDown || res.destroyed) return void res.destroy();
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
@@ -652,7 +688,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         feed,
         roster: rosterSnapshot(),
         presenceView: ep.presenceView(),
-        membership: () => ep.readMembership(),
+        membership: () => ep.readMembership().then(shared.membership),
       });
       // Both ends, because either can end a feed: the browser going away closes the request, and
       // an overflow ends the response while the socket may stay open. Forgetting twice is harmless.
@@ -681,7 +717,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       //
       // The refusal names its own condition and carries a non-200, so a caller that checks neither
       // still cannot mistake it for data.
-      try { return json(res, await ep.readMembership()); }
+      try { return json(res, shared.membership(await ep.readMembership())); }
       catch (e) {
         return json(res, { error: MEMBERSHIP_READ_FAILED, reason: (e as Error).message }, 503);
       }
@@ -690,7 +726,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // Resolve defaults at the endpoint so every web client renders the same channel policy the
       // core applies; the registry's `config` holds only per-channel overrides.
       const channels = chatOnly(await ep.listChannels());
-      return json(res, channels.map(({ channel, messages, config }) => ({
+      return json(res, channels.filter(row => shared.visible(row.channel)).map(({ channel, messages, config }) => ({
         channel,
         messages,
         description: config?.description,
@@ -715,7 +751,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // is a payload claim and the sequence is the broker's own record, so selecting on arrival is
       // the narrower of the two.
       const limit = historyLimit(query, 200);
-      const page = await activityBackfill(activitySource, limit);
+      const page = await activityBackfill(activitySource, limit, undefined, undefined, shared.visible);
       // A partial page is worth SAYING on the server too: the operator watching this log is the one
       // who can tell a slow link from a half of the feed that refused, and the browser's marker
       // never reaches them. What `missing` names is a source, `chat` or `direct messages`, so this
@@ -753,6 +789,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (path.startsWith("/api/channels/") && path.endsWith("/history")) {
       const name = channelNameFromPath(path.slice("/api/channels/".length, -"/history".length));
       const limit = historyLimit(query, 200);
+      if (!shared.visible(name)) return json(res, []);
       // BOUNDED LIKE ITS SIBLINGS, and deliberately the SAME bound rather than a new one. This is
       // one read of one channel, so like `/api/dms` it has no subset to serve when it runs long: a
       // named 503 lets the open channel keep the messages it already has and say they are stale,
@@ -768,6 +805,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
           }),
           clock.until,
         );
+        if (!shared.visible(name)) return json(res, []);
         if (page === LATE)
           return json(res, { error: `#${name}: the read did not finish within ${AGGREGATION_DEADLINE_MS}ms` }, 503);
         return json(res, page);
@@ -989,10 +1027,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (!values["no-open"]) openBrowser(launchUrl);
   }
 
-  let shuttingDown = false;
   const shutdown = async (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    for (const resume of waiting) resume();
     clearInterval(ping);
     await membershipWatch?.stop();
     for (const res of clients) res.end();

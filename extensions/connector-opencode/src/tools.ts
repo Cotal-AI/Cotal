@@ -18,7 +18,7 @@ import type { ToolDefinition } from "@opencode-ai/plugin";
 import { cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
 import type { OpenCode2ToolEditor } from "./opencode2-types.js";
 
-const INBOX_DESCRIPTION =
+export const INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn.";
 
 /** Build the cotal_* tool map wired to one mesh agent, rendered from the shared specs. */

@@ -51,7 +51,7 @@ export interface Api {
 }
 
 export interface Controller {
-  refresh(): Promise<void>;
+  refresh(reason?: "reconnect"): Promise<void>;
   refreshChannels(): Promise<void>;
   open(channel: string | null): Promise<void>;
   onRoster(roster: RosterEntry[]): void;
@@ -499,7 +499,11 @@ export function createController(store: Store<DashboardState>, api: Api, opts: C
     }
   }
 
-  async function refresh(): Promise<void> {
+  async function refresh(reason?: "reconnect"): Promise<void> {
+    // A read already in flight when the feed reopened may predate the missing posts. Let it
+    // settle before starting catch-up. Concurrent reconnects then share the new read below.
+    const pendingChannel = reason === "reconnect" ? selecting : null;
+    if (reason === "reconnect" && refreshing) await refreshing;
     // SINGLE FLIGHT. Arming a machine and settling it are two ends of ONE bootstrap, and the startup
     // calls this twice (once at boot, once when the feed opens). A second arm while the first is
     // fetching would leave the first machine, and what it holds, unreachable.
@@ -582,7 +586,14 @@ export function createController(store: Store<DashboardState>, api: Api, opts: C
       const backfillRefused = stale.find((s) => s.name === "activity" && s.kind !== "partial");
       if (backfillRefused) noteOrder([{ type: "backfill-failed", reason: backfillRefused.reason }]);
       const openNow = store.get().open;
-      if (openNow) void open(openNow.channel);
+      if (pendingChannel && selecting === pendingChannel) {
+        // Channel history has its own single flight. Let Activity land now, then reread the
+        // channel only if the viewer hasn't closed it or started a newer selection.
+        const seq = loadSeq;
+        void pendingChannel.promise.then(() => {
+          if (seq === loadSeq) void open(pendingChannel.key);
+        });
+      } else if (openNow) void open(openNow.channel);
       // THE SETTLE RUNS IN THE `finally`, ON EVERY EXIT PATH, including a throw from anything between
       // the arm and here. Its first line is the live feed's trust rule: the backfill is tagged with the
       // channel the server derived from the subject, so the payload claim is overwritten at ingress.

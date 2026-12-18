@@ -66,8 +66,10 @@ export function listingAcceptedMaterial(connId: string, horizon: number): string
 export async function readAcceptedRow(nc: NatsConnection, space: string, acceptedToken: string, timeoutMs = 3000): Promise<IssuedAuthorityRef> {
   const bucket = acceptedBucket(space);
   const response = await nc.request(`$JS.API.DIRECT.GET.KV_${bucket}.$KV.${bucket}.${acceptedKey(acceptedToken)}`, new Uint8Array(0), { timeout: timeoutMs });
-  const status = response.headers?.get("Status");
-  if (status) throw new EpEnvelopeError("permission-denied", `no accepted row for this token (${status}); the connection holds no issued authority (SPEC 13.15)`);
+  const code = response.headers?.code ?? 0;
+  if (code === 404) throw new EpEnvelopeError("permission-denied", `no accepted row for this token (${code}); the connection holds no issued authority (SPEC 13.15)`);
+  if (code !== 0) throw new Error(`the accepted-row read failed (${code})`);
+  if (response.data.length === 0) throw new Error("the accepted-row read returned an empty body");
   const row = closed(JSON.parse(dec.decode(response.data)), ["version", "ref"], "accepted row");
   if (row.version !== 1) throw new Error("unsupported accepted-row version");
   const ref = refSnapshot(row.ref as IssuedAuthorityRef);

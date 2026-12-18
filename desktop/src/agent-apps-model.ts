@@ -2,6 +2,8 @@
 import { DaemonRefusal } from "./model";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
+/** One status row of the app's setup provider; only rows marked `action: "connector"` count for this person's chats. */
+export interface ChatRow { action?: "connector"; label: string; state: "ok" | "warn" | "error" | "off"; text: string }
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   serviceReadiness?: "ready" | "pending-unconfirmed" | "pending-agents-running";
@@ -10,16 +12,18 @@ export interface AgentApp {
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
+  /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
+  chats?: { title: string; explain?: string; rows?: ChatRow[]; setup?: true };
 }
 /** What the person started on one row, and how it went. */
 export type Activity =
-  | { kind: "installing" | "signing-in"; line?: string; url?: string }
+  | { kind: "installing" | "signing-in" | "setting-up"; line?: string; url?: string }
   | { kind: "updating"; line?: string }
   | { kind: "replace-required"; folder?: string }
   | { kind: "updated" }
   | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" | "check-again"; detail?: string }
   | { kind: "opening-recovery"; folder?: string }
-  | { kind: "failed"; action: "install" | "sign-in"; message: string; detail?: string };
+  | { kind: "failed"; action: "install" | "sign-in" | "set-up-chats"; message: string; detail?: string };
 
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
 const SYSTEM_NAMES: Record<string, string> = { win32: "Windows", darwin: "macOS", linux: "Linux" };
@@ -43,12 +47,24 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
  *  connector has no package field, so a connector merely named Hermes is not it. */
 export const usesUv = (app: AgentApp) => app.name === "hermes" && !app.package;
 
+/** What the provider's marked rows say about this person's chats: all ok is set up, all off is not set up, any warning or error or a
+ *  mix of ok and off needs attention, and no marked row is unknown. Unmarked rows are diagnostics and never decide. Undefined when the
+ *  app has no setup provider or is not installed. */
+export function chatsState(app: AgentApp): "set-up" | "not-set-up" | "needs-attention" | "unknown" | undefined {
+  if (!app.chats || app.state === "missing") return undefined;
+  const rows = (Array.isArray(app.chats.rows) ? app.chats.rows : []).filter(row => row?.action === "connector");
+  if (rows.length === 0) return "unknown";
+  if (rows.every(row => row.state === "ok")) return "set-up";
+  if (rows.every(row => row.state === "off")) return "not-set-up";
+  return "needs-attention";
+}
+
 export interface RowView {
   /** `installed`: only installation is known, since the connector declares no sign-in check. */
   tone: "ready" | "installed" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
-  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder"; label: string; primary?: boolean };
+  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder" | "open-chats" | "set-up-chats"; label: string; primary?: boolean };
   detail?: string;
 }
 
@@ -56,6 +72,7 @@ export interface RowView {
 export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "updating") return { tone: "busy", status: codexUpdateStatus(activity.line), ...(activity.line ? { line: activity.line } : {}) };
+  if (activity?.kind === "setting-up") return { tone: "busy", status: "Setting up chats…", line: activity.line ?? "Setting up chats…" };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
   if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
@@ -67,12 +84,16 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   const version = app.version ? ` · version ${app.version}` : "";
   const selection = app.selectedByUpdate === true ? { line: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
   if (activity?.kind === "updated") return { tone: app.state === "signed-in" ? "ready" : app.state === "installed" ? "installed" : "warn", status: "Codex is installed", ...selection, ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
+  if (activity?.kind === "failed" && activity.action === "set-up-chats") return { tone: "failed", status: `Couldn’t set up chats: ${activity.message}`, action: { kind: "set-up-chats", label: "Set up chats" }, ...(activity.detail ? { detail: activity.detail } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
   if (app.name === "codex" && typeof app.pendingCodexUpdate === "string" && app.pendingCodexUpdate) return {
     tone: "warn", status: "Finish verifying the Codex update.", line: app.pendingCodexUpdate, action: { kind: "retry-update", label: "Try again" },
   };
-  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}`, ...selection };
-  if (app.state === "installed") return { tone: "installed", status: `${usesUv(app) ? "uv installed" : "Installed"}${version}`, ...selection };
+  const chatsNow = chatsState(app);
+  const chats = chatsNow !== undefined && chatsNow !== "set-up" && app.chats?.setup === true && (app.state === "signed-in" || app.state === "installed")
+    ? { tail: chatsNow === "not-set-up" ? " · not set up for your chats" : chatsNow === "needs-attention" ? " · your chats need attention" : " · Cotal can't check your chats", action: { kind: "open-chats", label: "Set up chats…" } as const } : undefined;
+  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
+  if (app.state === "installed") return { tone: "installed", status: `${usesUv(app) ? "uv installed" : "Installed"}${version}${chats?.tail ?? ""}`, ...selection, ...(chats ? { action: chats.action } : {}) };
   if (app.state === "auth-unknown") return { tone: "warn", status: "Cotal couldn't check whether you're signed in.", ...selection, action: { kind: "check-again", label: "Check again" } };
   if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, ...selection, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };

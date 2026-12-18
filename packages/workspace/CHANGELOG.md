@@ -1,5 +1,49 @@
 # @cotal-ai/workspace
 
+## 0.210.0
+
+### Patch Changes
+
+- 97eb66a: Use the connected space’s channel routing for observer views. Keep unrelated plugin names out of the channel list and receive live posts on the endpoint’s permitted plugin threads.
+- 512a84d: Share the offline chat and plugin grant report used by `cotal whoami --creds` through the workspace package. Credential renewal and issuance keep their existing inputs.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b32d6a9]
+- Updated dependencies [2265111]
+- Updated dependencies [558e21b]
+- Updated dependencies [b7d4322]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+- Updated dependencies [6f3b144]
+- Updated dependencies [a6f92a0]
+- Updated dependencies [1e4db78]
+- Updated dependencies [82ba090]
+- Updated dependencies [935e7d2]
+  - @cotal-ai/core@0.210.0
+  - @cotal-ai/owner-session@0.210.0
+
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+  - @cotal-ai/owner-session@0.209.0
+
+## 0.208.0
+
+### Patch Changes
+
+- 3f28695: The npm package and the desktop app ship the Cotal docs data once instead of twice, which makes them about 2.5 MB smaller. The seed checks the bytes of each file against a digest recorded when the package is built, and writes the bytes it checked.
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/owner-session@0.208.0
+
 ## 0.207.0
 
 ### Patch Changes

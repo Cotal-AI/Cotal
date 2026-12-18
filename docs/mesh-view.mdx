@@ -27,7 +27,10 @@ The web server creates its own endpoint with the same observer flags. Browsers r
 History reads can create temporary consumers. Stopping or rebinding a watch first disarms local delivery. If the presented credentials exclude consumer deletion, cleanup sends no delete and leaves broker expiry to reclaim it after five minutes. Permitted deletes reclaim immediately. A [membership watch](embedding-endpoints.mdx#membership-watch) replays the current entries if the store is replaced.
 
 The console narrows its tap to `chatWildcard(space)` whenever it has credentials or a user bearer.
-That view exposes multicast traffic and hides DMs and anycast.
+That view exposes multicast traffic and hides DMs and anycast. In a space with isolated plugin
+channels, it opens a separate tap for each plugin read pattern the connected endpoint lists.
+The ordinary observer has no plugin grants. Saved channel settings cannot add a plugin thread to its view.
+When routing is unknown, the view omits names under `ext`.
 An open-mesh console uses the whole-space tap.
 A space-wide subscription still requires broker permission. Authenticated admin grants cover the
 `chat`, `inst`, and `svc` planes individually. The web server taps each permitted messaging plane
@@ -68,7 +71,7 @@ To observe again after stopping, create a new view with a new endpoint.
 | Option | Type | Default | Meaning |
 |---|---|---|---|
 | `window` | `number` | `300` | Maximum feed entries retained. |
-| `tapSubject` | `string` | Whole-space wildcard | Subject passed to `ep.tap()`. `chatWildcard(space)` selects a chat-only view. |
+| `tapSubject` | `string` | Whole-space wildcard | Subject passed to `ep.tap()`. `chatWildcard(space)` selects multicast traffic on the permitted channel families. |
 
 `spaceWildcard(space)` and an omitted `tapSubject` select the whole space when the credential permits it.
 `status.dmVisible` is false only when `tapSubject` equals `chatWildcard(ep.space)`.
@@ -114,8 +117,8 @@ The model applies these rules:
 - `entry` emits each live row after classification and coalescing. History prefill updates snapshots without emitting `entry`. The stream therefore does not print the initial backlog.
 - The roster sorts by status, in the order working, waiting, idle, asleep, and offline, then by name. `agents` and `endpoints` split that roster by card kind.
 - `nameOf(id)` reads the roster-derived name map. A name that is only whitespace is not used, and the call returns the id. An unknown ID returns its first eight characters. Message payload names do not update that map.
-- Channel rows sort by name. `messages` is the broker's retained count, which can stop growing at the retention cap. `arrivals` counts live rows seen by this viewer, independently of retained history. A channel's arrival count disappears when the channel leaves the next successful poll. `deliveryClass` is the channel's effective class from the registry cache.
-- Startup prefill reads up to 50 messages per non-event channel. It deduplicates against the current feed by `id`, merges by timestamp, and applies `window`. Channel-list failures skip prefill. Individual history failures contribute no rows.
+- Channel rows sort by name. `messages` is the broker's retained chat count, which can stop growing at the retention cap. For isolated plugin threads it stays zero because the view does not enumerate plugin stream contents. `arrivals` counts live rows seen by this viewer, independently of retained history. A channel's arrival count disappears when the channel leaves the next successful poll. `deliveryClass` is the channel's effective class from the registry cache.
+- Startup prefill reads up to 50 messages per non-event channel. It deduplicates against the current feed by `id`, merges by timestamp, and applies `window`. An isolated multicast view needs a successful initial listing to select its taps. Other channel-list failures skip prefill. Individual history failures contribute no rows.
 - After a confirmed purge, `discardChatHistory(channel)` removes the channel's chat rows from the feed and excludes them from any pending startup prefill. Without a channel, it removes all chat rows. Direct messages and anycast stay in the feed.
 - When DMs are visible, prefill also requests up to 1,000 DM messages for the DM roll-up. Those messages do not enter `feed`. A refused DM history read leaves the roll-up with live traffic only.
 - The feed retains at most `window` entries. Live tap arrivals, before coalescing, drive the rolling one-second `msgsPerSec` rate.

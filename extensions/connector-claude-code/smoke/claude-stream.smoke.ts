@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { AGUI_EVENT_TYPE, AguiBrackets, JsonlFileSource, StreamedParts, type AguiEvent, type Merged } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
-import { ClaudeStreamOrder, ClaudeStreamPrimer, claudeStreamKey } from "../src/claude-stream.js";
+import { ClaudeStreamOrder, ClaudeStreamPrimer, StreamJournal, claudeStreamKey } from "../src/claude-stream.js";
 import { ClaudeStructuredTransport, STRUCTURED_FRAME_BYTES } from "../src/structured-transport.js";
 import { StructuredRunEvents } from "../src/structured-events.js";
 // @ts-expect-error the mod is plain JavaScript with no declarations
@@ -200,18 +200,43 @@ const readBytes = () => Number(/^rchar:\s*(\d+)/m.exec(readFileSync("/proc/self/
   }
 }
 
+{
+  const dir = mkdtempSync(join(tmpdir(), "cotal-claude-rebind-"));
+  const journal = new StreamJournal({ path: async (id) => join(dir, `${id}.deltas`), wake: () => {} });
+  try {
+    const old = join(dir, `${P}.jsonl`);
+    const current = join(dir, `${Q}.jsonl`);
+    for (const path of [old, current]) writeFileSync(path, "");
+    await journal.open(old);
+    const delayed = { session: P, transcript: old, key: k1, text: "delayed" };
+    const { journalPath } = await journal.open(current);
+    const fresh = { session: Q, transcript: current, key: k1, text: "fresh" };
+    journal.deltas([delayed, { ...fresh, session: P, text: "wrong session" },
+      { ...fresh, transcript: join(dir, "other", `${Q}.jsonl`), text: "wrong path" }, fresh]);
+    journal.endStreams();
+    const record = JSON.parse(readFileSync(journalPath, "utf8"));
+    check("a late helper cannot write into another conversation even with the same prompt key",
+      same(record.deltas, [{ key: k1, kind: "text", text: "fresh" }]) && same(record.ends, [k1]), record.deltas);
+  } finally {
+    journal.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 console.log("\nthe mod's relay");
 {
   type Handler = ($: unknown, e: Record<string, unknown>, next: (e: unknown) => Promise<unknown>) => Promise<unknown>;
   let handler: Handler | undefined;
   register((event: string, h: Handler) => { if (event === "classic.MessageDisplay") handler = h; });
   const relayed: Array<{ argv: string[]; frame: { id: string; op: string; deltas: Array<{ key: string; text: string }> } }> = [];
+  const native = { session_id: "ef5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a003", transcript_path: "/tmp/ef5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a003.jsonl" };
   const $ = {
+    session: { id: async () => native.session_id },
     plugin: { root: "/plugin" },
     clock: { after: (ms: number, fn: () => void) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; } },
     process: { run: async (argv: string[], init: { stdin: string }) => { relayed.push({ argv, frame: JSON.parse(init.stdin) }); return { exitCode: 0 }; } },
   };
-  const flush = (e: Record<string, unknown>) => handler!($, e, async () => ({}));
+  const flush = (e: Record<string, unknown>) => handler!($, { ...native, ...e }, async () => ({}));
   streamTo({ route: "/tmp/cotal-claude-cmd-1000/1-2.sock", id: "abcdefghijklmnopqrstuvwxyz" }, "/bundled runtime/cotal-node");
   await flush({ prompt_id: P, message_id: "m-a", index: 0, final: false, delta: "one\n" });
   await flush({ prompt_id: P, message_id: "s-a", agent_id: "agent-1", index: 0, final: true, delta: "subagent\n" });
@@ -229,6 +254,38 @@ console.log("\nthe mod's relay");
   check("...answers under the seat's stream id through the reader helper, at most one relay per 250 ms",
     relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["/bundled runtime/cotal-node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
     relayed.map((r) => r.argv));
+
+  let end: Handler | undefined;
+  const wake = await import(new URL("../hooks/native-wake.js", import.meta.url).href);
+  wake.register((event: string, h: Handler) => { if (event === "session.end") end = h; });
+  const session = { session: { id: async () => "old" }, state: { get: async () => ({}), set: async () => ({}) } };
+  const replacement = { route: relayed[0]!.argv[3]!, id: "zyxwvutsrqponmlkjihgfedcba" };
+  const run = $.process.run;
+  for (const change of ["reader replacement", "clear on the same reader"]) {
+    // Hold the first answer so a buffered line and an unfinished hook span the change.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    $.process.run = async (...args) => { const result = await run(...args); await held; return result; };
+    const message = { prompt_id: Q, message_id: "m-d" };
+    await flush({ ...message, delta: "first" });
+    const before = relayed.length;
+    await flush({ ...message, delta: "pending" });
+    await handler!($, { ...native, ...message, delta: "in hook" }, async () => {
+      if (change === "reader replacement") streamTo(replacement, "/bundled runtime/cotal-node");
+      else await end!(session, { reason: "clear" }, async () => ({}));
+      return {};
+    });
+    const nextPrompt = change === "reader replacement" ? P : Q;
+    await flush({ session_id: P, transcript_path: `/tmp/${P}.jsonl`, prompt_id: nextPrompt, message_id: "old", delta: "late" });
+    await flush({ prompt_id: nextPrompt, message_id: "m-e", delta: "fresh" });
+    release();
+    await new Promise((r) => setTimeout(r, 500));
+    const received = relayed.slice(before).map((r) => r.frame);
+    check(`${change}: only fresh text reaches the reader`, same(received, [
+      { id: replacement.id, op: "deltas", deltas: [{ session: native.session_id, transcript: native.transcript_path,
+        key: claudeStreamKey(nextPrompt, 1), text: "fresh" }] },
+    ]), received);
+  }
 }
 
 console.log("\nthe structured Claude stream");

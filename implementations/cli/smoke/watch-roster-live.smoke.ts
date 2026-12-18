@@ -3,7 +3,8 @@
  * The private scratch directory is retained with the raw observer output for diagnosis. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CotalEndpoint, isReachable, setupSpaceStreams } from "@cotal-ai/core";
@@ -38,19 +39,52 @@ const children: { child: ChildProcess; out: string; err: string; name: string }[
 const endpoints: CotalEndpoint[] = [];
 let terminal: Pty | undefined, terminalOut = "", terminalExit: number | undefined;
 let intake: Awaited<ReturnType<typeof openTelemetryIntake>> | undefined;
-function cli(name: string, args: string[], childEnv = env) {
-  const child = spawn(process.execPath, [join(repoRoot, "bin/dist/cotal.js"), ...args, "--space", space, "--server", server], { cwd: root, env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
+function cli(name: string, args: string[], childEnv = env, target = { space, servers: server }) {
+  const child = spawn(process.execPath, [join(repoRoot, "bin/dist/cotal.js"), ...args, "--space", target.space, "--server", target.servers], { cwd: root, env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
   const run = { child, out: "", err: "", name };
   child.stdout.on("data", (data: Buffer) => { run.out += data.toString(); });
   child.stderr.on("data", (data: Buffer) => { run.err += data.toString(); });
   children.push(run);
   return run;
 }
-function snapshots(run: { out: string }): { agents: { name: string; reportedStatus: string }[]; endpoints: { name: string; reportedStatus: string }[] }[] {
+function snapshots(run: { out: string }): { channels: { channel: string }[]; agents: { name: string; reportedStatus: string }[]; endpoints: { name: string; reportedStatus: string }[] }[] {
   return run.out.split("\n").slice(0, -1).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line)).filter((record) => record.type === "snapshot").map((record) => record.data);
 }
 try {
   await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 200 });
+  const fixture = await startEnabledPluginSpace();
+  try {
+    const file = join(home, "observer.creds");
+    writeFileSync(file, await fixture.mintObserver(), { mode: 0o600 });
+    try {
+      const watch = cli("isolated", ["watch", "--view", "channels", "--creds", file, "--json"], env, fixture);
+      try {
+        check("a chat observer sees the ordinary channel on an isolated space", await until(() =>
+          snapshots(watch).some(row => row.channels.some(c => c.channel === fixture.chatChannel)), 20_000), watch.err);
+        check("the observer inventory omits a plugin name present in the registry but outside its grants",
+          !watch.out.includes(fixture.hiddenChannel), snapshots(watch).at(-1)?.channels);
+      } finally { await killAndAwaitExit(watch.child); }
+      const inventory = cli("inventory", ["channel", "--creds", file, "--json"], env, fixture);
+      const [code] = await once(inventory.child, "close", { signal: AbortSignal.timeout(20_000) });
+      check("the channel registry inventory shows the ordinary entry without the isolated plugin name",
+        code === 0 && inventory.out.includes(fixture.chatChannel) && !inventory.out.includes(fixture.hiddenChannel), inventory.out);
+      const shown = cli("isolated-show", ["channel", "show", fixture.hiddenChannel, "--creds", file, "--json"], env, fixture);
+      const [shownCode] = await once(shown.child, "close", { signal: AbortSignal.timeout(20_000) });
+      check("channel show does not apply the stale per-thread replay override",
+        shownCode === 0 && !Object.hasOwn(JSON.parse(shown.out).result.registry.channels, fixture.hiddenChannel), shown.out);
+    } finally { unlinkSync(file); }
+    const sender = await fixture.mintAgent({ post: ["new-chat"] });
+    const senderFile = join(home, "sender.creds");
+    writeFileSync(senderFile, sender.creds, { mode: 0o600 });
+    try {
+      const post = cli("new-chat", ["send", "-c", "new-chat", "hello", "--creds", senderFile, "--json"], env, fixture);
+      const [code] = await once(post.child, "close", { signal: AbortSignal.timeout(20_000) });
+      check("an unregistered chat warning lists ordinary names without the isolated plugin name",
+        code === 0 && post.out.includes("CHANNEL_UNREGISTERED") && post.out.includes(fixture.chatChannel) &&
+        !post.out.includes(fixture.hiddenChannel), post.out);
+    } finally { unlinkSync(senderFile); }
+  } finally { await fixture.close(); }
+
   await setupSpaceStreams({ servers: server, space });
   recordMesh({ space, server, root, mode: "open", ts: new Date().toISOString() });
   // POSIX signals let the real CLI close the observer. Only these clients report to loopback.

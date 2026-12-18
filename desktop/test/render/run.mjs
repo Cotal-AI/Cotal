@@ -1,27 +1,25 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
 import axe from "axe-core";
-import { nativeStub, rowGroupGeometry, scenarios } from "./fixtures.mjs";
-import { serveDist } from "./serve.mjs";
+import { nativeStub, rowGroupGeometry, scenarios, selectCases } from "./fixtures.mjs";
+import { engine, openRenderer } from "./browser.mjs";
 import { sidebarScenarios } from "./sidebar.mjs";
 import { normalRun, recordMotion, reducedRun, reducedViolations } from "./motion.mjs";
+import { regressionCases } from "./regressions.mjs";
 
-const root = resolve(process.env.RENDER_DIST ?? fileURLToPath(new URL("../../dist/", import.meta.url)));
-const output = resolve(process.env.SHOTS ?? "test/render/artifacts");
-const config = JSON.parse(await readFile(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+// Standalone sweeps replace the default fixtures before importing this runner.
+const matrix = process.env.SIDEBAR_ONLY ? sidebarScenarios(scenarios)
+  : scenarios.some(({ name }) => name === "welcome") ? [...scenarios, ...regressionCases(), ...sidebarScenarios(scenarios)]
+  : scenarios;
+const cases = selectCases(matrix);
+assert.ok(cases.length, "no render scenarios match");
+const output = resolve(process.env.SHOTS ?? (engine === "webkit" ? "test/render/artifacts/webkit" : "test/render/artifacts"));
 await mkdir(output, { recursive: true });
-const server = await serveDist(root, { "Content-Security-Policy": config.app.security.csp }, { "/axe.js": axe.source });
-const address = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({ ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}), args: ["--no-sandbox"] });
+const { browser, address, close } = await openRenderer({ "/axe.js": axe.source });
 let count = 0;
 const motion = { normal: 0, normalElements: 0, reduced: 0, reducedStill: 0 };
 const failed = [];
-const matrix = process.env.SIDEBAR_ONLY ? sidebarScenarios(scenarios) : [...scenarios, ...(scenarios.some(({ name }) => name === "welcome") ? sidebarScenarios(scenarios) : [])];
-const cases = matrix.filter(scenario => !process.env.CASES || process.env.CASES.split(",").includes(scenario.name));
-assert.ok(cases.length, "no render scenarios match");
 try {
   const initial = await browser.newContext();
   try {
@@ -81,8 +79,8 @@ try {
   } finally { await hidden.close(); }
   const widths = process.env.RENDER_WIDTH ? [Number(process.env.RENDER_WIDTH)] : [880, 560];
   assert.ok(widths.every(width => width === 880 || width === 560), "unsupported render width");
+  const motionModes = process.env.MOTION ? ["no-preference", "reduce"] : ["no-preference"];
   for (const theme of ["light"]) for (const width of widths) for (const scenario of cases) {
-      const motionModes = process.env.MOTION ? ["no-preference", "reduce"] : ["no-preference"];
       for (const reducedMotion of motionModes) {
       const name = `${scenario.name}-${theme}-${width}${reducedMotion === "reduce" ? "-reduced" : ""}`;
       const context = await browser.newContext({ viewport: { width, height: 660 }, colorScheme: theme, reducedMotion });
@@ -214,7 +212,7 @@ try {
             if (node.nodeType !== Node.TEXT_NODE || !node.textContent.trim()) continue;
             const range = document.createRange(); range.selectNodeContents(node);
             const box = el.getBoundingClientRect();
-            for (const rect of range.getClientRects()) if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.bottom > box.bottom + 1) failures.push(`clipped text: ${el.id || el.tagName} text=${JSON.stringify(rect.toJSON())} box=${JSON.stringify(box.toJSON())}`);
+            for (const rect of range.getClientRects()) if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.bottom > box.bottom + 1) failures.push(`clipped text: ${el.id || el.className || el.tagName} text=${JSON.stringify(rect.toJSON())} box=${JSON.stringify(box.toJSON())} client=${el.clientWidth} scroll=${el.scrollWidth} overflow=${getComputedStyle(el).overflowX}/${getComputedStyle(el).textOverflow} fullTitle=${el.title === el.textContent}`);
           }
         }
         // A control scrolled wholly out of its scroller is not on screen, so it can neither overlap nor be tapped.
@@ -279,10 +277,14 @@ try {
       // Reduce Motion turned on while the app is open: whatever was running must settle, and nothing may run forever.
       await page.emulateMedia({ reducedMotion: "reduce" });
       if (scenario.name === 'audit-account-refusal-agents') {
+        await page.click('#view-running');
+        const rows = page.locator('#running-panel .agent-row:visible');
+        assert.equal(await rows.count(), 12, `${name}: resize tests the visible inventory`);
         await page.waitForTimeout(350);
         const viewport = page.viewportSize();
         await page.setViewportSize({ width: viewport.width, height: Math.round(viewport.height * .7) });
         await page.waitForTimeout(40);
+        assert.equal(await rows.count(), 12, `${name}: visible inventory after resize`);
         const sizingAnimations = await page.evaluate(() => document.getAnimations().filter(a => a.playState === 'running' && a.effect?.target?.id === 'agent-list').map(a => a.transitionProperty || a.animationName));
         assert.deepEqual(sizingAnimations, [], `${name}: delayed resize has no agent sizing motion under reduce`);
       }
@@ -322,5 +324,6 @@ try {
   console.log(`${count} screen renders passed. Screenshots: ${output}`);
   console.log(`Motion: normal ${motion.normal} animations (${motion.normalElements} spinner or progress bar shown); reduced ${motion.reduced} animations, ${motion.reducedStill} spinner or progress bar held still.`);
   assert.deepEqual(failed, [], "failed screen renders");
+  assert.equal(count, cases.length * widths.length * motionModes.length, "every selected screen rendered in each requested mode and width");
   if (motion.normalElements) assert.ok(motion.reducedStill > 0, "reduced motion: the spinner and progress bar shown in normal motion are present and still under reduce");
-} finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+} finally { await close(); }

@@ -1,5 +1,25 @@
 # @cotal-ai/connector-core
 
+## 0.210.0
+
+### Patch Changes
+
+- 97b7847: Use the connector's existing connection owner to track channel position and plugin mention reads across worker retirement.
+- 99e8919: Recall plugin threads from their own history positions when focus starts. Unrelated chat traffic no longer makes recall repeat old posts or skip new ones. Preserve the positions across a connector handoff.
+- e62870e: Resolve plugin mention notices through the delivery service. Show one channel post in the inbox even when the recipient also received it live.
+- 5c12727: Use the space's channel route when joining, listing and posting to plugin threads. Chat wildcards no longer select plugin threads as destinations. Show that plugin joins use retained history. Keep plugin attention preferences local, so the roster no longer names muted plugin threads in its hints to senders.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 3f28695: The npm package and the desktop app ship the Cotal docs data once instead of twice, which makes them about 2.5 MB smaller. The seed checks the bytes of each file against a digest recorded when the package is built, and writes the bytes it checked.
+
 ## 0.207.0
 
 ### Minor Changes

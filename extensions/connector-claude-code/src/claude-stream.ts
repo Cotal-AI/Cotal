@@ -18,7 +18,7 @@ import {
   type AguiEvent, type CompactionAttempts, type CompactionRecord, type CotalMeta, type DurableSource, type Merged, type OrderedSource, type SourceRead,
 } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
-import type { ModCompaction } from "./command-frames.js";
+import type { ModCompaction, ModDelta } from "./command-frames.js";
 
 /** The journal key of the `n`-th main-thread text message, from 1, of the prompt `promptId`. The
  *  prefix keeps it apart from the `<uuid>#<i>` id a message mapped without streaming gets. */
@@ -165,12 +165,6 @@ export function hiddenText(s: ClaudeStreamState | undefined, entry: ClaudeEntry,
   return key === undefined ? [] : s!.parts.end([key], ts);
 }
 
-/** One line of reply text the command mod relayed: the journal key it numbered, and the text. */
-export interface ClaudeTextDelta {
-  key: string;
-  text: string;
-}
-
 /** The delta journal of the transcript the plane adopted. The text the mod relays goes in, and a
  *  turn's end abandons the streams no saved entry closed. The compaction edges the mod relays go in
  *  too; the mapper owns which attempts are open, and this keeps only the ends it could not write. */
@@ -220,10 +214,13 @@ export class StreamJournal {
   }
 
   /** Journal reply text the mod relayed. Dropped before the transcript exists or was adopted. */
-  deltas(list: readonly ClaudeTextDelta[]): void {
+  deltas(list: readonly ModDelta[]): void {
     const c = this.current;
     if (!c || this.closed || !existsSync(c.transcript.path)) return;
+    // A helper can finish after the same reader has switched conversations.
+    const session = basename(c.transcript.path, ".jsonl");
     for (const d of list) {
+      if (d.session !== session || d.transcript !== c.transcript.path) continue;
       c.keys.add(d.key);
       c.journal.append({ key: d.key, kind: "text", text: d.text });
     }

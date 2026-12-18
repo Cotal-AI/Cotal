@@ -81,7 +81,7 @@ import { EndpointBootMemberships } from "./endpoint-boot-memberships.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { isRecord } from "./endpoint-inbound.js";
 import { isCasLoss } from "./endpoint-records.js";
-import type { EndpointIdentity } from "./endpoint-identity.js";
+import { endpointUserInboxId, type EndpointIdentity } from "./endpoint-identity.js";
 import { processRuntime } from "./process-runtime.js";
 import { newConnectionState, type ConnectionState } from "./endpoint-connection-state.js";
 import { newLifecycleState, type LifecycleState } from "./endpoint-lifecycle-state.js";
@@ -94,6 +94,7 @@ import {
   spaceWildcard,
 } from "./subjects.js";
 
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPermissionDenied } from "./permission-denied.js";
 export { isPermissionDenied };
 import {
@@ -366,6 +367,10 @@ export class CotalEndpoint extends EventEmitter {
   /** The rebuild and retry pacing of this endpoint. Every dependency is read when it is used, so a field
    *  assigned after construction is seen. */
   private readonly reconnection = new EndpointReconnect(this.conn, this.lifecycle, {
+    rotateUserInbox: () => {
+      const id = this.identity;
+      if (id.userMode) id.connId = endpointUserInboxId(id.owner, id.actor, id.omitFromLiveMembership);
+    },
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 
@@ -1921,6 +1926,23 @@ export class CotalEndpoint extends EventEmitter {
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
+
+  /** The route admitted on the current connection, or undefined while it is unknown. */
+  channelRoutingMode(): "legacy" | "isolated" | undefined {
+    return this.connection.channelRoutingMode();
+  }
+
+  /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
+  async channelFrontier(channel: string): Promise<number> {
+    if (!isRoutedPluginChannel(true, channel)) return this.chatFrontier();
+    const mode = this.channelRoutingMode();
+    if (mode === undefined) throw new Error("channel routing is not ready");
+    const epoch = this.conn.pluginChannelEpoch;
+    const seq = await this.history.channelFrontier(channel);
+    if (this.channelRoutingMode() !== mode || this.conn.pluginChannelEpoch !== epoch)
+      throw new Error("channel routing changed during frontier read");
+    return seq;
+  }
 
   /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
   async chatFrontier(): Promise<number> {

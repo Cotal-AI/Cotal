@@ -66,7 +66,9 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
     owner: string;
     scope: string[];
     request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
-  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string }>;
+  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string; attested: boolean }>;
+  /** The commit of one attested enrollment (the verify door with `commit`): the attested write and nothing else. It answers the write's result or throws its refusal, which carries the attempt state. */
+  commitManagedAgentEnrollment: (args: import("./managed-attested-write.js").AttestedWriteArgs) => Promise<import("./managed-attested-write.js").AttestedWriteResult>;
   /** Authorize one host-owned managed-agent terminal release preparation (#1972 phase P0/P1). */
   verifyManagedAgentPrepareRetirement: (args: {
     owner: string;

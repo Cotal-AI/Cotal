@@ -42,6 +42,7 @@ import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
 import type { CommandDispatch } from "./agent-commands.js";
 import type { PromptDesk } from "./prompt-desk.js";
+import { pluginMentionPointer } from "./agent-inbox-model.js";
 import { AgentInbox, deliveryNoticeOf, type InboxItem, type InboxSnapshot, type InboxScope, type ExactDrainResult, type RecallMark } from "./agent-inbox.js";
 import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
@@ -205,6 +206,7 @@ export class MeshAgent extends EventEmitter {
       sentinelCreds: config.userAuth?.sentinelCreds,
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
+      readChannelRoutingProjection: true,
       channels: config.subscribe, // the endpoint's live filter = the active read set
       allowSubscribe: config.allowSubscribe, // the complete ACL decides whether a DLV durable exists
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
@@ -436,6 +438,12 @@ export class MeshAgent extends EventEmitter {
   }
 
   private async ingestEndpointMessage(m: CotalMessage, d: Delivery, meta?: MessageMeta): Promise<void> {
+    if (meta?.kind === "dm" && m.space === this.config.space) {
+      const pointer = pluginMentionPointer(m);
+      if (pointer && m.id.startsWith(`plugin-mention.${pointer.seq}.${pointer.message}.`) &&
+          this.logicPort.read.channelRoutingMode() !== "legacy")
+        return this.inboxState.ingestPluginMention(m, d, pointer);
+    }
     const notice = meta?.kind === "dm" ? deliveryNoticeOf(m) : undefined;
     if (notice !== undefined) await this.inboxState.ingestNotice(m, d, meta!, notice);
     else this.inboxState.ingest(m, d, meta);

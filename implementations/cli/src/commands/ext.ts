@@ -720,7 +720,10 @@ async function installCandidate(pkg: string, resolved: string, dir: string, reco
   console.error(c.dim(`installing ${resolved} into ${dir} …`));
   // --install-links: a file:/path spec is COPIED into the prefix, not symlinked — a symlink's
   // realpath would escape the prefix and Node could no longer resolve the linked core from it.
-  const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", resolved], dir, seeding);
+  // Match the batch install: npm reads the tree by its physical path. A linked prefix can leave
+  // lock entries pointing back to this copy after the next connector write replaces it.
+  const spec = isPathSpec(resolved) ? realpathSync(resolved) : resolved;
+  const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", spec], realpathSync(dir), seeding);
   if (r.status !== 0) {
     const reason = (await import("./update-release.js")).npmRegistryFailure(r.output);
     fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub, reason)}`);

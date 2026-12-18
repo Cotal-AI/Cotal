@@ -19,11 +19,24 @@ let last = -Infinity;
 
 // The seat asks once per reader it accepts; its latest ask names where the text goes.
 export function streamTo(request, node) {
+  // Unsent lines belong to the previous reader. The saved reply still carries them.
+  pending = [];
   target = { route: request.route, id: request.id, node, binding: request.binding };
 }
 
 export function stopStream(request) {
-  if (target?.route === request.route && target?.id === request.id) target = undefined;
+  if (target?.route !== request.route || target?.id !== request.id) return;
+  target = undefined;
+  pending = [];
+}
+
+// /clear and /resume can keep the reader. Retain its route but invalidate outstanding display hooks.
+export function endStreamSession() {
+  if (target) streamTo(target, target.node);
+  timer?.cancel();
+  timer = undefined;
+  prompt = undefined;
+  keys.clear();
 }
 
 export function keyOf(e) {
@@ -41,13 +54,14 @@ export function keyOf(e) {
 }
 
 function collect($, e) {
-  // A subagent's reply is not in the main transcript, and a flush before the first prompt names none.
-  if (target === undefined || target.binding !== undefined || e.agent_id !== undefined || typeof e.prompt_id !== 'string' || typeof e.message_id !== 'string') return;
+  if (typeof e.prompt_id !== 'string' || typeof e.message_id !== 'string') return;
   const key = keyOf(e);
   if (typeof e.delta !== 'string' || e.delta === '') return;
+  const session = e.session_id;
+  const transcript = e.transcript_path;
   const tail = pending.at(-1);
-  if (tail?.key === key) tail.text += e.delta;
-  else pending.push({ key, text: e.delta });
+  if (tail?.key === key && tail.session === session && tail.transcript === transcript) tail.text += e.delta;
+  else pending.push({ session, transcript, key, text: e.delta });
   schedule($);
 }
 
@@ -130,8 +144,10 @@ async function compact($, e, next) {
 export function register(on) {
   on('session.compact', compact);
   on('classic.MessageDisplay', async ($, e, next) => {
+    const reader = target;
     const shown = await next(e);
-    collect($, e);
+    if (reader && reader.binding === undefined && e.agent_id === undefined && typeof e.session_id === 'string' && typeof e.transcript_path === 'string'
+      && e.session_id === await $.session.id() && reader === target) collect($, e);
     return shown;
   });
 }

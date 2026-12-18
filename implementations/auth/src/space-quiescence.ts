@@ -3,7 +3,7 @@ import { deadline, TimeoutError, type NatsConnection } from "@nats-io/transport-
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { canonicalJson, CREDENTIAL_LIFETIMES, credsClaims, dialerFor, idFromCreds, isAccountNkey, observeBrokerConnectionIdentity,
-  requireBrokerFloor, spaceQuiescenceReaderGrants, spaceQuiescenceResources, standaloneConnectOpts } from "@cotal-ai/core";
+  readPluginChannelSpaceState, requireBrokerFloor, spaceQuiescenceReaderGrants, spaceQuiescenceResources, standaloneConnectOpts } from "@cotal-ai/core";
 import { observeQueueQuiescence, type QueueQuiescenceObservation } from "./quiescence-queues.js";
 import { observeWorkflowQuiescence } from "./quiescence-workflows.js";
 import { observeAuthorityQuiescence } from "./quiescence-authority.js";
@@ -135,6 +135,15 @@ export async function observeSpaceQuiescenceInWorker(opts: SpaceQuiescenceOption
     result.counts.consumers = before.consumersRead;
     result.counts.armedTimers = before.armedTimers;
     if (before.state === "unknown") return unknown("queues");
+    // The ordinary reader omits plugin fan-out. Check the protected record inside the two
+    // queue snapshots so a switch during observation also fails the records stability check.
+    try {
+      const { state } = await readPluginChannelSpaceState(jsm, opts.space);
+      if (state.enabled) return unknown("queues");
+    } catch (error) {
+      return unknown(error instanceof TimeoutError ? "deadline" : "queues");
+    }
+    if (finished) return result;
     const kvm = new Kvm(connection);
     const trackingInfo = before.streams.get(`KV_${resources.anycast}`);
     if (trackingInfo) {

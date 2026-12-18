@@ -113,7 +113,7 @@
     {
       "name": "N5 the authed default is the first concrete channel read, restoring the refused #announce default",
       "file": "extensions/connector-core/src/tool-specs.ts",
-      "find": "  return isAuthed(config) ? concrete.find((c) => channelInAllow(config.allowPublish, c)) : concrete[0];",
+      "find": "  return isAuthed(config) ? concrete.find((c) => channelInAllow(config.allowPublish, c, isolated)) : concrete[0];",
       "replace": "  return concrete[0];",
       "expectRed": "an omitted channel goes to the first channel the agent may post to",
       "cell": "an omitted channel goes to the first channel the agent may post to",
@@ -122,7 +122,7 @@
     {
       "name": "N6 no refusal before sending when the agent may post to none of the channels it reads",
       "file": "extensions/connector-core/src/tool-specs.ts",
-      "find": "          if (target === undefined) return err(`Couldn't send: ${sendNoDefaultRemedy(config, joined)}.`);\n",
+      "find": "          if (target === undefined) return err(`Couldn't send: ${sendNoDefaultRemedy(config, joined, isolated)}.`);\n",
       "replace": "",
       "expectRed": "with no channel it may post to, an omitted channel is refused before sending",
       "cell": "with no channel it may post to, an omitted channel is refused before sending",

@@ -1,0 +1,1 @@
+smoke:channel-tag-request-join

@@ -392,6 +392,13 @@ identity and reopens the store recorded in the active restore journal. You do no
 
 ## Artifact contents
 
+After an authenticated space switches plugin channels off, a full backup includes the retained
+plugin history and the delivery consumer’s checkpoint. A registry-only backup omits both.
+You can verify a backup containing plugin history, but this release refuses to restore it.
+Keep the original store. Backup creation also refuses a space with plugin channels still enabled.
+If inspection of the previous store finds plugin channels enabled, restore refuses even when
+you select only the registry or the backup contains only the registry.
+
 Full backups retain tool arguments and results in the EVP payload stream. Restore preserves their
 owner and actor subjects without widening payload read permissions. Registry-only restores recreate
 EVP empty, as they do the other message streams.

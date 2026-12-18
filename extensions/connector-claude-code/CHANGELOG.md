@@ -1,5 +1,24 @@
 # @cotal-ai/connector-claude-code
 
+## 0.210.0
+
+### Patch Changes
+
+- db12cc3: Keep delayed Claude Code reply lines out of another conversation’s activity log when the same reader stays connected.
+- 0a9b5c7: Keep buffered Claude Code reply text from reaching a replacement reader after a reconnect. The saved reply still supplies those lines.
+- c2a65e1: Discard buffered Claude Code reply lines when a conversation ends, even if the next conversation uses the same reader.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
 ## 0.207.0
 
 ### Minor Changes

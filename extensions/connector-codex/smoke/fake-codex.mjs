@@ -671,7 +671,9 @@ function onChunk(d) {
           write({ jsonrpc: "2.0", id, error: { code: -32600, message: "experimentalApi capability required" } });
           break;
         }
-        reply(id, { userAgent: "fake-codex/0.0.0" });
+        // A replacement server can reopen a thread created by another CLI build.
+        const build = existsSync(DIED_MARK) ? process.env.FAKE_CODEX_RESTART_BUILD : process.env.FAKE_CODEX_BUILD;
+        reply(id, { userAgent: build ? `fake-codex/${build} (test)` : "fake-codex/0.0.0" });
         break;
       case "initialized":
         break; // notification
@@ -688,7 +690,7 @@ function onChunk(d) {
           break;
         }
         // A resumed thread starts its MCP servers with the new app-server's configuration.
-        reply(id, { thread: { id: THREAD }, model: "fake-model" });
+        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model" });
         notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
         if (process.env.FAKE_CODEX_DIE_ALWAYS === "1") setTimeout(() => process.exit(4), 150);
         break;
@@ -701,7 +703,7 @@ function onChunk(d) {
         }
         break;
       case "thread/start":
-        reply(id, { thread: { id: THREAD }, model: "fake-model" });
+        reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model" });
         notify("thread/started", { thread: { id: THREAD } });
         // Real codex reports each configured MCP server's startup here. The host gates presence
         // on the cotal server reaching `ready`, so a peer never advertises online without its

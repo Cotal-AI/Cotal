@@ -142,6 +142,19 @@ export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerU
   } finally { sock.destroy(); }
 }
 
+/** The hosted Manager sends its own coordinates over the verified service socket. */
+export async function agentAppVersionsViaDaemon(paths: DaemonPaths, space: string, instanceId: string) {
+  const socket = await openVerified({ paths });
+  try {
+    const id = randomUUID();
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "agent-app-versions", space, instanceId, pid: process.pid }));
+    const reply = JSON.parse(await readLine(socket, 90_000)) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || "event" in reply || !("apps" in reply.result))
+      throw new Error("The background service did not return application versions.");
+    return reply.result;
+  } finally { socket.destroy(); }
+}
+
 /** Read the live workflow gate, or hold it for this updater while it stops consented seats. */
 export async function pendingHostedWorkflow(paths: DaemonPaths, hold = false): Promise<string | undefined> {
   const field = hold ? "holdWorkflowsOnly" : "checkWorkflowsOnly";

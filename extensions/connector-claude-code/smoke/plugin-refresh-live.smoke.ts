@@ -115,10 +115,10 @@ try {
     assert.ok(startedIn(PROJECT_B).includes(join(FOLDER, "dist", "seat.cjs")));
   });
   ok("status calls the copy current at user scope", () => {
-    assert.deepEqual(status(RELEASE), { label: "Claude plugin", state: "ok", text: "current (user scope)" });
+    assert.deepEqual(status(RELEASE), { action: "connector", label: "Claude plugin", state: "ok", text: "current (user scope)" });
   });
   ok("status after an upgrade calls the copy stale and recommends an update", () => {
-    assert.deepEqual(status("999.0.0"), { label: "Claude plugin", state: "warn", text: `v${RELEASE} ≠ v999.0.0 · stale · run \`cotal update\`, then reopen Claude Code` });
+    assert.deepEqual(status("999.0.0"), { action: "connector", label: "Claude plugin", state: "warn", text: `v${RELEASE} ≠ v999.0.0 · stale · run \`cotal update\`, then reopen Claude Code` });
   });
 
   // What `cotal update` and a repeat `cotal setup` run, from a directory with no install, after the CLI moved.
@@ -151,7 +151,7 @@ try {
   rmSync(PROJECT_FILE, { recursive: true });
   writeFileSync(PROJECT_FILE, "");
   ok("status counts an earlier release's per-project installs", () => {
-    assert.deepEqual(status(RELEASE), { label: "Claude plugin", state: "ok", text: "current (4 installs)" });
+    assert.deepEqual(status(RELEASE), { action: "connector", label: "Claude plugin", state: "ok", text: "current (4 installs)" });
   });
   // Claude Code cannot change project B's settings, so it cannot remove the install recorded there. It
   // writes by replacing the file, so the directory is locked as well.
@@ -182,7 +182,7 @@ try {
   });
   ok("both projects still start the copy, now from the user-scope install", () => {
     for (const dir of [PROJECT_A, PROJECT_B]) assert.ok(startedIn(dir).includes(join(FOLDER, "dist", "seat.cjs")));
-    assert.deepEqual(status(RELEASE), { label: "Claude plugin", state: "ok", text: "current (user scope)" });
+    assert.deepEqual(status(RELEASE), { action: "connector", label: "Claude plugin", state: "ok", text: "current (user scope)" });
   });
   mkdirSync(join(PROJECT_OFF, ".claude"));
   writeFileSync(join(PROJECT_OFF, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "cotal@cotal-mesh": false } }));
@@ -206,7 +206,7 @@ try {
   ok("with more than 1 MiB of install records, status and setup still read the list", () => {
     const size = spawnSync("claude", ["plugin", "list", "--json"], { encoding: "utf8", maxBuffer: BIG }).stdout.length;
     assert.ok(size > 1024 * 1024, `plugin list is ${size} bytes`);
-    assert.deepEqual(status(RELEASE), { label: "Claude plugin", state: "ok", text: "current (user scope)" });
+    assert.deepEqual(status(RELEASE), { action: "connector", label: "Claude plugin", state: "ok", text: "current (user scope)" });
     const text = inProject(ROOT, () => connector.run({ cotal: cli("two") })) as string;
     assert.ok(text.startsWith("cotal@cotal-mesh (user scope)"), text);
   });

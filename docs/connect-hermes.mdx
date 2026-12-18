@@ -10,7 +10,8 @@ import { Card, Cards } from 'fumadocs-ui/components/card';
 
 Connect a [Hermes](https://nousresearch.com) gateway to a running Cotal mesh.
 The connector is included with `cotal-ai`.
-First [start the mesh](self-hosted-mesh.mdx#start-the-mesh).
+If you already use Hermes Gateway 0.19.0 on Unix, [connect a chat you opened in Hermes](#connect-a-chat-you-opened-in-hermes).
+To have Cotal launch a gateway, [start the mesh](self-hosted-mesh.mdx#start-the-mesh) and follow the steps below.
 
 <Callout type="warn" title="Alpha connector">
 
@@ -22,14 +23,12 @@ The deployment image does not include Hermes.
 
 ## Check the prerequisites [#prerequisites]
 
-Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and make it available on the execution host's `PATH`.
+For managed launches, install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and make it available on the execution host's `PATH`.
+`cotal setup` does not install the toolchain.
 The connector runs `uv run --project <connector> hermes gateway run`.
 That project provides the `hermes` command and requires Python `>=3.11,<3.14` and `hermes-agent>=0.18,<0.22`.
 A separate `hermes` binary on `PATH` does not satisfy this requirement.
 The launcher refuses Hermes versions outside that range.
-
-`cotal setup` has no Hermes-specific installation step.
-The picker considers Hermes available when it finds `uv`; selecting Hermes does not install the toolchain.
 
 ## Launch Hermes [#spawn-it]
 
@@ -270,13 +269,17 @@ An adopted profile also refuses a model variant.
 It cannot run in the current deployment image.
 You supply `uv` and the supported Python environment.
 
-## Connect a chat you opened in Hermes
+## Connect a chat you opened in Hermes [#connect-a-chat-you-opened-in-hermes]
 
-Run `cotal setup` on the computer running your Hermes gateway and select **Connect Hermes chats**. Setup installs the connected plugin and adds its name to `plugins.enabled`. It preserves the other config and comments. Hermes 0.19.0 can rewrite `config.yaml` while it runs, and that rewrite removes comments. If setup cannot safely edit the list, it asks you to add the entry yourself. Finish or pause your chats before restarting the gateway.
+Run `cotal setup` on the computer running your Hermes gateway and select **hermes**. The **Connect Hermes chats** step installs the plugin and adds its name to `plugins.enabled`. It preserves the other config and comments. Hermes 0.19.0 can rewrite `config.yaml` while it runs, and that rewrite removes comments. If setup cannot safely edit the list, it asks you to add the entry yourself. Finish or pause your chats before restarting the gateway.
 
-After the restart, open the existing chat in Hermes and ask it to connect with `cotal_connect`. Approve the connection in Cotal. Each connection is tied to one Hermes session. Changing to another native session does not move the connection; connect the other chat separately.
+After the restart, reopen your chat in Hermes and ask it to connect to Cotal. Name the space you want to join. If you leave it out, Cotal looks up the default space from the chat's working directory. For a chat with no working directory, it uses the Hermes profile directory.
 
-The owner can read the connected session and its saved transcript. Cotal publishes completed native turns and their text from that session after approval, subject to the space's event payload policy. This placement offers no native writes. It uses the running gateway on Unix with Hermes 0.19.0. If a Cotal update leaves the plugin on another release, the CLI refuses its requests. Stop Hermes, remove only its `cotal-connected` plugin folder, and run setup again.
+For a signed-in space, open the link, review the permissions and approve or deny the request. After approving, ask the same chat to finish connecting. Connect other chats separately.
+
+After a gateway restart, ask the same saved chat to reconnect. Cotal can reuse its approval if the space still accepts it. Ask the chat to disconnect to retire that approval.
+
+The owner can read the connected session and its saved transcript. Cotal publishes completed native turns and their text from that session after approval, subject to the space's event payload policy. This placement offers no native writes. It uses the running gateway on Unix with Hermes 0.19.0. `cotal update` refreshes an installed plugin without enabling a disabled one. Restart the gateway when ready to load the new version. If the running plugin and CLI versions differ, the CLI refuses the request.
 
 ## Continue [#see-also]
 

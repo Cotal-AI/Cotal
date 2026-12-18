@@ -15,6 +15,7 @@ import {
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { cotalPty, clean, type Pty } from "./_console-pty.js";
 
 const tree = resolve(import.meta.dirname, "../../..");
@@ -91,6 +92,39 @@ try {
     check(`${name}: names the specific cause and remedy`, expected.test(out), out);
     check(`${name}: does not blame delivery or leak a broker permission error`, !/DELIVERY DAEMON|Permissions Violation|at Object\./i.test(out), out);
   }
+
+  const fixture = await startEnabledPluginSpace();
+  try {
+    const delivery = await fixture.startDelivery();
+    const revision = await delivery.acquireDeliveryLease(0);
+    await delivery.markDeliveryLeaseReady(0, revision);
+    const { channel, servers } = fixture;
+    const address = ["--space", fixture.space, "--server", servers];
+    const guest = async (name: string, read: string[], post: string[]) => {
+      const agent = await fixture.mintAgent({ read, post });
+      const file = join(dir, `${name}.creds`);
+      writeFileSync(file, agent.creds, { mode: 0o600 });
+      const session = terminal(name, file, agent.lifecycleUid, channel, address);
+      await until(() => session.output().includes("Commands:") || session.code() !== undefined);
+      return session;
+    };
+    const chat = await guest("chat_only", [">"], [">"]);
+    check("a chat wildcard cannot join an isolated thread", chat.code() === 2 && /PERMISSION_DENIED/.test(chat.output()) &&
+      chat.output().includes(`#${channel}`) && !chat.output().includes("auth mint"), chat.output());
+    const poster = await guest("poster", [channel], [channel]);
+    check("a plugin reader with a post grant can broadcast", poster.output().includes("Type to broadcast"), poster.output());
+    const listener = await guest("listener", [channel], [">"]);
+    check("a chat post wildcard leaves the plugin reader read-only", listener.output().includes(`Read-only on #${channel}`), listener.output());
+    poster.proc.write("isolated broadcast\r");
+    await until(() => listener.output().includes("isolated broadcast") || listener.code() !== undefined);
+    check("the reader receives the joined thread broadcast", listener.output().includes(`#${channel} poster`) && listener.output().includes("isolated broadcast"), listener.output());
+    listener.proc.write("forbidden broadcast\r");
+    await until(() => listener.output().includes("nothing was sent") || listener.code() !== undefined);
+    check("a read-only post stays local without a chat mint suggestion", listener.output().includes("nothing was sent") && !listener.output().includes("auth mint"), listener.output());
+    for (const session of [poster, listener]) session.proc.write("/quit\r");
+    await until(() => poster.code() !== undefined && listener.code() !== undefined);
+    check("both plugin joins leave cleanly", poster.code() === 0 && listener.code() === 0);
+  } finally { await fixture.close(); }
 
   const empty = await mint("no_read");
   await refused("no-read", empty.file, empty.uid, /does not grant read access to #general[\s\S]*--allow-subscribe general/);
@@ -202,6 +236,8 @@ try {
     unnamed.output().includes('is a credential for space "elsewhere"') && !/Space:|auth mint/.test(unnamed.output()), unnamed.output());
 
   await joins("allowed", allowed.file, allowed.uid, "general");
+  const legacy = await mint("legacy", "--allow-subscribe", "ext.fixture.issue");
+  await joins("legacy", legacy.file, legacy.uid, "ext.fixture.issue");
   // Read grants alone suffice for joining, and wildcard coverage must not be mistaken for denial.
   await joins("wildcard", other.file, other.uid, "review.code");
   const unpaired = cli("join", "--space", space, "--creds", allowed.file);
@@ -248,10 +284,10 @@ try {
   await joins("replacement", replacement, repairedUid, "review.code");
   check("the remedy explains how to preserve additional grants", missing.output().includes("replace `--allow-subscribe review.code` with `--identity <original-file>`"), missing.output());
 
-  function terminal(name: string, file: string, uid: string, channel = "general") {
+  function terminal(name: string, file: string, uid: string, channel = "general", address = ["--space", space]) {
     const terminalEnv = { ...env };
     delete terminalEnv.COTAL_NO_PROMPT;
-    const proc = cotalPty(["join", "--space", space, "--creds", file, "--lifecycle-uid", uid, "--name", name, "--channel", channel], {
+    const proc = cotalPty(["join", ...address, "--creds", file, "--lifecycle-uid", uid, "--name", name, "--channel", channel], {
       cwd: project, env: Object.fromEntries(Object.entries(terminalEnv).filter((entry): entry is [string, string] => entry[1] !== undefined)),
     });
     terminals.add(proc);

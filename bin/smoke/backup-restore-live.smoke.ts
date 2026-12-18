@@ -2278,8 +2278,10 @@ async function pluginHistoryScenario(): Promise<void> {
   try {
     must("up", "--detach", "--server", server, "--space", space);
     const older = join(root, "before-plugin-history");
+    const olderRegistry = join(root, "before-plugin-registry");
     must("down", "--preserve-state");
     must("backup", "create", older, "--json");
+    must("backup", "create", olderRegistry, "--only", "registry", "--json");
     must("up", "--detach");
     const auth = loadSoleSpaceAuth(authDir(root));
     assert.ok(auth);
@@ -2330,6 +2332,9 @@ async function pluginHistoryScenario(): Promise<void> {
     assertUnchanged();
     refusesWith(refusedArtifact, "backup", "restore", bearing, "--only", "registry", "--plain");
     assertUnchanged();
+    // Stream presence alone cannot turn a never-enabled space into a plugin backup.
+    refusesWith(/space backup inventory mismatch:.*unexpected/, "backup", "create", artifact, "--plain");
+    assert.equal(existsSync(artifact), false);
     must("up", "--detach");
     const stateWriter = await fixture();
     try {
@@ -2361,19 +2366,75 @@ async function pluginHistoryScenario(): Promise<void> {
     assert.ok(preserved?.state === "ready");
     refuses("backup", "create", artifact, "--plain");
     assert.equal(existsSync(artifact), false);
-    refuses("backup", "restore", older, "--plain");
-    const rolledBack = readMaintenanceJournal(root);
-    assert.ok(rolledBack?.state === "ready");
-    assert.deepEqual(rolledBack.source, preserved.source);
-    assert.ok(!readdirSync(attempts).some((name) => name.endsWith("-clone")), "the previous-store inspection clone was removed");
+    for (const args of [[older], [olderRegistry], [older, "--only", "registry"]]) {
+      refuses("backup", "restore", ...args, "--plain");
+      const rolledBack = readMaintenanceJournal(root);
+      assert.ok(rolledBack?.state === "ready");
+      assert.deepEqual(rolledBack.source, preserved.source);
+      assert.ok(!readdirSync(attempts).some((name) => name.endsWith("-clone")), "the previous-store inspection clone was removed");
+    }
+    console.log("plugin history: full and both registry selections refused the enabled destination and left the preserved cut ready");
     must("up", "--detach");
     const afterRestore = await fixture();
     try {
       const manager = await jetstreamManager(afterRestore);
       assert.equal((await manager.streams.info(history!)).state.messages, 1);
       assert.equal((await manager.streams.info(chatStream(space))).state.messages, 1);
+      const recordsKv = await openRecordsBucket(afterRestore, space);
+      await recordsKv.put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch: 2, enabled: false }));
     } finally { await afterRestore.close(); }
     console.log("plugin history: enabled state was refused and the previous store reopened with both posts after rollback");
+    must("down", "--preserve-state");
+    must("backup", "create", artifact, "--plain");
+    must("backup", "verify", artifact, "--plain");
+    const manifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as BackupManifest;
+    for (const stream of [history, chatStream(space)])
+      assert.equal(manifest.streams.find(row => row.stream === stream)?.state.messages, 1, stream);
+    const checkpoints = JSON.parse(readFileSync(join(artifact, manifest.checkpoints), "utf8")) as PersistentConsumerCheckpoint[];
+    const fanout = checkpoints.find(row => row.stream === history && row.name === PLUGIN_FANOUT_DURABLE);
+    assert.equal(fanout?.ackFloorStreamSequence, 0);
+    assert.equal(fanout?.streamState.messages, 1);
+    refusesWith(refusedArtifact, "backup", "restore", artifact, "--plain");
+    const registryOnly = join(root, "retained-registry");
+    must("backup", "create", registryOnly, "--only", "registry", "--plain");
+    must("backup", "verify", registryOnly, "--plain");
+    const registry = JSON.parse(readFileSync(join(registryOnly, "manifest.json"), "utf8")) as BackupManifest;
+    assert.deepEqual(registry.streams.map(row => row.stream), [`KV_${channelBucket(space)}`]);
+    console.log("plugin history: full backup after switch-off kept chat, plugin history and the pending fan-out; registry stayed separate");
+    must("up", "--detach");
+    const deletion = JSON.parse(must("space", "delete", space, "--dry-run", "--json").stdout).result;
+    assert.equal(deletion.effectAttempted, false);
+    for (const stream of [history, chatStream(space)])
+      assert.equal(deletion.streams.find((row: { name: string }) => row.name === stream)?.messages, 1, stream);
+    const preview = JSON.parse(must("history", "clear", "--dry-run", "--json").stdout).result;
+    assert.deepEqual(preview.streams, [chatStream(space)]);
+    assert.equal(preview.purged, false);
+    const text = must("history", "clear", "--dry-run", "--plain").stdout;
+    const limits = must("history", "limit", "--plain").stdout;
+    const assertHistory = async (chatPosts: number) => {
+      const inspector = await fixture();
+      try {
+        const manager = await jetstreamManager(inspector);
+        assert.equal((await manager.streams.info(history!)).state.messages, 1);
+        assert.equal((await manager.streams.info(chatStream(space))).state.messages, chatPosts);
+      } finally { await inspector.close(); }
+    };
+    await assertHistory(1);
+    console.log("plugin history: space deletion preview counted both posts and the history preview selected only chat; both posts remain");
+    assert.match(text, /retained chat history/);
+    assert.doesNotMatch(text, /all retained channel history/);
+    const cleared = must("history", "clear", "--yes", "--plain").stdout;
+    await assertHistory(0);
+    must("send", "-c", "general", "another ordinary post", "--json");
+    const cleaned = must("clean", "history", "--force").stdout;
+    await assertHistory(0);
+    const reported = {
+      limits: limits.includes("Plugin channel posts") && limits.includes("Limits unavailable"),
+      clear: cleared.includes("Plugin channel history was not purged.") && !cleared.includes("all retained channel history"),
+      clean: cleaned.includes("Plugin channel history was not purged."),
+    };
+    assert.deepEqual(reported, { limits: true, clear: true, clean: true });
+    console.log("plugin history: local limits and both chat cleanup receipts account for retained plugin history");
   } finally {
     run("down", "--yes");
     rmSync(root, { recursive: true, force: true });
@@ -2399,6 +2460,10 @@ async function legacyMissingRecordsScenario(): Promise<void> {
   };
   try {
     must("up", "--detach", "--server", server, "--space", space);
+    const registry = join(root, "legacy-registry");
+    must("down", "--preserve-state");
+    must("backup", "create", registry, "--only", "registry", "--plain");
+    must("up", "--detach");
     const auth = loadSoleSpaceAuth(authDir(root));
     assert.ok(auth);
     const records = `KV_${recordsBucket(space)}`;
@@ -2419,6 +2484,9 @@ async function legacyMissingRecordsScenario(): Promise<void> {
     assert.equal(existsSync(artifact), false);
     assert.equal(readMaintenanceJournal(root)?.state, "ready");
     console.log("plugin history: a missing legacy records store still allows local retention and both chat purges");
+    must("backup", "restore", registry, "--plain");
+    assert.equal(readMaintenanceJournal(root)?.state, "active");
+    console.log("plugin history: registry restore accepted a legacy destination without a records store");
   } finally {
     try { run("down", "--yes"); }
     finally {

@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireLockAsync, registry, type ConnectorSetupInput, type ConnectorSetupProvider, type ConnectorStatusInput, type ConnectorStatusRow } from "@cotal-ai/core";
-import { isConfigProtected, isDirectoryProtected } from "@cotal-ai/connector-core";
+import { isConfigProtected, isDirectoryProtected, setupCommandEnv } from "@cotal-ai/connector-core";
 import { CLI_RECORD } from "./cli-record.js";
 import { resolveSetupCodex, setupCodexAvailable, SetupCodexMissing } from "./setup-binary.js";
 
@@ -129,8 +129,8 @@ function cachedPluginMatches(dir: string, cotal: readonly string[], version: str
 /** Allow Codex command output beyond spawnSync's default 1 MiB buffer. */
 const CODEX_OUTPUT_LIMIT = 64 * 1024 * 1024;
 
-function runCodex(path: string, ...args: string[]): { status: number | null; output: string } {
-  const r = spawnSync(path, args, { encoding: "utf8", maxBuffer: CODEX_OUTPUT_LIMIT, timeout: 60_000, killSignal: "SIGKILL", windowsHide: true });
+function runCodex(path: string, resolvedPath: string | undefined, ...args: string[]): { status: number | null; output: string } {
+  const r = spawnSync(path, args, { env: setupCommandEnv(resolvedPath), encoding: "utf8", maxBuffer: CODEX_OUTPUT_LIMIT, timeout: 60_000, killSignal: "SIGKILL", windowsHide: true });
   if (r.error) {
     const code = (r.error as NodeJS.ErrnoException).code;
     if (code === "ENOBUFS") throw new Error(`codex ${args.join(" ")} printed more than ${CODEX_OUTPUT_LIMIT} bytes`);
@@ -145,11 +145,12 @@ function codexOutput(stdout: string | null, stderr: string | null): string {
   return `${stdout ?? ""}${stderr ?? ""}`.split("\n").filter((l) => l && !/^WARNING: proceeding/.test(l)).join("\n");
 }
 
-function runSetupCommand(path: string, profile: string | undefined, ...args: string[]): Promise<ReturnType<Codex>> {
+function runSetupCommand(path: string, profile: string | undefined, resolvedPath: string | undefined, ...args: string[]): Promise<ReturnType<Codex>> {
+  const env = setupCommandEnv(resolvedPath);
   return new Promise((resolve, reject) => {
     execFile(path, args, {
       maxBuffer: CODEX_OUTPUT_LIMIT, timeout: 60_000, killSignal: "SIGKILL", windowsHide: true,
-      ...(profile === undefined ? {} : { cwd: profile, env: { ...process.env, CODEX_HOME: profile } }),
+      ...(profile === undefined ? { env } : { cwd: profile, env: { ...env, CODEX_HOME: profile } }),
     }, (error, stdout, stderr) => {
       if (error && typeof error.code !== "number") {
         reject(new Error(`codex ${args.join(" ")} could not run: ${error.message}`, { cause: error }));
@@ -339,7 +340,7 @@ type SetupTarget = ReturnType<typeof resolveSetupCodex> & { readonly profile?: s
 
 /** Install into the selected profile and verify it with the caller's filtered listing. */
 export function installPersonalCodex(
-  { cotal, wrote }: ConnectorSetupInput,
+  { cotal, wrote, resolvedPath }: ConnectorSetupInput,
   target: SetupTarget,
   readVersion?: () => Promise<string | undefined>,
 ): Promise<string> {
@@ -348,7 +349,7 @@ export function installPersonalCodex(
     assertWritableConfig(home);
     const version = pluginVersion(pluginFiles(cotal, ""));
     const paths = materializeCodexPlugin(cotal, version, wrote);
-    const codex = runSetupCommand.bind(undefined, target.path, target.profile);
+    const codex = runSetupCommand.bind(undefined, target.path, target.profile, resolvedPath);
     await install(codex, home, version, paths, wrote);
     const observed = readVersion ? await readVersion() : installedPlugin(await codex(...COTAL_PLUGIN_LIST))?.version;
     if (observed !== version) throw new Error(`Codex did not install ${PLUGIN}@${MARKETPLACE} ${version}`);
@@ -356,13 +357,13 @@ export function installPersonalCodex(
   });
 }
 
-function statusRow({ version, resolvedBinaries }: ConnectorStatusInput): ConnectorStatusRow {
+function statusRow({ version, resolvedBinaries, resolvedPath }: ConnectorStatusInput): ConnectorStatusRow {
   const row = (state: ConnectorStatusRow["state"], text: string): ConnectorStatusRow => ({ label: "Codex plugin", state, text });
   let installed: ReturnType<typeof installedPlugin>;
   try {
     const blocked = protectedMarketplaceCause("cotal update");
     if (blocked?.nonDirectory && hasCachedPlugin()) return row("warn", `stale · ${blocked.cause}. ${blocked.remedy}`);
-    const codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex).path);
+    const codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex, resolvedPath).path, resolvedPath);
     installed = installedPlugin(codex(...COTAL_PLUGIN_LIST));
     if (installed && marketplaceRegistrationStale(configuredMarketplace(codex))) {
       const config = join(codexHome(), "config.toml");
@@ -410,7 +411,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     explain: "Installs Cotal for your own Codex conversations: one asks to connect with cotal_connect, and you approve its permissions in Cotal. Start a new Codex conversation after setup.",
     context: [DOCS_URL],
     async run(input: ConnectorSetupInput) {
-      const target = resolveSetupCodex(input.resolvedBinaries?.codex);
+      const target = resolveSetupCodex(input.resolvedBinaries?.codex, input.resolvedPath);
       const version = await installPersonalCodex(input, target);
       const { path, source } = target;
       return `${PLUGIN}@${MARKETPLACE} ${version} using Codex from ${source}${path === "codex" ? "" : ` (${path})`}`;
@@ -421,10 +422,10 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     title: "Refresh the Codex plugin",
     explain: "Rewrites the Cotal plugin that Codex conversations load for this release.",
     context: [DOCS_URL],
-    run({ cotal, resolvedBinaries }: ConnectorSetupInput) {
+    run({ cotal, resolvedBinaries, resolvedPath }: ConnectorSetupInput) {
       if (!hasCachedPlugin()) return "not installed";
       let codex: Codex;
-      try { codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex).path); }
+      try { codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex, resolvedPath).path, resolvedPath); }
       catch (error) {
         if (error instanceof SetupCodexMissing) return "Codex not installed; cached plugin left unchanged";
         throw error;
@@ -483,7 +484,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
       });
     },
   },
-  status: (input) => [statusRow(input)],
+  status: (input) => [{ ...statusRow(input), action: "connector" }],
 };
 
 registry.register(codexSetupProvider);

@@ -41,7 +41,9 @@ function notReached(names: readonly string[], why: string): void {
   for (const name of names) { unreached++; console.log(`  NOT REACHED: ${name} [${why}]`); }
 }
 const overlapOnly = process.argv.includes("--overlap");
-const EXPECTED = overlapOnly ? 15 : 23;
+const shared = process.argv.includes("--shared-host");
+const realHost = shared && process.argv.includes("--native-server");
+const EXPECTED = realHost ? 23 : shared ? 21 : overlapOnly ? 15 : 23;
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}oc-setup-guard-`));
 /** The directory the fake server names for the seat's session, in the takeover script only: the gated script's answers carry none. */
 const seatDir = join(root, "work");
@@ -52,7 +54,19 @@ const space = "setupguard";
 const broker = spawn("nats-server", ["-js", "-n", SMOKE_BROKER_TOKEN, "-a", "127.0.0.1", "-p", String(port), "-sd", join(root, SMOKE_BROKER_TOKEN)], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker, root);
 const contexts: FakeOpenCode2Context[] = [];
+const created: string[] = [];
 const native = createServer((req, res) => {
+  if (shared && req.method === "POST" && req.url === "/api/session") {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      const title = JSON.parse(body).title;
+      if (!["cotal:setupguard:Accepted", "cotal:setupguard:Peer"].includes(title)) { res.writeHead(400).end(); return; }
+      created.push(title);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: title.endsWith(":Peer") ? "ses_peer" : "ses_guard" } }));
+    });
+    return;
+  }
   if (req.method === "POST" && req.url === "/api/session") {
     res.writeHead(200, { "content-type": "application/json" }).end(sessionAnswer);
   } else if (req.method === "GET" && req.url === "/api/session/ses_guard") {
@@ -561,9 +575,146 @@ async function checkGated(): Promise<void> {
   await checkTwoModuleCopies();
 }
 
+/** One disposable OpenCode, two real native roots. The host hook contexts remain controlled. */
+async function checkNativeServer(): Promise<void> {
+  const { readPrivateServe, freePort } = await import("../src/private-serve.js");
+  const { privateOpenCodeApi } = await import("../src/opencode2-http.js");
+  const bin = process.env.TEST_OPENCODE_BIN;
+  if (!bin) throw Error("Missing test OpenCode binary");
+  const env = {
+    PATH: process.env.PATH!, HOME: root, TMPDIR: root, XDG_CONFIG_HOME: join(root, "config"),
+    XDG_CACHE_HOME: join(root, "cache"), XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"),
+    DO_NOT_TRACK: "1", OPENCODE_DISABLE_MODELS_FETCH: "1",
+  };
+  await readPrivateServe({ bin, cwd: root, env, port: String(await freePort()) }, async ({ url, auth }) => {
+    const api = privateOpenCodeApi(url, auth);
+    async function exists(id: string): Promise<boolean> {
+      const answer = await api<{ data?: { id?: string } }>(`/api/session/${encodeURIComponent(id)}`);
+      return answer.data?.id === id;
+    }
+    // The test server minted this ephemeral Basic value for this callback alone.
+    const password = Buffer.from(auth.slice("Basic ".length), "base64").toString().slice("opencode:".length);
+    await checkSharedHost({ url, password, exists });
+  });
+}
+
+/** Two concurrent instances of the packaged plugin in one Node process. */
+async function checkSharedCatalog(): Promise<void> {
+  const { randomBytes } = await import('node:crypto');
+  const directory = mkdtempSync(join(tmpdir(), 'catalog-'));
+  const ctx = fakeOpenCode2Context({directory:process.cwd()});
+  const blocked = ['execute', 'opencode_session_move', 'opencode_session_rename', 'worktree_create', 'worktree_list'];
+  for (const name of blocked) ctx.addedTools.push({name, description:name, input:{}, async execute() { throw Error('unexpected native call'); }});
+  process.env.COTAL_SHARED_ROUTES = directory;
+  process.env.COTAL_SHARED_DIRS = JSON.stringify([process.cwd()]);
+  process.env.COTAL_SHARED_PROOF = randomBytes(32).toString('base64url');
+  try {
+    const close = await plugin.sharedPlugin.setup(ctx);
+    try {
+      check('only direct Cotal definitions remain', ctx.addedTools.some(t => t.name === 'cotal_dm') &&
+        ctx.addedTools.every(t => t.name.startsWith('cotal_') && t.options?.codemode === false));
+      const before = ctx.toolHooks.get('execute.before')!;
+      for (const tool of blocked) {
+        let denied = false;
+        try { await before({tool,sessionID:'first',input:{sessionID:'peer'}} as never); }
+        catch (error) { denied = error instanceof Error && error.message === 'shared host requires a direct Cotal tool'; }
+        check(`refuse ${tool} before routing to a seat`, denied);
+      }
+    } finally { ctx.end(); await close(); }
+  } finally {
+    delete process.env.COTAL_SHARED_ROUTES;
+    delete process.env.COTAL_SHARED_DIRS;
+    delete process.env.COTAL_SHARED_PROOF;
+    rmSync(directory, {recursive:true, force:true});
+  }
+}
+
+async function checkSubscriptionLifetime(): Promise<void> {
+  const { randomBytes } = await import('node:crypto');
+  const { watchHost, serveLifetime } = await import('../src/shared-lifetime.js');
+  const dir = mkdtempSync(join(tmpdir(), 'routes-'));
+  const token = randomBytes(32).toString('base64url');
+  const lost = new Set<string>();
+  const routes = await serveLifetime(dir, token, process.cwd());
+  let unblock!: () => void;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  try {
+    await watchHost(dir, token, 'first', () => lost.add('first'));
+    await watchHost(dir, token, 'second', () => lost.add('second'));
+    const received: string[] = [];
+    routes.dispatch('first', async () => { await blocked; received.push('one'); });
+    routes.dispatch('first', async () => { received.push('two'); });
+    routes.dispatch('second', async () => { received.push('peer'); });
+    check('a slow seat does not block its peer', await until(() => received.join() === 'peer'));
+    unblock();
+    check('each seat receives its own events in order', await until(() => received.join() === 'peer,one,two'));
+    routes.dispatch('first', async () => { throw Error('interrupted delivery'); });
+    routes.dispatch('first', async () => { received.push('after failure'); });
+    check('a failed delivery closes only the affected route', await until(() => lost.has('first')) &&
+      !lost.has('second') && routes.active('second') && received.length === 3);
+  } finally {
+    unblock();
+    routes.close();
+    rmSync(dir, {recursive:true, force:true});
+  }
+  check('subscription end reaches the remaining seat', await until(() => lost.has('second')));
+}
+
+async function checkSharedHost(host?: { url: string; password: string; exists(id: string): Promise<boolean> }): Promise<void> {
+  await checkSharedCatalog();
+  await checkSubscriptionLifetime();
+  const { Worker } = await import("node:worker_threads");
+  const { SeatRoutes } = await import("../src/seat-routes.js");
+  const routes = new SeatRoutes();
+  const workers = new Set<InstanceType<typeof Worker>>();
+  async function start(name: string) {
+    const worker = new Worker(new URL("./_shared-seat.mjs", import.meta.url), { execArgv: [], env: {
+      HOME: root, COTAL_HOME: join(root, name), COTAL_NAME: name, COTAL_ID: name.toLowerCase(), COTAL_SPACE: space,
+      COTAL_LIFECYCLE_UID: mintLifecycleUid(), COTAL_SERVERS: servers, COTAL_EVENTS: "0",
+      COTAL_OPENCODE_SESSION_STATE: join(root, `${name}.json`), COTAL_OPENCODE_VERSION: "opencode v2.4.3",
+      COTAL_OPENCODE_SERVER_URL: host?.url ?? `http://127.0.0.1:${(native.address() as { port: number }).port}`,
+      OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: host?.password ?? "test-secret",
+    } });
+    workers.add(worker);
+    const errors: Error[] = [];
+    worker.on("error", error => errors.push(error as Error));
+    const exited = new Promise<number>(resolve => worker.once("exit", code => { workers.delete(worker); resolve(code); }));
+    const [ready] = await Promise.race([once(worker, "message", { signal: AbortSignal.timeout(15000) }), exited.then(() => { throw Error("early worker exit"); })]);
+    const leave = routes.register(ready.root, event => worker.postMessage(event));
+    worker.once("exit", leave);
+    return { ...ready, stop: async () => {
+      leave(); worker.postMessage("stop");
+      const code = await exited;
+      if (errors.length) throw errors[0];
+      return code === 0 && await until(() => present.get(name) === "offline");
+    } };
+  }
+  try {
+    const [a, b] = await Promise.all([start("Accepted"), start("Peer")]);
+    check("distinct hooks and tools", a.hooks > 0 && b.hooks > 0 && a.tools > 0 && b.tools > 0);
+    if (host) check("both distinct roots exist on the same native server", a.root !== b.root && await host.exists(a.root) && await host.exists(b.root));
+    else check("one create per confirmed root", created.length === 2 && a.root === "ses_guard" && b.root === "ses_peer");
+    const execution = (id: string, seq: number): OpenCode2Event => ({ type: "session.execution.started", data: { sessionID: id }, durable: { aggregateID: id, seq } });
+    check("two identities present", await until(() => online("Accepted") && online("Peer")));
+    let refused = false;
+    try { routes.register(a.root, () => {}); } catch { refused = true; }
+    check("refuse duplicate binding", refused);
+    check("reject conflicting ids", !routes.dispatch({ ...execution(a.root, 1), data: { sessionID: b.root } }));
+    check("only first gets execution", routes.dispatch(execution(a.root, 2)) && await until(() => statuses.get("Accepted") === "working") && statuses.get("Peer") !== "working");
+    check("first quit leaves peer online", await a.stop() && online("Peer"));
+    if (host) check("native peer still available after first quit", await host.exists(b.root));
+    check("closed route refuses events", !routes.dispatch(execution(a.root, 3)));
+    check("peer still handles its own execution", routes.dispatch(execution(b.root, 4)) && await until(() => statuses.get("Peer") === "working"));
+    check("peer quits independently", await b.stop());
+    if (host) check("server lifetime belongs to host", await host.exists(b.root));
+  } finally { await Promise.all([...workers].map(worker => worker.terminate())); }
+}
+
 try {
-  native.listen(0, "127.0.0.1");
-  await once(native, "listening");
+  if (!realHost) {
+    native.listen(0, "127.0.0.1");
+    await once(native, "listening");
+  }
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await sleep(50);
   observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: [] });
   observer.on("error", () => {});
@@ -574,7 +725,14 @@ try {
   });
   await observer.start();
 
-  if (overlapOnly) await checkTakeover();
+  if (shared) {
+    const entry = await import(new URL("../dist/shared/index.js", import.meta.url).href);
+    check("the shared server reuses the shipped plugin bundle", Object.keys(entry).length === 1 &&
+      entry.default?.id === "cotal-shared" && entry.default === plugin.sharedPlugin);
+  }
+  if (realHost) await checkNativeServer();
+  else if (shared) await checkSharedHost();
+  else if (overlapOnly) await checkTakeover();
   else await checkGated();
 
   if (passed + failed + unreached !== EXPECTED) throw new Error(`ran ${passed + failed + unreached} cells, expected ${EXPECTED}`);
