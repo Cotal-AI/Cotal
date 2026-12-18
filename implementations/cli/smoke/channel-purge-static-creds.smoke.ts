@@ -306,7 +306,7 @@ try {
     { refusedStuck, beforeStuck, afterStuck, stuck });
 
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 15);
+  assert.equal(suite.passed() + suite.failed(), 19);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });
