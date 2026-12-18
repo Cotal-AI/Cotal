@@ -492,6 +492,21 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   const reportEndpoint = (e: Error) => console.error(c.red(lifecycle ? `! native dashboard endpoint reported an error (${errorClassForLog(e)}); diagnostic body omitted` : "! " + e.message));
   ep.on("error", reportEndpoint);
   ep.on("warning", (e: Error) => console.error(c.yellow(lifecycle ? `! native dashboard endpoint reported a warning (${errorClassForLog(e)}); diagnostic body omitted` : "! " + e.message)));
+  // EventSource reopens a finished stream. Its open handler reads recent history and watches
+  // the selected agents again. A native reconnect restores subscriptions on the same binding;
+  // a replacement socket still needs the full bind before the live taps are back.
+  const clients = new Set<ServerResponse>();
+  const waiting = new Set<() => void>();
+  let bound = false, transport = false, shuttingDown = false;
+  const updateFeeds = () => {
+    if (bound && transport) {
+      for (const resume of waiting) resume();
+    } else {
+      for (const res of clients) if (!res.writableEnded) res.end();
+    }
+  };
+  ep.on("connection", ({ connected }: { connected: boolean }) => { bound = connected; updateFeeds(); });
+  ep.on("transport", ({ connected }: { connected: boolean }) => { transport = connected; updateFeeds(); });
   await ep.start();
   const shared = sharedChannels(() => ep.channelRoutingMode());
 
@@ -506,7 +521,6 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     };
   });
 
-  const clients = new Set<ServerResponse>();
   const send = (res: ServerResponse, event: string, data: unknown, kind?: FeedWrite) =>
     writeFeed(res, event, data, kind);
   const broadcast = (event: string, data: unknown) => {
@@ -646,6 +660,20 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       return getOnly(res);
 
     if (path === "/feed") {
+      // Sending headers now would tell the browser to start its catch-up read too early.
+      // A non-200 response would stop EventSource retrying altogether.
+      while ((!bound || !transport) && !shuttingDown && !res.destroyed) {
+        await new Promise<void>((resolve) => {
+          const resume = () => {
+            waiting.delete(resume);
+            res.off("close", resume);
+            resolve();
+          };
+          waiting.add(resume);
+          res.once("close", resume);
+        });
+      }
+      if (shuttingDown || res.destroyed) return void res.destroy();
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
@@ -999,10 +1027,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     if (!values["no-open"]) openBrowser(launchUrl);
   }
 
-  let shuttingDown = false;
   const shutdown = async (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    for (const resume of waiting) resume();
     clearInterval(ping);
     await membershipWatch?.stop();
     for (const res of clients) res.end();
