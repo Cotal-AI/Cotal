@@ -1,5 +1,25 @@
 # @cotal-ai/manager
 
+## 0.210.0
+
+### Minor Changes
+
+- 773f5f9: A computer's owner can use the dedicated `agent-apps` scope to read installed harness versions from its hosted Manager. The read checks the running service and does not check sign-in or change any applications.
+
+### Patch Changes
+
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b7d4322]
+- Updated dependencies [97eb66a]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+- Updated dependencies [512a84d]
+  - @cotal-ai/core@0.210.0
+  - @cotal-ai/workspace@0.210.0
+  - @cotal-ai/seat@0.210.0
+
 ## 0.209.0
 
 ### Minor Changes

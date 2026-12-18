@@ -1,5 +1,13 @@
 # @cotal-ai/connector-claude-code
 
+## 0.210.0
+
+### Patch Changes
+
+- db12cc3: Keep delayed Claude Code reply lines out of another conversation’s activity log when the same reader stays connected.
+- 0a9b5c7: Keep buffered Claude Code reply text from reaching a replacement reader after a reconnect. The saved reply still supplies those lines.
+- c2a65e1: Discard buffered Claude Code reply lines when a conversation ends, even if the next conversation uses the same reader.
+
 ## 0.209.0
 
 No changes in this release.

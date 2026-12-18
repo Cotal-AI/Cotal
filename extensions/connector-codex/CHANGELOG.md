@@ -1,5 +1,11 @@
 # @cotal-ai/connector-codex
 
+## 0.210.0
+
+### Patch Changes
+
+- 89e798c: Report that Codex 0.172.0 records steers as user messages and sends them on the next model request. Refresh this information when the app-server restarts.
+
 ## 0.209.0
 
 No changes in this release.

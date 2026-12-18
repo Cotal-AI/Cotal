@@ -1,5 +1,43 @@
 # @cotal-ai/cli
 
+## 0.210.0
+
+### Patch Changes
+
+- f08f3ef: Include retained plugin history and its delivery checkpoint in full backups after switch-off. Registry-only backups still omit messages. Restoring plugin history remains unsupported.
+- 23e1b2d: Label a standalone chat wildcard as `all chat` in the human-readable credential report. JSON values are unchanged.
+- 6966f9e: Name chat history in the offline clear preview. Clearing chat leaves retained plugin posts in place, while the space deletion preview counts them.
+- 029e593: Keep saved entries under `ext` out of chat metadata and suggested channel names unless the connection confirms legacy routing. Leave saved settings unchanged.
+- b7d4322: Refuse a chat purge of an isolated plugin thread before changing history, labels or saved settings. For reserved chat names, verify that the same legacy routing epoch still applies before each cleanup step.
+- 3ced3c3: Read and follow isolated plugin threads with `cotal history` using the connection’s routing mode and the credential’s scoped history reader. Keep chat sequence cursors separate from plugin history.
+- 205cac2: Show explicit plugin channel reads and posts in `cotal whoami --creds`, including alongside an ordinary chat wildcard.
+- 3585401: Tell local operators when plugin history remains after clearing chat. Show that its limits are unavailable while plugin channels are off.
+- 97eb66a: Use the connected space’s channel routing for observer views. Keep unrelated plugin names out of the channel list and receive live posts on the endpoint’s permitted plugin threads.
+- 8723500: Refuse a registry-only restore when inspection of the previous store finds plugin channels enabled.
+- 6b7aa46: Check `cotal join --creds` against the connected space’s channel route. A plugin reader can join a thread without post access, and a chat wildcard does not grant permission to broadcast there.
+- 0b354cb: Use the connected space’s channel route for `cotal send`. Check the plugin stream for isolated threads and omit ordinary chat policy and mint advice for those posts.
+- 512a84d: Share the offline chat and plugin grant report used by `cotal whoami --creds` through the workspace package. Credential renewal and issuance keep their existing inputs.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b32d6a9]
+- Updated dependencies [2265111]
+- Updated dependencies [558e21b]
+- Updated dependencies [b7d4322]
+- Updated dependencies [97eb66a]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+- Updated dependencies [6f3b144]
+- Updated dependencies [a6f92a0]
+- Updated dependencies [1e4db78]
+- Updated dependencies [82ba090]
+- Updated dependencies [935e7d2]
+- Updated dependencies [512a84d]
+  - @cotal-ai/core@0.210.0
+  - @cotal-ai/owner-session@0.210.0
+  - @cotal-ai/workspace@0.210.0
+  - @cotal-ai/seat@0.210.0
+
 ## 0.209.0
 
 ### Patch Changes

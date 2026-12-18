@@ -1,5 +1,0 @@
----
-"cotal-ai": minor
----
-
-An agent has one start chain, set at the first launch of its permanent ID and copied unchanged to any later lifecycle; it is found by permanent ID, never by alias, and stays readable after lifecycles end, an alias is reused or the identity is revoked. Only a linker whose own non-empty launch chain lies within that chain, or a launch with no starting entity for an agent whose chain is empty, may link a later lifecycle of an agent that has a chain; an agent with no chain is relinked only while policy is not enabled; no link is made while the agent's current lifecycle has a live row, or to a lifecycle another agent's identity already names; and a chain is never repaired. A run's starter entity is resolved once when the run is admitted, from the identity link of the caller's lifecycle before its ledger row kind, and recorded on the admission as the new optional `starter`, so a run's helpers carry its agent and that agent's chain after the agent restarts. A reader that predates `starter` refuses an admission carrying it. A forbid reached through a start chain tests its subject-side conditions on the matched entity.

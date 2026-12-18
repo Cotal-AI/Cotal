@@ -1,5 +1,28 @@
 # @cotal-ai/owner-session
 
+## 0.210.0
+
+### Minor Changes
+
+- 935e7d2: Expose `readBackFresh` when the retained list matches the current process, credential and sent counter. Refresh the list when the host replaces its credential.
+
+### Patch Changes
+
+- b32d6a9: Keep a turn or command's status when the first read-back list shows it has already started or was refused before its reply arrives. Load the refusal reason without sending it again.
+- 2265111: Keep one receipt when a queued turn or command appears in the sent list before its reply. The reply preserves any progress already shown, including cancellation or refusal.
+- 558e21b: Show a steer's final status and read its reason when the sent list updates before the pending reply arrives.
+- 6f3b144: Hide a refusal reason when its code differs from the agent's read-back list. Refresh the list without resending the turn, command or steer.
+- a6f92a0: Keep tracking an accepted message when its cancellation or status check is interrupted. The session can show the later outcome without sending the message or cancellation again.
+- 1e4db78: Keep the final outcome and refusal reason when a cancellation arrives too late, even if the agent exits before another status check.
+- 82ba090: Refresh the sent list when an item detail disagrees while the queue is loading. The session reads the queue order again without resending the item.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b7d4322]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+  - @cotal-ai/core@0.210.0
+
 ## 0.209.0
 
 ### Patch Changes
