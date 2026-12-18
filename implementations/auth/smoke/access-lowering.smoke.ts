@@ -9,7 +9,7 @@
  *  L4  with the plugin route on, a `>` read lowers to chat subjects only
  *  L5  a read forbid on an event channel denies its payload rail and drops the wide rows it overlaps
  *  L5b only an exact grant of an event channel reads a foreign payload rail
- *  B1  an exact read compiles to payload rows only for a principal with payload authority (N1-N5 refuse, P1-P3 confer)
+ *  B1  an exact read compiles to payload rows only for a principal with payload authority (N1-N6 refuse, P1-P3 confer)
  *  F1x a wildcard-first read forbid denies the payload rail of an exact grant it covers
  *  F1o a wildcard-first read forbid replaces the wide own-owner payload row
  *  F2  a non-agent profile refuses each of the five channel policy inputs
@@ -425,6 +425,17 @@ await cell("N5 a launch grant is bounded by its represented owner", ck => {
   const l2 = addAgentFrom(f, q, [{ kind: "person", id: q }]);
   launch(f, agent(l2), "read", exactTarget(name));
   b1Check(ck, "N5", f, name, agent(l2), q, refused(name));
+});
+
+await cell("N6 an exact rule with same confers no payload read", ck => {
+  const { f, name } = b1Space();
+  const o = addPerson(f, true);
+  standing(f, person(o), "read", eventsPattern);
+  const a = addAgent(f, o);
+  addTag(f, channelObject(name), "team:x", o);
+  addTag(f, agentObject(a), "team:x", o);
+  addRule(f, { who: agentId(a), action: "read", which: channelId(name), effect: "may", author: person(o), authorOwner: o, same: ["team"] });
+  b1Check(ck, "N6", f, name, agent(a), o, refused(name));
 });
 
 await cell("P1 a standing exact grant confers the payload read", ck => {
