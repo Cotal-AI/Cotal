@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -105,8 +106,15 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   grantActor(dir, { ...root, scope: [] });
   await rejects("a narrowed intermediate ancestor cannot delegate its old ceiling", () => delegate(middle, "narrowed"));
   await rejects("a retained child cannot use a narrowed ancestor's old ceiling", retained);
-  grantActor(dir, { owner, actor: root.actor, ...ceiling });
-  await rejects("a reused ancestor alias does not repair the original parent edge", () => delegate(middle, "reused"));
+  const replacement = grantActor(dir, { owner, actor: root.actor, ...ceiling });
+  check("the replacement grant has a new lifecycle", replacement.lifecycleUid !== root.lifecycleUid);
+  const child = await delegate(middle, "reused");
+  const stored = findManagedActor(dir, owner, child.actor);
+  check("a reused ancestor alias leaves the new child enrolled without an attested edge",
+    stored !== undefined && stored.lifecycleUid === child.lifecycleUid && stored.parent === `${owner}.${middle.actor}` &&
+    stored.originalDelegation === undefined && child.originalDelegation === undefined);
+  check("a reused ancestor alias does not repair the original parent edge",
+    middle.originalDelegation !== undefined && isDeepStrictEqual(findManagedActor(dir, owner, middle.actor)?.originalDelegation, middle.originalDelegation));
   await rejects("a retained child cannot adopt a successor at its ancestor's alias", retained);
   const current = grantActor(dir, { owner, actor: root.actor, ...ceiling });
   const raced = await delegate(current, "raced", true, () => {
