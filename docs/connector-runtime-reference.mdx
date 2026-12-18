@@ -247,6 +247,12 @@ plugin channel on EXT. If a position read fails, the connector refuses to enter 
 handoff preserves the positions. If the route later changes or a newly joined plugin channel has
 no starting position, recall lists the affected channel in `droppedChannels`.
 
+In a space with isolated plugin channels, the connector checks the daemon's delivery lease before
+resolving a mention notice. The daemon checks access again when it reads the post. The inbox
+shows the post as a channel mention and combines it with any live copy. Muted channels stay muted.
+The connector discards reserved notices with a mismatched sender, target or lifecycle. A failed
+lookup leaves the notice pending for broker redelivery. Ordinary text messages stay in the inbox.
+
 The connector acknowledges a durable message at its integration's handoff boundary.
 For Claude hooks, a clean stdout-write receipt commits the batch. That receipt proves OS acceptance, not that the model read or applied it.
 See [Hook acknowledgement](claude-connector-reference.mdx#hook-acknowledgement).

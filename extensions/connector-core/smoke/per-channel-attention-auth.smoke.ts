@@ -455,7 +455,78 @@ for (const offset of [0, 9]) {
     try { await seat?.stop(); } finally { await fixture.close(); }
   }
 }
-const EXPECTED_CELLS = 46;
+// A mention has two paths for a subscriber and only the daemon notice for a non-subscriber.
+{
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel } = fixture;
+  const seats: MeshAgent[] = [];
+  try {
+    const daemon = await fixture.startDelivery();
+    const writer = await fixture.mintAgent({ post: [channel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { name: "poster", kind: "agent" } });
+    await publisher.start();
+    const names = ["following", "addressed", "muted", "narrowed"];
+    const notices = new Set<string>();
+    const lookups = new Set<string>();
+    let refused = false;
+    for (const name of names) {
+      const grant = await fixture.mintAgent({ read: [channel] });
+      const reader = new MeshAgent({ name, servers, space, kind: "agent", tls: false, id: grant.actor,
+        creds: grant.creds, lifecycleUid: grant.lifecycleUid, subscribe: name === "following" ? [channel] : [],
+        allowSubscribe: [channel], allowPublish: [], muted: name === "muted" ? [channel] : [],
+        quiet: name === "addressed" ? [channel] : [] });
+      seats.push(reader);
+      const lookup = reader.ep.readPluginMentionHistory.bind(reader.ep);
+      reader.ep.readPluginMentionHistory = async (pointer) => {
+        lookups.add(name);
+        // Narrow after delivery but before the daemon rechecks this recipient's live ACL.
+        if (name === "narrowed") await fixture.provisioner.commitAcl(grant.principal, grant.lifecycleUid, []);
+        try { return await lookup(pointer); }
+        catch (error) {
+          if (name === "narrowed" && error instanceof Error && error.message.includes("access or delivery binding could not be verified")) refused = true;
+          throw error;
+        }
+      };
+      reader.on("error", () => {});
+      reader.ep.on("message", (msg, _delivery, meta) => {
+        if (meta?.kind === "dm" && msg.from.id === daemon.card.id && msg.id.startsWith("plugin-mention.")) notices.add(name);
+      });
+      await reader.start();
+    }
+    const lease = await daemon.acquireDeliveryLease(0);
+    await daemon.markDeliveryLeaseReady(0, lease);
+    const present = () => seats.every((seat) => daemon.getRoster().some((p) => p.card.id === seat.id));
+    for (let i = 0; i < 50 && !present(); i++) await sleep(100);
+    if (!present()) throw new Error("mention readers not present");
+    const post = await publisher.multicast("addressed plugin post", { channel, mentions: names });
+    const [following, addressed, muted, narrowed] = seats;
+    const peer = await publisher.unicast(addressed.id, `Read the request in #${channel}`);
+    const ready = () => notices.size === names.length && refused && following.inboxCount() && addressed.inboxCount() === 2;
+    for (let i = 0; i < 50 && !ready(); i++) await sleep(100);
+    check("the daemon sent a directed plugin notice to each named reader", notices.size === names.length);
+    check("a muted notice neither requests the body nor wakes the reader", !lookups.has("muted") && !muted.inboxCount());
+    check("the daemon rechecks narrowed access and returns neither a post nor a raw DM", refused && !narrowed.inboxCount());
+    check("a quiet thread's fresh mention wakes the addressed reader", addressed.peekInbox("automatic").some((item) => item.id === post.id));
+    for (const seat of [following, addressed]) {
+      const inbox = cotalToolSpecs(seat.config, "smoke").find((t) => t.name === "cotal_inbox")!;
+      const buffered = seat.peekInbox();
+      const items = buffered.filter((item) => item.id !== peer.id);
+      const result = await inbox.run(seat, seat.config, {});
+      const next = await inbox.run(seat, seat.config, {});
+      if (seat === addressed) check("a separate peer DM naming the thread is delivered once as text",
+        buffered.some((item) => item.kind === "dm" && item.id === peer.id) &&
+        result.text.split(`Read the request in #${channel}`).length === 2 && !next.text.includes("Read the request"));
+      check(`${seat.config.name} receives one channel mention and no raw notice DM`,
+        items.length === 1 && items[0]?.kind === "channel" && items[0].id === post.id && items[0].mentionsMe &&
+        !result.isError && result.text.split("addressed plugin post").length === 2 && !next.text.includes("addressed plugin post"),
+        { classes: items.map((item) => item.kind) });
+    }
+  } finally {
+    try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
+  }
+}
+const EXPECTED_CELLS = 53;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
