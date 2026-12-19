@@ -72,17 +72,21 @@ test('an active refresh with no repository setting fails', { skip: !posix }, () 
   assert.deepEqual([all.status, all.output], [0, 'refresh=true\n'], 'control: fully configured and active');
 });
 
+// The package job holds no secret and reads no signing setting (desktop-linux-split.test.mjs), so it checks the four other
+// repository variables; the signing fingerprint and the three secrets are checked by the publish job, in their environment.
+const VARIABLES = ['URL', 'PUBLIC_KEY', 'BUCKET', 'ENDPOINT'];
 test('a tag build of the Linux package fails before building when only some repository settings exist', { skip: !posix }, () => {
   const steps = desktop.jobs['linux-package'].steps;
   const gate = steps.find(step => step.id === 'repository');
-  for (const name of NAMES) assert.match(gate.env[`HAS_${name}`] ?? '', new RegExp(`^\\$\\{\\{ (vars|secrets)\\.COTAL_LINUX_REPOSITORY_${name} != '' \\}\\}$`), name);
-  const run = (release, present) => runStep(gate, { RELEASE_BUILD: String(release), COTAL_LINUX_REPOSITORY_URL: '', COTAL_LINUX_REPOSITORY_PUBLIC_KEY: '', ...flags(present) });
+  for (const name of VARIABLES) assert.equal(gate.env[`HAS_${name}`], `\${{ vars.COTAL_LINUX_REPOSITORY_${name} != '' }}`, name);
+  const present = which => Object.fromEntries(VARIABLES.map((name, i) => [`HAS_${name}`, which(i) ? 'true' : 'false']));
+  const run = (release, which) => runStep(gate, { RELEASE_BUILD: String(release), COTAL_LINUX_REPOSITORY_URL: '', COTAL_LINUX_REPOSITORY_PUBLIC_KEY: '', ...present(which) });
   const none = run(true, () => false);
   assert.deepEqual([none.status, none.output], [0, 'config=\n'], 'control: nothing configured builds the package with no updater');
-  for (const missing of [2, 3, 5, 7]) {
+  for (const missing of [0, 1, 2, 3]) {
     const r = run(true, i => i !== missing);
-    assert.equal(r.status, 1, `${NAMES[missing]} missing on a tag build`);
-    assert.match(r.stdout, new RegExp(`COTAL_LINUX_REPOSITORY_${NAMES[missing]}`));
+    assert.equal(r.status, 1, `${VARIABLES[missing]} missing on a tag build`);
+    assert.match(r.stdout, new RegExp(`COTAL_LINUX_REPOSITORY_${VARIABLES[missing]}`));
     assert.equal(r.output, '', 'no overlay is chosen');
   }
 });

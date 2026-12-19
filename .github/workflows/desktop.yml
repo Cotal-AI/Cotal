@@ -772,8 +772,26 @@ jobs:
           COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
           COTAL_LINUX_REPOSITORY_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
           RELEASE_BUILD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          # Whether each repository variable this job may read exists, never its value. A release ships the updater only with the
+          # whole repository. This job reads no signing setting and holds no secret: the signing fingerprint and the three
+          # secrets are checked by the publish job, in the linux-repository environment that holds them.
+          HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
+          HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
+          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
+          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
         run: |
           set -euo pipefail
+          if [[ $RELEASE_BUILD == true ]]; then
+            missing=()
+            for name in URL PUBLIC_KEY BUCKET ENDPOINT; do
+              flag=HAS_$name
+              [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
+            done
+            if (( ${#missing[@]} > 0 && ${#missing[@]} < 4 )); then
+              echo "::error::The Linux repository is partly configured; a release needs all of its settings or none. Missing: ${missing[*]}"
+              exit 1
+            fi
+          fi
           if [[ -z $COTAL_LINUX_REPOSITORY_URL && -z $COTAL_LINUX_REPOSITORY_PUBLIC_KEY ]]; then
             echo 'No Linux package repository is configured; the packages carry no system updater.'
             echo 'config=' >> "$GITHUB_OUTPUT"
@@ -1189,6 +1207,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    environment: linux-repository
     concurrency:
       group: cotal-linux-repository
       cancel-in-progress: false

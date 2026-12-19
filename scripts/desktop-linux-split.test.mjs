@@ -233,7 +233,9 @@ test('the Linux package carries the system updater only when a repository addres
   const build = steps.find(step => step.name === 'Build desktop packages');
   assert.ok(gate && build, 'the gate and the build are both in the package job');
   assert.ok(names.indexOf('Choose whether the packages carry the system updater') < names.indexOf('Build desktop packages'), 'the gate runs before the build');
-  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_PUBLIC_KEY', 'COTAL_LINUX_REPOSITORY_URL', 'RELEASE_BUILD'], 'the gate reads only the repository address and key, and whether this is a release build');
+  // Besides the address and key it reads only whether each other repository variable exists, so a release can refuse a partial set.
+  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_PUBLIC_KEY', 'COTAL_LINUX_REPOSITORY_URL', 'HAS_BUCKET', 'HAS_ENDPOINT', 'HAS_PUBLIC_KEY', 'HAS_URL', 'RELEASE_BUILD'],
+    'the gate reads the repository address and key, whether each repository variable exists, and whether this is a release build');
   assert.equal(gate.env.COTAL_LINUX_REPOSITORY_URL, '${{ vars.COTAL_LINUX_REPOSITORY_URL }}', 'the address comes from a variable, never a secret');
   assert.equal(gate.env.COTAL_LINUX_REPOSITORY_PUBLIC_KEY, '${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}', 'the key comes from the variable the repository already names');
   assert.equal(gate.env.RELEASE_BUILD, "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}");
@@ -310,7 +312,7 @@ test('only the publish job and the refresh job hold the Linux repository secrets
   }
 });
 
-test('the refresh runs twice a week and on dispatch, by one writer, and a scheduled run does nothing until it is activated', () => {
+test('the refresh runs twice a week and on dispatch, by one writer, and an unconfigured schedule does nothing until it is activated', () => {
   const refresh = parse(readFileSync(new URL('linux-repository-refresh.yml', WORKFLOWS), 'utf8'));
   assert.deepEqual(refresh.on.schedule, [{ cron: '29 7 * * 2,5' }]);
   assert.ok('workflow_dispatch' in refresh.on);
@@ -319,11 +321,12 @@ test('the refresh runs twice a week and on dispatch, by one writer, and a schedu
   assert.deepEqual(Object.keys(refresh.jobs), ['repository-refresh']);
   const job = refresh.jobs['repository-refresh'];
   assert.deepEqual(job.concurrency, workflow.jobs['repository-publish'].concurrency, 'the refresh and the publication share one group that never cancels');
-  const [gate] = job.steps;
+  const gate = job.steps.find(step => step.id === 'gate');
   assert.equal(gate.env.ACTIVE, "${{ vars.COTAL_LINUX_REPOSITORY_REFRESH == 'true' }}");
   assert.equal(gate.env.SCHEDULED, "${{ github.event_name == 'schedule' }}");
-  assert.match(gate.run, /^if \[\[ \$SCHEDULED == true && \$ACTIVE != true \]\]; then\n {2}echo '[^'\n]+'\n {2}echo 'refresh=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\n/m,
-    'an inactive schedule prints one line and stops before reading anything');
+  // An inactive schedule skips only while nothing is configured; with settings it fails (linux-repository-trust.test.mjs runs both).
+  assert.match(gate.run, /^if \[\[ \$SCHEDULED == true && \$ACTIVE != true \]\]; then\n {2}if \(\( \$\{#missing\[@\]\} < 8 \)\); then\n[^\n]*::error::[^\n]*\n {4}exit 1\n {2}fi\n {2}echo '[^'\n]+'\n {2}echo 'refresh=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\n/m,
+    'an inactive schedule with nothing configured prints one line and stops; with any setting it fails');
   const publishGate = workflow.jobs['repository-publish'].steps[0];
   const flags = env => Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('HAS_')));
   assert.deepEqual(flags(gate.env), flags(publishGate.env), 'the same eight names as the publication');
