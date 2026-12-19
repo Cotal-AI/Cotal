@@ -67,7 +67,9 @@ function byId(a: NativeRow, b: NativeRow): number {
 }
 
 /** The engine reports a server's name, scope and state only, so its transport is unlabeled. */
-function mcpRows(servers: readonly EngineServer[], salt: Buffer): NativeRow[] {
+function mcpRows(servers: readonly EngineServer[], salt: Buffer, names?: Map<string, string>): NativeRow[] {
+  // Only a user-scope server is one the seat's saved remove can name.
+  for (const s of servers) if (s.scope === "user") names?.set(rowId(salt, "mcp", `${s.scope}\0${s.name}`), s.name);
   return servers.map((s): NativeRow => ({ id: rowId(salt, "mcp", `${s.scope}\0${s.name}`), title: s.name, scope: scopeOf(s.scope), actions: [],
     origin: "configured", transport: "other", connection: CONNECTION[s.state] })).sort(byId);
 }
@@ -83,12 +85,12 @@ function modeRow(mode: string | undefined, salt: Buffer): NativeRow[] {
     setting: "permission-mode", value: mode, editable: false }] : [];
 }
 
-function rows(kind: NativeKind, policy: Policy, salt: Buffer): NativeRow[] {
+function rows(kind: NativeKind, policy: Policy, salt: Buffer, names?: Map<string, string>): NativeRow[] {
   switch (kind) {
     case "settings": return [...modeRow(policy.mode, salt), ...preferenceRows(policy.effective, salt)];
     case "rules": return claudeRuleRows({ state: { rules: policy.rules } }, (key) => rowId(salt, "rules", key));
     case "hooks": return claudeHookRows({ hooks: policy.hooks }, (key) => rowId(salt, "hooks", key));
-    case "mcp": if (policy.servers) return mcpRows(policy.servers, salt); break;
+    case "mcp": if (policy.servers) return mcpRows(policy.servers, salt, names); break;
     case "extensions": if (policy.plugins) return pluginRows(policy.plugins, salt); break;
   }
   throw new Error("Claude Code does not serve that native read.");
@@ -124,8 +126,9 @@ function sessionRows(policy: Policy, salt: Buffer, canConfirm: boolean): NativeR
 /** The interactive seat's native dispatcher. `feed` is read at each call because the command socket
  *  opens after the agent that owns the dispatcher. Nothing is served while no mod runs. `titled`
  *  confirms a rename in the session's transcript; without it no rename is offered. */
-export function interactiveNative(feed: () => CommandFeed | undefined, titled?: TitleCheck): NativeDispatcher {
+export function interactiveNative(feed: () => CommandFeed | undefined, titled?: TitleCheck): NativeDispatcher & { mcpName(id: string): string | undefined; changed(): void } {
   const salt = randomBytes(32);
+  const mcpIds = new Map<string, string>();
   let kinds: ReadonlySet<NativeKind> = new Set(BASE_KINDS);
   let actions: ReadonlySet<NativeActionName> = new Set();
   let notify: (() => void) | undefined;
@@ -168,6 +171,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     return { status: "applying" };
   };
   return {
+    mcpName: (id) => mcpIds.get(id),
+    changed: () => notify?.(),
     get kinds() { return kinds; },
     get actions() { return actions; },
     async act(request, settle) {
@@ -197,7 +202,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       if (query.kind === "checkpoints") return checkpointPage(f, salt, points, query);
       const policy = await readPolicy(f);
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
-      return nativePage(query, rows(query.kind, policy, salt));
+      if (query.kind === "mcp") mcpIds.clear();
+      return nativePage(query, rows(query.kind, policy, salt, mcpIds));
     },
   };
 }

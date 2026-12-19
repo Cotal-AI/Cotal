@@ -206,14 +206,14 @@ for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4
   });
   const query = { kind: "mcp", limit: 2 } as const;
   const view = await dispatcher.read(query);
-  check(`${version}: only a connected 2.4.3 server shows its plain display title separately`,
-    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === title &&
+  check(`${version}: no MCP row carries the server's own display title`,
+    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === undefined && !JSON.stringify(view.items).includes(title) &&
     view.items[1]?.description === undefined && !JSON.stringify(view.items).includes("private error") &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "mcp", revision: "test-revision-1234", items: view.items }));
   title = "https://private.fixture.invalid/raw";
   const changed = await dispatcher.read(query);
-  check(`${version}: omitting an unsafe title keeps the registration and ID`, changed.items[0]?.description === undefined &&
-    changed.items[0]?.id === view.items[0]?.id && changed.snapshot !== view.snapshot);
+  check(`${version}: a changed title keeps the registration and ID and still shows nowhere`, changed.items[0]?.description === undefined &&
+    changed.items[0]?.id === view.items[0]?.id && !JSON.stringify(changed.items).includes(title));
 }
 
 async function checkNativePluginStatus(): Promise<void> {

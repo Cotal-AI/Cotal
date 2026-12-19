@@ -33,7 +33,13 @@ function count(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= AGENT_NATIVE_COUNT_MAX;
 }
 
-function mcpRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
+/** The names of the MCP servers a `mcp_status` reply lists. */
+export function mcpNames(reply: Record<string, unknown>): Set<string> {
+  const servers = Array.isArray(reply.mcpServers) ? reply.mcpServers : [];
+  return new Set(servers.flatMap((v) => { const name = record(v)?.name; return typeof name === "string" ? [name] : []; }));
+}
+
+function mcpRows(reply: Record<string, unknown>, salt: Buffer, names?: Map<string, string>): NativeRow[] {
   const servers = reply.mcpServers;
   if (!Array.isArray(servers) || servers.length > MAX_ROWS) throw new Error("Claude Code did not report a bounded MCP inventory.");
   const seen = new Set<string>();
@@ -41,6 +47,7 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
     const row = record(value);
     if (!row || typeof row.name !== "string" || !DISPLAY_NAME.test(row.name) || seen.has(row.name)) return [];
     seen.add(row.name);
+    names?.set(rowId(salt, "mcp", row.name), row.name);
     const status = connection(row.status);
     // Claude's server configuration can carry URLs, local paths and environment variables.
     // Project its transport only, and never include raw errors or tool descriptors.
@@ -99,8 +106,9 @@ export function nativePage(query: NativeReadQuery, items: readonly NativeRow[]):
 /** Read effective state from the running binary, stop a confirmed live background command, and
  *  rename the seat's own session. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
-  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void } {
+  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void; mcpName(id: string): string | undefined } {
   const salt = randomBytes(32);
+  const mcpIds = new Map<string, string>();
   let notify: (() => void) | undefined;
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
@@ -118,10 +126,11 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   } : {};
   return { ...writes, get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
     changed() { notify?.(); },
+    mcpName: (id) => mcpIds.get(id),
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
-      case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;
+      case "mcp": mcpIds.clear(); items = mcpRows(await ask({ subtype: "mcp_status" }), salt, mcpIds); break;
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
       case "rules": items = claudeRuleRows(await ask({ subtype: "list_permission_rules" }), (key) => rowId(salt, "rules", key)); break;
       case "hooks": items = claudeHookRows(await ask({ subtype: "get_hooks_listing" }), (key) => rowId(salt, "hooks", key)); break;

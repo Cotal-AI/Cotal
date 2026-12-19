@@ -1,5 +1,5 @@
 import type { NativeActionName, NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
-import { NativeRefused, oneLine, type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
+import { NativeRefused, oneLine, type McpDispatcher, type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
@@ -8,6 +8,7 @@ import { extensions, mcpRowKey, mcpRows, rules } from "./native-views2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
 import { callNativeWrite, mcpOffers, mcpRecords, mcpWrite, openCodeLocation } from "./native-writes2.js";
 import { signInMcp } from "./mcp-sign-in2.js";
+import { openCodeMcp } from "./mcp-change2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 import type { CredentialCustodyRefusal } from "./credential-eligibility.js";
 
@@ -63,7 +64,7 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
   return `${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`;
 }
 
-export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
+export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; mcp?: McpDispatcher; event(ev: OpenCode2Event): void } {
   const version = qualifiedOpenCode2Version(deps.version);
   const credentialsOwned = deps.profileOwned || (version === "2.4.3" && deps.credentialCustody === true);
   const credentialRefusal = credentialsOwned ? undefined : deps.credentialRefusal;
@@ -89,7 +90,14 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     if (credentialsOwned || credentialRefusal) writes.add("mcp-sign-in");
     for (const action of Object.keys(mcpWrite) as (keyof typeof mcpWrite)[]) writes.add(action);
   }
+  const mcp = version ? openCodeMcp({
+    call: callNativeWrite(deps.api, deps.signal),
+    directory: () => deps.session() !== undefined ? deps.localDirectory?.() : undefined,
+    rowId: (key) => header("mcp", key, "MCP server", "profile").id,
+    changed: invalidate,
+  }) : undefined;
   return {
+    ...(mcp && { mcp }),
     dispatcher: {
       kinds,
       ...(version && { actions: writes, async act(request: NativeActRequest, settle: (result: NativeSettlement) => void): Promise<NativeActResult> {

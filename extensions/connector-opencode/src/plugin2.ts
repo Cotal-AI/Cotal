@@ -401,6 +401,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       ...commands.dispatcher,
       ...(modes && { options: modes.dispatcher }),
       native: native.dispatcher,
+      ...(native.mcp && { mcp: native.mcp }),
       ...(qualifiedOpenCode2Version(version) ? {
         listModelChoices: (signal: AbortSignal) => listOpenCode2ModelChoices(opencodeApi,
           () => createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,

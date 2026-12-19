@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { CLAUDE_EXCLUSIVE_MCP_ENV, claudeConfigFile, claudeMcp } from "./mcp-change.js";
 import type { MeshAgent, TurnImageStore } from "@cotal-ai/connector-core";
 import type { ClaudeEventPlane } from "./claude-events.js";
 import { claudeCommands } from "./commands.js";
@@ -35,6 +36,9 @@ export function claudeSessionCommands(opts: {
   imageStore?: TurnImageStore;
 }) {
   const imageDir = opts.env[TURN_IMAGES_ENV] || undefined;
+  const native = interactiveNative(opts.feed, titleCheck(opts.env));
+  // No live MCP write reaches an interactive session, so it offers saved changes only.
+  const mcp = claudeMcp({ exclusive: opts.env[CLAUDE_EXCLUSIVE_MCP_ENV] === "1", rowName: native.mcpName, file: () => claudeConfigFile(opts.env) });
   return claudeCommands({
     feed: opts.feed,
     interrupting: opts.interrupting,
@@ -44,7 +48,8 @@ export function claudeSessionCommands(opts: {
     ...(opts.armed ? { openTurn: opts.openTurn } : {}),
     imageDir,
     ...(imageDir === undefined && opts.imageStore ? { imageStore: opts.imageStore } : {}),
-    native: interactiveNative(opts.feed, titleCheck(opts.env)),
+    native,
+    mcp: { cells: mcp.cells, apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } } },
     onStop: (stop) => opts.agent().once("stopping", stop),
     models: {
       catalog: () => listClaudeModels({ resolvedBinaries: { claude: opts.env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),
