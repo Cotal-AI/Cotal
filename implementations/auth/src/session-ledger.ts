@@ -186,7 +186,9 @@ function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRo
  *
  *  With `instanceId`, every key is the §13.6 INSTANCE-SCOPED shape
  *  (`session.<instanceId>.<sessionId>`) and a row must name that instance; without it, the older
- *  `session.<sessionId>`. */
+ *  `session.<sessionId>`. The sweep binds one of these per key it walks, so the two shapes share
+ *  ONE parser, one CAS discipline and one marker rule instead of a second adapter that could
+ *  disagree with this one. */
 export function kvSessionLedger(kv: KV, instanceId?: string): SessionLedger {
   const keyOf = (sessionId: string): string =>
     instanceId === undefined ? sessionLedgerKey(sessionId) : sessionLedgerKeyAt(instanceId, sessionId);
@@ -428,6 +430,29 @@ export interface SessionHookDeps {
   now?: () => number;
 }
 
+/** Revoke ONE per-session credential by id against the AUTH store's normative credential-ledger
+ *  row, marking it revoked (monotonic). A NEVER-STAGED id re-revokes successfully (idempotent — the
+ *  refuse-and-collect path and the sweep's terminal-row retry both revoke ids whose stage may not
+ *  have run); an existing row's marker/parse discipline stays loud.
+ *
+ *  Standalone because the two parties that revoke live in DIFFERENT stores: the credential rows are
+ *  auth-store families (`cred.`, `epcred.`), while a session row sits in the dedicated sessions
+ *  store. The §13.6 sweep drives session rows from that store and revokes through THIS seam, so
+ *  both paths revoke by the same rule rather than through two implementations. */
+export function sessionCredentialRevoker(store: SessionAuthStore, registry: LifecycleRegistry): SessionRedemptionHooks["revokeCredential"] {
+  assertStore(store);
+  registryStores(registry); // brand check: a hand-assembled registry never authorizes a revoke
+  if (registry.space !== store.space)
+    throw new EpEnvelopeError("failed-precondition", `the lifecycle registry is bonded to space "${registry.space}", not the auth store's "${store.space}"; cross-space authority never composes (SPEC 13.12)`);
+  return async (id: string) => {
+    const key = credLedgerKey(id);
+    const entry = await store.kv.get(key);
+    if (!entry) return; // a dead (never-staged) id re-revokes successfully
+    if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
+    await markLedgerRowRevoked(store.kv, key);
+  };
+}
+
 /** Build the production {@link SessionRedemptionHooks} over the branded auth store + the
  *  sealed D13 registry/reader (both brands enforced — a hand-assembled context never
  *  authorizes, at construction for the store/registry and at first use for the reader). */
@@ -588,16 +613,7 @@ export function sessionRedemptionHooks(deps: SessionHookDeps): SessionRedemption
       }
     },
     releaseCredential: release,
-    async revokeCredential(id) {
-      // Route to the NORMATIVE ledger row and mark it revoked (monotonic). A NEVER-STAGED id
-      // re-revokes successfully (idempotent — the refuse-and-collect path revokes ids whose
-      // stage may not have run); an existing row's marker/parse discipline stays loud.
-      const key = credLedgerKey(id);
-      const entry = await kv.get(key);
-      if (!entry) return; // a dead (never-staged) id re-revokes successfully
-      if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
-      await markLedgerRowRevoked(kv, key);
-    },
+    revokeCredential: sessionCredentialRevoker(deps.store, registry),
     ...(now ? { now } : {}),
   };
 }

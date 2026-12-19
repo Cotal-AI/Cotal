@@ -439,7 +439,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
   /** Private broker fault rehearsal. The daemon CLI does not set it. */
   probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
   /** Trusted-host only. Forwarded unchanged to {@link openAuthAuthorityPlane}, which bounds it to
-   *  100..3600000 ms. No CLI flag and no request field sets it. */
+   *  100..3600000 ms. Absent: the 30 s default. No CLI flag and no request field sets it. */
   sessionSweepMs?: number;
 }): Promise<AuthServiceHandle> {
   if (!inputs.context?.accountPublicKey || !inputs.context.lifecycleUid || !inputs.space || !inputs.servers || !inputs.stateDir)
@@ -604,6 +604,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     ...(o.issuerSessionTtlSeconds !== undefined ? { issuerSessionTtlSeconds: o.issuerSessionTtlSeconds } : {}),
     ...(o.serviceEndpoints !== undefined ? { serviceEndpoints: o.serviceEndpoints } : {}),
     sessionCalloutTimeoutMs: o.calloutLimits?.authTimeoutMs ?? 2000,
+    ...(o.sessionSweepMs !== undefined ? { sessionSweepMs: o.sessionSweepMs } : {}),
     ...(o.registry !== undefined ? { registry: o.registry, registryStore: secrets } : {}),
     ...(o.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.registryCredentialTtlSeconds } : {}),
     ...(o.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: o.probeDisplayLabelWriter } : {}),

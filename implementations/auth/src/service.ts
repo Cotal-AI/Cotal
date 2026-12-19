@@ -75,7 +75,7 @@ import { resolve } from "node:path";
 import { type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { CotalEndpoint, isDerivedOwner, deprovisionAgent, fenceLifecycleAcl, dlvDurable, dlvStream, dmDurable, dmStream, isChannelFamily, isConcreteChannel, provisionAgentDurables, contractRefToHex, contractStoreContext, fetchContractArtifact, verifyClusterManifest, verifyClusterRoot, admissionMediatorGrants, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, ensureAuthorityStores, epAuthBucket, lifecycleHeadKey, mintCreds, newIdentity, parseEndpointGate, parseLifecycleHead, parseServiceSpec, readRecordLeader, readRunAdmission, readSvcRecordLeader, recordSpecKey, RECORD_KINDS, remoteManagerServePrincipal, retirementFrontierStreams, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, holdIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, DEV_OWNER, principalKey, registerServiceInstance, type EpErrorCode, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
+import { CotalEndpoint, isDerivedOwner, deprovisionAgent, fenceLifecycleAcl, dlvDurable, dlvStream, dmDurable, dmStream, isChannelFamily, isConcreteChannel, provisionAgentDurables, contractRefToHex, contractStoreContext, fetchContractArtifact, verifyClusterManifest, verifyClusterRoot, admissionMediatorGrants, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, ensureAuthorityStores, epAuthBucket, sessionsBucket, lifecycleHeadKey, mintCreds, newIdentity, parseEndpointGate, parseLifecycleHead, parseServiceSpec, readRecordLeader, readRunAdmission, readSvcRecordLeader, recordSpecKey, RECORD_KINDS, remoteManagerServePrincipal, retirementFrontierStreams, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, holdIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, DEV_OWNER, principalKey, registerServiceInstance, type EpErrorCode, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
 import { displayLabelSealOwed, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { type ManagerAuthorityHolder } from "./platform-control.js";
 import { OwnedConnections, type AuthNativeConnection, type AuthServiceClosed } from "./owned-connections.js";
@@ -90,6 +90,8 @@ import { authorityBarrierGrants, authorityWriterGrants, openAuthorityClient, ope
 import { createNativeServiceCalloutAuthority, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import { openChatSessionAuthority } from "./chat-session-authority.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
+import { SESSION_SWEEP_INTERVAL_MS, startSessionStoreSweep } from "./session-store-sweep.js";
+import { openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger.js";
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
@@ -237,7 +239,9 @@ export interface AuthServiceRuntimeOptions {
   registry?: RegistryService;
   /** Trusted-host only, 5..900 seconds. The native credential source owns renewal. */
   registryCredentialTtlSeconds?: number;
-  /** How often one bounded 13.6 session expiry pass runs, 100..3600000 ms. */
+  /** How often one bounded 13.6 session expiry pass runs, 100..3600000 ms (default
+   *  {@link SESSION_SWEEP_INTERVAL_MS}). The window an expired session's credentials can still be
+   *  presented in after the serving manager stopped being able to collect them. */
   sessionSweepMs?: number;
 }
 
@@ -772,6 +776,22 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     evict: makeDeliveryAdminEvictor({ onConnection, space, server, dataAccount, log }), log,
   });
   unwind.push(stopSessionSweep);
+  const sessionSweepMs = opts.sessionSweepMs ?? SESSION_SWEEP_INTERVAL_MS;
+  if (!Number.isSafeInteger(sessionSweepMs) || sessionSweepMs < 100 || sessionSweepMs > 3_600_000)
+    throw new Error(`sessionSweepMs must be an integer between 100 and 3600000 (got ${sessionSweepMs})`);
+  // The §13.6 EXPIRY sweep, on an interval of its own beside the connection sweep above. It reads
+  // the dedicated sessions store (where the serving manager writes its rows) and revokes through the
+  // auth store's credential ledger, so it needs both handles and runs on the mint writer: a callout
+  // replica holds no credential write and could not revoke what it found.
+  const sessionStoreKv = await new Kvm(writer.nc).open(sessionsBucket(space));
+  const stopSessionStoreSweep = startSessionStoreSweep({
+    jsm: await jetstreamManager(writer.nc), kv: sessionStoreKv, space,
+    revokeCredential: sessionCredentialRevoker(await openSessionAuthStore(writer.nc, space), registry),
+    intervalMs: sessionSweepMs,
+    canSweep: () => !closing && fatalReason === undefined,
+    log,
+  });
+  unwind.push(stopSessionStoreSweep);
   const authKv = await new Kvm(remoteIssuer.nc).open(epAuthBucket(space));
   const managerIssuanceGate = (instanceId: string) => serveIssuanceGateKv(authKv, space, { endpoint: "manager", instanceId });
   const loadLocalManager = opts.localManager ?? (() => undefined);
@@ -1137,6 +1157,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       await stopPrune();
       await stopChatSweep();
       await stopSessionSweep();
+      await stopSessionStoreSweep();
       // Every service host call that entered returns, discovery and effects included, then every
       // effect connection that did not close is closed again, before discovery closes and before
       // the claim is released. A failure here rejects with the claim still held; close retries it.
