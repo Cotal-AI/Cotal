@@ -45,7 +45,7 @@ add_rpm() {
   case $arch in x86_64|aarch64) ;; *) fail "Unsupported RPM package architecture: $arch" ;; esac
   add_package "$file" "rpm/$arch"
   dest="$stage/rpm/$arch/${file##*/}"
-  rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $fingerprint" --resign "$dest"
+  rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name ${fingerprint}!" --resign "$dest"
 }
 
 add_package() {
@@ -81,12 +81,12 @@ build_apt() (
     -o "APT::FTPArchive::Release::Architectures=${arches[*]}" -o APT::FTPArchive::Release::Components=main \
     -o APT::FTPArchive::Release::Acquire-By-Hash=yes release dists/stable >> Release
   mv -- Release "$release"
-  gpg --batch --local-user "$fingerprint" --output "${release%/*}/InRelease" --clearsign "$release"
+  gpg --batch --local-user "${fingerprint}!" --output "${release%/*}/InRelease" --clearsign "$release"
   sign_detached "$release" "$release.gpg"
 )
 
 sign_detached() {
-  gpg --batch --local-user "$fingerprint" --armor --output "$2" --detach-sign "$1"
+  gpg --batch --local-user "${fingerprint}!" --armor --output "$2" --detach-sign "$1"
 }
 
 for file in "${inputs[@]}"; do

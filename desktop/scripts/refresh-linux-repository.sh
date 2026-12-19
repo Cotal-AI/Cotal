@@ -118,7 +118,7 @@ verify_rpm() {
   [[ $(digest "$work/pool.rpm") == "$sum" ]] || fail 'The published RPM package does not match its listed digest. Nothing was re-signed.'
   mkdir -p "$work/rpmdb"
   rpmkeys --dbpath "$work/rpmdb" --import "$pinned"
-  rpmkeys --dbpath "$work/rpmdb" --checksig "$work/pool.rpm" > /dev/null \
+  rpmkeys --dbpath "$work/rpmdb" --define '_pkgverify_level signature' --checksig "$work/pool.rpm" > /dev/null \
     || fail 'The published RPM package is not signed by the pinned key. Nothing was re-signed.'
   local q='%{SHA256HEADER} %{PAYLOADDIGEST}'
   [[ $(rpm -qp --nosignature --queryformat "$q" "$work/pool.rpm") == "$(rpm -qp --nosignature --queryformat "$q" "$rpm")" ]] \
@@ -151,9 +151,10 @@ extend() {
     /^Date: / { print "Date: " date; next } /^Valid-Until: / { print "Valid-Until: " until; next } { print }' "$verified" > "$out/Release"
   [[ $(grep -v '^\(Date\|Valid-Until\): ' "$out/Release") == "$(grep -v '^\(Date\|Valid-Until\): ' "$verified")" ]] \
     || fail 'The new Release would change more than its dates.'
-  gpg --batch --local-user "$fingerprint" --output "$out/InRelease" --clearsign "$out/Release"
-  gpg --batch --local-user "$fingerprint" --armor --output "$out/Release.gpg" --detach-sign "$out/Release"
+  gpg --batch --local-user "${fingerprint}!" --output "$out/InRelease" --clearsign "$out/Release"
+  gpg --batch --local-user "${fingerprint}!" --armor --output "$out/Release.gpg" --detach-sign "$out/Release"
   gpgv --keyring "$work/pinned.gpg" "$out/InRelease" 2> /dev/null || fail 'The new InRelease does not verify with the pinned key.'
+  gpgv --keyring "$work/pinned.gpg" "$out/Release.gpg" "$out/Release" 2> /dev/null || fail 'The new Release.gpg does not verify with the pinned key.'
   local name
   for name in Release Release.gpg InRelease; do
     s3 put-object --bucket "$bucket" --key "apt/dists/stable/$name" --body "$out/$name" --cache-control no-cache > /dev/null

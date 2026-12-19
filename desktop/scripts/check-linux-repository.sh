@@ -121,8 +121,8 @@ SPEC
   GNUPGHOME="$root/wrong" COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$wrong bash "$builder" "$root/bad" "$package"
   mkdir "$root/repos" "$root/rpmdb"
   rpmkeys --dbpath "$root/rpmdb" --import "$root/cotal.asc"
-  rpmkeys --dbpath "$root/rpmdb" --checksig "$root/good/rpm/$arch/${package##*/}"
-  if rpmkeys --dbpath "$root/rpmdb" --checksig "$root/bad/rpm/$arch/${package##*/}"; then exit 1; fi
+  rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/good/rpm/$arch/${package##*/}"
+  if rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/bad/rpm/$arch/${package##*/}"; then exit 1; fi
   unsigned_rpm_refused "$package"
   local installroot="$root/installroot"
   mkdir -p "$installroot"
