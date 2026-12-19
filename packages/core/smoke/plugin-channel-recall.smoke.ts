@@ -156,6 +156,35 @@ try {
     { first_seq: info.state.first_seq, last_seq: info.state.last_seq, messages: info.state.messages, span, holes,
       num_deleted: (info.state as { num_deleted?: number }).num_deleted });
 
+  console.log("\nE. a hole OUTSIDE the reader's interval is not the reader's loss");
+
+  // Cell D measured that a hole exists, not WHERE. A rule that reads any hole in the stream as this
+  // reader's loss would replace an over-reporting bug with a different over-reporting bug, so these
+  // cells pin the other side: the hole from section B sits below the position used here, and a
+  // reader resuming above it must be told its window is complete.
+  //
+  // The cap goes high first so nothing new is evicted and the only hole in the stream is the old one.
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 },
+    { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 2 });
+  await writer.multicast("m1 well after the hole", { channel });
+  await wait(300);
+  const atM1 = await reader.recallChannel(channel, 0);
+  const lastSeq = atM1.seqs[atM1.seqs.length - 1]!;
+
+  await writer.multicast("m2, the only post in the window below", { channel });
+  await wait(300);
+  const afterHole = await reader.recallChannel(channel, lastSeq);
+
+  const stillHoled = await jsm.streams.info(pluginChannelStream(space));
+  const stillSpan = stillHoled.state.last_seq - stillHoled.state.first_seq + 1;
+  console.log(`    stream state: span=${stillSpan} messages=${stillHoled.state.messages} holes=${stillSpan - stillHoled.state.messages}`);
+  check("CONTROL the stream still carries the earlier hole, so this cell is not vacuous",
+    stillSpan - stillHoled.state.messages > 0, { span: stillSpan, messages: stillHoled.state.messages });
+
+  check("a resume ABOVE an older hole reports its own window complete",
+    afterHole.unanswered === false && afterHole.dropped === false && says(afterHole.messages, "m2, the only post"),
+    { dropped: afterHole.dropped, unanswered: afterHole.unanswered, since: lastSeq, texts: afterHole.messages.map(textOf) });
+
   console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
 } finally {
