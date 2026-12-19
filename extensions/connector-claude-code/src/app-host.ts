@@ -379,6 +379,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       const images = o.commands ? new TurnImageStore() : undefined;
       agent = new MeshAgent(config, env, {
         withholdProcessCwd: true,
+        promptAnswerers: "owner",
         ...(o.commands ? { commands: claudeSessionCommands({
           env, armed: eventPlaneArmed(config, env), warn, feed: () => o.commands, agent: () => agent!,
           interrupting: () => hooks?.interrupting(agent!), publishes: () => plane?.events !== undefined, openTurn: () => plane?.openTurn(),

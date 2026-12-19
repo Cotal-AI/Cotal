@@ -6,6 +6,7 @@ import { isLocalServer } from "./agent-channels.js";
 import { eventPlaneArmed, type AgentConfig } from "./config.js";
 import type { CommandDispatcher } from "./agent-commands.js";
 import type { AgentNaming } from "./agent-naming.js";
+import type { PromptAnswerers } from "./prompt-desk.js";
 
 /** Grace for a mesh op issued while the link is still coming up. `start()` deliberately returns
  *  immediately so the connector's MCP surface boots while the broker is absent — which means a
@@ -64,6 +65,9 @@ export interface MeshAgentOptions {
   /** The connector process directory is not this session's (one process hosts several sessions),
    *  so `meta.cwd` stays unknown until the harness reports it through {@link MeshAgent.setCwd}. */
   withholdProcessCwd?: boolean;
+  /** `"owner"` for a conversation the person connected themselves: its prompt commands are served to
+   *  caller authority `owner` only (SPEC 13.22). Launched agents leave it unset. */
+  promptAnswerers?: PromptAnswerers;
   /** The connector already decided to arm the event plane, then removed `COTAL_EVENTS` from the
    *  process environment. The card and startup check follow this decision. */
   eventsArmed?: boolean;
