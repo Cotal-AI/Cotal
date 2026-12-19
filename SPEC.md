@@ -967,6 +967,20 @@ fit and carries no continuity field. That is a different request from a position
 which is a resume from the beginning and does claim continuity. A client distinguishes the two by whether
 the field is present, never by its value.
 
+**The position is validated against the caller's own posts.** A continuity-claiming `position` names
+either zero or a sequence the snapshot still holds as a post on the requested channel's subject. Any
+other sequence is **refused**, with no page and no continuity field.
+
+Without that rule the field is an oracle rather than one bit. A caller that may name any sequence can
+place its position inside a gap between two of its own posts and read the answer, repeat with a
+different sequence, and narrow down which sibling position was removed and when. The validated form
+leaks nothing, because a caller already knows which sequences are its own channel's posts: it was given
+them. A refusal tells it only something it could derive from the pages it already holds.
+
+A caller whose anchor has since been evicted is refused by the same rule, which is correct rather than a
+wedge: it can no longer prove continuity from that point, and its recovery is the one already described
+below, to browse with no position and anchor again on the next post it receives.
+
 **The interval is the page, not the stream.** The interval a reply proves runs from the position's
 sequence plus one to the sequence of the **last post the reply returns**. A caller advances its position to
 that post and to nothing else; on an empty page it keeps the position it sent. Where the page reaches the
@@ -976,10 +990,13 @@ empty page, or after trailing traffic on sibling channels, it would report how m
 written.
 
 **A truncated page cannot certify a suffix.** The read trims to fit twice, by count and by bytes, and both
-trims must take from the newest end of a forward page rather than the oldest. A page that begins above the
-position's sequence plus one proves nothing about the gap it skipped, so it carries `unknown` even when the
-positions it did return are contiguous. The ordered prefix the daemon walked and the payload it returns are
-the same posts, or the reply does not claim `intact`.
+trims must take from the newest end of a forward page rather than the oldest. Where a trim has removed
+posts of this channel that the walk reached and the page does not carry, the reply carries `unknown`:
+the posts it returns are a suffix of the window, and a suffix proves nothing about the part dropped
+below it. This is about the channel's own posts that the walk saw and the page omits, not about the
+first returned sequence sitting above the position's: a sibling occupying that position is the ordinary
+case and does not by itself make the window incomplete. The ordered prefix the daemon walked and the
+payload it returns are the same posts of this channel, or the reply does not claim `intact`.
 
 **Both eviction shapes count.** A sequence evicted by a per-subject limit leaves a gap inside the retained
 span; messages evicted from the front of the stream leave no gap at all, because they move the retained
@@ -994,16 +1011,29 @@ for losses that happened before it existed. Such a caller browses with no positi
 receives on that channel becomes the anchor for every later claim. Before that post there is nothing it
 could have lost.
 
-**The budget is positions, not time.** A normative maximum number of stream positions the daemon examines
-for one reply bounds the walk. Exceeding it answers `unknown`. It is never expressed as a duration, because
-a duration makes the same request answer differently on a loaded host.
+**The budget is positions, not time.** The daemon examines at most `continuityWalkPositions` stream
+positions for one reply, default `10000`, settable by the operator with a floor of `1000`. Exceeding it
+answers `unknown`. It is never expressed as a duration, because a duration makes the same request answer
+differently on a loaded host, and a reader cannot tell a slow host from a lost message.
+
+The default covers a caller resuming after a long absence on a space whose other plugin channels have
+been busy, since the walk spans every position in the interval and not only this channel's. The floor
+keeps an operator from lowering it to a value where ordinary resumes answer `unknown`, which would make
+the field useless in exactly the way a constant `intact` would.
 
 **What the field discloses.** An absent sequence is never attributed to a channel: an evicted message takes
 its subject with it, so no reader, the daemon included, can say afterwards which channel it belonged to.
 That is why the field has two values and not three. The daemon can prove nothing was lost and cannot prove
 something was, and a caller treats `unknown` as "this window is not established" rather than as a loss.
-Bound to the caller's own page, the residual disclosure is one bit about the interval the caller already
-reads. `unknown` is returned bare: a caller cannot tell an over-budget walk from an evicted prefix from an
+The residual is not nothing, and it is **the owner's choice to accept**. Between two of the caller's own
+posts the stream holds positions belonging to channels the caller cannot read, and `unknown` can turn on
+whether one of those sibling positions was removed. So a caller learns one bit per interval about sibling
+activity it is not a member of. Validating the position to the caller's own posts stops that bit being
+aimed: it can be observed over the intervals the caller legitimately holds, not probed at a chosen
+sequence. The alternative is to reject the field, in which case no continuity claim is served on a plugin
+channel at all and the daemon-side walk is not built; the walk exists only under the accept.
+
+`unknown` is returned bare: a caller cannot tell an over-budget walk from an evicted prefix from an
 unavailable snapshot, and the reasons stay in the daemon's own log, because three distinguishable unknowns
 would rebuild part of what the single bit withholds.
 
