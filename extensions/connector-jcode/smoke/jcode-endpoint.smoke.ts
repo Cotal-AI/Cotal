@@ -98,6 +98,7 @@ function seat(eventsOn = false) {
   const client = new FakeClient();
   const outcomes: string[] = [];
   const closes: string[] = [];
+  const activity: boolean[] = [];
   const jobs: (AgentTurn | AgentCommand)[] = [];
   let inbox: InboxItem[] = [];
   const hostState = {
@@ -158,7 +159,8 @@ function seat(eventsOn = false) {
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => {},
-    sessionBusy: () => hostState.driving || hostState.turnActive, publishInboundHealth: () => {}, finishHostIdleTurn: async () => {},
+    sessionBusy: () => hostState.driving || hostState.turnActive,
+    publishInboundHealth: () => activity.push(hostState.driving || hostState.turnActive), finishHostIdleTurn: async () => {},
   } as unknown as HostTurnDeps;
   const turns = createHostTurns(hostState, deps);
   startTurn = turns.runOwnerTurn;
@@ -169,7 +171,7 @@ function seat(eventsOn = false) {
   const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame };
+  return { client, outcomes, closes, activity, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame };
 }
 
 console.log("Jcode owner's turn");
@@ -256,6 +258,30 @@ console.log("Jcode owner's turn");
   s.stop();
 }
 
+{
+  const s = seat();
+  s.frame("connection_phase", { session_id: "another", phase: "sending request" });
+  s.frame("connection_phase", { phase: "unknown" });
+  check("another session and an unknown phase leave the seat idle", !s.hostState.turnActive && !s.activity.length);
+  // Jcode 0.99.0 can report the terminal's request without sending session_status.
+  s.frame("connection_phase", { phase: "sending request" });
+  s.queue({ text: "after the terminal", images: [] });
+  await s.drive();
+  check("the owner stays queued before the terminal's first token", !s.client.sent.length && !s.outcomes.length, s.outcomes);
+  s.frame("connection_phase", { phase: "waiting for response" });
+  s.frame("turn_done", { session_id: "another" });
+  await s.drive();
+  check("the same terminal turn keeps the seat working", !s.client.sent.length && JSON.stringify(s.activity) === "[true]", s.activity);
+  s.frame("turn_done");
+  check("terminal completion publishes idle without a status frame", JSON.stringify(s.activity) === "[true,false]", s.activity);
+  await s.drive();
+  check("the next drive starts the queued owner turn once", s.client.sent.length === 1 &&
+    s.client.sent[0]?.content.endsWith("after the terminal") && JSON.stringify(s.outcomes) === '["started"]', s.outcomes);
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
 console.log("a turn's run closes with the turn's outcome");
 {
   const s = seat();
@@ -307,6 +333,13 @@ console.log("a turn's run closes with the turn's outcome");
   s.closes.length = 0;
   s.frame("turn_done");
   check("the next terminal turn finishes normally", JSON.stringify(s.closes) === '["finished"]', s.closes);
+  s.closes.length = 0;
+  s.frame("connection_phase", { phase: "sending request" });
+  s.frame("turn_stopped", { reason: "failure" });
+  s.client.emit("harness_error", { ev: "error", code: "internal", message: "unscoped detail" });
+  s.frame("turn_done");
+  check("a provider phase does not let unscoped detail replace the terminal failure",
+    s.closes.length === 1 && s.closes[0]!.startsWith("error:") && !s.closes[0]!.includes("unscoped detail"), s.closes);
   s.closes.length = 0;
   s.frame("turn_stopped", { session_id: "another", reason: "failure" });
   s.client.emit("turn_stopped", { ev: "turn_stopped", reason: "failure" });
