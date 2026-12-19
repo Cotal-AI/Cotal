@@ -48,6 +48,12 @@ if (argv.length === 1 && argv[0] === "app-server") {
   process.exit(0);
 }
 journal({ ev: "argv", argv, pid: process.pid });
+// WHICH INCARNATION DIED, AND WITH WHAT. The host prints `app-server exited (<code>)` without
+// saying whose, so a scenario where more incarnations are launched than the contract allows cannot
+// be read: AGTEC-9340 has a run where two exits are reported and only one of the three launches
+// could have taken the only exit path that produces that code. One line per process, matched to its
+// `argv` entry by pid. No cell counts journal entries, only entries of a named `ev`.
+process.on("exit", (code) => { try { journal({ ev: "exit", pid: process.pid, code }); } catch { /* the log is gone with the fixture */ } });
 
 /** Model the marketplace registration and the cache Codex exposes to later plugin commands. */
 async function pluginCommand() {

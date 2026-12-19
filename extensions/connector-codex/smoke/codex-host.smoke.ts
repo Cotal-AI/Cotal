@@ -68,6 +68,10 @@ const TSX = fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url));
 interface LogEntry {
   ev: string;
   argv?: string[];
+  /** On `argv`, the process the fake started as. On `exit`, the process that is ending. */
+  pid?: number;
+  /** `exit` only: the code it is ending with. An `argv` with no `exit` beside it did not end itself. */
+  code?: number;
   method?: string;
   params?: Record<string, unknown>;
   result?: unknown;
@@ -1182,7 +1186,10 @@ try {
       const journalExists = existsSync(meshFailLog);
       const explained = {
         launches, code, journal: { path: meshFailLog, exists: journalExists, bytes: journalExists ? statSync(meshFailLog).size : undefined, counted: entries.length,
-          entries: entries.map((entry) => ({ ev: entry.ev, argv0: entry.argv?.[0], method: entry.method })),
+          // `pid` and `code` too: a wrong launch count is a question about WHICH process did what,
+          // and the mapped view answered neither. The journal now carries one `exit` line per
+          // process, so an `argv` with no `exit` beside it is a child that did not exit on its own.
+          entries: entries.map((entry) => ({ ev: entry.ev, argv0: entry.argv?.[0], method: entry.method, pid: entry.pid, code: entry.code })),
           tail: journalExists ? readFileSync(meshFailLog, "utf8").slice(-600) : undefined },
         stderrTail: meshFailErr.slice(-1500),
       };
