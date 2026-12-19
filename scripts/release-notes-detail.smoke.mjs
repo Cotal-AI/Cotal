@@ -215,7 +215,11 @@ try {
 
   const desktop = parse(readFileSync(join(root, '.github/workflows/desktop.yml'), 'utf8')).jobs;
   const promotion = desktop['promote-release'];
-  suite.check('only successful native builds and uploads unlock serialized Latest promotion', [...promotion.needs].sort().join(',') === ['native-build', 'release', 'mac-proofs', 'mac-stage', ...Object.keys(desktop).filter(name => name.startsWith('linux-'))].sort().join(',') && Object.keys(desktop).filter(name => name.startsWith('linux-')).length === 9 && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
+  // The count is written out because the set comparison above reads the linux jobs from the same
+  // file it is checking: delete a linux job and its `needs` entry together and the two sides agree
+  // on a smaller set, so promotion would unlock on fewer proofs with every cell still green. A new
+  // linux-* job bumps this number in the same change that adds the job to `needs`.
+  suite.check('only successful native builds and uploads unlock serialized Latest promotion', [...promotion.needs].sort().join(',') === ['native-build', 'release', 'mac-proofs', 'mac-stage', ...Object.keys(desktop).filter(name => name.startsWith('linux-'))].sort().join(',') && Object.keys(desktop).filter(name => name.startsWith('linux-')).length === 10 && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
   const promote = promotion.steps[0];
   const complete = githubLatest(promote);
   suite.check('six uploaded installers and the app update feed advance Latest', complete.status === 0 && complete.latest === `v${version}`, complete.stderr);
