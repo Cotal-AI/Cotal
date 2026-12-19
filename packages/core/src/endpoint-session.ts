@@ -775,10 +775,10 @@ export async function redeemSession(
   // (5) The finalize CAS — a racing close/barrier wins here.
   const finalized = await hooks.ledger.finalizeActive(grant.sessionId);
   if (!finalized) {
-    for (const id of [ids.credCaller, ids.credServing]) {
+    for (const ref of [callerRef(row), servingRef(row)]) {
       try {
-        await hooks.revokeCredential(id);
-        await hooks.ledger.markRevoked(grant.sessionId, id);
+        await hooks.revokeCredential(ref);
+        await hooks.ledger.markRevoked(grant.sessionId, ref.id);
       } catch {
         /* sweep backstop (terminal-row retry) */
       }

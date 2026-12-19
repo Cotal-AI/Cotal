@@ -72,6 +72,40 @@ export function parseSessionKey(key: string): { sessionId: string; instanceId?: 
   throw new EpEnvelopeError("failed-precondition", `the key ${key} has ${parts.length} segments; a session key has two or three (SPEC 13.6)`);
 }
 
+/**
+ * What becomes of a row this sweep's parser refuses, and the phrase its report carries. A refused
+ * row's FIELDS ARE NEVER USED TO COMPUTE A KEY: the ids are exactly what the anti-swap rules
+ * validate, so routing them from a row that failed those rules would point real revoke authority
+ * at coordinates the row's writer chose.
+ *
+ * Past its `exp` it is moved to `expired` by a revision-pinned update that changes only `state`.
+ * In life it is left alone, and so is a value this code cannot read an `exp` out of: that is the
+ * weaker direction deliberately, so a value nobody here understands can never end a live session.
+ * The sweep's own `exp` check cannot supply the number, because it runs on a row that was already
+ * parsed, so this reads `exp` out of the raw bytes and takes nothing else from them.
+ */
+async function endRefusedRow(kv: SessionRowStore, key: string, now: number, marginMs: number): Promise<string> {
+  const entry = await kv.get(key);
+  if (!entry || entry.operation !== "PUT") return "could not be parsed and is no longer a written row, so nothing was changed";
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder().decode(entry.value));
+  } catch {
+    return "could not be parsed and is not JSON, so nothing was changed";
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return "could not be parsed and is not an object, so there is no state to change on its own and nothing was changed";
+  const o = value as Record<string, unknown>;
+  const exp = o.exp;
+  if (typeof exp !== "number" || !Number.isSafeInteger(exp) || exp < 0)
+    return "could not be parsed and yields no readable exp, so it is treated as in life and nothing was changed";
+  if (typeof o.state === "string" && (SESSION_TERMINAL_STATES as readonly string[]).includes(o.state))
+    return `could not be parsed and is already "${o.state}", so nothing was changed`;
+  if (now <= exp + marginMs) return "could not be parsed and is still in life, so nothing was changed";
+  await kv.update(key, new TextEncoder().encode(JSON.stringify({ ...o, state: "expired" })), entry.revision);
+  return "could not be parsed and is past its exp, so only its state was changed to expired and neither of its ids was routed";
+}
+
 export interface SessionStoreSweepOptions {
   /** Leader-served reads of the sessions store (`allow_direct=false`, so `STREAM.MSG.GET`). */
   jsm: JetStreamManager;
@@ -153,8 +187,20 @@ export async function sweepSessionStore(opts: SessionStoreSweepOptions): Promise
     // under the closed schema, refuses a row that names another serving instance than its key, and
     // pins every write to the revision IT read.
     const ledger = kvSessionLedger(opts.kv, coordinates.instanceId);
+    let row;
     try {
-      const row = await ledger.read(coordinates.sessionId);
+      row = await ledger.read(coordinates.sessionId);
+    } catch (e) {
+      if (opts.signal.aborted) throw e;
+      const why = e instanceof Error ? e.message : String(e);
+      try {
+        report(key, `auth-plane: the session row ${key} ${await endRefusedRow(opts.kv, key, t, opts.marginMs ?? 0)}: ${why}`);
+      } catch (ending) {
+        report(key, `auth-plane: the session row ${key} could not be parsed and could not be ended: ${ending instanceof Error ? ending.message : String(ending)} (after: ${why})`);
+      }
+      continue;
+    }
+    try {
       opts.signal.throwIfAborted();
       if (row === undefined) continue; // written and compacted away between the walk and the read
       opts.reported?.delete(key);
