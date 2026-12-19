@@ -167,11 +167,15 @@ also needs a generation, because the registry reads the caller's recorded ceilin
 the legacy rail can carry a **listing generation** for it: one `ep.v1` request row that reaches
 only `registry` `endpoints`, its reply row, and the read of its own accepted row. At the auth
 callout an `agent` connection and an unissued `manager-caller` view get one, with the bearer's
-expiry as its horizon. The evidence records the credential's complete ceiling. The accepted row's
+expiry as its horizon. In a space where `see` is activated, an `agent` connection's generation also
+carries the registry's `resolve` form, and the `manager-caller` view is unchanged
+([SPEC §13.7](../SPEC.md#137-contracts-and-discovery)). The evidence records the credential's complete ceiling. The accepted row's
 token is derived from the connection's inbox name and that expiry, so the client finds the row
 without being handed a token. If a row already exists under that token, the callout reuses its
 generation only for the same caller, a generation that is still live and an identical ceiling;
-otherwise it connects the credential without the listing rows. In user mode, `CotalEndpoint.reconnect()`
+otherwise it connects the credential without the listing rows. In a space where `see` is
+activated, an `agent` connection is refused instead, and the client reconnects under a new inbox
+name ([SPEC §13.15](../SPEC.md#1315-issued-authority)). In user mode, `CotalEndpoint.reconnect()`
 chooses a fresh inbox name so the new connection can list its current grants even when it uses the
 same bearer. The owner, actor and lifecycle stay the same.
 

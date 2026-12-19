@@ -535,7 +535,8 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 
 An instance MUST refresh its own presence entry on the heartbeat interval, default 2000 ms.
 The liveness window defaults to 6000 ms. A peer whose `ts` is older than the liveness window
-is considered `offline`.
+is considered `offline`. In a space where `see` is evaluated (§15.7), an endpoint instance
+publishes no card of `kind: endpoint`.
 
 `asleep` means the agent is not running, keeps its lifecycle, and can be woken by the Manager
 that holds it. Its messages are stored for that lifecycle (§8). A reader MUST omit `runtime`,
@@ -1379,7 +1380,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions` on that instance (§13.22); no other view carries it. |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default, which in a space where `see` is activated is the fixed `resolve` set of §13.7; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions` on that instance (§13.22); no other view carries it. |
 | `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
 | `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
@@ -5085,6 +5086,58 @@ endpoint's descriptor public, in which case no view is consulted and the answer 
 Descriptor visibility is never inferred from reachability of `describe` alone. A KV browse
 index (record kind `contracts`) is an advisory convenience copy; `describe` is authoritative.
 
+**Resolving under `see`.** In a space where `see` is activated (§15.7), a governed caller resolves an
+endpoint through the registry's `resolve` (§13.20), never through an endpoint's class `describe`.
+On every issue and every renewal, the issuer grants a governed caller the class form of the
+registry's `resolve` command in place of the baseline class `describe` row
+(`ep.one.*.describe.<caller>.*`, Appendix B), together with one class `describe` row for each of
+the reserved endpoints `registry`, `auth`, `delivery`, `manager` and `artifacts` (§15.7). The
+`resolve` form rides `ep.v1` under the connection's listing generation, beside the `endpoints`
+form that generation carries (§13.15, §13.20). The one view that carried the baseline wildcard
+`describe` row without a listing generation, the user-mode deployer view, gets the reserved
+`describe` rows in its place and no `resolve` row. Every view without that wildcard row, the
+`manager-caller` view and the `tool-results` caller view (§13.19.1) included, is unchanged. In an
+activated space a governed agent connection is admitted
+only with a live listing generation: a reconnect under the same nonce whose ceiling differs from
+the recorded evidence is refused, and the client reconnects under a new nonce (§13.15), never
+admitted without a generation. That fixed set replaces the one wildcard row and is the same for
+every governed caller of the space on the same mint path; no `see` decision, rule, tag or
+registration adds, removes or changes it. The pinned `describe` forms that `instanceId` call
+entries lower to stay. No governed caller is granted a scatter `describe` form
+(`ep[.v1].all.<endpoint>.describe`); serve credentials subscribe to it.
+
+A pinned `describe` reaches only an instance the caller holds an `instanceId` call entry for, and so
+already knows. It is answered as this section answers any `describe`; `see` does not change it, and
+a public descriptor answers whole without a view. A caller granted an instance may therefore read
+that instance's descriptor: for a non-public descriptor it holds each cluster that declares a
+command the caller may call on that instance, inline when the caller may call every command of the
+cluster and by digest otherwise, and for a public descriptor every cluster whole. A cluster document
+names the cluster's other commands, so the caller learns those names; it gains no access by them,
+because `call` refuses each of them at the broker. Accepting this disclosure is a default pending
+the owner's answer. When the call entry is revoked, §15.5 cuts the pinned form with it: until
+eviction of the old connection is verified, that connection's pinned form still reaches the
+instance, and the revocation reads pending, naming it. A service owner's `caller-revoke` (§13.1)
+also denies new issuance at once, and a callout-minted credential that carries caller rights
+expires within 60 s; verified eviction still decides when the revocation is in force.
+
+A class-rail `call` entry is a request form on the endpoint's class queue, and any instance may
+answer it, so its reply subject names that instance and epoch (§13.2). A caller holding one may
+call the endpoint, so it may learn that the endpoint exists, and the instance and epoch of each
+instance that answers it. Every row `resolve` returns for a non-reserved endpoint, with `see`
+allowed or denied, lists every registered instance, whatever its `state`. So if a `resolve` lookup
+at one registration snapshot returned a row, a reply from any registered instance of the endpoint
+at that snapshot names an instance the row listed. A §15.5 `call` narrowing that removes a
+command's last request row from the caller's current rows removes the name from the answer from
+its commit; while `see` is denied and no callable name remains, `resolve` returns the fixed refusal
+from the commit. Until eviction of the old connection is verified, a request that only its rows
+still permit can still be answered and its reply names the responder even when the lookup returned
+no row, and the narrowing reads pending, naming that connection. `see` does not change that.
+
+A widening needs no reissue: an endpoint registered after a mint, or a new `see` source, is
+resolvable at once and listed as soon as the evaluator allows it. The registry's own `describe`
+stays public (§13.20), and the principal route keeps its fixed answer (§13.21). Where `see` is not
+activated, `describe` and issuance are unchanged by this paragraph and the three before it.
+
 **Explicit user-auth Manager deregistration.** The governing auth service MAY serve
 `POST /endpoint-deregister` with the closed body `{ idpToken, request }`, where `request` is
 `{ v: 1, kind: "endpoint-deregister", space, endpoint: "manager", instanceId }` and the instance
@@ -5416,7 +5469,8 @@ is dead against its principal's next lifecycle by construction. Wildcards are bo
 the command position only when the capability covers every command of the endpoint; `*` in
 the endpoint position never, outside operator/admin profiles; `child`/`ledger` mode subjects
 are never covered by an `owner`-mode wildcard. `describe` is granted by default for all
-endpoints; a space MAY narrow it. Because the subject shape is verb-invariant (§13.2), one
+endpoints; a space MAY narrow it, and in a space where `see` is activated the baseline is the
+fixed `resolve` set of §13.7 instead. Because the subject shape is verb-invariant (§13.2), one
 publish row covers call and cast of a command. Minted credentials MUST stay within the
 deployment's JWT size envelope, and the envelope is validated against a **normative
 maximum-capability fixture**, not an adjective: the reference fixture is an agent holding
@@ -5427,7 +5481,9 @@ policy gate of 65,024 bytes on every mint path, auth callout included. Each path
 smaller of that gate and its own transport bound: the CONNECT control line
 (`max_control_line`, §13.12) for a credential presented on CONNECT, and the sealed callout
 response bound below for a callout. At concrete maximum-length identities (space and actor 64
-bytes, lifecycle UID 32) the reference encoding of the interactive fixture is 58,929 bytes. The
+bytes, lifecycle UID 32) the reference encoding of the interactive fixture is 58,929 bytes with
+the baseline wildcard `describe` row; `see` activation checks the swapped baseline of §13.7
+against the same gate (§15.7). The
 earlier fixture of 3 endpoints x 12 commands encodes to 89,153 bytes and no longer fits: an agent
 whose capabilities encode past the gate, such as one holding 3 endpoints x 8 such commands at
 maximum lengths (68,993 bytes), is refused at mint with a reason. A deployment turns the gate on
@@ -5687,7 +5743,9 @@ has the same bearer-lifetime bound as other live endpoint commands; renewal requ
 exchange and connect that re-authorize the caller. This read does not claim a per-request ledger
 check. The endpoint and full caller triple MUST come from the broker-authenticated request
 subject; caller input supplies only the goal id. The response MUST
-use the derived attribution-pinned caller reply rail, never a caller-supplied destination. This
+use the derived attribution-pinned caller reply rail, never a caller-supplied destination. Where
+`see` is evaluated, the mediator answers reads of an endpoint's `svc` and `contracts` records as
+§15.7 requires. This
 hosting choice grants no raw read to the endpoint's serve credential or to its callers. The
 existing trusted reader's body-selected, space-wide leader-read residual MUST remain documented.
 This contract fixes the boundary; untrusted callers never hold raw reads; reads are mediated onto
@@ -6294,6 +6352,73 @@ A caller on the principal route trusts the broker's no-responders status only on
 a stored message on its reply read, and accepts a reply only on the subject the addressed process
 derives, waiting past a message under any other head (§13.21).
 
+A conformant registry host in a space where `see` is activated (§15.7) MUST hold these behaviours of
+`resolve` (§13.20). In them A may not see endpoint E and B may; E has instances I1, I2 and I3; I1
+and I2 register cluster D1, which declares `status`, `run` and `admin`, and I3 registers D2, which
+declares only `log`; X is a name no endpoint owns; an instance's status fields are its
+`instanceId`, `state`, `artifacts` and `protocol` and nothing else; and a row is read whole.
+
+1. With only a pinned `status` on I1 in both sets, answer A one row with E's owner, I1, I2 and I3
+   with their status fields only in `instanceId` order, and `status` alone with D1's declaration and
+   its two schema digests; carry no `run`, `admin` or `log`, no cluster digest and no count, so the
+   reply is byte-identical to one where D1 declares only `status`; answer B with every instance and
+   every digest; and answer A the fixed refusal once its pin is revoked.
+2. Give a name with two distinct declarations one entry holding both, ordered by RFC 8785 canonical
+   JSON and closed to the parsed §13.7 fields, and close a declaration without `effect` when any
+   instance declaring it with the same other closed fields serves under `protocol.v` 1.
+3. Make a name callable only when one subject is permitted by both sets: an `all` row in one set and
+   a `one` row in the other give the fixed refusal, and a ceiling that permits `status` only on I1
+   with current rows that permit it only on I2 gives the fixed refusal until a new generation.
+4. Decide a name that either set names literally on the rows alone: list `run` held only on
+   `ep.v1.one` when I1 declares it as a journal command only; list a name with empty `declarations`
+   when no verified declaration names it, including when the literal is in the ceiling and only a
+   wildcard in the current rows, and when the sets are reversed; and give a name reached only through
+   a wildcard in both sets only when a verified declaration names it.
+5. Remove a name from the answer from the commit of the call change that removes its last row, on
+   connections opened before it too; while eviction of such a connection is pending, report the
+   narrowing pending, naming it.
+6. List `missing` and `invalid` instances with their status fields and no declaration, and keep a
+   callable name with empty `declarations` after every declaring instance withdraws.
+7. Give a caller that holds only principal-route rows the fixed refusal, and never list a command
+   whose only declaration carries `authorities`.
+8. Resolve `state` by the six rules of §13.20: `registering` while a first registration is frozen;
+   `null` before the first status write and when the status row is from an earlier registration;
+   the last report `ready` until 11 s have passed since a standalone service's expiry and `expired`
+   from then; `retired` for a retired gate and for a non-standalone gate frozen under `retirement`,
+   keeping that instance's declarations; for a revoked standalone service, its last report until
+   the eviction is confirmed or `ceil(T) + 71` s have passed and `revoked` after, never `retired`;
+   `revoked` or `expired` before `registering`; and `escalated` until the retirement freeze and
+   `retired` from it, a failed retirement before the freeze leaving `escalated`.
+9. Keep a passivated virtual endpoint's journal declaration with its two digests in `commands`.
+10. With no registered instance and E still bound, answer a row with `instances: []` and a callable
+    literal name with empty `declarations`; give the fixed refusal for a wildcard alone and for X.
+11. Return a row that fits one broker message whole, and refuse one that does not with
+    `resource-exhausted`, sending no partial row.
+12. Give A the fixed refusal, and read no current rows or record of E, when A's ceiling holds no
+    subject on E: with a stored caller grant on an instance that is not activated and its gate
+    unreadable, with a stored `call` rule written after A's connection was minted and its service
+    record unreadable, with A's caller policy unreadable, with service-host admission closed, and
+    with the caller-payload precondition failing.
+13. Give A the fixed refusal for E and for X when the current-rows read fails, whatever A's grant.
+14. Give A, holding only a wildcard in both sets, the fixed refusal for E and for X and read no
+    instance status when no verified declaration names a command, and when one instance's document
+    verifies while another instance's service record or document fails to read; with every
+    document readable and one declaring `status`, answer the row with `status`.
+15. Give A, holding a literal `status` row and the wildcard in both sets, the fixed refusal for E
+    and for X when another instance's document fails to read in step 3.
+16. Give A, holding only a literal `status` row in both sets, `unavailable` for E and the fixed
+    refusal for X when an instance gate or a service record fails to read after step 3, and when
+    A's `see` decision on E cannot be read while the policy holder is readable.
+17. Give every caller `unavailable` for E and for X alike while the trusted view, the policy holder
+    or the binding store as a whole cannot be read.
+18. With `see` allowed, project forms as `endpoints` does from both sets: check the 4096 limit per
+    form, so an over-limit form that reaches no instance neither makes the name `unprojected` nor
+    hides an under-limit form; make the name `unprojected` with no `commands` entry when an
+    over-limit form reaches an instance; and decode `covered` against `literals` to the kept
+    combinations and no other.
+19. Answer a reserved name from the recorded ceiling with no name lookup and no `owner`, with each
+    covered instance's `state` as its status row records it.
+
 ### 13.15 Issued authority
 
 The caller triple (§13.1) says WHO is calling. It does not say what the credential they are
@@ -6408,7 +6533,10 @@ apart from a listing generation's rows (below).
 the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
 adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
-and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
+and the per-key `DIRECT.GET` of the listing's accepted row. In a space where `see` is activated
+(§13.7, §15.7), the issuer also adds, for an `agent` credential, the request publish for
+`registry` `resolve` on that route; the `manager-caller` view is unchanged. That row's token is
+the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
 horizon in decimal. The connection id is the credential's nkey on a static mint and the inbox name
 at a user-auth callout. The horizon is the credential's expiry on a static mint and the bearer's
@@ -6417,12 +6545,17 @@ writes the evidence, attempt row and accepted row as for any issuance, and the e
 credential's complete ceiling, its legacy rows included. When the accepted row already exists, the
 issuer reuses its generation only if the row names the same triple, the generation is still active
 and before its horizon, and the ceiling being minted is byte-identical to the recorded evidence.
-Otherwise it mints the credential without the listing rows.
-It never replaces a row, and it never refuses a credential for this reason. A client finds its
+Otherwise it mints the credential without the listing rows, except in a space where `see` is
+activated: there a governed `agent` connection that cannot reuse or mint a live listing generation
+is refused (§13.7), and no credential is minted for it without those rows. It never replaces a
+row, and outside that case it never refuses a credential for this reason. A client finds its
 listing generation by deriving the token from the credential its connection presented and reading
 the row; a credential that holds no grant for that read has no listing generation. An issued
-credential MAY instead carry the `endpoints` request row on its own generation. Whether it does is
-fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
+credential MAY instead carry the `endpoints` request row on its own generation, and an issued
+`agent` credential in a space where `see` is activated carries the `resolve` request row beside
+it. Whether it does is fixed at its first issuance, so a renewal of a credential issued without it
+stays byte-identical until `see` activation's cut (§15.7, step 3) reissues every governed
+credential issued before the fence with the swap of §13.7, or revokes it.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
 
@@ -7118,17 +7251,21 @@ retain each for at most one hour and MUST NOT store arguments.
 
 A space MAY run a **registry**: a registered endpoint named `registry`, cluster `ai.cotal.registry`,
 that answers discovery questions from the space's own records. Each question is one untargeted,
-ephemeral, read-only command with its own capability. Every answer is `{ rows, next?, source }`,
-paged by `{ limit?, after? }`. This revision defines one question. The registry's `describe` is
-public (§13.7).
+ephemeral, read-only command with its own capability. This revision defines two questions:
+`endpoints`, paged by `{ limit?, after? }` with the answer `{ rows, next?, source }`, and `resolve`
+(below), unpaged with the answer `{ rows, source }`. The registry's `describe` is public (§13.7).
 
-**`endpoints`** (capability `registry.endpoints`) lists the registered endpoints the caller holds at
-least one command on, and for each the request forms its recorded ceiling covers. `limit` is 1 to
-100 and defaults to 100; `after` is the previous page's `next`. Each row is
-`{ endpoint, instances, commands, unprojected? }`:
+**`endpoints`** (capability `registry.endpoints`) lists the registered endpoints the caller may see
+(§15.7); on a space with a permission system where `see` is not evaluated, the registered endpoints
+the caller holds at least one command on; and on a space without a permission system, every
+registered endpoint. For each it lists the request forms its recorded ceiling covers, also
+permitted by the current rows where `see` is evaluated (below), and with empty `forms` on a space
+without a permission system. `limit` is 1 to 100 and defaults to 100; `after` is the previous
+page's `next`. Each row is `{ endpoint, instances, commands, unprojected? }`:
 
 - `instances` holds every registered instance of the endpoint (its `svc.<endpoint>.<instanceId>.spec`
-  row on `cotal_records_<space>`) with the `state` its status row records, or `null`, and
+  row on `cotal_records_<space>`), or for a reserved endpoint only the instances its reserved
+  projection covers (§15.7), with the `state` its status row records, or `null`, and
   `artifacts`. `artifacts` is `verified` when the instance's cluster closures and root documents
   were read from the contract store and verified by digest (§13.7), `missing` when one is absent,
   and `invalid` when one does not verify or when two of its clusters declare one command name, an
@@ -7153,17 +7290,28 @@ The registry decides each combination by matching one representative subject aga
 with the native subject rules, allow and then deny. For a form past the limit it builds one subject
 per allow pattern that can match the form, from the pattern's literals and from values no pattern
 names, and matches each against the ceiling the same way. The form is covered only when one of them
-is permitted. It leaves out an endpoint with no covered and no unprojected command, including one
-whose declarations it cannot read, so an answer never names an endpoint, command or form the
-ceiling does not cover.
+is permitted. On a space with a permission system where `see` is not evaluated, it leaves out an
+endpoint with no covered and no unprojected command, including one whose declarations it cannot
+read. Where `see` is evaluated, it lists an endpoint only when the caller's `see` decision for it is
+allowed, and lists it with empty `commands` when the caller may call none of them. A listed
+non-reserved endpoint's row keeps the shape above, and its instances' `state` and its `commands`
+and `unprojected` are resolved as `resolve` resolves them for a caller that may see the endpoint,
+from the same two sets (below). For a reserved endpoint (§15.7), `endpoints` lists only the
+instances its reserved projection covers, from the recorded ceiling alone, and leaves the endpoint
+out when none is covered. Either way an answer never names a command or form the ceiling does not
+cover.
 
 **The ceiling.** On a space with a permission system the request rides `ep.v1` (§13.15). The
 registry reads the ceiling recorded for the generation the broker pinned on the subject, with a
 **disclosure read**: the generation is before its horizon, the evidence exists, the attempt row is
 `active`, the evidence is unexpired, a second read of the attempt row returns the same revision,
 and the generation is still before its horizon. The read does not check source liveness and never
-admits an effect. `source` is then `recorded-ceiling`, and the broker or the endpoint may still
-refuse a listed command. On a space without a permission system the registry lists every registered
+admits an effect. `source` is then `recorded-ceiling` where `see` is not evaluated, and
+`recorded-ceiling-and-see` where it is. Where `see` is evaluated, the registry reads each decision
+from the space authority's evaluator through the deployment's trusted view, never from presence, a
+payload or its own records; if that read fails, it refuses with `unavailable` and lists nothing.
+The broker or the endpoint may still refuse a listed command. On a space without a permission
+system the registry lists every registered
 endpoint with every declared command and empty `forms`, and `source` is `no-permission-system`.
 
 **Refusals.** A failed read of the caller's ceiling refuses with `permission-denied` when the
@@ -7183,6 +7331,255 @@ never builds a listing from `describe`, presence or another endpoint.
 `describe` of one reads the surface afresh. It may describe the registry on one connection and ask
 over another connection of the same caller triple, such as a manager-call connection whose view
 holds no registry `describe`; the answer is that connection's view.
+
+**`resolve`** (capability `registry.resolve`) answers the `endpoints` question for one name in a
+space where `see` is activated (§15.7). The request is `{ endpoint }` and the answer is
+`{ rows, source }`, with at most one row and no paging; `source` is `recorded-ceiling-and-see`. The
+registry host alone answers it. Its inputs are the connection's recorded ceiling, the evaluator,
+the name binding, the caller's current rows and the instances' issuance state, read through the
+space authority's trusted view, and the stored service records (`svc.<endpoint>.<instanceId>`) and
+verified cluster documents. A row for a caller that may see the endpoint is an `endpoints` row with
+the endpoint's `owner` added and each instance's `protocol` and cluster digests added, and it may
+carry `unprojected`. A row for a caller that may not see the endpoint has the closed shape below:
+its instances carry no cluster digest, it carries no `unprojected`, and its `commands` entries are
+`{ name, declarations }` in place of `{ name, class, forms, instances? }`, with at least one entry.
+
+**`resolve` checks.** The registry host reads the ceiling recorded for the connection's generation
+with the disclosure read above, and refuses as the ceiling refusal above refuses when that read
+fails. It then checks that the trusted view is readable and current: the view itself, the holder of
+the space's policy (§15.7), and the name-binding store as a whole, by a check that does not depend
+on the name asked. If one of them is not, the answer is `unavailable` for every name, reserved names
+included, before any name is looked up. For a reserved endpoint (§15.7) it then skips the name
+lookup and the `see` decision, and answers from the reserved projection of the recorded ceiling
+alone. For any other name it looks up the name's `[name, owner]` binding (§13.1) through the
+trusted view. If the lookup of that one name's binding fails or is stale, for example because its
+stored value no longer decodes, the answer is the fixed refusal, the answer an unbound name gets.
+That holds for a caller that may see the endpoint too: a `see` grant is decided for
+`[name, owner]`, and the owner is what the failed lookup would have named, so no caller's allowance
+on the name is known before the binding is read. A caller whose `see` is denied by a forbid that
+does not depend on the owner gets the same refusal.
+
+**Read order.** While the caller may not see a bound endpoint, or the `see` decision for it cannot
+be read, `resolve` takes three steps in order, and no step reads anything before the step ahead of
+it has passed:
+
+1. Ceiling. `resolve` tests the recorded ceiling alone, which it has already read. If it permits no
+   service request subject for the caller (below) on the endpoint naming a command other than
+   `describe`, a wildcard at the command position counting as any such command, the answer is the
+   fixed refusal. Nothing else is computed or read: no current rows, `svc` record, instance status
+   or cluster document.
+2. Current rows. `resolve` reads the current rows (below) and tests whether one such subject is
+   permitted by both sets. If none is, or the read fails, the answer is the fixed refusal.
+3. First callable name. `resolve` establishes at least one callable name (below). A name that an
+   allow pattern of either set for the endpoint names literally at the command position is callable
+   on the rows alone, when one such subject naming it is permitted by both sets, and needs no read.
+   Otherwise, a name that neither set names literally, reached only through `*` or `>` at the
+   command position in both sets, needs the service records of the registered instances and their
+   verified cluster documents. Those are step-3 reads for every name the rows alone do not decide,
+   whatever other name is already callable. If those reads establish no callable name, or any of
+   them fails, the answer is the fixed refusal, whether or not another of them already established
+   a name.
+
+Only after step 3 does `resolve` read the endpoint's instance status and, where step 3 read no
+records, its `svc` records and cluster documents; a failure of one of those reads gives
+`unavailable`. If the `see` decision could not be read, the answer after step 3 is `unavailable`. A
+caller that may see the endpoint takes none of these steps, and a failed read after its name lookup
+gives it `unavailable`.
+
+**Fault points.** A caller that may not see the endpoint, or whose `see` decision cannot be read,
+gets an answer other than a row or the fixed refusal only in these cases: a failed disclosure read
+of the recorded ceiling (`permission-denied` when the generation is not live, `unavailable`
+otherwise), an unreadable or stale view, policy holder or binding store, a registry replica that
+has not taken the activation fence (§15.7), and the absence of every registry host (the
+no-responders status), each decided before any name is looked up and so answering every name
+alike; and, after step 3, a failed instance-status read, a failed read of records step 3 did not
+need, an unreadable `see` decision answered after step 3, and a row too large for one broker
+message (`resource-exhausted`), each of which reaches only a caller that steps 1 to 3 have shown
+may call a named command of the endpoint now. A failed lookup of one name's binding, a failed
+current-rows read and a failed step-3 read give the fixed refusal. So a caller without `see` gets an
+answer other than the fixed refusal about a bound endpoint only from a fault that answers every name
+alike or once it is entitled to a row naming the endpoint, and no fault tells it more than an
+unbound name or its own rights would.
+
+**Both sets.** `resolve` decides call rights against two sets of request rows: the recorded
+ceiling, and the **current rows**, the publish allow and deny patterns on the endpoint that the
+issuer would mint for the caller's connection now under its generation, so on `ep.v1` both carry
+the connection's `<generation>` (§13.2). The current rows include a row minted by a `handle`
+redemption or by an owning profile while the redemption or grant that minted it is current. They
+already carry every `call` forbid: while one on any instance of the endpoint, registered or not,
+names a command, they hold no class row and no journal row for it, and no `inst` row for it on the
+forbidden instance, whatever grant would otherwise mint one (§15.1).
+
+**Instance status.** Every row for a non-reserved endpoint lists every registered instance, with
+`see` allowed or denied. Each instance carries a `state` resolved from authority the space already
+keeps, so that no row shows `ready` for an instance whose registration or serving authority rules
+1 to 4 show closed or not yet open. The first rule that holds decides it:
+
+1. `retired`: the instance's issuance gate `epgate.<endpoint>.<instanceId>` (§13.1) reads
+   `retired`, or, on a gate other than a standalone service gate, reads `frozen` under a
+   `retirement` operation, a freeze that never reopens. A retired lifecycle never mints again. A
+   standalone service's revocation freezes an open gate under a `retirement` operation as soon as
+   deny-new lands and leaves it there, so rule 2 decides that gate.
+2. `revoked`: a standalone service gate (`authorityFamily: "service"`) whose
+   `serviceAuthority.state` is `revoked`, once the revocation's eviction is confirmed: the
+   operation bound in the assignment's `cancel` (`svcop.<cancel.operationId>`) has recorded
+   `cancelled-nonterminal`, or `ceil(T) + 71` s have passed since deny-new landed at the gate's
+   broker timestamp `T` (§13.1). A later `revoke` request that adopts that binding records its
+   progress on its own operation, which this rule does not read, so that instance shows `revoked`
+   from `ceil(T) + 71` s. Before the eviction is confirmed an open serving connection can still
+   answer, and the instance shows the `state` the rules below give it.
+3. `expired`: a standalone service gate once 11 s have passed since its `rootExpiresAt`, or since
+   its non-null `approvalExpiresAt`: the two-sided 5 s clock tolerance and 1 s of whole-second
+   rounding that rule 2 also allows. By then every serving credential has expired and the broker
+   has closed its connections (§13.1).
+4. `registering`: the gate is `frozen` under a `registration` operation. At
+   `registrationRevision` 0 the first registration may have published its spec, and no serve
+   credential is minted before its reopen; a later registration revokes and evicts the old family
+   before it publishes (§13.1, §13.7). Rules 2 and 3 come first because a standalone service
+   revoked while so frozen never resumes its registration.
+5. `null`: the status row is absent, or its `observedSpecRevision` is below the spec row's store
+   revision, so it was written for an earlier registration and says nothing about this one. Each
+   epoch advance is a registration, so a status from an earlier epoch falls here. `escalated` is
+   irreversible (§13.6) and is shown whatever its revision, when rules 1 to 4 do not hold.
+6. Otherwise the status row's `state` token as recorded for the current registration, such as
+   `ready`, `exited` or `escalated`.
+
+`ready` is the instance's last report for its current registration, subject to rules 1 to 5, and
+does not prove that a serving credential is live: a process can die under an open gate, a serve
+credential can lapse unrenewed, and from a standalone service's expiry until rule 3 holds, the
+broker may already have closed its connection. A `state` of `exited` or `escalated` does not prove
+that no process answers either: a status write can precede the exit, and the retire seam is a later
+step that can fail (§13.6). A `state` of `null` can belong to a serving instance whose first status
+write lags. The registry host reads rules 1 to 4 through the trusted view; if that read fails, the
+answer is `unavailable`, and while the caller may not see the endpoint, or its `see` decision cannot
+be read, that read happens only after step 3 of the read order. A reserved row keeps `state` as
+`endpoints` records it, and rules 1 to 5 do not apply to it.
+
+**The row while `see` is allowed.** The answer is one `endpoints` row carrying the endpoint's
+`owner` from the name binding. Its `instances` are every registered instance, each with every
+cluster digest of its service record, its `state` as resolved above, its `artifacts` as in
+`endpoints` and its `protocol` from its service record (§13.7). With every instance withdrawn,
+while the name stays bound to its owner, `instances` is empty. Its `commands` and `unprojected` are
+decided as follows, and each `commands` entry's `instances` is projected as `endpoints` projects it,
+over the instances its kept combinations reach.
+
+A surviving form is one `endpoints` combination: rail (`ep`, `ep.v1` or `epj`), route where the
+rail has one (`one`, `all` or `inst`), mode, command, and at each parameter position a literal or
+any value. The literals at each position are drawn from the allow and deny patterns of both sets,
+plus the declaring instances' ids, so every combination is uniform under both sets. A combination
+survives only when its representative subject is permitted by both, each decided with the native
+subject rules, allow and then deny. For a form past the 4096-combination limit, counted over the
+literals of both sets, it survives only when some subject of the form is permitted by both: a pair
+of allow patterns, one from each set, that can match one subject the form allows, checked against
+both sets' denies. Rails, routes and modes never stand in for each other.
+
+A combination reaches an instance only when that instance's verified declaration of the command
+admits the combination's class, targeting and mode; the command name alone reaches nothing. A
+combination's class comes from its rail: an `ep` or `ep.v1` combination, on any route, has class
+`ephemeral` and is admitted only by an `ephemeral` declaration, and an `epj` combination has class
+`journal` and is admitted only by a `journal` declaration, because a journal command's instance
+holds no `ep` or `ep.v1` subscribe row for it (§13.9). A surviving class combination reaches every
+registered instance whose declaration admits it. A surviving journal combination reaches every
+registered instance whose verified journal declaration of the command admits that form, and no
+other instance. An `inst` combination reaches its one instance only if that instance's declaration
+admits it; a `missing` or `invalid` instance declares none, so nothing reaches it.
+
+A combination is kept in `commands` (its form's `literals` and `covered` included) or `unprojected`
+only if it survives and reaches at least one registered instance. A form's returned `literals` and
+`covered` are chosen so that decoding `covered` against `literals` gives the kept combinations and
+no other: a literal stays in `literals` when a kept combination names it or when a kept any-value
+class must exclude it, and is dropped otherwise. So `commands` and `unprojected` name only commands
+with a kept combination or a form past the limit that reaches a registered instance, though
+`instances` lists every registered instance. A form past the limit is not encoded in `commands`. It
+reaches a registered instance only when that instance's verified declaration of the command admits
+the form's class, targeting and mode, and one request subject of that form is permitted by both
+sets; on the `inst` route that subject must also name the instance, and on the class routes and the
+journal rail any shared subject of the form serves. A subject permitted only against another
+declaration of the same name reaches nothing. The limit is checked per form, never per declaration:
+each form of a declaration is counted on its own. A form past the limit that reaches no registered
+instance has no effect: it does not put the name in `unprojected` and does not suppress the kept
+combinations of an under-limit form of that name, including another form of the same declaration.
+Only when a form past the limit reaches a registered instance is the name `unprojected`, and
+`commands` then holds no entry for that name.
+
+**The row while `see` is denied.** `resolve` answers from the caller's call rights by command name.
+A command name is callable when at least one service request subject for the caller that names the
+command on the endpoint is permitted by both the recorded ceiling and the current rows, each decided
+with the native subject rules, allow and then deny. A **service request subject** for the caller is
+one on `ep` or `ep.v1` with route `one`, `all` or `inst`, or one on `epj`, whose caller tokens are
+the caller's own authenticated owner, actor and lifecycle UID, and on `ep.v1` the connection's
+generation (§13.2). A principal-route subject (`ep.prin`, §13.21) is not one, and neither is a
+subject of any other plane. A subject that only the ceiling permits and another that only the
+current rows permit do not make a name callable. The answer never says which subject was found. A
+name is callable on these rows alone, whether or not a declaration admits that subject's rail, route
+or mode; reach decides only the `commands` of a caller that may see the endpoint. A name that an
+allow pattern of either set for the endpoint names literally at the command position is decided on
+the rows alone. A name that neither set names literally, reached only through a wildcard (`*` or
+`>`) at the command position in both sets, counts only when a verified declaration of a registered
+instance names it. The reserved `describe` command is never a callable name. A command declaration
+that carries `authorities` is a principal-route declaration, never served on a service route
+(§13.7, §13.21); `resolve` ignores it with `see` allowed or denied, so it names no command for a
+wildcard, adds nothing to `declarations` and reaches no combination. If no name is callable, the
+answer is the fixed refusal. Otherwise it is one row `{ endpoint, owner, instances, commands }`:
+
+- `endpoint`, the name asked, and `owner`, the endpoint's owner from the name binding;
+- `instances`, every registered instance, each with only its status fields: its
+  `instanceId`, its `state` as resolved above, its `artifacts` as in `endpoints`, and its
+  `protocol` from its service record, in `instanceId` order. Listing every registered instance
+  to a caller that may not see the endpoint is a default pending the owner's answer. A bound name
+  with a callable command and no registered instance is still this row, with `instances` empty,
+  and not the fixed refusal;
+- `commands`, one entry `{ name, declarations }` for each callable name, in code-point order.
+  `declarations` holds each distinct declaration of that name in the verified cluster documents of
+  the registered instances, whatever their `state`. So an endpoint at rest, such as a passivated
+  virtual endpoint, still gives a journal caller the two digests it must pin (§13.3, §13.6). Each
+  declaration is the parsed §13.7 command declaration, closed to `name`, `class`, `targeted`,
+  `modes` (present when targeted), `capability`, `inputDigest` and `outputDigest` (the closure
+  digests of its schemas, which the caller pins as `op.inputDigest` and `op.outputDigest`), and
+  `traits`, `action`, `admissionCeiling` and `readinessDeadlineMs` where declared. It carries
+  `effect` only when every registered instance that declares that command with the same closed
+  fields other than `effect` serves under `protocol.v` 2; a declaration that any of them serves
+  under `protocol.v` 1 is closed without `effect` (§13.7). No other key of the cluster artifact is
+  copied. Distinct declarations are compared, and ordered, by the RFC 8785 canonical JSON of the
+  closed declaration. A name that no such declaration names has empty `declarations`. A `missing`
+  or `invalid` instance contributes no declaration.
+
+That row MUST NOT carry a cluster digest, a cluster document, a form, an instance mapping of a
+command or declaration, `unprojected`, or the name, declaration or count of any command that is not
+callable. A row that does not fit in one broker message, the broker's `max_payload`, refuses with
+`resource-exhausted`, as `endpoints` refuses one, and no partial row is sent.
+
+**Every `resolve` answer.** The answer carries no epoch: a caller that binds an instance takes the
+epoch from that instance's own `describe` reply (§13.2). `rows` is never empty: every case with no
+row is a refusal, either the fixed refusal or one of the answers the fault points name. For a
+reserved endpoint, the instances are only those the reserved projection covers for the caller, and
+a reserved endpoint with none covered gets the fixed refusal. A reserved row carries no `owner`,
+since a reserved endpoint has no name binding and its instances may have different owners; each
+covered instance carries its `state`, `artifacts`, `protocol` and cluster digests, and its
+`commands` are the forms the recorded ceiling covers on its covered instances. In every other case,
+a name no endpoint owns included, the answer is the **fixed refusal**: code `permission-denied`,
+the fixed message "not visible", and no other content. A client checks `protocol` against the
+versions it implements before invoking, as §13.7 requires of a descriptor. Every `resolve` reply is
+a reply of the registry host (§13.2), so its subject names a registry instance whatever the name
+asked, and a hidden endpoint and an unregistered name get the same body from the same kind of
+responder. While no registry host serves the space, every name gets the same no-responders status
+(§13.3). The public declaration does not change a `resolve` answer: commands are always those the
+caller may call, except on a reserved row, and a caller that may see the endpoint reads every
+command name from the cluster documents at the digests it is given (§13.7).
+
+**Registry revision 2.** The `ai.cotal.registry` output schema closes `source`, so adding
+`recorded-ceiling-and-see` changes the cluster's closure digest, and a client at the old revision
+refuses the new `describe` with `contract-mismatch`. The value therefore ships as revision 2 of the
+registry cluster, which also adds `resolve`, under §11's caller-first cutover: clients that accept
+both revisions are deployed first, and a registry serves `recorded-ceiling-and-see` only in a space
+whose callers the cutover has reached. Until then the registry registers and describes revision 1
+there, and `see` is not activated in that space (§15.7).
+
+**A closed registry.** In a space without policy, a discovery Off closes the registry (§15.7): no
+registry instance serves the space's `endpoints`, so a caller's request gets the broker's
+no-responders status. A direct `describe` of other endpoints is unchanged there. Until `see` is
+activated in a policy-enabled space, the registry keeps the `recorded-ceiling` projection while the
+committed discovery setting is on, and stays closed while it is off (§15.7).
 
 ### 13.21 Principal route
 
@@ -9680,6 +10077,7 @@ Each action names the kinds it may target:
 | `read` | `channel` | Reading the channel's live and retained content |
 | `post` | `channel` | Posting to the channel |
 | `{ call: commands, endpoint: [name, owner], instanceId }` | `endpoint` | Calling each listed command on one instance of one endpoint |
+| `see` | `endpoint` | Listing the endpoint to the caller and the full answer to the caller's `resolve` of it (§13.20, §15.7). A caller without `see` that may call a command gets the narrower `resolve` row. It grants no command. |
 | `tags` | any kind this revision accepts | Adding and removing tag assignments on the target (§15.2) |
 | `access` | Any kind that acts | Writing and removing rules whose `who` governs the target (§15.2) |
 | `manage` | `agent` | Writing cuts on the target. Removing a cut follows §15.2. |
@@ -9701,6 +10099,13 @@ action MUST define its target kind and access paths before a reader or writer ac
 MUST NOT change an object's identity, confer ownership, or bypass the action's existing admission
 checks. This revision defines rules written from the subject's side, by delegation. A separate
 specification defines rules written from the object's side, using the same tag trust rule (§15.3).
+
+For `see`, `which` selects endpoints by exact `[name, owner]`, by tags, or as `{ kind: "endpoint" }`,
+every endpoint of the space. One decision is made per endpoint, not per instance or command. A
+writer MUST refuse a `may` rule whose action is `see` unless a space owner acting as a person writes
+it, MUST refuse a `see` rule that names a reserved endpoint (§15.7), and MUST refuse every `see`
+rule and forbid write in a space where `see` is not activated (§15.7). A `see` forbid follows the
+general forbid rules of §15.2: any caller allowed to write a forbid on the subject may write it.
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
@@ -9743,7 +10148,7 @@ and a later kind adds its row here:
 | `person` | That person |
 | `endpoint` | Its proved owner (§13.1, §13.15) |
 
-A caller can **see** an agent or endpoint that §6 discovery lists to it or that §13.2 `describe`
+A caller can **see** an agent or endpoint that §6 discovery lists to it or that §13.7 `describe`
 answers for it, a channel that exists and that ordinary discovery shows it, and every member of the
 space. The object's controller and every space owner can also see an agent whose identity record
 is active and an endpoint whose name is bound (§13.1), even while it is offline or asleep. A
@@ -9753,6 +10158,14 @@ its absence does not make a channel absent. A caller holding `tags` may also tag
 name that has no channel. An object's controller and every space owner can remove the retained
 assignments on a retired object, an agent whose identity record is revoked or a member whose
 membership ended, under the checks below.
+
+Where `see` is evaluated (§15.7), the registry lists and resolves an endpoint as the `see` and
+`call` decisions of §15.3 allow (§13.20). There, a caller can see an endpoint for this section's
+purposes, tag visibility and tag writes, if and only if its §15.3 `see` decision for the endpoint
+is allowed. A controller or space owner under a `see` forbid on the endpoint therefore neither
+reads nor writes its tags. A caller that can call a command on an instance, and so is answered that
+instance's pinned `describe`, does not thereby see the endpoint for tags. Removing a retained
+assignment from a retired endpoint keeps the rule above.
 
 `tags` permits adding and removing assignments on objects the caller can see, subject to the tag
 edit check below. Only the owner identified by `writerOwner`, the object's controller, or a
@@ -10010,6 +10423,21 @@ justified grants until there are no more.
 Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
 access it supported.
 
+`see` (§15.7) has these independent sources, each a grant and not only an author cap:
+
+- every active space owner, acting as a person, holds `see` over every endpoint of the space, and
+  so does every live agent whose identity record's owner is an active space owner;
+- an endpoint's proved owner (§13.1, §13.15), while active, holds `see` over its own endpoints, and
+  so does every live agent whose identity record's owner is that proved owner;
+- while the space's discovery setting (§15.7) is on, every person and every agent of the space
+  holds `see` over every endpoint of the space.
+
+An agent launched by another agent holds a source only within its spawner's effective `see`
+(§13.15). For the author cap of a `see` rule, the author's space ownership counts as holding `see`
+over every endpoint of the space. An agent acts for its person, so the person MUST also hold `see`:
+while the setting is off, an agent sees an endpoint only when the agent and its person each hold
+`see` from a rule, a space ownership or an endpoint ownership. A forbid always wins.
+
 A future object-side grant written by the object's controller is an admission. Its author and
 each contributing recorded tag writer MUST hold `access` reaching that object, not the admitted
 action. Tagging someone into an admission requires the same authority as admitting them directly.
@@ -10048,8 +10476,9 @@ It MUST cover all serving replicas and credential and operation paths, including
 trusted readers. An incomplete census MUST NOT enable writes. An enable request, for either step,
 that finds incompatible processes or cannot complete the census MUST be refused as an
 `EndpointReply` with `ok: false`, `error.outcome` set to `not-executed`, and an `error.details`
-entry `{ kind: "ai.cotal.access.enable-refused", step, incompatible }`, where `step` is `1` or `2`
-and `incompatible` is the count of incompatible processes found, or `null` when the census was
+entry `{ kind: "ai.cotal.access.enable-refused", step, incompatible }`, where `step` is `1` or `2`,
+or `3` for the `see` activation of §15.7, and `incompatible` is the count of incompatible processes
+found, or `null` when the census was
 incomplete. A step 1 refusal for an unexpired JWT with no connection records, a managed row with no
 recorded `startChain`, or an unset deployment setting takes the same shape
 with `incompatible: null`, and its `error.message` says which cause applies.
@@ -10198,6 +10627,13 @@ the callout path, or the `cred.` row and head CAS of §10 on a reissue). The sig
 requirements of §13.9 still apply. The issuer MUST NOT truncate a list, drop a deny, or issue a
 broader credential. Equivalent compression is permitted only if it preserves all access bounds.
 Recording an issuance does not prove that the broker received or accepted the response.
+
+`see` (§15.7) compiles to no credential row. The row groups, order and budget of this section are
+unchanged except for the one fixed swap of §13.7 at `see` activation, which replaces one row with a
+fixed set of six, or five with no `resolve` row on the user-mode deployer view. No `see` rule or
+forbid write, setting change, or endpoint registration or service activation that no stored `call`
+rule or caller grant names rewrites, grows or refuses any credential. `see` is a decision of the
+trusted readers and handlers only, and a `see` forbid is never a broker deny.
 
 ### 15.5 Policy changes and credential replacement
 
@@ -10369,6 +10805,472 @@ the policy record exists and for at least the deployment's audit retention perio
 removal. That period is a positive number of days. Its default is not specified. Until a retention
 period is configured, the authority MUST NOT automatically expire audit entries.
 
+### 15.7 Endpoint visibility
+
+An endpoint has a second control beside `call`. `see` (§15.1) decides whether the endpoint appears in
+a caller's registry listing (§13.20) and whether the registry's `resolve` answers that caller about
+it in full; a caller that may call a command but may not see the endpoint gets the narrower
+`resolve` row of §13.20. `call` decides each command. Seeing never grants call. In a policy-enabled
+space both are decided by the one evaluator of §15.3, and the space's discovery setting is one
+source of `see` there. In a space without policy, the same setting is the space's discovery switch,
+and `call` is the existing grants.
+
+**The discovery setting.** Each space has one discovery setting. Its state is the space's recorded
+discovery decision, written only by a space owner acting as a person through the deployment's
+audited owner control. A space's discovery setting is on unless its decision record says off. A
+space with no decision record, new or existing, policy-enabled or not, has the setting on. Only a
+space owner's explicit Off (Stop) records off, and only a space owner's explicit On lifts it. A
+recorded Off survives a restart, a credential reissue, an upgrade and an owner transfer. Nothing
+writes a decision on an owner's behalf: no upgrade, migration, restart or provisioning step records
+On or Off.
+
+The decision record is every durable owner receipt for the space's current birth, changed or
+unchanged, at any revision. The state is the latest of those receipts in revision order: off if it
+is a Stop, on if it is an On. A Stop receipt counts even when it changed nothing, carries revision
+zero, and has no effective change id and no audit change, as an explicit Stop made while no
+registry was configured can. Such a receipt never outranks a later receipt: a historical unchanged
+Stop does not override a later changed On. "No decision record" means the authority read the record
+store and found no receipt for the space's current birth. A receipt of an earlier birth of the same
+space name does not count. Whether a manifest, a registry host or a serving lane exists has no part
+in the state. If the record cannot be read, the setting is unknown, and every listing and
+`resolve` answer that depends on it fails closed as §15.3 requires.
+
+A Stop from an active owner with a current tenure is always accepted and always durable, including
+when nothing is serving and the effective change id is null at the time. A Stop is not fenced by an
+expected revision: a Stop whose expected revision is older than a later On still records off,
+because an Off can only narrow. It is still refused for a caller that is no longer an owner, and it
+still conflicts for a stale birth or tenure or for a request id reused with a different input. A
+first Stop on a space with no decision record changes the setting from on to off: it is a changed
+receipt with an audit entry, and in a policy-enabled space it is a narrowing (below). A Stop while
+the latest receipt is already off, with a new request id, at the same revision, or after a restart
+while an earlier Off is still pending, returns an unchanged receipt: it writes no second audit
+entry, dispatches nothing, and leaves the effective change id and any pending state and its reason
+as they were. A read of the decision then shows the same effective change id and the same pending
+reason. A receipt alone states no observed enforcement; only a read does.
+
+**Replay and fencing.** A caller that is no longer an active owner of the space is refused before
+any replay lookup. A write with the same actor and tenure, the same request id and the same input
+as an earlier one returns that earlier receipt and dispatches nothing, even when a later decision
+has changed the setting since; the current state is unchanged. A write from a returning owner
+presenting a stale tenure, or an On with a new request id and a stale expected revision, conflicts.
+Birth, tenure and revision are compared each on its own: none is derived from another, and no
+single comparison value combines them. A write whose revision is current but whose birth or tenure
+is stale conflicts. Neither a refusal nor a conflict records anything. A write whose outcome the
+caller did not learn is reconciled by a read keyed by the birth and the write's request id, never
+by sending it again. That read answers `absent` (no receipt for the id, and no admission of it
+still in progress), `committed` (with that write's receipt) or `uncertain` (admitted and not yet
+settled), together with the current state and any pending enforcement. The latest state alone does
+not answer whether a given write committed.
+
+**Decision receipts.** The space authority keeps each owner decision as an immutable, append-only
+receipt. A receipt written by this revision has the closed JSON shape `{ v: 1, birth, revision,
+state, changed, effectiveChangeId, actor, tenure, requestId, inputDigest, at }`. `birth` identifies
+the space's current creation, so a
+space recreated under the same name starts with no receipts. `revision` is the decision's business
+revision: a non-negative safe integer that is nondecreasing within the birth and increases only on
+a changed receipt. Every receipt at one revision, changed or unchanged, agrees on `state` and
+`effectiveChangeId`. `state` is `on` or `off`. `changed` is true on the one receipt that moved the
+revision. `effectiveChangeId` is the request id of the changed receipt that set the current state,
+or `null` at revision zero, where no changed receipt exists yet: the default On of a new birth and
+a legacy Off at revision zero. An On accepted at revision zero with the setting already on writes
+an unchanged receipt with `revision: 0`, `changed: false` and `effectiveChangeId: null`. `actor`
+uses the verified writer entity shape of §15.1, and `tenure` identifies the actor's ownership
+tenure. A `requestId` is unique within the birth: the same id with the same `inputDigest` from the
+same actor and tenure is an exact replay, and the same id with a different input, or from a
+different actor or tenure, conflicts and records nothing. `at` is the commit time in Unix
+milliseconds. A receipt is keyed within the space by its birth and its number in the operation
+sequence (below), and is kept in the same store as the records of §15.1. Only the space authority
+writes receipts, and no agent, endpoint, observer, admin or host profile holds a grant on them.
+
+Receipts exist only in a space with user-mode person identities (§2), because their actor is a
+person. In an open dev space or one whose principals use a static credential, the setting is
+deployment configuration: it is on unless the deployment configures it off, and it has no
+receipts, replay or audit.
+
+A deployment that already keeps owner decisions in an immutable ledger has those rows read in place
+as receipts. A field the legacy row lacks (`inputDigest`, `effectiveChangeId`, or `birth` where the
+ledger is not scoped to one space creation) is absent, never synthesized: no actor, digest, commit
+time or second decision is fabricated on upgrade, and no upgrade step writes a receipt. Exact replay
+of an old request id matches on the fields the legacy row has. A legacy row counts for the space's
+current birth only with positive provenance that its ledger, or its partition of a ledger, and its
+commit order belong to that birth. A row whose birth cannot be proved, for example a per-name ledger
+that outlived a recreation of the space, makes the setting unknown; it is never read as current and
+never as absent, and no receipt is synthesized from it. The authority recognizes legacy receipts
+before it reads "no decision record": a legacy source that is unreadable, or not yet consumed by the
+release, makes the setting unknown, never absent, including in a space with no policy store.
+
+The changed receipts are the audit trail of the setting; no second audit record is written. §15.6's
+access rule applies to reading them: only a current space owner acting as an authenticated person
+may read them, and no writer may amend or delete one. Receipts are not §15 policy records. They do
+not block disabling policy, and a recorded Off is not a stored rule. This section defines no write
+interface for the decision, as §15 defines none for tags and rules. A deployment's owner control
+MUST meet the rules of this section: owner-only writes acting as a person, tenant isolation, Stop
+always accepted, pending states until enforcement, exact replay, birth, revision and tenure
+fencing, refusal before replay for a caller who is no longer an owner, and reconciliation of an
+unknown outcome by a read.
+
+**What the setting does.**
+
+- In a policy-enabled space, while the setting is on, every person and every agent of the space
+  holds `see` over every endpoint of the space (§15.3). It is a source of `see` only. It grants no
+  command, writes no rule, and changes no existing rule. A `see` forbid still wins over it, and a
+  `call` forbid or a missing `call` grant still refuses every command.
+- In a policy-enabled space, while the setting is off, `see` comes only from explicit `may see`
+  rules, space ownership and endpoint ownership (§15.3). The registry keeps serving and answers each
+  caller as this section decides. Off there is not a registry close: closing the registry would also
+  hide endpoints from callers who hold `see` from a rule or an ownership.
+- In a space without policy, the setting is the discovery switch, on by default. Off there closes
+  the registry (§13.20).
+
+Policy enablement is not refused because the setting is on, and an On is not refused in a
+policy-enabled space; each is checked at admission and again when it applies. A space may enable
+policy with the setting on or off, and an On in a policy-enabled space opens no listing beyond what
+§15 allows. Neither bypasses policy state: the policy state comes from the pinned holder of the
+space's policy, and if it cannot be read every `see` decision is unknown and fails closed whatever
+the setting says. A concurrent On and a policy change are serialized.
+
+**One fence.** The business revision of the decision is not the fence. Decision writes (On, Stop),
+policy enablement, policy disablement, `see` activation and the registry host's acknowledgements are
+ordered by a separate durable operation sequence per space, in which every operation, changed or
+not, takes its own number. Each operation records its operation number and the decision and policy
+revisions it was admitted against, and re-checks both revisions when it completes. An operation
+whose revisions moved completes against the newer state or reports superseded; it never applies an
+older state over a newer one. An acknowledgement names the operation number it acknowledges and
+completes only that operation: a late acknowledgement never completes a later operation, even when
+the effective state has returned to the same value, and a close acknowledged for a superseded
+disablement does not close a registry a later On reopened. When the outcome is uncertain, after a
+restart, a lost acknowledgement or an unreadable decision, the registry keeps the last mode known to
+be safe (filtered, closed, or no answer) until a positive read shows the new state.
+
+Enabling policy, and disabling it while the setting is off, publish no unfiltered answer after the
+change commits. A completed disablement while the setting is on gives the non-policy listing on
+purpose:
+
+- Enabling policy, with the setting on or off and with or without a concurrent On: before the
+  enablement commits, the registry may answer as the space did without policy. From the commit
+  until `see` is activated, the registry answers by the committed setting at the moment it answers:
+  filtered by the call ceiling (`recorded-ceiling`) while the committed setting is on, and closed
+  while it is off, including between an enablement commit and a concurrent On that has not
+  committed. After activation every answer is filtered by the evaluator. At every point the
+  alternative is a refusal (`unavailable`), never an unfiltered answer.
+- Disabling policy is refused while any §15 policy record (a tag assignment, a rule, a forbid or the
+  forbid-write enable marker; not a decision receipt) is stored, as §15.3 refuses downgrade and
+  restore while forbids are stored. Stored rules are never dropped or suspended by a mode change.
+  With no policy record stored and the setting off: from the commit until a positive read confirms
+  the non-policy close, a caller gets either an answer filtered by the evaluator, a closed registry,
+  or no answer. If the host closed but its acknowledgement was lost, it does not answer again; the
+  change stays pending until a read confirms the close.
+- Disabling policy is admitted only against a readable decision: with the decision unknown it is
+  refused and records nothing. After a restart, an outstanding disablement resumes from its
+  recorded operation and re-checks the then-current decision and policy revisions.
+- Disabling policy with no policy record stored and the setting on gives the non-policy On. That is
+  the state the space's decision record already selects; no new decision is written.
+
+**Upgrade.** An existing space with no decision record for its current birth has the setting on from
+the first release that evaluates `see`. In a policy-enabled space that widens what the registry
+lists: every member then sees every endpoint, with only its callable commands, where before it saw
+only endpoints it may call. A space whose latest receipt is a Stop stays off, including a legacy
+unchanged Stop at revision zero.
+
+**Activation.** Policy enablement and `see` activation are separate states. `see` is evaluated in a
+space only after its activation commits. Activation is a step of its own, after both enablement
+steps of §15.3, after the registry cutover (§13.20) has reached the space, and while every registry
+host of the space runs `ai.cotal.registry` revision 2 with `resolve` ready to open. Readiness is not
+serving: no registry host subscribes to `resolve` before step 5, so before then every `resolve`
+publish a credential permits gets the broker's no-responders status for every name, a credential
+with no `resolve` form is refused at the broker, and a host restarting before step 5 stays
+unsubscribed. A credential released with the swap during steps 2 to 4 therefore cannot resolve a
+non-reserved endpoint until step 5, while its pinned `describe` forms and the reserved class
+`describe` rows work as before. While that lasts, activation reads pending and names the step it
+waits on, and at step 3 each connection whose eviction is not yet verified. Its census is §15.3's,
+extended to support for `see` and `resolve` and covering every issuer, reader, mediator and
+registry host. Governed clients are reached by the caller-first cutover, because v0 carries no
+caller version on the wire (§11). Its refusal takes §15.3's enable-refused shape with `step: 3`.
+
+Before activation, `see` rule and forbid writes are refused with the §15.2 refusal shape and store
+nothing, and `describe` and issuance are unchanged. With the setting on, the registry serves the
+`recorded-ceiling` projection; with the setting off, including an Off carried over from a space
+without policy, the registry stays closed as a non-policy Off closes it, and a read reports "off,
+closed until activation". There is no evaluator before activation, so a pre-activation Off is
+enforced by the close and is not a pending narrowing.
+
+Activation is one operation with its own number in the operation sequence, and it runs in this
+order, resuming at the step it reached after a restart:
+
+1. Fence and preflight, as one admission. The issuer first holds issuance and renewal: it releases
+   no credential in either form while the step runs. Then, for every governed credential of the
+   space, it computes the credential the swap of §13.7 would produce and checks it against that mint
+   path's byte bound (§15.4) with every required row kept, and with no compiled row of a `read` rule
+   or an exact launch grant displaced. If any credential would not fit, or the census is incomplete,
+   activation is refused with `step: 3`, naming the principals over the bound, and stores nothing;
+   the hold is lifted, the space stays in its old mode, and a retry after the credential fits
+   activates. Every change that can alter a credential's rows waits on the hold: a tag, rule, direct
+   grant or membership change, a parent change, a change of the space's plugin route (§15.4), a
+   service owner's `caller-grant` or `caller-revoke` (§13.1), and an endpoint registration or
+   service activation that a stored `call` rule or a stored caller grant names, since a stored
+   caller grant mints no row until its instance is registered and activated. The check reads one
+   revision of all of those inputs, and the fence is installed only if that revision is still
+   current when it is installed; otherwise step 1 runs again before anyone is cut. So no change
+   admitted after the hold lands between the check and the fence, and a change admitted before the
+   hold that commits after the check makes step 1 run again.
+2. Issuance fence. The hold becomes the fence: issuance and renewal of the old form stop, including
+   releases already in flight, and from here every credential the issuer releases carries the swap.
+   Every later change of those kinds is checked for fit against the swapped baseline (§15.4).
+3. Cut. Every governed credential issued before the fence is reissued with the swap or revoked, its
+   `cred.` rows read revoked, and eviction of its live connections is verified (§15.5). Until this
+   step completes, activation reads pending, the registry keeps its pre-activation mode, and `see`
+   writes are refused.
+4. Registry fence. The registry's `recorded-ceiling` projection, or the pre-activation close, is
+   fenced, and a registry replica that has not taken the fence refuses with `unavailable`.
+5. Open. Registry hosts subscribe to `resolve` and answer `recorded-ceiling-and-see`; only then are
+   `see` rule writes admitted.
+
+No connection that holds the old wildcard row is therefore live when the evaluator first denies,
+and no `see` forbid is ever stored while any listing could ignore it. A Stop committed before step
+5 is accepted and is a pre-activation Off: the registry closes, a read reports "off, closed until
+activation", and `describe` is unchanged on every connection, which the read does not claim to
+hide. At step 5 the evaluator serves it. No `see` narrowing reports in force while activation
+itself is pending, and before step 5 neither a carried nor a new Off is reported as an enforced
+narrowing.
+
+At activation, every caller the evaluator denies loses access it held before, though no write
+named that caller. Activation is in force when step 5 has completed, which follows the verified
+eviction of every pre-activation connection in step 3, and the presence condition (below) holds.
+Until then it reports pending, naming the step it is at, or, after step 5, the presence condition it
+waits on. Its evidence covers every issuer, reader, mediator, registry host and outstanding
+credential and connection of the space, and later starts, renewals, rollback and restore are fenced
+against that version as §15.3 fences them.
+
+**Narrowing.** A narrowing is any change after which some caller's effective `see` of some endpoint
+is denied where it was allowed before. It is defined by that before and after, not by the kind of
+write: the setting to Off, a new `see` forbid, a removed `may see` rule while the setting is off, a
+tag change that ends a tag-selected grant's match, a change that ends an endpoint owner's or space
+owner's independent source, and activation are all narrowings. Every narrowing is a narrowing under
+§15.5 and is held to the same completion conditions, whether or not it came from a write that could
+have been refused. A narrowing write ends in one of two states, reported differently:
+
+- refused: fencing fails (a stale revision or a lost tenure), or the writer may not write it
+  (§15.1); nothing is recorded, and the setting and rules are as before;
+- committed and pending: the change is recorded and audited, and it reports pending, naming what it
+  waits on, until it is in force.
+
+A mixed-version condition never refuses a narrowing, and never refuses a Stop. In a policy-enabled
+space a committed narrowing is in force only when the evaluator serves the new decision and the
+presence condition holds. The ready or closed status of a registry lane, a manifest
+acknowledgement, a digest or a stopped host never confirms it, because none of them shows the
+evaluator's revision. An Off is never reported in force before it is enforced. A read of a pending
+narrowing names each unmet condition; a narrowing in force names none.
+
+A `see` narrowing changes no credential row, so no reissue or eviction is needed for `see` itself.
+Trusted readers and operation handlers enforce its denials from commit (§15.5): from commit the
+registry answers listings and `resolve` from the new decision, including on a connection opened
+before the commit, and the records mediator refuses as the access paths below state. A caller that
+may call nothing on an endpoint holds no form that reaches its instances once eviction of its
+connections opened before the narrowing is verified.
+
+**Stop in a space without policy.** There is no evaluator. The Off is in force when the decision is
+recorded and a positive read shows the registry closed, with no serving host answering a listing and
+later host starts refused while the Off stands. "Nothing is serving" means a positive confirmation
+that no registry host is serving the space, with later starts already fenced; a missing manifest, a
+dead process or a failed observation is not that confirmation and leaves the Stop pending. With
+that confirmation, a Stop is in force at once. This closes the listing only. A direct `describe`
+and calls in a space without policy are unchanged by the setting.
+
+**Access paths.** For `see` on an endpoint the access paths are:
+
+- the registry `endpoints` answer (§13.20);
+- the registry `resolve` answer (§13.20);
+- `describe` on every request form a governed caller holds: in an activated space, for a
+  non-reserved endpoint, only the pinned (`inst`) forms its `instanceId` call entries give it, and
+  for the reserved `registry`, `auth`, `delivery`, `manager` and `artifacts` endpoints also the
+  class `describe` rows of §13.7, on `ep` and `ep.v1` (`epj` carries journal submissions only and
+  no `describe`, §13.2);
+- reads through the trusted read mediator of the endpoint's `svc` and `contracts` records (§13.9).
+  While the caller's `see` of the endpoint is allowed, the mediator answers as for any read. While
+  it is denied, the mediator refuses every read of `contracts.<endpoint>` and of `svc.<endpoint>.*`
+  without reading the records store, with the same outcome and code it gives for an absent key,
+  so a hidden endpoint reads like an unregistered one. While a non-reserved name is unbound, or its
+  binding cannot be read, or the decision is
+  `unknown`, the mediator gives every key of that endpoint the same absent-key outcome without
+  reading the records store, never `unavailable`. A caller with a callable command learns what it
+  needs from `resolve` and the pinned `describe` of §13.7, never from these records. An agent holds
+  no raw read of the records bucket (Appendix B), so this is the only record path for a governed
+  caller.
+
+The endpoint's event, fact and submission planes (`epe`, `epf`, `epj`, §13.2) are governed by
+`call`, not `see`. A caller reaches them only through request or read forms its call grants mint,
+so a caller that learns an endpoint exists this way already holds a command on it.
+
+**Presence.** A presence card has `kind: agent` or `kind: endpoint` (§6), and every agent reads the
+world-readable presence bucket, so a card of `kind: endpoint` would show the endpoint's name, owner
+and instance to callers its `see` denies. The broker checks the presence subject, never the card's
+payload (§9), so no issuance rule can stop a credential that holds a presence key from writing a
+card of either kind under that key. In a space where `see` is evaluated, a conforming endpoint
+instance MUST NOT publish a presence card of `kind: endpoint`. Credentials minted only to serve an
+endpoint instance, the endpoint's serve credential and the native service callout's credential
+(§13.1), hold no presence write row (§13.9). A card
+written under a principal's own presence key by a credential the principal chose to give it (its
+agent, its environment supervisor, a presence keeper for its own alias) is that principal's own
+announcement and is outside `see`.
+
+The **presence condition** of a narrowing holds when every credential minted to serve an instance of
+an affected endpoint that still held a presence write row has been reissued without it or revoked
+and its connections verified evicted, and the authority has read the presence bucket repeatedly over
+at least one full presence bucket TTL (6000 ms, §8), counted from the later of the narrowing's
+commit fence and the verified end of every such old publisher (a positively verified empty set
+ends at the fence),
+and found no card of `kind: endpoint` for that endpoint in any read. A card has no endpoint field,
+so "a card for that endpoint" means a card of `kind: endpoint` under the presence key of a holder
+principal recorded for one of the endpoint's instances in its `epgate` or `epcred` records. Until
+then the narrowing reports pending. The reserved endpoints are outside `see`, so a manager's
+presence card written by its supervisor credential and the plane liveness probes every agent holds
+(§6.1) are not governed by `see`. `see` governs what the space discloses about an endpoint. It does
+not stop the endpoint's own owner from announcing the endpoint through other credentials it holds,
+any more than it stops that owner from naming the endpoint in a message.
+
+**Not governed by `see`.** The raw records-bucket reads of the list-only run operator, which is an
+operator credential; the wildcard `describe` rows of the retirement requester and the operator
+instrument; the cotal-lang run mediator acting as a run's own caller, which is host-held and has no
+acting entity of §15.1, so `see` is not evaluated for it and it calls only what the run is granted;
+and the principal route (§13.21), which the registry does not list. The observer and admin profiles
+hold no records-bucket read; in user mode they are governed person connections and gain no `ep`
+row. A space owner and an endpoint's proved owner hold `see` through the independent sources of
+§15.3. Forbids still apply to them, because forbids are decided first and win. No rule protects a
+space owner from a `see` forbid, as one protects it for `tags` and `access`.
+
+**Reserved endpoints.** `registry`, `auth`, `delivery`, `manager` (§13.1, §13.20), `artifacts`
+(§13.23) and `tool-results` (§13.19.1) are outside `see`: every governed caller's `see` of them is
+allowed, no `see` rule may name them, and no `see` decision is evaluated for them, so their `local`
+or platform owner never reaches the evaluator. Every profile that carries their class `describe`
+forms keeps them: in an activated space the swap of §13.7 replaces the baseline wildcard with
+`resolve` plus one class `describe` row for each of `registry`, `auth`, `delivery`, `manager` and
+`artifacts`, and `tool-results` stays reachable only through the pinned forms its consent-redeemed
+callers hold (§13.19.1). No profile gains an `ep` row it does not already carry. The observer,
+admin, `dm-reader`, `transfer-writer` and other profiles with no `ep` rows stay without them, and
+the `manager-caller` view keeps only its one pinned `describe` row. The registry lists a reserved
+endpoint with its ceiling-covered instance projection (§13.20), where an instance counts as covered
+when the connection's recorded ceiling holds either a declared command or a `describe` request form
+for it. A class `describe` form covers every registered instance of that reserved endpoint, so an
+ordinary agent's listing carries `registry`, `auth`, `delivery`, `manager` and `artifacts` where
+they are served, with empty `commands` where it may call none; the `manager-caller` view, whose only
+`describe` row is pinned to its own instance, still learns that instance only, even when that
+instance declares no valid command. Which instances of the multi-owner `manager` a caller learns is
+unchanged by `see`.
+
+**What a caller can learn.** A caller that may neither see an endpoint nor call anything on it (no
+callable command name, as §13.20 decides it) learns nothing about it from the registry, `resolve`,
+the records mediator or `describe`: no commands, owner, instances, epochs, contracts or `public`
+flag, and not whether the name is registered, a read fault included (§13.20, read order). Once
+eviction of any connection opened before a narrowing is verified (§15.5), it holds no form that
+reaches the endpoint's instances, so no reply of theirs can name one. What remains is timing:
+`resolve` may take longer for one name than another, and this section does not equalize response
+times. A caller that may call a command of an endpoint but may not see it learns from `resolve` the
+endpoint's owner, every registered instance with its `instanceId`, `state`, `artifacts` and
+`protocol`, the names of the commands it may call and their declarations. `resolve` tells it no
+other command's name or declaration, no cluster digest and no count of commands.
+
+A caller that may see the endpoint gets every cluster digest from `resolve`, and the cluster
+document at each digest lists every command of the cluster (§13.7). A caller that may not see the
+endpoint gets no cluster digest from `resolve`, only the declarations of the commands it may call
+with their schema digests, so `resolve` names no other command to it, and `call` still refuses at
+the broker every command it may not call. A pinned `describe` is unchanged and discloses what §13.7
+states, the cluster documents of the instance the caller may call, which name the cluster's other
+commands; accepting that disclosure is a default pending the owner's answer. A caller that may
+neither see the endpoint nor call anything on it gets the fixed refusal and so no digest.
+
+The contract store is content-addressed, and a digest is its read capability (§13.7). A cluster
+document whose digest a caller learned while it could see the endpoint stays readable to that
+caller, and a narrowing cannot recall a document the caller already holds. For a caller that may
+call nothing on the endpoint after the narrowing, the narrowing stops every later disclosure,
+including the digests of contracts the endpoint publishes later, from the commit for `resolve` and
+the registry, and from verified eviction for a pinned form a revoked call entry left on a live
+connection. A caller that may still call a command but may not see the endpoint keeps receiving the
+declarations of the commands it may call from `resolve`, and cluster digests from a pinned
+`describe`. This boundary is stated, not closed: closing it would mean mediating every contract
+fetch, which this section does not require.
+
+**Mixed versions.** An endpoint instance built before `see` needs no change: a governed caller in an
+activated space reaches its `describe` only through a pinned form for an instance it may call, and
+serve credentials hold no presence write row. An endpoint registers in an activated space as it
+does in any other space.
+
+**Required behaviours.** The fixtures are a space owner O acting as a person, an ordinary member M
+and M's agent A, another member N who owns endpoint E with instances I1 and I2, and a name X that no
+endpoint owns. An instance's status fields are its `instanceId`, `state`, `artifacts` and
+`protocol` and nothing else. Unless an item says otherwise, `see` is activated, and every in-force
+or pending assertion is made by a read of the decision, never by a receipt. A conforming
+deployment MUST:
+
+1. With no decision record, read the setting on, list E to A with empty `commands` when A may call
+   nothing, and refuse every command of E at the broker.
+2. With the setting off and O's two `may see` rules naming E for M and for A, list E to A and no
+   other endpoint of N; with the rule for A alone, give A nothing.
+3. Under a `may-not see` forbid on E for A with no call, answer `resolve E` and `resolve X` with the
+   fixed refusal, byte-identical under one request id, each on a reply subject that names a registry
+   instance, and send A nothing on a subject naming E; refuse a class `describe` of E or of X at the
+   broker with zero handler entries at E; and leave A's credential byte-identical.
+4. With the setting off and no `see` source for A, where A may call `status` on I1 only, leave E
+   unlisted and answer `resolve E` with I1 and I2 with their status fields only, no cluster digest,
+   and `status` alone with its declaration; I1's pinned `describe` holds the cluster that declares
+   `status`, by digest unless A may call every command of that cluster; `run`, I2's pinned
+   `describe` and any class `describe` of E are refused at the broker.
+5. With E public and nothing callable, answer `resolve E` with the fixed refusal, which says
+   nothing about `public`.
+6. With every registry host stopped, give `resolve E` and `resolve X` the broker's no-responders
+   status on existing and new connections; with the policy holder or the binding store as a whole
+   unreadable, give both `unavailable` with the same body; with only E's binding unreadable while
+   the store reads current and X reads as positively absent, give both the fixed refusal for A and
+   for a caller B that may see E, and give B its row once the binding is rewritten.
+7. Keep the reserved endpoints listed and callable for A whatever A's `see` sources, and refuse a
+   `see` rule naming `registry`.
+8. Let O's agent list and resolve every endpoint and N's agent list and resolve E with no rules,
+   and let a child agent of N's agent see E only within its spawner's `see`.
+9. Refuse a space owner's reads and writes of E's tags under an exact `may-not see` on that owner
+   for E, and refuse A's when A's `see` of E is denied, even when A may call a command of E.
+10. Give A, with `see` denied, the absent-key outcome for `contracts.E` and `svc.E.I1.spec` through
+    the records mediator, including when A may call `status` on I1, while A's `see` decision on E
+    cannot be read, while only E's binding cannot be read, and while the records store cannot be
+    read; answer `contracts.E` and `contracts.X` alike, and never `unavailable`.
+11. Before activation, carry the baseline wildcard class `describe` row; after activation, carry the
+    fixed `resolve` set of §13.7 in its place on a fresh mint and on a renewal, with no other `ep`
+    change and no `ep` deny row, byte-identical across a `see` rule write, a forbid write, a setting
+    change and the registration of endpoints that no stored `call` rule or caller grant names, none
+    of which is refused for credential size.
+12. During activation, keep the pre-activation mode, refuse `see` writes and report pending at step
+    3 until eviction is verified; refuse with `step: 3` and store nothing when a credential would
+    exceed its bound; resume a restart at the step it reached; and make a change that commits between
+    the check and the fence run step 1 again, so no credential is cut over its bound.
+13. Answer a `resolve` whose generation is not live with `permission-denied`, as `endpoints` refuses
+    it, and refuse a same-nonce reconnect whose ceiling changed.
+14. Read the setting on in an upgraded space with no decision record, write no rule and no decision,
+    and keep every existing `call` forbid; read a space whose latest receipt is a Stop, including a
+    legacy unchanged Stop at revision zero, as off.
+15. Ignore a receipt of an earlier birth; read the setting unknown, and refuse the listing with
+    `unavailable`, while the record store or a legacy source is unreadable or a legacy row's birth
+    cannot be proved.
+16. Write an unchanged receipt for a repeated Stop, dispatch nothing and keep the pending reason;
+    conflict and record nothing for a reused request id with a different input, a stale tenure or
+    a previous birth; return the earlier receipt for an exact replay; and reconcile a lost response
+    by a read keyed by the birth and request id.
+17. Complete an operation only by an acknowledgement naming its own operation number.
+18. With the setting off, serve the registry to callers with a `see` source, so Off is not a
+    registry close in a policy-enabled space.
+19. Report a Stop committed while an old serving credential of E still holds a presence write row
+    pending, naming that credential, also after a repeated Stop, an authority restart and while the
+    policy holder is unreadable; never report a narrowing in force on a closed registry lane, a
+    manifest acknowledgement, a digest or a stopped host.
+20. Refuse disabling policy while any policy record is stored or the decision is unknown; while
+    disabling with the setting off, answer only filtered, closed or not at all; after re-enabling,
+    filter by the call ceiling until activation.
+21. In a space without policy, put a Stop in force only on a positive read that the registry is
+    closed and later host starts are refused, and leave a direct `describe` unchanged.
+22. Apply a narrowing that needs no write, such as a tag change that ends a tag-selected `may see`,
+    from its commit on A's existing connection with no reissue.
+23. Publish no presence card of `kind: endpoint` from a serve credential, and keep a narrowing
+    pending until every earlier serving credential with a presence row is reissued or revoked and
+    evicted and reads over a full presence bucket TTL (§8) find no card for E; with a positively
+    verified empty set, start that window at the fence.
+
 ---
 
 ## Appendix A: Reference implementation map
@@ -10442,13 +11344,16 @@ narrows the Observer and Admin rows for a governed person.
   static mint holds no caller row. A principal outside the ledger's row spaces such as a chat
   session, every view, and every observer, admin, delivery, supervisor, serve and infrastructure
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
-- with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
+- with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`,
+  in a space where `see` is activated also `P.ep.v1.one.registry.resolve.<owner>.<actor>.<uid>.<g>.*`
+  (§13.7, §15.7),
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
   the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
   `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
   rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
-  (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
+  (`describe` on all endpoints, which in a space where `see` is activated is the fixed set of §13.7;
+  the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
   narrows to an ask or escalation pending on that exact seat incarnation); the `spawn` capability adds the
   manager endpoint's lifecycle commands with authz-mode `owner`; `child`/`ledger` forms and
@@ -10874,6 +11779,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-19 | **Endpoint visibility: the `see` action and the registry's `resolve` (§6, §9, §13.7, §13.9, §13.14, §13.20, §15, Appendix B), changes the unimplemented §15 action set and adds `ai.cotal.registry` revision 2.** §15.1 gains the `see` action on endpoints, and §15.7 defines the space's discovery setting (on unless an owner records Off), its decision receipts, `see` activation, narrowing, the access paths and presence. In an activated space a governed caller resolves an endpoint through the registry's `resolve`, which answers a caller that may see the endpoint with the full row and a caller that may only call some commands with the owner, every registered instance's status and the declarations of the callable commands. A caller that may do neither gets one fixed refusal, the same as for an unregistered name, under every fault that does not answer every name alike. `endpoints` lists by `see` with the new `source` value `recorded-ceiling-and-see`. |
 | 2026-12-19 | **A session redemption verifies the presented grant against the serving instance's published anchors (§13.6).** When the serving instance's status at its current process epoch declares `sessionAnchors`, the verifier checks the presented grant's signature, key role and scope, space and window against them, and requires the grant to name the row's session and the redeeming principal as holder. The stored row alone no longer decides who holds such a session. An instance that declares no anchors started before 0.211.2 and is decided on the row alone. A later minor release removes the row-only path. An instance throws instead of signing under a key whose anchor its status does not carry. |
 | 2026-12-19 | **A serving endpoint publishes its session signing anchors in its service status (§13.6), additive.** The `svc` status gains the optional `sessionAnchors`: 1 to 8 signing anchors that hold the `sessions` role. The field belongs to the instance. Its first anchor rides in the registration's first status at an epoch, and a renewed key signs only after its anchor is written. A supervisor write and an instance write that names none keep the stored anchors within their epoch, and they do not pass into a later epoch. A reader that predates the field ignores it. |
 | 2026-12-18 | **Native MCP actions say whether their effect lasts (§13.21, §13.22), additive.** The `agent` endpoint is revision 16. An `mcp-enable`, `mcp-disable` or `mcp-remove` offer in the `native-controls` output may carry `persistence: "session" \| "saved"`; absence means the persistence is not known, and other offers omit it. Only the `native-controls` output digest changes. The revision 11 through 15 output digest stays accepted on the principal route and gets the reply without persistence. A caller uses the revision 16 pin only when the addressed runtime's `describe` declares it and its reader opts in; otherwise it pins the earlier digest, and an opting-in reader with no verified common digest gets `unavailable`, `not-executed`, with an `ai.cotal.agent.native-controls-negotiation` detail. Other commands, their digests and presence are unchanged. |
