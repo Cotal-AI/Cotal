@@ -27,7 +27,7 @@ export const REGISTRY_ENDPOINTS_GRANT: EpCapability = Object.freeze({ endpoint: 
 export const REGISTRY_RESOLVE_GRANT: EpCapability = Object.freeze({ endpoint: REGISTRY_ENDPOINT, command: REGISTRY_RESOLVE_COMMAND });
 
 const SEE_SOURCE = "recorded-ceiling-and-see";
-const RESERVED_ENDPOINTS = [REGISTRY_ENDPOINT, "auth", "delivery", "manager", "artifacts", "tool-results"] as const;
+export const RESERVED_ENDPOINTS = [REGISTRY_ENDPOINT, "auth", "delivery", "manager", "artifacts", "tool-results"] as const;
 
 /** Where a page's rows came from. `recorded-ceiling`: the caller's recorded issued publish
  *  ceiling, source liveness not checked, so the broker or the endpoint may still refuse a listed

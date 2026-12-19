@@ -5,7 +5,7 @@
  * over its manager-call connection, whose view holds no registry describe.
  */
 import type { NatsConnection } from "@nats-io/transport-node";
-import { BIND_SPLIT_REISSUES, invokeCommand, type ResolvedService } from "./endpoint-invoke.js";
+import { BIND_SPLIT_REISSUES, invokeCommand, type ResolvedService } from "./endpoint-caller.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
 import { isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
 import type { EpAttributedReply } from "./endpoint-verbs.js";

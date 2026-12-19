@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,10 +9,13 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
-  DEV_OWNER, EpEnvelopeError, buildClusterArtifacts, buildClusterDocument, contractArtifactCanonicalBytes,
-  contractStoreContext, createEndpointStreams, deriveReplySubject, epIssuedServeFilter, isReachable,
-  mintGeneration, mintLifecycleUid, parseEpSubject, publishContractArtifact, resolveService, serviceContractTable,
+  CotalEndpoint, DEV_OWNER, EpEnvelopeError, acceptedBucket, buildClusterArtifacts, buildClusterDocument, contractArtifactCanonicalBytes,
+  contractStoreContext, createEndpointStreams, deriveReplySubject, describeEndpoint, ensureIssuedStores,
+  epInstanceServeFilter, epIssuedInstanceServeFilter, epIssuedServeFilter, epServeFilter, invokeCommand, isReachable,
+  listingAcceptedToken, mintGeneration, mintLifecycleUid, parseEpSubject, publishContractArtifact, resolveService,
+  serviceContractTable, writeAcceptedRow,
 } from "../src/index.js";
+import type { NatsConnection } from "@nats-io/transport-node";
 import * as registry from "../src/registry-contract.js";
 import * as client from "../src/registry-client.js";
 
@@ -43,6 +46,178 @@ test("revision 2 is separate and endpoints has a closed source", () => {
   assert.deepEqual(registry.REGISTRY_RESOLVE_GRANT, { endpoint: "registry", command: "resolve" });
   assert.deepEqual(registry.registryClusterDocumentV2().commands.map(({ name, capability, class: kind, targeted }) =>
     [name, capability, kind, targeted]), [["endpoints", "registry.endpoints", "ephemeral", false], ["resolve", "registry.resolve", "ephemeral", false]]);
+});
+
+test("endpoint discovery after a broker-refused class describe", async (t) => {
+  const space = "registry-fallback";
+  const responder = { instanceId: mintLifecycleUid(), epoch: 5 };
+  const other = { instanceId: mintLifecycleUid(), epoch: 7 };
+  const port = await freePort(), servers = `nats://127.0.0.1:${port}`;
+  const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const classRail = epIssuedServeFilter(space, "one", endpoint);
+  const registryRail = epIssuedServeFilter(space, "one", "registry");
+  const config = join(dir, "nats.conf");
+  writeFileSync(config, `authorization { users: [
+    {user: server, password: server},
+    {user: caller, password: caller, permissions: {publish: {deny: ${JSON.stringify([
+      classRail, epServeFilter(space, "one", endpoint), epIssuedServeFilter(space, "one", "manager"),
+      epIssuedInstanceServeFilter(space, endpoint, other.instanceId), epInstanceServeFilter(space, endpoint, other.instanceId),
+    ])}}}}
+  ] }`);
+  const broker = spawn("nats-server", ["-c", config, "-js", "-sd", dir, "-p", String(port), "-a", "127.0.0.1"], { stdio: "ignore" });
+  const release = teardownOnSignal(broker, dir);
+  t.after(async () => { await killAndAwaitExit(broker); rmSync(dir, { recursive: true, force: true }); release(); });
+  await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
+  const nc = await connect({ servers, user: "server", pass: "server" });
+  const callerNc = await connect({ servers, user: "caller", pass: "caller" });
+  t.after(async () => { await callerNc.close(); await nc.close(); });
+  const jsm = await jetstreamManager(nc), kvm = new Kvm(nc);
+  await createEndpointStreams(jsm, kvm, space);
+  await ensureIssuedStores(jsm, kvm, space);
+  const store = await contractStoreContext(nc, space);
+  const triple = { owner: DEV_OWNER, actor: "caller", uid: mintLifecycleUid() };
+  const endpointClient = new CotalEndpoint({ space, servers, lifecycleUid: triple.uid, card: { id: triple.actor, name: triple.actor, kind: "agent" } });
+  const state = endpointClient as unknown as { identity: { connId: string }; cred: { presentedExp?: number }; conn: { nc?: NatsConnection } };
+  const listing = { connId: state.identity.connId, exp: Math.floor(Date.now() / 1000) + 60 };
+  // Attach the fixture's authenticated transport without provisioning an unrelated agent profile.
+  state.conn.nc = callerNc;
+  state.cred.presentedExp = listing.exp;
+  const caller = { ...triple, generation: mintGeneration(listing.exp) };
+  await writeAcceptedRow(await kvm.open(acceptedBucket(space)), listingAcceptedToken(listing.connId, listing.exp), { space, ...caller });
+  const status = { name: "status", capability: "example.status", targeted: false, input: { type: "null" }, output: { type: "null" } };
+  const run = { ...status, name: "run", capability: "example.run" };
+  const serviceDoc = buildClusterDocument("example.service", 1, [status, run]);
+  const registryDoc = registry.registryClusterDocumentV2();
+  async function publish(document: typeof serviceDoc, artifacts: unknown[]) {
+    const cluster = buildClusterArtifacts(document);
+    for (const value of [...artifacts, document, cluster.manifest])
+      await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+    return [{ digest: cluster.closureDigest, commands: document.commands.map(c => c.name) }];
+  }
+  const serviceClusters = await publish(serviceDoc, serviceContractTable([status, run]).artifactValues());
+  const registryClusters = await publish(registryDoc, registry.registryContractArtifactValuesV2());
+  const registryResponder = { instanceId: mintLifecycleUid(), epoch: 11 };
+  const attempts = { classDescribe: 0, registryDescribe: 0, resolve: 0, pinned: [] as string[], calls: 0 };
+  function serve(filter: string, from: typeof responder, answer: (command: string) => object) {
+    return nc.subscribe(filter, { callback: (err, msg) => {
+      assert.ifError(err);
+      const request = parseEpSubject(msg.subject);
+      assert.ok(request?.plane === "request");
+      nc.publish(deriveReplySubject(space, request, from), JSON.stringify({ v: 1, id: msg.json<{ id: string }>().id, ...answer(request.command) }));
+    } });
+  }
+  const describe = (name: string, clusters: typeof serviceClusters) => ({ ok: true, data: { public: true, descriptor: {
+    endpoint: name, owner: DEV_OWNER, protocol: { v: 1 }, clusters,
+  } } });
+  serve(classRail, responder, () => { attempts.classDescribe++; return describe(endpoint, serviceClusters); });
+  const refusingEndpoint = "example.refusing";
+  serve(epIssuedServeFilter(space, "one", refusingEndpoint), responder, () => ({
+    ok: false, error: { code: "permission-denied", message: "responder refusal", outcome: "not-executed" },
+  }));
+  function registryDescribe(command: string) {
+    assert.equal(command, "describe");
+    attempts.registryDescribe++;
+    return describe("registry", registryClusters);
+  }
+  const registryDescribeSub = serve(registryRail.replace(/>$/, "describe.>"), registryResponder, registryDescribe);
+  serve(epServeFilter(space, "one", "registry"), registryResponder, registryDescribe);
+  function instanceCommand(command: string) {
+    if (command === "describe") { attempts.pinned.push(responder.instanceId); return describe(endpoint, serviceClusters); }
+    assert.equal(command, "status");
+    attempts.calls++;
+    return { ok: true, data: null };
+  }
+  serve(epIssuedInstanceServeFilter(space, endpoint, responder.instanceId), responder, instanceCommand);
+  serve(epInstanceServeFilter(space, endpoint, responder.instanceId), responder, instanceCommand);
+  serve(epIssuedInstanceServeFilter(space, endpoint, other.instanceId), other, () => {
+    attempts.pinned.push(other.instanceId);
+    return describe(endpoint, serviceClusters);
+  });
+  const instances = [other, responder].map(({ instanceId }) => ({ instanceId, state: null, artifacts: "verified", protocol: { v: 1 } }));
+  const hiddenRow = { endpoint, owner: DEV_OWNER, instances, commands: [{ name: "status", declarations: [serviceDoc.commands[0]!] }] };
+  const visibleRow = { endpoint, owner: DEV_OWNER, instances: instances.map(value => ({ ...value, clusterDigests: serviceClusters.map(cluster => cluster.digest) })), commands: [] };
+  const resolveData = (row: typeof hiddenRow | typeof visibleRow) => ({ ok: true, data: { rows: [row], source } });
+  let answer = resolveData(hiddenRow) as object;
+  const resolveSub = serve(registryRail.replace(/>$/, "resolve.>"), registryResponder, () => { attempts.resolve++; return answer; });
+  await nc.flush();
+  const resolve = (name = endpoint, opts = {}) => resolveService(callerNc, space, name, caller, { deadlineMs: 2000, ...opts });
+  const brokerDenials: string[] = [];
+  const statuses = callerNc.status();
+  void (async () => {
+    for await (const event of statuses)
+      if (event.type === "error" && event.error && "subject" in event.error) brokerDenials.push(String(event.error.subject));
+  })();
+
+  await t.test("RB4: hidden row resolves only status and calls the authorized instance", async () => {
+    const svc = await resolve();
+    assert.deepEqual([...svc.commands.keys()], ["status"]);
+    assert.equal(svc.pinnedInstanceId, responder.instanceId);
+    assert.deepEqual(svc.responder, responder);
+    assert.equal((await invokeCommand(callerNc, space, svc, "status", undefined, {})).reply.ok, true);
+    assert.equal(attempts.calls, 1);
+    assert.equal(attempts.resolve, 1);
+    assert.deepEqual(attempts.pinned, [responder.instanceId]);
+  });
+  await t.test("visible row pins the describe to a listed instance", async () => {
+    answer = resolveData(visibleRow);
+    const svc = await resolve();
+    assert.equal(svc.pinnedInstanceId, responder.instanceId);
+    assert.deepEqual([...svc.commands.keys()], ["status", "run"]);
+  });
+  await t.test("an unsupported instance protocol cannot produce a handle", async () => {
+    answer = resolveData({ ...hiddenRow, instances: instances.map(value => ({ ...value, protocol: { v: 2 } })) });
+    const before = attempts.pinned.length;
+    await assert.rejects(() => resolve(), { code: "unsupported-version" });
+    assert.equal(attempts.pinned.length, before);
+  });
+  await t.test("agent describe and invoke use the listing generation and keep the service rail", async () => {
+    answer = resolveData(hiddenRow);
+    const raw = await describeEndpoint(callerNc, space, endpoint, triple, { listing });
+    assert.equal(raw.pinnedInstanceId, responder.instanceId);
+    assert.deepEqual(raw.declarations?.map(command => command.name), ["status"]);
+    assert.deepEqual(raw.answer.descriptor.clusters, []);
+    const svc = await endpointClient.describeService(endpoint);
+    assert.deepEqual(svc.caller, triple);
+    assert.deepEqual([...svc.commands.keys()], ["status"]);
+    assert.equal((await endpointClient.invokeService(endpoint, "status")).reply.ok, true);
+    await assert.rejects(() => endpointClient.invokeService(endpoint, "run"), { code: "not-found" });
+  });
+  await t.test("RB3: fixed refusal is surfaced without any pinned describe", async () => {
+    answer = { ok: false, error: { code: "permission-denied", message: "not visible" } };
+    const before = attempts.pinned.length;
+    await assert.rejects(() => resolve(), { code: "permission-denied", message: "not visible" });
+    await assert.rejects(() => endpointClient.invokeService(endpoint, "run"), { code: "permission-denied", message: "not visible" });
+    assert.equal(attempts.pinned.length, before);
+  });
+  await t.test("RB6: no resolve subscriber is distinct and never retries class describe", async () => {
+    resolveSub.unsubscribe();
+    await nc.flush();
+    const before = brokerDenials.length;
+    await assert.rejects(() => resolve(), { code: "unavailable", outcome: "not-executed", message: "resolution not open yet" });
+    assert.equal(brokerDenials.length, before + 1);
+    assert.match(brokerDenials.at(-1)!, /\.one\..+\.describe\./);
+    const beforeInvoke = brokerDenials.length;
+    await assert.rejects(() => endpointClient.invokeService(endpoint, "run"), { code: "unavailable", message: "resolution not open yet" });
+    assert.equal(brokerDenials.length, beforeInvoke + 1);
+  });
+  await t.test("RB6: no registry describe subscriber also reports resolution closed", async () => {
+    registryDescribeSub.unsubscribe();
+    await nc.flush();
+    const before = brokerDenials.length;
+    await assert.rejects(() => resolve(), { code: "unavailable", outcome: "not-executed", message: "resolution not open yet" });
+    assert.equal(brokerDenials.length, before + 1);
+  });
+  await t.test("explicit pins, reserved names and responder refusals do not ask the registry", async () => {
+    const before = attempts.registryDescribe;
+    const pinned = await resolve(endpoint, { instanceId: responder.instanceId });
+    assert.deepEqual([...pinned.commands.keys()], ["status", "run"]);
+    await assert.rejects(() => resolve(endpoint, { instanceId: other.instanceId }), { code: "permission-denied", message: /instance rail/ });
+    await assert.rejects(() => resolve(endpoint, { classInstanceId: responder.instanceId }), { code: "permission-denied", message: /REFUSED BY THE BROKER/ });
+    await assert.rejects(() => resolve("manager"), { code: "permission-denied", message: /REFUSED BY THE BROKER/ });
+    await assert.rejects(() => resolve(refusingEndpoint), { code: "permission-denied", message: `describe(${refusingEndpoint}) failed: responder refusal` });
+    assert.equal(attempts.registryDescribe, before);
+  });
+  assert.equal(attempts.classDescribe, 0);
 });
 
 test("resolve accepts only the closed visibility and reserved row shapes", () => {

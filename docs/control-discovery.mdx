@@ -98,6 +98,12 @@ says so. See [SPEC §13.20](../SPEC.md#1320-registry).
 Core clients accept listings from registry revisions 1 and 2. Registry hosts still serve
 revision 1, so `resolve` is unavailable and `see` is inactive.
 
+When a broker refuses the class `describe` publish for a non-reserved endpoint, an agent with
+a listing generation asks the registry to resolve the name. An explicit instance and a reserved
+endpoint keep their direct `describe` path. A registry refusal of `not visible` is final. If the
+broker reports no registry responder, the agent reports that resolution is not open yet without
+retrying the class `describe`.
+
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
 full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is
@@ -117,6 +123,11 @@ command instead of the endpoint's own class `describe`, and the listing reports
 - Any other caller gets one fixed refusal, `permission-denied` with the message "not visible". An
   unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
   be read.
+
+`cotal_describe` and `cotal_invoke` use the resolved instance's pinned `describe` for its epoch.
+When `see` is denied, they use the registry's callable declarations and verify the schemas at the
+declared digests. A callable name with no unambiguous declaration cannot be invoked through this
+path. The broker still checks the call to that instance.
 
 See [SPEC §13.20](../SPEC.md#1320-registry) and [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
 

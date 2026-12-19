@@ -196,7 +196,7 @@ export function assertDeadline(deadlineMs: number, what = "deadlineMs"): number 
  *  A responder CAN attach a 503 header to its own reply, so this header alone is not proof of broker
  *  authorship: callers must trust it ONLY on the reserved no-responders sentinel subject (which carries
  *  no responder publish grant), never on a normal reply subject. */
-function isNoRespondersMsg(msg: Msg): boolean {
+export function isNoRespondersMsg(msg: Msg): boolean {
   const h = msg.headers as { code?: number; status?: string } | null | undefined;
   return h != null && (h.code === 503 || h.status === "503");
 }
@@ -318,7 +318,7 @@ export function replySubjectFor(space: string, caller: EpCaller, n: string): str
 /** The reserved no-responders sentinel on the caller's OWN rail (SPEC 13.5/13.9): no responder
  *  holds a publish grant for `_nr._nr._nr`, so only the broker's control frame reaches it. On the
  *  versioned rail the sentinel carries the generation too, inside the caller's read filter. */
-function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string {
+export function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string {
   return `${spacePrefix(space)}.${epPlaneTokens(caller).join(".")}.reply._nr._nr._nr.${callerRailTokens(caller).join(".")}.${n}`;
 }
 

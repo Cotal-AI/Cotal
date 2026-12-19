@@ -1058,7 +1058,7 @@ export function cotalToolSpecs(
       name: "cotal_describe",
       title: "Cotal: describe an endpoint",
       description:
-        "List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. The surface comes from the endpoint's describe reply and the content-addressed contract store, digest-verified, never from the endpoint's own claims. Read it before cotal_invoke, with the same instance if you pass one.",
+        "List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. Core resolves the endpoint through describe or the space registry and verifies the schemas against their contract digests. Read this before cotal_invoke, with the same instance if you pass one.",
       schema: {
         endpoint: z.string().min(1).max(200).describe("The endpoint name, e.g. com.example.orders."),
         instance: endpointInstanceArg,

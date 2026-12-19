@@ -7,6 +7,10 @@ to serve revision 1, so existing clients still work and credentials need no reis
 callers before any future cutover to revision 2. Earlier clients refuse its listing contract
 with `contract-mismatch`.
 
+Before enabling endpoint visibility, update agent clients so `cotal_describe` and `cotal_invoke`
+can use registry `resolve` when the broker refuses a class `describe`. Explicit instance routes
+and reserved endpoints keep their direct discovery paths.
+
 ## Terminal sessions verified against the manager's signing key
 
 On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager

@@ -1,0 +1,125 @@
+import type { NatsConnection } from "@nats-io/transport-node";
+import {
+  BrokerDescribeRefusal, DescribeNoResponders, describeEndpoint, type AttributedDescribe, type DescribeOptions,
+} from "./endpoint-caller.js";
+import { EpEnvelopeError, EP_UNANSWERED, type EpErrorCode } from "./endpoint-error.js";
+import { isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
+import { registryListingCaller, resolveRegistryEndpoint } from "./registry-client.js";
+import { REGISTRY_ENDPOINT, RESERVED_ENDPOINTS, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
+
+export interface EndpointDiscoveryOptions extends DescribeOptions {
+  /** Presented credential coordinates for a listing generation on a legacy service rail. */
+  listing?: { connId: string; exp: number };
+  commands?: readonly string[];
+  optionalCommands?: readonly string[];
+}
+
+export interface EndpointDiscovery extends AttributedDescribe {
+  pinnedInstanceId?: string;
+  /** The registry's callable declarations for a caller without `see`. */
+  declarations?: RegistryResolveDeclaration[];
+}
+
+/** Registry discovery has already tried the class describe. Connection and command recovery must
+ *  not turn the registry's answer into another class describe. */
+export class RegistryDiscoveryError extends EpEnvelopeError {}
+
+function callableDeclarations(
+  commands: RegistryResolveHiddenRow["commands"], description: AttributedDescribe,
+): RegistryResolveDeclaration[] {
+  const advertised = new Set(description.answer.descriptor.clusters.flatMap(cluster => cluster.commands));
+  // The hidden row has no declaration-to-instance mapping. Accept a unique declaration only;
+  // the invoke still pins its digests and the instance checks them before dispatch.
+  return commands.flatMap(({ name, declarations }) =>
+    advertised.has(name) && declarations.length === 1 ? declarations : []);
+}
+
+async function describeListedInstance(
+  nc: NatsConnection, space: string, caller: EpCaller,
+  row: RegistryResolveOutput["rows"][number],
+  opts: EndpointDiscoveryOptions, remaining: () => number,
+): Promise<EndpointDiscovery> {
+  const commands = row.commands.filter(command => "declarations" in command);
+  const required = opts.commands?.filter(name => !opts.optionalCommands?.includes(name)) ?? [];
+  const missing = commands.length === 0 ? undefined : required.find(name => !commands.some(command => command.name === name));
+  if (missing !== undefined)
+    throw new EpEnvelopeError("not-found", `command "${missing}" is not in ${row.endpoint}'s callable surface`, undefined, "not-executed");
+  let last: EpEnvelopeError | undefined;
+  let noMatch: EpEnvelopeError | undefined;
+  for (const { instanceId, protocol } of row.instances) {
+    if (protocol.v !== 1) {
+      last ??= new EpEnvelopeError("unsupported-version", `endpoint discovery does not implement protocol version ${protocol.v}`);
+      continue;
+    }
+    try {
+      const description = await describeEndpoint(nc, space, row.endpoint, caller, {
+        instanceId, minEpoch: opts.minEpoch, signal: opts.signal, deadlineMs: remaining(), reportNoResponders: true,
+      });
+      const { descriptor } = description.answer;
+      if (description.responder.instanceId !== instanceId || descriptor.endpoint !== row.endpoint || descriptor.owner !== row.owner)
+        throw new EpEnvelopeError("failed-precondition", "the pinned describe did not match the registry resolution");
+      if (descriptor.protocol?.v !== protocol.v)
+        throw new EpEnvelopeError("unsupported-version", "the pinned describe protocol does not match the supported registry instance protocol");
+      const declarations = commands.length === 0 ? undefined : callableDeclarations(commands, description);
+      const names = declarations?.map(command => command.name) ?? descriptor.clusters.flatMap(cluster => cluster.commands);
+      if (!required.every(name => names.includes(name))) {
+        noMatch ??= new EpEnvelopeError("not-found", "no described instance has the requested command surface", undefined, "not-executed");
+        continue;
+      }
+      if (declarations === undefined) return { ...description, pinnedInstanceId: instanceId };
+      return {
+        answer: { public: false, descriptor: { ...descriptor, clusters: [] } },
+        responder: description.responder, pinnedInstanceId: instanceId, declarations,
+      };
+    } catch (e) {
+      if (!(e instanceof BrokerDescribeRefusal || e instanceof DescribeNoResponders)) throw e;
+      last = e;
+    }
+  }
+  throw noMatch ?? last ?? new EpEnvelopeError("unavailable", "no registered instance can be bound for this resolution", undefined, "not-executed");
+}
+
+export async function discoverEndpoint(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
+  describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1],
+): Promise<EndpointDiscovery> {
+  const deadline = performance.now() + (opts.deadlineMs ?? 10_000);
+  const remaining = () => {
+    opts.signal?.throwIfAborted();
+    const left = Math.floor(deadline - performance.now());
+    if (left <= 0) throw new EpEnvelopeError("deadline-exceeded", "the endpoint resolution deadline elapsed", undefined, "not-executed");
+    return left;
+  };
+  try {
+    const description = await describeEndpoint(nc, space, endpoint, caller, opts);
+    return { ...description, ...(opts.instanceId !== undefined ? { pinnedInstanceId: opts.instanceId } : {}) };
+  } catch (refusal) {
+    if (!(refusal instanceof BrokerDescribeRefusal) || refusal.code !== "permission-denied" || refusal.outcome !== "not-executed"
+      || opts.instanceId !== undefined || opts.classInstanceId !== undefined || RESERVED_ENDPOINTS.some(name => name === endpoint)) throw refusal;
+    const listing = isIssuedCaller(caller) ? caller : opts.listing && await registryListingCaller(nc, space, caller, opts.listing, Math.min(3000, remaining()));
+    if (listing === undefined) throw refusal;
+    try {
+      const result = await resolveRegistryEndpoint(space, describeRegistry, { nc, caller: listing }, { endpoint }, {
+        deadlineMs: remaining(), signal: opts.signal,
+      });
+      if (result.reply.reply.ok === false) {
+        const { code, message, details, outcome } = result.reply.reply.error;
+        // The reply parser already checked the wire code, including extension codes.
+        throw new RegistryDiscoveryError(code as EpErrorCode, message, details, outcome);
+      }
+      if (result.resolution === undefined)
+        throw new EpEnvelopeError("internal", "a successful registry resolve did not return a row");
+      return await describeListedInstance(nc, space, caller, result.resolution.rows[0], opts, remaining);
+    } catch (e) {
+      // Only a broker control frame counts as a closed registry; a host's own unavailable reply
+      // and the absence of an endpoint instance have different meanings.
+      if (e instanceof RegistryDiscoveryError) throw e;
+      if ((e instanceof DescribeNoResponders && e.endpoint === REGISTRY_ENDPOINT)
+        || (e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed"
+          && e.details?.some(d => d.kind === EP_UNANSWERED && d.endpoint === REGISTRY_ENDPOINT && d.command === "resolve")))
+        throw new RegistryDiscoveryError("unavailable", "resolution not open yet", undefined, "not-executed");
+      if (e instanceof EpEnvelopeError) throw new RegistryDiscoveryError(e.code, e.message, e.details, e.outcome);
+      throw e;
+    }
+  }
+}

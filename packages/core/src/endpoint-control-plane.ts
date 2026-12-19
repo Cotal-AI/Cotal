@@ -14,6 +14,7 @@ import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { RegistryDiscoveryError } from "./endpoint-discovery.js";
 import type { GoalResultFact } from "./endpoint-action.js";
 import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
@@ -376,7 +377,10 @@ export class EndpointControlPlane {
     if (opts.refresh) this.clearResolvedService(endpoint);
     const cached = opts.instanceId === undefined ? this.resolvedServices.get(endpoint) : undefined;
     if (cached) return cached;
-    const svc = await resolveService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), { deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}) });
+    const svc = await resolveService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
+      deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, listing: this.listingCoordinates(),
+      ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
+    });
     if (opts.instanceId === undefined) this.resolvedServices.set(endpoint, svc);
     return svc;
   }
@@ -388,6 +392,11 @@ export class EndpointControlPlane {
   async listingCaller(): Promise<IssuedCaller | undefined> {
     if (!this.conn.nc) throw new Error(this.notLiveMsg());
     return registryListingCaller(this.conn.nc, this.identity.space, this.serviceCaller(), { connId: this.identity.connId, ...(this.cred.presentedExp !== undefined ? { exp: this.cred.presentedExp } : {}) });
+  }
+
+  private listingCoordinates(): { connId: string; exp: number } | undefined {
+    const exp = this.cred.presentedExp;
+    return exp === undefined ? undefined : { connId: this.identity.connId, exp };
   }
 
   /** One page of the registry's `endpoints` answer (SPEC 13.20) over this connection
@@ -469,6 +478,7 @@ export class EndpointControlPlane {
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
+      if (e instanceof RegistryDiscoveryError) throw e;
       let failure = e;
       // Nobody listened and nothing ran, so a handle that names no instance may point at one that
       // has since been replaced. Resolve afresh and call once more on the time left. A second
@@ -484,7 +494,7 @@ export class EndpointControlPlane {
           failure = again;
         }
       }
-      if (!(failure instanceof EpEnvelopeError) || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
+      if (!(failure instanceof EpEnvelopeError) || failure instanceof RegistryDiscoveryError || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
         || deadline <= Date.now()) throw failure;
       const refusal: EpEnvelopeError = failure;
       opts.signal?.throwIfAborted();
@@ -538,6 +548,7 @@ export class EndpointControlPlane {
       const svc = await resolveService(nc, this.identity.space, endpoint, caller, {
         deadlineMs,
         signal,
+        listing: this.listingCoordinates(),
         commands: needed,
         ...(opts.follow && command !== "goal-result" ? { optionalCommands: ["goal-result"] } : {}),
         ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
@@ -574,7 +585,7 @@ export class EndpointControlPlane {
       try {
         return await resolve(signal, deadline - Date.now());
       } catch (e) {
-        if (!(e instanceof EpEnvelopeError) || e.code !== "failed-precondition") throw e;
+        if (!(e instanceof EpEnvelopeError) || e instanceof RegistryDiscoveryError || e.code !== "failed-precondition") throw e;
         const left = deadline - Date.now();
         if (left <= 0) throw e;
         return await resolve(signal, left);
@@ -584,6 +595,7 @@ export class EndpointControlPlane {
       signal?.throwIfAborted();
       try {
         let r = await invokeResolved(service, signal);
+        if (service.pinnedInstanceId !== undefined && opts.instanceId === undefined) return r;
         // THE RESPONDER FENCED IT (§13.2 `ai.cotal.ep.bind-refused`): a class member saw the call
         // was bound to a different incarnation and refused BEFORE running the command.
         //
@@ -689,7 +701,7 @@ export class EndpointControlPlane {
           // not a retry — nothing is re-issued by it, and for a command that is not repeat-safe the
           // next call is the caller's, made after it has verified.
           this.clearResolvedService(endpoint);
-          if (!isRepeatSafeCommand(endpoint, command)) throw e;
+          if ((service.pinnedInstanceId !== undefined && opts.instanceId === undefined) || !isRepeatSafeCommand(endpoint, command)) throw e;
           return await invokeResolved(await resolve(signal), signal);
         }
         throw e;
