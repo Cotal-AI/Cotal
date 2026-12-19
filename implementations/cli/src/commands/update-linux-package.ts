@@ -87,6 +87,12 @@ function notStarted(): CommandFailure {
   return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the system updater did not start", { remedy: noUpdateStarted });
 }
 
+/** The start itself failed with nothing started. The likely cause is named, not claimed: systemctl gives one status for many. */
+function startFailed(): CommandFailure {
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the system updater did not start",
+    { remedy: "No update was started. If an administrator must approve updates on this computer, run it from the desktop session or as an administrator." });
+}
+
 /** A package that has the runtime and its format marker but not its updater is damaged. */
 export function workerAbsent(): CommandFailure {
   return new CommandFailure("refused", "UNSUPPORTED", "this Cotal package is missing its system updater", { remedy: "install the Cotal package again" });
@@ -203,5 +209,19 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
   const startExit = unit.activeState === "activating" ? 0
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
   const { reading, file } = attributed(mode, { names, unit }, startExit);
+  if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
   report(presentation, mode, reading, resultOf(reading, file));
+}
+
+/**
+ * Whether a start that systemctl answered with a definite failure left nothing behind: no run file is new, and the unit is not
+ * running after it. The worker writes its waiting record before it takes the lock, long before it installs, so with no new file
+ * nothing was installed. A start that ended with no status (a signal) or a unit that runs anyway proves nothing, and stays unknown.
+ */
+function startFailedQuietly(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[], startExit: number): boolean {
+  if (!Number.isInteger(startExit) || startExit <= 0) return false;
+  const after = runNames();
+  if (after === undefined || after.some(name => !before.includes(name))) return false;
+  const unit = unitState(rt, mode);
+  return unit !== undefined && unit.activeState !== "activating" && unit.activeState !== "active";
 }

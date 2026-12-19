@@ -62,6 +62,8 @@ export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
 
 const fileName = (run: string) => `${run}.json`;
 const INVOCATION_ID = /^[0-9a-f]{32}$/;
+/** systemctl's exit status when the manager answers a start with AccessDenied. */
+const EXIT_NOPERMISSION = 4;
 const isFile = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
 /**
@@ -117,8 +119,12 @@ export function attributeStart(input: unknown): LinuxUpdateReading {
   if (own.length === 1) return own[0]!.state === "ended" ? { reading: "latest-run-of-mode", run: own[0]!.run } : { reading: "unproven" };
   // C: two or more: the newest is shown, attributed to nobody.
   if (own.length > 1) return { reading: "unproven", newest: newestOf(own).run };
-  // G: no new file, and polkit positively reported a refusal. No reply or a timeout is not a refusal (H).
-  if (newFiles.length === 0 && start.polkit === "refused") return { reading: "administrator-refused" };
+  // G: no new file, and polkit positively reported a refusal: its own word, or systemctl's exit 4 (EXIT_NOPERMISSION), which
+  // systemctl gives only for an AccessDenied answer to the start (systemctl-util.c translate_bus_error_to_exit_status, in
+  // systemd 252, 255 and 259). An answer that needed authentication no one could give, no reply or a timeout is not a refusal (H).
+  // A polkit word, when one was observed, decides; systemctl's exit stands in for it only when none was.
+  const refused = start.polkit === undefined ? start.startExit === EXIT_NOPERMISSION : start.polkit === "refused";
+  if (newFiles.length === 0 && refused) return { reading: "administrator-refused" };
   // F, H, and a new file of another mode only.
   return { reading: "unproven" };
 }
