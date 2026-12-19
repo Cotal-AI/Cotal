@@ -237,6 +237,8 @@ export interface AuthServiceRuntimeOptions {
   registry?: RegistryService;
   /** Trusted-host only, 5..900 seconds. The native credential source owns renewal. */
   registryCredentialTtlSeconds?: number;
+  /** How often one bounded 13.6 session expiry pass runs, 100..3600000 ms. */
+  sessionSweepMs?: number;
 }
 
 export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServiceRuntimeOptions["interactiveManagerSelection"] {

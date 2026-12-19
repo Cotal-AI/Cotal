@@ -1,5 +1,5 @@
 import { anycastBucket, assertInboxConnId, chatStream, fanoutDurable, inboxStream, readerDurable, spacePrefix, taskStream } from "./subjects.js";
-import { epAuthBucket, epfStreamName, epjStreamName, eprStreamName, eptReqStreamName, eptStreamName, epwStreamName, timerWriterDurable } from "./endpoint-binding.js";
+import { epAuthBucket, epfStreamName, epjStreamName, eprStreamName, eptReqStreamName, eptStreamName, epwStreamName, sessionsBucket, timerWriterDurable } from "./endpoint-binding.js";
 import { recordsBucket } from "./endpoint-records.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
@@ -9,6 +9,7 @@ import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-rou
 export function spaceQuiescenceResources(space: string, pluginChannels = false) {
   const auth = epAuthBucket(space);
   const records = recordsBucket(space);
+  const sessions = sessionsBucket(space);
   const requiredConsumers = [
     { stream: chatStream(space), name: fanoutDurable() },
     { stream: inboxStream(space), name: readerDurable() },
@@ -22,7 +23,7 @@ export function spaceQuiescenceResources(space: string, pluginChannels = false) 
   const anycast = anycastBucket(space);
   const keyStreams = [`KV_${auth}`, `KV_${records}`, `KV_${anycast}`];
   return {
-    auth, records, anycast, requiredConsumers, workQueues, controlStreams, consumerStreams, ingressStreams, keyStreams,
+    auth, records, sessions, anycast, requiredConsumers, workQueues, controlStreams, consumerStreams, ingressStreams, keyStreams,
     streams: [...new Set([...requiredConsumers.map(row => row.stream), ...consumerStreams, ...keyStreams, eptStreamName(space)])],
     armedStream: eptStreamName(space),
     armedFilter: `${spacePrefix(space)}.ept.*.*.*.*.armed`,

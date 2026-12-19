@@ -20,7 +20,7 @@ export interface AuthorityQuiescenceObservation {
 
 /** Read-only authority census. Both KVs must be leader-bound and bracketed by the caller's
  * stream-incarnation/sequence stability proof. Ledger expiry is milliseconds, not JWT seconds. */
-export async function observeAuthorityQuiescence(auth: KV, records: KV, pin: {
+export async function observeAuthorityQuiescence(auth: KV, records: KV, sessionStore: KV, pin: {
   space: string; accountPublicKey: string; nowMs: number;
 }): Promise<AuthorityQuiescenceObservation> {
   const result: AuthorityQuiescenceObservation = { unknown: false, authRecords: 0, lifecycleRecords: 0, liveAuthorityRows: 0, liveRootCredentialRows: 0, unsettledAuthorityRows: 0 };
@@ -68,6 +68,7 @@ export async function observeAuthorityQuiescence(auth: KV, records: KV, pin: {
     } catch { result.unknown = true; }
   }
 
+  void sessionStore;
   const sessions = kvSessionLedger(auth);
   for (const entry of authEntries) {
     try {
