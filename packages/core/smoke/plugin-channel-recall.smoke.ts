@@ -117,6 +117,28 @@ try {
     masked.dropped === true || masked.unanswered === true,
     { dropped: masked.dropped, unanswered: masked.unanswered, n: masked.messages.length, since: since3 });
 
+  console.log("\nC. the cap that caused the loss is not the cap a later reader observes");
+
+  // A CAP CHECK IS NOT A LOSS CHECK, and this cell is the counterexample that proves it. The
+  // eviction above happened at perSubject 1. Raising the cap to 2 does not bring p1 back, but it
+  // does put every sender on this channel back UNDER the cap, so any rule of the form "nobody is
+  // at the cap, therefore nothing was evicted" now answers "complete" over a loss that is still
+  // there. The cap describes the configuration a reader finds, not the configuration the stream
+  // was under when the message went.
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 2 },
+    { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 });
+  await wait(300);
+
+  const afterRaise = await reader.recallChannel(channel, 0);
+  check("CONTROL raising the cap does not restore the evicted post, so the loss is still real",
+    afterRaise.unanswered === false && !says(afterRaise.messages, "p1 from a peer"),
+    { n: afterRaise.messages.length, texts: afterRaise.messages.map(textOf) });
+
+  const raised = await reader.recallChannel(channel, since3);
+  check("the same loss is still reported after the cap is raised above every sender's retained count",
+    raised.dropped === true || raised.unanswered === true,
+    { dropped: raised.dropped, unanswered: raised.unanswered, n: raised.messages.length, since: since3 });
+
   console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
 } finally {
