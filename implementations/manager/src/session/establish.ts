@@ -256,10 +256,10 @@ export function staticRedemptionSeam(deps: StaticRedemptionDeps): RedemptionSeam
       if (cred && cred.id === credentialId) return cred;
       return marker(sessionId, credentialId); // the caller half: no bytes to hand back (see doc)
     },
-    revokeCredential: async (id) => {
+    revokeCredential: async (ref) => {
       for (const [sessionId, cred] of minted) {
-        if (cred.id !== id) continue;
-        await deps.serving.revoke(id);
+        if (cred.id !== ref.id) continue;
+        await deps.serving.revoke(ref.id);
         minted.delete(sessionId);
         return;
       }

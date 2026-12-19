@@ -85,9 +85,11 @@ import {
   type EpServeContext,
 } from "@cotal-ai/core";
 
-/** The manager's endpoint NAME — a core single-label name (needs OPERATOR name authority at
- *  registration; the manager holds the space signing seed, so it self-authorizes). */
-export const MANAGER_ENDPOINT = "manager";
+// The manager's endpoint NAME — a core single-label name (needs OPERATOR name authority at
+// registration; the manager holds the space signing seed, so it self-authorizes). It lives in
+// core, because the session row's serving key is built from it and the auth path cannot import
+// this package. Re-exported here so no caller's import path changes.
+export { MANAGER_ENDPOINT } from "@cotal-ai/core";
 
 /** The manager cluster document's URN (§13.7 content-addressed authority). */
 export const MANAGER_CLUSTER_URN = "ai.cotal.manager";
