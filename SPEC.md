@@ -949,31 +949,67 @@ channel, under the read access above. It has two refusals that carry no part of 
 sequence number moves for reasons that have nothing to do with the channel being read. A client cannot
 tell a position missing from its own window apart from another channel's message, because its credentials
 read neither the stream's retained floor nor another channel's subject. A `readHistory` reply for a plugin
-channel therefore carries one continuity field, `continuity`, with the value `intact` or `unknown`.
+channel carries one continuity field, `continuity`, with the value `intact` or `unknown`.
 
-`intact` means: over the interval from the caller's position to the snapshot the reply was computed from,
-every stream sequence is still retained. Nothing was evicted there, so nothing of this channel's was lost.
-`unknown` means the daemon did not establish that. It is not a claim that something was lost.
+`intact` means the page below it is contiguous: over the interval this reply proves, every stream sequence
+is still retained, so nothing of this channel's was lost there. `unknown` means the daemon did not
+establish that. It is not a claim that something was lost.
 
-The daemon computes it from one snapshot of `EXT_<space>`, taken once and used for both the rows and the
-field, and reports `unknown` rather than recomputing against a moved stream. The interval is
-`[since + 1, last]`, where `last` is the snapshot's last sequence. The value is `intact` when the interval
-is at or above the snapshot's first retained sequence **and** every sequence in it is retained; it is
-`unknown` otherwise, including when part of the interval lies below the retained floor, when the walk
-exceeds the read budget, and when the snapshot cannot be taken.
+**The forward read.** A continuity claim needs a lower bound, and the newest-page read has none, so a
+`readHistory` that claims one takes a `position` and reads **forward** from it, oldest first. The position
+is the plugin channel position of a post the caller already received: it names the channel, the route
+epoch and the sequence, because a bare number does not say which route it came from and a position from a
+superseded epoch must be refused rather than compared. A request whose position names a different epoch is
+refused like any other changed-route read.
 
-Both terms are required. A sequence evicted by a per-subject limit leaves a gap inside the retained span,
-and messages evicted from the front of the stream leave no gap at all: they move the retained floor
-instead. A rule that counts gaps alone answers `intact` over an evicted prefix.
+A request with **no** `position` is the newest-page browse, unchanged: it returns the newest posts that
+fit and carries no continuity field. That is a different request from a position whose sequence is zero,
+which is a resume from the beginning and does claim continuity. A client distinguishes the two by whether
+the field is present, never by its value.
 
-An absent sequence is never attributed to a channel. An evicted message takes its subject with it, so no
-reader, the daemon included, can say afterwards which channel it belonged to. This is why the field has
-two values and not three: the daemon can prove that nothing was lost, and it cannot prove that something
-was. A caller that needs to act on `unknown` treats it as "this window is not established", not as a loss.
+**The interval is the page, not the stream.** The interval a reply proves runs from the position's
+sequence plus one to the sequence of the **last post the reply returns**. A caller advances its position to
+that post and to nothing else; on an empty page it keeps the position it sent. Where the page reaches the
+end of the snapshot, the daemon walks internally to the snapshot's last sequence, and still returns only
+`intact` or `unknown`. The snapshot's last sequence is never returned, as a cursor or as a field: on an
+empty page, or after trailing traffic on sibling channels, it would report how much those siblings have
+written.
 
-`continuity` carries no sequence number, no count and no subject, so it discloses nothing about a channel
-the caller cannot read beyond the single bit that some message somewhere in the interval is gone. A read
-the daemon refuses stays a refusal and carries no continuity field; the refusals above are unchanged.
+**A truncated page cannot certify a suffix.** The read trims to fit twice, by count and by bytes, and both
+trims must take from the newest end of a forward page rather than the oldest. A page that begins above the
+position's sequence plus one proves nothing about the gap it skipped, so it carries `unknown` even when the
+positions it did return are contiguous. The ordered prefix the daemon walked and the payload it returns are
+the same posts, or the reply does not claim `intact`.
+
+**Both eviction shapes count.** A sequence evicted by a per-subject limit leaves a gap inside the retained
+span; messages evicted from the front of the stream leave no gap at all, because they move the retained
+floor instead. So `intact` requires the retained floor to be at or below the position's sequence plus one
+**and** every sequence in the interval to be present. A rule that counts gaps alone answers `intact` over
+an evicted prefix.
+
+**A reader with no post yet.** A channel the caller has received nothing on has no position to anchor to,
+and it must not inherit one from the stream: a channel created today in an old space begins above every
+sequence its siblings already used, and measuring from the bottom of the stream would hold it at `unknown`
+for losses that happened before it existed. Such a caller browses with no position, and the first post it
+receives on that channel becomes the anchor for every later claim. Before that post there is nothing it
+could have lost.
+
+**The budget is positions, not time.** A normative maximum number of stream positions the daemon examines
+for one reply bounds the walk. Exceeding it answers `unknown`. It is never expressed as a duration, because
+a duration makes the same request answer differently on a loaded host.
+
+**What the field discloses.** An absent sequence is never attributed to a channel: an evicted message takes
+its subject with it, so no reader, the daemon included, can say afterwards which channel it belonged to.
+That is why the field has two values and not three. The daemon can prove nothing was lost and cannot prove
+something was, and a caller treats `unknown` as "this window is not established" rather than as a loss.
+Bound to the caller's own page, the residual disclosure is one bit about the interval the caller already
+reads. `unknown` is returned bare: a caller cannot tell an over-budget walk from an evicted prefix from an
+unavailable snapshot, and the reasons stay in the daemon's own log, because three distinguishable unknowns
+would rebuild part of what the single bit withholds.
+
+The snapshot is taken after the read's access check, not before it, and the same field set is returned on
+every path that returns a page. A read the daemon refuses stays a refusal and carries no continuity field,
+including a binding it cannot confirm after the read; the refusals above are unchanged.
 
 **A route the daemon has not established.** While the daemon has not established the space's route, a
 `durableJoin` for a channel named `ext` or beginning `ext.` is refused with
