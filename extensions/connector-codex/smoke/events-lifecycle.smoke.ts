@@ -858,10 +858,19 @@ try {
 // A LEAK HERE IS INVISIBLE FROM INSIDE: the suite cannot assert its own exit, because the code that
 // would assert it runs before the exit. What it CAN assert is the thing whose absence causes the
 // hang, so that is the cell: after teardown, neither seat's process group still has a member.
+// A LOWER BOUND, not an equality. `alive` asks after the process GROUP, and a seat this suite
+// stopped on purpose drains its group some time after its leader exits: the leader is gone (case 3
+// asserts its exit code) while a member is still there. So the count of live groups at this moment
+// is between the seats teardown must kill and all of them, and an equality on it is a race. It read
+// 2 of 4 on one run here and 4 of 4 on the next, with the same code. What this control owes the cell
+// below is that the seats nobody stopped were running, which is the part the suite decides.
 check(
   "teardown:the seats teardown is responsible for were RUNNING before it, so the cell below is not vacuous",
-  seatPids.length >= 4 && aliveBeforeTeardown.length === seatPids.length - stoppedOnPurpose.size,
-  { started: seatPids.length, stoppedOnPurpose: stoppedOnPurpose.size, alive: aliveBeforeTeardown.length },
+  // `.every` over an empty list is true, so the set teardown owns is named before it is checked.
+  seatPids.length >= 4 &&
+    seatPids.filter((pid) => !stoppedOnPurpose.has(pid)).length > 0 &&
+    seatPids.filter((pid) => !stoppedOnPurpose.has(pid)).every((pid) => aliveBeforeTeardown.includes(pid)),
+  { started: seatPids, stoppedOnPurpose: [...stoppedOnPurpose], alive: aliveBeforeTeardown },
 );
 check("teardown:and not one of their process groups survived it", groupsGoneDuringTeardown, { still: seatPids.filter(alive), ...margin("teardown:process groups gone") });
 check("teardown:the owned broker exited before the store was touched", brokersExitedBeforeRemoval, {
