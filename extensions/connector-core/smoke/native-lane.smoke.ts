@@ -405,6 +405,9 @@ console.log("\nsign-in and preview");
   const a = await l.act(action(acct.revision, "account-sign-in", id("acct1"), key(30)), budget(), caller());
   const exp = a.ok && a.data.state.status === "authorizing" ? Date.parse(a.data.state.expiresAt) - Date.now() : -1;
   check("authorizing carries the link and an expiry capped at five minutes", a.ok && a.data.state.status === "authorizing" && exp > 0 && exp <= 300_000, { exp });
+  const reread = l.state({ runtimeId: RID, key: key(30) }, caller());
+  check("native-action-state before expiry still reads authorizing with the link, for a reader that reads it back from state",
+    reread.ok && reread.data.state.status === "authorizing" && (reread.data.state as { url: string }).url === "https://auth.example/authorize?state=abc", reread);
   await tick(300_001);
   check("after expiry the state reads unknown and the link is gone", status(l.state({ runtimeId: RID, key: key(30) }, caller())) === "unknown"
     && !JSON.stringify(l.state({ runtimeId: RID, key: key(30) }, caller())).includes("auth.example"));
