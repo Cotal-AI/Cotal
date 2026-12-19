@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.211.1
+
+### Patch Changes
+
+- 54de184: Connection status now explains when a Claude Code plugin version mismatch blocks native turns and commands. It tells you to run `/reload-plugins` in Claude Code and clears the notice when the versions match.
+- d68f0fb: Saved sessions are listed on Claude Code 2.1.333 as well as 2.1.332. On 2.1.333 the picker used to refuse with "This Claude Code version is not qualified for saved sessions". Any other version is still refused.
+
 ## 0.211.0
 
 ### Minor Changes

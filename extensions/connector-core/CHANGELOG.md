@@ -1,5 +1,11 @@
 # @cotal-ai/connector-core
 
+## 0.211.1
+
+### Patch Changes
+
+- 54de184: Connection status now explains when a Claude Code plugin version mismatch blocks native turns and commands. It tells you to run `/reload-plugins` in Claude Code and clears the notice when the versions match.
+
 ## 0.211.0
 
 ### Minor Changes
