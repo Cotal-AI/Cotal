@@ -1713,11 +1713,13 @@ The `session-caller` view carries a required `act.session` claim `{endpoint, ses
 ledger scope: the redeemed §13.6 session grant is the authority. The human exchange accepts it only
 together with a `sessionGrant` body (each without the other is a 400), and the trusted auth path MUST
 leader-read the `session.<sessionId>` row from the dedicated sessions store before it signs. It MUST
-refuse unless the row is `active`, `row.grantSig` equals the presented grant's signature, the row's
+refuse unless `row.sessionId` is the `sessionId` of the key the row was read at, the row is `active`,
+`row.grantSig` equals the presented grant's signature, the row's
 holder principal and lifecycle are the bearer's owner, actor and `lifecycleUid`, the endpoint and
 serving epoch equal the presented ones, `row.exp` is in the future, and the serving manager's issuance
-gate is a candidate for this owner with a process epoch equal to the row's. The stamped `exp` is the
-row's, and the bearer TTL is bounded by it. The callout MUST re-run the same check, without the
+gate is a candidate for this owner with a process epoch equal to the row's. The stamped `sessionId` is
+the presented one, never one a row names. The stamped `exp` is the row's, and the bearer TTL is bounded
+by it. The callout MUST re-run the same check, without the
 signature comparison, against a fresh read at connect. It mints the `session-caller` profile for that
 one session and binds the minted connection's expiry to the grant's, which is the static arm's
 expiry, rather than the bearer's. The auth service's host-issuer connection performs both reads and
