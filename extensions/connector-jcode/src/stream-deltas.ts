@@ -2,11 +2,11 @@
  * Jcode's live text and reasoning, journaled so a reply streams on the event plane before Jcode saves
  * it. Jcode saves one assistant message per provider call and reports the call's usage just before,
  * so each kind streams under one key per call, which the mapper pairs with that message's first part
- * of the kind. A provider retry inside the call keeps the key: the saved text then does not continue
- * the stream, and it publishes as a message of its own.
+ * of the kind. A provider retry inside the call starts a new key at the harness's `text_replace`, so
+ * the abandoned attempt and the retry are two parts and the saved text continues the retry's.
  */
 import { randomUUID } from "node:crypto";
-import type { ApiEvent, JcodeClient } from "@1jehuang/jcode-sdk";
+import type { AnyApiEvent, ApiEvent, JcodeClient } from "@1jehuang/jcode-sdk";
 import { DeltaJournal, type DeltaJournalOptions, type StreamDelta } from "@cotal-ai/connector-core";
 
 export class JcodeDeltaStream {
@@ -25,12 +25,21 @@ export class JcodeDeltaStream {
 
   /** Journal the deltas `client` reports for the seat's session. */
   watch(client: JcodeClient, session: () => string | undefined): void {
-    const mine = (event: ApiEvent): boolean => "session_id" in event && event.session_id === session();
+    const mine = (event: AnyApiEvent): boolean => "session_id" in event && event.session_id === session();
     client.on("text_delta", (event: ApiEvent) => {
       if (mine(event) && event.ev === "text_delta") this.delta("text", event.text);
     });
     client.on("reasoning_delta", (event: ApiEvent) => {
       if (mine(event) && event.ev === "reasoning_delta") this.delta("reasoning", event.text);
+    });
+    // The harness reports an interrupted provider retry by replacing the text it has sent so far,
+    // then streaming the retry under a message id of its own. `text_replace` is not in the SDK's
+    // KNOWN_EVENT_KINDS, so it arrives untyped; the SDK's own guidance is to handle such an event at
+    // runtime. Dropping the key here is what keeps the two attempts apart: kept, one key would carry
+    // the abandoned attempt's text followed by the retry's, the saved reply would continue neither,
+    // and the answer would publish a second time as a message of its own.
+    client.on("text_replace", (event: AnyApiEvent) => {
+      if (mine(event)) delete this.keys.text;
     });
     client.on("token_usage", (event: ApiEvent) => {
       if (mine(event)) this.keys = {};

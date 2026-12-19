@@ -168,8 +168,9 @@ try {
   // `text_replace`, measured 3/3 on each of v0.210.0 and v0.211.1: `text_delta` A, then
   // `text_replace` on A with empty text, then `text_delta` B under a NEW message_id, then
   // `text_done` and `token_usage`. `text_replace` and `text_done` are both absent from the SDK's
-  // KNOWN_EVENT_KINDS, so neither is typed and neither is handled. These cells record what the
-  // shipped pipeline does with that sequence today.
+  // KNOWN_EVENT_KINDS, so neither is typed. Before the fix these cells reproduced the defect on the
+  // shipped pipeline: one key carried "The answer is 4The answer is 42", the saved reply continued
+  // neither attempt, and the answer published a second time as a message of its own.
   console.log("a provider retry, as the wire actually reports it");
   {
     const s = seat();
@@ -184,19 +185,23 @@ try {
     s.say("text_delta", { text: "42", message_id: "msg-B" });
     await lineWritten();
     await em.pump();
-    check("today the retry joins the abandoned attempt under the SAME key, across two message ids",
-      streamIds(s.published).length === 1 && textOf(s.published, first!) === "The answer is 4The answer is 42",
-      { ids: streamIds(s.published), text: textOf(s.published, first!) });
+    const ids = streamIds(s.published);
+    check("the retry streams under a part of its own, not joined to the abandoned attempt",
+      ids.length === 2 && textOf(s.published, ids[0]!) === "The answer is 4" && textOf(s.published, ids[1]!) === "The answer is 42",
+      { ids, texts: ids.map((id) => textOf(s.published, id)) });
     s.say("text_done", { message_id: "msg-B" });
     s.save(reply({ type: "text", text: "The answer is 42" }));
     s.say("token_usage", { input: 10, output: 5 });
     await em.pump();
-    const saved = of(s.published).filter((e) => e.delta === "The answer is 42" && !e.messageId!.includes(":stream:"));
-    check("so the saved answer does not continue the stream and publishes as a SECOND message",
-      saved.length === 1 && of(s.published).filter((e) => e.type === AGUI_EVENT_TYPE.TEXT_MESSAGE_START).length === 2,
+    check("the saved reply continues the RETRY's part and closes it, publishing no message of its own",
+      textOf(s.published, ids[1]!) === "The answer is 42" && typesOf(s.published, ids[1]!).at(-1) === AGUI_EVENT_TYPE.TEXT_MESSAGE_END &&
+        !of(s.published).some((e) => e.delta === "The answer is 42" && !e.messageId!.includes(":stream:")),
       of(s.published).map((e) => `${e.type}:${e.messageId}:${e.delta ?? ""}`));
-    check("and the reader sees the answer's text twice, once with a repeated prefix",
-      textOf(s.published, first!) === "The answer is 4The answer is 42" && saved[0]!.delta === "The answer is 42");
+    check("so the answer's text reaches the reader exactly once, with no repeated prefix",
+      of(s.published).filter((e) => e.delta?.includes("42")).map((e) => e.delta).join("|") === "42",
+      of(s.published).filter((e) => e.delta !== undefined).map((e) => e.delta));
+    check("the abandoned attempt is published once and ended, never left open",
+      textOf(s.published, ids[0]!) === "The answer is 4" && typesOf(s.published, ids[0]!).filter((t) => t === AGUI_EVENT_TYPE.TEXT_MESSAGE_END).length === 1);
     check("the run still closes", (await s.endTurn(em)) === "run-1");
   }
 
