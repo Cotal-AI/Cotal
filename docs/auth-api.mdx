@@ -6,7 +6,7 @@ audience: "HTTP client authors"
 ---
 Source: [OpenAPI description](../implementations/auth/openapi.json).
 
-HTTP interface of the stock auth public listener: 12 paths and 13 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.
+HTTP interface of the stock auth public listener: 13 paths and 14 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.
 
 Credentials are JSON body proofs, with no loopback capability required. No CORS headers are sent. All POST routes and service authority GET reject any Origin header. Health, JWKS and mesh discovery GET permit Origin headers.
 

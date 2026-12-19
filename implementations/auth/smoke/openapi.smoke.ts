@@ -32,10 +32,10 @@ const spec = JSON.parse(readFileSync(new URL('../openapi.json', import.meta.url)
   components: { schemas: Record<string, Schema>; responses: Record<string, ResponseEntry> };
 };
 assert.equal(spec.openapi, '3.1.0');
-assert.equal(Object.keys(spec.paths).length, 12);
+assert.equal(Object.keys(spec.paths).length, 13);
 const operations = Object.values(spec.paths).flatMap(Object.values);
-assert.equal(operations.length, 13);
-assert.equal(new Set(operations.map(op => op.operationId)).size, 13);
+assert.equal(operations.length, 14);
+assert.equal(new Set(operations.map(op => op.operationId)).size, 14);
 for (const op of operations) assert.match(op.operationId, /^[a-z][a-z0-9-]*$/);
 // @exodus/schemasafe uses draft-07; this contract uses its shared JSON Schema
 // subset. No OpenAPI-specific nullable keyword or remote schema loading is used.
@@ -330,7 +330,7 @@ try {
   // than reusing the ones captured before the restart.
   const liveInfo = loadAuthServiceInfo(dir);
   assert(liveInfo);
-  const closeNc = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), 'openapi-close-fixture'), tls: false }), reconnect: false });
+  const closeNc = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), 'provisioner'), tls: false }), reconnect: false });
   try {
     const sessionId = mintSessionId(), instanceId = mintLifecycleUid();
     const ledger = kvSessionLedger(await new Kvm(closeNc).open(sessionsBucket(space)), instanceId);

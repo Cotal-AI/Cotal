@@ -3,7 +3,15 @@
  *
  * §13.6 requires an authenticated close on the same exchange surface redemption uses, from either
  * session party or the operator, with party membership checked against the row before it changes.
- * {@link closeSession} implements the rule; until now it had no entry point.
+ * {@link closeSession} had no entry point at all; these routes give it one.
+ *
+ * ONE PARTY, NOT TWO. The spec names both parties, and only the holder is served here. The
+ * serving party's route would have to authenticate the serving instance with its own per-session
+ * credential on the callout surface, which is a larger design than this change; the spec
+ * amendment that records it is held on AGTEC-9327. Until it lands, this file serves a strict
+ * subset of what §13.6 describes, and the gap is here rather than hidden in a claim of
+ * compliance. The serving manager is not blocked by it: it moves its own rows terminal and
+ * revokes its own serving credential through its own ledger.
  *
  * ONE PATH, ONE KIND PER FACE. A single registration cannot refuse the operator kind before
  * reading the body without refusing the holder with it, and a remote holder cannot reach a
@@ -22,6 +30,7 @@ import { type IncomingMessage, type ServerResponse } from "node:http";
 import { EpEnvelopeError } from "@cotal-ai/core";
 import { SESSION_CLOSE_REFUSAL, type SessionCloser } from "./session-ledger.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, send } from "./service-http.js";
+import type { ExchangePolicy } from "./service-exchange-routes.js";
 import { validateUserToken } from "./token.js";
 import type { HandlerCtx } from "./service.js";
 
@@ -116,34 +125,42 @@ async function runClose(res: ServerResponse, ctx: HandlerCtx, args: { sessionId:
  * the body's coordinates, so a replayed or stolen bearer reaches exactly the one session it was
  * minted for.
  */
-export async function handleSessionClose(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx): Promise<void> {
+export async function handleSessionClose(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx, policy: ExchangePolicy): Promise<void> {
   if (req.method !== "POST") return send(res, 405, { error: "POST only", outcome: "not-executed" });
   // As the public `/exchange` does: a browser is not a client of this surface, and keeping it off
   // means no CORS story to get wrong on a route that revokes credentials.
   if (req.headers.origin !== undefined) return send(res, 403, { error: "browser-origin requests are not served here", outcome: "not-executed" });
   if (!/^application\/json\b/.test(req.headers["content-type"] ?? ""))
     return send(res, 415, { error: "content-type must be application/json", outcome: "not-executed" });
+  // THE SAME REFUSAL BUDGET THE PUBLIC EXCHANGE SPENDS. Every refusal here costs the peer, and a
+  // peer that has spent its window is answered before the bearer is verified: without this, an
+  // unauthenticated caller could make this face verify a signature per request for as long as it
+  // liked, and the budget exists for exactly that.
+  const peer = policy.peerKey(req);
+  const spend = (): void => policy.recordFailure(ctx, peer);
+  if (policy.throttled(ctx, peer)) return send(res, 429, { error: "too many refused requests - wait a minute and retry", outcome: "not-executed" });
   const header = req.headers.authorization;
   const bearer = typeof header === "string" && header.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
-  if (bearer === undefined) return refuse(res);
+  if (bearer === undefined) { spend(); return refuse(res); }
   const parsed = await readCloseBody(req, res);
-  if (parsed === undefined) return;
+  if (parsed === undefined) { spend(); return; }
   // The operator kind is not served here, and is refused with NO row read.
-  if (parsed.kind !== "holder") return refuse(res);
+  if (parsed.kind !== "holder") { spend(); return refuse(res); }
   let token;
   try {
     token = await validateUserToken(bearer, { issuer: ctx.issuer.issuer, audience: ctx.space, key: ctx.issuer.localKeySet() });
   } catch {
+    spend();
     return refuse(res);
   }
-  if (token.act.view !== "session-caller") return refuse(res);
+  if (token.act.view !== "session-caller") { spend(); return refuse(res); }
   const claim = token.act.session;
   // The bearer's own session claim must name the body's coordinates. The row-holder comparison
   // below would already refuse a second holder's bearer, but requiring the claim makes the close
   // reach exactly the session the presented proof was minted for, so loosening that comparison
   // later cannot open a second session to a stolen bearer.
-  if (claim === undefined || claim.sessionId !== parsed.sessionId || claim.instanceId !== parsed.instanceId) return refuse(res);
-  if (token.act.lifecycleUid === undefined) return refuse(res);
+  if (claim === undefined || claim.sessionId !== parsed.sessionId || claim.instanceId !== parsed.instanceId) { spend(); return refuse(res); }
+  if (token.act.lifecycleUid === undefined) { spend(); return refuse(res); }
   return runClose(res, ctx, {
     sessionId: parsed.sessionId,
     instanceId: parsed.instanceId,

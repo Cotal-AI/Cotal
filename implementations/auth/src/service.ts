@@ -1499,7 +1499,7 @@ export function makePublicHandler(
     [CHAT_SESSION_PATHS.retire, (req, res, c) => handleChatSession(req, res, c, policy, "retire")],
     // The §13.6 close's HOLDER kind, authenticated by the session-caller bearer the holder already
     // holds. The operator kind is on the loopback face; this face refuses it with no row read.
-    [SESSION_CLOSE_PATH, handleSessionClose],
+    [SESSION_CLOSE_PATH, (req, res, c) => handleSessionClose(req, res, c, policy)],
     [
       "/.well-known/cotal-mesh",
       (req, res) => {

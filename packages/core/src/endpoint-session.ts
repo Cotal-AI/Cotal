@@ -348,9 +348,13 @@ export interface SessionLedgerRow {
   grantSig: string;
   credCaller: string;
   credServing: string;
-  /** Per-credential revocation completion (durable), created all-false: set only when that
-   *  id's revoke SUCCEEDED, so a swallowed revoke failure anywhere is retried by every later
-   *  sweep pass instead of silently leaking half a pair. */
+  /** Per-credential revocation completion (durable), created all-false: set only when that id's
+   *  revoke SUCCEEDED, so a swallowed revoke failure is retried by every later sweep pass instead
+   *  of silently leaking a live credential.
+   *
+   *  `serving` is the half the close and the expiry sweep act on. `caller` is written only by the
+   *  serving manager's own collect paths: no writer stages a credential row at the caller id, so
+   *  neither the close nor the sweep sets it, and a `false` there is not an outstanding revoke. */
   revoked: { caller: boolean; serving: boolean };
   state: SessionState;
   exp: number;
@@ -824,9 +828,10 @@ export interface SessionSweepHooks {
   ledger: SessionLedger;
   /** Revoke one half at the key core routed it to. */
   revokeCredential(ref: SessionCredentialRef): MaybePromise<void>;
-  /** Read the SERVING key. Called only for a `<sessionId>.s` serving id, whose spelling says
-   *  nothing about whether a credential row exists at the key it names. A digest id is never read
-   *  here: it is always taken as `present`, which is the retry-forever behaviour below. */
+  /** Read the SERVING key, for EITHER serving id shape. An id's spelling says nothing about
+   *  whether a credential row exists at the key it names, and that is as true of a digest as of
+   *  the `<sessionId>.s` literal: a digest id's key holds nothing between the row's create and
+   *  its stage. */
   readServingKey(ref: SessionCredentialRef): MaybePromise<ServingKeyState>;
 }
 
@@ -851,11 +856,12 @@ export interface SessionSweepOutcome {
  * caller id, the flag is not required for a row to be collected, and the manager's own collect
  * paths are the only writers of it.
  *
- * **A `<sessionId>.s` serving id is decided by a keyed read, never by its spelling.** No entry
- * means the id names no credential: the half is collected with no revoke and NOTHING is written
+ * **A serving id is decided by a keyed read, never by its spelling, whichever shape it has.** No
+ * entry means the id names no credential yet: the half is left uncollected and NOTHING is written
  * to the row, so a stage that lands after the row went terminal is found by a later pass. A row
- * there takes the same path as a digest. A deletion marker is neither: the half stays unmarked,
- * nothing is marked, the row is not collected, and the key is reported.
+ * at the key is revoked by name and marked only on a revoke that returned. A deletion marker is
+ * neither: the half stays unmarked, nothing is marked, the row is not collected, and the key is
+ * reported.
  *
  * **A row read under the BARE key routes neither id.** Its key carries no instance, so the rule
  * that binds a row to its own serving instance cannot hold it, and both ids can carry legal
@@ -870,12 +876,17 @@ export async function sweepSessionRow(
 ): Promise<SessionSweepOutcome> {
   const collectServing = async (): Promise<SessionSweepOutcome> => {
     if (!opts.scoped || row.revoked.serving) return { acted: false };
-    if (row.credServing === `${row.sessionId}.s`) {
-      const ref = servingRef(row);
-      const at = await hooks.readServingKey(ref);
-      if (at === "absent") return { acted: false };
-      if (at === "deleted") return { acted: false, corruptKey: ref.key };
-    }
+    // THE KEY DECIDES, NOT THE ID'S SPELLING, and that holds for BOTH shapes. An earlier cut read
+    // the key only for the `<sessionId>.s` literal and took a digest as present, which put the
+    // race guard on the one shape production does not write: between `createIssuing` and the
+    // stage, a digest row's key holds nothing, and marking the half collected there would make
+    // every later pass skip a credential that lands a moment afterwards. The close path states
+    // this rule and obeys it; this one has to agree with it or the two contradict each other on
+    // the same row.
+    const ref = servingRef(row);
+    const at = await hooks.readServingKey(ref);
+    if (at === "absent") return { acted: false };
+    if (at === "deleted") return { acted: false, corruptKey: ref.key };
     try {
       await hooks.revokeCredential(servingRef(row));
       await hooks.ledger.markRevoked(row.sessionId, row.credServing);

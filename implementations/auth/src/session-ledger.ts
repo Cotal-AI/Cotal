@@ -315,7 +315,7 @@ export function sessionCredentialRevoker(store: SessionAuthStore, registry: Life
  *  `session-caller` bearer, never from a request body) or the operator.
  *
  *  There is no serving closer. It rested on a `manager-caller` bearer proving the serving manager,
- *  and that bearer does not: SPEC.md:1682-1688 lets either the human or the managed-agent exchange
+ *  and that bearer does not: SPEC.md:1692-1693 lets either the human or the managed-agent exchange
  *  mint it, and nothing checks that the requester IS the instance it names, so any principal of the
  *  owner could close a session it is no party to. The serving manager never needed the route: it
  *  moves its own rows terminal and revokes its own serving credential through its own ledger
@@ -340,9 +340,15 @@ function refuseClose(): EpEnvelopeError {
 
 /**
  * The §13.6 authoritative close: verify party membership against the AUTHORITATIVE row (never
- * a caller projection), transition the row terminal, and revoke BOTH credentials by name, each
+ * a caller projection), transition the row terminal, and revoke the SERVING credential by name,
  * marked on success (the §13.6 sweep's terminal-row retry backstops any failure). Idempotent for
- * an already-terminal row (`transitioned: false`, the marks still retried).
+ * an already-terminal row (`transitioned: false`, the mark still retried).
+ *
+ * **The CALLER half is not acted on, and `fullyRevoked` is about the serving half alone.** No
+ * production writer stages a credential row at the caller id, so there is nothing at that key to
+ * revoke and nothing for a later pass to retry. SPEC §13.6 still says both ids are revoked by
+ * name; the amendment that records why the caller half has no row is held on AGTEC-9327, and
+ * until it lands this function and the spec disagree on that one point.
  *
  * TWO STORES, because the two rows live in two buckets: the session row is in the dedicated
  * `cotal_sessions_<space>` store, and the credential rows it names are auth-store families
@@ -364,7 +370,8 @@ export async function closeSession(
   const hooks = { ledger, revokeCredential };
   // A row the core parser refuses answers the SAME refusal as an absent one: no party check can
   // run on bytes that are not a row, and telling "unreadable" from "not yours" rebuilds the oracle
-  // the fixed refusal removes. The sweep's §3.4 rule ends such a row; this route never writes it.
+  // the fixed refusal removes. The expiry sweep's own rule for a refused row ends such a row
+  // (`endRefusedRow` in session-store-sweep.ts); this route never writes it.
   let row: SessionLedgerRow | undefined;
   try {
     row = await ledger.read(args.sessionId);
@@ -385,18 +392,29 @@ export async function closeSession(
   const to: SessionTerminalState = c.kind === "operator" ? (args.to ?? "closed") : "closed";
   if (c.kind !== "operator" && args.to !== undefined && args.to !== "closed") throw refuseClose();
   const transitioned = await hooks.ledger.transitionTerminal(args.sessionId, to);
-  // Containment: revoke both halves and report whether it COMPLETED. The row transition blocks
-  // NEW release/connect, but a mint-time revocation is not verified live eviction (the §13.1
-  // barrier's evictPrincipal step, named D13 wiring), so close never silently claims success.
-  // CRITICAL race guard: an ABSENT credential row is left UNMARKED, not confirmed — a close
-  // racing an in-flight redemption's stage (issuing → close → stage creates the deterministic
-  // rows AFTER close) must not durably mark a half "collected" before its row exists, or the
-  // sweep would skip the eventually-staged credential. Only a half whose row EXISTED and was
-  // revoked is marked; every absent half is the sweep's retry backstop.
+  // Containment: revoke the SERVING half and report whether it COMPLETED. The row transition
+  // blocks NEW release/connect, but a mint-time revocation is not verified live eviction (the
+  // §13.1 barrier's evictPrincipal step, named D13 wiring), so close never silently claims
+  // success. CRITICAL race guard: an ABSENT credential row is left UNMARKED, not confirmed — a
+  // close racing an in-flight redemption's stage (issuing → close → stage creates the
+  // deterministic rows AFTER close) must not durably mark a half "collected" before its row
+  // exists, or the sweep would skip the eventually-staged credential. Only a half whose row
+  // EXISTED and was revoked is marked; an absent half is the sweep's retry backstop.
   //
-  // The CALLER half is not acted on here: no production writer stages a row at the caller id, the
-  // flag is not required for a row to be collected, and the sweep does not set it either.
-  const after = await hooks.ledger.read(args.sessionId);
+  // The CALLER half is not acted on here and `fullyRevoked` says nothing about it: no production
+  // writer stages a row at the caller id, the flag is not required for a row to be collected, and
+  // the sweep does not set it either.
+  //
+  // The re-read is inside the try: between the first read and this one the row can become
+  // unparseable, and the refusal that raises must not travel to a caller as a message of its own
+  // when the transition above may already have landed.
+  let after: SessionLedgerRow | undefined;
+  try {
+    after = await hooks.ledger.read(args.sessionId);
+  } catch {
+    return { transitioned, fullyRevoked: false };
+  }
+  // `fullyRevoked` reports the SERVING half, which is the only half this operation acts on.
   let fullyRevoked = true;
   if (!after) {
     fullyRevoked = false;

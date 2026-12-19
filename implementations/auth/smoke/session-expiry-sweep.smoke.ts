@@ -102,13 +102,13 @@ try {
   const plant = async (
     state: "active" | SessionTerminalState,
     expMs: number,
-    serving: "digest" | "literal" | "literal-staged" | "literal-deleted" = "digest",
+    serving: "digest" | "digest-unstaged" | "literal" | "literal-staged" | "literal-deleted" = "digest",
     revoked = { caller: false, serving: false },
   ): Promise<SessionLedgerRow & { ledger: ReturnType<typeof kvSessionLedger> }> => {
     const sessionId = mintLifecycleUid(), instanceId = mintLifecycleUid();
     const staged = await stageAgentMint(registry, { lifecycleUid: uid, credentialId: `${sessionId}.c`, holderPrincipal: "local.worker", sourceChain: ["root"], exp: Date.now() + 600_000 });
     await finalizeAgentMint(registry, staged);
-    const credServing = serving === "digest" ? credentialIdOf(`serving-${sessionId}`) : `${sessionId}.s`;
+    const credServing = serving.startsWith("digest") ? credentialIdOf(`serving-${sessionId}`) : `${sessionId}.s`;
     if (serving === "digest" || serving === "literal-staged") await stageServing(instanceId, credServing);
     if (serving === "literal-deleted") {
       await stageServing(instanceId, credServing);
@@ -140,12 +140,16 @@ try {
   const noEntry = await plant("closed", Date.now() + 600_000, "literal");
   const literalStaged = await plant("closed", Date.now() + 600_000, "literal-staged");
   const literalDeleted = await plant("closed", Date.now() + 600_000, "literal-deleted");
-  check("the planted rows start as planted: a digest row past its exp, a live one, and three literal rows whose keys read absent, present and deleted",
+  // The shape a manager is in between `createIssuing` and its stage: a DIGEST serving id whose
+  // key holds nothing yet. It is the shape production writes, so the race guard has to cover it.
+  const digestUnstaged = await plant("closed", Date.now() + 600_000, "digest-unstaged");
+  check("the planted rows start as planted: a digest row past its exp, a live one, three literal rows whose keys read absent, present and deleted, and a digest row with no key yet",
     (await expiredDigest.ledger.read(expiredDigest.sessionId))?.state === "active" &&
     (await servingRowState(expiredDigest)) === "active" && (await callerRowState(expiredDigest)) === "active" &&
     (await servingRowState(noEntry)) === "absent" && (await servingRowState(literalStaged)) === "active" &&
-    ["DEL", "PURGE"].includes(await servingRowState(literalDeleted)),
-    { noEntry: await servingRowState(noEntry), staged: await servingRowState(literalStaged), deleted: await servingRowState(literalDeleted) });
+    ["DEL", "PURGE"].includes(await servingRowState(literalDeleted)) &&
+    (await servingRowState(digestUnstaged)) === "absent",
+    { noEntry: await servingRowState(noEntry), staged: await servingRowState(literalStaged), deleted: await servingRowState(literalDeleted), digestUnstaged: await servingRowState(digestUnstaged) });
 
   // A bare-key row: no instance in its key, so the sweep moves it terminal and routes neither id.
   const bareId = mintLifecycleUid(), bareInstance = mintLifecycleUid();
@@ -208,7 +212,7 @@ try {
     await until(() => servingRowState(expiredDigest), v => v === "revoked") === "revoked" &&
     (await callerRowState(expiredDigest)) === "active");
 
-  // 1b. §6 cell 2g's in-run CONTROL. The cell above ran through the shipped service's own sweep
+  // 1b. The in-run CONTROL for where the serving revoke runs. The cell above ran through the shipped service's own sweep
   // against a broker enforcing grants, so it is already a measurement of where that revoke runs.
   // What it cannot show on its own is WHY it worked: a revoke that silently wrote nothing and a
   // revoke the broker accepted both leave a row that reads revoked afterwards if something else
@@ -255,7 +259,7 @@ try {
   check("a live session is left alone: still active, nothing revoked",
     untouched?.state === "active" && !untouched.revoked.serving && (await servingRowState(live)) === "active", untouched);
 
-  // 3. §3.3 row 1. A terminal row whose `<sessionId>.s` key holds NO entry is collected with no
+  // 3. A terminal row whose `<sessionId>.s` key holds NO entry is collected with no
   // revoke, and NOTHING is written to the row: the half is re-derived by the read on every pass.
   const noEntryBefore = await revisionOf(scopedKey(noEntry));
   await wait(SWEEP_MS * 4);
@@ -265,13 +269,35 @@ try {
     (await revisionOf(scopedKey(noEntry))) === noEntryBefore && (await servingRowState(noEntry)) === "absent",
     { noEntryBefore, now: await revisionOf(scopedKey(noEntry)), row: noEntryAfter });
 
-  // 4. §3.3 row 2. The same spelling with a credential at the key takes the digest path.
+  // 3b. THE RACE THE KEYED READ EXISTS FOR, on the shape production actually writes. A digest
+  // serving id whose key holds nothing is the manager between its row create and its stage. An
+  // earlier cut of this build read the key only for the `<sessionId>.s` spelling and took every
+  // digest as present, so a pass in that window marked the half collected and no later pass ever
+  // looked again — the credential that landed a moment afterwards lived to its own expiry. The
+  // row must stay unmarked here, and the stage that lands next must still be found.
+  const unstagedBefore = await revisionOf(scopedKey(digestUnstaged));
+  await wait(SWEEP_MS * 4);
+  const unstagedAfter = await digestUnstaged.ledger.read(digestUnstaged.sessionId);
+  check("a digest serving id whose key holds nothing yet is NOT marked collected, and the row is not written",
+    unstagedAfter?.revoked.serving === false &&
+    (await revisionOf(scopedKey(digestUnstaged))) === unstagedBefore,
+    { unstagedBefore, now: await revisionOf(scopedKey(digestUnstaged)), row: unstagedAfter });
+  // …and the control that makes the cell above mean something: once the credential exists, a
+  // later pass finds it. Without that, "not marked" could just as well be a sweep that stopped.
+  await stageServing(digestUnstaged.serving.instanceId, digestUnstaged.credServing);
+  const unstagedCollected = await until(() => digestUnstaged.ledger.read(digestUnstaged.sessionId), r => r?.revoked.serving === true);
+  check("…and once the stage lands, a later pass revokes that same half and marks it",
+    unstagedCollected?.revoked.serving === true &&
+    await until(() => servingRowState(digestUnstaged), v => v === "revoked") === "revoked",
+    { unstagedCollected, key: await servingRowState(digestUnstaged) });
+
+  // 4. The same spelling with a credential at the key takes the digest path.
   const stagedAfter = await until(() => literalStaged.ledger.read(literalStaged.sessionId), r => r?.revoked.serving === true);
   check("a literal serving id whose key holds a credential is revoked by name and marked",
     stagedAfter?.revoked.serving === true && await until(() => servingRowState(literalStaged), v => v === "revoked") === "revoked",
     stagedAfter);
 
-  // 5. §3.3 row 3. A deletion marker is not absence: nothing is marked, the row is not collected,
+  // 5. A deletion marker is not absence: nothing is marked, the row is not collected,
   // and the key is reported on consecutive passes, which is what the row-phase report buys.
   const deletedAfter = await literalDeleted.ledger.read(literalDeleted.sessionId);
   const markerReports = () => log.filter((l) => l.includes(epcredRowKey(MANAGER_ENDPOINT, literalDeleted.serving.instanceId, literalDeleted.credServing))).length;
@@ -279,14 +305,14 @@ try {
     deletedAfter?.revoked.serving === false && await until(markerReports, n => n >= 2) >= 2,
     { row: deletedAfter, reports: markerReports() });
 
-  // 6. §3.5. A bare-key row past its exp is moved terminal and routes neither id.
+  // 6. A bare-key row past its exp is moved terminal and routes neither id.
   const bareAfter = await until(() => bareLedger.read(bareId), r => r?.state === "expired");
   check("a bare-key row past its exp is moved terminal and neither of its ids is routed",
     bareAfter?.state === "expired" && bareAfter.revoked.serving === false && bareAfter.revoked.caller === false &&
     (await rowState(epcredRowKey(MANAGER_ENDPOINT, bareInstance, bareServing))) === "active",
     bareAfter);
 
-  // 7. §3.4. A refused row past its exp is moved terminal with only `state` changed, and the
+  // 7. A refused row past its exp is moved terminal with only `state` changed, and the
   // credential its poisoned fields name is still active: no key was computed from those fields.
   const refusedRaw = await until(async () => {
     const e = await sessionsKv.get(`session.${refusedInstance}.${refusedId}`);
@@ -298,7 +324,7 @@ try {
   check("and the credential its refused fields name was never revoked",
     (await rowState(epcredRowKey(MANAGER_ENDPOINT, refusedInstance, refusedServing))) === "active");
 
-  // 8. §3.4, the other two shapes: in life, and not an object.
+  // 8. The other two refused shapes: in life, and not an object.
   const inLifeEntry = await sessionsKv.get(`session.${inLifeInstance}.${inLifeId}`);
   const inLifeRaw = inLifeEntry?.operation === "PUT" ? JSON.parse(new TextDecoder().decode(inLifeEntry.value)) as Record<string, unknown> : undefined;
   check("an in-life parse-refused row is reported and left active, and a value that is not an object is left byte-identical",
