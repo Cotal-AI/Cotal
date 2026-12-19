@@ -296,6 +296,9 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const bootLog = join(bootDir, `${name}.${launchToken}.log`);
   const bootFd = openPrivateAppend(bootLog);
   process.on("exit", () => closeSync(bootFd));
+  // The server's own output can repeat an MCP server's command, URL or error text, so it goes to the
+  // private boot log only. The launcher's own lines go to both.
+  const bootLogOnly = (d: Buffer | string): void => { writeFileSync(bootFd, d); };
   const bootOutput = (d: Buffer | string): void => {
     writeFileSync(bootFd, d);
     process.stderr.write(d);
@@ -337,23 +340,19 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       viewer?.close();
     });
 
-  // Scan the server's output for the plugin's session handshake; forward boot logs to our stderr
-  // until the TUI takes over the terminal (after that, drop them so they can't corrupt its display).
+  // Scan the server's output for the plugin's session handshake, and keep it in the private boot log
+  // until the TUI takes over the terminal.
   let sessionId: string | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
   // The plugin's last line before the handshake. A host shows only the launcher's final row as the
   // cause of a failed launch (the Manager's `last output`), so the exit line below repeats it.
   let connectorLine: string | undefined;
-  let lastOutput = "";
   const scanner = (): ((d: Buffer) => void) => {
     const decoder = new StringDecoder("utf8");
     let partial = "";
     return (d) => {
-      if (!attached) {
-        lastOutput = (lastOutput + d.toString()).slice(-4000);
-        bootOutput(d);
-      }
+      if (!attached) bootLogOnly(d);
       if (sessionId) return;
       const lines = (partial + decoder.write(d)).split("\n");
       partial = lines.pop() ?? "";
@@ -402,8 +401,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     }
     if (!bootFailed && !stopping) bootOutput(
       `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
-        (connectorLine ? `Last connector message: ${connectorLine}. ` : "") +
-        (lastOutput.trim() ? `Last output: ${lastOutput.trim().split(/\r?\n/).slice(-2).join(" | ")}\n` : "\n"),
+        (connectorLine ? `Last connector message: ${connectorLine}\n` : "Read the boot log for the server's output.\n"),
     );
     process.exit(bootFailed || cleanupFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });

@@ -86,8 +86,9 @@ async function prepareContracts(): Promise<void> {
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
  * without it the card takes them as they are. `policed` names the role whose `modelPolicy` the agent launched under, and then every
  * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
- * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). `tls` says the connection
- * requires TLS; MCP changes are served only when it is authenticated and TLS.
+ * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). `brokerProtected` says the connection
+ * requires TLS or reaches a loopback broker only; MCP changes are served only when it is authenticated
+ * and protected.
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -98,7 +99,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; tls?: boolean },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; brokerProtected?: boolean },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   await (contractsReady ??= prepareContracts());
@@ -139,7 +140,7 @@ export async function openAgentEndpoint(
   // owner, so an open mesh answers every revision 11 command `unimplemented`.
   let onNative = (): void => {};
   const native = nativeLaneFor(ep.runtimeId, { warn });
-  // MCP changes carry definitions in clear, so they are served only over verified TLS as well.
+  // MCP changes carry definitions in clear, so they are served only over a protected connection too.
   const mcp = mcpLaneFor(ep.runtimeId, native, { warn });
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
@@ -156,7 +157,7 @@ export async function openAgentEndpoint(
   steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
-  const detachMcp = mcp.attach(opts.dispatcher?.mcp, authed && opts.tls === true);
+  const detachMcp = mcp.attach(opts.dispatcher?.mcp, authed && opts.brokerProtected === true);
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;

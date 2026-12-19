@@ -157,6 +157,8 @@ interface ActionRecord {
   expiresAt?: number;
   /** The hand-over's own answer came, or its bound passed: a later hand-over answer changes nothing. */
   answered: boolean;
+  /** A sign-in link was handed over and has not expired. The link itself is not kept. */
+  signingIn?: boolean;
   settled: boolean;
   expiry?: ReturnType<typeof setTimeout>;
 }
@@ -520,7 +522,11 @@ export class NativeLane {
         if (replied) return;
         replied = true;
         clearTimeout(timer);
-        resolve({ ok: true, data: this.output(record) });
+        const out = this.output(record);
+        // The sign-in link goes out in this one reply. The record keeps no copy, so a later read
+        // answers `applying` until the sign-in settles or expires.
+        if (record.state.status === "authorizing") record.state = { status: "applying" };
+        resolve({ ok: true, data: out });
       };
       const timer = setTimeout(() => {
         // The hand-over has no answer in time: unknown, and a later answer of the hand-over is ignored.
@@ -561,6 +567,7 @@ export class NativeLane {
       const at = Math.min(until, this.wall() + AGENT_NATIVE_SIGN_IN_TTL_MS);
       if (at <= this.wall()) return this.mark(r, { status: "unknown" });
       r.expiresAt = at;
+      r.signingIn = true;
       this.mark(r, { status: "authorizing", url: res.url, expiresAt: iso(at) });
       this.expireAt(r, at);
       return;
@@ -594,11 +601,11 @@ export class NativeLane {
   }
 
   /** A sign-in link stops counting at its expiry, whether or not anyone reads it: the state becomes
-   *  `unknown`, the link is dropped, and the counter moves. */
+   *  `unknown` and the counter moves. */
   private expireAt(r: ActionRecord, at: number): void {
     clearTimeout(r.expiry);
     r.expiry = setTimeout(() => {
-      if (!r.settled && r.state.status === "authorizing") this.mark(r, { status: "unknown" });
+      if (!r.settled && r.signingIn) { r.signingIn = false; this.mark(r, { status: "unknown" }); }
     }, Math.max(0, at - this.wall()));
     r.expiry.unref?.();
   }
@@ -614,7 +621,7 @@ export class NativeLane {
 
   private mark(r: ActionRecord, state: NativeActionState): void {
     r.state = state;
-    if (state.status !== "authorizing") { clearTimeout(r.expiry); r.expiry = undefined; }
+    if (state.status !== "authorizing" && !(r.signingIn && state.status === "applying")) { clearTimeout(r.expiry); r.expiry = undefined; r.signingIn = false; }
     this.bump();
   }
 

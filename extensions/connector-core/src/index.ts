@@ -60,7 +60,7 @@ export {
 } from "./native-lane.js";
 export { McpLane, McpRefused, proves, type McpApplyRequest, type McpDispatcher } from "./mcp-lane.js";
 export { Confidential } from "./confidential.js";
-export { cotalHomeDir, hostAccount } from "./host-account.js";
+export { cotalHomeDir, hostAccount, protectedBroker } from "./host-account.js";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
   PROMPT_SUMMARY_MAX_BYTES,

@@ -1146,7 +1146,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
     host.emit("native", "mcpServer/oauthLogin/completed", { name: "oauth", threadId: THREAD, loginId: "login-1", success: true });
     const done = lane.state({ runtimeId: "rt-codex", key: k }, caller);
     check("sign-in: a completion for another login settles nothing; Codex's success for this login settles applied",
-      still.ok && still.data.state.status === "authorizing" && done.ok && done.data.state.status === "applied", { still, done });
+      still.ok && still.data.state.status === "applying" && done.ok && done.data.state.status === "applied", { still, done });
     const none = await act(lane, await page(lane, "mcp"), other.id);
     check("sign-in: a server Codex does not report needing a sign-in is refused before Codex is asked", (!none.ok || none.data.state.status === "refused") && logins(host).length === 1, none);
   }

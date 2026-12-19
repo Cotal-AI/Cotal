@@ -137,7 +137,7 @@ export interface CommandDispatcher {
    *  the owner. Without it, all three are `unimplemented`. */
   readonly native?: NativeDispatcher;
   /** What the connector provides to serve `mcp-templates`, `mcp-change` and `mcp-change-state`
-   *  (SPEC 13.22, revision 17). Served only where the mesh authenticates the owner over verified TLS.
+   *  (SPEC 13.22, revision 17). Served only where the mesh authenticates the owner over TLS or loopback.
    *  Without it, all three are `unimplemented`. */
   readonly mcp?: McpDispatcher;
 }

@@ -13,7 +13,7 @@ import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type HostAccount, type McpChangeInput, type McpEvidence } from "@cotal-ai/core";
 import { Confidential } from "../src/confidential.js";
-import { hostAccount } from "../src/host-account.js";
+import { hostAccount, protectedBroker } from "../src/host-account.js";
 import { McpLane, McpRefused, type McpApplyRequest, type McpDispatcher } from "../src/mcp-lane.js";
 
 const { check, finish } = createSuite();
@@ -52,6 +52,19 @@ console.log("\naccount");
   const odd = mkdtempSync(join(tmpdir(), "cotal-mcp-acct-"));
   mkdirSync(join(odd, "daemon", "accounts", "not-an-account"), { recursive: true });
   check("a record Cotal cannot read is unknown", hostAccount(odd) === "unknown");
+}
+
+// ── the broker connection ──
+console.log("\nbroker connection");
+{
+  check("plaintext to a remote broker is not protected; the same broker with TLS is",
+    !protectedBroker("nats://broker.example.test:4222", false) && protectedBroker("nats://broker.example.test:4222", true));
+  check("a loopback broker is protected without TLS: localhost, 127.x, ::1 and a bare host:port",
+    protectedBroker("nats://127.0.0.1:4222", false) && protectedBroker("nats://localhost:4222", false) && protectedBroker("nats://[::1]:4222", false)
+    && protectedBroker("127.0.0.2:4222", false) && protectedBroker("wss://broker.example.test", false));
+  check("a list with one remote plaintext server is not protected; an empty or broken list is not either",
+    !protectedBroker("nats://127.0.0.1:4222,nats://10.0.0.5:4222", false) && !protectedBroker("", false) && !protectedBroker("nats://[bad", false)
+    && !protectedBroker("nats://127.0.0.1.example.test:4222", false));
 }
 
 // ── the lane ──

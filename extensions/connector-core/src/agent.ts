@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { protectedBroker } from "./host-account.js";
 import {
   AGENT_LABEL_META_KEY,
   AGENT_NAMING_META_KEY,
@@ -639,7 +640,7 @@ export class MeshAgent extends EventEmitter {
         showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
         policed: this.config.modelPolicy,
         authed: isAuthed(this.config),
-        tls: this.config.tls,
+        brokerProtected: protectedBroker(this.config.servers, this.config.tls),
         dispatcher: this.options.commands,
         onQueued: () => {
           if (!this.quiesced) this.emit("command");

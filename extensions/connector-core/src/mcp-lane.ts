@@ -105,7 +105,8 @@ export class McpLane {
     this.runtime ??= { id: runtime.id, startedAt: runtime.startedAt };
   }
 
-  /** `sealed`: the connection authenticates the owner and is TLS-verified. Only then is anything served. */
+  /** `sealed`: the connection authenticates the owner and is protected (TLS, or loopback only). Only
+   *  then is anything served. */
   attach(dispatcher: McpDispatcher | undefined, sealed: boolean): () => void {
     this.attached++;
     this.dispatcher = dispatcher;

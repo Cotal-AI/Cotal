@@ -104,7 +104,7 @@ try {
       stderr.includes(`Install a supported OpenCode in place of ${oldBin},`) && !stderr.includes(shadow), result);
   });
 
-  await check("a failed boot retains complete private server output after exit", async () => {
+  await check("a failed boot keeps the server's output in the private boot log, and the launcher's own output carries none of it", async () => {
     const failedBoot = launch({ STUB_FAIL: "1" });
     const code = await failedBoot.exited;
     const logs = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
@@ -112,7 +112,8 @@ try {
     const log = readFileSync(join(bootDir, logs[0]), "utf8");
     expect(log.includes("first-run dependency preparation") && log.includes("dependency install refused"), { log });
     expect((statSync(join(bootDir, logs[0])).mode & 0o777) === 0o600, { mode: statSync(join(bootDir, logs[0])).mode });
-    expect(failedBoot.out().includes(`boot log: ${join(bootDir, logs[0])}`) && failedBoot.out().trimEnd().endsWith("Last output: first-run dependency preparation | dependency install refused"), { out: failedBoot.out() });
+    expect(failedBoot.out().includes(`boot log: ${join(bootDir, logs[0])}`) && !failedBoot.out().includes("dependency install refused")
+      && !failedBoot.out().includes("first-run dependency preparation"), { out: failedBoot.out() });
   });
 
   await check("OpenCode 2 without the idle opt-out refuses before starting a server", async () => {
@@ -127,7 +128,8 @@ try {
     const early = launch({ STUB_CLEAN_EXIT: "1" });
     const code = await early.exited;
     const last = early.out().split("\n").filter((line) => line.trim()).at(-1) ?? "";
-    expect(code === 1 && last.includes("OpenCode exited before its Cotal session was ready (code 0)") && last.endsWith("Last output: first-run dependency preparation | serve stopped early"), { code, last });
+    expect(code === 1 && last.includes("OpenCode exited before its Cotal session was ready (code 0)") && last.endsWith("Read the boot log for the server's output.")
+      && !early.out().includes("serve stopped early"), { code, last });
   });
 
   await check("a boot the plugin refused ends on the plugin's own reason", async () => {

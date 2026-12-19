@@ -390,7 +390,10 @@ export class NativeView {
     const r = this.records.get(key);
     if (!r) return undefined;
     const next: NativeActionState = nativeStateFits(r.action, state) ? state : { status: "unknown" };
-    if (!isSettled(r.state) && (!r.gone || isSettled(next))) r.state = next;
+    // The agent sends a sign-in link in one reply only and later reads answer `applying`, so a link
+    // this session holds stays until it expires or the sign-in settles.
+    const keepsLink = r.state.status === "authorizing" && next.status === "applying";
+    if (!isSettled(r.state) && !keepsLink && (!r.gone || isSettled(next))) r.state = next;
     return this.read(r);
   }
 

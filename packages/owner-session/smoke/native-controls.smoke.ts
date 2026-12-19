@@ -109,6 +109,13 @@ console.log("the reducer");
   const signIn = v.observe("k3".padEnd(20, "k"), { status: "authorizing", url, expiresAt: new Date(wall + 60_000).toISOString() });
   check("a sign-in's read carries its link", signIn?.state.status === "authorizing" && (signIn.state as { url: string }).url === url);
   check("...and the state a UI draws carries its expiry and never its link", !JSON.stringify(v.state()).includes("auth.example") && v.state().actions.some((a) => a.state.status === "authorizing"));
+  const reread = v.observe("k3".padEnd(20, "k"), { status: "applying" });
+  check("a later read that answers applying keeps the link the reader holds; a settled answer still settles it",
+    reread?.state.status === "authorizing" && (reread.state as { url: string }).url === url);
+  v.sent({ key: "k5".padEnd(20, "k"), action: "mcp-sign-in", resourceId: rid("mcp8"), process: pin1 });
+  v.observe("k5".padEnd(20, "k"), { status: "authorizing", url, expiresAt: new Date(wall + 60_000).toISOString() });
+  v.observe("k5".padEnd(20, "k"), { status: "applying" });
+  check("(control) the applied answer settles the held sign-in", v.observe("k5".padEnd(20, "k"), { status: "applied" })?.state.status === "applied");
   wall += 60_000;
   check("past its expiry the sign-in reads unknown and its link is gone from memory", v.held("k3".padEnd(20, "k"))?.state.status === "unknown" && !JSON.stringify(v.held("k3".padEnd(20, "k"))).includes("auth.example"));
   v.sent({ key: "k4".padEnd(20, "k"), action: "checkpoint-preview", resourceId: rid("cp"), process: pin1 });
