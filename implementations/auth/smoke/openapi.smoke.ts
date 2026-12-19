@@ -330,9 +330,14 @@ try {
   // than reusing the ones captured before the restart.
   const liveInfo = loadAuthServiceInfo(dir);
   assert(liveInfo);
-  const closeNc = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), 'provisioner'), tls: false }), reconnect: false });
+  // The ledger write rides the `session-ledger` profile, pinned to the instance whose rows it
+  // plants. A provisioner cannot do it: `createIssuing` reads the row back with a leader-served
+  // STREAM.MSG.GET on the sessions bucket, which that profile does not carry, and the fixture would
+  // fail on a permissions violation rather than on anything the close route does.
+  const closeInstance = mintLifecycleUid();
+  const closeNc = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), 'session-ledger', { sessionLedger: { instanceId: closeInstance } }), tls: false }), reconnect: false });
   try {
-    const sessionId = mintSessionId(), instanceId = mintLifecycleUid();
+    const sessionId = mintSessionId(), instanceId = closeInstance;
     const ledger = kvSessionLedger(await new Kvm(closeNc).open(sessionsBucket(space)), instanceId);
     assert.equal(await ledger.createIssuing({
       sessionId, endpoint: MANAGER_ENDPOINT, serving: { instanceId, epoch: 1 },
