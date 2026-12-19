@@ -430,7 +430,11 @@ no ledger scope, because the session grant is the authority. The exchange takes 
 login proof and leader-reads the redeemed `session.<id>` row. It issues the bearer only when the row
 names that same session, is active and unexpired, its signature equals the presented grant's, its holder is this owner and
 actor at this lifecycle, its endpoint and serving epoch match, and the serving manager's gate is open
-at that epoch. The callout repeats the same check at connect and mints the session's caller rails
+at that epoch. When that manager's service status declares its session signing anchors, the exchange
+also verifies the presented grant against them and requires the grant to name this session and this
+owner, actor and lifecycle as its holder. A row rewritten to name someone else then issues no bearer.
+A manager that started before 0.211.2 declares no anchors and is decided on the row alone. A later
+minor release removes the row-only path. The callout repeats the row check at connect and mints the session's caller rails
 with the grant's expiry instead of the bearer's. The callout records the session ID and the
 broker's server and connection IDs before releasing access. The record includes the observed
 session revision and a MAC under the auth host's account signing secret, bound to the space,

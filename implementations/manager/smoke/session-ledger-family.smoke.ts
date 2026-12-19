@@ -74,7 +74,7 @@ try {
   // Count the status writes the session signer makes after registration. None at boot means the
   // registration's own first status carried the anchor.
   const S = (mgr as unknown as { servePlane: {
-    sessionSigner: { keyId: string; sign(input: Uint8Array): Uint8Array; renew(publish: (anchors: SignerAnchor[]) => Promise<void>, now?: number): Promise<string | undefined> };
+    sessionSigner: { keyId: string; sign(input: Uint8Array): Uint8Array; anchors(now?: number): SignerAnchor[]; renew(publish: (anchors: SignerAnchor[]) => Promise<void>, now?: number): Promise<string | undefined> };
     publishSessionAnchors(anchors: readonly SignerAnchor[]): Promise<void>;
     serviceServe: { grant: { epoch: number } };
   } }).servePlane;
@@ -198,6 +198,21 @@ try {
     check("ANCHORS the attempt after the hold-off publishes and then signs, under a key id never used before",
       retried === `${g0}-g3` && S.sessionSigner.keyId === retried && keyIds(last.status).join() === `${g0},${g0}-g1,${g0}-g3` && verifies(anchorOf(last.status, `${g0}-g3`)),
       { retried, keyIds: keyIds(last.status) });
+
+    // A status write that leaves out the key in use. Nothing in the product makes one today.
+    const throwsOnSign = (): string | undefined => {
+      try { S.sessionSigner.sign(new Uint8Array([1])); return undefined; } catch (e) { return e instanceof Error ? e.message : String(e); }
+    };
+    const full = last.status.sessionAnchors as SignerAnchor[];
+    await S.publishSessionAnchors(full.filter((anchor) => anchor.keyId !== retried));
+    const dropped = await readStatus();
+    const refusal = throwsOnSign();
+    await S.publishSessionAnchors(full);
+    const restored = await readStatus();
+    check("ANCHORS the key in use does not sign while the status carries no anchor for it, and signs again once the status names it",
+      !keyIds(dropped.status).includes(retried!) && /has no anchor in this manager's service status/.test(refusal ?? "") &&
+        keyIds(restored.status).includes(retried!) && throwsOnSign() === undefined && verifies(anchorOf(restored.status, retried!)),
+      { dropped: keyIds(dropped.status), refusal, restored: keyIds(restored.status) });
   }
 
   console.log(`\nsession-ledger-family smoke: ${pass} passed, ${fail} failed`);
