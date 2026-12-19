@@ -656,7 +656,21 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         aheadFresh.sort(byTsThenId);
         const fresh = [...clocked, ...aheadFresh];
         const aheadIds = new Set(aheadFresh.map((i) => i.recvKey));
-        const focusWarning = () => [inboxConnectionWarning(agent), lossNotes, droppedNote(recall.droppedChannels), aheadNote(aheadWithheld)]
+        // ONLY the sequence-gap reason is throttled. A channel recall could not read, or whose copy
+        // this read could not place, is named every time, because that warning travels with the
+        // item a reader is pulling and tells it the context around that item is incomplete. A
+        // plugin channel instead trips the gap test on most reads, since a sibling on the shared
+        // stream leaves a position this window cannot account for, and repeating one identical
+        // sentence for that tells a reader nothing it does not already have. The mark is taken
+        // HERE because this is the only place the list becomes words a reader sees, and memoized
+        // so a second call to this builder renders the same sentence instead of an empty one.
+        // A result without the list throttles nothing, so a caller that does not report the split
+        // still shows every warning it would have shown before.
+        const gaps = recall.gapOnly ?? [];
+        const alwaysNamed = recall.droppedChannels.filter((c) => !gaps.includes(c));
+        let shown: string[] | undefined;
+        const focusWarning = () => [inboxConnectionWarning(agent), lossNotes,
+          droppedNote((shown ??= [...alwaysNamed, ...agent.takeUnshownDropped(gaps)])), aheadNote(aheadWithheld)]
           .filter(Boolean)
           .join(" ");
         // Taken after recall, which can hand an id-less message back into the buffer (#662).
