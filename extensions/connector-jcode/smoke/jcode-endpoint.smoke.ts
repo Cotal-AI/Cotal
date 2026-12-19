@@ -294,6 +294,38 @@ console.log("a turn's run closes with the turn's outcome");
   s.stop();
 }
 
+{
+  const s = seat();
+  // The attached terminal can run a tool and fail without a session_status frame.
+  s.frame("turn_stopped", { reason: "failure" });
+  s.client.emit("harness_error", { ev: "error", code: "internal", message: "unscoped detail" });
+  check("a terminal stop waits for turn_done", s.closes.length === 0, s.closes);
+  s.frame("turn_done", { session_id: "another" });
+  s.frame("turn_done");
+  check("a scoped terminal failure without busy closes as an error without the unscoped detail",
+    s.closes.length === 1 && s.closes[0]!.startsWith("error:") && !s.closes[0]!.includes("unscoped detail"), s.closes);
+  s.closes.length = 0;
+  s.frame("turn_done");
+  check("the next terminal turn finishes normally", JSON.stringify(s.closes) === '["finished"]', s.closes);
+  s.closes.length = 0;
+  s.frame("turn_stopped", { session_id: "another", reason: "failure" });
+  s.client.emit("turn_stopped", { ev: "turn_stopped", reason: "failure" });
+  s.frame("turn_stopped", { reason: "interrupted" });
+  s.frame("turn_done");
+  check("foreign, unscoped and non-failure stops do not mark a turn failed", JSON.stringify(s.closes) === '["finished"]', s.closes);
+  s.closes.length = 0;
+  s.hostState.hostRun = true;
+  s.frame("turn_stopped", { reason: "failure" });
+  s.frame("turn_done");
+  check("the host still owns its own failed turn's close", s.closes.length === 0, s.closes);
+  s.hostState.hostRun = false;
+  s.frame("turn_stopped", { reason: "failure" });
+  s.hostState.sessionId = "replacement";
+  s.frame("turn_done", { session_id: "replacement" });
+  check("a replacement session does not inherit the stop", JSON.stringify(s.closes) === '["finished"]', s.closes);
+  s.stop();
+}
+
 console.log("Jcode usage");
 {
   const s = seat();
