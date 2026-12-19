@@ -65,14 +65,48 @@ export async function checkDiscoveryHost({ account, server, implementation, call
   await checkReceiptPermissions(space, suite);
   const authority = await openAuthAuthorityPlane({ server, space, dir: stateDir, identityRoot: stateDir, identityStore: store, dataAccount, log });
   let fixture: Awaited<ReturnType<typeof openReceiptFixture>> | undefined;
+  const overlap = observeListingDrain(implementation);
   try {
     fixture = await openReceiptFixture(server, account);
-    await checkRegistryDiscovery({ caller, connection, space, suite, fixture, openHost: (readDiscoveryDecision, onStart) => openAuthRegistry({
+    await checkRegistryDiscovery({ caller, connection, space, suite, fixture, overlap, openHost: (readDiscoveryDecision, onStart) => openAuthRegistry({
       server, space, dataAccount, store, signal: new AbortController().signal, log, readDiscoveryDecision,
       onCustody: () => {}, onFailure: (reason) => { throw new Error(reason); },
-      implementation: { ...implementation, start: async (inputs) => { onStart(); return implementation.start(inputs); } },
+      implementation: { ...overlap.implementation, start: async (inputs) => { onStart(); return overlap.implementation.start(inputs); } },
     }) });
   } finally { await fixture?.close(); await authority.close(); }
+}
+
+function observeListingDrain(implementation: RegistryService) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const stopping = Promise.withResolvers<void>();
+  const order: string[] = [];
+  let armed = false;
+  return {
+    arm: () => { armed = true; }, entered: entered.promise, release: release.resolve, stopping: stopping.promise, order,
+    implementation: {
+      ...implementation,
+      async start(inputs: Parameters<RegistryService["start"]>[0]) {
+        const check = inputs.checkListingDiscovery;
+        assert.ok(check);
+        let checks = 0;
+        const handle = await implementation.start({ ...inputs, async checkListingDiscovery() {
+          if (armed && ++checks === 2) {
+            // The real handler calls this after calculating the page, before it can return it.
+            entered.resolve();
+            await release.promise;
+            try { await check(); }
+            finally { order.push("listing check finished"); }
+          } else await check();
+        } });
+        let drain: Promise<void> | undefined;
+        return { ...handle, stop() {
+          stopping.resolve();
+          return drain ??= handle.stop().then(() => { order.push("handler drained"); });
+        } };
+      },
+    },
+  };
 }
 
 async function checkReceiptPermissions(space: string, suite: ReturnType<typeof createSuite>): Promise<void> {
@@ -95,10 +129,11 @@ async function checkReceiptPermissions(space: string, suite: ReturnType<typeof c
   suite.check("minted profiles grant neither receipt access nor unscoped tag-store reads", grants.length === 0, grants.join("; "));
 }
 
-async function checkRegistryDiscovery({ caller, connection, space, fixture, openHost, suite }: {
+async function checkRegistryDiscovery({ caller, connection, space, fixture, openHost, overlap, suite }: {
   caller: CotalEndpoint; connection: () => NatsConnection; space: string;
   fixture: Awaited<ReturnType<typeof openReceiptFixture>>;
   openHost: (read: NonNullable<Parameters<typeof openAuthRegistry>[0]["readDiscoveryDecision"]>, onStart: () => void) => ReturnType<typeof openAuthRegistry>;
+  overlap: ReturnType<typeof observeListingDrain>;
   suite: ReturnType<typeof createSuite>;
 }): Promise<void> {
   let fault = false;
@@ -149,13 +184,37 @@ async function checkRegistryDiscovery({ caller, connection, space, fixture, open
     const restored = await caller.listEndpoints({});
     suite.check("RB15: a readable On restores listing without resubscribing", starts === 1 && !restored.unbound && restored.page?.source === "recorded-ceiling");
 
-    await fixture.append(native({ ...nativeStop, revision: 2, changed: true, effectiveChangeId: "stop" }), 4);
-    const closed = await host.refreshDiscovery();
-    suite.check("RB21: a later Stop closes the running registry", closed.state === "off" && closed.closed);
+    await checkListingDrain({ caller, fixture, host, overlap, suite });
     await askClosed();
     suite.check("RB21: the broker reports no responders for endpoints after the close", true);
     suite.check("RB14: registry reconciliation never appends receipt rows", await fixture.count() === 4);
   } finally { await host.close(); }
+}
+
+async function checkListingDrain({ caller, fixture, host, overlap, suite }: {
+  caller: CotalEndpoint; fixture: Awaited<ReturnType<typeof openReceiptFixture>>;
+  host: Awaited<ReturnType<typeof openAuthRegistry>>; overlap: ReturnType<typeof observeListingDrain>;
+  suite: ReturnType<typeof createSuite>;
+}): Promise<void> {
+  overlap.arm();
+  const listing = caller.listEndpoints({}, { deadlineMs: 2000 }).then(result => ({ result }), error => ({ error }));
+  const resultIfPremature = () => listing.then(() => { throw new Error("listing settled before reaching the controlled interleaving"); });
+  try {
+    await Promise.race([overlap.entered, resultIfPremature()]);
+    suite.check("RB21: the in-flight listing reached the real handler's final discovery check", true);
+    await fixture.append(native({ ...nativeStop, revision: 2, changed: true, effectiveChangeId: "stop" }), 4);
+    const closing = host.refreshDiscovery().then(result => {
+      overlap.order.push("close confirmed");
+      return result;
+    });
+    void closing.catch(() => {});
+    await Promise.race([overlap.stopping, closing.then(() => { throw new Error("close confirmed before stopping the registry"); }), resultIfPremature()]);
+    suite.check("RB21: entering the registry stop does not confirm the close while a listing is held", overlap.order.length === 0);
+    overlap.release();
+    const closed = await closing;
+    suite.check("RB21: the admitted listing finishes before a positive close confirmation", closed.state === "off" && closed.closed
+      && overlap.order.join(",") === "listing check finished,handler drained,close confirmed", overlap.order);
+  } finally { overlap.release(); await listing; }
 }
 
 async function checkReceiptReads(suite: ReturnType<typeof createSuite>): Promise<void> {
