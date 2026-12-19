@@ -29,7 +29,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile restore", was: "profile restore", digest: "bc44b55542eb13db3d1ddb2abaec0476c0032b2efa0b939bd9e5dd8ab3e43f4b" },
   { key: "profile delivery", was: "profile delivery", digest: "03ff36b6bada3bd08f090e8b520b1937c40ec4d74c935707c09013f6b4680c83" },
   { key: "profile membership-rw", was: "profile membership-rw", digest: "7b72debc2744f07cdb54d0893277153730ff0932e110981660772d4841ed16a5" },
-  { key: "profile space-quiescence-reader", was: "profile space-quiescence-reader", digest: "2298be8a6949c8c510a7d49710d3a3ed96df57deaea6eff6d95d1cb535753494" },
+  { key: "profile space-quiescence-reader", was: "profile space-quiescence-reader", digest: "f1d88bc6e1bccf46a517ea41f380faf9270e29ec2c38a28d8949218ccad969bb" },
   { key: "profile probe", was: "profile probe", digest: "99317524d34d01a9f3d686a07669d27dae6bfa7baf385fc63ff5d5ddb6867490" },
   { key: "profile channel-writer", was: "profile channel-writer", digest: "de93782a186cb8ce1516e7b7005daf56ab53fea82f32880d029f41edc9c94dd1" },
   { key: "profile channel-purger", was: "profile channel-purger", digest: "f5581e635655c42457abc16ebb6ed3520a1eec1beb182c86fe2bb75c43e51899" },
