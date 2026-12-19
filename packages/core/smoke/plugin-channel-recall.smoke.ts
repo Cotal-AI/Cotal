@@ -1,0 +1,125 @@
+/**
+ * REPRODUCTION for the plugin-channel recall continuity defect.
+ *
+ * `recallChannel` answers "did this channel lose anything above my saved position" by comparing a
+ * STREAM sequence number to that position (`endpoint-history.ts`, the non-chat arm:
+ * `(raw[0]?.seq ?? 0) > sinceSeq + 1`). Every plugin channel in a space shares one stream
+ * (`plugin-channel-route.ts`, `pluginChannelStream(space)`), so that number moves for reasons that
+ * have nothing to do with this channel, and the answer is wrong in BOTH directions.
+ *
+ * These cells assert the CORRECT behaviour, so they FAIL against the current implementation. That
+ * is deliberate: this file is the reproduction, and it becomes the regression test unchanged once
+ * the repair lands. A reproduction that asserts what the code does today would be green and would
+ * prove nothing.
+ */
+import { setTimeout as wait } from "node:timers/promises";
+import type { CotalMessage } from "../src/index.js";
+import { startEnabledPluginSpace } from "./fixtures/enabled-plugin-space.js";
+import { setHistoryLimit } from "../src/streams.js";
+
+/** A message's text, from `parts`. There is no `.text` on a CotalMessage, and reading one returns
+ *  undefined for every message, which makes `!messages.some((m) => m.text?.includes(x))` true for
+ *  free. That is a control that passes without looking at anything, so the accessor is written
+ *  once here and positive-controlled below before any cell rests on it. */
+const textOf = (m: CotalMessage): string =>
+  m.parts.filter((p): p is { kind: "text"; text: string } => p.kind === "text").map((p) => p.text).join(" ");
+const says = (ms: readonly CotalMessage[], needle: string): boolean => ms.some((m) => textOf(m).includes(needle));
+
+let passed = 0;
+let failed = 0;
+const check = (label: string, ok: boolean, detail?: unknown): void => {
+  if (ok) { passed++; console.log(`  ✓ ${label}`); return; }
+  failed++;
+  console.log(`  ✗ FAIL: ${label}${detail === undefined ? "" : ` ${JSON.stringify(detail)}`}`);
+};
+
+const fixture = await startEnabledPluginSpace();
+const { channel, hiddenChannel, endpoint, mintAgent, space, jsm, close } = fixture;
+try {
+  console.log("\nA. unrelated traffic on the shared stream is not this channel's loss");
+
+  const sender = await mintAgent({ post: [channel, hiddenChannel] });
+  const peer = await mintAgent({ post: [channel] });
+  const recipient = await mintAgent({ read: [channel], post: [channel] });
+
+  const writer = endpoint({ creds: sender.creds, lifecycleUid: sender.lifecycleUid, consume: false,
+    registerPresence: false, watchPresence: false, card: { kind: "agent", name: "recall-writer" } });
+  const other = endpoint({ creds: peer.creds, lifecycleUid: peer.lifecycleUid, consume: false,
+    registerPresence: false, watchPresence: false, card: { kind: "agent", name: "recall-peer" } });
+  const reader = endpoint({ creds: recipient.creds, lifecycleUid: recipient.lifecycleUid, channels: [channel],
+    registerPresence: false, watchPresence: false, card: { kind: "agent", name: "recall-reader" } });
+  reader.on("message", (_msg, delivery) => { delivery.ack(); });
+  await Promise.all([writer.start(), other.start(), reader.start()]);
+
+  // One post on the channel under test, so the reader has a saved position that is its own.
+  await writer.multicast("a1", { channel });
+  await wait(300);
+  const first = await reader.recallChannel(channel, 0);
+  check("the reader has a position to recall from, so the cells below are not vacuous",
+    first.unanswered === false && first.messages.length === 1 && first.seqs.length === 1,
+    { unanswered: first.unanswered, n: first.messages.length });
+  const since = first.seqs[0]!;
+
+  // CONTROL: contiguous. One more post on this channel and nothing else in between.
+  await writer.multicast("a2", { channel });
+  await wait(300);
+  const contiguous = await reader.recallChannel(channel, since);
+  check("CONTROL contiguous: one later post on this channel and nothing between is complete",
+    contiguous.dropped === false && contiguous.unanswered === false && contiguous.messages.length === 1,
+    { dropped: contiguous.dropped, n: contiguous.messages.length });
+
+  // THE DEFECT, first direction. Interleave an unrelated channel's post on the same stream, then
+  // post here again. Nothing of this channel's was lost; only the stream's numbering moved.
+  const since2 = contiguous.seqs[0]!;
+  await writer.multicast("b1 on another channel entirely", { channel: hiddenChannel });
+  await wait(200);
+  await writer.multicast("a3", { channel });
+  await wait(300);
+  const interleaved = await reader.recallChannel(channel, since2);
+  check("interleaved traffic on another channel of the same stream is NOT a loss on this one",
+    interleaved.dropped === false && interleaved.unanswered === false && interleaved.messages.length === 1,
+    { dropped: interleaved.dropped, n: interleaved.messages.length, seqs: interleaved.seqs, since: since2 });
+
+  console.log("\nB. a real loss is still reported, including behind the reader's own post");
+
+  const since3 = interleaved.seqs[0]!;
+
+  // THE DEFECT, second direction, and THE ORDER IS THE WHOLE POINT. The reader's OWN post has to
+  // take the position right after the watermark, because `raw` still contains it when the sequence
+  // test runs: own posts are dropped later, by sender id, three statements further down. So it
+  // satisfies the test on this channel's behalf and hides whatever was removed above it.
+  await reader.multicast("r1, the reader's own", { channel });
+  await wait(200);
+  await other.multicast("p1 from a peer", { channel });
+  await wait(300);
+
+  // CONTROL: a genuine loss must still be seen, so a repair cannot pass by answering false always.
+  const beforeEviction = await reader.recallChannel(channel, since3);
+  check("CONTROL the peer's post is retained and readable before anything is removed",
+    beforeEviction.unanswered === false && says(beforeEviction.messages, "p1 from a peer"),
+    { dropped: beforeEviction.dropped, n: beforeEviction.messages.length });
+
+  // Now evict the peer's earlier post with the stream's OWN retention policy rather than an admin
+  // purge: one message per subject means the peer's next post displaces p1. This is a real loss
+  // produced the way production produces one, and it needs no purge grant, which neither an agent
+  // nor the fixture's channel-purger holds on this stream.
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 });
+  await other.multicast("p2 from the same peer, displacing p1", { channel });
+  await wait(400);
+
+  const retained = await reader.recallChannel(channel, 0);
+  check("the peer's first post really was evicted, so the loss below is real and not assumed",
+    retained.unanswered === false && says(retained.messages, "p2 from the same peer") && !says(retained.messages, "p1 from a peer"),
+    { n: retained.messages.length, texts: retained.messages.map(textOf) });
+
+  const masked = await reader.recallChannel(channel, since3);
+  check("an evicted peer post is reported even when the reader's own post follows the watermark",
+    masked.dropped === true || masked.unanswered === true,
+    { dropped: masked.dropped, unanswered: masked.unanswered, n: masked.messages.length, since: since3 });
+
+  console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
+  console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
+} finally {
+  await close();
+}
+if (failed > 0) process.exitCode = 1;
