@@ -14,8 +14,9 @@ const stage = 'target/linux-repository';
 mkdirSync(join(root, stage), { recursive: true });
 const key = '/usr/share/keyrings/cotal-archive.asc';
 const keyArmor = readFileSync(publicKey, 'utf8').trim();
-if (!/^-----BEGIN PGP PUBLIC KEY BLOCK-----\r?\n[\s\S]+\r?\n-----END PGP PUBLIC KEY BLOCK-----$/.test(keyArmor)) {
-  throw new Error('Use an armored OpenPGP public key.');
+if (!/^-----BEGIN PGP PUBLIC KEY BLOCK-----\r?\n[\s\S]+\r?\n-----END PGP PUBLIC KEY BLOCK-----$/.test(keyArmor)
+    || keyArmor.split('-----BEGIN PGP').length !== 2) {
+  throw new Error('Use one armored OpenPGP public key.');
 }
 writeFileSync(join(root, stage, 'key.asc'), `${keyArmor}\n`);
 const apt = `Types: deb\nURIs: ${url}/apt\nSuites: stable\nComponents: main\nSigned-By: ${key}\n`;
