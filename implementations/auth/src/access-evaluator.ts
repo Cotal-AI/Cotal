@@ -5,6 +5,7 @@
  * decisions it returns are plain data.
  */
 
+import { patternsOverlap } from "@cotal-ai/core";
 import { holders } from "./access-grants.js";
 import { channelNames, forbids, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
@@ -156,12 +157,16 @@ export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrinc
   const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
   const owner = ownerOf(records, subject);
   const open = (actor: string): boolean => !forbids(records, subject, "read", { kind: "channel", id: `events.${owner}.${actor}` });
+  const read = rowsFor(records, decideOne, subject, "read", names);
   return {
-    read: rowsFor(records, decideOne, subject, "read", names),
+    read,
     post: rowsFor(records, decideOne, subject, "post", names),
+    trustedReaderNames: sortedUnique([...read.exact, ...read.literals, ...read.patterns].filter(name => read.deny.some(deny => patternsOverlap(name, deny, records.pluginChannelsEnabled)))),
     eventActors: ownerActors.filter(open),
   };
 }
+
+const sortedUnique = (items: readonly string[]): string[] => [...new Set(items)].sort();
 
 /** One decision per query, in query order. Throws, releasing no decision, when any record is unreadable. */
 export function evaluateAccess(input: AccessInput): readonly AccessDecision[] {
