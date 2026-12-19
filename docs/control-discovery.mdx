@@ -77,8 +77,9 @@ See [SPEC §13.7](../SPEC.md#137-contracts-and-discovery) and [cli.md](cli.mdx).
 ### Listing what a space offers
 
 An agent asks the space's registry what it can call with the `cotal_endpoints` tool. The registry
-is a registered endpoint named `registry`. Its `endpoints` command lists each registered endpoint
-where the caller holds at least one command, with the commands and request forms the caller's
+is a registered endpoint named `registry`. Where `see` is not evaluated, its `endpoints` command
+lists each registered endpoint where the caller holds at least one command, with the commands and
+request forms the caller's
 recorded ceiling covers, and leaves the other endpoints out. It reads the ceiling the issuer
 recorded for the caller's credential and does not check that the ceiling's sources are still live,
 so the broker or the endpoint can still refuse a listed command. The answer says this with
@@ -101,7 +102,7 @@ on unless a space owner turns it off. While it is on, everyone in the space can 
 While it is off, a caller sees an endpoint only through a `may see` rule, through owning the space
 or through owning the endpoint. A `may-not see` forbid always wins.
 
-Once `see` is switched on in a space, an agent looks an endpoint up with the registry's `resolve`
+Once `see` is activated in a space, an agent looks an endpoint up with the registry's `resolve`
 command instead of the endpoint's own class `describe`, and the listing reports
 `source: "recorded-ceiling-and-see"`. `resolve` gives three kinds of answer:
 

@@ -5073,9 +5073,11 @@ registry's `resolve` command in place of the baseline class `describe` row
 (`ep.one.*.describe.<caller>.*`, Appendix B), together with one class `describe` row for each of
 the reserved endpoints `registry`, `auth`, `delivery`, `manager` and `artifacts` (§15.7). The
 `resolve` form rides `ep.v1` under the connection's listing generation, beside the `endpoints`
-form that generation carries (§13.15, §13.20). A credential view with no listing generation, such
-as the user-mode deployer view, gets the reserved `describe` rows and no `resolve` row, and the
-`manager-caller` view is unchanged. In an activated space a governed agent connection is admitted
+form that generation carries (§13.15, §13.20). The one view that carried the baseline wildcard
+`describe` row without a listing generation, the user-mode deployer view, gets the reserved
+`describe` rows in its place and no `resolve` row. Every view without that wildcard row, the
+`manager-caller` view and the `tool-results` caller view (§13.19.1) included, is unchanged. In an
+activated space a governed agent connection is admitted
 only with a live listing generation: a reconnect under the same nonce whose ceiling differs from
 the recorded evidence is refused, and the client reconnects under a new nonce (§13.15), never
 admitted without a generation. That fixed set replaces the one wildcard row and is the same for
@@ -5447,7 +5449,8 @@ is dead against its principal's next lifecycle by construction. Wildcards are bo
 the command position only when the capability covers every command of the endpoint; `*` in
 the endpoint position never, outside operator/admin profiles; `child`/`ledger` mode subjects
 are never covered by an `owner`-mode wildcard. `describe` is granted by default for all
-endpoints; a space MAY narrow it. Because the subject shape is verb-invariant (§13.2), one
+endpoints; a space MAY narrow it, and in a space where `see` is activated the baseline is the
+fixed `resolve` set of §13.7 instead. Because the subject shape is verb-invariant (§13.2), one
 publish row covers call and cast of a command. Minted credentials MUST stay within the
 deployment's JWT size envelope, and the envelope is validated against a **normative
 maximum-capability fixture**, not an adjective: the reference fixture is an agent holding
@@ -5458,7 +5461,9 @@ policy gate of 65,024 bytes on every mint path, auth callout included. Each path
 smaller of that gate and its own transport bound: the CONNECT control line
 (`max_control_line`, §13.12) for a credential presented on CONNECT, and the sealed callout
 response bound below for a callout. At concrete maximum-length identities (space and actor 64
-bytes, lifecycle UID 32) the reference encoding of the interactive fixture is 58,929 bytes. The
+bytes, lifecycle UID 32) the reference encoding of the interactive fixture is 58,929 bytes with
+the baseline wildcard `describe` row; `see` activation checks the swapped baseline of §13.7
+against the same gate (§15.7). The
 earlier fixture of 3 endpoints x 12 commands encodes to 89,153 bytes and no longer fits: an agent
 whose capabilities encode past the gate, such as one holding 3 endpoints x 8 such commands at
 maximum lengths (68,993 bytes), is refused at mint with a reason. A deployment turns the gate on
@@ -6330,7 +6335,8 @@ derives, waiting past a message under any other head (§13.21).
 A conformant registry host in a space where `see` is activated (§15.7) MUST hold these behaviours of
 `resolve` (§13.20). In them A may not see endpoint E and B may; E has instances I1, I2 and I3; I1
 and I2 register cluster D1, which declares `status`, `run` and `admin`, and I3 registers D2, which
-declares only `log`; X is a name no endpoint owns; and a row is read whole.
+declares only `log`; X is a name no endpoint owns; an instance's status fields are its
+`instanceId`, `state`, `artifacts` and `protocol` and nothing else; and a row is read whole.
 
 1. With only a pinned `status` on I1 in both sets, answer A one row with E's owner, I1, I2 and I3
    with their status fields only in `instanceId` order, and `status` alone with D1's declaration and
@@ -6507,7 +6513,10 @@ apart from a listing generation's rows (below).
 the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
 adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
-and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
+and the per-key `DIRECT.GET` of the listing's accepted row. In a space where `see` is activated
+(§13.7, §15.7), the issuer also adds, for an `agent` credential, the request publish for
+`registry` `resolve` on that route; the `manager-caller` view is unchanged. That row's token is
+the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
 horizon in decimal. The connection id is the credential's nkey on a static mint and the inbox name
 at a user-auth callout. The horizon is the credential's expiry on a static mint and the bearer's
@@ -6516,12 +6525,17 @@ writes the evidence, attempt row and accepted row as for any issuance, and the e
 credential's complete ceiling, its legacy rows included. When the accepted row already exists, the
 issuer reuses its generation only if the row names the same triple, the generation is still active
 and before its horizon, and the ceiling being minted is byte-identical to the recorded evidence.
-Otherwise it mints the credential without the listing rows.
-It never replaces a row, and it never refuses a credential for this reason. A client finds its
+Otherwise it mints the credential without the listing rows, except in a space where `see` is
+activated: there a governed `agent` connection that cannot reuse or mint a live listing generation
+is refused (§13.7), and no credential is minted for it without those rows. It never replaces a
+row, and outside that case it never refuses a credential for this reason. A client finds its
 listing generation by deriving the token from the credential its connection presented and reading
 the row; a credential that holds no grant for that read has no listing generation. An issued
-credential MAY instead carry the `endpoints` request row on its own generation. Whether it does is
-fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
+credential MAY instead carry the `endpoints` request row on its own generation, and an issued
+`agent` credential in a space where `see` is activated carries the `resolve` request row beside
+it. Whether it does is fixed at its first issuance, so a renewal of a credential issued without it
+stays byte-identical until `see` activation's cut (§15.7, step 3) reissues every governed
+credential issued before the fence with the swap of §13.7, or revokes it.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
 
@@ -7217,19 +7231,21 @@ retain each for at most one hour and MUST NOT store arguments.
 
 A space MAY run a **registry**: a registered endpoint named `registry`, cluster `ai.cotal.registry`,
 that answers discovery questions from the space's own records. Each question is one untargeted,
-ephemeral, read-only command with its own capability. Every answer is `{ rows, next?, source }`,
-paged by `{ limit?, after? }`. This revision defines two questions, `endpoints` and `resolve`. The
-registry's `describe` is public (§13.7).
+ephemeral, read-only command with its own capability. This revision defines two questions:
+`endpoints`, paged by `{ limit?, after? }` with the answer `{ rows, next?, source }`, and `resolve`
+(below), unpaged with the answer `{ rows, source }`. The registry's `describe` is public (§13.7).
 
 **`endpoints`** (capability `registry.endpoints`) lists the registered endpoints the caller may see
 (§15.7); on a space with a permission system where `see` is not evaluated, the registered endpoints
 the caller holds at least one command on; and on a space without a permission system, every
-registered endpoint. For each it lists the request forms its recorded ceiling covers. `limit` is 1 to
-100 and defaults to 100; `after` is the previous page's `next`. Each row is
-`{ endpoint, instances, commands, unprojected? }`:
+registered endpoint. For each it lists the request forms its recorded ceiling covers, also
+permitted by the current rows where `see` is evaluated (below), and with empty `forms` on a space
+without a permission system. `limit` is 1 to 100 and defaults to 100; `after` is the previous
+page's `next`. Each row is `{ endpoint, instances, commands, unprojected? }`:
 
 - `instances` holds every registered instance of the endpoint (its `svc.<endpoint>.<instanceId>.spec`
-  row on `cotal_records_<space>`) with the `state` its status row records, or `null`, and
+  row on `cotal_records_<space>`), or for a reserved endpoint only the instances its reserved
+  projection covers (§15.7), with the `state` its status row records, or `null`, and
   `artifacts`. `artifacts` is `verified` when the instance's cluster closures and root documents
   were read from the contract store and verified by digest (§13.7), `missing` when one is absent,
   and `invalid` when one does not verify or when two of its clusters declare one command name, an
@@ -7260,8 +7276,10 @@ read. Where `see` is evaluated, it lists an endpoint only when the caller's `see
 allowed, and lists it with empty `commands` when the caller may call none of them. A listed
 non-reserved endpoint's row keeps the shape above, and its instances' `state` and its `commands`
 and `unprojected` are resolved as `resolve` resolves them for a caller that may see the endpoint,
-from the same two sets (below). Either way an answer never names a command or form the ceiling does
-not cover.
+from the same two sets (below). For a reserved endpoint (§15.7), `endpoints` lists only the
+instances its reserved projection covers, from the recorded ceiling alone, and leaves the endpoint
+out when none is covered. Either way an answer never names a command or form the ceiling does not
+cover.
 
 **The ceiling.** On a space with a permission system the request rides `ep.v1` (§13.15). The
 registry reads the ceiling recorded for the generation the broker pinned on the subject, with a
@@ -7485,11 +7503,12 @@ wildcard, adds nothing to `declarations` and reaches no combination. If no name 
 answer is the fixed refusal. Otherwise it is one row `{ endpoint, owner, instances, commands }`:
 
 - `endpoint`, the name asked, and `owner`, the endpoint's owner from the name binding;
-- `instances`, every registered instance, each with only its `instanceId`, its `state` as resolved
-  above, its `artifacts` as in `endpoints`, and its `protocol` from its service record, in
-  `instanceId` order. Listing every registered instance to a caller that may not see the endpoint
-  is a default pending the owner's answer. A bound name with a callable command and no registered
-  instance is still this row, with `instances` empty, and not the fixed refusal;
+- `instances`, every registered instance, each with only its status fields: its
+  `instanceId`, its `state` as resolved above, its `artifacts` as in `endpoints`, and its
+  `protocol` from its service record, in `instanceId` order. Listing every registered instance
+  to a caller that may not see the endpoint is a default pending the owner's answer. A bound name
+  with a callable command and no registered instance is still this row, with `instances` empty,
+  and not the fixed refusal;
 - `commands`, one entry `{ name, declarations }` for each callable name, in code-point order.
   `declarations` holds each distinct declaration of that name in the verified cluster documents of
   the registered instances, whatever their `state`. So an endpoint at rest, such as a passivated
@@ -10794,7 +10813,7 @@ Stop does not override a later changed On. "No decision record" means the author
 store and found no receipt for the space's current birth. A receipt of an earlier birth of the same
 space name does not count. Whether a manifest, a registry host or a serving lane exists has no part
 in the state. If the record cannot be read, the setting is unknown, and every listing and
-`describe` that depends on it fails closed as §15.3 requires.
+`resolve` answer that depends on it fails closed as §15.3 requires.
 
 A Stop from an active owner with a current tenure is always accepted and always durable, including
 when nothing is serving and the effective change id is null at the time. A Stop is not fenced by an
@@ -10824,8 +10843,9 @@ settled), together with the current state and any pending enforcement. The lates
 not answer whether a given write committed.
 
 **Decision receipts.** The space authority keeps each owner decision as an immutable, append-only
-receipt with the closed JSON shape `{ v: 1, birth, revision, state, changed, effectiveChangeId,
-actor, tenure, requestId, inputDigest, at }`. `birth` identifies the space's current creation, so a
+receipt. A receipt written by this revision has the closed JSON shape `{ v: 1, birth, revision,
+state, changed, effectiveChangeId, actor, tenure, requestId, inputDigest, at }`. `birth` identifies
+the space's current creation, so a
 space recreated under the same name starts with no receipts. `revision` is the decision's business
 revision: a non-negative safe integer that is nondecreasing within the birth and increases only on
 a changed receipt. Every receipt at one revision, changed or unchanged, agrees on `state` and
@@ -10864,9 +10884,10 @@ access rule applies to reading them: only a current space owner acting as an aut
 may read them, and no writer may amend or delete one. Receipts are not §15 policy records. They do
 not block disabling policy, and a recorded Off is not a stored rule. This section defines no write
 interface for the decision, as §15 defines none for tags and rules. A deployment's owner control
-MUST meet the rules of this section: owner-only writes acting as a person, Stop always accepted,
-exact replay, birth, revision and tenure fencing, refusal before replay for a caller who is no
-longer an owner, and reconciliation of an unknown outcome by a read.
+MUST meet the rules of this section: owner-only writes acting as a person, tenant isolation, Stop
+always accepted, pending states until enforcement, exact replay, birth, revision and tenure
+fencing, refusal before replay for a caller who is no longer an owner, and reconciliation of an
+unknown outcome by a read.
 
 **What the setting does.**
 
@@ -11047,8 +11068,9 @@ and calls in a space without policy are unchanged by the setting.
 - reads through the trusted read mediator of the endpoint's `svc` and `contracts` records (§13.9).
   While the caller's `see` of the endpoint is allowed, the mediator answers as for any read. While
   it is denied, the mediator refuses every read of `contracts.<endpoint>` and of `svc.<endpoint>.*`
-  with the same outcome and code it gives for an absent key, so a hidden endpoint reads like an
-  unregistered one. While the name is unbound or its binding cannot be read, or the decision is
+  without reading the records store, with the same outcome and code it gives for an absent key,
+  so a hidden endpoint reads like an unregistered one. While a non-reserved name is unbound, or its
+  binding cannot be read, or the decision is
   `unknown`, the mediator gives every key of that endpoint the same absent-key outcome without
   reading the records store, never `unavailable`. A caller with a callable command learns what it
   needs from `resolve` and the pinned `describe` of §13.7, never from these records. An agent holds
@@ -11065,7 +11087,8 @@ and instance to callers its `see` denies. The broker checks the presence subject
 payload (§9), so no issuance rule can stop a credential that holds a presence key from writing a
 card of either kind under that key. In a space where `see` is evaluated, a conforming endpoint
 instance MUST NOT publish a presence card of `kind: endpoint`. Credentials minted only to serve an
-endpoint instance (`endpoint-serve`, `service-callout`) hold no presence write row (§13.9). A card
+endpoint instance, the endpoint's serve credential and the native service callout's credential
+(§13.1), hold no presence write row (§13.9). A card
 written under a principal's own presence key by a credential the principal chose to give it (its
 agent, its environment supervisor, a presence keeper for its own alias) is that principal's own
 announcement and is outside `see`.
@@ -11073,8 +11096,9 @@ announcement and is outside `see`.
 The **presence condition** of a narrowing holds when every credential minted to serve an instance of
 an affected endpoint that still held a presence write row has been reissued without it or revoked
 and its connections verified evicted, and the authority has read the presence bucket repeatedly over
-at least one full liveness window (§6), counted from the later of the narrowing's commit fence and
-the verified end of every such old publisher (a positively verified empty set ends at the fence),
+at least one full presence bucket TTL (6000 ms, §8), counted from the later of the narrowing's
+commit fence and the verified end of every such old publisher (a positively verified empty set
+ends at the fence),
 and found no card of `kind: endpoint` for that endpoint in any read. A card has no endpoint field,
 so "a card for that endpoint" means a card of `kind: endpoint` under the presence key of a holder
 principal recorded for one of the endpoint's instances in its `epgate` or `epcred` records. Until
@@ -11152,8 +11176,10 @@ does in any other space.
 
 **Required behaviours.** The fixtures are a space owner O acting as a person, an ordinary member M
 and M's agent A, another member N who owns endpoint E with instances I1 and I2, and a name X that no
-endpoint owns. Unless an item says otherwise, `see` is activated, and every in-force or pending
-assertion is made by a read of the decision, never by a receipt. A conforming deployment MUST:
+endpoint owns. An instance's status fields are its `instanceId`, `state`, `artifacts` and
+`protocol` and nothing else. Unless an item says otherwise, `see` is activated, and every in-force
+or pending assertion is made by a read of the decision, never by a receipt. A conforming
+deployment MUST:
 
 1. With no decision record, read the setting on, list E to A with empty `commands` when A may call
    nothing, and refuse every command of E at the broker.
@@ -11222,8 +11248,8 @@ assertion is made by a read of the decision, never by a receipt. A conforming de
     from its commit on A's existing connection with no reissue.
 23. Publish no presence card of `kind: endpoint` from a serve credential, and keep a narrowing
     pending until every earlier serving credential with a presence row is reissued or revoked and
-    evicted and reads over a full liveness window find no card for E; with a positively verified
-    empty set, start that window at the fence.
+    evicted and reads over a full presence bucket TTL (§8) find no card for E; with a positively
+    verified empty set, start that window at the fence.
 
 ---
 
