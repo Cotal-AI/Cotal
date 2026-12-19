@@ -5,19 +5,25 @@ import {
 import { EpEnvelopeError, EP_UNANSWERED, type EpErrorCode } from "./endpoint-error.js";
 import { isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
 import { registryListingCaller, resolveRegistryEndpoint } from "./registry-client.js";
-import { REGISTRY_ENDPOINT, RESERVED_ENDPOINTS, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
+import { REGISTRY_ENDPOINT, RESERVED_ENDPOINTS, type RegistryForm, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
+import { coversProjectedCall, projectedCallValues, projectedTargetPositions } from "./registry-call-coverage.js";
+import { subjectTarget, type EpVerbTarget } from "./endpoint-call.js";
 
 export interface EndpointDiscoveryOptions extends DescribeOptions {
   /** Presented credential coordinates for a listing generation on a legacy service rail. */
   listing?: { connId: string; exp: number };
   commands?: readonly string[];
   optionalCommands?: readonly string[];
+  /** Select a covered instance for this command and target when resolving for an invocation. */
+  invocation?: { command: string; target?: EpVerbTarget };
 }
 
 export interface EndpointDiscovery extends AttributedDescribe {
   pinnedInstanceId?: string;
   /** The registry's callable declarations for a caller without `see`. */
   declarations?: RegistryResolveDeclaration[];
+  /** Forms for the instance-bound invocation path, present only for a visible registry row. */
+  projectedCalls?: Map<string, RegistryForm[]>;
 }
 
 /** Registry discovery has already tried the class describe. Connection and command recovery must
@@ -32,6 +38,23 @@ function callableDeclarations(
   // the invoke still pins its digests and the instance checks them before dispatch.
   return commands.flatMap(({ name, declarations }) =>
     advertised.has(name) && declarations.length === 1 ? declarations : []);
+}
+
+function projectedCalls(row: RegistryResolveOutput["rows"][number], caller: EpCaller, instanceId: string, invocation: EndpointDiscoveryOptions["invocation"]): Map<string, RegistryForm[]> {
+  const rail = isIssuedCaller(caller) ? "ep.v1" : "ep";
+  const calls = new Map<string, RegistryForm[]>();
+  for (const command of row.commands) {
+    if ("declarations" in command || command.class !== "ephemeral" || (command.instances && !command.instances.includes(instanceId))) continue;
+    const forms = command.forms.filter(form => {
+      if (form.rail !== rail || form.route !== "inst") return false;
+      if (invocation?.command !== command.name)
+        return coversProjectedCall(form, { instanceId }, [...projectedTargetPositions(form.mode), "nonce"]);
+      const target = invocation.target && subjectTarget(invocation.target);
+      return form.mode === target?.mode && coversProjectedCall(form, projectedCallValues(instanceId, target), ["nonce"]);
+    });
+    if (forms.length) calls.set(command.name, [...(calls.get(command.name) ?? []), ...forms]);
+  }
+  return calls;
 }
 
 async function describeListedInstance(
@@ -61,12 +84,14 @@ async function describeListedInstance(
       if (descriptor.protocol?.v !== protocol.v)
         throw new EpEnvelopeError("unsupported-version", "the pinned describe protocol does not match the supported registry instance protocol");
       const declarations = commands.length === 0 ? undefined : callableDeclarations(commands, description);
-      const names = declarations?.map(command => command.name) ?? descriptor.clusters.flatMap(cluster => cluster.commands);
+      const projected = declarations === undefined ? projectedCalls(row, caller, instanceId, opts.invocation) : undefined;
+      const names = declarations?.map(command => command.name)
+        ?? descriptor.clusters.flatMap(cluster => cluster.commands).filter(name => projected?.has(name));
       if (!required.every(name => names.includes(name))) {
         noMatch ??= new EpEnvelopeError("not-found", "no described instance has the requested command surface", undefined, "not-executed");
         continue;
       }
-      if (declarations === undefined) return { ...description, pinnedInstanceId: instanceId };
+      if (declarations === undefined) return { ...description, pinnedInstanceId: instanceId, projectedCalls: projected };
       return {
         answer: { public: false, descriptor: { ...descriptor, clusters: [] } },
         responder: description.responder, pinnedInstanceId: instanceId, declarations,

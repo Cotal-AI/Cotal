@@ -86,7 +86,8 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   await writeAcceptedRow(await kvm.open(acceptedBucket(space)), listingAcceptedToken(listing.connId, listing.exp), { space, ...caller });
   const status = { name: "status", capability: "example.status", targeted: false, input: { type: "null" }, output: { type: "null" } };
   const run = { ...status, name: "run", capability: "example.run" };
-  const serviceDoc = buildClusterDocument("example.service", 1, [status, run]);
+  const targeted = { ...status, name: "inspect", capability: "example.inspect", targeted: true, modes: ["self", "owner"] as const };
+  const serviceDoc = buildClusterDocument("example.service", 1, [status, run, targeted]);
   const registryDoc = registry.registryClusterDocumentV2();
   async function publish(document: typeof serviceDoc, artifacts: unknown[]) {
     const cluster = buildClusterArtifacts(document);
@@ -94,7 +95,7 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
       await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
     return [{ digest: cluster.closureDigest, commands: document.commands.map(c => c.name) }];
   }
-  const serviceClusters = await publish(serviceDoc, serviceContractTable([status, run]).artifactValues());
+  const serviceClusters = await publish(serviceDoc, serviceContractTable([status, run, targeted]).artifactValues());
   const registryClusters = await publish(registryDoc, registry.registryContractArtifactValuesV2());
   const registryResponder = { instanceId: mintLifecycleUid(), epoch: 11 };
   const attempts = { classDescribe: 0, registryDescribe: 0, resolve: 0, pinned: [] as string[], calls: 0 };
@@ -123,7 +124,7 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   serve(epServeFilter(space, "one", "registry"), registryResponder, registryDescribe);
   function instanceCommand(command: string) {
     if (command === "describe") { attempts.pinned.push(responder.instanceId); return describe(endpoint, serviceClusters); }
-    assert.equal(command, "status");
+    assert.ok(command === "status" || command === "inspect");
     attempts.calls++;
     return { ok: true, data: null };
   }
@@ -135,7 +136,9 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   });
   const instances = [other, responder].map(({ instanceId }) => ({ instanceId, state: null, artifacts: "verified", protocol: { v: 1 } }));
   const hiddenRow = { endpoint, owner: DEV_OWNER, instances, commands: [{ name: "status", declarations: [serviceDoc.commands[0]!] }] };
-  const visibleRow = { endpoint, owner: DEV_OWNER, instances: instances.map(value => ({ ...value, clusterDigests: serviceClusters.map(cluster => cluster.digest) })), commands: [] };
+  const visibleRow: registry.RegistryResolveVisibleRow = { endpoint, owner: DEV_OWNER, instances: instances.map(value => ({
+    ...value, artifacts: "verified", protocol: { v: 1 }, clusterDigests: serviceClusters.map(cluster => cluster.digest),
+  })), commands: [] };
   const resolveData = (row: typeof hiddenRow | typeof visibleRow) => ({ ok: true, data: { rows: [row], source } });
   let answer = resolveData(hiddenRow) as object;
   const resolveSub = serve(registryRail.replace(/>$/, "resolve.>"), registryResponder, () => { attempts.resolve++; return answer; });
@@ -158,11 +161,39 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     assert.equal(attempts.resolve, 1);
     assert.deepEqual(attempts.pinned, [responder.instanceId]);
   });
-  await t.test("visible row pins the describe to a listed instance", async () => {
-    answer = resolveData(visibleRow);
+  await t.test("visible row preserves discovery and projects the pinned invocation surface", async () => {
+    const form: registry.RegistryForm = { rail: "ep.v1", route: "inst", literals: { instanceId: [responder.instanceId] },
+      covered: [{ instanceId: responder.instanceId, nonce: "*" }] };
+    const entry: registry.RegistryCommand = { name: "status", class: "ephemeral", instances: [responder.instanceId], forms: [form] };
+    for (const bad of [
+      { ...form, rail: "ep" as const }, { ...form, route: "all" as const },
+      { ...form, covered: [{ instanceId: other.instanceId, nonce: "*" }] }, { ...form, mode: "self" },
+    ]) {
+      answer = resolveData({ ...visibleRow, commands: [{ ...entry, forms: [bad] }] });
+      assert.deepEqual([...(await resolve()).commands.keys()], []);
+    }
+    answer = resolveData({ ...visibleRow, commands: [entry, { ...entry, name: "inspect", forms: [{ ...form, mode: "owner",
+      literals: { ...form.literals, targetOwner: ["blocked"] }, covered: [{ instanceId: responder.instanceId, targetOwner: null, nonce: "*" }],
+    }] }] });
+    const discovered = await describeEndpoint(callerNc, space, endpoint, caller);
+    assert.deepEqual(discovered.answer.descriptor.clusters[0]?.commands, ["status", "run", "inspect"]);
     const svc = await resolve();
     assert.equal(svc.pinnedInstanceId, responder.instanceId);
-    assert.deepEqual([...svc.commands.keys()], ["status", "run"]);
+    assert.deepEqual([...svc.commands.keys()], ["status", "inspect"]);
+    const before = attempts.calls;
+    const callTarget = (owner: string) => ({ mode: "owner" as const, owner, actor: "caller", lifecycleUid: triple.uid });
+    await assert.rejects(() => invokeCommand(callerNc, space, svc, "inspect", undefined, { target: { mode: "self" } }), { code: "permission-denied", outcome: "not-executed" });
+    await assert.rejects(() => invokeCommand(callerNc, space, svc, "inspect", undefined, { target: callTarget("blocked") }), { code: "permission-denied", outcome: "not-executed" });
+    assert.equal(attempts.calls, before);
+    assert.equal((await invokeCommand(callerNc, space, svc, "inspect", undefined, { target: callTarget("allowed") })).reply.ok, true);
+    assert.equal(attempts.calls, before + 1);
+    answer = resolveData({ ...visibleRow, commands: [{ ...entry, forms: [{ ...form,
+      literals: { ...form.literals, nonce: ["pinnednonce1234567890"] },
+      covered: [{ instanceId: responder.instanceId, nonce: "pinnednonce1234567890" }],
+    }] }] });
+    const nonceRestricted = await resolve();
+    await assert.rejects(() => invokeCommand(callerNc, space, nonceRestricted, "status", undefined, {}), { code: "permission-denied", outcome: "not-executed" });
+    assert.equal(attempts.calls, before + 1);
   });
   await t.test("an unsupported instance protocol cannot produce a handle", async () => {
     answer = resolveData({ ...hiddenRow, instances: instances.map(value => ({ ...value, protocol: { v: 2 } })) });
@@ -210,7 +241,7 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   await t.test("explicit pins, reserved names and responder refusals do not ask the registry", async () => {
     const before = attempts.registryDescribe;
     const pinned = await resolve(endpoint, { instanceId: responder.instanceId });
-    assert.deepEqual([...pinned.commands.keys()], ["status", "run"]);
+    assert.deepEqual([...pinned.commands.keys()], ["status", "run", "inspect"]);
     await assert.rejects(() => resolve(endpoint, { instanceId: other.instanceId }), { code: "permission-denied", message: /instance rail/ });
     await assert.rejects(() => resolve(endpoint, { classInstanceId: responder.instanceId }), { code: "permission-denied", message: /REFUSED BY THE BROKER/ });
     await assert.rejects(() => resolve("manager"), { code: "permission-denied", message: /REFUSED BY THE BROKER/ });

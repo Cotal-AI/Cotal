@@ -15,6 +15,7 @@ import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
 import { RegistryDiscoveryError } from "./endpoint-discovery.js";
+import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
 import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
@@ -494,7 +495,7 @@ export class EndpointControlPlane {
           failure = again;
         }
       }
-      if (!(failure instanceof EpEnvelopeError) || failure instanceof RegistryDiscoveryError || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
+      if (!(failure instanceof EpEnvelopeError) || failure instanceof RegistryDiscoveryError || failure instanceof ProjectedCallRefusal || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
         || deadline <= Date.now()) throw failure;
       const refusal: EpEnvelopeError = failure;
       opts.signal?.throwIfAborted();
@@ -540,7 +541,7 @@ export class EndpointControlPlane {
       const needed = opts.follow ? [command, "goal-result"] : [command];
       const classSelected = opts.instanceId === undefined && opts.classInstanceId === undefined;
       const full = classSelected ? this.resolvedServices.get(endpoint) : undefined;
-      if (full && needed.every((name) => full.commands.has(name))) return full;
+      if (full && needed.every((name) => full.commands.has(name) && full.commands.get(name)?.projectedForms === undefined)) return full;
       const cacheKey = [...needed].sort().join("\u0000");
       const commandCache = classSelected ? this.resolvedCommandServices.get(endpoint) : undefined;
       const cached = commandCache?.get(cacheKey);
@@ -549,6 +550,7 @@ export class EndpointControlPlane {
         deadlineMs,
         signal,
         listing: this.listingCoordinates(),
+        invocation: { command, target: opts.target },
         commands: needed,
         ...(opts.follow && command !== "goal-result" ? { optionalCommands: ["goal-result"] } : {}),
         ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
@@ -557,7 +559,7 @@ export class EndpointControlPlane {
       assertCurrent();
       // Pinned resolves never enter either class cache. Narrow unpinned handles stay in their own
       // command-set cache, so they cannot truncate discovery or evict another command's handle.
-      if (classSelected) {
+      if (classSelected && ![...svc.commands.values()].some(entry => entry.projectedForms !== undefined)) {
         let byCommand = this.resolvedCommandServices.get(endpoint);
         if (!byCommand) {
           byCommand = new Map();

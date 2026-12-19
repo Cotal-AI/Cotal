@@ -125,6 +125,10 @@ command instead of the endpoint's own class `describe`, and the listing reports
   be read.
 
 `cotal_describe` and `cotal_invoke` use the resolved instance's pinned `describe` for its epoch.
+When `see` is allowed, the descriptor can disclose all of its clusters. The invocation handle
+only includes commands with a projected form on the caller's rail for the pinned instance.
+The client also checks the actual request against the form before sending it. A command in
+`unprojected` supplies no form for this path.
 When `see` is denied, they use the registry's callable declarations and verify the schemas at the
 declared digests. A callable name with no unambiguous declaration cannot be invoked through this
 path. The broker still checks the call to that instance.

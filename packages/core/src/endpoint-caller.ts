@@ -7,6 +7,7 @@ import { tracksServiceReplies, withServiceReplyTracking } from "./endpoint-servi
 import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
+import type { RegistryForm } from "./registry-contract.js";
 import { epCall, isNoRespondersMsg, noRespondersReplyTo, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
 import { epRequestSubject, epCallerReplyFilter, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
@@ -50,6 +51,7 @@ export interface ResolvedCommand {
   capability: string;
   /** The action marker from the digest-verified cluster declaration, when present. */
   action?: true;
+  projectedForms?: readonly RegistryForm[];
 }
 
 /** An endpoint's resolved invocation surface: every command the caller may see, with recompiled
@@ -345,6 +347,7 @@ export async function invokeCommand(
     signal: opts.signal,
     ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
+    ...(resolved.projectedForms ? { projectedForms: resolved.projectedForms } : {}),
     currentEpoch: opts.currentEpoch ?? describeBound,
     // What the currency hook returns decides how a stale-epoch refusal is worded and marked: the
     // describe-bound default is this handle's own bind (a responder ahead of it is a successor and

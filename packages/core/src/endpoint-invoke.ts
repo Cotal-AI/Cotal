@@ -237,10 +237,11 @@ export async function resolveService(
 async function resolveDescription(
   nc: NatsConnection, space: string, caller: EpCaller, description: EndpointDiscovery, opts: EndpointDiscoveryOptions, startedAt: number,
 ): Promise<ResolvedService> {
-  const { answer, responder, pinnedInstanceId, declarations } = description;
+  const { answer, responder, pinnedInstanceId, declarations, projectedCalls } = description;
   const { endpoint, owner, clusters } = answer.descriptor;
   const deadlineMs = opts.deadlineMs ?? 10_000;
-  const visible = new Set(declarations?.map(cmd => cmd.name) ?? clusters.flatMap(cl => cl.commands));
+  const visible = new Set(declarations?.map(cmd => cmd.name) ?? clusters.flatMap(cl => cl.commands)
+    .filter(name => projectedCalls === undefined || projectedCalls.has(name)));
   const requested = opts.commands === undefined ? visible : new Set(opts.commands);
   const optional = new Set(opts.optionalCommands);
   for (const command of requested) {
@@ -291,7 +292,23 @@ async function resolveDescription(
   });
   opts.signal?.throwIfAborted();
   const commands = new Map<string, ResolvedCommand>();
-  for (const rc of resolved) commands.set(rc.command, rc);
+  for (const rc of resolved) {
+    if (projectedCalls === undefined) {
+      commands.set(rc.command, rc);
+      continue;
+    }
+    const forms = projectedCalls.get(rc.command)?.filter(form => rc.class === "ephemeral"
+      && (rc.targeted ? form.mode !== undefined && rc.modes.includes(form.mode) : form.mode === undefined));
+    if (forms?.length) commands.set(rc.command, {
+      ...rc, projectedForms: forms, modes: rc.modes.filter(mode => forms.some(form => form.mode === mode)),
+    });
+  }
+  if (projectedCalls !== undefined) {
+    for (const name of requested) {
+      if (!optional.has(name) && opts.commands !== undefined && !commands.has(name))
+        throw new EpEnvelopeError("not-found", `command "${name}" has no compatible projected form`, undefined, "not-executed");
+    }
+  }
   return { endpoint, owner, caller, responder, commands, ...(pinnedInstanceId !== undefined ? { pinnedInstanceId } : {}) };
 }
 
