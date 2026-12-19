@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.211.2
+
+### Patch Changes
+
+- 58dcf94: Recovery of several Claude Code seats no longer starts part of a batch. A seat whose conversation cannot be continued is now refused while the batch is validated, before any seat starts. A seat that continues a fork Cotal retained for it is again held to that retained copy: a missing or replaced copy refuses with "The retained Claude fork is missing or changed".
+- 9fce3e1: Claude Code now refuses to rewind a conversation that changed after you previewed a checkpoint. Refresh the list and preview the checkpoint again before restoring it.
+
 ## 0.211.1
 
 ### Patch Changes
