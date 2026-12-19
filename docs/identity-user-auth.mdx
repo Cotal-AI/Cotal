@@ -428,7 +428,7 @@ exchange face only `channel-writer`, `channel-purger`, `manager-caller`, `sessio
 The `session-caller` view is how `cotal attach` opens a seat's session on a user-auth mesh. It needs
 no ledger scope, because the session grant is the authority. The exchange takes the grant with the
 login proof and leader-reads the redeemed `session.<id>` row. It issues the bearer only when the row
-is active and unexpired, its signature equals the presented grant's, its holder is this owner and
+names that same session, is active and unexpired, its signature equals the presented grant's, its holder is this owner and
 actor at this lifecycle, its endpoint and serving epoch match, and the serving manager's gate is open
 at that epoch. The callout repeats the same check at connect and mints the session's caller rails
 with the grant's expiry instead of the bearer's. The callout records the session ID and the

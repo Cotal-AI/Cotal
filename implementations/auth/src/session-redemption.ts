@@ -65,6 +65,9 @@ export async function verifySessionRedemption(
   now: number = Date.now(),
 ): Promise<UserTokenSession> {
   const row = await readRow(r, claim.sessionId);
+  // A row is the session of the key it is stored at. One that names another session would stamp that
+  // session's id for the holder of this one.
+  if (row.sessionId !== claim.sessionId) deny(`the row stored for session ${claim.sessionId} names another session`);
   if (row.state !== "active") deny(`session ${claim.sessionId} is "${row.state}", not active`);
   if (claim.grantSig !== undefined && row.grantSig !== claim.grantSig) deny("the presented grant is not the one this session was redeemed with");
   const holder = `${principal.owner}.${principal.actor}`;
@@ -76,7 +79,7 @@ export async function verifySessionRedemption(
   const gate = await r.managerGate(principal.owner, row.serving.instanceId);
   if (gate.verdict !== "candidate") deny(`the serving manager ${row.serving.instanceId} is ${gate.verdict}`);
   if (gate.processEpoch !== row.serving.epoch) deny(`the serving manager's epoch is ${String(gate.processEpoch)}, not the session's ${row.serving.epoch}`);
-  return { endpoint: row.endpoint, sessionId: row.sessionId, epoch: row.serving.epoch, exp: Math.floor(row.exp / 1000) };
+  return { endpoint: row.endpoint, sessionId: claim.sessionId, epoch: row.serving.epoch, exp: Math.floor(row.exp / 1000) };
 }
 
 /** The grant fields the exchange reads. The grant is never trusted for anything the row does not
