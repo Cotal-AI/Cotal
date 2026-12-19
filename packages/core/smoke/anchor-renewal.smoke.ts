@@ -135,6 +135,27 @@ console.log("\n7. an unknown keyId still resolves to nothing (fail-closed is pre
   check("a key that was never minted does not resolve", s.resolve("mgr-sessions-forged") === undefined);
 }
 
+console.log("\n8. a generation is published before it signs");
+{
+  const s = new RotatingSigner(mint, T0);
+  const due = T0 + Math.ceil(DAY * RENEW_AT_FRACTION) + 1;
+  const before = s.current().keyId;
+  check("renewal is not due inside the first third of the window", !s.renewalDue(T0 + 60_000));
+  check("renewal is due once a third of the window has passed", s.renewalDue(due));
+  const next = s.mintNext(due);
+  check("a minted successor does not sign yet", s.current().keyId === before && next.keyId !== before, { current: s.current().keyId, next: next.keyId });
+  check("a minted successor does not resolve yet", s.resolve(next.keyId) === undefined);
+  // The publish failed: the owner drops the successor and nothing changes.
+  check("a dropped successor leaves the current key signing", s.current().keyId === before && s.generations().length === 1);
+  const second = s.mintNext(due + 1);
+  check("a later successor never reuses a dropped key id", second.keyId !== next.keyId && second.keyId !== before, { next: next.keyId, second: second.keyId });
+  s.adopt(second, due + 1);
+  check("an adopted successor signs", s.current().keyId === second.keyId);
+  check("the replaced key still resolves through its overlap", s.resolve(before) !== undefined);
+  s.prune(T0 + DAY + OVERLAP_MS + 1);
+  check("the replaced key is dropped once its overlap has passed", s.resolve(before) === undefined && s.generations().length === 1);
+}
+
 console.log(`\nsigning key rotation: ${pass} cells OK, ${failures.length} failed`);
 if (failures.length) {
   assert.fail(`signing key rotation: ${failures.length} cell(s) failed\n  - ${failures.join("\n  - ")}`);
