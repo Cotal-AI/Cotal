@@ -32,6 +32,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createRuntime } from "../src/index.js";
 import { Manager } from "../src/manager.js";
 import type { ManagerSessionPlane, SessionServing } from "../src/session/index.js";
+import { ManagerSessionSigner } from "../src/session-signer.js";
 
 let pass = 0;
 let fail = 0;
@@ -89,6 +90,8 @@ type Internals = {
     sessionLedgerIdentity?: Identity;
     sessionLedgerConn?: { nc: NatsConnection; creds?: string };
     sessionLedgerCreds?: string;
+    sessionSigner?: ManagerSessionSigner;
+    sessionAnchorsRegistered: boolean;
     serviceServe?: { nc: NatsConnection; identity: Identity; grant: { epoch: number }; creds?: string };
   };
   credentialRenewal: { remoteSupervisorCreds?: string; remoteExecutorCreds?: string; remoteRenewalDebt?: { processEpoch: number; reason: string; unadoptedSubjects: string[] }; };
@@ -154,6 +157,9 @@ try {
   m.goalWriterComponent.goalWriterCreds = initial.goalWriter;
   m.servePlane.sessionLedgerCreds = initial.sessionLedger;
   m.servePlane.sessionLedgerIdentity = held.sessionLedger;
+  // The registration that carries the session signer's anchors in its status is outside this fixture.
+  m.servePlane.sessionSigner = new ManagerSessionSigner(held.sessionLedger.id);
+  m.servePlane.sessionAnchorsRegistered = true;
   m.ep = { refreshCredsRequestSafe: async () => {} };
   // Only session-ledger recovery is native here. Serve replacement is a transport seam,
   // not an authorization or dispatch test. Native serve continuity has its own live suite.

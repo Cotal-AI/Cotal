@@ -96,6 +96,8 @@ export async function registerRemoteManagerAuthority(args: {
   evict: (principals: readonly string[]) => Promise<boolean[]>;
   /** Host-side guarded repair for a foreign manager slot holder, used once before a retry. */
   reconcileForeignRegistration?: (instanceId: string) => Promise<void>;
+  /** Fields the registration's first status carries, such as the session anchors. */
+  status?: Parameters<typeof registerServingInstance>[1]["status"];
 }): Promise<{ registrationRevision: number; processEpoch: number; serveGrant: EpServeGrant }> {
   let prepareCreds = args.prepareCreds;
   const identity = credsClaims(prepareCreds).sub;
@@ -193,6 +195,7 @@ export async function registerRemoteManagerAuthority(args: {
         // A foreign slot is reclaimed only after its gate provably reopens past the slot stamp.
         observeHolderGeneration: (holderInstanceId) =>
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
+        ...(args.status !== undefined ? { status: args.status } : {}),
       });
       let registered: Awaited<ReturnType<typeof register>>;
       try {

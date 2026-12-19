@@ -187,7 +187,7 @@ export interface ManagerOptions {
   /** Remote manager-service prepare material. The participant owns every private seed; the host
    * returned only scoped JWTs. When present, local signer/static trust is forbidden and the
    * manager follows the remote authority path. */
-  remoteAuthority?: {
+  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & {
     owner: string;
     actors: import("@cotal-ai/core").RemoteManagerActors;
     instanceId: string;

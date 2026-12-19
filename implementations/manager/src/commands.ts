@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ApplicationPathRead } from "./connector-inventory.js";
-import { drainAndClose } from "@cotal-ai/core";
+import { SERVICE_SESSION_ANCHORS_FIELD, drainAndClose } from "@cotal-ai/core";
 import { existsSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { Kvm } from "@nats-io/kv";
@@ -60,6 +60,7 @@ import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/wo
 import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
 import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
+import { ManagerSessionSigner } from "./session-signer.js";
 
 type Values = Record<string, string | undefined>;
 
@@ -486,12 +487,16 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         const response = await provider.maintainRemoteManager!({ ...providerCall, request: maintenanceRequest });
         return remoteManagerMaintenanceResult(response, maintenanceRequest, material.owner);
       };
+      // The session signing key exists before registration, so the first status a verifier can
+      // read at this epoch already names its anchor.
+      const sessionSigner = new ManagerSessionSigner(state.identities.sessionLedger.id);
       const registered = await registerRemoteManagerAuthority({
         space,
         server,
         owner: material.owner,
         instanceId: state.instanceId,
         serveActor: actors.serve,
+        status: { [SERVICE_SESSION_ANCHORS_FIELD]: sessionSigner.anchors() },
         prepareCreds: materialCredential(material, "executor", state.identities.executor),
         refreshPrepareCreds: async () => {
           const refreshed = await provider.managerServiceAuthority!({
@@ -554,6 +559,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         serveCreds: materialCredential(activate, "serve", state.identities.serve),
         goalWriterCreds: materialCredential(activate, "goalWriter", state.identities.goalWriter),
         sessionLedgerCreds: materialCredential(activate, "sessionLedger", state.identities.sessionLedger),
+        sessionSigner,
         runHosting: remoteRunHosting({
           state, owner: material.owner, registrationProof: retainedRegistrationProof,
           accountPublicKey: standing.accountPublicKey, processEpoch: registered.processEpoch,
