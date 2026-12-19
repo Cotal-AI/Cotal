@@ -738,6 +738,34 @@
         }
       }
     },
+    "/session/close": {
+      "post": {
+        "operationId": "auth-session-close",
+        "summary": "Close a session",
+        "description": "The SPEC 13.6 authenticated close. One path on each listener, each serving one closer kind. On the public listener the kind is holder, authenticated by the Authorization bearer the exchange minted for that session with view session-caller: the holder's identity is taken from that bearer, a body naming id or lifecycleUid is refused as an unknown field, and the bearer's own session claim must name the body's sessionId and instanceId. On the loopback listener the kind is operator, authenticated by the exchange capability, which is checked before the body is read. Each listener answers the other kind with the fixed refusal and reads no row for it. instanceId is required and no bare-key row is reachable here. Every unsuccessful close answers one refusal with one code and one message, covering an unknown session, a session this presenter is no party to, coordinates naming another row, and a row whose stored bytes are refused, so the route cannot be walked to learn which sessions exist or who holds them. A verified party closing an already-terminal session answers 200 with transitioned false.",
+        "security": [],
+        "responses": {
+          "200": { "description": "The row is terminal and containment is reported.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionClosed" } } } },
+          "400": { "$ref": "#/components/responses/RequestError" },
+          "401": { "$ref": "#/components/responses/RequestError" },
+          "403": { "$ref": "#/components/responses/RequestError" },
+          "405": { "$ref": "#/components/responses/RequestError" },
+          "413": { "$ref": "#/components/responses/RequestError" },
+          "415": { "$ref": "#/components/responses/RequestError" },
+          "429": { "$ref": "#/components/responses/RequestError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SessionClose" }
+            }
+          },
+          "description": "UTF-8 JSON; maximum 65536 bytes."
+        }
+      }
+    },
     "/.well-known/cotal-mesh": {
       "get": {
         "operationId": "auth-mesh-discovery",
@@ -2440,6 +2468,61 @@
         },
         "required": [
           "outcome"
+        ]
+      },
+      "SessionClose": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "instanceId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The serving instance whose subtree holds the row. Required: the route reads at most the one key this names and never falls back to the bare key."
+          },
+          "closer": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The presenter. It carries its kind and nothing else: a holder's identity comes from the verified bearer, and the operator kind carries no identity at all.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "holder",
+                  "operator"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "sessionId",
+          "instanceId",
+          "closer"
+        ]
+      },
+      "SessionClosed": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "transitioned": {
+            "type": "boolean",
+            "description": "Whether this call moved the row terminal. False when it already was, which is a success."
+          },
+          "fullyRevoked": {
+            "type": "boolean",
+            "description": "Whether containment completed. False leaves the serving half to the expiry sweep's retry, so a close never claims a revoke it did not make."
+          }
+        },
+        "required": [
+          "transitioned",
+          "fullyRevoked"
         ]
       },
       "MeshBundle": {
