@@ -109,13 +109,13 @@ export class NotServed extends Error {
   override readonly name = "NotServed";
 }
 
-const steering = (e: PresenceAgentEndpoint): boolean => e.steer === true || e.sessionSteer === true;
+// A row that claims both `steer` and `sessionSteer` is not one this reader trusts for either.
+const steering = (e: PresenceAgentEndpoint): boolean => (e.steer === true) !== (e.sessionSteer === true);
 
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
-    // A row that claims both is not one this reader trusts for either.
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true && e.sessionSteer !== true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
     sessionSteer: e.sessionSteer === true && e.steer !== true,
     turnNow: e.turnNow === true, prompts: p.prompts !== undefined,
     ...(steering(e) && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
@@ -647,12 +647,19 @@ export class OwnerSession {
   }
 
   /** Hand the owner's words once to the seat's harness session (SPEC 13.22 `session-steer`). Resolves
-   *  with what a page shows: sent, handed over, not known, or not sent and why. Pass an earlier send's
-   *  `key` with its text to learn a lost answer: the repeat goes to the process the key first went to,
-   *  within 15 minutes, and never sends the words a second time. A new send is never made on its own. */
+   *  with what a page shows: sent, handed over, not known, or not sent and why. Pass the `key` of an
+   *  earlier send whose outcome is not known, with its text, to repeat it: the repeat goes to the
+   *  process the key first went to, within 15 minutes, and the words reach the agent at most once. A
+   *  new send is never made on its own. */
   async sessionSteer(text: string, key?: string): Promise<SessionSteerItem> {
     return sendSessionSteer(this.sessionSteerKeys, (args, pin) => this.transport.call(AGENT_CMD_SESSION_STEER, args, pin, SESSION_STEER_CALL_MS).then((a) => a.data),
       text, () => this.need("sessionSteer", "a session steer"), key);
+  }
+
+  /** Whether a page may offer to repeat the send under `key`: its outcome is not known, no request
+   *  under it is out, and it is within its repeat window. */
+  sessionSteerRepeatable(key: string): boolean {
+    return this.sessionSteerKeys.repeatable(key);
   }
 
   /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn

@@ -4,18 +4,21 @@
  * at dispatch and replays its answer, a repeat before the answer waits and never dispatches, a key
  * bound otherwise is a conflict, the slot is the lane's own and frees at the answer, `handed-over`
  * needs a positive signal, an error is unknown unless the connector proves it came first, records are
- * kept 15 minutes and reclaimed oldest first at 256. No broker and no harness.
+ * kept 15 minutes and reclaimed oldest first at 256, only for a call that dispatches, at most eight
+ * repeats wait for one key, a connector's refusal before dispatch binds nothing, and a finished call
+ * leaves no listener on the serve's stop signal. No broker and no harness.
  *
  * Run: tsx extensions/connector-core/smoke/session-steer-lane.smoke.ts
  */
 import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import {
-  SESSION_STEER_KEEP_MS, SESSION_STEER_KEYS_MAX, SESSION_STEER_SIGNAL_MS, SessionSteerLane, SessionSteerRefused,
+  SESSION_STEER_KEEP_MS, SESSION_STEER_KEYS_MAX, SESSION_STEER_SIGNAL_MS, SESSION_STEER_WAITERS_MAX, SessionSteerLane, SessionSteerRefused,
   type SessionSteerAnswer, type SessionSteerDispatcher, type SessionSteerRequest, type SessionSteerSignal,
 } from "../src/session-steer-lane.js";
 import { steerLaneFor } from "../src/agent-steer.js";
-import { sessionSteerLaneFor } from "../src/agent-session-steer.js";
+import { sessionSteerHandler, sessionSteerLaneFor } from "../src/agent-session-steer.js";
+import type { EpPrincipalServeContext } from "@cotal-ai/core";
 
 const { check, finish } = createSuite();
 mock.timers.enable({ apis: ["setTimeout", "Date"] });
@@ -200,6 +203,84 @@ const settle = async (p: Promise<SessionSteerAnswer>) => { await flush(); return
   check("a new key past 15 minutes reclaims the oldest record and is sent", room.ok && l.held === SESSION_STEER_KEYS_MAX && f.sends.length === SESSION_STEER_KEYS_MAX + 1, room);
   const forgotten = await settle(a.send(req({ key: firstKey })));
   check("the reclaimed key is forgotten: a repeat is a new send", forgotten.ok && f.sends.length === SESSION_STEER_KEYS_MAX + 2, forgotten);
+}
+
+// ── 11. a refused call never reclaims a record; a call that dispatches reclaims one ──
+{
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  for (let i = 0; i < SESSION_STEER_KEYS_MAX; i++) await settle(a.send(req()));
+  await tick(SESSION_STEER_KEEP_MS);
+  const short = await settle(a.send(req({ deadlineMs: 10_999 })));
+  check("at 256 records past 15 minutes, a call short of time is refused and all 256 are kept", !short.ok && short.code === "unavailable" && l.held === SESSION_STEER_KEYS_MAX, { short, held: l.held });
+  let fire!: (s: SessionSteerSignal) => void;
+  f.next = () => new Promise((r) => (fire = r));
+  const holding = a.send(req());
+  await flush();
+  check("control: a call that dispatches reclaims one and binds its own, so 256 are held", l.held === SESSION_STEER_KEYS_MAX && f.sends.length === SESSION_STEER_KEYS_MAX + 1, l.held);
+  // 255 records past their keep time remain, so a reclaim before the busy check would show here.
+  const busy = await settle(a.send(req()));
+  check("a call refused busy keeps all 256", !busy.ok && busy.code === "unavailable" && busy.outcome === "not-executed" && l.held === SESSION_STEER_KEYS_MAX, { busy, held: l.held });
+  fire({ state: "queued" });
+  await holding;
+  f.next = async () => ({ state: "queued" });
+}
+
+// ── 12. at most eight repeats wait for one key ──
+{
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  let fire!: (s: SessionSteerSignal) => void;
+  f.next = () => new Promise((r) => (fire = r));
+  const r = req({ deadlineMs: 30_000 });
+  const first = a.send(r);
+  await flush();
+  const waiters = Array.from({ length: SESSION_STEER_WAITERS_MAX }, () => a.send({ ...r, receivedAt: now() }));
+  const ninth = await settle(a.send({ ...r, receivedAt: now() }));
+  check("the ninth waiter answers unavailable, unknown at once", !ninth.ok && ninth.code === "unavailable" && ninth.outcome === "unknown", ninth);
+  fire({ state: "queued" });
+  const answers = await Promise.all([first, ...waiters]);
+  const id = answers[0]!.ok ? answers[0]!.output.id : "";
+  check("control: all eight waiters, the eighth included, get the first answer, with one dispatch",
+    answers.every((x) => x.ok && x.output.id === id) && answers.length === SESSION_STEER_WAITERS_MAX + 1 && f.sends.length === 1, answers.length);
+}
+
+// ── 13. a connector's refusal before dispatch (a stopping or asleep seat) binds nothing ──
+{
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  let asleep: string | undefined = "this agent is asleep";
+  f.refuseNow = () => asleep;
+  const key = KEY();
+  const r1 = await settle(a.send(req({ key })));
+  check("a send while quiesced: unavailable, not-executed, no write, nothing bound", !r1.ok && r1.code === "unavailable" && r1.outcome === "not-executed" && f.sends.length === 0 && l.held === 0, r1);
+  asleep = undefined;
+  const r2 = await settle(a.send(req({ key })));
+  check("control: awake, the same key is sent once", r2.ok && f.sends.length === 1, r2);
+}
+
+// ── 14. a finished call leaves no listener on the serve's stop signal ──
+{
+  const l = lane(), f = fake();
+  let listeners = 0;
+  const stop = {
+    aborted: false,
+    addEventListener: (type: string) => { if (type === "abort") listeners++; },
+    removeEventListener: (type: string) => { if (type === "abort") listeners--; },
+  } as unknown as AbortSignal;
+  const att = l.attach(f, true);
+  const handler = sessionSteerHandler(() => att).handler as (ctx: EpPrincipalServeContext) => Promise<unknown>;
+  const ctx = (key: string, self = false) => ({
+    request: { args: { text: "look at the tests too", key }, deadlineMs: 15_000 },
+    principal: { owner: "u_bob", actor: "agent", uid: "life1", runtimeId: "rt1" },
+    caller: self ? { owner: "u_bob", actor: "agent" } : { owner: "u_alice", actor: "web" },
+    signal: stop,
+    receivedAtMonotonicMs: now(),
+  }) as unknown as EpPrincipalServeContext;
+  const key = KEY();
+  let ok = 0, refused = 0;
+  for (let i = 0; i < 24; i++) {
+    const c = i % 4 === 3 ? ctx(KEY(), true) : ctx(key);
+    await handler(c).then(() => ok++, () => refused++);
+  }
+  check("24 completed calls, cached replies and refusals included, leave no listener", listeners === 0 && f.sends.length === 1 && ok === 18 && refused === 6, { listeners, ok, refused, sends: f.sends.length });
 }
 
 mock.timers.reset();

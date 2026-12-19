@@ -586,8 +586,10 @@ It serves `session-steer` instead, on a seat whose launched binary is a publishe
 delivery under a fresh message id. The answer is `queued` at the prompt reply or the
 `session.inbox.enqueued` event that names that id in the session, and unknown when neither comes
 within 10 s. Cotal's own prompt hook passes the words through unchanged, so `changed` reports what
-other hooks did, by text, delivery, files, agents and skills. A session not found, a closed session
-and a body OpenCode rejects are refusals; any other error is unknown. A send commits a revert the
+other hooks did, by text, delivery, files, agents and skills. A closed session and a body OpenCode
+rejects are refusals. Any other error is unknown, a session not found included, since OpenCode can
+answer that after it stored the words. A seat that is stopping or asleep refuses before it posts,
+and a send in flight keeps the seat busy until OpenCode answers the post. A send commits a revert the
 person has staged in that session, as any prompt they type does. A person's own connected OpenCode
 chat does not serve it yet.
 On 2.x the connector reads the session it launched

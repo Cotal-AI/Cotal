@@ -54,6 +54,9 @@ export interface SessionSteerDispatcher {
    *  positively received the request, and throw {@link SessionSteerRefused} only as it says. Stop
    *  listening when `signal` aborts. Never resend. */
   send(words: { readonly id: string; readonly text: string }, handedOver: () => void, signal: AbortSignal): Promise<SessionSteerSignal>;
+  /** Why the connector refuses a send now while it still serves, such as a seat that is stopping or
+   *  asleep, else undefined. Checked before dispatch, so such a refusal binds no key. */
+  refuseNow?(): string | undefined;
   /** The earliest boundary where the harness can add the words, when the connector can say. */
   reach?(): "next-request" | "tool-boundary" | undefined;
   /** Called once when the endpoint opens; the connector calls `changed` whenever {@link unsupported}
@@ -190,10 +193,13 @@ export class SessionSteerLane {
 
   private admit(d: SessionSteerDispatcher, open: () => boolean, req: SessionSteerRequest): Promise<SessionSteerAnswer> {
     if (!open()) return Promise.resolve(refuse("unavailable", "this agent is stopping"));
-    if (!this.room()) return Promise.resolve(refuse("resource-exhausted", "this agent holds too many session-steer keys now; try again later"));
+    const held = d.refuseNow?.();
+    if (held !== undefined) return Promise.resolve(refuse("unavailable", held));
     if (this.slot) return Promise.resolve(refuse("unavailable", "another session steer is being handed over; send again under a new key"));
     if (req.deadlineMs - (this.now() - req.receivedAt) < SESSION_STEER_MIN_BUDGET_MS)
       return Promise.resolve(refuse("unavailable", "too little of the request's time is left to hand the words over and answer"));
+    // Room is reclaimed only for a call that dispatches, in the step that binds its key.
+    if (!this.room()) return Promise.resolve(refuse("resource-exhausted", "this agent holds too many session-steer keys now; try again later"));
     return this.dispatch(d, req);
   }
 

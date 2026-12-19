@@ -2,13 +2,15 @@
  * OpenCode 2.x `session-steer` against a fake HTTP API and fed events, each cell with its control:
  * the stable-release fence, attachment before serving, a fresh message id recorded before the `POST`,
  * `queued` only from the reply or the enqueue event naming that id in the owned session, `changed`
- * compared by native field, and pre-hook refusals told apart from everything else. No OpenCode.
+ * compared by native field, pre-hook refusals told apart from everything else (a late session not
+ * found is unknown), the seat busy while a POST is in flight, the hook's latch ahead of the
+ * pass-through, and a deleted session switching the command off. No OpenCode.
  *
  * Run: tsx extensions/connector-opencode/smoke/session-steer2.smoke.ts
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { OpenCodeHttpError, type OpenCodeApi } from "../src/opencode2-http.js";
-import { admittedChanged, opencodeSessionSteer, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
+import { admittedChanged, opencodeSessionSteer, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 const { check, finish } = createSuite();
@@ -22,9 +24,10 @@ check("a prerelease, a build suffix, a missing tag, an unread later tag, 2.1.1 a
 
 // ── pre-hook refusals (D4, B3) ──
 const http = (status: number, tag: string, message: string, field?: string, kind?: string) => new OpenCodeHttpError(status, tag, field, message, kind);
-check("session not found, session closed and body validation are refusals before the hooks",
-  refusedBeforeHooks(http(404, "SessionNotFoundError", "Session not found: ses_1"))
-  && refusedBeforeHooks(http(409, "ConflictError", "OpenCode HTTP 409: Session is closed and read-only: ses_1"))
+check("a native-shaped session not found is not a refusal: OpenCode can answer it after storing the words",
+  !refusedBeforeHooks(http(404, "SessionNotFoundError", "Session not found: ses_1")));
+check("control: session closed and body validation are refusals before the hooks",
+  refusedBeforeHooks(http(409, "ConflictError", "OpenCode HTTP 409: Session is closed and read-only: ses_1"))
   && refusedBeforeHooks(http(400, "InvalidRequestError", "bad", undefined, "Payload")));
 check("control: an id conflict, an attachment or skill error from the hooks, a 5xx and a timeout are not",
   !refusedBeforeHooks(http(409, "ConflictError", "Prompt message ID conflicts with an existing durable record: msg_1"))
@@ -52,8 +55,12 @@ function rig(version = "opencode v2.6.5") {
   }) as unknown as OpenCodeApi;
   let session: string | undefined;
   const passThrough = new Set<string>();
-  const s = opencodeSessionSteer({ api, version, session: () => session, passThrough });
-  return { s, posts, passThrough, attach: (id: string | undefined) => { session = id; s.changed(); }, setReply: (f: typeof reply) => { reply = f; } };
+  const seat = { asleep: undefined as string | undefined, hooks: 0 };
+  const s = opencodeSessionSteer({
+    api, version, session: () => session, passThrough, asleep: () => seat.asleep,
+    hook: () => { seat.hooks++; let held = true; return () => { if (held) { held = false; seat.hooks--; } }; },
+  });
+  return { s, posts, passThrough, seat, attach: (id: string | undefined) => { session = id; s.changed(); }, setReply: (f: typeof reply) => { reply = f; } };
 }
 const send = (r: ReturnType<typeof rig>, text = "hi") => {
   const ctrl = new AbortController();
@@ -116,6 +123,68 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   r.setReply(async () => { throw new OpenCodeHttpError(500, "UnknownError", undefined, "boom"); });
   const other = await send(r).p.then(() => undefined, (e: unknown) => e);
   check("control: a 5xx is not a refusal", other instanceof Error && !(other instanceof SessionSteerRefused));
+}
+
+// ── a late 404: unknown, unless the enqueue already answered queued ──
+{
+  const r = rig();
+  r.attach("ses_1");
+  r.setReply(async () => { throw new OpenCodeHttpError(404, "SessionNotFoundError", undefined, "Session not found: ses_1"); });
+  const late = await send(r).p.then(() => undefined, (e: unknown) => e);
+  check("a 404 with no enqueue is an error the lane reads as unknown, not a SessionSteerRefused", late instanceof OpenCodeHttpError && !(late instanceof SessionSteerRefused));
+  let fail!: (e: unknown) => void;
+  r.setReply(() => new Promise((_, rej) => (fail = rej)));
+  const ctl = send(r);
+  await flush();
+  const id = r.posts.at(-1)!.body.id;
+  r.s.event({ type: "session.inbox.enqueued", data: { sessionID: "ses_1", inboxID: id, item: { type: "user", delivery: "steer", payload: { text: "hi" } } } });
+  fail(new OpenCodeHttpError(404, "SessionNotFoundError", undefined, "Session not found: ses_1"));
+  const kept = await ctl.p.then((v) => v, (e: unknown) => e);
+  check("control: a 404 after a matching enqueue event keeps queued", (kept as SessionSteerSignal).state === "queued", kept);
+}
+
+// ── the sleep gate: refused before any POST while asleep; busy while a POST is in flight ──
+{
+  const r = rig();
+  r.attach("ses_1");
+  r.seat.asleep = "this agent is asleep";
+  check("while quiesced the dispatcher names its refusal before dispatch", r.s.dispatcher.refuseNow?.() === "this agent is asleep" && r.posts.length === 0);
+  r.seat.asleep = undefined;
+  check("control: awake, it names none", r.s.dispatcher.refuseNow?.() === undefined);
+  let answer!: (v: unknown) => void;
+  r.setReply(() => new Promise((res) => (answer = res)));
+  const ctl = send(r);
+  await flush();
+  check("the seat counts a native hook while the steer POST is in flight", r.seat.hooks === 1 && r.posts.length === 1, r.seat.hooks);
+  answer({ data: { id: r.posts[0]!.body.id, sessionID: "ses_1", type: "user", delivery: "steer", payload: { text: "hi" } } });
+  await ctl.p;
+  await flush();
+  check("control: once the POST settles the count is back to zero", r.seat.hooks === 0, r.seat.hooks);
+  r.setReply(async () => { throw new OpenCodeHttpError(500, "UnknownError", undefined, "boom"); });
+  await send(r).p.catch(() => undefined);
+  await flush();
+  check("a POST that fails releases its count too", r.seat.hooks === 0, r.seat.hooks);
+}
+
+// ── the prompt hook: the latch comes before the pass-through ──
+{
+  const ids = new Set(["msg_steer"]);
+  const thrown = (() => { try { promptHookPassThrough(ids, "msg_steer", true); return false; } catch { return true; } })();
+  check("after the latch the hook throws for a pass-through id, so OpenCode stores nothing", thrown);
+  check("control: awake, the same id passes through, and another id does not",
+    promptHookPassThrough(ids, "msg_steer", false) && !promptHookPassThrough(ids, "msg_other", false));
+}
+
+// ── a deleted bound session switches the command off ──
+{
+  const r = rig();
+  let watched = 0;
+  r.s.dispatcher.watch?.(() => watched++);
+  r.attach("ses_1");
+  r.s.event({ type: "session.deleted", data: { info: { id: "ses_other" } } });
+  check("the deletion of another session changes nothing", r.s.dispatcher.unsupported() === undefined && watched === 1);
+  r.s.event({ type: "session.deleted", data: { info: { id: "ses_1" } } });
+  check("the bound session's deletion turns session-steer off and tells presence", r.s.dispatcher.unsupported()?.includes("deleted") === true && watched === 2);
 }
 
 finish();

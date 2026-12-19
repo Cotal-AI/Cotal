@@ -455,10 +455,14 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - `sessionSteer(text, key?)` hands the owner's words once to the seat's harness session while
   `Serves.sessionSteer` is true. It resolves with what a page shows, and `sessionSteerLabel(item)`
   gives the words: "Sent", "Handed to the agent, not confirmed yet", "Not known if it arrived", or
-  "Not sent" with the reason. Each request gives the agent 15 s. Pass an earlier item's `key` with
-  the same text to learn a lost answer: the repeat goes to the process the key first went to, only
-  within 15 minutes, and never sends the words again. A key the agent refused before sending is
-  forgotten. The session never falls back to `steer` or `turn`.
+  "Not sent" with the reason. "Not sent" comes only from a first request's `not-executed` refusal.
+  Each request gives the agent 15 s. `sessionSteerRepeatable(key)` says whether an item may be
+  repeated: only while its outcome is not known, and only within 15 minutes. Pass its `key` with the
+  same text: the repeat goes to the process the key first went to, and either gets the agent's
+  recorded answer or, when the first request never reached the agent, sends the words for the first
+  time. Either way they reach the agent at most once. A repeat's own refusal keeps the item's label.
+  A key the agent refused before sending is forgotten. The session never falls back to `steer` or
+  `turn`.
 - A turn or command can appear in the read-back list before its reply arrives. The first
   matching reply keeps the status the current list shows, even if the session never saw
   `queued`. An id the session held before the call or a second reply naming the same id

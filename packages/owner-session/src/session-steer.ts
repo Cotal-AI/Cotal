@@ -4,9 +4,11 @@
  * page says about the answer.
  *
  * The agent dispatches a key at most once and keeps its answer at least 15 minutes, on the runtime
- * that took it. So the session repeats a key only to learn a lost answer, only to that same runtime,
- * and only within {@link SESSION_STEER_REPEAT_MS} of the first request. It never sends the words under
- * a new key on its own and never falls back to `steer` or `turn`.
+ * that took it. So the session repeats a key only for a send whose outcome is not known, only to that
+ * same runtime, and only within {@link SESSION_STEER_REPEAT_MS} of the first request. A repeat either
+ * gets the agent's recorded answer or, when the first request never reached the agent, sends the words
+ * for the first time; either way they reach it at most once. It never sends the words under a new key
+ * on its own and never falls back to `steer` or `turn`.
  */
 import type { SessionSteerOutput } from "@cotal-ai/core/agent-contract";
 import { steerKey } from "./steer.js";
@@ -31,6 +33,8 @@ export interface SessionSteerItem {
   readonly output?: SessionSteerOutput;
   /** Why it was not sent, or why its arrival is not known. */
   readonly reason?: string;
+  /** A repeat to check this send was itself refused, so the check could not reach the agent. */
+  readonly checkFailed?: true;
 }
 
 const monotonic = (): number => globalThis.performance.now();
@@ -40,7 +44,7 @@ export function sessionSteerLabel(item: SessionSteerItem): string {
   switch (item.shown) {
     case "sent": return item.output?.changed ? "Sent. The agent's harness changed the message before taking it." : "Sent";
     case "handed-over": return "Handed to the agent, not confirmed yet";
-    case "not-known": return "Not known if it arrived";
+    case "not-known": return item.checkFailed ? "Not known if it arrived. The check could not reach the agent." : "Not known if it arrived";
     default: return `Not sent: ${item.reason ?? "the agent refused it"}`;
   }
 }
@@ -57,7 +61,7 @@ export function shownOf(answer: { output: SessionSteerOutput } | { error: unknow
 
 /** The keys the session made, with where and when each first went. */
 export class SessionSteerKeys {
-  private readonly keys = new Map<string, { pin: ProcessPin; text: string; tick: number; out: boolean }>();
+  private readonly keys = new Map<string, { pin: ProcessPin; text: string; tick: number; out: boolean; shown?: SessionSteerShown }>();
 
   constructor(private readonly now: () => number = monotonic) {}
 
@@ -71,21 +75,31 @@ export class SessionSteerKeys {
   }
 
   /** The pin a repeat of `key` must go to. Throws when it may not be repeated: unknown, another text,
-   *  past its window, or another request under it still out. */
+   *  past its window, another request under it still out, or an answer already known. */
   again(key: string, text: string): ProcessPin {
     this.drop();
     const k = this.keys.get(key);
     if (!k) throw new Error("this session holds no such session-steer key, or its repeat window has passed; a repeat could be a new send");
     if (k.text !== text) throw new Error("a repeat carries the same text as the first request");
     if (k.out) throw new Error("a request under this key is still out");
+    if (k.shown !== "not-known") throw new Error("this send already has its answer; a repeat is offered only while it is not known");
     k.out = true;
     return k.pin;
   }
 
-  /** The request under `key` ended. */
-  done(key: string): void {
+  /** Whether `key` may be repeated now: its outcome is not known and it is within its window. */
+  repeatable(key: string): boolean {
+    this.drop();
     const k = this.keys.get(key);
-    if (k) k.out = false;
+    return k !== undefined && !k.out && k.shown === "not-known";
+  }
+
+  /** The request under `key` ended, showing `shown`. */
+  done(key: string, shown?: SessionSteerShown): void {
+    const k = this.keys.get(key);
+    if (!k) return;
+    k.out = false;
+    if (shown) k.shown = shown;
   }
 
   /** Forget a key the agent refused before dispatch: it bound nothing. */
@@ -110,14 +124,20 @@ export async function sendSessionSteer(
 ): Promise<SessionSteerItem> {
   const pin = key === undefined ? current() : keys.again(key, text);
   const k = key ?? keys.fresh(pin, text);
+  let item: SessionSteerItem;
   try {
     const output = (await call({ text, key: k }, pin)) as SessionSteerOutput;
-    return { key: k, text, pin, output, ...shownOf({ output }) };
+    item = { key: k, text, pin, output, ...shownOf({ output }) };
   } catch (error) {
     const shown = shownOf({ error });
-    if (shown.shown === "not-sent" && key === undefined) keys.forget(k);
-    return { key: k, text, pin, ...shown };
-  } finally {
-    keys.done(k);
+    if (key !== undefined) {
+      // A repeat's own refusal says nothing about the first request: it keeps its earlier label.
+      item = { key: k, text, pin, shown: "not-known", ...(shown.reason !== undefined ? { reason: shown.reason } : {}), checkFailed: true };
+    } else {
+      if (shown.shown === "not-sent") keys.forget(k);
+      item = { key: k, text, pin, ...shown };
+    }
   }
+  keys.done(k, item.shown);
+  return item;
 }
