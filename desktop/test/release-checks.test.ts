@@ -18,15 +18,17 @@ function file(path: string, size = 1) {
   truncateSync(path, size);
 }
 
-function sizeCheck(archiveBytes: number) {
+function sizeCheck(archiveBytes: number, runtimeBytes = 1) {
   const native = mkdtempSync(join(tmpdir(), "bundle-size-"));
   try {
     const bundle = join(native, "target", "release", "bundle");
-    for (const rel of ["usr/bin/cotal-desktop", "usr/bin/cotal-node", "usr/lib/Cotal/runtime/cotal.js"]) file(join(bundle, "deb", "cotal", "data", rel));
-    for (const rel of ["Contents/MacOS/cotal-desktop", "Contents/MacOS/cotal-node", "Contents/Resources/runtime/cotal.js"]) file(join(bundle, "macos", "Cotal.app", rel));
+    for (const rel of ["usr/bin/cotal-desktop", "usr/bin/cotal-node"]) file(join(bundle, "deb", "cotal", "data", rel));
+    file(join(bundle, "deb", "cotal", "data", "usr/lib/Cotal/runtime/cotal.js"), runtimeBytes);
+    for (const rel of ["Contents/MacOS/cotal-desktop", "Contents/MacOS/cotal-node"]) file(join(bundle, "macos", "Cotal.app", rel));
+    file(join(bundle, "macos", "Cotal.app", "Contents/Resources/runtime/cotal.js"), runtimeBytes);
     file(join(native, "binaries", `node-${process.arch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-msvc.exe`));
     file(join(native, "target", "release", "cotal-desktop.exe"));
-    file(join(native, "runtime", "cotal.js"));
+    file(join(native, "runtime", "cotal.js"), runtimeBytes);
     file(join(bundle, "deb", "cotal_9.9.9_amd64.deb"));
     file(join(bundle, "macos", "Cotal.app.tar.gz"), archiveBytes);
     return spawnSync(process.execPath, [script("check-bundle-size.mjs")], { env: { ...process.env, COTAL_DESKTOP_NATIVE_DIR: native }, encoding: "utf8" });
@@ -40,6 +42,27 @@ test("the size check measures the macOS update archive against the download ceil
   const under = sizeCheck(1_000_000);
   assert.equal(under.status, 0, under.stderr);
   assert.match(under.stdout, /1\.00 MB {2}macos\/Cotal\.app\.tar\.gz \[ceiling: 75 MB\]/);
+});
+
+test("the Linux installed size is reported and does not fail the check", () => {
+  // 240 MB is over both installed ceilings, 220 MB of files and 235 MB in 4K blocks.
+  const over = sizeCheck(1_000_000, 240_000_000);
+  if (process.platform === "linux") {
+    assert.equal(over.status, 0, over.stderr);
+    assert.match(over.stdout, /Installed total: +240\.00 MB \(4K-allocated: +240\.0[01] MB, 3 files\) \[reported, no ceiling\]/);
+    assert.match(over.stdout, /PASS desktop bundle size is within all stated budgets/);
+  } else {
+    assert.equal(over.status, 1, over.stdout);
+    assert.match(over.stderr, /installed file size 240\.00 MB exceeds ceiling 220 MB/);
+    assert.match(over.stderr, /installed 4K-allocated size 240\.0[01] MB exceeds ceiling 235 MB/);
+  }
+});
+
+test("the Linux size check still refuses an installer over the download ceiling", { skip: process.platform !== "linux" ? "Linux only" : false }, () => {
+  const over = sizeCheck(80_000_000, 240_000_000);
+  assert.equal(over.status, 1, over.stdout);
+  assert.match(over.stderr, /installer macos\/Cotal\.app\.tar\.gz size 80\.00 MB exceeds ceiling 75 MB/);
+  assert.doesNotMatch(over.stderr, /installed/);
 });
 
 const debCell = (failAt: string) => spawnSync("docker", [
