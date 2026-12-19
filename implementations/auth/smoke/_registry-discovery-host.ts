@@ -107,8 +107,8 @@ function observeListingDrain(implementation: RegistryService) {
         } });
         let drain: Promise<void> | undefined;
         return { ...handle, stop() {
-          stopping.resolve();
-          return drain ??= handle.stop().then(() => { order.push("handler drained"); });
+          if (armed) stopping.resolve();
+          return drain ??= handle.stop().then(() => { if (armed) order.push("handler drained"); });
         } };
       },
     },
@@ -158,6 +158,15 @@ async function checkRegistryDiscovery({ caller, connection, space, fixture, open
       (error) => error instanceof NoRespondersError || (error instanceof RequestError && error.isNoResponders()));
   };
   let starts = 0;
+  const unexpected = () => Promise.resolve(undefined) as unknown as Promise<"on">;
+  let startupError: unknown;
+  try {
+    const unexpectedHost = await openHost(unexpected, () => { starts++; });
+    await unexpectedHost.close();
+  } catch (error) { startupError = error; }
+  suite.check("RB15: an unexpected discovery source value refuses startup without subscribing",
+    startupError instanceof EpEnvelopeError && startupError.code === "unavailable" && starts === 0, { startupError, starts });
+  starts = 0;
   const authBefore = await caller.describeService("auth", { refresh: true });
   const host = await openHost(async () => (await read()).state, () => { starts++; });
   try {

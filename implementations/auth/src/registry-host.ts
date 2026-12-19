@@ -103,8 +103,11 @@ export async function openAuthRegistry(opts: RegistryHostOptions): Promise<Regis
   let tail = Promise.resolve();
   const source = opts.readDiscoveryDecision;
   const readDiscovery = source && (async () => {
-    try { return await source(); }
-    catch { return "unknown" as const; }
+    try {
+      const state = await source();
+      if (state === "on" || state === "off") return state;
+    } catch { /* An unreadable source has no decision to apply. */ }
+    return "unknown" as const;
   });
   const available = () => {
     if (signal.aborted) throw new EpEnvelopeError("unavailable", "the registry's auth lane is unavailable");
