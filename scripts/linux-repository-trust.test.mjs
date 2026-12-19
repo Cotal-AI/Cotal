@@ -101,9 +101,11 @@ key=\${@: -1}
 pub='pub:-:255:22:AAAAAAAAAAAAAAAA:1700000000:1700086400::-:::cC:::::ed25519:::0:'
 fpr() { printf 'fpr:::::::::%s:\\n' "$1"; }
 sub='sub:-:255:22:BBBBBBBBBBBBBBBB:1700000000:1700086400:::::s:::::ed25519::'
+encsub='sub:-:255:18:BBBBBBBBBBBBBBBB:1700000000:1700086400:::::e:::::cv25519::'
 case $(cat -- "$key") in
   *TWO*) echo "$pub"; fpr ${'A'.repeat(40)}; echo "$sub"; fpr ${SUBKEY}; echo "$pub"; fpr ${'C'.repeat(40)} ;;
   *NOSUB*) echo "$pub"; fpr ${'A'.repeat(40)} ;;
+  *ENCRYPT*) echo "$pub"; fpr ${'A'.repeat(40)}; echo "$encsub"; fpr ${SUBKEY} ;;
   *) echo "$pub"; fpr ${'A'.repeat(40)}; echo "$sub"; fpr ${SUBKEY} ;;
 esac
 `;
@@ -122,11 +124,11 @@ function runGate(keyText) {
   return { status: result.status, stdout: result.stdout + result.stderr, output };
 }
 
-test('the package gate refuses a package key that is not one public key holding the named signing subkey', { skip: !posix }, () => {
+test('the package gate refuses a package key that is not one public key holding the named subkey able to sign', { skip: !posix }, () => {
   const good = runGate('-----BEGIN PGP PUBLIC KEY BLOCK-----\nONE\n-----END PGP PUBLIC KEY BLOCK-----');
   assert.equal(good.status, 0, `control: one key with the subkey is accepted\n${good.stdout}`);
   assert.match(good.output, /^config=\S+/);
-  for (const [label, marker] of [['two key blocks', 'TWO'], ['a key without the named subkey', 'NOSUB']]) {
+  for (const [label, marker] of [['two key blocks', 'TWO'], ['a key without the named subkey', 'NOSUB'], ['the named subkey able only to encrypt', 'ENCRYPT']]) {
     const r = runGate(`-----BEGIN PGP PUBLIC KEY BLOCK-----\n${marker}\n-----END PGP PUBLIC KEY BLOCK-----`);
     assert.equal(r.status, 1, label);
     assert.equal(r.output, '', `${label}: no overlay is chosen`);
