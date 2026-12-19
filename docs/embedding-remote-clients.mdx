@@ -125,7 +125,7 @@ serves one HTTP request to the endpoint with the package's own MCP server, so th
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
 as `body`. `selection` turns on the permission request described above for a hosted endpoint.
-`suggest` is off unless the embedder sets it.
+The HTTP adapter does not suggest: it has no `suggest` option, and every `open` it makes passes none.
 Set `space: true` to offer the optional `space` argument on `cotal_connect`. Otherwise the tool
 does not accept it. The argument selects a target for this connection without changing the default.
 The endpoint is stateless: each POST gets a fresh server and a JSON response, and every other method
