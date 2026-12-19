@@ -437,7 +437,8 @@ console.log("\nsign-in and preview");
     check("mcp-sign-in: the native completion settles it applied", status(ml.state({ runtimeId: RID, key: key(32) }, caller())) === "applied");
     check("no warn line carries a sign-in link", !warned.some((w) => w.includes("mcp-auth.example") || w.includes("auth.example")), warned);
   }
-  await tick(300_001 - 120_001);
+  // Together with the 120 001 ms above, past the account link's 300 s expiry.
+  await tick(180_001);
   check("after expiry the state reads unknown and the link is gone", status(l.state({ runtimeId: RID, key: key(30) }, caller())) === "unknown"
     && !JSON.stringify(l.state({ runtimeId: RID, key: key(30) }, caller())).includes("auth.example"));
   settle({ status: "applied" });
