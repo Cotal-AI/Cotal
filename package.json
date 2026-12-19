@@ -704,6 +704,8 @@
     "smoke:remote-run-attempt-route": "tsx implementations/auth/smoke/remote-run-attempt-route.smoke.ts",
     "smoke:issued-caller-expiry": "tsx implementations/auth/smoke/issued-caller-expiry.smoke.ts",
     "smoke:issued-profile-census": "tsx implementations/auth/smoke/issued-profile-census.smoke.ts",
+    "smoke:endpoint-presence-census": "tsx implementations/auth/smoke/endpoint-presence-census.smoke.ts",
+    "smoke:endpoint-presence-condition:live": "tsx implementations/auth/smoke/endpoint-presence-condition-live.smoke.ts",
     "smoke:delivery-coverage": "tsx implementations/delivery/smoke/delivery-coverage.smoke.ts",
     "smoke:hosted-delivery-lifetime": "tsx implementations/delivery/smoke/hosted-delivery-lifetime.smoke.ts",
     "smoke:hosted-delivery-native-connections": "tsx implementations/delivery/smoke/hosted-delivery-native-connections.smoke.ts",

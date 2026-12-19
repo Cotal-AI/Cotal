@@ -1,5 +1,10 @@
 # Upgrading a running deployment
 
+## Endpoint presence checks
+
+This update adds the authority's read-only endpoint presence check. Updating a space does not
+activate `see`, alter credentials, or change which endpoints are listed.
+
 ## Terminal sessions verified against the manager's signing key
 
 On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager
