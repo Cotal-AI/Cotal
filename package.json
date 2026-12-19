@@ -913,6 +913,7 @@
     "smoke:issued-observe:live": "tsx packages/core/smoke/issued-observe-live.smoke.ts",
     "smoke:listing-issuance:live": "tsx packages/core/smoke/listing-issuance-live.smoke.ts",
     "smoke:registry-covered-only": "pnpm --filter @cotal-ai/registry build && tsx implementations/registry/smoke/endpoints-covered-only.smoke.ts",
+    "smoke:registry-revisions:live": "tsx --test --test-reporter=tap packages/core/smoke/registry-revisions.smoke.ts",
     "smoke:registry-answer:live": "pnpm --filter @cotal-ai/registry build && tsx implementations/registry/smoke/registry-answer-live.smoke.ts",
     "smoke:registry-listing-e2e:live": "pnpm --filter @cotal-ai/registry build && tsx implementations/registry/smoke/registry-listing-e2e-live.smoke.ts",
     "smoke:registry-listing-user-auth": "pnpm --filter @cotal-ai/auth build && tsx implementations/auth/smoke/registry-listing-user-auth.smoke.ts",
