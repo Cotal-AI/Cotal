@@ -180,6 +180,22 @@ function theQuestion(): void {
     h.raw({ prompt: h.sent.prompt, digest: "0".repeat(64), decision: "allow", values }) === "");
 }
 
+function thePlan(): void {
+  console.log("\nClaude's plan, approved by the owner");
+  const input = { plan: "## Ship it\n1. edit", planFilePath: "/home/u/.claude/plans/p.md" };
+  check("an approved plan allows ExitPlanMode with updatedInput equal to the input this hook holds",
+    holdOf("ExitPlanMode", input)!.printed({ decision: "allow", plan: true }) ===
+      JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: input } } }));
+  check("...keep planning is a deny with the owner's note", holdOf("ExitPlanMode", input)!.printed({ decision: "deny", message: "split it" }) ===
+    JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "split it" } } }));
+  for (const [label, tool, body] of [
+    ["a plan approval for another tool", "Bash", { decision: "allow", plan: true }],
+    ["a plan approval whose flag is not true", "ExitPlanMode", { decision: "allow", plan: "yes" }],
+    ["a plan approval that also carries values", "ExitPlanMode", { decision: "allow", plan: true, values: { q0: "Red" } }],
+    ["a plan approval on a deny", "ExitPlanMode", { decision: "deny", message: "no", plan: true }],
+  ] as const) check(`${label} prints nothing`, holdOf(tool, tool === "Bash" ? BASH_INPUT : input)!.printed(body) === "");
+}
+
 // ---- the real hook, against a stand-in server that holds the key ----------------------------------
 
 const here = fileURLToPath(new URL(".", import.meta.url));
@@ -287,6 +303,7 @@ try {
   theLookup();
   theReply();
   theQuestion();
+  thePlan();
   await theWire();
 } catch (e) {
   check("the suite ran to its end", false, (e as Error).stack);

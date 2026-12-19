@@ -11,7 +11,8 @@
  * not know, a prompt or a digest that is not the one this hook sent, an answer it already used, an
  * answer for a tool that asks no questions, or a chosen value the question never offered all leave
  * the decision to Claude's own dialog. Only allow and deny cross; a permission rule, a settings
- * change and an "always allow" have no spelling here at all.
+ * change and an "always allow" have no spelling here at all. An approved plan is an allow that hands
+ * `ExitPlanMode` the input this hook holds, unchanged.
  */
 import { randomBytes } from "node:crypto";
 import type { PersonalRelay } from "@cotal-ai/connector-core/relay";
@@ -23,6 +24,8 @@ import { answeredInput, checkedAnswers } from "./question-prompt.js";
 const DENY_MESSAGE_MAX_CHARS = 2000;
 /** The one tool whose input an answer may change, and the only one a reply may carry values for. */
 const QUESTION_TOOL = "AskUserQuestion";
+/** The tool whose approval hands Claude its own input back as `updatedInput`. */
+const PLAN_TOOL = "ExitPlanMode";
 
 /** Claude's hook output for one proven reply, or undefined when the reply is not this hook's answer. */
 function decisionFrom(reply: string, sent: { prompt: string; digest: string; tool: string; input: unknown }): Record<string, unknown> | undefined {
@@ -45,6 +48,10 @@ function decisionFrom(reply: string, sent: { prompt: string; digest: string; too
   }
   if (answer.decision !== "allow") return undefined;
   if (spare.size === 0) return permissionDecision({ behavior: "allow" });
+  if (spare.has("plan")) {
+    if (answer.plan !== true || spare.size > 1 || sent.tool !== PLAN_TOOL) return undefined;
+    return permissionDecision({ behavior: "allow", updatedInput: sent.input });
+  }
   if (!spare.delete("values") || spare.size > 0 || sent.tool !== QUESTION_TOOL) return undefined;
   const values = checkedAnswers(sent.input, answer.values);
   if (!values) return undefined;

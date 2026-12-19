@@ -10,11 +10,11 @@
  * The personal lifecycle pipe is untouched and still carries metadata alone.
  *
  * The permission goes on the prompt desk through the same module the launched path uses, so the
- * answer authorization, the content bounds, the retention, the evidence rule and the plan left to
- * the terminal are the ones already in place. What crosses back is a closed decision shape, not
- * Claude's hook output: the hook builds that itself (`linked-permission.ts`), so nothing written
- * here can widen a permission, change a rule or alter an input of any tool but Claude's own
- * question.
+ * content bounds, the retention and the evidence rule are the ones already in place. Its desk serves
+ * the prompt commands to the owner alone (`app-host.ts`). What crosses back is a closed decision
+ * shape, not Claude's hook output: the hook builds that itself (`linked-permission.ts`), so nothing
+ * written here can widen a permission, change a rule or alter an input of any tool but Claude's own
+ * question. An approved plan hands `ExitPlanMode` the input its hook already holds.
  *
  * One tool is answered without the desk: this plugin's own turn-image read, for a reference this
  * connection is holding. An owner who sends an image to a conversation nobody is sitting at should
@@ -104,7 +104,7 @@ function heldTurnImages(ev: HookEvent, tool: string, connection: LiveConnection,
 /** The closed shape one decision crosses back in. Nothing else is ever written. */
 function decisionBody(prompt: string, digest: string, answer: HeldAnswer): Record<string, unknown> {
   if (answer.decision === "deny") return { prompt, digest, decision: "deny", ...(answer.message !== undefined ? { message: answer.message } : {}) };
-  return { prompt, digest, decision: "allow", ...(answer.values ? { values: answer.values } : {}) };
+  return { prompt, digest, decision: "allow", ...(answer.values ? { values: answer.values } : {}), ...(answer.plan ? { plan: true } : {}) };
 }
 
 /** Serve one linked conversation's permissions. Resolves once the endpoint is listening and this
