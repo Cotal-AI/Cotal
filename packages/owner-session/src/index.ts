@@ -6,7 +6,7 @@
  * `@cotal-ai/core/agent-contract` only.
  */
 export { companionOf, decodeFrame, FrameLog, joinHistory, type AguiEventLike, type FrameGap, type FrameMessage, type FramePlane, type SeatId, type SessionFrame } from "./frames.js";
-export { classifyOption, laterState, neutralise, plainOptions, promptRefusal, PromptList, type OptionClass, type PromptCursor } from "./prompts.js";
+export { classifyOption, laterState, neutralise, plainOptions, promptOutcomeLabel, promptRefusal, PromptList, PROMPT_STOPPED_LABEL, STOPPED_PROMPTS_MAX, type OptionClass, type PromptCursor, type StoppedPrompt } from "./prompts.js";
 export { isFinal, SentTracker, type SentDetailState, type SentItem, type SentKind, type SentState } from "./sent.js";
 export { OptionList, type OptionChoice, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 export { STEER_KEY_CONFLICT_DETAIL, STEER_KEY_HELD_MS, STEER_KEYS_MAX, STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";

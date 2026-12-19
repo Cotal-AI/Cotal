@@ -122,6 +122,42 @@ export function laterState(held: PromptState | undefined, next: PromptState): Pr
   return held !== undefined && rank(held) >= rank(next) ? held : next;
 }
 
+/** What a reader shows when the agent's process stopped while a prompt was open or sent: nothing says
+ *  how the native dialog ended, so the reader says what to do instead of guessing. */
+export const PROMPT_STOPPED_LABEL = "The agent's process stopped. If Claude still asks, answer in the terminal.";
+
+/**
+ * The words a reader shows for a closed prompt's outcome. Each claims only what the state proves: an
+ * accepted answer is never shown as withdrawn, and a prompt that stopped being served with no answer
+ * reads "closed without an answer", whatever stopped it. Undefined for a prompt still `open` or
+ * `sent`, which a reader draws as such.
+ */
+export function promptOutcomeLabel(state: PromptState): string | undefined {
+  if (state.kind !== "closed") return undefined;
+  switch (state.outcome.kind) {
+    case "answered": return "answered";
+    case "unconfirmed": return "submitted; the harness did not confirm it applied";
+    case "undelivered": return "not delivered; the harness had stopped waiting";
+    case "local": return state.outcome.late ? "answered in the terminal before this answer arrived" : "answered in the terminal";
+    case "expired": return "expired";
+    case "withdrawn": return "closed without an answer";
+  }
+}
+
+/** A prompt that was `open` or `sent` when its process stopped: kept for the reader with
+ *  {@link PROMPT_STOPPED_LABEL}, never answerable again. */
+export interface StoppedPrompt {
+  readonly id: string;
+  readonly title: string;
+  readonly runtime: string;
+  /** The last state the reader held: `open`, or `sent` with the accepted answer. */
+  readonly state: PromptState;
+  readonly label: string;
+}
+
+/** At most this many stopped prompts are kept, the oldest dropped first. */
+export const STOPPED_PROMPTS_MAX = 32;
+
 /** A `(runtime.id, seq)` pair from presence or from a `prompts` reply. */
 export interface PromptCursor {
   readonly runtime: string;
@@ -167,6 +203,8 @@ export class PromptList {
    *  it back from `closed` (SPEC 13.22). One per prompt such a read is out for, so there is no cap to
    *  overflow: a tombstone goes only when the last read that needs it ends. */
   private readonly tombstones = new Map<string, { state: PromptState; after: number }>();
+  /** Prompts that were open or sent when the list on hand was dropped, by id. */
+  private readonly stoppedRows = new Map<string, StoppedPrompt>();
 
   /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
    *  reader has seen, else the list's. */
@@ -237,6 +275,14 @@ export class PromptList {
    *  as when a list leaves the prompt out: that read may land once presence shows the same process
    *  again, and must not take the prompt back from `closed` (SPEC 13.22). */
   private drop(): void {
+    // A prompt still open or sent is not dropped from view: its process went, and nothing says how
+    // its native dialog ended. It stays with the stopped copy until that runtime lists it again.
+    const runtime = this.list?.runtime.id;
+    if (runtime !== undefined) for (const p of this.open()) {
+      this.stoppedRows.delete(p.id);
+      this.stoppedRows.set(p.id, { id: p.id, title: p.title, runtime, state: p.state, label: PROMPT_STOPPED_LABEL });
+    }
+    while (this.stoppedRows.size > STOPPED_PROMPTS_MAX) this.stoppedRows.delete(this.stoppedRows.keys().next().value!);
     this.list = undefined;
     for (const [id, state] of this.states) this.tombstone(id, state);
     this.states.clear();
@@ -304,6 +350,8 @@ export class PromptList {
       this.tombstone(id, state);
     }
     for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
+    // The same process came back and listed its prompts: what it lists now speaks for them.
+    for (const [id, row] of [...this.stoppedRows]) if (row.runtime === reply.runtime.id) this.stoppedRows.delete(id);
     this.list = reply;
     return true;
   }
@@ -338,6 +386,12 @@ export class PromptList {
     return (this.list?.open ?? [])
       .map((s) => ({ id: s.id, digest: s.digest, title: s.title, state: this.states.get(s.id) ?? s.state }))
       .filter((s) => s.state.kind !== "closed");
+  }
+
+  /** The prompts that were open or sent when their process stopped, oldest first, each with
+   *  {@link PROMPT_STOPPED_LABEL}. A reader shows them and offers no answer. */
+  stopped(): StoppedPrompt[] {
+    return [...this.stoppedRows.values()];
   }
 
   /** The runtime the list belongs to. */

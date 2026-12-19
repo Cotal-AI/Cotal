@@ -25,7 +25,7 @@ import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frame
 import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "./native.js";
 import { NativeReads, type NativeActionArgs } from "./native-session.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
-import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
+import { PromptList, promptRefusal, promptStateDefect, type StoppedPrompt } from "./prompts.js";
 import { conflictState, QueueSession, type QueueState } from "./queue-session.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
@@ -75,6 +75,9 @@ export interface SessionState {
   /** Why the payload rail's history was not read; those tool calls show by name and status only. */
   readonly payloadsUnread?: string;
   readonly prompts: readonly OpenPrompt[];
+  /** Prompts that were open or sent when the agent's process stopped, with the copy a reader shows
+   *  for them. None can be answered. Absent when there are none. */
+  readonly promptsStopped?: readonly StoppedPrompt[];
   /** Why the prompt list may be out of date. Never shown as an empty list. */
   readonly promptsStale?: string;
   readonly sent: readonly SentItem[];
@@ -855,12 +858,13 @@ export class OwnerSession {
     this.queue.presence();
     const process = pinOf(presence);
     const stale = this.promptList.stale;
+    const stopped = this.promptList.stopped();
     const refused = this.log.refused + this.historyRefused;
     const waiting = this.log.waitingPayloads;
     const contradicted = this.log.contradicted + this.historyContradicted;
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
-      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
+      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stopped.length ? { promptsStopped: stopped } : {}), ...(stale ? { promptsStale: stale } : {}),
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentFresh(process) ? { readBackFresh: true } : {}),
       ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
