@@ -16,6 +16,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { CotalMessage } from "../src/index.js";
 import { startEnabledPluginSpace } from "./fixtures/enabled-plugin-space.js";
 import { setHistoryLimit } from "../src/streams.js";
+import { pluginChannelStream } from "../src/plugin-channel-route.js";
 
 /** A message's text, from `parts`. There is no `.text` on a CotalMessage, and reading one returns
  *  undefined for every message, which makes `!messages.some((m) => m.text?.includes(x))` true for
@@ -138,6 +139,22 @@ try {
   check("the same loss is still reported after the cap is raised above every sender's retained count",
     raised.dropped === true || raised.unanswered === true,
     { dropped: raised.dropped, unanswered: raised.unanswered, n: raised.messages.length, since: since3 });
+
+  console.log("\nD. the premise a sequence-interval proof would rest on");
+
+  // Does a limits eviction actually leave a HOLE in the stream's sequence numbering? Every
+  // proposal of the form "walk the interval and see whether it is intact" depends on this, and it
+  // is the kind of premise that is comfortable to assume and cheap to check. Measured, not reasoned
+  // about: at this point p1 has been evicted by max_msgs_per_subject, so if removal leaves a hole
+  // the live span must exceed the retained count by at least one.
+  const info = await jsm.streams.info(pluginChannelStream(space));
+  const span = info.state.last_seq - info.state.first_seq + 1;
+  const holes = span - info.state.messages;
+  console.log(`    stream state: first_seq=${info.state.first_seq} last_seq=${info.state.last_seq} messages=${info.state.messages} span=${span} holes=${holes}`);
+  check("a per-subject eviction leaves a HOLE in the stream sequence, so an interval walk can see it",
+    holes > 0,
+    { first_seq: info.state.first_seq, last_seq: info.state.last_seq, messages: info.state.messages, span, holes,
+      num_deleted: (info.state as { num_deleted?: number }).num_deleted });
 
   console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
