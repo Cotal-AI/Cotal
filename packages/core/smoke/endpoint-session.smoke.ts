@@ -41,7 +41,7 @@ import { createUser } from "@nats-io/nkeys";
 import {
   isReachable, EpEnvelopeError, signArtifact,
   mintSessionGrant, verifySessionGrant, mintSessionId, redeemSession, retrieveServingCredential, sweepSessionRow, MANAGER_ENDPOINT,
-  type SessionRedemptionHooks, type SessionSweepHooks,
+  type SessionSweepHooks,
   sessionLedgerKey, sessionLedgerKeyAt, assertSessionStateTransition, openSessionRail, encodeSessionFrame, parseSessionFrame,
   epsSubject, epCallerGrantRows, epServeGrantRows,
   SESSION_GRANT_MAX_TTL_MS, SESSION_WINDOW_MAX,
