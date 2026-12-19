@@ -15,7 +15,7 @@
  *            because §13.6 makes it the revocation authority that outlives the serving endpoint.
  */
 import {
-  permissionsFor, credentialLifetime, epsSubject, sessionLedgerKeyAt, createSpaceAuth, mintCreds, credsClaims, newIdentity,
+  permissionsFor, credentialLifetime, epsSubject, sessionLedgerKey, sessionLedgerKeyAt, createSpaceAuth, mintCreds, credsClaims, newIdentity,
 } from "@cotal-ai/core";
 
 let ok = 0, fail = 0;
@@ -82,14 +82,14 @@ console.log("E. the LEDGER credential holds the bucket and NO rail");
 {
   const l = rows("session-ledger", { sessionLedger: { instanceId: IID } });
   const all = [...l.pub, ...l.sub];
-  c("pub is EXACTLY [ ledger write, ledger read, bind probe, JS INFO ]",
-    JSON.stringify(l.pub) === JSON.stringify([`$KV.${SESS}.session.${IID}.*`, `$JS.API.STREAM.MSG.GET.KV_${SESS}`, `$JS.API.STREAM.INFO.KV_${SESS}`, "$JS.API.INFO"]), l.pub);
+  c("pub is EXACTLY [ scoped write, dated bare-key write, ledger read, bind probe, JS INFO ]",
+    JSON.stringify(l.pub) === JSON.stringify([`$KV.${SESS}.session.${IID}.*`, `$KV.${SESS}.session.*`, `$JS.API.STREAM.MSG.GET.KV_${SESS}`, `$JS.API.STREAM.INFO.KV_${SESS}`, "$JS.API.INFO"]), l.pub);
   c("sub is EXACTLY the connection-scoped reply inbox", JSON.stringify(l.sub) === JSON.stringify([inbox]), l.sub);
   c("NO eps row of any shape — the standing half has no rails to widen", !all.some((r) => r.includes(".eps.")), all);
   c("no auth-bucket row (creds/gates structurally unreachable)", !all.some((r) => r.includes("cotal_auth_")), all);
   c("no records-bucket row", !all.some((r) => r.includes("cotal_records_")), all);
-  c("the ONLY `*` is the sessionId token under this instance's own subtree",
-    all.filter((r) => r.includes("*")).length === 1 && all.includes(`$KV.${SESS}.session.${IID}.*`), all);
+  c("the only `*` rows are the two session-key shapes, the scoped one and the dated bare one",
+    all.filter((r) => r.includes("*")).length === 2 && all.includes(`$KV.${SESS}.session.${IID}.*`) && all.includes(`$KV.${SESS}.session.*`), all);
   c("no broad `$KV.<sessions>.>`", !all.some((r) => r === `$KV.${SESS}.>` || r.endsWith(`.${SESS}.>`)), all);
   // The write is pinned to the SERVING INSTANCE, so one manager's ledger credential authorizes its
   // own session rows and no other manager's. `covers` is the broker's own subject-match rule: `*`
@@ -103,10 +103,15 @@ console.log("E. the LEDGER credential holds the bucket and NO rail");
     return g.length === s.length;
   };
   const mineKey = `$KV.${SESS}.${sessionLedgerKeyAt(IID, A)}`, theirsKey = `$KV.${SESS}.${sessionLedgerKeyAt(OTHER_IID, A)}`;
-  c("matcher control: `session.*` would have covered BOTH instances' rows (the breadth this removes)",
-    covers(`$KV.${SESS}.session.*`, `$KV.${SESS}.session.${A}`) && !covers(`$KV.${SESS}.session.*`, mineKey));
+  const bareKey = `$KV.${SESS}.${sessionLedgerKey(A)}`;
+  c("matcher control: a one-token `*` covers the bare key and no scoped key, which is why the two rows are distinct breadths",
+    covers(`$KV.${SESS}.session.*`, bareKey) && !covers(`$KV.${SESS}.session.*`, mineKey));
   c("the write covers THIS instance's session row", l.pub.some((r) => covers(r, mineKey)), { mineKey, pub: l.pub });
   c("the write covers NO row of another serving instance", !l.pub.some((r) => covers(r, theirsKey)), { theirsKey, pub: l.pub });
+  // The dated compatibility row: a manager of an earlier release writes the bare key, and this auth
+  // service answers its registration, so removing the row would stop it creating any session. It is
+  // removed with the bare key itself (AGTEC-9287).
+  c("the dated row still covers the bare key an earlier release writes", l.pub.some((r) => covers(r, bareKey)), l.pub);
   c("the write covers no key OUTSIDE the session family, under this instance or any other",
     !l.pub.some((r) => covers(r, `$KV.${SESS}.epcred.${IID}.x`) || covers(r, `$KV.${SESS}.session.${IID}.${A}.extra`)), l.pub);
   c("a pin that is not an instance-id token REFUSES rather than emitting a broadened subject",

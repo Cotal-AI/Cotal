@@ -186,6 +186,12 @@ async function main() {
     const crossResult = await createAt(crossKey);
     measurement("C6 the same credential cannot create a row under another Manager's serving instance",
       crossResult !== "written" && /[Pp]ermission/.test(crossResult));
+    // The dated compatibility row (AGTEC-9287): a Manager of an earlier release writes the bare key
+    // and this auth service answers its registration too, so the same credential must still reach it.
+    // Without this the auth update alone would stop every older Manager creating a session.
+    const bareResult = await createAt(core.sessionLedgerKey(core.mintSessionId()));
+    measurement("C6 the same credential still creates a row at the bare key an earlier release writes",
+      bareResult === "written");
 
     // C1 (a host-local Manager row rewritten to name another owner) is not expressible here: the hosted
     // composition passes no local Manager (service-host.ts startAuthService), so no host-local gate can be a

@@ -538,11 +538,14 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
   // authority that must survive the serving endpoint; splitting it from the rails on that lifetime
   // boundary is what removes the wildcard. The dedicated bucket makes its bucket-blind
   // STREAM.MSG.GET expose ONLY `session.>` rows (never the auth bucket's creds/gates) — the §13.9
-  // subject-blindness structural fix. The write is pinned to the SERVING INSTANCE's own subtree, so
-  // one manager's ledger credential writes its own session rows and no other manager's; the read
-  // stays bucket-wide because the key rides a STREAM.MSG.GET payload and cannot be subject-limited.
+  // subject-blindness structural fix. The scoped write is pinned to the SERVING INSTANCE's own
+  // subtree, so one manager's ledger credential writes its own session rows and no other manager's.
+  // The one-token `session.*` beside it is the DATED compatibility row for the bare key an earlier
+  // release writes, removed with that key (AGTEC-9287); it matches one token, so it reaches no scoped
+  // key. The read stays bucket-wide: the key rides a STREAM.MSG.GET payload and cannot be limited.
   "session-ledger": { publish: [
     `$KV.cotal_sessions_d32m.session.sessledgerinstance00000000.*`,
+    `$KV.cotal_sessions_d32m.session.*`,
     `$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m`,
     `$JS.API.STREAM.INFO.KV_cotal_sessions_d32m`,
     `$JS.API.INFO`,

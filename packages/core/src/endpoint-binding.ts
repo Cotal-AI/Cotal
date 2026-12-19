@@ -1422,19 +1422,26 @@ function selfMediatedGoalWriterRows(space: string, endpoint: string, connId: str
  *  session's bytes at that epoch. Splitting on the lifetime boundary is what removes the wildcard:
  *  the standing half no longer has rails to widen.
  *
- *  Its store is the DEDICATED {@link sessionsBucket}, NOT the auth bucket. The write is
- *  `$KV.<sessions>.session.*` (create-only CAS + revision-pinned update; `sessionLedgerKey` is the
- *  single-token `session.<id>`). The read is a bucket-blind leader `STREAM.MSG.GET` (allow_direct=
+ *  Its store is the DEDICATED {@link sessionsBucket}, NOT the auth bucket. The writes are the two
+ *  key shapes §13.6 defines (create-only CAS + revision-pinned update on each).
+ *  The read is a bucket-blind leader `STREAM.MSG.GET` (allow_direct=
  *  false, so `kv.get` is a body-selected read that cannot be key-pinned) — but the dedicated bucket
  *  holds ONLY `session.>` rows, so that blind read exposes nothing but session ledger state,
  *  structurally closing the §13.9 subject-blindness the auth bucket carries (creds + gates). The
  *  reply inbox is connection-scoped. NO auth-bucket, records-bucket, or messaging-plane grant.
  *
- *  The write is pinned to the SERVING INSTANCE's own subtree. A session row's key carries the
+ *  The SCOPED write is pinned to the SERVING INSTANCE's own subtree. A session row's key carries the
  *  instance that serves it (`session.<instanceId>.<sessionId>`), so one manager's ledger credential
- *  authorizes writes to its own sessions and to no other instance's. The credential it replaces held
- *  `session.*`, one token wide and carrying no instance component, so it could CAS any session row
- *  in its space including another manager's; that is the breadth this pin removes.
+ *  authorizes writes to its own sessions and to no other instance's. `session.*` is one token wide
+ *  and carries no instance component, so under it any manager could CAS any session row in its space
+ *  including another manager's; that is the breadth the pin removes for the scoped family.
+ *
+ *  COMPATIBILITY ROW, dated: `session.*` stays until the AGTEC-9287 removal date, because a manager
+ *  of an earlier release writes the bare `session.<sessionId>` and this auth service answers its
+ *  registration too. Dropping the row would stop every older manager from creating a session the
+ *  moment the auth service updated. Both rows are present, and the compatibility row cannot reach a
+ *  scoped key: `session.*` matches ONE token, so it covers no `session.<instanceId>.<sessionId>`.
+ *  When the bare key goes, this row goes with it and the pin is the only write.
  *
  *  NAMED RESIDUAL: the READ stays bucket-wide. `kv.get` is a leader-served `STREAM.MSG.GET` whose
  *  key rides the payload, so it cannot be subject-limited, and §13.6 requires a durable authority
@@ -1451,6 +1458,8 @@ export function sessionLedgerGrants(space: string, connId: string, instanceId: s
     publish: [
       // ledger create/update — the serving instance's own subtree (`session.<instanceId>.<sessionId>`)
       `$KV.${SESS}.session.${iid}.*`,
+      // the bare `session.<sessionId>` an earlier release writes; removed with that key (AGTEC-9287)
+      `$KV.${SESS}.session.*`,
       `${JSAPI}.STREAM.MSG.GET.KV_${SESS}`, // kv.get: leader-served body-selected read, confined to the sessions bucket
       `${JSAPI}.STREAM.INFO.KV_${SESS}`,    // Kvm bind probe (§13.12)
       `${JSAPI}.INFO`,                       // JS-API context info (KV client)
