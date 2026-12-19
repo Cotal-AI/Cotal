@@ -1289,6 +1289,46 @@
    }
   },
   {
+   "name": "attribution G: the start exited 4, systemctl's AccessDenied, with no new file",
+   "kind": "attribution",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive"
+     }
+    },
+    "after": {
+     "files": []
+    },
+    "startExit": 4
+   },
+   "expect": {
+    "reading": "administrator-refused"
+   }
+  },
+  {
+   "name": "attribution H: another failed start with no new file is not a refusal",
+   "kind": "attribution",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive"
+     }
+    },
+    "after": {
+     "files": []
+    },
+    "startExit": 1
+   },
+   "expect": {
+    "reading": "unproven"
+   }
+  },
+  {
    "name": "attribution I: a new unreadable file",
    "kind": "attribution",
    "input": {

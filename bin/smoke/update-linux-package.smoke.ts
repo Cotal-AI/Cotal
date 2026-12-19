@@ -44,6 +44,11 @@
  *  C1-C4  a new ended check run that found nothing ends no-op (exit 0) and one that found a newer version ends ok (exit 0), each
  *      without the registry check or npm; a check unit already activating is joined with no start and its run reported; a check
  *      start that leaves no run ends unknown (exit 3);
+ *  D1  a plain install whose start exits 4 (systemctl's AccessDenied) and leaves no run: refused by an administrator (exit 2),
+ *      the refusal's own sentence, no npm, no update record;
+ *  D2  a plain install whose start fails otherwise (exit 1) and leaves no run, with the unit not running after: not started
+ *      (exit 2), naming that no update was started and why one may need an administrator, no npm, no update record;
+ *  D3  a plain install whose start is killed by a signal, so no exit status, and leaves no run: unknown (exit 3), as before;
  *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
  *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
@@ -69,7 +74,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 26;
+const EXPECTED_CELLS = 29;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -79,6 +84,9 @@ const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
 const OFF_MARKER = join(STATE_DIRECTORY, "automatic-off");
 const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished.";
+const ADMINISTRATOR_REFUSED = "an administrator needs to approve this update";
+const NOT_STARTED = "the system updater did not start";
+const NO_UPDATE_STARTED = "No update was started.";
 const REGISTRY_CHECK = "Registry latest";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
@@ -116,6 +124,7 @@ writeFileSync(join(tools, "systemctl"), [
   "case \"$*\" in",
   "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1",
   "    [ -z \"$STAND_IN_RUN_SOURCE\" ] || cp \"$STAND_IN_RUN_SOURCE\" \"$STAND_IN_RUN_TARGET\"",
+  "    [ -z \"$STAND_IN_START_SIGNAL\" ] || kill -\"$STAND_IN_START_SIGNAL\" $$",
   "    exit \"${STAND_IN_START_EXIT:-0}\" ;;",
   "  *ExecStart*) [ \"${STAND_IN_SHOW_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_SHOW_EXIT\"; printf '%s\\n' \"$STAND_IN_EXECSTART\"; exit 0 ;;",
   "  *\"--property=ActiveState --property=InvocationID\"*cotal-package-update*)",
@@ -150,7 +159,7 @@ const execStart = (show: Show): { readonly text: string; readonly exit: number }
 /** What a cell asks of the stand-in beyond the defaults: the invocation it answers, and a run file it writes into the state folder
  *  at the start, as the worker would. */
 interface Extra {
-  readonly active?: boolean; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean;
+  readonly active?: boolean; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
   readonly runFile?: { readonly name: string; readonly text: string };
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
@@ -167,7 +176,7 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
-    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0",
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
@@ -216,6 +225,9 @@ const names = {
   c2: "a new ended check run that found a newer version ends ok, without the registry check or npm",
   c3: "a check unit already activating is joined with no start, and its ended run is reported",
   c4: "a check start that leaves no new run ends unknown",
+  d1: "a plain install whose start exits 4 and leaves no run is refused as an administrator's refusal, exit 2",
+  d2: "a plain install whose start fails otherwise and leaves no run, the unit not running, says no update was started, exit 2",
+  d3: "a plain install whose start ends with no exit status and leaves no run stays unknown, exit 3",
   j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
@@ -336,6 +348,23 @@ try {
     if (refused.status === null) notReached(names.p3, "the run did not end");
     else if (starts(refused) !== 1) notReached(names.p3, "no start of the system updater was made, so no refusal of a start was read");
     else cell(names.p3, refused.status !== 0 && refused.recordsAfter === 0);
+  }
+  // A start that failed and left no run: what the exit says. The worker writes its waiting record before it takes the lock and
+  // long before anything is installed, so no new run file means nothing was installed.
+  for (const [key, startExit, extra, expect] of [
+    ["d1", 4, {}, "administrator"], ["d2", 1, {}, "not-started"], ["d3", 0, { startSignal: "KILL" }, "unknown"],
+  ] as const) {
+    const name = names[key];
+    if (!needState(name)) continue;
+    setState(false);
+    const failedStart = run(bundleEntry, ["update", "--self"], startExit, false, "valid", extra);
+    allRuns.push(failedStart);
+    line(`package_owned_start_${key}`, failedStart);
+    if (failedStart.status === null) { notReached(name, "the run did not end"); continue; }
+    const quiet = starts(failedStart) === 1 && failedStart.recordsAfter === 0 && stayedInPackage(failedStart);
+    if (expect === "administrator") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(ADMINISTRATOR_REFUSED));
+    else if (expect === "not-started") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(NOT_STARTED) && failedStart.output.includes(NO_UPDATE_STARTED));
+    else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
   }
   if (needState(names.o1)) {
     setState(true);
