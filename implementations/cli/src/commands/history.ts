@@ -456,7 +456,7 @@ function refuseUnreadableWindow(req: WindowRequest, who: { user: boolean; reader
 /** The channel list with its retained counts. A named channel needs it only for the count, so a
  *  failure there is a part not read; reading every channel needs it to know what to read. */
 async function listRetainedChannels(
-  ep: CotalEndpoint, req: WindowRequest,
+  ep: CotalEndpoint, conn: Connection, req: WindowRequest,
   who: { mode?: RoutingMode; isolated: boolean; user: boolean; reader: boolean; namedPlugin: boolean },
   warnings: OutputWarning[],
 ): Promise<{ channel: string; messages: number }[] | undefined> {
@@ -486,7 +486,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
   const reader = user ? undefined : credentialReader(conn, mode);
   refuseUnreadableWindow(req, { user, reader: !!reader, namedPlugin });
 
-  const listed = await listRetainedChannels(ep, req, { mode, isolated, user, reader: !!reader, namedPlugin }, warnings);
+  const listed = await listRetainedChannels(ep, conn, req, { mode, isolated, user, reader: !!reader, namedPlugin }, warnings);
   let channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
 
   let read: HistoryItem[] = [];
