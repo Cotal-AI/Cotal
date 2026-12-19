@@ -47,7 +47,7 @@ import {
   type EvictPrincipal,
 } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, emitSentinel, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { checkAgentLinkAdmission } from "./agent-link-admission.cells.js";
 import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
 import { checkManagedParentEdge } from "./managed-parent-edge.cells.js";
@@ -580,4 +580,11 @@ try {
 
 const counts = `${ok} passed, ${fail} failed, ${unreached} not reached`;
 console.log(fail === 0 && unreached === 0 ? `\nCREDENTIAL LEDGER SMOKE OK ✅  (${counts})` : `\nCREDENTIAL LEDGER SMOKE FAILED ❌  (${counts})`);
+// The banner above is the only tally this suite prints, and the grader cannot read it: the
+// `, N not reached` clause ends no legacy pattern in `bin/smoke/sentinel.mjs`, and the fallback
+// that counts `✓` lines finds none, because the cells here report by section and not one line
+// each. So a green run reached the shard as `FAILED (no sentinel)`. A not-reached cell is neither
+// a pass nor a cell this suite is willing to call green, and the sentinel has no third bucket, so
+// it joins `failed` — which is the verdict the exit status below already gives it.
+emitSentinel({ cells: ok + fail + unreached, passed: ok, failed: fail + unreached });
 process.exit(fail > 0 || unreached > 0 ? 1 : 0);
