@@ -462,8 +462,9 @@ ends the receipt's session the same way: the recorded connection is evicted, and
 kept until that eviction is verified. Other sessions and control connections of the same actor
 stay connected. Invalid receipt records are quarantined with purge markers whose TTL is
 `EP_AUTH_MARKER_TTL_MS` (3600 seconds).
-Unreadable session authority retains the authenticated receipt, evicts nothing and retries
-with capped backoff. A readable session row must be at or beyond the receipt's recorded
+A session row the reader refuses ends that session's recorded connection rather than keeping it
+for a later attempt: the row cannot authorize the connection and a retry reads the same bytes
+again. A readable session row must be at or beyond the receipt's recorded
 revision before it can authorize eviction. A lagged row logs its current and expected revisions
 once while retained. Restoring the session store from before a receipt can leave that receipt
 retained and its connection live until the session grant expires. Later records remain eligible
@@ -475,9 +476,12 @@ introduced cannot be selected this way and end at their existing expiry.
 The auth service also ends sessions that ran out of time. A session is normally closed by the
 manager serving it, and the case this pass covers is a manager that crashed, was killed or lost its
 connection, where nothing on that side runs again. Every 30 seconds the service walks the session
-store, and for each session past its expiry it sets the row to `expired` and revokes both per-session
-credentials. A credential is marked revoked on the row only once its revoke succeeded, so a failure
-leaves the mark unset and a later pass retries that one credential. A row that is already closed and
+store, and for each session past its expiry it sets the row to `expired` and revokes the serving
+per-session credential. It reads that credential's key first, so a credential the serving manager
+has not staged yet is left for a later pass instead of being recorded as collected. The credential
+is marked revoked on the row only once its revoke succeeded, so a failure leaves the mark unset and
+a later pass retries it. The caller half is not revoked here: no writer stages a credential row at
+that id, so there is nothing at that key to revoke. A row that is already closed and
 still owes a revoke is picked up the same way. A pass reads at most 64 keys and continues from there
 on the next pass, re-reading each key before it acts on it, and starts again from the beginning of
 the store when it reaches the end. The pass never deletes a row: a session row that is gone takes

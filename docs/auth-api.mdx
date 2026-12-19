@@ -6,7 +6,7 @@ audience: "HTTP client authors"
 ---
 Source: [OpenAPI description](../implementations/auth/openapi.json).
 
-HTTP interface of the stock auth public listener: 12 paths and 13 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.
+HTTP interface of the stock auth public listener: 13 paths and 14 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.
 
 Credentials are JSON body proofs, with no loopback capability required. No CORS headers are sent. All POST routes and service authority GET reject any Origin header. Health, JWKS and mesh discovery GET permit Origin headers.
 
@@ -1898,6 +1898,162 @@ Content type: `application/json`.
 ```json
 {
   "$ref": "#/components/schemas/ChatError"
+}
+```
+
+#### HTTP 503
+
+Public admission cap (64 in flight), 10 second request deadline, or a route-specific unavailable read/effect. A service authority 503 may follow a binding; retain the request identity.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+## Close a session [#auth-session-close]
+
+```http
+POST /session/close
+```
+
+The SPEC 13.6 authenticated close. One path on each listener, each serving one closer kind. On the public listener the kind is holder, authenticated by the Authorization bearer the exchange minted for that session with view session-caller: the holder's identity is taken from that bearer, a body naming id or lifecycleUid is refused as an unknown field, and the bearer's own session claim must name the body's sessionId and instanceId. On the loopback listener the kind is operator, authenticated by the exchange capability, which is checked before the body is read. Each listener answers the other kind with the fixed refusal and reads no row for it. instanceId is required and no bare-key row is reachable here. Every unsuccessful close answers one refusal with one code and one message, covering an unknown session, a session this presenter is no party to, coordinates naming another row, and a row whose stored bytes are refused, so the route cannot be walked to learn which sessions exist or who holds them. A verified party closing an already-terminal session answers 200 with transitioned false.
+
+### Parameters
+
+No operation parameters.
+
+### Request body
+
+UTF-8 JSON; maximum 65536 bytes.
+
+Required: yes.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/SessionClose"
+}
+```
+
+### Responses
+
+#### HTTP 200
+
+The row is terminal and containment is reported.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/SessionClosed"
+}
+```
+
+#### HTTP 400
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 401
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 403
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 405
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 413
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 415
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 429
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 500
+
+Server failure. An unexpected failure reaching the listener boundary returns only \{"error":"internal server error"}; details are logged server-side. A route's named server failure may include its error code and outcome.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+Example:
+
+```json
+{
+  "error": "internal server error"
 }
 ```
 
@@ -3942,6 +4098,71 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
   },
   "required": [
     "outcome"
+  ]
+}
+```
+
+### SessionClose
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "instanceId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The serving instance whose subtree holds the row. Required: the route reads at most the one key this names and never falls back to the bare key."
+    },
+    "closer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The presenter. It carries its kind and nothing else: a holder's identity comes from the verified bearer, and the operator kind carries no identity at all.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "holder",
+            "operator"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    }
+  },
+  "required": [
+    "sessionId",
+    "instanceId",
+    "closer"
+  ]
+}
+```
+
+### SessionClosed
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "transitioned": {
+      "type": "boolean",
+      "description": "Whether this call moved the row terminal. False when it already was, which is a success."
+    },
+    "fullyRevoked": {
+      "type": "boolean",
+      "description": "Whether containment completed. False leaves the serving half to the expiry sweep's retry, so a close never claims a revoke it did not make."
+    }
+  },
+  "required": [
+    "transitioned",
+    "fullyRevoked"
   ]
 }
 ```

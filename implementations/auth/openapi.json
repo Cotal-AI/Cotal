@@ -4,7 +4,7 @@
   "info": {
     "title": "Auth HTTP API",
     "version": "1.0.0",
-    "description": "HTTP interface of the stock auth public listener: 12 paths and 13 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.\n\nCredentials are JSON body proofs, with no loopback capability required. No CORS headers are sent. All POST routes and service authority GET reject any Origin header. Health, JWKS and mesh discovery GET permit Origin headers.\n\nThe listener binds 127.0.0.1; an operator HTTPS proxy supplies the external origin. Service endpoint routes require service endpoints enabled. Route lookup uses the exact request target: query strings and trailing slashes do not match and return JSON 404. Unknown paths and loopback-only lifecycle, enrollment verification, human-proof and consent routes return JSON 404. Configuration and route-specific native parser checks remain authoritative.\n\nPOST JSON bodies default to 65536 bytes; service authority accepts 2097152 bytes. Public work has 64 concurrent admissions and a 10000 ms deadline. Its separate rolling 30-refusal/minute peer budget is bounded to 1024 peer entries. Failure accounting is route-specific. Manager dispatch failures and chat native or store failures can consume the budget after valid proof verification. Otherwise successful requests are still evaluated when the refusal budget is full. Peer is socket address unless trusted proxy mode selects the last X-Forwarded-For hop."
+    "description": "HTTP interface of the stock auth public listener: 13 paths and 14 operations. Public means reachable through the configured listener, not unauthenticated. This implementation surface uses Cotal native contracts and does not establish a stable cloud API. Description version 1.0.0 identifies this document, not the wire or npm package version.\n\nCredentials are JSON body proofs, with no loopback capability required. No CORS headers are sent. All POST routes and service authority GET reject any Origin header. Health, JWKS and mesh discovery GET permit Origin headers.\n\nThe listener binds 127.0.0.1; an operator HTTPS proxy supplies the external origin. Service endpoint routes require service endpoints enabled. Route lookup uses the exact request target: query strings and trailing slashes do not match and return JSON 404. Unknown paths and loopback-only lifecycle, enrollment verification, human-proof and consent routes return JSON 404. Configuration and route-specific native parser checks remain authoritative.\n\nPOST JSON bodies default to 65536 bytes; service authority accepts 2097152 bytes. Public work has 64 concurrent admissions and a 10000 ms deadline. Its separate rolling 30-refusal/minute peer budget is bounded to 1024 peer entries. Failure accounting is route-specific. Manager dispatch failures and chat native or store failures can consume the budget after valid proof verification. Otherwise successful requests are still evaluated when the refusal budget is full. Peer is socket address unless trusted proxy mode selects the last X-Forwarded-For hop."
   },
   "servers": [
     {
@@ -735,6 +735,35 @@
             }
           },
           "description": "UTF-8 JSON; maximum 65536 bytes. An Authorization header does not replace the JSON proof."
+        }
+      }
+    },
+    "/session/close": {
+      "post": {
+        "operationId": "auth-session-close",
+        "summary": "Close a session",
+        "description": "The SPEC 13.6 authenticated close. One path on each listener, each serving one closer kind. On the public listener the kind is holder, authenticated by the Authorization bearer the exchange minted for that session with view session-caller: the holder's identity is taken from that bearer, a body naming id or lifecycleUid is refused as an unknown field, and the bearer's own session claim must name the body's sessionId and instanceId. On the loopback listener the kind is operator, authenticated by the exchange capability, which is checked before the body is read. Each listener answers the other kind with the fixed refusal and reads no row for it. instanceId is required and no bare-key row is reachable here. Every unsuccessful close answers one refusal with one code and one message, covering an unknown session, a session this presenter is no party to, coordinates naming another row, and a row whose stored bytes are refused, so the route cannot be walked to learn which sessions exist or who holds them. A verified party closing an already-terminal session answers 200 with transitioned false.",
+        "security": [],
+        "responses": {
+          "200": { "description": "The row is terminal and containment is reported.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionClosed" } } } },
+          "400": { "$ref": "#/components/responses/RequestError" },
+          "401": { "$ref": "#/components/responses/RequestError" },
+          "403": { "$ref": "#/components/responses/RequestError" },
+          "405": { "$ref": "#/components/responses/RequestError" },
+          "413": { "$ref": "#/components/responses/RequestError" },
+          "415": { "$ref": "#/components/responses/RequestError" },
+          "429": { "$ref": "#/components/responses/RequestError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SessionClose" }
+            }
+          },
+          "description": "UTF-8 JSON; maximum 65536 bytes."
         }
       }
     },
@@ -2440,6 +2469,61 @@
         },
         "required": [
           "outcome"
+        ]
+      },
+      "SessionClose": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "instanceId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The serving instance whose subtree holds the row. Required: the route reads at most the one key this names and never falls back to the bare key."
+          },
+          "closer": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The presenter. It carries its kind and nothing else: a holder's identity comes from the verified bearer, and the operator kind carries no identity at all.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "holder",
+                  "operator"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "sessionId",
+          "instanceId",
+          "closer"
+        ]
+      },
+      "SessionClosed": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "transitioned": {
+            "type": "boolean",
+            "description": "Whether this call moved the row terminal. False when it already was, which is a success."
+          },
+          "fullyRevoked": {
+            "type": "boolean",
+            "description": "Whether containment completed. False leaves the serving half to the expiry sweep's retry, so a close never claims a revoke it did not make."
+          }
+        },
+        "required": [
+          "transitioned",
+          "fullyRevoked"
         ]
       },
       "MeshBundle": {

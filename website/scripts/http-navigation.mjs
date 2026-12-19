@@ -28,6 +28,7 @@ export const httpSidebarTitles = {
     'auth-chat-session-open': 'Open chat session',
     'auth-chat-session-bearer': 'Chat bearer',
     'auth-chat-session-retire': 'Retire chat session',
+    'auth-session-close': 'Close session',
     'auth-mesh-discovery': 'Mesh registration',
   },
   'auth-host': {

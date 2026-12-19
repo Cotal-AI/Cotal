@@ -30,6 +30,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
   EpEnvelopeError,
+  parseSessionLedgerRow,
   principalKey,
   sessionLedgerKeyAt,
   type AnchorResolver,
@@ -62,12 +63,16 @@ const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
 export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: string): SessionLedger {
   const currentKv = typeof source === "function" ? source : () => source;
   const keyOf = (sessionId: string): string => sessionLedgerKeyAt(instanceId, sessionId);
-  const dec = (v: Uint8Array): SessionLedgerRow => JSON.parse(new TextDecoder().decode(v)) as SessionLedgerRow;
+  // Core's parser, not a cast: a row this plane cannot parse is a DISTINCT refusal that throws,
+  // never `read` answering undefined or `transitionTerminal` answering false, because both of
+  // those already mean "no such row" and would tell a caller the session is gone when it is not.
+  // One session fails, not the plane: every method here acts on one sessionId and nothing caches.
+  const dec = (v: Uint8Array, id: string): SessionLedgerRow => parseSessionLedgerRow(v, keyOf(id), instanceId);
   const enc = (r: SessionLedgerRow): Uint8Array => new TextEncoder().encode(JSON.stringify(r));
   return {
     async read(id) {
       const e = await currentKv().get(keyOf(id));
-      return e && e.operation === "PUT" ? dec(e.value) : undefined;
+      return e && e.operation === "PUT" ? dec(e.value, id) : undefined;
     },
     async createIssuing(row) {
       try {
@@ -81,7 +86,7 @@ export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: stri
       const kv = currentKv();
       const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
-      const row = dec(e.value);
+      const row = dec(e.value, id);
       if (row.state !== "issuing") return false;
       assertSessionStateTransition(row.state, "active");
       row.state = "active";
@@ -91,7 +96,7 @@ export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: stri
       const kv = currentKv();
       const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
-      const row = dec(e.value);
+      const row = dec(e.value, id);
       if (TERMINAL.has(row.state)) return false;
       assertSessionStateTransition(row.state, to);
       row.state = to;
@@ -101,7 +106,7 @@ export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: stri
       const kv = currentKv();
       const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return;
-      const row = dec(e.value);
+      const row = dec(e.value, id);
       if (credId === row.credCaller) row.revoked.caller = true;
       else if (credId === row.credServing) row.revoked.serving = true;
       else return;

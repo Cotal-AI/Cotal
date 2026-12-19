@@ -47,14 +47,16 @@ import {
   EpEnvelopeError,
   epAuthBucket,
   isCasLoss,
-  endpointToken,
   epgateKey,
   serveIssuanceGateKv,
   type EndpointGateRow,
+  parseSessionLedgerRow,
+  servingRef,
   sessionLedgerKey,
   sessionLedgerKeyAt,
   assertSessionStateTransition,
   SESSION_TERMINAL_STATES,
+  type SessionCredentialRef,
   type SessionLedger,
   type SessionLedgerRow,
   type SessionRedemptionHooks,
@@ -69,9 +71,6 @@ import {
 import { markLedgerRowRevoked } from "./credential-ledger.js";
 
 const enc = new TextEncoder();
-const dec = new TextDecoder();
-const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
-const uint = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** The trusted per-space auth store: the KV BONDED to its space, constructed ONLY by
  *  {@link openSessionAuthStore} (so a caller can never hand-assemble a KV with a mismatched
@@ -126,44 +125,10 @@ export async function openSessionAuthStore(nc: NatsConnection, space: string): P
 
 // ---- the session ledger over session.<sessionId> rows ------------------------------------------
 
-function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRow {
-  let o: unknown;
-  try {
-    o = JSON.parse(dec.decode(raw));
-  } catch {
-    throw new EpEnvelopeError("internal", `the session row ${key} is not JSON; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  }
-  if (!isRec(o)) throw new EpEnvelopeError("internal", `the session row ${key} is not an object`);
-  const allowed = new Set(["sessionId", "endpoint", "serving", "holder", "grantSig", "credCaller", "credServing", "revoked", "state", "exp"]);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the session row ${key} carries the unknown field "${k}" (closed schema, SPEC 13.3)`);
-  const r = o as Partial<SessionLedgerRow> & Record<string, unknown>;
-  const states: readonly string[] = ["issuing", "active", ...SESSION_TERMINAL_STATES];
-  if (
-    typeof r.sessionId !== "string" || typeof r.endpoint !== "string" ||
-    !isRec(r.serving) || typeof r.serving.instanceId !== "string" || !uint(r.serving.epoch) ||
-    !isRec(r.holder) || typeof r.holder.principal !== "string" || typeof r.holder.lifecycleUid !== "string" ||
-    typeof r.grantSig !== "string" || r.grantSig.length === 0 ||
-    typeof r.credCaller !== "string" || typeof r.credServing !== "string" || r.credCaller === r.credServing ||
-    !isRec(r.revoked) || typeof r.revoked.caller !== "boolean" || typeof r.revoked.serving !== "boolean" ||
-    typeof r.state !== "string" || !states.includes(r.state) || !uint(r.exp)
-  )
-    throw new EpEnvelopeError("internal", `the session row ${key} does not validate; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  // KEY BINDING: the embedded sessionId MUST equal the key the row was read at, so a
-  // key-mismatched poison row can never make a transition/sweep/release act on a DIFFERENT
-  // session. Under a scoped key the row must also name THAT key's serving instance: a row under
-  // one instance's subtree that names another is that instance's row by its own account, and
-  // acting on it here would let a credential narrowed to one instance collect another's session.
-  const expected = scope === undefined ? sessionLedgerKey(r.sessionId) : sessionLedgerKeyAt(scope, r.sessionId);
-  if (key !== expected)
-    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${expected}); a key-mismatched row never authorizes (SPEC 13.6)`);
-  if (scope !== undefined && r.serving.instanceId !== scope)
-    throw new EpEnvelopeError("internal", `the session row at ${key} names serving instance "${r.serving.instanceId}", not the instance its key scopes it to; a cross-instance row never authorizes (SPEC 13.6)`);
-  // CREDENTIAL-ID BINDING: each id must be the DETERMINISTIC per-party coordinate, so a
-  // semantically poisoned row cannot swap the caller/serving rails.
-  if (r.credCaller !== callerCredId(r.holder.lifecycleUid, r.sessionId) || r.credServing !== servingCredId(r.endpoint, r.serving.instanceId, r.sessionId))
-    throw new EpEnvelopeError("internal", `the session row ${key} names non-deterministic credential ids (caller "${r.credCaller}", serving "${r.credServing}"); a swapped/aliased id never authorizes (SPEC 13.6)`);
-  return r as SessionLedgerRow;
-}
+// The row's grammar is core's `parseSessionLedgerRow` (the one reader of a session row). This
+// module used to carry its own, which derived both credential ids from the row's coordinates and
+// so refused every row a manager has ever written: the serving digest comes from the minted
+// credential and no reader can recompute it.
 
 /** A sessions-store handle that can read and CAS a row and cannot remove one. */
 export type SessionRowStore = Pick<KV, "get" | "create" | "update">;
@@ -194,7 +159,7 @@ export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): Sessi
     // reconciliation ("nothing to reconcile") and every sweep.
     if (entry.operation !== "PUT")
       throw new EpEnvelopeError("failed-precondition", `the session row ${key} carries a ${entry.operation} marker; a session row is never deleted (corruption, not absence, SPEC 13.12)`);
-    return { row: parseRow(entry.value, key, instanceId), revision: entry.revision };
+    return { row: parseSessionLedgerRow(entry.value, key, instanceId), revision: entry.revision };
   };
   return {
     async read(sessionId) {
@@ -268,20 +233,11 @@ export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): Sessi
 export { epgateKey } from "@cotal-ai/core";
 export type { EndpointGateRow } from "@cotal-ai/core";
 
-/** The DETERMINISTIC per-party credential ids: the caller under its holder lifecycle (the
- *  `cred.` family), the serving under its (endpoint, instanceId) (the `epcred.` family) — the
- *  id encodes the party and prefixes its own ledger key. */
-const callerCredId = (holderUid: string, sessionId: string): string => `${holderUid}.${sessionId}.c`;
-const servingCredId = (endpoint: string, instanceId: string, sessionId: string): string => `${endpointToken(endpoint)}.${instanceId}.${sessionId}.s`;
-
-/** Route a deterministic session credential id to its NORMATIVE ledger row key: `.c` ids live
- *  under the holder's agent family (`cred.<lifecycleUid>.<sessionId>.c`), `.s` ids under the
- *  serving endpoint family (`epcred.<endpoint>.<instanceId>.<sessionId>.s`). */
-function credLedgerKey(id: string): string {
-  if (id.endsWith(".c")) return `cred.${id}`;
-  if (id.endsWith(".s")) return `epcred.${id}`;
-  throw new EpEnvelopeError("failed-precondition", `credential id ${JSON.stringify(id)} names neither session party (…​.c | …​.s); nothing routes (SPEC 13.6)`);
-}
+// The route from a row to its two credential-ledger keys is core's (`callerRowKey`,
+// `servingRowKey`), reached through the {@link SessionCredentialRef} every revoke is given. This
+// module used to route from the ID ALONE, which cannot work for a serving id: the key needs the
+// endpoint and the serving instance, and a `<sessionId>.s` id carries neither, so the key it
+// produced named no row that exists.
 
 // `parseEndpointGate` is imported from @cotal-ai/core (the lifted endpoint STATE grammar, fact
 // H3): the boundary parser is shared, never re-implemented here.
@@ -345,29 +301,54 @@ export function sessionCredentialRevoker(store: SessionAuthStore, registry: Life
   registryStores(registry); // brand check: a hand-assembled registry never authorizes a revoke
   if (registry.space !== store.space)
     throw new EpEnvelopeError("failed-precondition", `the lifecycle registry is bonded to space "${registry.space}", not the auth store's "${store.space}"; cross-space authority never composes (SPEC 13.12)`);
-  return async (id: string) => {
-    const key = credLedgerKey(id);
-    const entry = await store.kv.get(key);
+  return async (ref: SessionCredentialRef) => {
+    const entry = await store.kv.get(ref.key);
     if (!entry) return; // a dead (never-staged) id re-revokes successfully
-    if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
-    await markLedgerRowRevoked(store.kv, key);
+    if (ref.key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: ref.key.split(".")[1] });
+    await markLedgerRowRevoked(store.kv, ref.key);
   };
 }
 
 // ---- the authenticated close op ------------------------------------------------------------
 
-/** The authenticated presenter of a close: one of the session's two parties (their identity
- *  established by the auth path's own context, §9/§10) or the operator. */
+/** The authenticated presenter of a close: the session's HOLDER (identity taken from a verified
+ *  `session-caller` bearer, never from a request body) or the operator.
+ *
+ *  There is no serving closer. It rested on a `manager-caller` bearer proving the serving manager,
+ *  and that bearer does not: SPEC.md:1692-1693 lets either the human or the managed-agent exchange
+ *  mint it, and nothing checks that the requester IS the instance it names, so any principal of the
+ *  owner could close a session it is no party to. The serving manager never needed the route: it
+ *  moves its own rows terminal and revokes its own serving credential through its own ledger
+ *  (`plane.ts:288-311`). */
 export type SessionCloser =
   | { kind: "holder"; id: string; lifecycleUid: string }
-  | { kind: "serving"; endpoint: string; instanceId: string; epoch: number }
   | { kind: "operator" };
+
+/** The ONE refusal every unsuccessful close answers, whatever went wrong: an unknown session, a
+ *  session this caller is no party to, coordinates that name another row, and a row whose stored
+ *  bytes the parser refuses. Separate codes or messages would make the route an oracle a caller
+ *  could walk to learn which sessions exist and who holds them. */
+export const SESSION_CLOSE_REFUSAL = "no session with those coordinates is closable by this presenter (SPEC 13.6)";
+
+/** {@link SESSION_CLOSE_REFUSAL} as the thrown envelope. Every throw of it happens before the row
+ *  transition, so it carries `not-executed` (SPEC 13.3) and a route may answer it as such. A
+ *  failure raised LATER must never be folded into this one: the close may have written by then,
+ *  and the route tells the two apart by this exact message rather than by the code alone. */
+function refuseClose(): EpEnvelopeError {
+  return new EpEnvelopeError("permission-denied", SESSION_CLOSE_REFUSAL, undefined, "not-executed");
+}
 
 /**
  * The §13.6 authoritative close: verify party membership against the AUTHORITATIVE row (never
- * a caller projection), transition the row terminal, and revoke BOTH credentials by name, each
+ * a caller projection), transition the row terminal, and revoke the SERVING credential by name,
  * marked on success (the §13.6 sweep's terminal-row retry backstops any failure). Idempotent for
- * an already-terminal row (`transitioned: false`, the marks still retried).
+ * an already-terminal row (`transitioned: false`, the mark still retried).
+ *
+ * **The CALLER half is not acted on, and `fullyRevoked` is about the serving half alone.** No
+ * production writer stages a credential row at the caller id, so there is nothing at that key to
+ * revoke and nothing for a later pass to retry. SPEC §13.6 still says both ids are revoked by
+ * name; the amendment that records why the caller half has no row is held on AGTEC-9327, and
+ * until it lands this function and the spec disagree on that one point.
  *
  * TWO STORES, because the two rows live in two buckets: the session row is in the dedicated
  * `cotal_sessions_<space>` store, and the credential rows it names are auth-store families
@@ -387,47 +368,68 @@ export async function closeSession(
   assertStore(store);
   const ledger = kvSessionLedger(stores.sessions, args.instanceId);
   const hooks = { ledger, revokeCredential };
-  const row = await ledger.read(args.sessionId);
-  if (row === undefined)
-    throw new EpEnvelopeError("not-found", `session ${args.sessionId} has no ledger row (SPEC 13.6)`);
+  // A row the core parser refuses answers the SAME refusal as an absent one: no party check can
+  // run on bytes that are not a row, and telling "unreadable" from "not yours" rebuilds the oracle
+  // the fixed refusal removes. The expiry sweep's own rule for a refused row ends such a row
+  // (`endRefusedRow` in session-store-sweep.ts); this route never writes it.
+  let row: SessionLedgerRow | undefined;
+  try {
+    row = await ledger.read(args.sessionId);
+  } catch {
+    throw refuseClose();
+  }
+  if (row === undefined) throw refuseClose();
   const c = args.closer;
   const member =
     c.kind === "operator" ||
-    (c.kind === "holder" && c.id === row.holder.principal && c.lifecycleUid === row.holder.lifecycleUid) ||
-    (c.kind === "serving" && c.endpoint === row.endpoint && c.instanceId === row.serving.instanceId && c.epoch === row.serving.epoch);
-  if (!member)
-    throw new EpEnvelopeError("permission-denied", `the presenter is not a party to session ${args.sessionId} (close is party- or operator-authenticated against the ledger row, SPEC 13.6)`);
-  // A PARTY close (holder/serving) always produces `closed`; only the OPERATOR may name a
-  // barrier-specific terminal reason (superseded/retired/expired). A party choosing a barrier
-  // reason would let one side stamp a lifecycle-barrier outcome it does not own.
+    (c.kind === "holder" && c.id === row.holder.principal && c.lifecycleUid === row.holder.lifecycleUid);
+  if (!member) throw refuseClose();
+  // A HOLDER close always produces `closed`; only the OPERATOR may name a barrier-specific
+  // terminal reason (superseded/retired/expired). A party choosing a barrier reason would let one
+  // side stamp a lifecycle-barrier outcome it does not own. The refusal is the fixed one: a holder
+  // who learned which reasons the operator may name would learn nothing about the row, but one
+  // message per rejected shape is one more string for a caller to tell cases apart by.
   const to: SessionTerminalState = c.kind === "operator" ? (args.to ?? "closed") : "closed";
-  if (c.kind !== "operator" && args.to !== undefined && args.to !== "closed")
-    throw new EpEnvelopeError("permission-denied", `a party close of session ${args.sessionId} produces only "closed"; a barrier-specific terminal reason is the operator's / the §13.1 barrier's (SPEC 13.6)`);
+  if (c.kind !== "operator" && args.to !== undefined && args.to !== "closed") throw refuseClose();
   const transitioned = await hooks.ledger.transitionTerminal(args.sessionId, to);
-  // Containment: revoke both halves and report whether it COMPLETED. The row transition blocks
-  // NEW release/connect, but a mint-time revocation is not verified live eviction (the §13.1
-  // barrier's evictPrincipal step, named D13 wiring), so close never silently claims success.
-  // CRITICAL race guard: an ABSENT credential row is left UNMARKED, not confirmed — a close
-  // racing an in-flight redemption's stage (issuing → close → stage creates the deterministic
-  // rows AFTER close) must not durably mark a half "collected" before its row exists, or the
-  // sweep would skip the eventually-staged credential. Only a half whose row EXISTED and was
-  // revoked is marked; every absent half is the sweep's retry backstop.
-  const after = await hooks.ledger.read(args.sessionId);
+  // Containment: revoke the SERVING half and report whether it COMPLETED. The row transition
+  // blocks NEW release/connect, but a mint-time revocation is not verified live eviction (the
+  // §13.1 barrier's evictPrincipal step, named D13 wiring), so close never silently claims
+  // success. CRITICAL race guard: an ABSENT credential row is left UNMARKED, not confirmed — a
+  // close racing an in-flight redemption's stage (issuing → close → stage creates the
+  // deterministic rows AFTER close) must not durably mark a half "collected" before its row
+  // exists, or the sweep would skip the eventually-staged credential. Only a half whose row
+  // EXISTED and was revoked is marked; an absent half is the sweep's retry backstop.
+  //
+  // The CALLER half is not acted on here and `fullyRevoked` says nothing about it: no production
+  // writer stages a row at the caller id, the flag is not required for a row to be collected, and
+  // the sweep does not set it either.
+  //
+  // The re-read is inside the try: between the first read and this one the row can become
+  // unparseable, and the refusal that raises must not travel to a caller as a message of its own
+  // when the transition above may already have landed.
+  let after: SessionLedgerRow | undefined;
+  try {
+    after = await hooks.ledger.read(args.sessionId);
+  } catch {
+    return { transitioned, fullyRevoked: false };
+  }
+  // `fullyRevoked` reports the SERVING half, which is the only half this operation acts on.
   let fullyRevoked = true;
-  if (after) {
-    for (const [id, marked] of [[after.credCaller, after.revoked.caller], [after.credServing, after.revoked.serving]] as const) {
-      if (marked) continue;
-      try {
-        const entry = await store.kv.get(credLedgerKey(id));
-        if (!entry || entry.operation !== "PUT") { fullyRevoked = false; continue; } // absent: leave for the sweep, never mark
-        await hooks.revokeCredential(id);
-        await hooks.ledger.markRevoked(args.sessionId, id);
-      } catch {
-        fullyRevoked = false; // the unmarked id is the sweep's retry backstop; close reports incomplete
-      }
-    }
-  } else {
+  if (!after) {
     fullyRevoked = false;
+  } else if (!after.revoked.serving) {
+    const ref = servingRef(after);
+    try {
+      const entry = await store.kv.get(ref.key);
+      if (!entry || entry.operation !== "PUT") fullyRevoked = false; // absent: leave for the sweep, never mark
+      else {
+        await hooks.revokeCredential(ref);
+        await hooks.ledger.markRevoked(args.sessionId, ref.id);
+      }
+    } catch {
+      fullyRevoked = false; // the unmarked half is the sweep's retry backstop; close reports incomplete
+    }
   }
   return { transitioned, fullyRevoked };
 }

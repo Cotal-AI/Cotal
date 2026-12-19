@@ -91,7 +91,8 @@ import { createNativeServiceCalloutAuthority, type NativeServiceCalloutAuthority
 import { openChatSessionAuthority } from "./chat-session-authority.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
 import { SESSION_SWEEP_INTERVAL_MS, startSessionStoreSweep } from "./session-store-sweep.js";
-import { openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger.js";
+import { closeSession, openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger.js";
+import { handleOperatorSessionClose, handleSessionClose, SESSION_CLOSE_PATH } from "./session-close-routes.js";
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
@@ -781,12 +782,23 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     throw new Error(`sessionSweepMs must be an integer between 100 and 3600000 (got ${sessionSweepMs})`);
   // The §13.6 EXPIRY sweep, on an interval of its own beside the connection sweep above. It reads
   // the dedicated sessions store (where the serving manager writes its rows) and revokes through the
-  // auth store's credential ledger, so it needs both handles and runs on the mint writer: a callout
-  // replica holds no credential write and could not revoke what it found.
+  // auth store's credential ledger, so it needs two handles on two connections.
+  //
+  // Its READS and its `session.>` writes stay on the mint writer: a callout replica holds no write
+  // on that store. Its CREDENTIAL half rides the issuer instead, because the mint writer publishes
+  // `cred.>` and no `epcred.` family at all, and a serving half's revoke is a publish on the key's
+  // own subject. The issuer already holds `epcred.manager.>` and the service already opens this
+  // bucket on it below, so this moves one write between two existing connections and adds no grant.
   const sessionStoreKv = await new Kvm(writer.nc).open(sessionsBucket(space));
+  const sweepAuthStore = await openSessionAuthStore(remoteIssuer.nc, space);
   const stopSessionStoreSweep = startSessionStoreSweep({
     jsm: await jetstreamManager(writer.nc), kv: sessionStoreKv, space,
-    revokeCredential: sessionCredentialRevoker(await openSessionAuthStore(writer.nc, space), registry),
+    revokeCredential: sessionCredentialRevoker(sweepAuthStore, registry),
+    readServingKey: async (ref) => {
+      const entry = await sweepAuthStore.kv.get(ref.key);
+      if (!entry) return "absent";
+      return entry.operation === "PUT" ? "present" : "deleted";
+    },
     intervalMs: sessionSweepMs,
     canSweep: () => !closing && fatalReason === undefined,
     log,
@@ -1061,6 +1073,14 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       refuseIfFenced();
       return chat.retire(args);
     },
+    // The §13.6 close, on the SAME two handles the expiry sweep uses: the session row lives in the
+    // dedicated sessions store on the mint writer, and its serving credential is an auth-store
+    // `epcred.` row whose revoke is a publish on the key's own subject, which rides the issuer.
+    // Reusing them adds no connection and no grant.
+    closeSession: async (args) => {
+      refuseIfFenced();
+      return closeSession({ auth: sweepAuthStore, sessions: sessionStoreKv }, sessionCredentialRevoker(sweepAuthStore, registry), args);
+    },
     recordToolResultConsent,
     ...rootCredentialPlane(registry, refuseIfFenced, opts.dir, space),
     readRetainedLifecycleHead: retainedLifecycleHeadReader(recordsJsm, space, refuseIfFenced),
@@ -1309,6 +1329,7 @@ export interface HandlerCtx {
   openChatSession: AuthAuthorityPlane["openChatSession"];
   chatSessionBearer: AuthAuthorityPlane["chatSessionBearer"];
   retireChatSession: AuthAuthorityPlane["retireChatSession"];
+  closeSession: AuthAuthorityPlane["closeSession"];
 }
 
 /** `e`, raised before any write, as a refusal that states so (SPEC 13.3). An envelope error keeps
@@ -1351,13 +1372,15 @@ const ROUTES = new Map<string, RouteHandler>([
   [CHAT_SESSION_PATHS.open, (req, res, ctx) => handleChatSession(req, res, ctx, LOOPBACK_POLICY, "open")],
   [CHAT_SESSION_PATHS.bearer, (req, res, ctx) => handleChatSession(req, res, ctx, LOOPBACK_POLICY, "bearer")],
   [CHAT_SESSION_PATHS.retire, (req, res, ctx) => handleChatSession(req, res, ctx, LOOPBACK_POLICY, "retire")],
+  // The §13.6 close's OPERATOR kind. The holder kind is on the public face; this face refuses it.
+  [SESSION_CLOSE_PATH, handleOperatorSessionClose],
 ]);
 
 /** Route one HTTP request against the loopback route table. Errors are JSON `{ error }`. */
 export async function handle(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx): Promise<void> {
   try {
     const route = ROUTES.get(req.url ?? "");
-    if (!route) return send(res, 404, { error: "unknown path - /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /manager-service-authority/verify-enrollment, /interactive-lifecycle/retire, /managed-lifecycle/activate, /managed-lifecycle/retire, /chat-session/open, /chat-session/bearer, /chat-session/retire" });
+    if (!route) return send(res, 404, { error: "unknown path - /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /manager-service-authority/verify-enrollment, /interactive-lifecycle/retire, /managed-lifecycle/activate, /managed-lifecycle/retire, /chat-session/open, /chat-session/bearer, /chat-session/retire, /session/close" });
     await route(req, res, ctx);
   } catch (e) {
     sendRequestError(res, e);
@@ -1474,6 +1497,9 @@ export function makePublicHandler(
     [CHAT_SESSION_PATHS.open, (req, res, c) => handleChatSession(req, res, c, policy, "open")],
     [CHAT_SESSION_PATHS.bearer, (req, res, c) => handleChatSession(req, res, c, policy, "bearer")],
     [CHAT_SESSION_PATHS.retire, (req, res, c) => handleChatSession(req, res, c, policy, "retire")],
+    // The §13.6 close's HOLDER kind, authenticated by the session-caller bearer the holder already
+    // holds. The operator kind is on the loopback face; this face refuses it with no row read.
+    [SESSION_CLOSE_PATH, (req, res, c) => handleSessionClose(req, res, c, policy)],
     [
       "/.well-known/cotal-mesh",
       (req, res) => {
@@ -1502,7 +1528,7 @@ export function makePublicHandler(
     void (async () => {
       try {
         const route = routes.get(req.url ?? "");
-        if (!route) return send(res, 404, { error: "unknown path - /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /chat-session/open, /chat-session/bearer, /chat-session/retire, /.well-known/cotal-mesh" });
+        if (!route) return send(res, 404, { error: "unknown path - /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /chat-session/open, /chat-session/bearer, /chat-session/retire, /session/close, /.well-known/cotal-mesh" });
         await route(req, res, ctx);
       } catch (e) {
         if (!res.headersSent) sendRequestError(res, e);

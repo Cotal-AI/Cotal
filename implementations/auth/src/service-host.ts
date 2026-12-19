@@ -732,6 +732,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       openChatSession: plane.openChatSession,
       chatSessionBearer: plane.chatSessionBearer,
       retireChatSession: plane.retireChatSession,
+      closeSession: plane.closeSession,
     };
     const loopback = createServer((req, res) => void handle(req, res, ctx));
     http = loopback;

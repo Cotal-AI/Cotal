@@ -109,12 +109,15 @@ export function authorityWriterGrants(space: string, connId: string): { publish:
   // Chat admission and the chat sweep run on this writer: the holder index, the owner quota and
   // the sweep cursor, each an exact-arity family (SPEC 13.9). Derived host writers do not get them.
   //
-  // The §13.6 SESSION EXPIRY SWEEP also runs here, and only here: it revokes a per-session
-  // credential by name, which needs the `cred.>` and `epcred.>` writes of the base, and a callout
-  // replica holds neither, so a replica reads these rows and never sweeps them. The sweep adds the
-  // sessions store's leader-served reads and ONE write family, `session.>`, which is every key of
-  // that store: the rows it transitions and marks. It creates no consumer on that stream in any
-  // form, and holds no delete.
+  // The §13.6 SESSION EXPIRY SWEEP reads and transitions rows here, and only here: a callout
+  // replica holds no write on the sessions store, so a replica reads these rows and never sweeps
+  // them. The sweep adds that store's leader-served reads and ONE write family, `session.>`,
+  // which is every key of it: the rows it transitions and marks. It creates no consumer on that
+  // stream in any form, and holds no delete.
+  //
+  // Its CREDENTIAL revoke does not run here. The base publishes `cred.>` and no `epcred.` family
+  // at all, and a serving half's revoke is a publish on `epcred.manager.<instanceId>.<id>`, so
+  // that half rides the host-side remote manager issuer below, which holds `epcred.manager.>`.
   return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, `$KV.${epAuthBucket(space)}.conn.>`,
     `$JS.API.STREAM.INFO.KV_${sessionsBucket(space)}`,
     `$JS.API.STREAM.MSG.GET.KV_${sessionsBucket(space)}`,

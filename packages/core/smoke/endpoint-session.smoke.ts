@@ -40,7 +40,8 @@ import { connect } from "@nats-io/transport-node";
 import { createUser } from "@nats-io/nkeys";
 import {
   isReachable, EpEnvelopeError, signArtifact,
-  mintSessionGrant, verifySessionGrant, mintSessionId, redeemSession, retrieveServingCredential, sweepSessionRow,
+  mintSessionGrant, verifySessionGrant, mintSessionId, redeemSession, retrieveServingCredential, sweepSessionRow, MANAGER_ENDPOINT,
+  type SessionSweepHooks,
   sessionLedgerKey, sessionLedgerKeyAt, assertSessionStateTransition, openSessionRail, encodeSessionFrame, parseSessionFrame,
   epsSubject, epCallerGrantRows, epServeGrantRows,
   SESSION_GRANT_MAX_TTL_MS, SESSION_WINDOW_MAX,
@@ -65,7 +66,7 @@ async function until(f: () => boolean, ms = 4000): Promise<boolean> {
 }
 
 const SPACE = "epsession";
-const ENDPOINT = "term";
+const ENDPOINT = MANAGER_ENDPOINT;
 const NOW = 1_700_000_000_000;
 const kp = createUser();
 const HOLDER = { id: "u_holder.cli", lifecycleUid: "h".repeat(26), processEpoch: 3 };
@@ -246,12 +247,18 @@ function fakeHooks(over: Partial<SessionRedemptionHooks> = {}): { hooks: Session
     },
     // Idempotent for the row's life: same bytes on repeat (the lost-response retry path).
     releaseCredential: (_sid, credId) => { st.released.push(credId); return { id: credId, creds: `CREDS-${credId}`, exp: NOW + 30_000 }; },
-    revokeCredential: (id) => { st.revoked.push(id); },
+    revokeCredential: (ref) => { st.revoked.push(ref.id); },
     now: () => NOW + 10,
     ...over,
   };
   return { hooks, st };
 }
+
+/** The sweep's own hooks over a redemption fake: the sweep asks for a read of the serving key,
+ *  which a redemption never does. `present` is the digest path, the behaviour every cell below
+ *  exercises; the keyed read's three outcomes are graded against a real store in the auth suite. */
+const sweepHooks = (h: SessionRedemptionHooks): SessionSweepHooks =>
+  ({ ledger: h.ledger, revokeCredential: h.revokeCredential, readServingKey: () => "present" });
 
 {
   const g = await verify(mint());
@@ -425,12 +432,20 @@ function fakeHooks(over: Partial<SessionRedemptionHooks> = {}): { hooks: Session
   const { hooks, st } = fakeHooks();
   const row: SessionLedgerRow = { sessionId: mintSessionId(), endpoint: ENDPOINT, serving: SERVING, holder: { principal: HOLDER.id, lifecycleUid: HOLDER.lifecycleUid }, grantSig: "sigX", credCaller: "ccX", credServing: "csX", revoked: { caller: false, serving: false }, state: "issuing", exp: NOW };
   st.rows.set(row.sessionId, row);
-  c("sweep collects a crashed half-issue past exp (row expired, BOTH ids revoked + marked)",
-    (await sweepSessionRow(row, hooks, { now: NOW + 1 })) === true && st.rows.get(row.sessionId)!.state === "expired" && st.revoked.join() === "ccX,csX" && row.revoked.caller && row.revoked.serving, st);
-  c("sweep leaves a fully-collected terminal row alone", (await sweepSessionRow(st.rows.get(row.sessionId)!, hooks, { now: NOW + 999 })) === false);
+  // The CALLER half is not revoked or marked here: no production writer stages a row at the
+  // caller id and the flag is not required for collection. Only the serving half is collected.
+  c("sweep collects a crashed half-issue past exp (row expired, the SERVING id revoked + marked)",
+    (await sweepSessionRow(row, sweepHooks(hooks), { now: NOW + 1, scoped: true })).acted === true && st.rows.get(row.sessionId)!.state === "expired" && st.revoked.join() === "csX" && !row.revoked.caller && row.revoked.serving, st);
+  c("sweep leaves a collected terminal row alone", (await sweepSessionRow(st.rows.get(row.sessionId)!, sweepHooks(hooks), { now: NOW + 999, scoped: true })).acted === false);
   const live: SessionLedgerRow = { ...row, sessionId: mintSessionId(), revoked: { caller: false, serving: false }, state: "active", exp: NOW + 60_000 };
   st.rows.set(live.sessionId, live);
-  c("sweep leaves an unexpired active row alone", (await sweepSessionRow(live, hooks, { now: NOW })) === false && live.state === "active");
+  c("sweep leaves an unexpired active row alone", (await sweepSessionRow(live, sweepHooks(hooks), { now: NOW, scoped: true })).acted === false && live.state === "active");
+  const bare: SessionLedgerRow = { ...row, sessionId: mintSessionId(), revoked: { caller: false, serving: false }, state: "active", exp: NOW };
+  st.rows.set(bare.sessionId, bare);
+  const beforeBare = st.revoked.length;
+  c("a row read under the BARE key is moved terminal at its exp and routes neither id",
+    (await sweepSessionRow(bare, sweepHooks(hooks), { now: NOW + 1, scoped: false })).acted === true &&
+    st.rows.get(bare.sessionId)!.state === "expired" && st.revoked.length === beforeBare && !bare.revoked.serving, st);
 }
 {
   // THE REVOKE RETRY IS REAL: one revoke fails during collection; the row goes terminal with
@@ -438,17 +453,17 @@ function fakeHooks(over: Partial<SessionRedemptionHooks> = {}): { hooks: Session
   // the counterexample to "the next sweep retries" being a comment on early-returning code.
   const { hooks, st } = fakeHooks();
   let failOnce = true;
-  hooks.revokeCredential = (id) => {
-    if (id === "csY" && failOnce) { failOnce = false; throw new Error("revocation outage"); }
-    st.revoked.push(id);
+  hooks.revokeCredential = (ref) => {
+    if (ref.id === "csY" && failOnce) { failOnce = false; throw new Error("revocation outage"); }
+    st.revoked.push(ref.id);
   };
   const row: SessionLedgerRow = { sessionId: mintSessionId(), endpoint: ENDPOINT, serving: SERVING, holder: { principal: HOLDER.id, lifecycleUid: HOLDER.lifecycleUid }, grantSig: "sigY", credCaller: "ccY", credServing: "csY", revoked: { caller: false, serving: false }, state: "issuing", exp: NOW };
   st.rows.set(row.sessionId, row);
   c("sweep pass 1: row terminal; the FAILED revoke leaves its mark unset",
-    (await sweepSessionRow(row, hooks, { now: NOW + 1 })) === true && st.rows.get(row.sessionId)!.state === "expired" && row.revoked.caller === true && row.revoked.serving === false, row);
+    (await sweepSessionRow(row, sweepHooks(hooks), { now: NOW + 1, scoped: true })).acted === true && st.rows.get(row.sessionId)!.state === "expired" && row.revoked.serving === false, row);
   c("sweep pass 2 retries EXACTLY the unmarked id on the TERMINAL row",
-    (await sweepSessionRow(st.rows.get(row.sessionId)!, hooks, { now: NOW + 2 })) === true && st.rows.get(row.sessionId)!.revoked.serving === true && st.revoked.join() === "ccY,csY", st);
-  c("sweep pass 3: fully collected, no-op", (await sweepSessionRow(st.rows.get(row.sessionId)!, hooks, { now: NOW + 3 })) === false);
+    (await sweepSessionRow(st.rows.get(row.sessionId)!, sweepHooks(hooks), { now: NOW + 2, scoped: true })).acted === true && st.rows.get(row.sessionId)!.revoked.serving === true && st.revoked.join() === "csY", st);
+  c("sweep pass 3: collected, no-op", (await sweepSessionRow(st.rows.get(row.sessionId)!, sweepHooks(hooks), { now: NOW + 3, scoped: true })).acted === false);
 }
 {
   // State grammar monotonicity.
