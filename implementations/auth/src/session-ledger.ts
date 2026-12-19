@@ -181,6 +181,9 @@ function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRo
   return r as SessionLedgerRow;
 }
 
+/** A sessions-store handle that can read and CAS a row and cannot remove one. */
+export type SessionRowStore = Pick<KV, "get" | "create" | "update">;
+
 /** The real-KV {@link SessionLedger}: create-only CAS for the one-use `issuing` row,
  *  revision-pinned CAS for every transition, monotonic states enforced on the write path.
  *
@@ -188,8 +191,13 @@ function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRo
  *  (`session.<instanceId>.<sessionId>`) and a row must name that instance; without it, the older
  *  `session.<sessionId>`. The sweep binds one of these per key it walks, so the two shapes share
  *  ONE parser, one CAS discipline and one marker rule instead of a second adapter that could
- *  disagree with this one. */
-export function kvSessionLedger(kv: KV, instanceId?: string): SessionLedger {
+ *  disagree with this one.
+ *
+ *  The handle is narrowed to {@link SessionRowStore}: a session row is never deleted (a deleted row
+ *  takes both credential ids with it, §13.12), and a KV delete is a publish to the row's OWN subject
+ *  with a `KV-Operation` header, so no subject grant can exclude it. The TYPE is what excludes it —
+ *  no `delete` or `purge` call compiles against this handle. */
+export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): SessionLedger {
   const keyOf = (sessionId: string): string =>
     instanceId === undefined ? sessionLedgerKey(sessionId) : sessionLedgerKeyAt(instanceId, sessionId);
   const readEntry = async (sessionId: string) => {

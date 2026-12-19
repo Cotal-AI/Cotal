@@ -28,7 +28,6 @@
  * id. The sweep never deletes a row.
  */
 import type { JetStreamManager, MsgRequest } from "@nats-io/jetstream";
-import type { KV } from "@nats-io/kv";
 import {
   EpEnvelopeError,
   assertLifecycleToken,
@@ -38,7 +37,7 @@ import {
   sweepSessionRow,
   type SessionRedemptionHooks,
 } from "@cotal-ai/core";
-import { kvSessionLedger } from "./session-ledger.js";
+import { kvSessionLedger, type SessionRowStore } from "./session-ledger.js";
 
 /** Keys one pass reads, cursor carried to the next (§13.6). The session-connection pass walks its
  *  own receipts 64 at a time; a session row costs one more leader-served read than a receipt, so
@@ -76,8 +75,10 @@ export function parseSessionKey(key: string): { sessionId: string; instanceId?: 
 export interface SessionStoreSweepOptions {
   /** Leader-served reads of the sessions store (`allow_direct=false`, so `STREAM.MSG.GET`). */
   jsm: JetStreamManager;
-  /** The sessions bucket: the row's own transition and mark writes go through it. */
-  kv: KV;
+  /** The sessions bucket, narrowed to read and CAS: the sweep transitions and marks a row and
+   *  cannot remove one. A KV delete is a publish to the row's own subject with a `KV-Operation`
+   *  header, so no subject grant can exclude it; this type can. */
+  kv: SessionRowStore;
   space: string;
   /** Revoke one per-session credential by id, idempotently: the same credential-ledger seam the
    *  close path uses, so a never-staged id succeeds and an existing row's marks stay monotonic. */

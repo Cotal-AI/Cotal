@@ -67,6 +67,15 @@ for (const spelling of [
   check(`no profile asks for ${spelling.replace(sessions, "<sessions>")}`,
     !reaches(writer, spelling) && !reaches(replica, spelling) && !reaches(census, spelling) && !reaches(derived, spelling));
 
+// A KV DELETE is a publish to the row's own subject with a `KV-Operation` header, so the write
+// grant above necessarily admits one and NO subject set can exclude it. What excludes it is the
+// type: the sweep and the ledger take a handle narrowed to `get`, `create` and `update`, so no
+// delete or purge call compiles against the sessions store. This cell records that the grant is the
+// same subject either way, so a later reader does not mistake the ACL for the control.
+check("a delete marker rides the same subject as the update, so the grant cannot tell them apart",
+  reaches(writer, `${sessionsKv}.session.01hqzz9k3m4n5p6q7r8s9t0v`) &&
+  writer.filter(row => row.startsWith(`${sessionsKv}.`)).length === 1);
+
 // A stream the sweep must not touch at all, and the follower read it must not have.
 check("no profile may create, update or delete the sessions stream",
   !reaches(writer, `$JS.API.STREAM.CREATE.${sessions}`) && !reaches(writer, `$JS.API.STREAM.UPDATE.${sessions}`) &&
@@ -94,6 +103,6 @@ check("the census writes no key in any of the three stores",
   !reaches(census, `$KV.${epAuthBucket(SPACE)}.cred.01hqzz9k3m4n5p6q7r8s9t0v`) &&
   !reaches(census, `$KV.${recordsBucket(SPACE)}.lifecycle.local.worker`));
 
-if (passed() + failed() !== 19) check(`cell count: ran ${passed() + failed()}, expected 19`, false);
+if (passed() + failed() !== 20) check(`cell count: ran ${passed() + failed()}, expected 20`, false);
 finish();
 process.exit(process.exitCode ?? 0);
