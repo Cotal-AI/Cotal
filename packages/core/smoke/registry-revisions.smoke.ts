@@ -58,7 +58,8 @@ test("resolve accepts only the closed visibility and reserved row shapes", () =>
     admissionCeiling: { maxBytes: 1024, maxDepth: 8, maxItems: 64 }, readinessDeadlineMs: 0 };
   const withDeclaration = (decl: unknown) => ({ ...hidden, commands: [{ ...command, declarations: [decl] }] });
   const withProtocolV2 = { ...withDeclaration(journal), instances: [{ ...instance, protocol: { v: 2 } }] };
-  for (const row of [hidden, visible, reserved, withProtocolV2, { ...hidden, instances: [], commands: [{ ...command, declarations: [] }] }])
+  const mixed = { ...withProtocolV2, instances: [instance, { ...withProtocolV2.instances[0]!, instanceId: mintLifecycleUid() }] };
+  for (const row of [hidden, visible, reserved, withProtocolV2, mixed, { ...hidden, instances: [], commands: [{ ...command, declarations: [] }] }])
     assert.equal(resolve.output.validate(answer(row)), true, JSON.stringify(row));
   const invalid = [
     { ...hidden, commands: [] },
@@ -74,6 +75,11 @@ test("resolve accepts only the closed visibility and reserved row shapes", () =>
     withDeclaration({ ...declaration, inputDigest: "bogus" }),
     withDeclaration({ ...declaration, targeted: true }),
     withDeclaration({ ...declaration, modes: ["owner"] }),
+    withDeclaration({ ...declaration, effect: "read" }),
+    { ...hidden, instances: [] },
+    { ...hidden, instances: [{ ...instance, artifacts: "missing" }] },
+    { ...hidden, commands: [{ ...command, declarations: [declaration, declaration] }] },
+    { ...hidden, instances: [instance, { ...mixed.instances[1]!, artifacts: "invalid" }], commands: withProtocolV2.commands },
     withDeclaration({ ...journal, admissionCeiling: { ...journal.admissionCeiling, leaked: true } }),
     { ...visible, endpoint: "registry" },
     { ...reserved, instances: [] },
@@ -150,16 +156,17 @@ test("registry client uses verified describe digests over a live broker", async 
   }
   const data = { rows: [hidden], source };
   const refusal = { code: "permission-denied", message: "not visible" };
-  for (const variant of ["answer", "fixed-refusal", "wrong-endpoint", "extra-field"] as const) {
+  for (const variant of ["answer", "fixed-refusal", "wrong-endpoint", "extra-field", "wrong-declaration"] as const) {
     await t.test(`resolve: ${variant}`, async () => {
       const answer = variant === "fixed-refusal" ? { ok: false, error: refusal } : { ok: true, data: {
         ...data, rows: [{ ...hidden, ...(variant === "wrong-endpoint" ? { endpoint: "example.other" } : {}),
-          ...(variant === "extra-field" ? { clusterDigests: [digest] } : {}) }],
+          ...(variant === "extra-field" ? { clusterDigests: [digest] } : {}),
+          ...(variant === "wrong-declaration" ? { commands: [{ ...command, declarations: [{ ...declaration, name: "other" }] }] } : {}) }],
       } };
       const sub = await advertise(registry.registryClusterDocumentV2(), registry.registryContractArtifactValuesV2(), answer);
       try {
         const call = () => client.resolveRegistryEndpoint(space, describe, ask, { endpoint }, { deadlineMs: 2000 });
-        if (variant === "wrong-endpoint" || variant === "extra-field") await assert.rejects(call, { code: "internal" });
+        if (variant === "wrong-endpoint" || variant === "extra-field" || variant === "wrong-declaration") await assert.rejects(call, { code: "internal" });
         else {
           const result = await call();
           assert.deepEqual(result.resolution, variant === "answer" ? data : undefined);

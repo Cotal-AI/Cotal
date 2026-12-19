@@ -115,7 +115,12 @@ export async function resolveRegistryEndpoint(
   }, opts);
   if (reply.reply.ok !== true) return { reply };
   const resolution = reply.reply.data as RegistryResolveOutput;
-  if (resolution.rows[0].endpoint !== input.endpoint)
+  const [row] = resolution.rows;
+  if (row.endpoint !== input.endpoint)
     throw new EpEnvelopeError("internal", "the registry resolved a different endpoint from the one requested (SPEC 13.20)");
+  for (const command of row.commands) {
+    if ("declarations" in command && command.declarations.some((declaration) => declaration.name !== command.name))
+      throw new EpEnvelopeError("internal", "the registry returned a declaration under a different command name (SPEC 13.20)");
+  }
   return { reply, resolution };
 }

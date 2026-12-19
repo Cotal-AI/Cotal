@@ -268,6 +268,11 @@ const RESOLVE_DECLARATION = {
   dependentRequired: { readinessDeadlineMs: ["action"] },
 } as const;
 
+const VERIFIED_INSTANCE = { properties: { artifacts: { const: "verified" } } } as const;
+const VERIFIED_V2_INSTANCE = {
+  properties: { ...VERIFIED_INSTANCE.properties, protocol: { properties: { v: { const: 2 } } } },
+} as const;
+
 const RESOLVE_HIDDEN_ROW = {
   type: "object",
   additionalProperties: false,
@@ -280,10 +285,21 @@ const RESOLVE_HIDDEN_ROW = {
       type: "array", minItems: 1,
       items: {
         type: "object", additionalProperties: false, required: ["name", "declarations"],
-        properties: { name: COMMAND_NAME, declarations: { type: "array", items: RESOLVE_DECLARATION } },
+        properties: { name: COMMAND_NAME, declarations: { type: "array", uniqueItems: true, items: RESOLVE_DECLARATION } },
       },
     },
   },
+  allOf: [
+    {
+      if: { properties: { instances: { contains: VERIFIED_INSTANCE } } },
+      else: { properties: { commands: { items: { properties: { declarations: { maxItems: 0 } } } } } },
+    },
+    {
+      // The hidden row carries no declaration-to-instance mapping. This checks only that a v2 source is possible.
+      if: { properties: { instances: { contains: VERIFIED_V2_INSTANCE } } },
+      else: { properties: { commands: { items: { properties: { declarations: { items: { properties: { effect: false } } } } } } } },
+    },
+  ],
 } as const;
 
 const RESOLVE_INPUT = {
