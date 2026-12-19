@@ -330,9 +330,12 @@ export type SessionCloser =
  *  could walk to learn which sessions exist and who holds them. */
 export const SESSION_CLOSE_REFUSAL = "no session with those coordinates is closable by this presenter (SPEC 13.6)";
 
-/** {@link SESSION_CLOSE_REFUSAL} as the thrown envelope. */
+/** {@link SESSION_CLOSE_REFUSAL} as the thrown envelope. Every throw of it happens before the row
+ *  transition, so it carries `not-executed` (SPEC 13.3) and a route may answer it as such. A
+ *  failure raised LATER must never be folded into this one: the close may have written by then,
+ *  and the route tells the two apart by this exact message rather than by the code alone. */
 function refuseClose(): EpEnvelopeError {
-  return new EpEnvelopeError("permission-denied", SESSION_CLOSE_REFUSAL);
+  return new EpEnvelopeError("permission-denied", SESSION_CLOSE_REFUSAL, undefined, "not-executed");
 }
 
 /**

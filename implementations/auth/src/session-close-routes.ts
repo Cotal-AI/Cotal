@@ -87,13 +87,18 @@ async function readCloseBody(
   return { sessionId: raw.sessionId, instanceId: raw.instanceId, kind };
 }
 
-/** Run the close and answer. The ledger's refusals are already the one fixed refusal; anything
- *  else is a store or broker failure partway through, whose effect is unknown. */
+/** Run the close and answer.
+ *
+ *  The fixed refusal is matched by its exact MESSAGE, not by its code. Every throw of it happens
+ *  before the row transition, so answering it as `not-executed` is true. A permission failure
+ *  raised later — a broker refusing a write partway through — carries the same code and is not the
+ *  same event: its effect is unknown, and folding it into the fixed refusal would report a close
+ *  that may have written as one that did nothing. */
 async function runClose(res: ServerResponse, ctx: HandlerCtx, args: { sessionId: string; instanceId: string; closer: SessionCloser }): Promise<void> {
   try {
     return send(res, 200, await ctx.closeSession(args));
   } catch (e) {
-    if (e instanceof EpEnvelopeError && e.code === "permission-denied") return refuse(res);
+    if (e instanceof EpEnvelopeError && e.message === SESSION_CLOSE_REFUSAL) return refuse(res);
     if (e instanceof EpEnvelopeError)
       return send(res, REFUSAL_STATUS[e.code] ?? 500, { error: e.message, code: e.code, outcome: e.outcome ?? "unknown" });
     return send(res, 503, { error: e instanceof Error ? e.message : String(e), code: "unavailable", outcome: "unknown" });
