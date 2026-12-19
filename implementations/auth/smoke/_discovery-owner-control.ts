@@ -12,6 +12,25 @@ type Receipt = Extract<Operation, { kind: "decision" }>["receipt"];
 type ObserveClose = Parameters<typeof discoveryOwnerControl>[1];
 type Control = ReturnType<typeof discoveryOwnerControl>;
 type Input = Parameters<Control["write"]>[1];
+type OwnerRead = Extract<Awaited<ReturnType<Control["read"]>>, { status: "read" }>;
+
+interface Fixture {
+  caller: Extract<Parameters<Control["write"]>[0], { kind: "person" }>;
+  scope: Store["scope"];
+  open(observeClose?: ObserveClose): Control;
+  discovery(): ReturnType<typeof readDiscoveryDecision>;
+  operations(): Operation[];
+  standing: Map<string, string>;
+  uncertain: Set<string>;
+  lookups(): number;
+  accesses(): number;
+  loseReply(): void;
+  setMixed(): void;
+  changePolicy(): void;
+  seedLegacy(): void;
+  close(): void;
+}
+
 export const discoveryFixtureBirth = "birth-one";
 const birth = discoveryFixtureBirth;
 const owner = `u_${"a".repeat(26)}`;
@@ -21,7 +40,7 @@ export const discoveryFixtureInput = (requestId: string, state: Input["state"] =
 const input = discoveryFixtureInput;
 const observed: ObserveClose = async position => ({ ...position, closed: true, laterStartsFenced: true });
 
-export function discoveryControlFixture(space: string) {
+export function discoveryControlFixture(space: string): Fixture {
   const dir = mkdtempSync(join(tmpdir(), "cotal-discovery-"));
   const path = join(dir, "operations.json");
   const scope = { account: `account-${space}`, space };
@@ -37,7 +56,7 @@ export function discoveryControlFixture(space: string) {
     ...(legacy ? [{ kind: "legacy" as const, row: legacy, provenBirth: birth }] : []),
     ...receipts(operations()).map(row => ({ kind: "native" as const, row: row.receipt })),
   ] }));
-  const open = (observeClose: ObserveClose = observed) => discoveryOwnerControl({ scope, async transact(decide) {
+  const open = (observeClose: ObserveClose = observed): Control => discoveryOwnerControl({ scope, async transact(decide) {
     accesses++;
     const log = operations();
     const writes = receipts(log);
@@ -78,21 +97,19 @@ export function discoveryControlFixture(space: string) {
   };
 }
 
-type Fixture = ReturnType<typeof discoveryControlFixture>;
-
 async function write(f: Fixture, c: Control, request: Input) {
   const result = await c.write(f.caller, request);
   assert.equal(result.status, "accepted");
   return result.receipt;
 }
 
-async function read(f: Fixture, c: Control, requestId?: string) {
+async function read(f: Fixture, c: Control, requestId?: string): Promise<OwnerRead> {
   const result = await c.read(f.caller, requestId ? { birth, requestId } : undefined);
   assert.equal(result.status, "read");
   return result;
 }
 
-export function assertOffEnforcement(current: Awaited<ReturnType<typeof read>>["current"], expected: "pending" | "in-force"): void {
+export function assertOffEnforcement(current: OwnerRead["current"], expected: "pending" | "in-force"): void {
   assert.equal(current.state, "off");
   assert.ok("enforcement" in current, "an Off read must report enforcement");
   assert.equal(current.enforcement, expected);
