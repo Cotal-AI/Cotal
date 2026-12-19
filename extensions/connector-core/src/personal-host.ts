@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import type { CommandDispatcher } from "./agent-commands.js";
 import { MeshAgent } from "./agent.js";
+import { personalAgentOptions } from "./agent-support.js";
 import { configFromEnv, eventPlaneArmed, type AgentConfig } from "./config.js";
 import { JsonlFileSource } from "./durable-source.js";
 import { appIdentityDiagnostic, ApprovalRequired, GATEWAY_TOOLS, NameTaken, type GatewayConnection, type GatewayHost } from "./gateway.js";
@@ -316,7 +317,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       config.turnRelay = false;
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error(`this mesh requires the conversation's activity, and ${label} keeps no record of this conversation`);
       const commands = o.commands?.(thread, facts);
-      agent = new MeshAgent(config, env, { withholdProcessCwd: true, ...(commands ? { commands } : {}) });
+      agent = new MeshAgent(config, env, { ...personalAgentOptions(), ...(commands ? { commands } : {}) });
       agent.on("error", () => process.stderr.write(`[cotal-${connector}] personal connection error; inspect cotal_connection_status\n`));
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);

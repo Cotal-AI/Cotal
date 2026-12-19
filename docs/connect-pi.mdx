@@ -118,6 +118,7 @@ Use a saved Pi session. If its transcript file does not exist yet, finish a loca
 
 The connection belongs to this chat. Pi can read messages through `cotal_inbox` or wait for them with `cotal_wait` when you ask.
 Incoming messages and approval decisions do not start a Pi turn.
+Only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
 Ask Pi to disconnect to leave the mesh and retire its saved approval. Switching sessions or forking closes the connection. After a reload or restart, ask the same saved chat to reconnect. Cotal can reuse that chat's approval if its proof is still valid.
 
 ## Continue a session [#lifecycle]

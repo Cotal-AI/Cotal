@@ -66,7 +66,8 @@ export interface MeshAgentOptions {
    *  so `meta.cwd` stays unknown until the harness reports it through {@link MeshAgent.setCwd}. */
   withholdProcessCwd?: boolean;
   /** `"owner"` for a conversation the person connected themselves: its prompt commands are served to
-   *  caller authority `owner` only (SPEC 13.22). Launched agents leave it unset. */
+   *  caller authority `owner` only (SPEC 13.22). Launched agents leave it unset. A personal host takes
+   *  it from {@link personalAgentOptions}. */
   promptAnswerers?: PromptAnswerers;
   /** The connector already decided to arm the event plane, then removed `COTAL_EVENTS` from the
    *  process environment. The card and startup check follow this decision. */
@@ -192,4 +193,11 @@ export function pauseAnswerCandidate(
     opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
     (args?.endpoint === undefined || args.endpoint === endpoint) &&
     typeof args?.runId === "string" && typeof args?.stepKey === "string";
+}
+
+/** What every agent for a conversation the person connected themselves is built with, on every
+ *  harness: its process directory is not the conversation's, and its prompt commands are served to
+ *  its owner alone (SPEC 13.22). A launched agent is never built with these. */
+export function personalAgentOptions(): Pick<MeshAgentOptions, "withholdProcessCwd" | "promptAnswerers"> {
+  return { withholdProcessCwd: true, promptAnswerers: "owner" };
 }

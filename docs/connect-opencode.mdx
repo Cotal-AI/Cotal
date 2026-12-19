@@ -130,6 +130,8 @@ Reopen your chat and ask it to connect to Cotal. On a signed-in space, open the 
 Each OpenCode session is its own connection, with its own name and approval. The plugin takes the session from OpenCode itself, never from a tool argument. A message for a connected chat adds a labelled Cotal notice to that session, which joins a running turn or starts one. The chat reads the message with `cotal_inbox`. Activity is shared on the chat's event channel from the moment you approve, never earlier.
 A managed launch uses its own connector. Updating Cotal never enables personal chats on its own.
 
+Only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
+
 ### Update the plugin [#personal-update]
 
 OpenCode reloads a plugin when a file it loaded changes, which would disconnect your connected chats. So `cotal update` never changes the plugin a running OpenCode loaded. It stages the new plugin beside it, and OpenCode uses it from its next start. Until then, `cotal status` shows the **OpenCode plugin** row as `update ready: restart OpenCode to use it`. Run `opencode service restart` when it suits you. Restarting OpenCode restarts every OpenCode chat you have open, so finish or pause them first.

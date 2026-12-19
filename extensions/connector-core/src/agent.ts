@@ -73,7 +73,7 @@ import {
   type NativeTurnParticipationLease,
   type RosterRead,
 } from "./agent-support.js";
-export { AUTOMATIC_QUEUE_STALL_MS, CONNECT_GRACE_MS, EVENTS_META_KEY } from "./agent-support.js";
+export { AUTOMATIC_QUEUE_STALL_MS, CONNECT_GRACE_MS, EVENTS_META_KEY, personalAgentOptions } from "./agent-support.js";
 export type { ConnectionState, Correlation, MeshAgentOptions, NativeTurnParticipationLease, RosterRead } from "./agent-support.js";
 export { afterRecallMark, MAX_INBOX } from "./agent-inbox.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox.js";
