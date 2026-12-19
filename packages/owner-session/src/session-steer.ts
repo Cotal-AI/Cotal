@@ -33,6 +33,8 @@ export interface SessionSteerItem {
   readonly output?: SessionSteerOutput;
   /** Why it was not sent, or why its arrival is not known. */
   readonly reason?: string;
+  /** A repeat to check this send was itself refused, so the check could not reach the agent. */
+  readonly checkFailed?: true;
 }
 
 const monotonic = (): number => globalThis.performance.now();
@@ -42,7 +44,7 @@ export function sessionSteerLabel(item: SessionSteerItem): string {
   switch (item.shown) {
     case "sent": return item.output?.changed ? "Sent. The agent's harness changed the message before taking it." : "Sent";
     case "handed-over": return "Handed to the agent, not confirmed yet";
-    case "not-known": return "Not known if it arrived";
+    case "not-known": return item.checkFailed ? "Not known if it arrived. The check could not reach the agent." : "Not known if it arrived";
     default: return `Not sent: ${item.reason ?? "the agent refused it"}`;
   }
 }
@@ -130,7 +132,7 @@ export async function sendSessionSteer(
     const shown = shownOf({ error });
     if (key !== undefined) {
       // A repeat's own refusal says nothing about the first request: it keeps its earlier label.
-      item = { key: k, text, pin, shown: "not-known", reason: `the check could not reach the agent: ${shown.reason ?? "refused"}` };
+      item = { key: k, text, pin, shown: "not-known", ...(shown.reason !== undefined ? { reason: shown.reason } : {}), checkFailed: true };
     } else {
       if (shown.shown === "not-sent") keys.forget(k);
       item = { key: k, text, pin, ...shown };
