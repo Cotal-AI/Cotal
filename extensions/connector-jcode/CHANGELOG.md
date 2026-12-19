@@ -1,5 +1,12 @@
 # @cotal-ai/connector-jcode
 
+## 0.213.0
+
+### Patch Changes
+
+- 503ccf6: Jcode keeps your next turn queued while the terminal is working. The seat recognizes the terminal's provider request even when Jcode sends no busy status.
+- 458a347: Jcode now reports a failed terminal turn as a failure even when the session never showed as busy. The connector uses the session's explicit failure signal when closing the run.
+
 ## 0.212.0
 
 No changes in this release.

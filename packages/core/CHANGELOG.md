@@ -1,5 +1,32 @@
 # @cotal-ai/core
 
+## 0.213.0
+
+### Minor Changes
+
+- f8873a2: A spawn now refuses a model its application's catalog does not list, before anything launches. Before, only a chosen variant or mode was checked, so a spawn that named a model the application could not run started a seat whose first turn failed. A catalog row may now list aliases: Claude lists the model each alias resolves to, so a spawn takes `claude-opus-5-5` as well as `opus`. A connector may also say which model its application runs for a value the list does not show: Claude asks `claude`, so a spawn takes `best`, `opusplan` and the `[1m]` forms as the listed model each runs. A catalog may also say it is incomplete: Claude does so unless it is signed in with a claude.ai subscription, since an API key or another endpoint can serve models its list does not show. The model is left to the application when it lists no catalog, its catalog is incomplete or reports none, or the catalog or that answer cannot be read.
+
+### Patch Changes
+
+- dac9ca7: An agent that stops or drops off the mesh while it waits for an approval or an answer no longer shows as waiting for one. Its offline roster row, in `cotal_roster`, `cotal who`, `cotal ps` and the dashboard, used to keep the `approval` or `input` condition with its age, such as `offline (approval for 7m)`, so a caller could keep waiting on a helper that was already gone. The offline record now drops those two conditions. Other conditions, such as `auth`, stay, because they can say why the agent left.
+- 04b545b: A credential-ledger write the broker refuses is reported as refused, not as ambiguous.
+  
+  The endpoint-serve credential ledger answered every failed write that was not a lost CAS with
+  `unavailable` and the words "is ambiguous", which for most failures is true: a timeout or a dropped
+  connection leaves a write that may have landed, and the caller should retry. A publish the
+  connection's grant does not carry is the opposite. The message never reached the stream, so nothing
+  was written, and a retry cannot change it, because a grant does not move under a retrying caller.
+  
+  Measured on a real broker: the session expiry sweep's serving-half revoke was refused with
+  `Permissions Violation for Publish` and reported as "is ambiguous; the barrier retries", so a
+  barrier reading its own error text retries a permanent wall for as long as it runs.
+  
+  Such a write now answers `permission-denied` with the outcome `not-executed`, and says that the
+  grant does not carry the subject and a retry cannot change it. Every other failure keeps the
+  wording it had. This covers the nine ledger write sites in core and the auth gate touch, which
+  share one classifier so the two cannot word the same refusal differently.
+- 45a5a0b: Prepare credential mints for registry resolution without changing the grants issued today. The dormant mint path binds `resolve` to an agent's listing generation and keeps class `describe` for the five reserved endpoints.
+
 ## 0.212.0
 
 ### Patch Changes

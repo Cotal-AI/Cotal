@@ -1,5 +1,28 @@
 # cotal-ai
 
+## 0.213.0
+
+### Patch Changes
+
+- eabfac8: Restoring an interrupted update after the installer replaced the installed package now refreshes the restored descriptor for the new manifest, so the updater no longer locks out with "its recorded launch route changed". A timestamp-only touch of `package.json` also keeps a healthy retained selection on macOS.
+- Updated dependencies [19f280f]
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [8f95890]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/auth@0.213.0
+  - @cotal-ai/core@0.213.0
+  - @cotal-ai/connector-core@0.213.0
+  - @cotal-ai/cli@0.213.0
+  - @cotal-ai/manager@0.213.0
+  - @cotal-ai/delivery@0.213.0
+  - @cotal-ai/registry@0.213.0
+  - @cotal-ai/runtime@0.213.0
+  - @cotal-ai/owner-session@0.213.0
+  - @cotal-ai/workspace@0.213.0
+  - @cotal-ai/seat@0.213.0
+
 ## 0.212.0
 
 ### Patch Changes
