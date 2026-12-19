@@ -97,7 +97,8 @@ export async function listRegistryEndpoints(
 }
 
 /** Ask revision 2 `resolve` on the listing generation. A responder refusal stays in `reply`;
- *  a broker refusal or an absent responder throws. */
+ *  a broker refusal or an absent responder throws. Before invoking a resolved instance, the
+ *  consumer must check that it implements the instance's `protocol.v` (SPEC 13.20). */
 export async function resolveRegistryEndpoint(
   space: string,
   describe: RegistryDescribe,
