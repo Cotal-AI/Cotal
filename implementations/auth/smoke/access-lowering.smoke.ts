@@ -187,12 +187,13 @@ const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ign
 const releaseBroker = teardownOnSignal(srv, dir);
 const conns: NatsConnection[] = [];
 
-type Live = { readonly nc: NatsConnection; readonly violations: { operation: string; subject: string }[] };
+type Live = { readonly nc: NatsConnection; readonly inboxPrefix: string; readonly violations: { operation: string; subject: string }[] };
 
 async function open(creds: string, id: string): Promise<Live> {
-  const nc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(creds)), inboxPrefix: `_INBOX_${id}`, maxReconnectAttempts: 0 });
+  const inboxPrefix = `_INBOX_${id}`;
+  const nc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(creds)), inboxPrefix, maxReconnectAttempts: 0 });
   conns.push(nc);
-  const live: Live = { nc, violations: [] };
+  const live: Live = { nc, inboxPrefix, violations: [] };
   void (async () => {
     for await (const status of nc.status())
       if (status.type === "error" && status.error instanceof PermissionViolationError) live.violations.push({ operation: status.error.operation, subject: status.error.subject });

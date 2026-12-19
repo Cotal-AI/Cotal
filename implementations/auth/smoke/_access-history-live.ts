@@ -10,9 +10,9 @@ import {
   chatHistDurable, chatStream, chatSubject, createSpaceAuth, DEV_OWNER, eventPayloadStream, historyReaderConsumer, mintCreds, mintLifecycleUid,
   newIdentity, setupSpaceStreams,
 } from "@cotal-ai/core";
-import type { NatsConnection } from "@nats-io/transport-node";
+import { createInbox, type NatsConnection } from "@nats-io/transport-node";
 
-export type LiveConn = { readonly nc: NatsConnection; readonly violations: { operation: string; subject: string }[] };
+export type LiveConn = { readonly nc: NatsConnection; readonly inboxPrefix: string; readonly violations: { operation: string; subject: string }[] };
 
 export type Ck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
 
@@ -37,6 +37,24 @@ async function api(nc: NatsConnection, subject: string, body: unknown): Promise<
   return parsed;
 }
 
+/** One pull request. The broker delivers a stored message under its stream subject, not the reply subject,
+ *  so the answer is read from a subscription on the connection's own inbox prefix, as the JetStream client does. */
+async function pull(live: LiveConn, subject: string, body: Uint8Array): Promise<Uint8Array> {
+  const inbox = createInbox(live.inboxPrefix);
+  const sub = live.nc.subscribe(inbox, { max: 1 });
+  const first = (async () => { for await (const message of sub) return message.data; throw new Error("the pull ended without an answer"); })();
+  first.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), 3000); });
+  live.nc.publish(subject, body, { reply: inbox });
+  try {
+    return await Promise.race([first, expired]);
+  } finally {
+    clearTimeout(timer);
+    sub.unsubscribe();
+  }
+}
+
 /** One history read as the client makes it: a single-filter create, one pull, a delete. */
 async function readAllowed(reader: Reader, space: string, filter: string, expected: string, ck: Ck): Promise<void> {
   const stream = chatStream(space);
@@ -49,8 +67,8 @@ async function readAllowed(reader: Reader, space: string, filter: string, expect
     },
   });
   ck.eq(`${reader.label}: the create on the allowed filter answers with its consumer`, [field(created, "error"), field(created, "name")], [undefined, reader.consumer]);
-  const next = await reader.live.nc.request(`$JS.API.CONSUMER.MSG.NEXT.${stream}.${reader.consumer}`, enc(JSON.stringify({ batch: 1, expires: 2_000_000_000 })), { timeout: 3000 });
-  ck.eq(`${reader.label}: the fetch returns the stored message`, dec(next.data), expected);
+  const next = await pull(reader.live, `$JS.API.CONSUMER.MSG.NEXT.${stream}.${reader.consumer}`, enc(JSON.stringify({ batch: 1, expires: 2_000_000_000 })));
+  ck.eq(`${reader.label}: the fetch returns the stored message`, dec(next), expected);
   const removed = await api(reader.live.nc, `$JS.API.CONSUMER.DELETE.${stream}.${reader.consumer}`, {});
   ck.eq(`${reader.label}: its own reader is deleted`, field(removed, "success"), true);
 }
