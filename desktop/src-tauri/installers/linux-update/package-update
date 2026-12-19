@@ -72,7 +72,7 @@ prune_runs() {
   done < <(printf '%s\n' "${ended[@]}" | LC_ALL=C sort -r | tail -n +33)
 }
 
-case $mode in enable|disable) ;; *) install -d -m 755 "$state/runs"; record waiting '' '' no ;; esac
+case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state/runs"; record waiting '' '' no ;; esac
 exec 9> "$state/lock"
 flock -w 600 9
 can_run || exit 0
