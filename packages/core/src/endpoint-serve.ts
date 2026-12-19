@@ -18,6 +18,7 @@
  * run one per-message pipeline, `runRequest`, and differ only in the steps that read the serve
  * grant or the principal's own identity.
  */
+import { sealReply, sealedBodyFault, sealedCommand } from "./endpoint-sealed.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import type { ContractValidator } from "./contract-validator.js";
 import { spacePrefix } from "./subjects.js";
@@ -334,6 +335,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   const receivedAtMonotonicMs = performance.now();
   const parsed = steps.parse(msg.subject);
   if (!parsed) return; // no sender: MUST NOT be handled (§13.2)
+  const seal = sealedCommand(parsed.endpoint, parsed.command);
   let env: EndpointRequest | undefined;
   let dispatched = false;
   let returned = false;
@@ -341,6 +343,8 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   let releasing = false;
   let reply: EndpointReply;
   try {
+    if (seal && sealedBodyFault(seal, msg.data))
+      throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
     checkRequestSubjectAgreement(env, parsed);
@@ -410,6 +414,8 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   // Everything from here to the publish is synchronous, so the route's final decision on the reply
   // is taken in the same step that puts it on the wire.
   if (steps.finalReply) reply = steps.finalReply(reply);
+  // A sealed command's refusal carries only its fixed reason, whatever raised it (SPEC 13.22).
+  if (seal) reply = sealReply(seal, reply);
   // Replacing a reply that cannot be serialized or published changes nothing about whether the
   // command ran, so each replacement below keeps the outcome the replaced reply stated, and a
   // success states `executed`.

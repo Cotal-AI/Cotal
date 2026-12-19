@@ -425,6 +425,13 @@ export class NativeLane {
     return true;
   }
 
+  /** Whether `resourceId` is a row of the latest MCP view under `revision`. */
+  mcpRow(revision: string, resourceId: string): "ok" | "stale" | "not-found" {
+    const view = this.views.get("mcp");
+    if (!view || view.revision !== revision) return "stale";
+    return view.rows.has(resourceId) ? "ok" : "not-found";
+  }
+
   /** `native-action-state`. */
   state(input: { runtimeId: string; key: string }, c: NativeCaller): NativeAnswer<NativeActionOutput> {
     const early = this.gate(c, input.runtimeId, "reads");
