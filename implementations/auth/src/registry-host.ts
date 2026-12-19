@@ -9,6 +9,7 @@ import {
 } from "@cotal-ai/core";
 import { openAuthorityClient, registrationExecutorGrants, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
 import { makeDeliveryAdminHolderEvictor } from "./barrier-evict.js";
+import type { DiscoveryState } from "./discovery-decision.js";
 import { makeDeliveryAdminPrincipalOracle } from "./plane-claim.js";
 import { claimRegistryIdentity } from "./registry-state.js";
 import { contractArtifactReader, registerSelfAuthorizedInstance, selfNameAuthority } from "./service-registration.js";
@@ -71,8 +72,9 @@ async function registerRegistryInstance(executor: AuthorityClient, o: {
   }, registerServiceInstance);
 }
 
-/** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
-export async function openAuthRegistry(opts: {
+type RegistryCustody = { refuse(): void; close(): Promise<void> };
+
+interface RegistryHostOptions {
   server: string;
   space: string;
   store: SecretStore;
@@ -83,10 +85,92 @@ export async function openAuthRegistry(opts: {
   onConnection?: AuthorityClientOpts["onConnection"];
   onFailure: (reason: string) => void;
   /** Retain cleanup before startup has effects, including a failed start whose close must retry. */
-  onCustody: (handle: { refuse(): void; close(): Promise<void> }) => void;
+  onCustody: (handle: RegistryCustody) => void;
   /** Trusted-host fixture option; ordinary endpoint renewal still owns the timer and fenced mint. */
   ttlSeconds?: number;
-}): Promise<{ refuse(): void; close(): Promise<void> }> {
+  /** Trusted source for the non-policy setting. Deployments without a source keep their existing host configuration. */
+  readDiscoveryDecision?: () => Promise<DiscoveryState>;
+}
+
+/** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
+export async function openAuthRegistry(opts: RegistryHostOptions): Promise<RegistryCustody & {
+  refreshDiscovery(): Promise<{ state: "on" } | { state: "off"; closed: true }>;
+}> {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([opts.signal, controller.signal]);
+  let running: RegistryCustody | undefined;
+  let serving = false;
+  let tail = Promise.resolve();
+  const source = opts.readDiscoveryDecision;
+  const readDiscovery = source && (async () => {
+    try {
+      const state = await source();
+      if (state === "on" || state === "off") return state;
+    } catch { /* An unreadable source has no decision to apply. */ }
+    return "unknown" as const;
+  });
+  const available = () => {
+    if (signal.aborted) throw new EpEnvelopeError("unavailable", "the registry's auth lane is unavailable");
+  };
+  const stop = async () => {
+    serving = false;
+    await running?.close();
+    running = undefined;
+  };
+  const confirmOff = async () => {
+    const hadLane = running !== undefined;
+    await stop();
+    if (hadLane && await readDiscovery?.() !== "off")
+      throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry close");
+    available();
+    return { state: "off", closed: true } as const;
+  };
+  const refreshDiscovery = () => {
+    const refresh = tail.then(async () => {
+      available();
+      const state = readDiscovery ? await readDiscovery() : "on";
+      available();
+      if (state === "unknown") throw new EpEnvelopeError("unavailable", "the discovery setting is unavailable");
+      if (state === "off") return confirmOff();
+      if (!serving) {
+        await stop();
+        available();
+        await startRegistryLane({ ...opts, ...(readDiscovery ? { readDiscoveryDecision: readDiscovery } : {}),
+          onCustody: (handle) => { running = handle; },
+          onFailure: (reason) => { controller.abort(); opts.onFailure(reason); },
+        });
+        if (readDiscovery) {
+          const current = await readDiscovery();
+          if (current === "off") return confirmOff();
+          if (current === "unknown") {
+            await stop();
+            throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry start");
+          }
+        }
+        serving = true;
+      }
+      available();
+      return { state } as const;
+    });
+    tail = refresh.then(() => {}, () => {});
+    return refresh;
+  };
+  const refuse = () => {
+    controller.abort();
+    running?.refuse();
+  };
+  const close = () => {
+    refuse();
+    const closed = tail.then(stop);
+    tail = closed.then(() => {}, () => {});
+    return closed;
+  };
+  opts.onCustody({ refuse, close });
+  await refreshDiscovery();
+  return { refuse, close, refreshDiscovery };
+}
+
+async function startRegistryLane(opts: RegistryHostOptions): Promise<void> {
   const { server, space, store, dataAccount, implementation, signal, log, onConnection } = opts;
   const ttl = opts.ttlSeconds;
   if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl < 5 || ttl > 900))
@@ -185,6 +269,11 @@ export async function openAuthRegistry(opts: {
       });
     };
     const auth = dataAccountAuth(space, dataAccount);
+    const readDiscovery = opts.readDiscoveryDecision;
+    const checkListingDiscovery = readDiscovery && (async () => {
+      const state = await readDiscovery();
+      if (state !== "on") throw new EpEnvelopeError("unavailable", "the discovery setting is unavailable");
+    });
     const readerIdentity = newIdentity();
     reader = new CotalEndpoint({
       space, servers: server, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
@@ -229,7 +318,9 @@ export async function openAuthRegistry(opts: {
         onConnection?.(nc, `cotal:registry-serve:${space}`);
         const bind = (async () => {
           available();
-          const handle = await implementation.start({ space, connection: nc, reader: readerNc!, grant, signal: controller.signal, log, onFailure: failure });
+          const handle = await implementation.start({ space, connection: nc, reader: readerNc!, grant, signal: controller.signal, log,
+            onFailure: failure, ...(checkListingDiscovery ? { checkListingDiscovery } : {}),
+          });
           handles.add(handle);
           if (controller.signal.aborted) { handle.refuse(); await handle.stop(); }
           void nc.closed().then(() => {
@@ -251,7 +342,6 @@ export async function openAuthRegistry(opts: {
     ready = true;
     await writeStatus(SERVICE_READY);
     available();
-    return { refuse, close };
   } catch (error) {
     await close();
     throw error;
