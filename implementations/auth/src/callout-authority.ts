@@ -273,7 +273,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         return perms;
       });
     },
-    issueListing: async ({ t, connId, mint }) => {
+    issueListing: async ({ t, connId, mint, seeActivation }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner);
       const actor = t.act.actor;
@@ -293,7 +293,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       return issuer.run(async (session) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
         const prepared = await prepareListing(session, {
-          space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp,
+          space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp, seeActivation,
           ...(beforeRelease ? { beforeRelease } : {}),
         }, mint);
         await prepared.commit();

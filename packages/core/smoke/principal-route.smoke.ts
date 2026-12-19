@@ -20,7 +20,7 @@ import {
   epPrincipalCallerReplyFilter, epPrincipalGrantRows, epPrincipalNoRespondersSubject, epPrincipalOwnerGrantRows,
   epPrincipalReplySubject, epPrincipalRequestSubject, epPrincipalServeFilter, epPrincipalServeGrantRows, epServeGrantRows,
   isPrincipalAuthority, mintLifecycleUid, parseClusterDocument, parseEndpointReply, parseEndpointRequest, parseEpSubject, permissionsFor,
-  importNativeSubjectPermissions, issuedPermitsPattern, grantOverreach, mintAcceptedToken, mintGeneration, type IssuedCaller,
+  importNativeSubjectPermissions, issuedPermitsPattern, grantOverreach, mintAcceptedToken, mintGeneration, mintPermissionsFor, type IssuedCaller,
   principalRouteCommands, isAgentCommandName, EpEnvelopeError, ContractInvalidError, chatHistDurable, assertValidLabel,
   type EndpointReply, type EndpointRequest, type EpCaller, type EpCapability, type EpPrincipal, type ParsedEpPrincipalRequest, type PromptContent,
 } from "../src/index.js";
@@ -536,6 +536,23 @@ const sealedBytes = Buffer.byteLength(await encodeAuthorizationResponse(fromPubl
   { jwt: innerJwt, issuer_account: account.getPublicKey() }, { algorithm: Algorithms.v2 }), "utf8") + 44;
 console.log(`  interactive fixture at maximum lengths: ${Buffer.byteLength(innerJwt, "utf8")} JWT bytes, ${sealedBytes} sealed response bytes (floor ${MANAGER_START_PAYLOAD_FLOOR})`);
 check("the interactive fixture's sealed callout response at maximum lengths stays under the managed-space payload floor", sealedBytes < MANAGER_START_PAYLOAD_FLOOR, { sealedBytes, floor: MANAGER_START_PAYLOAD_FLOOR });
+
+const fitExp = Math.floor(Date.now() / 1000) + 600;
+const fitListing = { generation: mintGeneration(fitExp), acceptedToken: mintAcceptedToken() };
+const fitPrincipal = { owner: OWNER, actor: ACTOR, connId: callout.connId, lifecycleUid: MAXUID };
+const staticSwap = mintPermissionsFor("agent", MAXSPACE, fitPrincipal, { listing: fitListing, seeActivation: "activated" });
+const staticSwapBytes = await jwtBytes(staticSwap);
+check("the swapped standing baseline fits the CONNECT JWT bound at maximum identity lengths",
+  staticSwapBytes < MAX_MINTED_JWT_BYTES, { staticSwapBytes, bound: MAX_MINTED_JWT_BYTES });
+const userSwap = mintPermissionsFor("agent", MAXSPACE, { ...fitPrincipal, readerId: callout.readerId }, {
+  endpointCapabilities: caps, ledgerKind: "interactive", listing: fitListing, seeActivation: "activated",
+});
+const swappedInner = await encodeUser(ACTOR, holder, account, userSwap as never, { exp: fitExp });
+const swappedSealedBytes = Buffer.byteLength(await encodeAuthorizationResponse(fromPublic(holder.getPublicKey()), fromPublic(server.getPublicKey()), account,
+  { jwt: swappedInner, issuer_account: account.getPublicKey() }, { algorithm: Algorithms.v2 }), "utf8") + 44;
+check("the swapped maximum-capability interactive fixture fits the sealed response bound",
+  swappedSealedBytes > sealedBytes && swappedSealedBytes < MANAGER_START_PAYLOAD_FLOOR,
+  { incumbent: sealedBytes, swapped: swappedSealedBytes, floor: MANAGER_START_PAYLOAD_FLOOR });
 
 // ── the entry point: the package root serves the `agent` endpoint only ──
 check("the package root does not export the general principal serve: CotalEndpoint.servePrincipal serves agent with AGENT_CLUSTER",
