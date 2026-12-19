@@ -55,6 +55,14 @@ export function refusedBeforeHooks(e: unknown): boolean {
   return e.status === 400 && e.tag === "InvalidRequestError" && (e.kind === "Payload" || e.field === "sessionID");
 }
 
+/** The prompt hook's first step for a message: throw while the seat is stopping or asleep, before any
+ *  pass-through, so OpenCode stores nothing; else whether the message is a session steer in flight,
+ *  which goes in unchanged. */
+export function promptHookPassThrough(passThrough: ReadonlySet<string>, messageID: string, asleep: boolean): boolean {
+  if (asleep) throw new Error("opencode is asleep");
+  return passThrough.has(messageID);
+}
+
 export interface SessionSteer2Deps {
   api: OpenCodeApi;
   version: string | undefined;

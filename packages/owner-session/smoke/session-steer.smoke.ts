@@ -2,7 +2,8 @@
  * `session-steer` on `openSession` (SPEC 13.22, agent cluster revision 17), over a fake transport.
  * Each cell carries its control: the flag and its timing words, a send pinned to the process presence
  * shows with a 15 s request time, a repeat carried to the first process after presence moved, the
- * reader labels for each answer, and no repeat after a not-executed refusal or past 15 minutes.
+ * reader labels for each answer, and no repeat after a not-executed refusal or past 15 minutes. A
+ * repeat's own refusal keeps the first send's label, and only an unknown outcome is offered a repeat.
  *
  * Run: tsx packages/owner-session/smoke/session-steer.smoke.ts
  */
@@ -44,7 +45,9 @@ check("sessionSteer shows with its timing words", s1.sessionSteer && !s1.steer &
 const s2 = servesOf(p({ steerReach: "tool-boundary" }));
 check("control: with neither flag, no timing word shows", !s2.sessionSteer && s2.steerReach === undefined);
 const s3 = servesOf(p({ steer: true, sessionSteer: true }));
-check("a row claiming both flags is not taken as a session steer", !s3.sessionSteer && s3.steer);
+check("a row claiming both flags is trusted for neither, nor for its timing words", !s3.sessionSteer && !s3.steer && s3.steerReach === undefined);
+const s4 = servesOf(p({ steer: true, steerReach: "next-request" }));
+check("control: a row claiming steer alone is trusted for steer and its word", s4.steer && !s4.sessionSteer && s4.steerReach === "next-request");
 
 // ── a send ──
 {
@@ -97,13 +100,41 @@ check("a row claiming both flags is not taken as a session steer", !s3.sessionSt
   const keys = new SessionSteerKeys(() => t);
   const pin = { uid: UID, runtimeId: "rt1" };
   const k = keys.fresh(pin, "w");
-  keys.done(k);
+  keys.done(k, "not-known");
   t = 15 * 60_000 - 1;
   const inside = keys.again(k, "w");
-  keys.done(k);
+  keys.done(k, "not-known");
   t = 15 * 60_000;
   const past = (() => { try { keys.again(k, "w"); return "allowed"; } catch (e) { return (e as Error).message; } })();
   check("a key repeats within 15 minutes of the first request, and not after", inside.runtimeId === "rt1" && past.includes("repeat window"));
+}
+
+// ── a repeat never relabels the first send ──
+{
+  const seat = new FakeSeat({ sessionSteer: true });
+  const s = openSession(seat);
+  seat.answer = () => { throw new CallRefused("no reply", "deadline-exceeded", "unknown"); };
+  const lost = await s.sessionSteer("first words");
+  check("control: an unknown item inside its window is offered a repeat", lost.shown === "not-known" && s.sessionSteerRepeatable(lost.key));
+  seat.answer = () => { throw new CallRefused("no responder", "unavailable", "not-executed"); };
+  const repeat = await s.sessionSteer("first words", lost.key);
+  check("a lost first answer, then a no-responder repeat, keeps \"Not known if it arrived\" and says the check could not reach the agent",
+    repeat.shown === "not-known" && sessionSteerLabel(repeat).startsWith("Not known if it arrived") && sessionSteerLabel(repeat).includes("could not reach the agent") && s.sessionSteerRepeatable(lost.key), repeat);
+  seat.answer = () => { throw new CallRefused("not permitted", "permission-denied", "not-executed"); };
+  const denied = await s.sessionSteer("first words", lost.key);
+  check("a publish denial on a repeat keeps the label too", denied.shown === "not-known");
+
+  seat.answer = () => { throw new CallRefused("closed", "failed-precondition", "not-executed"); };
+  const first = await s.sessionSteer("other words");
+  check("a first send refused not-executed shows \"Not sent\"", first.shown === "not-sent" && sessionSteerLabel(first).startsWith("Not sent"));
+
+  seat.answer = () => ({ id: "d".repeat(26), state: "queued" });
+  const settled = await s.sessionSteer("third words");
+  const offered = s.sessionSteerRepeatable(settled.key);
+  const before = seat.calls.length;
+  const tried = await s.sessionSteer("third words", settled.key).then(() => "sent", (e: Error) => e.message);
+  check("a settled item offers no repeat, and a repeat of it is refused before anything is sent",
+    !offered && tried.includes("already has its answer") && seat.calls.length === before, tried);
 }
 
 finish();

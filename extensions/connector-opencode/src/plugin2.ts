@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { opencodeSessionSteer } from "./session-steer2.js";
+import { opencodeSessionSteer, promptHookPassThrough } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -719,9 +719,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     await target.session.hook("prompt", async (e) => {
       if (persona && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
       if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
-      if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
       // A session steer goes in as the owner sent it, so `changed` reports only what other hooks did.
-      if (sessionSteerPassThrough.has(e.messageID)) return;
+      if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
       activeNativeHooks++;
       try {
         await turnEnd;
