@@ -1955,7 +1955,19 @@ Content type: `application/json`.
 
 #### HTTP 400
 
-Method, Origin, media type and shape refusals, raised before any row is read.
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 401
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
 
 Content type: `application/json`.
 
@@ -1967,7 +1979,7 @@ Content type: `application/json`.
 
 #### HTTP 403
 
-The fixed refusal. It does not say which of its four cases applied.
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
 
 Content type: `application/json`.
 
@@ -1977,9 +1989,77 @@ Content type: `application/json`.
 }
 ```
 
+#### HTTP 405
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 413
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 415
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 429
+
+JSON error from a named request refusal. Route guards run before proof evaluation; parser failures are 400 and byte overflow is 413.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 500
+
+Server failure. An unexpected failure reaching the listener boundary returns only \{"error":"internal server error"}; details are logged server-side. A route's named server failure may include its error code and outcome.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+Example:
+
+```json
+{
+  "error": "internal server error"
+}
+```
+
 #### HTTP 503
 
-Public admission cap (64 in flight), 10 second request deadline, or a store or broker failure partway through, whose effect is unknown.
+Public admission cap (64 in flight), 10 second request deadline, or a route-specific unavailable read/effect. A service authority 503 may follow a binding; retain the request identity.
 
 Content type: `application/json`.
 
@@ -4018,6 +4098,71 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
   },
   "required": [
     "outcome"
+  ]
+}
+```
+
+### SessionClose
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "instanceId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The serving instance whose subtree holds the row. Required: the route reads at most the one key this names and never falls back to the bare key."
+    },
+    "closer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The presenter. It carries its kind and nothing else: a holder's identity comes from the verified bearer, and the operator kind carries no identity at all.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "holder",
+            "operator"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    }
+  },
+  "required": [
+    "sessionId",
+    "instanceId",
+    "closer"
+  ]
+}
+```
+
+### SessionClosed
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "transitioned": {
+      "type": "boolean",
+      "description": "Whether this call moved the row terminal. False when it already was, which is a success."
+    },
+    "fullyRevoked": {
+      "type": "boolean",
+      "description": "Whether containment completed. False leaves the serving half to the expiry sweep's retry, so a close never claims a revoke it did not make."
+    }
+  },
+  "required": [
+    "transitioned",
+    "fullyRevoked"
   ]
 }
 ```

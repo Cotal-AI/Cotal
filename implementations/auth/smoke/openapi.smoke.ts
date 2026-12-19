@@ -12,9 +12,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { validator } from '@exodus/schemasafe';
 import { SMOKE_BROKER_TOKEN, emitSentinel, freePort, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from '@cotal-ai/smoke-kit';
-import { createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, serverConfig, setupSpaceStreams, singleDocumentClosure, VOID_SCHEMA_DIGEST } from '@cotal-ai/core';
+import { connect } from '@nats-io/transport-node';
+import { Kvm } from '@nats-io/kv';
+import { createSpaceAuth, isReachable, MANAGER_ENDPOINT, mintCreds, mintLifecycleUid, mintSessionId, newIdentity, serverConfig, sessionsBucket, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, VOID_SCHEMA_DIGEST } from '@cotal-ai/core';
 import { authDir, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from '@cotal-ai/workspace';
-import { cotalAuthProvider, deriveOwnerForIdpSubject, fetchIdpJwt, grantActor, loadAuthServiceInfo, loadOwnerSecret } from '@cotal-ai/auth';
+import { cotalAuthProvider, deriveOwnerForIdpSubject, fetchIdpJwt, grantActor, kvSessionLedger, loadAuthServiceInfo, loadOwnerSecret } from '@cotal-ai/auth';
 import { betterAuth } from 'better-auth';
 import { memoryAdapter } from 'better-auth/adapters/memory';
 import { jwt } from 'better-auth/plugins/jwt';
@@ -319,9 +321,48 @@ try {
   }
   assert(nativeThrottles > 0, 'Native dispatch failures after a valid proof must consume the public refusal budget');
   await request(base, '/exchange', 'POST', 200, { idpToken, actor: 'cli' });
-  assert.equal(coverage.size, 13, 'Every documented operation must receive an actual HTTP request');
-  assert.equal(success.size, 13, 'Every documented operation must produce a schema-valid HTTP 200 response');
-  console.log(`auth openapi smoke: ${checks} schema checks; ${coverage.size}/13 operations exercised; ${success.size}/13 success shapes exercised`);
+
+  // The SPEC 13.6 close. Its holder kind needs a redeemed session, which this fixture has no
+  // manager to produce, so the row is PLANTED and the OPERATOR kind is driven over the loopback
+  // face. The public face's share of the contract is still measured here: the holder kind reaches
+  // it and is refused without a bearer, and the operator kind is refused on it outright.
+  // The daemon was restarted above, so its port and capability both moved: re-read them rather
+  // than reusing the ones captured before the restart.
+  const liveInfo = loadAuthServiceInfo(dir);
+  assert(liveInfo);
+  const closeNc = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), 'openapi-close-fixture'), tls: false }), reconnect: false });
+  try {
+    const sessionId = mintSessionId(), instanceId = mintLifecycleUid();
+    const ledger = kvSessionLedger(await new Kvm(closeNc).open(sessionsBucket(space)), instanceId);
+    assert.equal(await ledger.createIssuing({
+      sessionId, endpoint: MANAGER_ENDPOINT, serving: { instanceId, epoch: 1 },
+      holder: { principal: `${owner}.cli`, lifecycleUid: mintLifecycleUid() }, grantSig: 'openapi-close-fixture',
+      credCaller: `${sessionId}.c`, credServing: `${sessionId}.s`,
+      revoked: { caller: false, serving: false }, state: 'issuing', exp: Date.now() + 600_000,
+    }), 'created');
+    assert.equal(await ledger.finalizeActive(sessionId), true);
+    const body = { sessionId, instanceId, closer: { kind: 'operator' } };
+    await request(base, '/session/close', 'GET', 405);
+    await request(base, '/session/close', 'POST', 403, '{}', { origin: 'https://other.invalid' }, true);
+    await request(base, '/session/close', 'POST', 415, '{}', { 'content-type': 'text/plain' }, true);
+    // On the public face the operator kind is the fixed refusal, and it is reached with no row read.
+    await request(base, '/session/close', 'POST', 403, body);
+    const closed = await request(liveInfo.url, '/session/close', 'POST', 200, body, { authorization: `Bearer ${liveInfo.cap}` });
+    assert.equal(closed.transitioned, true);
+    // Idempotent for the same verified presenter, and the row stays terminal.
+    const again = await request(liveInfo.url, '/session/close', 'POST', 200, body, { authorization: `Bearer ${liveInfo.cap}` });
+    assert.equal(again.transitioned, false);
+    // The capability is the whole authentication on that face, and it is checked before the body.
+    const uncapped = await fetch(liveInfo.url + '/session/close', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(uncapped.status, 401, 'The loopback close must refuse a request with no capability');
+    conforms(schemaFor('/session/close', 'post', 401), await uncapped.json());
+  } finally {
+    await closeNc.close();
+  }
+
+  assert.equal(coverage.size, 14, 'Every documented operation must receive an actual HTTP request');
+  assert.equal(success.size, 14, 'Every documented operation must produce a schema-valid HTTP 200 response');
+  console.log(`auth openapi smoke: ${checks} schema checks; ${coverage.size}/14 operations exercised; ${success.size}/14 success shapes exercised`);
   console.log('Not exercised: complete chat retirement; service authority approved registration/activation/renewal/ready and their native effect states; manager phases after prepare; admission saturation; deadline cutoff. Dedicated native suites own those paths.');
 } finally {
   if (daemon) await killAndAwaitExit(daemon, 'SIGTERM');

@@ -47,7 +47,9 @@ const methods = node => {
 };
 const auth = trees.get('implementations/auth/src/service.ts');
 const functions = new Map();
-for (const file of ['implementations/auth/src/service.ts', 'implementations/auth/src/service-routes.ts', 'implementations/auth/src/service-manager-routes.ts', 'implementations/auth/src/service-exchange-routes.ts']) {
+// Every file that declares an Auth route handler. A handler in a file missing from this list is
+// read as accepting GET, because the methods it refuses cannot be found.
+for (const file of ['implementations/auth/src/service.ts', 'implementations/auth/src/service-routes.ts', 'implementations/auth/src/service-manager-routes.ts', 'implementations/auth/src/service-exchange-routes.ts', 'implementations/auth/src/session-close-routes.ts']) {
   visit(trees.get(file), node => { if (ts.isFunctionDeclaration(node) && node.name) functions.set(node.name.text, node); });
 }
 const tables = {};

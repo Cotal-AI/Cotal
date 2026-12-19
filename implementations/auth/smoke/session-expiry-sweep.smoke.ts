@@ -233,13 +233,16 @@ try {
     await finalizeAgentMint(registry, callerStaged);
     const callerRef = { id: `control-${controlIid}.c`, key: credRowKey(uid, `control-${controlIid}.c`) };
     const callerOutcome = await attempt(callerRef);
-    // An ABSENT key on the same profile: its precondition is raised before any publish, so a
-    // refusal is told apart from an absence rather than both reading as "did not work".
+    // An ABSENT key on the same profile. Measured 2026-12-19, correcting what this cell first
+    // asserted: the revoker returns before any publish when the key holds no entry, by design, so
+    // an absent key answers SUCCESS on a profile that could not have written it. That is what
+    // tells a refusal apart from an absence here — the refusal is a publish violation and the
+    // absence never reaches a publish — not two different error messages.
     const absentRef = { id: controlCred, key: epcredRowKey(MANAGER_ENDPOINT, mintLifecycleUid(), controlCred) };
     const absentOutcome = await attempt(absentRef);
-    check("the mint writer's own profile CANNOT revoke a serving half, while it can revoke a caller half on the same connection, and an absent key refuses for a different reason",
-      refused !== "accepted" && /permission/i.test(refused) && callerOutcome === "accepted" &&
-      absentOutcome !== "accepted" && !/permission/i.test(absentOutcome) &&
+    check("the mint writer's own profile CANNOT revoke a serving half that exists, while it revokes a caller half on the same connection and no-ops on an absent key",
+      refused !== "accepted" && /permission/i.test(refused) && /Publish/.test(refused) && callerOutcome === "accepted" &&
+      absentOutcome === "accepted" &&
       (await rowState(controlRef.key)) === "active",
       { refused, callerOutcome, absentOutcome });
   } finally {

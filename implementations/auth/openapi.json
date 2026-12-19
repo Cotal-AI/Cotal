@@ -753,6 +753,7 @@
           "413": { "$ref": "#/components/responses/RequestError" },
           "415": { "$ref": "#/components/responses/RequestError" },
           "429": { "$ref": "#/components/responses/RequestError" },
+          "500": { "$ref": "#/components/responses/InternalServerError" },
           "503": { "$ref": "#/components/responses/Unavailable" }
         },
         "requestBody": {
