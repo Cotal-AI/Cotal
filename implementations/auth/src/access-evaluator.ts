@@ -6,8 +6,8 @@
  */
 
 import { patternsOverlap } from "@cotal-ai/core";
-import { holders } from "./access-grants.js";
-import { channelNames, forbids, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
+import { holders, sourcesAt } from "./access-grants.js";
+import { channelNames, forbids, hittingForbidRules, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
 import { rowsFor } from "./access-rows.js";
 
@@ -105,13 +105,34 @@ export type AccessInput = {
 
 export type AccessReason = "granted" | "forbidden" | "ungranted";
 
-export type AccessDecision = AccessQuery & { readonly allowed: boolean; readonly reason: AccessReason };
+/** Deciding sources are unfiltered. Callers must hide any sources the reader is not allowed to see. */
+export type AccessDecision = AccessQuery & {
+  readonly allowed: boolean;
+  readonly reason: AccessReason;
+  /** Rule IDs in sorted order, followed by any deciding base grants in stable order. */
+  readonly by: readonly (string | Pick<AccessBaseGrant, "source" | "which">)[];
+};
+
+function grantedBy(records: Records, { subject, action, object }: AccessQuery): AccessDecision["by"] {
+  const { grants, rules } = sourcesAt(records, action, subject, object);
+  const base = grants.map(({ source, which }) => ({ source, which }));
+  // The parsed selectors have a canonical field order, so this also orders grants without IDs.
+  base.sort((a, b) => {
+    const left = JSON.stringify(a);
+    const right = JSON.stringify(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  return [...rules.map(rule => rule.id).sort(), ...base];
+}
 
 function decide(records: Records, query: AccessQuery): AccessDecision {
   const { subject, action, object } = query;
-  if (forbids(records, subject, action, object)) return { subject, action, object, allowed: false, reason: "forbidden" };
+  if (forbids(records, subject, action, object)) {
+    const by = hittingForbidRules(records, subject, action, object).map(rule => rule.id).sort();
+    return { subject, action, object, allowed: false, reason: "forbidden", by };
+  }
   const allowed = holders(records, action, object).has(principalKey(subject));
-  return { subject, action, object, allowed, reason: allowed ? "granted" : "ungranted" };
+  return { subject, action, object, allowed, reason: allowed ? "granted" : "ungranted", by: allowed ? grantedBy(records, query) : [] };
 }
 
 /** The channel rows one action compiles to for a principal, as channel names and patterns (SPEC 15.4). */
