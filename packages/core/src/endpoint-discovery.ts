@@ -69,9 +69,10 @@ async function describeListedInstance(
     throw new EpEnvelopeError("not-found", `command "${missing}" is not in ${row.endpoint}'s callable surface`, undefined, "not-executed");
   let last: EpEnvelopeError | undefined;
   let noMatch: EpEnvelopeError | undefined;
-  for (const { instanceId, protocol } of row.instances) {
+  for (const { instanceId, protocol, artifacts } of row.instances) {
+    if (artifacts !== "verified") continue;
     if (protocol.v !== 1) {
-      last ??= new EpEnvelopeError("unsupported-version", `endpoint discovery does not implement protocol version ${protocol.v}`);
+      last ??= new EpEnvelopeError("unsupported-version", `endpoint discovery does not implement protocol version ${protocol.v}`, undefined, "not-executed");
       continue;
     }
     try {
@@ -80,9 +81,9 @@ async function describeListedInstance(
       });
       const { descriptor } = description.answer;
       if (description.responder.instanceId !== instanceId || descriptor.endpoint !== row.endpoint || descriptor.owner !== row.owner)
-        throw new EpEnvelopeError("failed-precondition", "the pinned describe did not match the registry resolution");
+        throw new EpEnvelopeError("failed-precondition", "the pinned describe did not match the registry resolution", undefined, "not-executed");
       if (descriptor.protocol?.v !== protocol.v)
-        throw new EpEnvelopeError("unsupported-version", "the pinned describe protocol does not match the supported registry instance protocol");
+        throw new EpEnvelopeError("unsupported-version", "the pinned describe protocol does not match the supported registry instance protocol", undefined, "not-executed");
       const declarations = commands.length === 0 ? undefined : callableDeclarations(commands, description);
       const projected = declarations === undefined ? projectedCalls(row, caller, instanceId, opts.invocation) : undefined;
       const names = declarations?.map(command => command.name)
@@ -133,7 +134,7 @@ export async function discoverEndpoint(
         throw new RegistryDiscoveryError(code as EpErrorCode, message, details, outcome);
       }
       if (result.resolution === undefined)
-        throw new EpEnvelopeError("internal", "a successful registry resolve did not return a row");
+        throw new EpEnvelopeError("internal", "a successful registry resolve did not return a row", undefined, "not-executed");
       return await describeListedInstance(nc, space, caller, result.resolution.rows[0], opts, remaining);
     } catch (e) {
       // Only a broker control frame counts as a closed registry; a host's own unavailable reply

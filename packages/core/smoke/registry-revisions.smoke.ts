@@ -198,8 +198,27 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   await t.test("an unsupported instance protocol cannot produce a handle", async () => {
     answer = resolveData({ ...hiddenRow, instances: instances.map(value => ({ ...value, protocol: { v: 2 } })) });
     const before = attempts.pinned.length;
-    await assert.rejects(() => resolve(), { code: "unsupported-version" });
+    await assert.rejects(() => resolve(), { code: "unsupported-version", outcome: "not-executed" });
     assert.equal(attempts.pinned.length, before);
+  });
+  await t.test("hidden and visible rows skip responsive instances with unverified artifacts", async () => {
+    const unverified = { instanceId: mintLifecycleUid(), epoch: 33 };
+    let unverifiedDescribes = 0;
+    const sub = serve(epIssuedInstanceServeFilter(space, endpoint, unverified.instanceId), unverified, () => {
+      unverifiedDescribes++;
+      return describe(endpoint, serviceClusters);
+    });
+    await nc.flush();
+    try {
+      for (const artifacts of ["missing", "invalid"] as const) {
+        const row = { instanceId: unverified.instanceId, state: null, artifacts, protocol: { v: 1 as const } };
+        answer = resolveData({ ...hiddenRow, instances: [row, instances[1]!] });
+        assert.equal((await resolve()).pinnedInstanceId, responder.instanceId);
+        answer = resolveData({ ...visibleRow, instances: [{ ...row, clusterDigests: serviceClusters.map(cluster => cluster.digest) }, visibleRow.instances[1]!] });
+        assert.equal((await resolve()).pinnedInstanceId, responder.instanceId);
+      }
+      assert.equal(unverifiedDescribes, 0);
+    } finally { sub.unsubscribe(); }
   });
   await t.test("agent describe and invoke use the listing generation and keep the service rail", async () => {
     answer = resolveData(hiddenRow);
@@ -249,6 +268,19 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     assert.equal(attempts.registryDescribe, before);
   });
   assert.equal(attempts.classDescribe, 0);
+});
+
+test("registry deadline expires after describe without entering the invoke transport", async () => {
+  const contract = registry.REGISTRY_CONTRACTS_V2.resolve!;
+  const caller = { owner: DEV_OWNER, actor: "caller", uid: mintLifecycleUid(), generation: mintGeneration(Math.floor(Date.now() / 1000) + 60) };
+  const service = { endpoint: "registry", owner: DEV_OWNER, caller, responder: { instanceId: mintLifecycleUid(), epoch: 1 }, commands: new Map([["resolve", {
+    command: "resolve", contract, class: "ephemeral", targeted: false, capability: "registry.resolve", modes: [],
+  }]]) };
+  const transport = new Proxy({}, { get: () => assert.fail("expired registry budget touched the transport") });
+  await assert.rejects(() => client.resolveRegistryEndpoint("test", async () => {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    return service;
+  }, { nc: transport as NatsConnection, caller }, { endpoint }, { deadlineMs: 20 }), { code: "deadline-exceeded", outcome: "not-executed" });
 });
 
 test("resolve accepts only the closed visibility and reserved row shapes", () => {

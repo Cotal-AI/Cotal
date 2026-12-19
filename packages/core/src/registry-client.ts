@@ -34,15 +34,22 @@ async function askRegistry<T extends EpAttributedReply | undefined>(
   invoke: (service: ResolvedService, deadlineMs: number) => Promise<T>,
   opts: RegistryCallOptions,
 ): Promise<T> {
-  const deadline = Date.now() + (opts.deadlineMs ?? 10_000);
+  const deadline = performance.now() + (opts.deadlineMs ?? 10_000);
+  const remaining = () => Math.floor(deadline - performance.now());
   let last: T | undefined;
-  for (let attempt = 0; attempt <= BIND_SPLIT_REISSUES && Date.now() < deadline; attempt++) {
-    const service = await describe(deadline - Date.now(), opts.signal);
-    const reply = await invoke(service, deadline - Date.now());
+  for (let attempt = 0; attempt <= BIND_SPLIT_REISSUES; attempt++) {
+    opts.signal?.throwIfAborted();
+    const describeBudget = remaining();
+    if (describeBudget <= 0) break;
+    const service = await describe(describeBudget, opts.signal);
+    opts.signal?.throwIfAborted();
+    const invokeBudget = remaining();
+    if (invokeBudget <= 0) break;
+    const reply = await invoke(service, invokeBudget);
     if (reply === undefined || reply.reply.ok !== false || !replyRefusedBeforeEffect(reply.reply.error)) return reply;
     last = reply;
   }
-  if (last === undefined) throw new EpEnvelopeError("deadline-exceeded", "the registry was not reached before the deadline");
+  if (last === undefined) throw new EpEnvelopeError("deadline-exceeded", "the registry was not reached before the deadline", undefined, "not-executed");
   return last;
 }
 
