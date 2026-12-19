@@ -14,6 +14,6 @@ listing=$(gpg --batch --with-colons --show-keys "$key" 2> /dev/null) || { echo '
 [[ $(awk -F: '$1 == "pub"' <<< "$listing" | wc -l) == 1 ]] || { echo 'The package key file must hold exactly one public key.' >&2; exit 1; }
 ! awk -F: '$1 == "sec" || $1 == "ssb" { found = 1 } END { exit !found }' <<< "$listing" \
   || { echo 'The package key file holds secret key material.' >&2; exit 1; }
-awk -F: -v want="$fingerprint" '$1 == "sub" { s = 1; next } s && $1 == "fpr" { if ($10 == want) found = 1; s = 0 } END { exit !found }' <<< "$listing" \
+awk -F: -v want="$fingerprint" '$1 == "sub" { s = 1; cap = $12; next } s && $1 == "fpr" { if ($10 == want && cap ~ /s/) found = 1; s = 0 } END { exit !found }' <<< "$listing" \
   || { echo 'The package key does not hold the named signing subkey.' >&2; exit 1; }
 echo 'The package key is one public key holding the signing subkey.'
