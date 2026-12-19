@@ -16,6 +16,11 @@
  *   V3 B is refused with that grant altered to name B.
  *   V4 B is refused with a grant naming B that a key outside the status signed, the row's stored
  *      signature rewritten to match.
+ *   N1 a row stored under the instance-scoped key is read, and owner A redeems its session.
+ *   N2 with a row under the instance-scoped key, a row planted under the bare key for the same
+ *      session is not read: B is refused, although the same plant alone admits B.
+ *   N3 a tombstoned instance-scoped key counts as present: the bare-key plant is still not read.
+ *   N4 a row under an instance-scoped key that names another serving instance is refused.
  *
  * The row is written and rewritten through openAuthorityClient with a ">" publish grant: the cells
  * hold against a writer that can change every field of the row.
@@ -77,7 +82,7 @@ const { bearer: baBearer } = await import("better-auth/plugins/bearer");
 const { toNodeHandler } = await import("better-auth/node");
 
 const { createSpaceAuth, epAuthBucket, isReachable, mintCreds, newIdentity, recordSpecKey, recordStatusKey, recordsBucket, RECORD_KINDS,
-  serverConfig, setupSpaceStreams, standaloneConnectOpts, mintLifecycleUid, mintSessionId, sessionLedgerKey, sessionsBucket,
+  serverConfig, setupSpaceStreams, standaloneConnectOpts, mintLifecycleUid, mintSessionId, sessionLedgerKey, sessionLedgerKeyAt, sessionsBucket,
   generationAnchor, mintSessionGrant, newArtifactSigner } =
   await import("@cotal-ai/core");
 type SessionLedgerRow = import("@cotal-ai/core").SessionLedgerRow;
@@ -289,6 +294,52 @@ try {
   const withForged = await redeem(B, forged);
   check("V4 B is refused with a grant naming B that a key outside the status signed, the row's signature rewritten to match",
     refused(withForged, /signature/i), seen(withForged));
+
+  console.log("D) the instance-scoped key: it is read first, and a row under the bare key is not read beside it");
+  /** A session of this Manager, its grant signed by the Manager's own key, and the row for it. */
+  const session = (who: { owner: string; lifecycleUid: string }, serving = localManagerInstanceId) => {
+    const id = mintSessionId();
+    const grant = mintSessionGrant({
+      space: SPACE, endpoint: "manager", sessionId: id, holder: { id: `${who.owner}.cli`, lifecycleUid: who.lifecycleUid, processEpoch: 0 },
+      serving: { instanceId: localManagerInstanceId, epoch: LOCAL_EPOCH }, ttlMs: 300_000, issuerKeyId: KEY_ID,
+    }, managerKey);
+    const stored: SessionLedgerRow = {
+      sessionId: id, endpoint: "manager", serving: { instanceId: serving, epoch: LOCAL_EPOCH },
+      holder: { principal: `${who.owner}.cli`, lifecycleUid: who.lifecycleUid },
+      grantSig: grant.sig, credCaller: `synthetic-caller-${id}`, credServing: `synthetic-serving-${id}`,
+      revoked: { caller: false, serving: false }, state: "active", exp: grant.exp,
+    };
+    return { id, grant, row: stored };
+  };
+
+  const scoped = session(A);
+  await ledger.create(sessionLedgerKeyAt(localManagerInstanceId, scoped.id), JSON.stringify(scoped.row));
+  const onScoped = await redeem(A, scoped.grant);
+  check("N1 a row stored under the instance-scoped key is read, and owner A redeems its session", redeemed(onScoped), seen(onScoped));
+
+  // The plant: a row this Manager could have written for the same session, naming B, with B's own
+  // signed grant. It is redeemable on its own, so ignoring it is a decision and not an accident.
+  const planted = session(B);
+  const plantKey = sessionLedgerKey(planted.id);
+  await ledger.create(plantKey, JSON.stringify(planted.row));
+  const plantAlone = await redeem(B, planted.grant);
+  check("N2 positive control: with no instance-scoped row, the bare-key plant admits owner B", redeemed(plantAlone), seen(plantAlone));
+  const heldByA = { ...planted.row, holder: { principal: `${A.owner}.cli`, lifecycleUid: A.lifecycleUid } };
+  await ledger.create(sessionLedgerKeyAt(localManagerInstanceId, planted.id), JSON.stringify(heldByA));
+  const beside = await redeem(B, planted.grant);
+  check("N2 with an instance-scoped row for that session, the bare-key plant is not read: B is refused",
+    refused(beside, /was issued to|names another holder/), seen(beside));
+
+  await ledger.delete(sessionLedgerKeyAt(localManagerInstanceId, planted.id));
+  const afterTombstone = await redeem(B, planted.grant);
+  check("N3 a tombstoned instance-scoped key counts as present: the bare-key plant is still not read",
+    refused(afterTombstone, /deleted|no session row/), seen(afterTombstone));
+
+  const elsewhere = session(A, mintLifecycleUid());
+  await ledger.create(sessionLedgerKeyAt(localManagerInstanceId, elsewhere.id), JSON.stringify(elsewhere.row));
+  const mismatched = await redeem(A, elsewhere.grant);
+  check("N4 a row under an instance-scoped key that names another serving instance is refused",
+    refused(mismatched, /another serving instance|names another session/), seen(mismatched));
 } finally {
   await rowWriter?.close();
   authChild?.kill("SIGKILL");
@@ -298,7 +349,7 @@ try {
   for (const d of [home, root, jsDir, ...loginDirs]) if (d) rmSync(d, { recursive: true, force: true });
 }
 
-const EXPECTED = 9;
+const EXPECTED = 14;
 console.log(`\nsession-ledger-local smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED) {
   console.log(`  ✗ FAIL: expected ${EXPECTED} cells, ran ${pass + fail} - a cell was added or silently skipped`);

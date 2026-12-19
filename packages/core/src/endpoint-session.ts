@@ -355,9 +355,17 @@ export interface SessionLedgerRow {
   exp: number;
 }
 
-/** The auth-store key (`session.<sessionId>`, §13.12). */
+/** The sessions-store key a session row was written under before the serving instance scoped it
+ *  (`session.<sessionId>`, §13.12). Every manager's session-ledger credential can write it. */
 export function sessionLedgerKey(sessionId: string): string {
   return `session.${assertSessionId(sessionId)}`;
+}
+
+/** The instance-scoped sessions-store key (`session.<instanceId>.<sessionId>`, §13.6): the serving
+ *  instance owns the subtree under its own id, so a credential narrowed to it writes no other
+ *  manager's sessions. Both tokens are dot-free, so the three segments never run together. */
+export function sessionLedgerKeyAt(instanceId: string, sessionId: string): string {
+  return `session.${assertLifecycleToken(instanceId, "serving.instanceId")}.${assertSessionId(sessionId)}`;
 }
 
 /** The monotonic state grammar: `issuing → active`, `issuing → terminal` (the sweep collecting
