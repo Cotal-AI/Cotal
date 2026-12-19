@@ -223,17 +223,20 @@ try {
     await stageServing(controlIid, controlCred);
     const controlRef = { id: controlCred, key: epcredRowKey(MANAGER_ENDPOINT, controlIid, controlCred) };
     const onMintWriter = sessionCredentialRevoker(await openSessionAuthStore(mintWriter.nc, space), registry);
-    const refused = await onMintWriter(controlRef).then(() => "accepted", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    const attempt = async (ref: SessionCredentialRef): Promise<string> => {
+      try { await onMintWriter(ref); return "accepted"; } catch (e) { return e instanceof Error ? e.message : String(e); }
+    };
+    const refused = await attempt(controlRef);
     // The CALLER family on the same profile and the same connection: it succeeds, so a refusal is
     // the grant refusing this key and not a dead connection or a broken revoker.
     const callerStaged = await stageAgentMint(registry, { lifecycleUid: uid, credentialId: `control-${controlIid}.c`, holderPrincipal: "local.worker", sourceChain: ["root"], exp: Date.now() + 600_000 });
     await finalizeAgentMint(registry, callerStaged);
     const callerRef = { id: `control-${controlIid}.c`, key: credRowKey(uid, `control-${controlIid}.c`) };
-    const callerOutcome = await onMintWriter(callerRef).then(() => "accepted", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    const callerOutcome = await attempt(callerRef);
     // An ABSENT key on the same profile: its precondition is raised before any publish, so a
     // refusal is told apart from an absence rather than both reading as "did not work".
     const absentRef = { id: controlCred, key: epcredRowKey(MANAGER_ENDPOINT, mintLifecycleUid(), controlCred) };
-    const absentOutcome = await onMintWriter(absentRef).then(() => "accepted", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    const absentOutcome = await attempt(absentRef);
     check("the mint writer's own profile CANNOT revoke a serving half, while it can revoke a caller half on the same connection, and an absent key refuses for a different reason",
       refused !== "accepted" && /permission/i.test(refused) && callerOutcome === "accepted" &&
       absentOutcome !== "accepted" && !/permission/i.test(absentOutcome) &&
