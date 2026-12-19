@@ -56,7 +56,6 @@ import {
   assertSessionStateTransition,
   SESSION_TERMINAL_STATES,
   type SessionLedger,
-  type SessionLedgerRow,
   type SessionRedemptionHooks,
   type SessionTerminalState,
   type EpIssuanceGate,
