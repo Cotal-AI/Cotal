@@ -45,9 +45,10 @@ export class StreamedParts {
   /**
    * Close a part at its saved record. A part that never streamed answers `mapAsNew` with nothing to
    * publish, and the mapper maps it as it always did. A saved text that begins with what streamed
-   * sends the rest and END. Any other saved text, as a provider retry leaves, ends the streamed part
-   * and answers `mapAsNew`: the saved text is published as a message of its own, so a reader sees
-   * the abandoned partial once and then the text of record.
+   * sends the rest and END. Any other saved text ends the streamed part and answers `mapAsNew`: the
+   * saved text is published as a message of its own, so a reader sees the abandoned partial once and
+   * then the text of record. A connector keeps that case rare by giving each attempt a part of its
+   * own, so the saved text continues the attempt it belongs to.
    */
   saved(key: string, text: string, timestamp: number): { events: AguiEvent[]; mapAsNew: boolean } {
     const s = this.open.get(key);
