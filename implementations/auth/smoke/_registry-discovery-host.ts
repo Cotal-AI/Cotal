@@ -98,8 +98,10 @@ async function checkOwnerStopOnBroker(caller: CotalEndpoint, askClosed: () => Pr
     try {
       assert.equal(starts, 1);
       const listing = await caller.listEndpoints({});
-      assert.equal(listing.unbound, false, "the fixture caller must have a bound listing before Stop");
-      assert.equal(listing.page?.source, "recorded-ceiling");
+      assert.ok(!listing.unbound, "the fixture caller must have a bound listing before Stop");
+      assert.equal(listing.reply.reply.ok, true, "the bound listing must succeed before Stop");
+      assert.ok(listing.page, "the successful listing must include a page before Stop");
+      assert.equal(listing.page.source, "recorded-ceiling");
       const before = await caller.describeService("auth", { refresh: true });
       const control = fixture.open(async position => {
         const closed = await host.refreshDiscovery();
