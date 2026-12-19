@@ -16,8 +16,9 @@ activate `see`, alter credentials, or change which endpoints are listed.
 
 Core clients can list endpoints from either registry revision 1 or revision 2. Hosts continue
 to serve revision 1, so existing clients still work and credentials need no reissue. The internal
-`resolve` engine does not open a new registry subscription. Update callers before any future cutover
-to revision 2. Earlier clients refuse its listing contract with `contract-mismatch`.
+`resolve` engine now checks instance status, reserved-name coverage and reply size. It does not open
+a new registry subscription. Update callers before any future cutover to revision 2. Earlier
+clients refuse its listing contract with `contract-mismatch`.
 
 Agent clients can use registry `resolve` when the broker refuses a class `describe` and the
 client can verify the listing generation's resolve permission from its own credential.
