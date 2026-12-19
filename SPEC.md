@@ -9020,7 +9020,8 @@ consumes the value and never passes it to the harness as an argument.
   marked as also in the transcript. A reader that keeps rows no longer kept bounds them (the
   reference keeps the last 128).
 - A reader offers a session steer only while the pinned process's presence shows `sessionSteer`,
-  and still takes the endpoint's answer. It says the harness decides which turn takes the words. It
+  and still takes the endpoint's answer. It says the harness decides which turn takes the words, and
+  on Jcode that words still waiting when a turn ends wait for the next turn and do not start one. It
   shows "Sent" for `queued`, `inserted` and `turn-started`, "Handed to the agent, not confirmed yet"
   for `handed-over`, and "Not known if it arrived" for any `unknown` outcome, `deadline-exceeded`
   included. It shows "Not sent" only when a first request is refused `not-executed`. A reader gives
