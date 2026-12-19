@@ -28,6 +28,7 @@ async function main() {
   const { remoteManagerClient } = await import("../../manager/dist/index.js");
   await import("../../runtime/dist/index.js");
   const { emitSentinel } = await import("@cotal-ai/smoke-kit");
+  const { meshSessionTransport } = await import("../../../packages/workspace/src/attach/attach-client.js");
   const { Kvm } = await import("@nats-io/kv");
   const { openAuthorityClient } = await import("../../auth/dist/authority-client.js");
   let passed = 0, failed = 0;
@@ -54,6 +55,8 @@ async function main() {
   let caller: Awaited<ReturnType<typeof connect>> | undefined;
   let ledgerConn: Awaited<ReturnType<typeof connect>> | undefined;
   let otherParticipant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
+  let liveNc: Awaited<ReturnType<typeof connect>> | undefined;
+  let liveTransport: ReturnType<typeof meshSessionTransport> | undefined;
   let rowWriter: Awaited<ReturnType<typeof openAuthorityClient>> | undefined;
   try {
     const cliHome = join(fx.dir, "cli-home");
@@ -157,6 +160,19 @@ async function main() {
     const rewritten = await redeem(foreign.grant);
     measurement("C3 a holder rewrite onto a row served by another owner's hosted Manager is refused at redemption", rewritten.status !== 200 && rewritten.body.token === undefined);
 
+    // C5: a rewritten holder on a live row evicts the connection; the receipt is not dropped over a live socket
+    const liveGrant = await attachGrant();
+    const liveExchange = await redeem(liveGrant);
+    check("C5 positive control: the legitimate holder redeems the live session", liveExchange.status === 200);
+    liveNc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ bearer: liveExchange.body.token, sentinelCreds: a.sentinelCreds, tls: false }), reconnect: false });
+    let liveReady = false;
+    liveTransport = meshSessionTransport(liveNc, liveGrant); liveTransport.onReady(() => { liveReady = true; });
+    check("C5 positive control: the session connection completes the terminal handshake", await until(() => liveReady));
+    const liveEntry = (await readRow(writerKv, liveGrant.sessionId))!;
+    await writerKv.update(core.sessionLedgerKey(liveGrant.sessionId), JSON.stringify({ ...liveEntry.row, holder: { principal: `${otherOwner}.cli`, lifecycleUid: otherUid } }), liveEntry.entry.revision);
+    const evictedAfterRewrite = await until(() => liveNc!.isClosed());
+    measurement("C5 the session-connection sweep evicts the connection once the live row's holder is rewritten", evictedAfterRewrite);
+
     // C1 (a host-local Manager row rewritten to name another owner) is not expressible here: the hosted
     // composition passes no local Manager (service-host.ts startAuthService), so no host-local gate can be a
     // candidate. It needs the CLI composition and lives in its own suite.
@@ -165,6 +181,8 @@ async function main() {
     if (failed) process.exitCode = 1;
   } finally {
     const teardown = async (name: string, step: () => unknown) => { try { await step(); } catch (e) { process.exitCode = 1; console.error(`teardown ${name} failed: ${e instanceof Error ? e.message : String(e)}`); } };
+    await teardown("session transport", () => liveTransport?.close());
+    await teardown("session connection", () => liveNc?.close());
     await teardown("ledger connection", () => ledgerConn?.close());
     await teardown("row writer", () => rowWriter?.close());
     await teardown("caller connection", () => caller?.close());
