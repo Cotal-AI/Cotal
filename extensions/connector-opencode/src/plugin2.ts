@@ -252,6 +252,102 @@ function closeRunOutOfBand(events: AguiEmitterHolder<Merged<OpenCode2Record>> | 
   return events.closeRun(Date.now());
 }
 
+/**
+ * Publishes a session's activity as AG-UI events on `events.<owner>.<actor>`. It is bound to the
+ * one session this adapter creates, and reads that session from its first record: the session is
+ * new, so everything in it is this seat's to publish. Turn ends are records in the list, except
+ * an interrupted execution's, which {@link completeTurn} closes out of band. The emitter starts on
+ * the first adopt and the holder starts it again after a failure, from the same source.
+ */
+function createOpenCode2EventHolder(
+  agent: MeshAgent,
+  config: ReturnType<typeof opencode2Launch>["config"],
+  opencodeApi: OpenCodeApi,
+  sessionSource: (id: string) => OpenCode2SessionSource,
+  sessionPage: (id: string) => (next: string | undefined) => Promise<OpenCode2MessagePage>,
+  owned: OwnerMessages | undefined,
+  setEventLock: (lock: PrincipalLock) => void,
+): { holder: AguiEmitterHolder<Merged<OpenCode2Record>>; stream: OpenCode2DeltaStream; compaction: OpenCode2Compaction } {
+  let harness: OpenCode2SessionSource | undefined;
+  let merged: DeltaMergedSource<OpenCode2Record> | undefined;
+  let bound: BoundStartSource<Merged<OpenCode2Record>> | undefined;
+  let mapper: OpenCode2Mapper | undefined;
+  const repairs = { left: REPAIR_ATTEMPTS };
+  const stream = new OpenCode2DeltaStream(config.reasoningEvents === true);
+  const holder = new AguiEmitterHolder<Merged<OpenCode2Record>>(
+    async (id: string) => {
+      const session = (harness ??= sessionSource(id));
+      await agent.whenConnected(20_000);
+      const own = agent.eventPlane.principal();
+      const principal = principalKey(own.owner, own.actor).key;
+      const { walPath, subjectPath, deltaJournalPath, lock } = await ensureEventWalDir({
+        workspaceRoot: resolveEventsStateRoot(process.env),
+        space: config.space,
+        principal,
+        threadId: id,
+      });
+      setEventLock(lock);
+      const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
+      const wal = await EventWal.open(walPath, { space: config.space, threadId: id, principal, subjectMayExist: false });
+      if (!bound) {
+        stream.open(id, {
+          path: deltaJournalPath,
+          onWrite: () => holder.flush(id),
+          onError: (e) => log(`AG-UI: streamed text could not be journaled, the saved element carries it: ${e.message}`),
+        });
+        merged = new DeltaMergedSource(session, deltaJournalPath);
+        bound = new BoundStartSource(merged, merged.start(""));
+      }
+      // A re-established plane starts with the log's run open, so the mapper continues it.
+      const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
+      const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
+      mapper = createOpenCode2Mapper({
+        threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, seed,
+        lostCompactionEnd: (attemptId) => compaction.lost(attemptId), compactionCloses: () => compaction.closed,
+      });
+      return AguiEmitter.start<Merged<OpenCode2Record>>({
+        endpoint: agent.eventPlane.events(),
+        withholdPayloads: config.eventPayloadsWithheld,
+        wal,
+        subjectFrontier,
+        // A position a seat saved on a fork's notice is repaired once, at this start's first read.
+        source: afterCompaction(
+          new ForkNoticeRepair(bound, merged!, sessionPage(id), { known: brackets !== null, run: brackets?.run !== undefined }, repairs, log),
+          () => compaction.settle(),
+        ),
+        map: withUserRunOpened(mapper.mapMerged, (messageId, runId) => owned?.opened(id, messageId, runId)),
+        onUnreadable: (gap) =>
+          log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
+      });
+    },
+    {
+      onError: eventPlaneStopped({ log }),
+      // Before the first start opens the journal nothing is journaled, so the session's end is the
+      // whole position: the merged source reads a session cursor alone as that position.
+      sourceEnd: async (id) => {
+        const end = await sessionSource(id).end();
+        if (!merged) return end;
+        // The streams no saved element will close end here, before the run does.
+        stream.turnEnded(end);
+        return merged.start(end);
+      },
+      onRunClosed: (runId) => {
+        mapper?.forgetOpenRun(runId);
+        compaction.runClosed();
+      },
+      endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
+    },
+  );
+  const compaction: OpenCode2Compaction = new OpenCode2Compaction({
+    session: () => stream.session,
+    since: () => stream.since,
+    write: (record, anchor) => stream.record(record, anchor),
+    newest: async () => newestCompaction(opencodeApi, stream.session),
+    warn: log,
+  });
+  return { holder, stream, compaction };
+}
+
 /** Validate and register one session before queuing its agent start. */
 async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot): Promise<SeatHandle> {
   const { serverUrl, serverAuth } = serverAddress();
@@ -336,94 +432,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   /** This principal's event WAL lock, held from the emitter's first start until teardown. */
   let eventLock: PrincipalLock | undefined;
 
-  /**
-   * Publishes the session's activity as AG-UI events on `events.<owner>.<actor>`. It is bound to the
-   * one session this adapter creates, and reads that session from its first record: the session is
-   * new, so everything in it is this seat's to publish. Turn ends are records in the list, except
-   * an interrupted execution's, which {@link completeTurn} closes out of band. The emitter starts on
-   * the first adopt and the holder starts it again after a failure, from the same source.
-   */
-  function eventHolder(): { holder: AguiEmitterHolder<Merged<OpenCode2Record>>; stream: OpenCode2DeltaStream; compaction: OpenCode2Compaction } {
-    let harness: OpenCode2SessionSource | undefined;
-    let merged: DeltaMergedSource<OpenCode2Record> | undefined;
-    let bound: BoundStartSource<Merged<OpenCode2Record>> | undefined;
-    let mapper: OpenCode2Mapper | undefined;
-    const repairs = { left: REPAIR_ATTEMPTS };
-    const stream = new OpenCode2DeltaStream(config.reasoningEvents === true);
-    const holder = new AguiEmitterHolder<Merged<OpenCode2Record>>(
-      async (id: string) => {
-        const session = (harness ??= sessionSource(id));
-        await agent.whenConnected(20_000);
-        const own = agent.eventPlane.principal();
-        const principal = principalKey(own.owner, own.actor).key;
-        const { walPath, subjectPath, deltaJournalPath, lock } = await ensureEventWalDir({
-          workspaceRoot: resolveEventsStateRoot(process.env),
-          space: config.space,
-          principal,
-          threadId: id,
-        });
-        eventLock = lock;
-        const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
-        const wal = await EventWal.open(walPath, { space: config.space, threadId: id, principal, subjectMayExist: false });
-        if (!bound) {
-          stream.open(id, {
-            path: deltaJournalPath,
-            onWrite: () => holder.flush(id),
-            onError: (e) => log(`AG-UI: streamed text could not be journaled, the saved element carries it: ${e.message}`),
-          });
-          merged = new DeltaMergedSource(session, deltaJournalPath);
-          bound = new BoundStartSource(merged, merged.start(""));
-        }
-        // A re-established plane starts with the log's run open, so the mapper continues it.
-        const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
-        const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
-        mapper = createOpenCode2Mapper({
-          threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, seed,
-          lostCompactionEnd: (attemptId) => compaction.lost(attemptId), compactionCloses: () => compaction.closed,
-        });
-        return AguiEmitter.start<Merged<OpenCode2Record>>({
-          endpoint: agent.eventPlane.events(),
-          withholdPayloads: config.eventPayloadsWithheld,
-          wal,
-          subjectFrontier,
-          // A position a seat saved on a fork's notice is repaired once, at this start's first read.
-          source: afterCompaction(
-            new ForkNoticeRepair(bound, merged!, sessionPage(id), { known: brackets !== null, run: brackets?.run !== undefined }, repairs, log),
-            () => compaction.settle(),
-          ),
-          map: withUserRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(id, messageId, runId)),
-          onUnreadable: (gap) =>
-            log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
-        });
-      },
-      {
-        onError: eventPlaneStopped({ log }),
-        // Before the first start opens the journal nothing is journaled, so the session's end is the
-        // whole position: the merged source reads a session cursor alone as that position.
-        sourceEnd: async (id) => {
-          const end = await sessionSource(id).end();
-          if (!merged) return end;
-          // The streams no saved element will close end here, before the run does.
-          stream.turnEnded(end);
-          return merged.start(end);
-        },
-        onRunClosed: (runId) => {
-          mapper?.forgetOpenRun(runId);
-          compaction.runClosed();
-        },
-        endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
-      },
-    );
-    const compaction: OpenCode2Compaction = new OpenCode2Compaction({
-      session: () => stream.session,
-      since: () => stream.since,
-      write: (record, anchor) => stream.record(record, anchor),
-      newest: async () => newestCompaction(opencodeApi, stream.session),
-      warn: log,
-    });
-    return { holder, stream, compaction };
-  }
-  const plane = eventsArmed ? eventHolder() : undefined;
+  const plane = eventsArmed
+    ? createOpenCode2EventHolder(agent, config, opencodeApi, sessionSource, sessionPage, commands.owned, (lock) => { eventLock = lock; })
+    : undefined;
   const events = plane?.holder;
 
   const personaFile = process.env.COTAL_AGENT_FILE?.trim();

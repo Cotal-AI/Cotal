@@ -284,6 +284,42 @@ async function provisionOnSpace(
   return "pending" in next ? { ...next, reason: [replaced, next.reason].filter(Boolean).join(" ") } : next;
 }
 
+/**
+ * Walk the saved replacement chain to the directory this pass writes in. Each step checks that the
+ * staged replacement is this conversation's, finishes any sign-in its record needs, and prepares it;
+ * a request id seen twice is a corrupt history rather than a loop to tolerate. `heldName` becomes the
+ * proofless name when a prior approval under this label was issued without proof.
+ */
+async function walkReplacementChain(o: {
+  root: string; dir: string; name: string; session: string;
+  expected: Parameters<typeof prepareSavedIdentity>[1];
+  authority: Parameters<typeof prepareSavedIdentity>[2];
+  prepared: Awaited<ReturnType<typeof prepareSavedIdentity>>;
+  saved: SavedIdentity | undefined;
+}): Promise<{ dir: string; reason?: string; resumed?: string; replaces?: string; heldName: string }> {
+  let { dir } = o;
+  let { reason, resumed } = o.prepared;
+  let replaces: string | undefined;
+  let heldName = HELD_APPROVAL_NAME;
+  const visited = new Set<string>();
+  for (let prior = o.prepared.replacement ? o.saved : undefined; prior;) {
+    if (prior.label === o.name && !prior.proof && hasIssuedApproval(prior)) heldName = HELD_PROOFLESS_NAME;
+    replaces = prior.requestId;
+    if (visited.has(replaces)) throw new Error("saved conversation approval history is invalid; no new approval was requested");
+    visited.add(replaces);
+    dir = join(o.root, replacementKey(prior, replaces));
+    const stagedRecord = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
+    if (stagedRecord && (stagedRecord.replaces !== replaces || stagedRecord.session !== o.session || stagedRecord.trust !== o.expected.trust))
+      throw new Error("the saved replacement does not match this conversation; it was retained");
+    if (stagedRecord?.accountKey) await requireResumeLogin(stagedRecord);
+    const staged = await prepareSavedIdentity(dir, o.expected, o.authority);
+    resumed = staged.resumed;
+    reason = staged.reason ?? reason;
+    prior = staged.replacement ? stagedRecord : undefined;
+  }
+  return { dir, reason, resumed, replaces, heldName };
+}
+
 /** One pass. `signedInLate` names a request the authority still holds undecided, made before this
  *  computer had a sign-in its provider accepts. Such a request carries no proof, and only a new
  *  request can carry one: the authority holds the first commitment. */
@@ -317,25 +353,10 @@ async function provisionRequest(
   const expected = { name, session, trust: trust(target), selection };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
-  let { reason, resumed } = prepared;
-  let replaces: string | undefined;
-  let heldName = HELD_APPROVAL_NAME;
-  const visited = new Set<string>();
-  for (let prior = prepared.replacement ? saved : undefined; prior;) {
-    if (prior.label === name && !prior.proof && hasIssuedApproval(prior)) heldName = HELD_PROOFLESS_NAME;
-    replaces = prior.requestId;
-    if (visited.has(replaces)) throw new Error("saved conversation approval history is invalid; no new approval was requested");
-    visited.add(replaces);
-    dir = join(root, replacementKey(prior, replaces));
-    const stagedRecord = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
-    if (stagedRecord && (stagedRecord.replaces !== replaces || stagedRecord.session !== session || stagedRecord.trust !== expected.trust))
-      throw new Error("the saved replacement does not match this conversation; it was retained");
-    if (stagedRecord?.accountKey) await requireResumeLogin(stagedRecord);
-    const staged = await prepareSavedIdentity(dir, expected, authority);
-    resumed = staged.resumed;
-    reason = staged.reason ?? reason;
-    prior = staged.replacement ? stagedRecord : undefined;
-  }
+  const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
+  dir = chain.dir;
+  let { reason, resumed } = chain;
+  const { replaces, heldName } = chain;
   // A reconnect first finishes the previous explicit departure.
   if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
     try { await retireUserApp(dir); }

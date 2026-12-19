@@ -152,6 +152,20 @@ export interface SentStore extends SentReports {
 export const sentRuntimeOf = (ctx: EpPrincipalServeContext): SentOutput["runtime"] =>
   ({ id: ctx.principal.runtimeId, startedAt: processRuntime(ctx.principal.uid).startedAt });
 
+/** One row as the `sent` list shows it. Pure over the row, so it lives beside the store rather than
+ *  inside it: the list's shape is a property of a row, not of one store's lifetime. */
+function itemOf(r: Row): SentItem {
+  const code = r.state.kind === "refused" || r.state.kind === "unknown" ? { code: r.state.code } : {};
+  const base = { id: r.id, n: r.n, status: r.state.kind, ...code, at: r.at, ...(r.run ? { run: r.run } : {}) };
+  if (r.kind === "turn") {
+    const t = r.turn!;
+    return { ...base, kind: "turn", ...(t.preview !== undefined ? { preview: t.preview } : {}), ...(t.images > 0 ? { images: t.images } : {}), ...(t.published ? { published: true as const } : {}) };
+  }
+  if (r.kind === "steer") return { ...base, kind: "steer", preview: r.steer!.preview, key: r.steer!.key };
+  const c = r.command!;
+  return { ...base, kind: "command", target: c.target, name: c.name, ...(c.args ? { args: true as const } : {}), ...(r.output ? { output: { bytes: r.output.of } } : {}) };
+}
+
 /** Make a store. Its lifetime is the endpoint open that made it (SPEC 13.22). */
 export function createSentStore(o: SentStoreOptions): SentStore {
   const rows = new Map<string, Row>();
@@ -258,18 +272,6 @@ export function createSentStore(o: SentStoreOptions): SentStore {
       });
     },
   };
-
-  function itemOf(r: Row): SentItem {
-    const code = r.state.kind === "refused" || r.state.kind === "unknown" ? { code: r.state.code } : {};
-    const base = { id: r.id, n: r.n, status: r.state.kind, ...code, at: r.at, ...(r.run ? { run: r.run } : {}) };
-    if (r.kind === "turn") {
-      const t = r.turn!;
-      return { ...base, kind: "turn", ...(t.preview !== undefined ? { preview: t.preview } : {}), ...(t.images > 0 ? { images: t.images } : {}), ...(t.published ? { published: true as const } : {}) };
-    }
-    if (r.kind === "steer") return { ...base, kind: "steer", preview: r.steer!.preview, key: r.steer!.key };
-    const c = r.command!;
-    return { ...base, kind: "command", target: c.target, name: c.name, ...(c.args ? { args: true as const } : {}), ...(r.output ? { output: { bytes: r.output.of } } : {}) };
-  }
 
   function sent(ctx: EpPrincipalServeContext): SentOutput {
     const out: SentOutput = { runtime: sentRuntimeOf(ctx), seq, accepted, dropped, items: [...rows.values()].sort((a, b) => a.n - b.n).map(itemOf) };

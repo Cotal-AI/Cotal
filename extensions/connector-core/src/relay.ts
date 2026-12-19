@@ -224,6 +224,19 @@ export async function runHookRelay(
   if (!control) return done(output(""));
   const endpoint = control;
   const relay = personal;
+  dialAndRelay(endpoint, event, relay, opts.holds, output);
+}
+
+/** Dial the resolved control socket, run the proven exchange, and finish by printing the reply (with
+ *  its receipt when the exchange confirms one). Retries only a SessionStart the connector may not
+ *  have bound its socket for yet; any other hook fails open as soon as the connect fails. */
+function dialAndRelay(
+  endpoint: ControlEndpoint,
+  event: unknown,
+  relay: PersonalRelay | undefined,
+  holds: ((event: unknown) => boolean) | undefined,
+  output: (reply: string) => string,
+): void {
   const answered = (reply: string): string => {
     if (!relay) return reply;
     try { return relay.output(reply); }
@@ -231,7 +244,7 @@ export async function runHookRelay(
   };
   let held = false;
   try {
-    held = opts.holds?.(event) === true;
+    held = holds?.(event) === true;
   } catch {
     /* a predicate that throws holds nothing */
   }

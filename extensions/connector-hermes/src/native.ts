@@ -218,6 +218,34 @@ function mcpControl(bridge: () => NativeBridge | undefined, id: Id, scope: Nativ
  *  the profile the launch wrote, the only one whose sessions the owner may rename or archive. */
 type NativeBridge = Pick<BridgeServer, "ask"> & Partial<Pick<BridgeServer, "idle" | "nativeCheckpoints" | "nativeTasks" | "nativeMcpWrites" | "watchCheckpoints">>;
 
+/** The session rows one `sessions` read answers with, keyed by the id this dispatcher issues for
+ *  each. Pure over its arguments: what a row looks like depends on the session and on whether the
+ *  launch wrote this profile, never on the dispatcher's own state. */
+function sessionRowsOf(data: Raw, id: Id, scope: NativeScope, managedProfile: boolean): Map<string, { key: string; row: SessionRow }> {
+  const out = new Map<string, { key: string; row: SessionRow }>();
+  for (const s of list(data, "session")) {
+    if (typeof s.key !== "string" || !s.key) throw new Error("Hermes answered a session without its id");
+    const archived = s.archived === true;
+    const current = s.current === true;
+    const actions: SessionRow["actions"] = !managedProfile ? [] : archived
+      ? [{ action: "session-rename", availability: "enabled" }, { action: "session-unarchive", availability: "enabled" }]
+      : [{ action: "session-rename", availability: "enabled" }, current
+        ? { action: "session-archive", availability: "locked", reason: "the operator chat runs this session now" }
+        : { action: "session-archive", availability: "enabled" }];
+    const updatedAt = at(s.updatedAt);
+    const rid = id("session", s.key);
+    out.set(rid, {
+      key: s.key,
+      row: {
+        id: rid, title: label(s.title, "Hermes session"), scope, actions,
+        state: archived ? "archived" : current ? "active" : "saved",
+        ...(current ? { current: true as const } : {}), ...(updatedAt ? { updatedAt } : {}),
+      },
+    });
+  }
+  return out;
+}
+
 export function hermesNative(bridge: () => NativeBridge | undefined, opts: { managedProfile?: boolean; connected?: boolean } = {}): NativeDispatcher {
   const salt = randomBytes(32);
   const id: Id = (...parts) => createHmac("sha256", salt).update(JSON.stringify(parts)).digest("base64url");
@@ -233,30 +261,7 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
     return live.ask(request, args);
   };
 
-  const sessionRows = (data: Raw): Map<string, { key: string; row: SessionRow }> => {
-    const out = new Map<string, { key: string; row: SessionRow }>();
-    for (const s of list(data, "session")) {
-      if (typeof s.key !== "string" || !s.key) throw new Error("Hermes answered a session without its id");
-      const archived = s.archived === true;
-      const current = s.current === true;
-      const actions: SessionRow["actions"] = !opts.managedProfile ? [] : archived
-        ? [{ action: "session-rename", availability: "enabled" }, { action: "session-unarchive", availability: "enabled" }]
-        : [{ action: "session-rename", availability: "enabled" }, current
-          ? { action: "session-archive", availability: "locked", reason: "the operator chat runs this session now" }
-          : { action: "session-archive", availability: "enabled" }];
-      const updatedAt = at(s.updatedAt);
-      const rid = id("session", s.key);
-      out.set(rid, {
-        key: s.key,
-        row: {
-          id: rid, title: label(s.title, "Hermes session"), scope, actions,
-          state: archived ? "archived" : current ? "active" : "saved",
-          ...(current ? { current: true as const } : {}), ...(updatedAt ? { updatedAt } : {}),
-        },
-      });
-    }
-    return out;
-  };
+  const sessionRows = (data: Raw) => sessionRowsOf(data, id, scope, opts.managedProfile === true);
 
   const readers: Record<string, (query: NativeReadQuery) => Promise<NativeReadPage>> = {
     mcp: mcp.read,

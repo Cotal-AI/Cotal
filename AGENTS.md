@@ -224,6 +224,12 @@ they stay unedited.
 sections, split it at those sections. Do not grow a long function whose sections share mutable
 locals: it cannot be split later without rewriting it. `pnpm check:function-length` fails on a new
 function over 150 lines and on a listed one that grows more than 10 lines past its recorded length.
+The remedy is a split. `pnpm check:function-length:update` re-records a length instead, and it may
+stand in for a split only when a reviewer has read the function and found no section boundary worth
+cutting at; the commit then states that reason for each function it re-records. A function over 150
+lines with no recorded row never gets a re-record without a split attempt first. Do not run the
+update across the tree: it clears a real failure and a stale record alike, which is how a ratchet
+stops being one.
 - **Keep module interfaces narrow.** Export only what another file imports, and keep the rest
 private to the module. Do not add a wrapper that only forwards a call, except to keep a public
 API in place after a split. A module must not import a value from a module that imports it back;
