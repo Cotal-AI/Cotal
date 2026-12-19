@@ -395,8 +395,10 @@ export class AppServerDriver extends EventEmitter {
    *  on the failure path, where there is no return value to carry one. */
   private generation = 0;
   /** Whether {@link finalizeChild} has already run for the current incarnation. Reset by
-   *  {@link start} with the rest of the per-incarnation state, so the one-shot holds per child and
-   *  a restart gets its own. */
+   *  {@link start} with the rest of the per-incarnation state, so a restart gets its own. The
+   *  reset alone does not make the one-shot per child: a retired child's late event would pass a
+   *  flag the next incarnation just cleared, which is why {@link finalizeChild} also checks that
+   *  the event came from the current {@link child}. */
   private finalized = false;
 
   /** Has this driver been deliberately stopped? The host's crash rail asks before restarting. */
@@ -690,12 +692,24 @@ export class AppServerDriver extends EventEmitter {
   }
 
   /**
-   * ONE-SHOT finalizer for every way the child can die, wired by {@link start} to `exit`, `close`
+   * ONE-SHOT finalizer for every way one child can die, wired by {@link start} to `exit`, `close`
    * and `error`. A spawn failure (ENOENT/EACCES) emits `error` + `close` but never `exit` — an
    * exit-only handler would leave `initialize` pending forever while the mesh endpoint sits
    * connected with no Codex behind it.
+   *
+   * `from` is the child whose event this is, and a `from` that is no longer {@link child} is a
+   * retired incarnation whose event arrived late. Node emits BOTH `exit` and `close` for a child
+   * with piped stdio, and `close` waits for the streams, so it can land a tick or more after
+   * `exit`. By then the host's `closed` handler has already called {@link start}, which clears
+   * {@link finalized} as part of the next incarnation's state, so the second event for the DEAD
+   * child passed the one-shot and settled again, emitting `closed` a second time carrying the dead
+   * child's code. The restart rail counted that as a second crash and launched a third child for
+   * one death: the fake app-server's journal held one `exit` line while the host printed
+   * `app-server exited (7)` twice and spawned three. Keying the one-shot on the child rather than
+   * on the driver is what this comment already claimed it was.
    */
-  private finalizeChild(code: number): void {
+  private finalizeChild(code: number, from: ChildProcess): void {
+    if (from !== this.child) return;
     if (this.finalized) return;
     this.finalized = true;
     for (const p of this.pending.values()) {
@@ -796,11 +810,11 @@ export class AppServerDriver extends EventEmitter {
     child.stdout!.on("data", scan);
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", scan);
-    child.on("exit", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0)));
-    child.on("close", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0)));
+    child.on("exit", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));
+    child.on("close", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));
     child.on("error", (e) => {
       this.log(`app-server spawn/pipe error: ${e.message}`);
-      this.finalizeChild(1);
+      this.finalizeChild(1, child);
     });
 
     // Wait for the port, then dial it. A child that dies during startup rejects here rather than
