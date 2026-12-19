@@ -33,6 +33,7 @@ import {
   newArtifactSigner,
   openSessionRail,
   sessionLedgerKey,
+  sessionLedgerKeyAt,
   SESSION_GRANT_MAX_TTL_MS,
   type AnchorResolver,
   type SignerAnchor,
@@ -137,7 +138,7 @@ c("establishAttach returns a holder-bound grant (the attach reply — no URL)", 
 c("one live session tracked", plane.liveSessions === 1);
 
 // The durable one-use record landed `active` in the KV ledger.
-const rowEntry = await ledgerKv.get(sessionLedgerKey(grant.sessionId));
+const rowEntry = await ledgerKv.get(sessionLedgerKeyAt(SERVING.instanceId, grant.sessionId));
 const row = rowEntry && rowEntry.operation === "PUT" ? JSON.parse(new TextDecoder().decode(rowEntry.value)) as { state: string; holder: { principal: string } } : undefined;
 c("the session ledger row is durably `active` (the one-use record)", row?.state === "active");
 c("the ledger row is holder-bound to the attach caller principal", row?.holder.principal === "dev.cli");
@@ -327,7 +328,7 @@ await plane.drain("closed");
 c("the plane reports no live sessions after drain", plane.liveSessions === 0, plane.liveSessions);
 c("EVERY per-session connection is closed (no leak)", opened.every((x) => x.isClosed()), opened.map((x) => x.isClosed()));
 const rowStates = await Promise.all(sessionIds.map(async (id) => {
-  const e = await ledgerKv.get(sessionLedgerKey(id));
+  const e = await ledgerKv.get(sessionLedgerKeyAt(SERVING.instanceId, id));
   return e && e.operation === "PUT" ? (JSON.parse(new TextDecoder().decode(e.value)) as { state: string }).state : "missing";
 }));
 c("EVERY session ledger row reached a terminal state", rowStates.every((st) => ["closed", "expired", "superseded", "retired"].includes(st)), rowStates);
