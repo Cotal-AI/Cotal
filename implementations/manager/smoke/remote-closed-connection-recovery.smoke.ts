@@ -159,6 +159,7 @@ try {
   m.servePlane.sessionLedgerIdentity = held.sessionLedger;
   // The registration that carries the session signer's anchors in its status is outside this fixture.
   m.servePlane.sessionSigner = new ManagerSessionSigner(held.sessionLedger.id);
+  m.servePlane.sessionSigner.notePublished(m.servePlane.sessionSigner.anchors());
   m.servePlane.sessionAnchorsRegistered = true;
   m.ep = { refreshCredsRequestSafe: async () => {} };
   // Only session-ledger recovery is native here. Serve replacement is a transport seam,

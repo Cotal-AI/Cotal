@@ -144,13 +144,15 @@ async function main() {
     check("C3 setup: the two owners' hosted Managers are distinct and owned by distinct owners", otherParticipant.owner === otherOwner && otherParticipant.state.instanceId !== participant.state.instanceId);
     const uidOf = async (idpToken: string, instanceId: string) => (decodeJwt((await exchange({ idpToken, actor: "cli", view: "manager-caller", managerInstanceId: instanceId })).body.token) as any).act.lifecycleUid as string;
     const ownerUid = claimedRow.row.holder.lifecycleUid, otherUid = await uidOf(otherToken, otherParticipant.state.instanceId);
-    const liveRowOn = async (instanceId: string, epoch: number, principal: string, lifecycleUid: string) => {
-      const sessionId = core.mintSessionId(), sig = `synthetic-grant-${sessionId}`;
-      const row = { ...claimedRow.row, sessionId, serving: { instanceId, epoch }, holder: { principal, lifecycleUid }, grantSig: sig, state: "active", exp: Date.now() + 300_000 };
+    // A live row and the grant for it, signed with the serving Manager's own session key as its attach would sign it.
+    const liveRow = async (m: NonNullable<typeof participant>, principal: string, lifecycleUid: string) => {
+      const signer = (m.manager as unknown as { servePlane: { sessionSigner: { keyId: string; sign(input: Uint8Array): Uint8Array } } }).servePlane.sessionSigner;
+      const sessionId = core.mintSessionId(), serving = { instanceId: m.state.instanceId, epoch: m.epoch };
+      const grant = core.mintSessionGrant({ space: a.space, endpoint: claimedRow.row.endpoint, sessionId, holder: { id: principal, lifecycleUid, processEpoch: 0 }, serving, ttlMs: 300_000, issuerKeyId: signer.keyId }, { sign: (input) => signer.sign(input) });
+      const row = { ...claimedRow.row, sessionId, serving, holder: { principal, lifecycleUid }, grantSig: grant.sig, state: "active", exp: grant.exp };
       await writerKv.create(core.sessionLedgerKey(sessionId), JSON.stringify(row));
-      return { sessionId, grant: { sessionId, endpoint: row.endpoint, serving: { epoch }, sig } };
+      return { sessionId, grant };
     };
-    const liveRow = (m: NonNullable<typeof participant>, principal: string, lifecycleUid: string) => liveRowOn(m.state.instanceId, m.epoch, principal, lifecycleUid);
     const foreign = await liveRow(otherParticipant, `${otherOwner}.cli`, otherUid);
     check("C3 positive control: the other owner's holder redeems the row its own Manager serves", (await redeem(foreign.grant, otherToken)).status === 200);
     const foreignEntry = (await readRow(writerKv, foreign.sessionId))!;

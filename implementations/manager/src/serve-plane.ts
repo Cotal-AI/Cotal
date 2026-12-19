@@ -390,6 +390,7 @@ export class ServePlane {
     // The session signing key exists before registration, so the first status a verifier can read
     // at this epoch already names its anchor.
     const sessionSigner = new ManagerSessionSigner(siblings.sessionLedger.id);
+    const firstAnchors = sessionSigner.anchors();
     this.sessionSigner = sessionSigner;
     this.sessionAnchorsRegistered = false;
     // One registration operation for this boot. Fresh executors may replace a dead connection, but
@@ -454,7 +455,7 @@ export class ServePlane {
         // reopened past the slot's stamp.
         observeHolderGeneration: (holderInstanceId) =>
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
-        status: { connectors: [...this.connectorStatuses], [SERVICE_SESSION_ANCHORS_FIELD]: sessionSigner.anchors() },
+        status: { connectors: [...this.connectorStatuses], [SERVICE_SESSION_ANCHORS_FIELD]: firstAnchors },
       });
       const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
       // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the
@@ -495,6 +496,7 @@ export class ServePlane {
     }
     if (!registration) throw new Error("manager registration produced no serve authority");
     this.sessionAnchorsRegistered = true;
+    sessionSigner.notePublished(firstAnchors);
     const { grant, creds, goalWriterCreds, sessionLedgerCreds } = registration;
     this.parts.goalWriter.goalWriterCreds = goalWriterCreds;
     this.sessionLedgerCreds = sessionLedgerCreds;
@@ -808,6 +810,8 @@ export class ServePlane {
     };
     if (this.auth || this.remoteAuthority) await this.deps.withEndpointServeExecutor(write);
     else await this.deps.withOpenServeConnection(write);
+    // The status now names these keys and no others, whoever asked for the write.
+    this.sessionSigner?.notePublished(anchors);
   }
 
   /** Tear the session plane down (best-effort, both exit paths): end every live bridge with the
