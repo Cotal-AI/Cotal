@@ -295,6 +295,12 @@ async function main() {
       failAt(cmd, i, "no sentinel", 1);
       continue;
     }
+    // An unreached cell is not a pass, so a suite that reports one still fails. It fails by its own
+    // name: "no sentinel" said the banner was unreadable, which was a different and wrong claim.
+    if ((sentinel.notReached ?? 0) > 0) {
+      failAt(cmd, i, `${sentinel.notReached} not reached`, 1);
+      continue;
+    }
     if (hasPostTallyAssertions(r.out)) {
       failAt(cmd, i, "assertion results after final tally", 1);
       continue;
