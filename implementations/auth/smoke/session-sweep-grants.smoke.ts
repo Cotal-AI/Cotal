@@ -9,7 +9,7 @@
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { epAuthBucket, recordsBucket, sessionsBucket, spaceQuiescenceReaderGrants } from "@cotal-ai/core";
-import { authorityWriterGrants, calloutReplicaGrants, environmentManagerAdmissionWriterGrants } from "../src/authority-client.js";
+import { authorityWriterGrants, calloutReplicaGrants, environmentManagerAdmissionWriterGrants, remoteManagerIssuerGrants } from "../src/authority-client.js";
 
 const { check, finish, passed, failed } = createSuite();
 const SPACE = "sweepgrants";
@@ -103,6 +103,22 @@ check("the census writes no key in any of the three stores",
   !reaches(census, `$KV.${epAuthBucket(SPACE)}.cred.01hqzz9k3m4n5p6q7r8s9t0v`) &&
   !reaches(census, `$KV.${recordsBucket(SPACE)}.lifecycle.local.worker`));
 
-if (passed() + failed() !== 20) check(`cell count: ran ${passed() + failed()}, expected 20`, false);
+// WHERE THE SERVING-HALF REVOKE RUNS (AGTEC-9302 §3.3). The sweep's reads and its `session.>`
+// writes stay on the mint writer, but a serving half's revoke is a publish on the credential key's
+// own subject, and the mint writer reaches no `epcred.` key at all. It therefore rides the ISSUER,
+// which already holds that family for the manager issuance gate, so the build moves one write
+// between two existing connections and adds no grant.
+const issuer = remoteManagerIssuerGrants(SPACE, CONN).publish;
+const epcred = (endpoint: string, tail: string) => `$KV.${epAuthBucket(SPACE)}.epcred.${endpoint}.${tail}`;
+const IID = "01hqzz9k3m4n5p6q7r8s9t0w", SID = "01hqzz9k3m4n5p6q7r8s9t0v";
+const DIGEST = `sha256-${"0".repeat(64)}`;
+check("the mint writer reaches NO epcred key, so the serving-half revoke cannot run on it",
+  !reaches(writer, epcred("manager", `${IID}.${SID}.s`)) && !reaches(writer, epcred("manager", `${IID}.${DIGEST}`)));
+check("the issuer reaches the serving half at BOTH id shapes under the manager endpoint",
+  reaches(issuer, epcred("manager", `${IID}.${SID}.s`)) && reaches(issuer, epcred("manager", `${IID}.${DIGEST}`)));
+check("…and reaches no OTHER endpoint's issuance family, so a row naming one cannot be revoked here",
+  !reaches(issuer, epcred("term", `${IID}.${SID}.s`)) && !reaches(issuer, epcred("org.example.sweep", `${IID}.${SID}.s`)));
+
+if (passed() + failed() !== 23) check(`cell count: ran ${passed() + failed()}, expected 23`, false);
 finish();
 process.exit(process.exitCode ?? 0);
