@@ -207,6 +207,7 @@ def register(ctx: Any) -> None:
     ctx.register_hook("post_approval_response", hooks.post_approval_response)
     # The event journal (journal.py), written only when the launcher armed the seat's event plane.
     if os.environ.get("COTAL_HERMES_EVENTS"):
+        ctx.register_hook("pre_api_request", hooks.pre_api_request)
         ctx.register_hook("post_api_request", hooks.post_api_request)
         ctx.register_hook("post_tool_call", hooks.post_tool_call)
 
