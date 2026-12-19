@@ -35,7 +35,7 @@ import {
   sessionLedgerKeyAt,
   sessionsBucket,
   sweepSessionRow,
-  type SessionRedemptionHooks,
+  type SessionSweepHooks,
 } from "@cotal-ai/core";
 import { kvSessionLedger, type SessionRowStore } from "./session-ledger.js";
 
@@ -80,9 +80,13 @@ export interface SessionStoreSweepOptions {
    *  header, so no subject grant can exclude it; this type can. */
   kv: SessionRowStore;
   space: string;
-  /** Revoke one per-session credential by id, idempotently: the same credential-ledger seam the
-   *  close path uses, so a never-staged id succeeds and an existing row's marks stay monotonic. */
-  revokeCredential: SessionRedemptionHooks["revokeCredential"];
+  /** Revoke one per-session credential at the key core routed it to, idempotently: the same
+   *  credential-ledger seam the close path uses, so a never-staged id succeeds and an existing
+   *  row's marks stay monotonic. */
+  revokeCredential: SessionSweepHooks["revokeCredential"];
+  /** Read a serving credential key in the AUTH store, which is a different bucket from the one
+   *  this sweep walks. Core calls it only for a `<sessionId>.s` serving id. */
+  readServingKey: SessionSweepHooks["readServingKey"];
   /** Where the walk starts. */
   seq: number;
   maxRows: number;
@@ -154,8 +158,14 @@ export async function sweepSessionStore(opts: SessionStoreSweepOptions): Promise
       opts.signal.throwIfAborted();
       if (row === undefined) continue; // written and compacted away between the walk and the read
       opts.reported?.delete(key);
-      await sweepSessionRow(row, { ledger, revokeCredential: opts.revokeCredential },
-        { now: t, ...(opts.marginMs !== undefined ? { marginMs: opts.marginMs } : {}) });
+      const outcome = await sweepSessionRow(row,
+        { ledger, revokeCredential: opts.revokeCredential, readServingKey: opts.readServingKey },
+        { now: t, scoped: coordinates.instanceId !== undefined, ...(opts.marginMs !== undefined ? { marginMs: opts.marginMs } : {}) });
+      // Raised HERE, in the row phase, where the line above has already cleared this key from the
+      // reported set, so a marker that stays visible is named on every pass that reads the key. A
+      // report in the read phase would be raised once and look identical from a single pass.
+      if (outcome.corruptKey !== undefined)
+        report(key, `auth-plane: the serving credential row ${outcome.corruptKey} of session ${coordinates.sessionId} carries a deletion marker; a credential-ledger row is never deleted, so the half cannot be revoked or collected (corruption, SPEC 13.12)`);
     } catch (e) {
       if (opts.signal.aborted) throw e;
       report(key, `auth-plane: the session row ${key} could not be collected: ${e instanceof Error ? e.message : String(e)}`);
@@ -174,7 +184,7 @@ export async function sweepSessionStore(opts: SessionStoreSweepOptions): Promise
  * The cursor belongs to one stream incarnation. A replaced stream or a sequence that went backwards
  * drops it and the walk restarts at the first sequence, as does reaching the end of the filter.
  */
-export function startSessionStoreSweep(opts: Pick<SessionStoreSweepOptions, "jsm" | "kv" | "space" | "revokeCredential" | "now" | "marginMs"> & {
+export function startSessionStoreSweep(opts: Pick<SessionStoreSweepOptions, "jsm" | "kv" | "space" | "revokeCredential" | "readServingKey" | "now" | "marginMs"> & {
   intervalMs: number;
   canSweep(): boolean;
   log(line: string): void;

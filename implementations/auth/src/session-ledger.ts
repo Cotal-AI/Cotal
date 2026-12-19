@@ -51,10 +51,12 @@ import {
   serveIssuanceGateKv,
   type EndpointGateRow,
   parseSessionLedgerRow,
+  servingRef,
   sessionLedgerKey,
   sessionLedgerKeyAt,
   assertSessionStateTransition,
   SESSION_TERMINAL_STATES,
+  type SessionCredentialRef,
   type SessionLedger,
   type SessionRedemptionHooks,
   type SessionTerminalState,
@@ -230,14 +232,11 @@ export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): Sessi
 export { epgateKey } from "@cotal-ai/core";
 export type { EndpointGateRow } from "@cotal-ai/core";
 
-/** Route a deterministic session credential id to its NORMATIVE ledger row key: `.c` ids live
- *  under the holder's agent family (`cred.<lifecycleUid>.<sessionId>.c`), `.s` ids under the
- *  serving endpoint family (`epcred.<endpoint>.<instanceId>.<sessionId>.s`). */
-function credLedgerKey(id: string): string {
-  if (id.endsWith(".c")) return `cred.${id}`;
-  if (id.endsWith(".s")) return `epcred.${id}`;
-  throw new EpEnvelopeError("failed-precondition", `credential id ${JSON.stringify(id)} names neither session party (…​.c | …​.s); nothing routes (SPEC 13.6)`);
-}
+// The route from a row to its two credential-ledger keys is core's (`callerRowKey`,
+// `servingRowKey`), reached through the {@link SessionCredentialRef} every revoke is given. This
+// module used to route from the ID ALONE, which cannot work for a serving id: the key needs the
+// endpoint and the serving instance, and a `<sessionId>.s` id carries neither, so the key it
+// produced named no row that exists.
 
 // `parseEndpointGate` is imported from @cotal-ai/core (the lifted endpoint STATE grammar, fact
 // H3): the boundary parser is shared, never re-implemented here.
@@ -301,12 +300,11 @@ export function sessionCredentialRevoker(store: SessionAuthStore, registry: Life
   registryStores(registry); // brand check: a hand-assembled registry never authorizes a revoke
   if (registry.space !== store.space)
     throw new EpEnvelopeError("failed-precondition", `the lifecycle registry is bonded to space "${registry.space}", not the auth store's "${store.space}"; cross-space authority never composes (SPEC 13.12)`);
-  return async (id: string) => {
-    const key = credLedgerKey(id);
-    const entry = await store.kv.get(key);
+  return async (ref: SessionCredentialRef) => {
+    const entry = await store.kv.get(ref.key);
     if (!entry) return; // a dead (never-staged) id re-revokes successfully
-    if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
-    await markLedgerRowRevoked(store.kv, key);
+    if (ref.key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: ref.key.split(".")[1] });
+    await markLedgerRowRevoked(store.kv, ref.key);
   };
 }
 
@@ -368,22 +366,25 @@ export async function closeSession(
   // rows AFTER close) must not durably mark a half "collected" before its row exists, or the
   // sweep would skip the eventually-staged credential. Only a half whose row EXISTED and was
   // revoked is marked; every absent half is the sweep's retry backstop.
+  //
+  // The CALLER half is not acted on here: no production writer stages a row at the caller id, the
+  // flag is not required for a row to be collected, and the sweep does not set it either.
   const after = await hooks.ledger.read(args.sessionId);
   let fullyRevoked = true;
-  if (after) {
-    for (const [id, marked] of [[after.credCaller, after.revoked.caller], [after.credServing, after.revoked.serving]] as const) {
-      if (marked) continue;
-      try {
-        const entry = await store.kv.get(credLedgerKey(id));
-        if (!entry || entry.operation !== "PUT") { fullyRevoked = false; continue; } // absent: leave for the sweep, never mark
-        await hooks.revokeCredential(id);
-        await hooks.ledger.markRevoked(args.sessionId, id);
-      } catch {
-        fullyRevoked = false; // the unmarked id is the sweep's retry backstop; close reports incomplete
-      }
-    }
-  } else {
+  if (!after) {
     fullyRevoked = false;
+  } else if (!after.revoked.serving) {
+    const ref = servingRef(after);
+    try {
+      const entry = await store.kv.get(ref.key);
+      if (!entry || entry.operation !== "PUT") fullyRevoked = false; // absent: leave for the sweep, never mark
+      else {
+        await hooks.revokeCredential(ref);
+        await hooks.ledger.markRevoked(args.sessionId, ref.id);
+      }
+    } catch {
+      fullyRevoked = false; // the unmarked half is the sweep's retry backstop; close reports incomplete
+    }
   }
   return { transitioned, fullyRevoked };
 }

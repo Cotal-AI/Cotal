@@ -781,12 +781,23 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     throw new Error(`sessionSweepMs must be an integer between 100 and 3600000 (got ${sessionSweepMs})`);
   // The §13.6 EXPIRY sweep, on an interval of its own beside the connection sweep above. It reads
   // the dedicated sessions store (where the serving manager writes its rows) and revokes through the
-  // auth store's credential ledger, so it needs both handles and runs on the mint writer: a callout
-  // replica holds no credential write and could not revoke what it found.
+  // auth store's credential ledger, so it needs two handles on two connections.
+  //
+  // Its READS and its `session.>` writes stay on the mint writer: a callout replica holds no write
+  // on that store. Its CREDENTIAL half rides the issuer instead, because the mint writer publishes
+  // `cred.>` and no `epcred.` family at all, and a serving half's revoke is a publish on the key's
+  // own subject. The issuer already holds `epcred.manager.>` and the service already opens this
+  // bucket on it below, so this moves one write between two existing connections and adds no grant.
   const sessionStoreKv = await new Kvm(writer.nc).open(sessionsBucket(space));
+  const sweepAuthStore = await openSessionAuthStore(remoteIssuer.nc, space);
   const stopSessionStoreSweep = startSessionStoreSweep({
     jsm: await jetstreamManager(writer.nc), kv: sessionStoreKv, space,
-    revokeCredential: sessionCredentialRevoker(await openSessionAuthStore(writer.nc, space), registry),
+    revokeCredential: sessionCredentialRevoker(sweepAuthStore, registry),
+    readServingKey: async (ref) => {
+      const entry = await sweepAuthStore.kv.get(ref.key);
+      if (!entry) return "absent";
+      return entry.operation === "PUT" ? "present" : "deleted";
+    },
     intervalMs: sessionSweepMs,
     canSweep: () => !closing && fatalReason === undefined,
     log,

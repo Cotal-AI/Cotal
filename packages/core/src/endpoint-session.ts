@@ -467,10 +467,31 @@ export function callerRowKey(row: SessionLedgerRow): string {
 }
 
 /** The credential-ledger key the row's SERVING id names, under the manager endpoint's family for
- *  the row's own serving instance. {@link parseSessionLedgerRow} has already refused any other
- *  endpoint, so this builds a manager key or the row never reached here. */
+ *  the row's own serving instance. The endpoint is checked again here rather than trusted from
+ *  the parser, so a row that reached this function by another route still builds a manager key or
+ *  no key at all. */
 export function servingRowKey(row: SessionLedgerRow): string {
+  if (row.endpoint !== MANAGER_ENDPOINT)
+    throw new EpEnvelopeError("failed-precondition", `session ${row.sessionId} names serving endpoint "${row.endpoint}"; the serving route is "${MANAGER_ENDPOINT}" alone and no key is built for another (SPEC 13.6)`);
   return epcredRowKey(MANAGER_ENDPOINT, row.serving.instanceId, row.credServing);
+}
+
+/** One half of a session row: the credential id the row names and the ledger key that id routes
+ *  to. Core builds both together so no reader routes an id of its own, and a revoke can never be
+ *  aimed at a key some other reader derived. */
+export interface SessionCredentialRef {
+  id: string;
+  key: string;
+}
+
+/** The row's caller half. */
+export function callerRef(row: SessionLedgerRow): SessionCredentialRef {
+  return { id: row.credCaller, key: callerRowKey(row) };
+}
+
+/** The row's serving half. */
+export function servingRef(row: SessionLedgerRow): SessionCredentialRef {
+  return { id: row.credServing, key: servingRowKey(row) };
 }
 
 // ---- the redemption seam ----------------------------------------------------------------------
@@ -575,9 +596,11 @@ export interface SessionRedemptionHooks {
    *  is the authority boundary, not a release count. Per-party sinks: no private material ever
    *  crosses between the two parties. */
   releaseCredential(sessionId: string, credentialId: string): MaybePromise<SessionCredential>;
-  /** Revoke one staged/released credential by id, IDEMPOTENTLY (re-revoking a dead id
-   *  succeeds — the sweep's terminal-row retry depends on it). */
-  revokeCredential(id: string): MaybePromise<void>;
+  /** Revoke one staged/released credential at the key its row routes to, IDEMPOTENTLY
+   *  (re-revoking a dead id succeeds — the sweep's terminal-row retry depends on it). The ref
+   *  carries the key because core routes it: a hook that derived the key from the id alone
+   *  could not tell a serving literal's endpoint and instance from the id's own spelling. */
+  revokeCredential(ref: SessionCredentialRef): MaybePromise<void>;
   now?(): number;
 }
 
@@ -601,7 +624,7 @@ function assertReleased(cred: SessionCredential, wantId: string, sessionExp: num
 async function refuseAndCollect(
   hooks: SessionRedemptionHooks,
   sessionId: string,
-  ids: SessionCredentialIds | undefined,
+  refs: readonly SessionCredentialRef[] | undefined,
   to: SessionTerminalState,
   err: EpEnvelopeError,
 ): Promise<never> {
@@ -614,11 +637,11 @@ async function refuseAndCollect(
   } catch {
     /* sweep backstop */
   }
-  if (ids) {
-    for (const id of [ids.credCaller, ids.credServing]) {
+  if (refs) {
+    for (const ref of refs) {
       try {
-        await hooks.revokeCredential(id);
-        await hooks.ledger.markRevoked(sessionId, id);
+        await hooks.revokeCredential(ref);
+        await hooks.ledger.markRevoked(sessionId, ref.id);
       } catch {
         /* the unmarked id is retried by the sweep */
       }
@@ -733,7 +756,7 @@ export async function redeemSession(
     };
     await hooks.stagePair(grant, ids, pins);
   } catch (e) {
-    return refuseAndCollect(hooks, grant.sessionId, ids, "retired", e instanceof EpEnvelopeError ? e : new EpEnvelopeError("permission-denied", `session ${grant.sessionId} credential staging lost the lifecycle gate (a barrier retired a party during redemption, SPEC 13.1/13.6): ${(e as Error)?.message ?? String(e)}`));
+    return refuseAndCollect(hooks, grant.sessionId, [callerRef(row), servingRef(row)], "retired", e instanceof EpEnvelopeError ? e : new EpEnvelopeError("permission-denied", `session ${grant.sessionId} credential staging lost the lifecycle gate (a barrier retired a party during redemption, SPEC 13.1/13.6): ${(e as Error)?.message ?? String(e)}`));
   }
 
   // (4) FINALIZE fresh checks: leader-served epoch reads (the lifecycle gates were fenced by
@@ -741,13 +764,13 @@ export async function redeemSession(
   // plus expiry AT the finalize — a slow stage must not activate a grant that died meanwhile.
   const holderEpoch = await hooks.holderProcessEpoch(grant.holder);
   if (holderEpoch !== grant.holder.processEpoch)
-    return refuseAndCollect(hooks, grant.sessionId, ids, "retired", new EpEnvelopeError("expired", `holder process epoch moved to ${String(holderEpoch)} during redemption; finalize fresh-checks the holder (SPEC 13.6)`));
+    return refuseAndCollect(hooks, grant.sessionId, [callerRef(row), servingRef(row)], "retired", new EpEnvelopeError("expired", `holder process epoch moved to ${String(holderEpoch)} during redemption; finalize fresh-checks the holder (SPEC 13.6)`));
   const servingNow = await hooks.servingEpoch(grant.endpoint, grant.serving.instanceId);
   if (servingNow !== grant.serving.epoch)
-    return refuseAndCollect(hooks, grant.sessionId, ids, "superseded", new EpEnvelopeError("expired", `serving epoch moved to ${String(servingNow)} during redemption; finalize fresh-checks the serving instance (SPEC 13.6)`));
+    return refuseAndCollect(hooks, grant.sessionId, [callerRef(row), servingRef(row)], "superseded", new EpEnvelopeError("expired", `serving epoch moved to ${String(servingNow)} during redemption; finalize fresh-checks the serving instance (SPEC 13.6)`));
   const atFinalize = hooks.now?.() ?? Date.now();
   if (atFinalize > grant.exp)
-    return refuseAndCollect(hooks, grant.sessionId, ids, "expired", new EpEnvelopeError("expired", `session grant expired at ${grant.exp} during redemption (now ${atFinalize}); finalize re-checks currency (SPEC 13.6)`));
+    return refuseAndCollect(hooks, grant.sessionId, [callerRef(row), servingRef(row)], "expired", new EpEnvelopeError("expired", `session grant expired at ${grant.exp} during redemption (now ${atFinalize}); finalize re-checks currency (SPEC 13.6)`));
 
   // (5) The finalize CAS — a racing close/barrier wins here.
   const finalized = await hooks.ledger.finalizeActive(grant.sessionId);
@@ -790,41 +813,81 @@ export async function retrieveServingCredential(
   return assertReleased(await hooks.releaseCredential(sessionId, row.credServing), row.credServing, row.exp);
 }
 
-/** The expiry sweep's per-row decision (the auth path enumerates `session.>` and calls this):
- *  an `issuing` or `active` row past its `exp` (plus the caller's margin) transitions
- *  `expired` and BOTH credential ids are revoked by name, each MARKED on success. A TERMINAL
- *  row with an UNMARKED id is retried — that retry (not a comment) is what makes every
- *  swallowed revoke failure in this module safe: the mark is set only by a revoke that
- *  succeeded, so half a pair can never quietly outlive its session. Returns whether this pass
- *  did work. Fully-collected terminal rows are never touched (retention: rows live at least
- *  max session exp + a recovery margin, §13.6). */
+/** What a serving key holds when the sweep reads it. A credential-ledger row is never deleted,
+ *  so a marker is corruption rather than absence, and the three are three different outcomes. */
+export type ServingKeyState = "absent" | "present" | "deleted";
+
+/** What the expiry sweep needs of its host. Separate from {@link SessionRedemptionHooks} because
+ *  the sweep asks for two things a redemption never does, and a redemption's seam should not
+ *  carry them. */
+export interface SessionSweepHooks {
+  ledger: SessionLedger;
+  /** Revoke one half at the key core routed it to. */
+  revokeCredential(ref: SessionCredentialRef): MaybePromise<void>;
+  /** Read the SERVING key. Called only for a `<sessionId>.s` serving id, whose spelling says
+   *  nothing about whether a credential row exists at the key it names. A digest id is never read
+   *  here: it is always taken as `present`, which is the retry-forever behaviour below. */
+  readServingKey(ref: SessionCredentialRef): MaybePromise<ServingKeyState>;
+}
+
+/** What one pass did to one row. */
+export interface SessionSweepOutcome {
+  /** Whether this pass did work. */
+  acted: boolean;
+  /** The serving key read as a deletion marker: corruption for the caller to report, in its ROW
+   *  phase, on every pass that reads the key while the marker is visible. */
+  corruptKey?: string;
+}
+
+/**
+ * The expiry sweep's per-row decision (the auth path enumerates `session.>` and calls this): an
+ * `issuing` or `active` row past its `exp` (plus the caller's margin) transitions `expired`, and
+ * the SERVING credential is revoked by name and MARKED on success. A TERMINAL row with an
+ * unmarked serving half is retried — that retry (not a comment) is what makes every swallowed
+ * revoke failure in this module safe: the mark is set only by a revoke that succeeded, so half a
+ * pair can never quietly outlive its session.
+ *
+ * **The caller half is never revoked or marked here.** No production writer stages a row at the
+ * caller id, the flag is not required for a row to be collected, and the manager's own collect
+ * paths are the only writers of it.
+ *
+ * **A `<sessionId>.s` serving id is decided by a keyed read, never by its spelling.** No entry
+ * means the id names no credential: the half is collected with no revoke and NOTHING is written
+ * to the row, so a stage that lands after the row went terminal is found by a later pass. A row
+ * there takes the same path as a digest. A deletion marker is neither: the half stays unmarked,
+ * nothing is marked, the row is not collected, and the key is reported.
+ *
+ * **A row read under the BARE key routes neither id.** Its key carries no instance, so the rule
+ * that binds a row to its own serving instance cannot hold it, and both ids can carry legal
+ * shapes while naming another instance's coordinates. Such a row past its `exp` is moved terminal
+ * once and then treated as collected; nothing is revoked for it. `scoped` is an INPUT rather than
+ * a test inside this function, because the function is handed a parsed row and could not tell.
+ */
 export async function sweepSessionRow(
   row: SessionLedgerRow,
-  hooks: Pick<SessionRedemptionHooks, "ledger" | "revokeCredential">,
-  opts: { now: number; marginMs?: number },
-): Promise<boolean> {
-  const revokePending = async (): Promise<void> => {
-    const pending: string[] = [];
-    if (!row.revoked.caller) pending.push(row.credCaller);
-    if (!row.revoked.serving) pending.push(row.credServing);
-    for (const id of pending) {
-      try {
-        await hooks.revokeCredential(id);
-        await hooks.ledger.markRevoked(row.sessionId, id);
-      } catch {
-        /* the mark stays unset — the NEXT sweep pass retries exactly this id */
-      }
+  hooks: SessionSweepHooks,
+  opts: { now: number; marginMs?: number; scoped: boolean },
+): Promise<SessionSweepOutcome> {
+  const collectServing = async (): Promise<SessionSweepOutcome> => {
+    if (!opts.scoped || row.revoked.serving) return { acted: false };
+    if (row.credServing === `${row.sessionId}.s`) {
+      const ref = servingRef(row);
+      const at = await hooks.readServingKey(ref);
+      if (at === "absent") return { acted: false };
+      if (at === "deleted") return { acted: false, corruptKey: ref.key };
     }
+    try {
+      await hooks.revokeCredential(servingRef(row));
+      await hooks.ledger.markRevoked(row.sessionId, row.credServing);
+    } catch {
+      /* the mark stays unset — the NEXT sweep pass retries exactly this half */
+    }
+    return { acted: true };
   };
-  if (TERMINAL_STATE_SNAP.has(row.state)) {
-    if (row.revoked.caller && row.revoked.serving) return false; // fully collected
-    await revokePending();
-    return true;
-  }
-  if (opts.now <= row.exp + (opts.marginMs ?? 0)) return false;
+  if (TERMINAL_STATE_SNAP.has(row.state)) return collectServing();
+  if (opts.now <= row.exp + (opts.marginMs ?? 0)) return { acted: false };
   const moved = await hooks.ledger.transitionTerminal(row.sessionId, "expired");
-  if (!moved) return false; // raced another terminator; its marks (or the next pass) finish the revokes
-  await revokePending();
-  return true;
+  if (!moved) return { acted: false }; // raced another terminator; its marks (or the next pass) finish the revoke
+  return { ...(await collectServing()), acted: true };
 }
 

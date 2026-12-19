@@ -30,6 +30,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
   EpEnvelopeError,
+  parseSessionLedgerRow,
   principalKey,
   sessionLedgerKeyAt,
   type AnchorResolver,
