@@ -56,6 +56,19 @@ export function buildStandinClaude(binDir, platform = process.platform) {
     'const args = process.argv.slice(2);',
     'if (args.includes("--version")) { console.log("2.1.330 (Claude Code)"); process.exit(0); }',
     'if (args[0] === "plugin") { console.log("[]"); process.exit(0); }',
+    '// A MODEL-CATALOG PROBE IS NOT A LAUNCH. A launch that names a model takes',
+    '// core\'s catalog check (packages/core/src/launch-choice.ts), and the claude connector answers it',
+    '// by starting this binary in a temp directory of its own with --input-format stream-json and no',
+    '// --mcp-config or --permission-mode (extensions/connector-claude-code/src/claude-initialize.ts).',
+    '// Writing a launch record for it puts those absent fields in the log this fixture reads, which is',
+    '// how the record for the REAL launch came to carry a nested one. Exiting here ends the connector\'s',
+    '// read at once: it listens for `close` and fails the read, and a model named on its own is then',
+    '// left to the harness, which is the pre-check behaviour these cells were written against.',
+    'if (args.includes("--input-format")) {',
+    '  const calls = process.env.TRUST_PROBE_CALLS;',
+    '  if (calls) fs.appendFileSync(calls, "catalog-probe\\n");',
+    '  process.exit(3);',
+    '}',
     'const arg = (name) => {',
     '  const idx = args.indexOf(name);',
     '  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : "<missing>";',
@@ -177,7 +190,7 @@ function writeTrustedProjectFiles(projectDir, probeScript) {
     'Record config-only settings.',
   ].join('\n') + '\n', { mode: 0o600 });
   writeFileSync(join(projectDir, '.cotal', 'config.json'), JSON.stringify({
-    spawn: { env: ['TRUST_MATRIX_ENV', 'TRUST_PROBE_LOG', 'TRUST_LAUNCH_MODE'] },
+    spawn: { env: ['TRUST_MATRIX_ENV', 'TRUST_PROBE_LOG', 'TRUST_LAUNCH_MODE', 'TRUST_PROBE_CALLS'] },
     connectors: {
       claude: {
         mcpServers: {
@@ -654,10 +667,16 @@ function stackControls(invokeCli, ok) {
 
 const runForegroundProbe = async (invokeCli, ok, label, cwd, space, baseRunEnv, logPath = join(cwd, 'probe.log')) => {
   rmSync(logPath, { force: true });
-  const runEnv = { ...baseRunEnv, TRUST_PROBE_LOG: logPath, TRUST_LAUNCH_MODE: 'foreground' };
+  // Counted, not asserted. The catalog probe is a product behaviour this fixture used to be blind
+  // to, and a cell that required it would go red the day the catalog is cached. The count lands in
+  // the evidence so a reader can see how many times a launch started the harness.
+  const callsPath = `${logPath}.catalog-probes`;
+  rmSync(callsPath, { force: true });
+  const runEnv = { ...baseRunEnv, TRUST_PROBE_LOG: logPath, TRUST_LAUNCH_MODE: 'foreground', TRUST_PROBE_CALLS: callsPath };
   ok(await invokeCli(label, ['spawn', '--foreground', '--file', '.cotal/agents/probe.md', '--space', space, '--agent', 'claude', '--no-events'], { cwd, env: runEnv }), label);
   assert(existsSync(logPath), `${label}: stand-in claude did not write ${logPath}`);
-  return JSON.parse(readFileSync(logPath, 'utf8').trim());
+  const catalogProbes = existsSync(callsPath) ? readFileSync(callsPath, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+  return { ...JSON.parse(readFileSync(logPath, 'utf8').trim()), catalogProbes };
 };
 
 const runRefusalCheck = async (invokeCli, cwd, space, baseRunEnv, prefixLabel) => {
