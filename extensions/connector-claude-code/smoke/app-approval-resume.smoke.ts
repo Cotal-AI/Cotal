@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { conversationSelection } from "@cotal-ai/core";
+import { CONVERSATION_BASELINE, conversationSelection } from "@cotal-ai/core";
 import { ApprovalRequired } from "@cotal-ai/connector-core";
 import { createAppHost, type ApprovalNotice } from "../src/app-host.js";
 
@@ -296,5 +296,23 @@ await cell("a resume that names no selection keeps the suggestion the watched re
   } finally { await s.close(); }
 });
 
-assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/17:\n${failures.join("\n")}`);
-console.log("APP APPROVAL RESUME TESTS PASSED (17/17)");
+await cell("an empty capabilities request on a conversation among several bound sessions reaches the CLI, whose refusal is reported with no watcher", async () => {
+  const refusal = "an explicit empty selection selects no permissions, and this conversation has a saved approval that it would not resume. Nothing was requested";
+  const s = scenario([{ ok: false, error: refusal }]);
+  try {
+    await s.bind();
+    await s.host.nativeEvent({ session_id: "native-other-session", hook_event_name: "SessionStart", transcript_path: join(tmpdir(), "native-other-session.jsonl") });
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, CONVERSATION_BASELINE), (error: unknown) => error instanceof Error && error.message === refusal);
+    const asked = s.provisions();
+    assert.equal(asked.length, 1, "the request went to the CLI once, which owns the refusal");
+    assert.equal(asked[0]![asked[0]!.indexOf("--session") + 1], SESSION);
+    assert.equal(asked[0]![asked[0]!.indexOf("--selection") + 1], JSON.stringify(CONVERSATION_BASELINE));
+    assert.ok(!asked[0]!.includes("--suggest"));
+    await new Promise((resolve) => setTimeout(resolve, WATCH.pollMs * 4));
+    assert.equal(s.provisions().length, 1, "a refusal starts no replay");
+    assert.equal(s.retirements().length, 0);
+  } finally { await s.close(); }
+});
+
+assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/18:\n${failures.join("\n")}`);
+console.log("APP APPROVAL RESUME TESTS PASSED (18/18)");

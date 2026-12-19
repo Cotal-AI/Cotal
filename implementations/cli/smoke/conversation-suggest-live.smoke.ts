@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -81,6 +81,9 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
 let assertions = 0;
 const check = (name: string, test: () => unknown | Promise<unknown>) => Promise.resolve().then(test).then(() => { assertions++; console.log(`  ✓ ${name}`); });
 const savedOf = (dir: string) => JSON.parse(readFileSync(join(dir, "identity.json"), "utf8"));
+const savedFor = (session: string): Record<string, any>[] => readdirSync(join(home, "app-identities")).flatMap((entry) => {
+  try { const record = savedOf(join(home, "app-identities", entry)); return record.session === session ? [record] : []; } catch { return []; }
+});
 const run = async (values: Record<string, unknown>) => {
   const chunks: string[] = [];
   const write = process.stdout.write;
@@ -91,6 +94,7 @@ const run = async (values: Record<string, unknown>) => {
   return JSON.parse(chunks.join(""));
 };
 const BODY_KEYS = ["label", "requestId", "tokenHash", "v"];
+const baselineRun = (name: string, session: string) => run({ name, space: SPACE, session, events: true, selection: JSON.stringify(CONVERSATION_BASELINE) });
 try {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -188,15 +192,95 @@ try {
     assert.equal(reply.pending, true);
     assert.equal(reply.proposed, null);
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+    assert.equal(savedFor("session-base").length, 1, "one pending request is saved for the fresh session");
   });
   await check("the same request on an open mesh is refused and sends nothing, whether or not it suggests", async () => {
     const before = authenticated;
     for (const suggest of [false, true]) {
       const reply = await run({ name: "open_base", space: "open_fixture", session: "session-open-base", events: true, selection: JSON.stringify(CONVERSATION_BASELINE), suggest });
       assert.equal(reply.ok, false);
-      assert.match(reply.error, /selects nothing/);
+      assert.match(reply.error, /only on a signed-in mesh; on "open_fixture" leave capabilities out or name what you need/);
+      assert.doesNotMatch(reply.error, /selects nothing/);
     }
     assert.equal(authenticated, before);
+  });
+  const REFUSAL = /an explicit empty selection selects no permissions, and this conversation has a saved approval/;
+  await check("a baseline request on a session with two saved approvals is refused and issues nothing", async () => {
+    await connect("two", "session-two", selectionWith([]), false);
+    const second = await first("two_b", "session-two", false);
+    assert("pending" in second);
+    approve(second.pending.requestId, selectionWith(["spawn"]));
+    assert(!("pending" in await first("two_b", "session-two", false)));
+    const [sent, saved] = [posts.length, savedFor("session-two").length];
+    assert.equal(saved, 2);
+    const reply = await baselineRun("two_b", "session-two");
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, REFUSAL);
+    assert.equal(posts.length, sent, "nothing was sent");
+    assert.equal(savedFor("session-two").length, saved, "no record was added, replaced or claimed");
+  });
+  await check("a baseline request on a session whose saved approval has no resume proof is refused", async () => {
+    const held = await connect("less", "session-less", selectionWith(["spawn"]), false);
+    const record = savedOf(held.retire.dir);
+    delete record.proof;
+    record.tokenHashOnly = true;
+    writeFileSync(join(held.retire.dir, "identity.json"), JSON.stringify(record));
+    const sent = posts.length;
+    const reply = await baselineRun("less", "session-less");
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, REFUSAL);
+    assert.equal(posts.length, sent);
+    assert.equal(savedFor("session-less").length, 1);
+    assert.equal(savedFor("session-less")[0].proof, undefined);
+  });
+  await check("a baseline request on one saved approval is refused by the CLI itself, whatever the host's hint saw", async () => {
+    const held = await connect("one", "session-one", selectionWith(["spawn"]), false);
+    const [sent, exchanged] = [posts.length, exchanges];
+    const reply = await baselineRun("one", "session-one");
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, REFUSAL);
+    assert.equal(posts.length, sent);
+    assert.equal(exchanges, exchanged, "the saved approval was not resumed");
+    assert.equal(savedOf(held.retire.dir).state, "ready");
+    assert.equal(savedFor("session-one").length, 1);
+  });
+  await check("a baseline request claims the approval its own request saved, and is refused over it once issued", async () => {
+    const asked = await baselineRun("own", "session-own");
+    assert.equal(asked.pending, true);
+    approve(asked.requestId, selectionWith([]));
+    const watched = await provisionUserApp(target, "own", "session-own", true, undefined, true);
+    assert(!("pending" in watched) && savedOf(watched.retire.dir).remote.material, "the watcher saved the approved identity");
+    const claimed = await baselineRun("own", "session-own");
+    assert.equal(claimed.ok, true);
+    assert.equal(savedFor("session-own").length, 1);
+    const sent = posts.length;
+    const again = await baselineRun("own", "session-own");
+    assert.equal(again.ok, false);
+    assert.match(again.error, REFUSAL);
+    assert.equal(posts.length, sent);
+  });
+  await check("an approved request a watcher saved is not claimed by a call whose suggestion differs, in either direction", async () => {
+    let checked = 0;
+    for (const [session, made, later] of [["session-keep-a", true, false], ["session-keep-b", false, true]] as const) {
+      const asked = await first("keep", session, made);
+      assert("pending" in asked);
+      approve(asked.pending.requestId, selectionWith(["spawn"]));
+      const watched = await provisionUserApp(target, "keep", session, true, undefined, true, made);
+      assert(!("pending" in watched));
+      assert.equal(savedOf(watched.retire.dir).state, "creating");
+      assert(savedOf(watched.retire.dir).remote.material, "the watcher saved the approved identity");
+      const sent = posts.length;
+      await assert.rejects(first("keep", session, later), /saved identity with a different suggestion/);
+      assert.equal(posts.length, sent, "nothing was sent");
+      assert.equal(savedFor(session).length, 1);
+      assert.equal(savedOf(watched.retire.dir).state, "creating", "the approved identity was not claimed");
+      const claimed = await first("keep", session, made);
+      assert(!("pending" in claimed));
+      assert.equal(claimed.env.COTAL_CAPABILITIES, "spawn");
+      assert.equal(savedOf(watched.retire.dir).state, "ready");
+      checked++;
+    }
+    assert.equal(checked, 2);
   });
   await check("a pending request whose suggestion changes is retired and replaced by a new request, both ways", async () => {
     const suggested = await first("flip", "session-flip", true);
@@ -220,7 +304,7 @@ try {
     for (const bad of [[], ["spawn", "run"], ["run", "run"], ["artifacts"], ["run", "spawn", "spawn"], "run", null, {}, [1]])
       assert.throws(() => checkConversationSuggested(bad), /suggested/);
   });
-  assert.equal(assertions, 15);
+  assert.equal(assertions, 20);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

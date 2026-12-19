@@ -249,9 +249,12 @@ async function noNativeSession(target: MeshTarget): Promise<string> {
 
 /** The session key is supplied by the native host, not guessed from a parent pid or an open inbox.
  *  A new request waits for a person's approval: until it is decided this returns `pending`, and
- *  connecting again replays the same saved request and secret. */
+ *  connecting again replays the same saved request and secret. A `baseline` request asks for neither
+ *  spawn nor run: it is refused while this session holds any saved record that is not a request of
+ *  the same bare kind, since resuming that record would hand it the grant it was approved with. */
 export async function provisionUserApp(
   target: MeshTarget, name: string, session: string | undefined, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
+  baseline = false,
 ): Promise<UserAppResult> {
   if (!session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) throw new Error(await noNativeSession(target));
   const root = identityRoot();
@@ -261,9 +264,32 @@ export async function provisionUserApp(
   // hosts cannot open different identities for the same native conversation at the same time.
   const sessionLock = acquireLock(join(root, `session-${hash(session)}.lock`), { waitMs: 0 });
   try {
+    if (baseline) refuseBaselineOverSavedRecord(session, target.space);
     await prepareOtherSpaces(session, target.space);
     return await provisionOnSpace(target, name, session, events, selection, watch, suggest);
   } finally { sessionLock.release(); }
+}
+
+/** A pending request, an approved one that nobody claimed and that proposed nothing (what a baseline
+ *  request itself saves, and its own call claims), and a retiring record are what a baseline request
+ *  may meet. Every other saved record of the session, issued or not, with a proof or without, would
+ *  resume with its full grant. A record unreadable at this space's own key is held too, since its
+ *  grant is unknown. */
+function refuseBaselineOverSavedRecord(session: string, space: string): void {
+  const root = identityRoot();
+  const settled = (record: SavedIdentity): boolean => record.state === "retiring" ||
+    (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined)));
+  const held = !existsSync(root) ? [] : readdirSync(root).filter((entry) => {
+    const dir = join(root, entry);
+    if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) return false;
+    try {
+      const record = read(dir);
+      return record.session === session && !settled(record);
+    } catch { return entry === primaryKey(space, session); }
+  });
+  if (held.length)
+    throw new Error("an explicit empty selection selects no permissions, and this conversation has a saved approval that it would not resume. " +
+      "Omit the permission arguments to reconnect with it, or disconnect it before asking again. Nothing was requested");
 }
 
 /** A native session has one live consumer. Ready approvals on other spaces stay intact. */
@@ -382,6 +408,9 @@ async function provisionRequest(
         throw new Error("this conversation has a saved identity under different mesh pins or a different name; disconnect it before connecting again");
       if (resumed !== record.requestId && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
+      if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && record.replaces === undefined &&
+          canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null))
+        throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
       if (record.state === "retiring") throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
         throw new Error("this native conversation still has a live inbox consumer; no identity was reissued");

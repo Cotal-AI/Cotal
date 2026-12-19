@@ -296,9 +296,10 @@ plugin also sends `suggested: ["run", "spawn"]` with a new request, if the mesh 
 `conversationIdentitySuggestions` version 1. It is advice for the approval page, which can show
 each item already ticked when the person holds it. The person can untick either, and the issued
 grant is what they approved. On a signed-in mesh, an empty `capabilities` list with no channels and
-no role asks for neither: the request has no selection and no suggestion. A conversation that has a
-saved approval is refused an empty list, and so is a local mesh, where it would otherwise become the
-default persona's grant. A resume or a request for a saved approval's replacement sends no suggestion.
+no role asks for neither: the request has no selection and no suggestion. A conversation that has any
+saved approval, issued or not, with a resume proof or without, is refused an empty list by the CLI,
+whether or not the plugin could read that approval. So is a local mesh, where it would otherwise
+become the default persona's grant. A resume or a request for a saved approval's replacement sends no suggestion.
 A mesh that does not advertise suggestions gets the request it always got.
 
 `cotal_connect` in a native Code session also takes a selection: `channels` to read

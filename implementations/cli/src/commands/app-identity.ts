@@ -181,11 +181,11 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
     }
   }
   if (t.mode === "user") {
-    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true, values.suggest === true && !baseline);
+    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true, values.suggest === true && !baseline, baseline);
     return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
   // An empty request opens only where a person approves it; here it would become the default persona's grant.
-  if (baseline) checkConversationSelection(requested);
+  if (baseline) return { ok: false, error: `an empty capabilities list asks for neither only on a signed-in mesh; on "${t.space}" leave capabilities out or name what you need. Nothing was opened` };
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();
   return provisionLocal(t, name, values.session, values.events === true, selection, retired);

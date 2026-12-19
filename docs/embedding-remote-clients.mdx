@@ -29,7 +29,8 @@ The host implements `GatewayHost`:
   and the call left `capabilities` out. It is advice for the approval page, never part of `selection`
   and never a grant. With `suggest` on, an explicit empty `capabilities` list with no channels and no
   role arrives as the empty baseline selection, `CONVERSATION_BASELINE`, with `suggest` false. A host
-  that is not a signed-in personal host never sees it. `approvalId` resumes one unchanged request, suggestion included, when
+  that opted in passes it on, and the CLI opens it only on a signed-in mesh and only for a conversation
+  with no saved approval. `approvalId` resumes one unchanged request, suggestion included, when
   `options.approvalResume` is enabled. It conveys no authority. Bind it to the authenticated account,
   space, name and request generation. An issued approval cannot grant a replacement connection.
   Throw `NameTaken` only for an authoritative name collision. A new request tries `name_2` and later
