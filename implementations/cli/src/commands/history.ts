@@ -438,32 +438,34 @@ interface WindowRequest {
   readonly target: unknown;
 }
 
-export async function readWindow(ep: CotalEndpoint, conn: Connection, req: WindowRequest, mode?: RoutingMode): Promise<{ result: HistoryResult; warnings: OutputWarning[] }> {
-  const warnings: OutputWarning[] = [];
-  const user = conn.mode === "user";
-  const isolated = mode === "isolated";
-  const namedPlugin = isolated && req.channel !== undefined && reserved(req.channel);
-  // A credential that reads one channel at a time reads as a user-auth identity does.
-  const reader = user ? undefined : credentialReader(conn, mode);
-  if (namedPlugin && !user && !reader)
+/** The refusals a window takes from who is asking and what cursor it carries, before anything is
+ *  read. Each names the grant the identity does not hold, rather than the read that would fail. */
+function refuseUnreadableWindow(req: WindowRequest, who: { user: boolean; reader: boolean; namedPlugin: boolean }): void {
+  if (who.namedPlugin && !who.user && !who.reader)
     throw new CommandFailure("refused", "PERMISSION_DENIED", "this credential has no scoped plugin history reader", { target: req.target });
-  if (user && req.dms)
+  if (who.user && req.dms)
     throw new CommandFailure("refused", "PERMISSION_DENIED", "DM history is readable only with the space signer's audit credential; a user-auth identity holds no DM read grant", { target: req.target });
-  if (reader && req.dms)
+  if (who.reader && req.dms)
     throw new CommandFailure("refused", "PERMISSION_DENIED", "DM history is readable only with the space signer's audit credential; this credential holds no DM read grant", { target: req.target });
-  if (user && req.since?.kind === "seq")
+  if (who.user && req.since?.kind === "seq")
     throw new CommandFailure("refused", "UNSUPPORTED", "stream-sequence cursors are not supported for user-auth history; give --since a time", { target: req.target });
-  if (reader && req.since?.kind === "seq")
+  if (who.reader && req.since?.kind === "seq")
     throw new CommandFailure("refused", "UNSUPPORTED", "stream-sequence cursors are not supported for a credential that reads one channel at a time; give --since a time", { target: req.target });
+}
 
-  // The channel list with its retained counts. A named channel needs it only for the count, so a
-  // failure there is a part not read; reading every channel needs it to know what to read.
-  let listed: { channel: string; messages: number }[] | undefined;
+/** The channel list with its retained counts. A named channel needs it only for the count, so a
+ *  failure there is a part not read; reading every channel needs it to know what to read. */
+async function listRetainedChannels(
+  ep: CotalEndpoint, req: WindowRequest,
+  who: { mode?: RoutingMode; isolated: boolean; user: boolean; reader: boolean; namedPlugin: boolean },
+  warnings: OutputWarning[],
+): Promise<{ channel: string; messages: number }[] | undefined> {
+  if (who.namedPlugin) return undefined;
   try {
-    if (!namedPlugin) listed = (await ep.listChannels()).filter(({ channel }) => {
+    return (await ep.listChannels()).filter(({ channel }) => {
       if (!reserved(channel)) return true;
-      if (mode === "legacy") return true;
-      return isolated && (user || !!reader) && isConcreteChannel(channel);
+      if (who.mode === "legacy") return true;
+      return who.isolated && (who.user || who.reader) && isConcreteChannel(channel);
     });
   } catch (e) {
     if (req.channel === undefined) {
@@ -471,7 +473,20 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
       throw e;
     }
     warnings.push({ code: "CHANNELS_UNREAD", target: req.target, message: `the channel list could not be read, so its retained count is unknown: ${(e as Error).message}` });
+    return undefined;
   }
+}
+
+export async function readWindow(ep: CotalEndpoint, conn: Connection, req: WindowRequest, mode?: RoutingMode): Promise<{ result: HistoryResult; warnings: OutputWarning[] }> {
+  const warnings: OutputWarning[] = [];
+  const user = conn.mode === "user";
+  const isolated = mode === "isolated";
+  const namedPlugin = isolated && req.channel !== undefined && reserved(req.channel);
+  // A credential that reads one channel at a time reads as a user-auth identity does.
+  const reader = user ? undefined : credentialReader(conn, mode);
+  refuseUnreadableWindow(req, { user, reader: !!reader, namedPlugin });
+
+  const listed = await listRetainedChannels(ep, req, { mode, isolated, user, reader: !!reader, namedPlugin }, warnings);
   let channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
 
   let read: HistoryItem[] = [];
