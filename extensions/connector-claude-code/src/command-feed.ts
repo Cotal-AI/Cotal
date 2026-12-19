@@ -86,10 +86,11 @@ export function claudeFloorRefusal(claude: string): string | undefined {
 }
 
 /** Why the server refuses a reader's hello, or undefined when it accepts it. */
-function helloRefusal({ mod, claude }: ModHello): string | undefined {
+function helloRefusal({ mod, claude }: ModHello): Refusal | undefined {
   if (mod !== CONNECTOR_VERSION)
-    return `the mod is ${mod} and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session`;
-  return claudeFloorRefusal(claude);
+    return { state: "refused", versionMismatch: true, reason: `the mod is ${mod} and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session` };
+  const reason = claudeFloorRefusal(claude);
+  return reason === undefined ? undefined : { state: "refused", versionMismatch: false, reason };
 }
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -115,9 +116,10 @@ function firstLine(s: Socket, drop: (why: string) => void, onLine: (line: string
   });
 }
 
+type Refusal = { state: "refused"; reason: string; versionMismatch: boolean };
 type Reader =
   | { state: "absent" }
-  | { state: "refused"; reason: string }
+  | Refusal
   | { state: "ready"; socket: Socket };
 
 interface Pending { op: CommandAsk["op"]; resolve(answer: ModAnswer): void; reject(error: Error): void }
@@ -132,6 +134,8 @@ interface StreamSink {
 export interface CommandFeed {
   /** Why no command mod serves this session now; undefined while one does. */
   unsupported(): string | undefined;
+  /** Only a reader refused for running another connector version establishes a mismatch. */
+  readonly versionMismatch?: boolean;
   /** True from the feed's opening until a reader says hello, accepted or refused, or the feed closes. A
    *  reader that leaves later does not make it true again. */
   awaiting(): boolean;
@@ -170,6 +174,10 @@ class CommandSocket implements CommandFeed {
 
   readonly unsupported = (): string | undefined =>
     this.reader.state === "ready" ? undefined : this.reader.state === "refused" ? this.reader.reason : NO_READER;
+
+  get versionMismatch(): boolean {
+    return this.reader.state === "refused" && this.reader.versionMismatch;
+  }
 
   readonly awaiting = (): boolean => this.waiting;
 
@@ -259,8 +267,8 @@ class CommandSocket implements CommandFeed {
     }
     const refusal = helloRefusal(frame);
     if (refusal !== undefined) {
-      this.setReader({ state: "refused", reason: refusal });
-      s.end(`${JSON.stringify({ op: "refused", reason: refusal })}\n`);
+      this.setReader(refusal);
+      s.end(`${JSON.stringify({ op: "refused", reason: refusal.reason })}\n`);
       return;
     }
     this.setReader({ state: "ready", socket: s });

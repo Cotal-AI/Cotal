@@ -62,6 +62,8 @@ export interface CommandDispatcher {
    *  `commands` and `usage` answer `supported: false`, and `command`, `turn` and `interrupt` are
    *  `unimplemented` with that cause. Without it, the harness always runs them. */
   unsupported?(): string | undefined;
+  /** Confirmed cause for local status. Never forward the free-form refusal from `unsupported`. */
+  commandIssue?(): "claude-mod-version-mismatch" | undefined;
   /** Called once when the endpoint opens. The dispatcher calls `changed` each time what
    *  {@link unsupported} answers may have changed, and the agent then republishes the commands its
    *  presence says it serves. */
