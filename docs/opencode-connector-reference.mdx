@@ -121,8 +121,7 @@ with path or address syntax and does not show skill paths or bodies.
 
 This dispatcher does not serve limits. OpenCode reports usage limits through its own API, which the seat does not read. Hooks do not apply: OpenCode 2.4.3 has no user-configured hooks, because its configuration has no hook setting, and its hooks are plugin code. On 2.4.3 the dispatcher also offers Stop for running background commands.
 MCP sign-in uses OpenCode's [Integration API](https://opencode.ai/docs/build/api#tag-integration).
-Open the authorization link in a browser on the execution host. The link comes in the reply to the
-sign-in action only; reading the action's state later shows it is still in progress, without the link. The owner endpoint reports
+Open the authorization link in a browser on the execution host. The owner endpoint reports
 completion only after OpenCode confirms that it stored the credentials. User-auth seats do not
 offer sign-in because their execution host can share the credential profile across owners.
 OpenCode's [MCP API](https://opencode.ai/docs/build/api#tag-mcp) can add a runtime server from a
