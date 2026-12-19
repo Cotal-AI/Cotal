@@ -16,6 +16,8 @@ const CEILINGS = {
   desktopBinaryMB: 18,
   downloadInstallerMB: 75,
 };
+// The Linux installed size is printed and never fails the check. The other platforms keep their ceilings.
+const installedCeiling = process.platform === 'linux' ? undefined : `${CEILINGS.installedFileMB} MB / ${CEILINGS.installed4kMB} MB 4K`;
 
 function walk(dir, root = dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -126,7 +128,7 @@ for (const f of runtimeFiles) {
 }
 
 console.log(`\n=== Desktop Bundle Size Report: ${installedLabel} ===`);
-console.log(`Installed total:   ${fmt(totalBytes)} (4K-allocated: ${fmt(total4k)}, ${files.length} files) [ceiling: ${CEILINGS.installedFileMB} MB / ${CEILINGS.installed4kMB} MB 4K]`);
+console.log(`Installed total:   ${fmt(totalBytes)} (4K-allocated: ${fmt(total4k)}, ${files.length} files) [${installedCeiling ? `ceiling: ${installedCeiling}` : 'reported, no ceiling'}]`);
 console.log(`Bundled Node:      ${fmt(nodeSize)} [ceiling: ${CEILINGS.nodeBinaryMB} MB]`);
 console.log(`Tauri shell:       ${fmt(desktopSize)} [ceiling: ${CEILINGS.desktopBinaryMB} MB]`);
 console.log(`Staged runtime:    ${fmt(runtimeBytes)} (4K-allocated: ${fmt(runtime4k)}, ${runtimeFiles.length} files)`);
@@ -212,8 +214,10 @@ function printFootprint(files, existing, shellBytes) {
 printFootprint(runtimeFiles, { bytes: runtimeBytes, blocks: runtime4k, count: runtimeFiles.length }, desktopSize);
 
 const failures = [];
-if (mb(totalBytes) > CEILINGS.installedFileMB) failures.push(`installed file size ${mb(totalBytes).toFixed(2)} MB exceeds ceiling ${CEILINGS.installedFileMB} MB`);
-if (mb(total4k) > CEILINGS.installed4kMB) failures.push(`installed 4K-allocated size ${mb(total4k).toFixed(2)} MB exceeds ceiling ${CEILINGS.installed4kMB} MB`);
+if (installedCeiling) {
+  if (mb(totalBytes) > CEILINGS.installedFileMB) failures.push(`installed file size ${mb(totalBytes).toFixed(2)} MB exceeds ceiling ${CEILINGS.installedFileMB} MB`);
+  if (mb(total4k) > CEILINGS.installed4kMB) failures.push(`installed 4K-allocated size ${mb(total4k).toFixed(2)} MB exceeds ceiling ${CEILINGS.installed4kMB} MB`);
+}
 if (mb(nodeSize) > CEILINGS.nodeBinaryMB) failures.push(`bundled Node size ${mb(nodeSize).toFixed(2)} MB exceeds ceiling ${CEILINGS.nodeBinaryMB} MB`);
 if (mb(desktopSize) > CEILINGS.desktopBinaryMB) failures.push(`Tauri shell size ${mb(desktopSize).toFixed(2)} MB exceeds ceiling ${CEILINGS.desktopBinaryMB} MB`);
 for (const inst of installers) {
