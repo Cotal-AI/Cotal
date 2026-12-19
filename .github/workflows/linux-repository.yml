@@ -1,0 +1,188 @@
+name: Linux package repository
+# Publishes the signed DEB/RPM repository that a desktop release build staged, and re-signs the APT metadata before its
+# 14-day Valid-Until passes. desktop/scripts/linux-repository-publish.sh checks the files and orders the uploads; nothing
+# is deleted, so files that earlier metadata names stay available.
+on:
+  workflow_run:
+    workflows: [Desktop apps]
+    types: [completed]
+  schedule:
+    - cron: '41 5 */5 * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+  BUCKET: cotal-linux-packages
+concurrency:
+  group: linux-package-repository
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish a release's signed repository
+    # The same gate as the build step that stages the repository: a tag push, with the repository URL configured.
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v') &&
+      vars.COTAL_LINUX_REPOSITORY_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      ORIGIN: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+      PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+      FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_FINGERPRINT }}
+      R2_TOKEN: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+      ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Require the repository settings
+        run: |
+          missing=()
+          for name in ORIGIN PUBLIC_KEY FINGERPRINT R2_TOKEN ACCOUNT_ID; do [ -n "${!name}" ] || missing+=("$name"); done
+          if ((${#missing[@]})); then echo "::error::Missing Linux repository settings: ${missing[*]}"; exit 1; fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Download the staged repository
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-release-linux-repository
+          path: ${{ runner.temp }}/staged
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Check the signed files and order the uploads
+        id: plan
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/repository.asc"
+          bash desktop/scripts/linux-repository-publish.sh plan "$RUNNER_TEMP/staged" "$ORIGIN" \
+            "$RUNNER_TEMP/repository.asc" "$FINGERPRINT" "$BUCKET" "$RUNNER_TEMP/plan"
+          for n in 1 2 3 4 5 6; do
+            { echo "phase$n<<PHASE_END"; cat "$RUNNER_TEMP/plan/phase-$n"; echo PHASE_END; } >> "$GITHUB_OUTPUT"
+            echo "Phase $n: $(wc -l < "$RUNNER_TEMP/plan/phase-$n") objects"
+          done
+      - name: Upload packages
+        if: steps.plan.outputs.phase1 != ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase1 }}
+      - name: Upload indexes named by their hash
+        if: steps.plan.outputs.phase2 != ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase2 }}
+      - name: Upload APT indexes by path
+        if: steps.plan.outputs.phase3 != ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase3 }}
+      - name: Upload RPM repomd.xml, then its signature
+        if: steps.plan.outputs.phase4 != ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase4 }}
+      - name: Upload APT Release and Release.gpg
+        if: steps.plan.outputs.phase5 != ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase5 }}
+      - name: Publish APT InRelease last
+        if: steps.plan.outputs.phase6 != ''
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase6 }}
+      - name: Check what the origin serves
+        run: |
+          bash desktop/scripts/linux-repository-publish.sh verify "$ORIGIN" "$RUNNER_TEMP/staged" \
+            "$RUNNER_TEMP/repository.asc" "$FINGERPRINT"
+
+  refresh:
+    name: Re-sign the APT metadata
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ORIGIN: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+      PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+      FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_FINGERPRINT }}
+      R2_TOKEN: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+      ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Require the repository settings
+        env:
+          SIGNING_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_KEY }}
+        run: |
+          missing=()
+          for name in ORIGIN PUBLIC_KEY FINGERPRINT R2_TOKEN ACCOUNT_ID SIGNING_KEY; do [ -n "${!name}" ] || missing+=("$name"); done
+          if ((${#missing[@]})); then echo "::error::Missing Linux repository settings: ${missing[*]}"; exit 1; fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Re-sign Release and InRelease with a new 14-day Valid-Until
+        id: plan
+        env:
+          SIGNING_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/cotal-signing.XXXXXX")
+          trap 'gpgconf --kill gpg-agent; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/repository.asc"
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          unset SIGNING_KEY
+          bash desktop/scripts/linux-repository-publish.sh refresh "$ORIGIN" "$RUNNER_TEMP/repository.asc" \
+            "$FINGERPRINT" "$BUCKET" "$RUNNER_TEMP/plan"
+          for n in 5 6; do
+            test -s "$RUNNER_TEMP/plan/phase-$n"
+            { echo "phase$n<<PHASE_END"; cat "$RUNNER_TEMP/plan/phase-$n"; echo PHASE_END; } >> "$GITHUB_OUTPUT"
+          done
+      - name: Upload Release and Release.gpg
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase5 }}
+      - name: Upload InRelease
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4
+        with:
+          apiToken: ${{ secrets.LINUX_REPOSITORY_R2_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: ${{ steps.plan.outputs.phase6 }}
+      - name: Check what the origin serves
+        run: |
+          bash desktop/scripts/linux-repository-publish.sh verify "$ORIGIN" "$RUNNER_TEMP/plan" \
+            "$RUNNER_TEMP/repository.asc" "$FINGERPRINT"
+      - name: Open an issue for the failed refresh
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title='Linux package repository: APT metadata refresh failed'
+          body="The scheduled re-signing of the APT Release failed: $RUN_URL. Linux package updates stop with a repository error once the published Valid-Until passes, 14 days after the last successful refresh."
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n1)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
