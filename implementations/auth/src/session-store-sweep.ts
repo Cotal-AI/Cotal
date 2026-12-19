@@ -31,6 +31,7 @@ import type { JetStreamManager, MsgRequest } from "@nats-io/jetstream";
 import {
   EpEnvelopeError,
   assertLifecycleToken,
+  SESSION_TERMINAL_STATES,
   sessionLedgerKey,
   sessionLedgerKeyAt,
   sessionsBucket,
