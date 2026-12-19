@@ -23,12 +23,49 @@ import { compileContract, type CompiledContract } from "./schema-profile.js";
 import { parseGoalResultFact } from "./endpoint-action.js";
 import { submitAndFollowGoalWith, type SubmitAndFollowGoalOptions } from "./endpoint-goal-follow.js";
 import { contractStoreContext, fetchContractClosure, contractRefToHex, contractArtifactDigestHex, type ContractStoreContext, type ArtifactMemo } from "./endpoint-contract-store.js";
-import { parseClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
+import { parseClusterDocument, type ClusterCommand, type ClusterDocument } from "./endpoint-cluster.js";
 import { epScatterService, type EpAttributedReply, type EpScatterResult, type EpInstanceLiveness } from "./endpoint-verbs.js";
 import { assertCommandToken, type EpCaller } from "./endpoint-subjects.js";
-import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, describeEndpoint, invokeCommand } from "./endpoint-caller.js";
-export { BIND_SPLIT_REISSUES, describeEndpoint, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
+import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, describeEndpoint as describeDirect, invokeCommand } from "./endpoint-caller.js";
+import { discoverEndpoint, type EndpointDiscovery, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
+import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract.js";
+export { BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
 export type { ResolvedCommand, ResolvedService } from "./endpoint-caller.js";
+
+export type DiscoveredService = ResolvedService | (Pick<ResolvedService, "endpoint" | "owner" | "commands"> & { responder?: never });
+
+function registryDescriptor(nc: NatsConnection, space: string, caller: EpCaller) {
+  return async (deadlineMs: number, signal?: AbortSignal) => {
+    const startedAt = performance.now();
+    const description = await describeDirect(nc, space, REGISTRY_ENDPOINT, caller, { deadlineMs, signal, reportNoResponders: true });
+    const commands = [REGISTRY_RESOLVE_COMMAND];
+    return resolveDescription(nc, space, caller, description, { deadlineMs, signal, commands, optionalCommands: commands }, startedAt);
+  };
+}
+
+/** Describe an endpoint, using registry discovery after an eligible class publish refusal. */
+export function describeEndpoint(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions = {},
+): Promise<EndpointDiscovery> {
+  return discoverEndpoint(nc, space, endpoint, caller, opts, registryDescriptor(nc, space, caller));
+}
+
+/** Read the discoverable command surface without requiring an instance's invocation epoch. */
+export async function discoverService(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions = {},
+): Promise<DiscoveredService> {
+  const startedAt = performance.now();
+  const result = await discoverEndpoint(nc, space, endpoint, caller, opts, registryDescriptor(nc, space, caller), true);
+  if ("answer" in result) return resolveDescription(nc, space, caller, result, opts, startedAt);
+  const { owner } = result;
+  if (result.clusters.length === 0 && !result.declarations?.length) return { endpoint, owner, commands: new Map() };
+  const store = await contractStoreContext(nc, space);
+  const walk = closureWalk(endpoint, opts, startedAt);
+  const declarations = result.declarations ?? (await pooled(result.clusters, RESOLVE_MAX_INFLIGHT_READS, digest =>
+    fetchClusterDocument(store, digest, walk()))).flatMap(document => document.commands);
+  const entries = await compileCommands(store, declarations, walk, opts.signal);
+  return { endpoint, owner, commands: new Map(entries.map(entry => [entry.command, entry])) };
+}
 
 /**
  * {@link invokeCommand} with a SPEC 13.2 bind refusal repaired rather than surfaced.
@@ -177,18 +214,16 @@ async function pooled<T, R>(items: readonly T[], limit: number, work: (item: T) 
 
 
 /**
- * DESCRIBE an endpoint and resolve its full invocation surface: send the reserved `describe`
- * command (untargeted, void args), then for every VISIBLE cluster fetch + verify its document
- * from the store and recompile each command's input/output contracts. The result lets a caller
- * invoke any visible command by name with no compile-time knowledge of the endpoint's schemas.
+ * Resolve an endpoint's invocation surface, verifying its clusters and recompiling the command
+ * schemas from the contract store. After a class publish refusal, the registry can supply the
+ * callable declarations directly. The handle still binds to the pinned describe's responder.
  *
  * `describe` itself pins no contract (§13.7), so it is issued as a raw void-arg request
  * ({@link describeEndpoint}), never through the digest-stamping {@link epCall}.
  *
- * `opts.commands` narrows the returned handle to those visible commands. The resolver still uses
- * the fresh describe as the authority for visibility, then fetches only the cluster documents and
- * schema closures needed by that subset. An absent requested command fails before any contract-store
- * read unless listed in `opts.optionalCommands`, which omits it from the handle instead. A follow
+ * `opts.commands` narrows the returned handle to that subset of commands and limits which
+ * contract artifacts the resolver fetches. An absent requested command fails unless listed in
+ * `opts.optionalCommands`, which omits it from the handle instead. A follow
  * caller can then refuse a missing reconciliation command before submitting its required action.
  * Omit `commands` to resolve the complete visible surface, as discovery callers require.
  */
@@ -197,7 +232,7 @@ export async function resolveService(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; minEpoch?: number; signal?: AbortSignal; commands?: readonly string[]; optionalCommands?: readonly string[] } = {},
+  opts: EndpointDiscoveryOptions = {},
 ): Promise<ResolvedService> {
   if (opts.commands !== undefined) {
     if (!Array.isArray(opts.commands) || opts.commands.length === 0)
@@ -218,10 +253,17 @@ export async function resolveService(
   // `deadlineMs` bounds the WHOLE resolve: the describe spends from it, and each closure walk is
   // budgeted with what remains, so a slow store read fails the resolve at the caller's deadline.
   const startedAt = performance.now();
-  const deadlineMs = opts.deadlineMs ?? 10_000;
-  const { answer, responder } = await describeEndpoint(nc, space, endpoint, caller, { ...opts, deadlineMs });
-  const store = await contractStoreContext(nc, space);
-  const visible = new Set<string>(answer.descriptor.clusters.flatMap((cl) => cl.commands));
+  const description = await describeEndpoint(nc, space, endpoint, caller, opts);
+  return resolveDescription(nc, space, caller, description, opts, startedAt);
+}
+
+async function resolveDescription(
+  nc: NatsConnection, space: string, caller: EpCaller, description: EndpointDiscovery, opts: EndpointDiscoveryOptions, startedAt: number,
+): Promise<ResolvedService> {
+  const { answer, responder, pinnedInstanceId, declarations, projectedCalls } = description;
+  const { endpoint, owner, clusters } = answer.descriptor;
+  const visible = new Set(declarations?.map(cmd => cmd.name) ?? clusters.flatMap(cl => cl.commands)
+    .filter(name => projectedCalls === undefined || projectedCalls.has(name)));
   const requested = opts.commands === undefined ? visible : new Set(opts.commands);
   const optional = new Set(opts.optionalCommands);
   for (const command of requested) {
@@ -234,46 +276,62 @@ export async function resolveService(
   // 17-command surface measured 70 strictly sequential reads, 22 of them re-reads; at a WAN RTT
   // that is the whole latency). Each closure walk is still internally sequential and its §13.7
   // bounds are still counted per walk — the concurrency is BETWEEN walks, so no limit is widened.
+  const walk = closureWalk(endpoint, opts, startedAt);
+  const store = await contractStoreContext(nc, space);
+  const declared: ClusterCommand[] = declarations ?? (await pooled(
+    clusters.filter(cl => cl.commands.some(command => requested.has(command))), RESOLVE_MAX_INFLIGHT_READS,
+    cl => {
+      opts.signal?.throwIfAborted();
+      return fetchClusterDocument(store, cl.digest, walk());
+    },
+  )).flatMap(doc => doc.commands);
+  // Keep document order for duplicate declarations in the direct describe path.
+  // Each command needs two closures, so the pool runs at half the read bound to keep the in-flight
+  // read count under it.
+  const resolved = await compileCommands(store, declared.filter(cmd => requested.has(cmd.name)), walk, opts.signal);
+  opts.signal?.throwIfAborted();
+  const commands = new Map<string, ResolvedCommand>();
+  for (const rc of resolved) {
+    if (projectedCalls === undefined) {
+      commands.set(rc.command, rc);
+      continue;
+    }
+    const forms = projectedCalls.get(rc.command)?.filter(form => rc.class === "ephemeral"
+      && (rc.targeted ? form.mode !== undefined && rc.modes.includes(form.mode) : form.mode === undefined));
+    if (forms?.length) commands.set(rc.command, {
+      ...rc, projectedForms: forms, modes: rc.modes.filter(mode => forms.some(form => form.mode === mode)),
+    });
+  }
+  if (projectedCalls !== undefined) {
+    for (const name of requested) {
+      if (!optional.has(name) && opts.commands !== undefined && !commands.has(name))
+        throw new EpEnvelopeError("not-found", `command "${name}" has no compatible projected form`, undefined, "not-executed");
+    }
+  }
+  return { endpoint, owner, caller, responder, commands, ...(pinnedInstanceId !== undefined ? { pinnedInstanceId } : {}),
+    ...(projectedCalls !== undefined ? { projected: true } : {}) };
+}
+
+function closureWalk(endpoint: string, opts: EndpointDiscoveryOptions, startedAt: number): () => ClosureWalk {
+  const deadlineMs = opts.deadlineMs ?? 10_000;
   const artifactMemo: ArtifactMemo = new Map();
-  const walk = (): ClosureWalk => {
+  return () => {
+    opts.signal?.throwIfAborted();
     const walkBudgetMs = Math.floor(deadlineMs - (performance.now() - startedAt));
     if (walkBudgetMs <= 0)
       throw new EpEnvelopeError("deadline-exceeded", `resolving ${endpoint} exhausted its ${deadlineMs}ms deadline before a contract-store read`);
     return { artifactMemo, walkBudgetMs, ...(opts.signal ? { signal: opts.signal } : {}) };
   };
-  const clusters = answer.descriptor.clusters.filter((cl) => cl.commands.some((command) => requested.has(command)));
-  const docs = await pooled(clusters, RESOLVE_MAX_INFLIGHT_READS, (cl) => {
-    opts.signal?.throwIfAborted();
-    return fetchClusterDocument(store, cl.digest, walk());
+}
+
+async function compileCommands(store: ContractStoreContext, declarations: ClusterCommand[], walk: () => ClosureWalk, signal?: AbortSignal): Promise<ResolvedCommand[]> {
+  const commands = await pooled(declarations, RESOLVE_MAX_INFLIGHT_READS / 2, async cmd => {
+    const [input, output] = await Promise.all([recompileClosure(store, cmd.inputDigest, walk()), recompileClosure(store, cmd.outputDigest, walk())]);
+    return { command: cmd.name, contract: { input, output }, class: cmd.class, targeted: cmd.targeted,
+      modes: cmd.modes ?? [], capability: cmd.capability, ...(cmd.action ? { action: true as const } : {}) };
   });
-  // Flattened in DOCUMENT ORDER first, then resolved concurrently and inserted in that same order:
-  // when two clusters declare one command name, last-in-document-order still wins, exactly as the
-  // sequential form did. Concurrency must not make the resolved surface depend on read timing.
-  const declared = docs.flatMap((doc) => doc.commands).filter((cmd) => requested.has(cmd.name)); // a describe VIEW may narrow a cluster's commands
-  // Each command needs two closures, so the pool runs at half the read bound to keep the in-flight
-  // read count under it.
-  const resolved = await pooled(declared, Math.max(1, RESOLVE_MAX_INFLIGHT_READS >> 1), async (cmd): Promise<ResolvedCommand> => {
-    opts.signal?.throwIfAborted();
-    // Each command recompiles its OWN validators (cheap, CPU-only) even when two commands share a
-    // closure digest: a compiled contract is not shared, only the artifact bytes behind it are.
-    const [input, output] = await Promise.all([
-      recompileClosure(store, cmd.inputDigest, walk()),
-      recompileClosure(store, cmd.outputDigest, walk()),
-    ]);
-    return {
-      command: cmd.name,
-      contract: { input, output },
-      class: cmd.class,
-      targeted: cmd.targeted,
-      modes: cmd.modes ?? [],
-      capability: cmd.capability,
-      ...(cmd.action ? { action: true as const } : {}),
-    };
-  });
-  opts.signal?.throwIfAborted();
-  const commands = new Map<string, ResolvedCommand>();
-  for (const rc of resolved) commands.set(rc.command, rc);
-  return { endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller, responder, commands, ...(opts.instanceId !== undefined ? { pinnedInstanceId: opts.instanceId } : {}) };
+  signal?.throwIfAborted();
+  return commands;
 }
 
 export type { SubmitAndFollowGoalOptions } from "./endpoint-goal-follow.js";

@@ -27,7 +27,7 @@ import type {
   PresenceStatus,
   RegistryEndpointsInput,
   RegistryEndpointsOutput,
-  ResolvedService,
+  DiscoveredService,
   SubmitAndFollowGoalOptions,
 } from "@cotal-ai/core";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
@@ -145,7 +145,7 @@ export interface LogicPort {
     /** The registry's listing as this session's credential sees it. */
     listEndpoints(input: RegistryEndpointsInput): Promise<{ unbound: true } | { unbound?: false; reply: EpAttributedReply; page?: RegistryEndpointsOutput }>;
     /** The resolved command surface of `endpoint`: compiled contracts and the caller, data only. */
-    describeService(endpoint: string, opts?: { refresh?: boolean; instanceId?: string }): Promise<ResolvedService>;
+    describeService(endpoint: string, opts?: { refresh?: boolean; instanceId?: string }): Promise<DiscoveredService>;
   };
 
   /** The event plane's view of the endpoint: exactly the members the event emitter uses, each
