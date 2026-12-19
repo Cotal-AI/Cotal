@@ -333,10 +333,14 @@ try {
   const asked: SessionCredentialRef[] = [];
   await sweepQuiet((ref) => { asked.push(ref); throw new Error("the fixture refuses this credential"); });
   const afterFailure = await quietLedger.read(quietId);
+  // The pass walks the STREAM, so one key is visited once per message written under it and every
+  // visit re-reads the current row: a row the pass could not mark is asked for again later in the
+  // same pass. The count is therefore not the invariant. What is: every ask is the SERVING half at
+  // the key core routed it to, the caller half is never asked for, and the mark stays unset.
+  const servingKey = epcredRowKey(MANAGER_ENDPOINT, quietInstance, quietRow.credServing);
   check("a revoke that fails leaves its mark unset, and the pass asked for the SERVING half alone, at the key core routed it to",
     afterFailure?.state === "expired" && afterFailure.revoked.serving === false && afterFailure.revoked.caller === false &&
-    asked.length === 1 && asked[0]!.id === quietRow.credServing &&
-    asked[0]!.key === epcredRowKey(MANAGER_ENDPOINT, quietInstance, quietRow.credServing),
+    asked.length >= 1 && asked.every((ref) => ref.id === quietRow.credServing && ref.key === servingKey),
     { asked, afterFailure });
 
   const retried: SessionCredentialRef[] = [];
@@ -360,7 +364,7 @@ try {
   await service?.close();
   for (const nc of connections) await nc.close().catch(() => {});
   await fx.close();
-  if (passed() + failed() !== 17) check(`cell count: ran ${passed() + failed()}, expected 17`, false);
+  if (passed() + failed() !== 18) check(`cell count: ran ${passed() + failed()}, expected 18`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);

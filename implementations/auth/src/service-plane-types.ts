@@ -8,6 +8,7 @@ import type { UserTokenIssuer } from "./issuer.js";
 import type { RemoteManagedAgentRuntimeDecision } from "./managed-agent-enrollment.js";
 import type { EndpointDeregisterGranter } from "./endpoint-deregister.js";
 import type { ChatAdmissionRequest, ChatRetireRequest, ChatRetireResult, ChatSessionAdmitted } from "./chat-session-authority.js";
+import type { SessionCloser } from "./session-ledger.js";
 import type { ServiceEndpointHost } from "./service-host-contract.js";
 import type { PlatformControlInput } from "./service-host.js";
 import type { ManagerCaller, ManagerInstanceCatalog } from "./service.js";
@@ -33,6 +34,11 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   /** Retire a chat session through the retirement barrier; a blocked barrier is `failed` with its
    *  pending reason, never success. */
   retireChatSession: (args: ChatRetireRequest) => Promise<ChatRetireResult>;
+  /** The SPEC §13.6 authenticated close: check the presenter against the authoritative row, move
+   *  the row terminal and revoke the serving credential. `instanceId` is required — the row's key
+   *  is instance-scoped, and this never falls back to the bare key. Every refusal is the one fixed
+   *  `permission-denied`, so the route cannot be walked as an oracle. */
+  closeSession: (args: { sessionId: string; instanceId: string; closer: SessionCloser }) => Promise<{ transitioned: boolean; fullyRevoked: boolean }>;
   /** `caller` picks the remedy an ambiguity refusal names: `--on` for the human (CLI) arm,
    *  `cotal agent-bearer`'s `--manager-instance` for the agent arm, the wire field otherwise. */
   selectManagerInstance: (owner: string, requested?: string, caller?: ManagerCaller) => Promise<string>;

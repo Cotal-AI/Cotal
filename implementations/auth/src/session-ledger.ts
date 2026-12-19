@@ -310,12 +310,29 @@ export function sessionCredentialRevoker(store: SessionAuthStore, registry: Life
 
 // ---- the authenticated close op ------------------------------------------------------------
 
-/** The authenticated presenter of a close: one of the session's two parties (their identity
- *  established by the auth path's own context, §9/§10) or the operator. */
+/** The authenticated presenter of a close: the session's HOLDER (identity taken from a verified
+ *  `session-caller` bearer, never from a request body) or the operator.
+ *
+ *  There is no serving closer. It rested on a `manager-caller` bearer proving the serving manager,
+ *  and that bearer does not: SPEC.md:1682-1688 lets either the human or the managed-agent exchange
+ *  mint it, and nothing checks that the requester IS the instance it names, so any principal of the
+ *  owner could close a session it is no party to. The serving manager never needed the route: it
+ *  moves its own rows terminal and revokes its own serving credential through its own ledger
+ *  (`plane.ts:288-311`). */
 export type SessionCloser =
   | { kind: "holder"; id: string; lifecycleUid: string }
-  | { kind: "serving"; endpoint: string; instanceId: string; epoch: number }
   | { kind: "operator" };
+
+/** The ONE refusal every unsuccessful close answers, whatever went wrong: an unknown session, a
+ *  session this caller is no party to, coordinates that name another row, and a row whose stored
+ *  bytes the parser refuses. Separate codes or messages would make the route an oracle a caller
+ *  could walk to learn which sessions exist and who holds them. */
+export const SESSION_CLOSE_REFUSAL = "no session with those coordinates is closable by this presenter (SPEC 13.6)";
+
+/** {@link SESSION_CLOSE_REFUSAL} as the thrown envelope. */
+function refuseClose(): EpEnvelopeError {
+  return new EpEnvelopeError("permission-denied", SESSION_CLOSE_REFUSAL);
+}
 
 /**
  * The §13.6 authoritative close: verify party membership against the AUTHORITATIVE row (never
@@ -341,22 +358,28 @@ export async function closeSession(
   assertStore(store);
   const ledger = kvSessionLedger(stores.sessions, args.instanceId);
   const hooks = { ledger, revokeCredential };
-  const row = await ledger.read(args.sessionId);
-  if (row === undefined)
-    throw new EpEnvelopeError("not-found", `session ${args.sessionId} has no ledger row (SPEC 13.6)`);
+  // A row the core parser refuses answers the SAME refusal as an absent one: no party check can
+  // run on bytes that are not a row, and telling "unreadable" from "not yours" rebuilds the oracle
+  // the fixed refusal removes. The sweep's §3.4 rule ends such a row; this route never writes it.
+  let row: SessionLedgerRow | undefined;
+  try {
+    row = await ledger.read(args.sessionId);
+  } catch {
+    throw refuseClose();
+  }
+  if (row === undefined) throw refuseClose();
   const c = args.closer;
   const member =
     c.kind === "operator" ||
-    (c.kind === "holder" && c.id === row.holder.principal && c.lifecycleUid === row.holder.lifecycleUid) ||
-    (c.kind === "serving" && c.endpoint === row.endpoint && c.instanceId === row.serving.instanceId && c.epoch === row.serving.epoch);
-  if (!member)
-    throw new EpEnvelopeError("permission-denied", `the presenter is not a party to session ${args.sessionId} (close is party- or operator-authenticated against the ledger row, SPEC 13.6)`);
-  // A PARTY close (holder/serving) always produces `closed`; only the OPERATOR may name a
-  // barrier-specific terminal reason (superseded/retired/expired). A party choosing a barrier
-  // reason would let one side stamp a lifecycle-barrier outcome it does not own.
+    (c.kind === "holder" && c.id === row.holder.principal && c.lifecycleUid === row.holder.lifecycleUid);
+  if (!member) throw refuseClose();
+  // A HOLDER close always produces `closed`; only the OPERATOR may name a barrier-specific
+  // terminal reason (superseded/retired/expired). A party choosing a barrier reason would let one
+  // side stamp a lifecycle-barrier outcome it does not own. The refusal is the fixed one: a holder
+  // who learned which reasons the operator may name would learn nothing about the row, but one
+  // message per rejected shape is one more string for a caller to tell cases apart by.
   const to: SessionTerminalState = c.kind === "operator" ? (args.to ?? "closed") : "closed";
-  if (c.kind !== "operator" && args.to !== undefined && args.to !== "closed")
-    throw new EpEnvelopeError("permission-denied", `a party close of session ${args.sessionId} produces only "closed"; a barrier-specific terminal reason is the operator's / the §13.1 barrier's (SPEC 13.6)`);
+  if (c.kind !== "operator" && args.to !== undefined && args.to !== "closed") throw refuseClose();
   const transitioned = await hooks.ledger.transitionTerminal(args.sessionId, to);
   // Containment: revoke both halves and report whether it COMPLETED. The row transition blocks
   // NEW release/connect, but a mint-time revocation is not verified live eviction (the §13.1

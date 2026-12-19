@@ -34,6 +34,7 @@ import { createAccount } from "@nats-io/nkeys";
 import {
   isReachable, EpEnvelopeError, createEndpointStreams, recordAtomicKey, LIFECYCLE_HEAD,
   mintLifecycleUid, contractDigest, commitSiblingIssuance, sessionLedgerKey, sessionLedgerKeyAt,
+  MANAGER_ENDPOINT,
   type SessionLedgerRow,
 } from "@cotal-ai/core";
 import {
@@ -125,20 +126,24 @@ try {
         lifecycleUid: HOLDER_UID, credentialId: `${sessionId}.c`, holderPrincipal: HOLDER_ID, sourceChain: ["root"], exp,
       });
       await finalizeAgentMint(registry, caller);
-      await writeEndpointGate(kv, ENDPOINT, instanceId, { state: "open", generation: 1, processEpoch: 7, registrationRevision: 1, nameAuthorityRevision: 1, principal: SERVING_PRINCIPAL });
-      const serveSeam = kvServeIssuanceGate(store, { endpoint: ENDPOINT, instanceId });
+      await writeEndpointGate(kv, MANAGER_ENDPOINT, instanceId, { state: "open", generation: 1, processEpoch: 7, registrationRevision: 1, nameAuthorityRevision: 1, principal: SERVING_PRINCIPAL });
+      const serveSeam = kvServeIssuanceGate(store, { endpoint: MANAGER_ENDPOINT, instanceId });
       const observed = (await serveSeam.observe())!;
       await serveSeam.stage({
         credentialId: `${sessionId}.s`, credentialKey: "UKEYUNPERSISTED", holderPrincipal: SERVING_PRINCIPAL,
-        endpoint: ENDPOINT, lifecycleUid: instanceId, sourceChain: [`session.${sessionId}`], state: "active",
+        endpoint: MANAGER_ENDPOINT, lifecycleUid: instanceId, sourceChain: [`session.${sessionId}`], state: "active",
         exp, generation: observed.generation, processEpoch: observed.processEpoch,
         registrationRevision: observed.registrationRevision, nameAuthorityRevision: observed.nameAuthorityRevision,
       } as never);
+      // The row names BARE credential ids and the manager endpoint, which is what the core parser
+      // accepts and what the key helpers recompute from: `cred.<uid>.<credCaller>` and
+      // `epcred.<endpoint>.<instanceId>.<credServing>` (AGTEC-9302). A row carrying the old
+      // key-shaped ids is refused by the parser, so it can no longer be planted here.
       const row: SessionLedgerRow = {
-        sessionId, endpoint: ENDPOINT, serving: { instanceId, epoch: 7 },
+        sessionId, endpoint: MANAGER_ENDPOINT, serving: { instanceId, epoch: 7 },
         holder: { principal: HOLDER_ID, lifecycleUid: HOLDER_UID }, grantSig: "session-ledger-fixture",
-        credCaller: `${HOLDER_UID}.${sessionId}.c`,
-        credServing: `${ENDPOINT}.${instanceId}.${sessionId}.s`,
+        credCaller: `${sessionId}.c`,
+        credServing: `${sessionId}.s`,
         revoked: { caller: false, serving: false }, state: "issuing", exp,
       };
       const ledger = ledgerAt(instanceId);
@@ -150,20 +155,27 @@ try {
 
     const iid6 = mintLifecycleUid();
     await plant(sid(6), iid6);
+    // A holder closer naming ANOTHER principal is not a party. There is no serving closer: a
+    // `manager-caller` bearer does not prove the serving instance, so that kind was dropped rather
+    // than left as a party-only power any principal of the owner could reach (AGTEC-9302 §5.1).
     await rejects("a NON-party closer is refused against the authoritative row",
-      () => closeSession(stores, revoke, { sessionId: sid(6), instanceId: iid6, closer: { kind: "serving", endpoint: ENDPOINT, instanceId: iid6, epoch: 99 } }), "permission-denied");
+      () => closeSession(stores, revoke, { sessionId: sid(6), instanceId: iid6, closer: { kind: "holder", id: `${OWNER}.someone-else`, lifecycleUid: HOLDER_UID } }), "permission-denied");
     const closed = await closeSession(stores, revoke, { sessionId: sid(6), instanceId: iid6, closer: { kind: "holder", ...PRESENTER } });
     c("a party close transitions the row terminal", closed.transitioned);
     const row6 = await ledgerAt(iid6).read(sid(6));
-    c("…closed durably, BOTH credentials revoked and marked",
-      row6?.state === "closed" && row6.revoked.caller && row6.revoked.serving, row6);
+    // The CALLER half is not acted on: no production writer stages a row at the caller id, and the
+    // flag is not required for the half to be collected (AGTEC-9302 §4).
+    c("…closed durably, the SERVING credential revoked and marked and the caller half untouched",
+      row6?.state === "closed" && row6.revoked.caller === false && row6.revoked.serving, row6);
     const revokedRow = async (key: string) => parseLedgerRow((await kv.get(key))!.value, key).state === "revoked";
-    c("…both NORMATIVE ledger rows are revoked in their own families",
-      await revokedRow(`cred.${HOLDER_UID}.${sid(6)}.c`) && await revokedRow(`epcred.${ENDPOINT}.${iid6}.${sid(6)}.s`));
+    c("…the serving NORMATIVE ledger row is revoked in its own family",
+      await revokedRow(`epcred.${MANAGER_ENDPOINT}.${iid6}.${sid(6)}.s`));
     const again = await closeSession(stores, revoke, { sessionId: sid(6), instanceId: iid6, closer: { kind: "operator" } });
     c("a second close is idempotent (no transition, marks already set)", !again.transitioned);
-    await rejects("closing an unknown session is not-found",
-      () => closeSession(stores, revoke, { sessionId: sid(7), instanceId: iid6, closer: { kind: "operator" } }), "not-found");
+    // ONE fixed refusal: an unknown session answers what a non-party answers, so the route cannot
+    // be walked to learn which sessions exist (AGTEC-9302 §5.2).
+    await rejects("closing an unknown session answers the SAME refusal a non-party gets",
+      () => closeSession(stores, revoke, { sessionId: sid(7), instanceId: iid6, closer: { kind: "operator" } }), "permission-denied");
 
     // A PARTY close cannot name a barrier-specific terminal reason; the operator's own close can.
     const iid42 = mintLifecycleUid();
@@ -188,7 +200,7 @@ try {
     const iid9 = mintLifecycleUid();
     await plant(sid(9), iid9);
     await rejects("a close naming ANOTHER serving instance cannot reach this session's row",
-      () => closeSession(stores, revoke, { sessionId: sid(9), instanceId: mintLifecycleUid(), closer: { kind: "operator" } }), "not-found");
+      () => closeSession(stores, revoke, { sessionId: sid(9), instanceId: mintLifecycleUid(), closer: { kind: "operator" } }), "permission-denied");
     const own = await closeSession(stores, revoke, { sessionId: sid(9), instanceId: iid9, closer: { kind: "operator" } });
     c("…while the same session closes at its OWN instance (the control for that refusal)", own.transitioned, own);
 
