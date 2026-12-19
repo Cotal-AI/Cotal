@@ -229,6 +229,32 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     await assert.rejects(() => resolve(), { code: "unsupported-version", outcome: "not-executed" });
     assert.equal(attempts.pinned.length, before);
   });
+  await t.test("visible resolution checks instance protocol before sending a pinned describe", async () => {
+    const unsupportedId = mintLifecycleUid();
+    const deadId = mintLifecycleUid();
+    const live = visibleRow.instances[1]!;
+    const unsupported = { ...live, instanceId: unsupportedId, protocol: { v: 2 as const } };
+    let unsupportedSends = 0;
+    const sub = serve(epIssuedInstanceServeFilter(space, endpoint, unsupportedId), { instanceId: unsupportedId, epoch: 19 }, () => {
+      unsupportedSends++;
+      return describe(endpoint, serviceClusters);
+    });
+    await nc.flush();
+    const before = attempts.pinned.length;
+    try {
+      answer = resolveData({ ...visibleRow, instances: [unsupported, live] });
+      assert.equal((await resolve()).pinnedInstanceId, live.instanceId);
+      for (const rows of [[unsupported, { ...live, instanceId: deadId }], [{ ...live, instanceId: deadId }, unsupported]]) {
+        answer = resolveData({ ...visibleRow, instances: rows });
+        await assert.rejects(() => resolve(), { code: "unavailable", outcome: "not-executed", message: `no describe responder for ${endpoint}` });
+      }
+      answer = resolveData({ ...visibleRow, instances: [unsupported] });
+      await assert.rejects(() => resolve(), { code: "unsupported-version", outcome: "not-executed" });
+      await nc.flush();
+      assert.equal(unsupportedSends, 0);
+      assert.deepEqual(attempts.pinned.slice(before), [live.instanceId]);
+    } finally { sub.unsubscribe(); }
+  });
   await t.test("a concurrent unanswered describe does not stop failover past a dead instance", async () => {
     const dead = { ...instances[0]!, instanceId: mintLifecycleUid() };
     answer = resolveData({ ...hiddenRow, instances: [dead, instances[1]!] });
