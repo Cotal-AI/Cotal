@@ -42,8 +42,9 @@ pointer() {
 # exact pointer, so a caller can leave everything as it is.
 pointed_run() {
   local text
-  [[ -e $state/$1 ]] || return 0
-  text=$(cat -- "$state/$1" 2>/dev/null) || return 1
+  [[ -e $state/$1 || -L $state/$1 ]] || return 0
+  [[ -f $state/$1 && ! -L $state/$1 ]] || return 1
+  text=$(head -c 4096 -- "$state/$1" 2>/dev/null) || return 1
   [[ $text =~ ^\{\"kind\":\"cotal-linux-package-update-pointer\",\"schema\":1,\"run\":\"([0-9a-f]{32})\"\}$ ]] || return 1
   printf '%s' "${BASH_REMATCH[1]}"
 }
@@ -254,8 +255,8 @@ install_deb() {
   run timeout -k 15 300 apt-get "${apt_opts[@]}" download "cotal=$target"
   shopt -s nullglob
   local files=(*.deb)
-  [[ ${#files[@]} == 1 && $(dpkg-deb -f "${files[0]}" Package) == cotal && $(dpkg-deb -f "${files[0]}" Version) == "$target" ]] || fail metadata
-  [[ -z $(dpkg-deb -f "${files[0]}" Replaces Breaks Conflicts) ]] || fail metadata
+  [[ ${#files[@]} == 1 && $(dpkg-deb -f "./${files[0]}" Package) == cotal && $(dpkg-deb -f "./${files[0]}" Version) == "$target" ]] || fail metadata
+  [[ -z $(dpkg-deb -f "./${files[0]}" Replaces Breaks Conflicts) ]] || fail metadata
   at_stage verify
   # Check the package against the installed dependencies, without allowing the resolver to change them. A simulation changes
   # nothing, so its failure is the update's requirements, recorded before the install stage.
@@ -267,7 +268,7 @@ install_deb() {
   pointer last-install.json
   at_stage install maybe
   failure=install
-  run timeout -k 30 600 dpkg --refuse-downgrade --install "${files[0]}"
+  run timeout -k 30 600 dpkg --refuse-downgrade --install "./${files[0]}"
   [[ $(installed_version) == "$target" ]] || fail install
 }
 
@@ -276,16 +277,16 @@ install_rpm() {
   run timeout -k 15 300 "$dnf" "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
   shopt -s nullglob
   local files=(*.rpm)
-  [[ ${#files[@]} == 1 && $(rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}' "${files[0]}") == "cotal $target $arch" ]] || fail metadata
-  [[ -z $(rpm -qp --obsoletes "${files[0]}") ]] || fail metadata
+  [[ ${#files[@]} == 1 && $(rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}' "./${files[0]}") == "cotal $target $arch" ]] || fail metadata
+  [[ -z $(rpm -qp --obsoletes "./${files[0]}") ]] || fail metadata
   at_stage verify
   mkdir "$work/keys"
   rpmkeys --dbpath "$work/keys" --import "$key" || fail signature
-  rpmkeys --dbpath "$work/keys" --define '_pkgverify_level signature' --checksig "${files[0]}" || fail signature
+  rpmkeys --dbpath "$work/keys" --define '_pkgverify_level signature' --checksig "./${files[0]}" || fail signature
   # The private keyring above authenticates the staged file. Do not import into the system RPM keyring.
   # The test transaction changes nothing, so its failure is the update's requirements, recorded before the install stage.
   failure=metadata
-  run timeout -k 15 120 rpm --nosignature -F --test "${files[0]}"
+  run timeout -k 15 120 rpm --nosignature -F --test "./${files[0]}"
   # The policy is read again just before the install: anything but the same positive decision installs nothing. A version the
   # policy now excludes is held, recorded as a hold at check like the first decision's, since a hold is refused before
   # anything changes; the record does not show that it was found here.
@@ -298,7 +299,7 @@ install_rpm() {
   pointer last-install.json
   at_stage install maybe
   failure=install
-  run timeout -k 30 600 rpm --nosignature -F "${files[0]}"
+  run timeout -k 30 600 rpm --nosignature -F "./${files[0]}"
   [[ $(installed_version) == "$target" ]] || fail install
 }
 
