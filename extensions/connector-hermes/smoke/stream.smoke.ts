@@ -38,7 +38,7 @@ const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT "));
 if (res.status !== 0 || !line) throw new Error(`the probe did not run:\n${res.stdout}\n${res.stderr}`);
 type Frame = { t: string; key: string; text?: string };
 type Draft = { success?: boolean; frames: Frame[]; error?: string };
-const out = JSON.parse(line.slice("RESULT ".length)) as Record<string, unknown> & Record<"d1" | "d2" | "same" | "other_chat" | "late" | "n1" | "n2" | "broken1" | "broken2" | "ws1" | "ws2" | "ws3" | "cut" | "after_done" | "early_late" | "early_next" | "unarmed", Draft> & { done: Frame[]; peer_done: Frame[]; reply: Record<string, unknown>[] };
+const out = JSON.parse(line.slice("RESULT ".length)) as Record<string, unknown> & Record<"d1" | "d2" | "same" | "other_chat" | "late" | "n1" | "n2" | "broken1" | "broken2" | "ws1" | "ws2" | "ws3" | "cut" | "after_done" | "early_late" | "early_next" | "unallocated_late" | "unarmed", Draft> & { done: Frame[]; peer_done: Frame[]; reply: Record<string, unknown>[] };
 const saved = readFileSync(journalPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as HermesJournalRecord);
 
 check("the adapter takes Hermes's drafts, the chat id Hermes 0.21 passes included", out.buttons === true);
@@ -52,7 +52,7 @@ check("another chat's draft streams under a key of its own", out.other_chat.fram
 const responses = saved.filter((r) => r.k === "assistant");
 check("a response recorded before any stream names none", out.first === null && responses[0]?.content === "before any stream" && responses[0]?.stream === undefined, out.first ?? responses[0]);
 check("the saved response names the stream its text streamed under", key !== undefined && responses[1]?.content === "Hello world." && responses[1]?.stream === key, responses[1]);
-check("a response on another platform closes no stream and is not recorded", responses.length === 6 && !responses.some((r) => r.content === "Elsewhere, saved."));
+check("a response on another platform closes no stream and is not recorded", responses.length === 7 && !responses.some((r) => r.content === "Elsewhere, saved."));
 check("a draft after its response was saved is dropped", key !== undefined && out.late.error === undefined && out.late.frames.length === 0, out.late);
 const k9 = out.n1.frames[0]?.key;
 const k10 = out.n2.frames.find((f) => f.t === "delta")?.key;
@@ -72,6 +72,17 @@ check("a short reply saved before its first draft keeps its text in the record, 
 const kNext = out.early_next?.frames.find((f) => f.t === "delta")?.key;
 check("and the next stretch, under a later draft id, streams and is closed by its record",
   isDeepStrictEqual(out.early_next?.frames, [{ t: "delta", key: kNext, text: "Next stretch" }]) && kNext !== undefined && responses[5]?.stream === kNext, [out.early_next, responses[5]]);
+// AGTEC-9321. The guard that drops a late draft is `draft_id <= _closed[chat]`, and `_closed` is
+// set from the consumer's id counter at the moment the response is saved. A draft queued before
+// the consumer ran has no id then, so the counter does not cover it and the draft arrives above
+// the recorded value. The text of record is streamed a second time, under a key of its own.
+const kUnalloc = out.unallocated_late?.frames.find((f) => f.t === "delta")?.key;
+check("UNFIXED (AGTEC-9321): a draft whose id is assigned after its response was saved is not dropped",
+  isDeepStrictEqual(out.unallocated_late?.frames, [{ t: "delta", key: kUnalloc, text: "Unallocated reply." }]),
+  out.unallocated_late);
+check("and the saved response named no stream, so that delta is a second copy of the text of record",
+  responses[6]?.content === "Unallocated reply." && responses[6]?.stream === undefined, responses[6]);
+
 check("a peer chat's stream no response closed ends when its message does", out.other_chat.frames.length === 1 && isDeepStrictEqual(out.peer_done, [{ t: "delta_end", key: out.other_chat.frames[0]!.key }]), out.peer_done);
 check("a reply a peer gets is trimmed, as Hermes trims a reply it does not stream",
   isDeepStrictEqual(out.reply, [{ t: "reply", target: { peerId: "peer" }, text: "Output: ok" }]), out.reply);

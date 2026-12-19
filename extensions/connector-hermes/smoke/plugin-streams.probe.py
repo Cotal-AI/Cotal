@@ -165,6 +165,15 @@ respond("operator", "Quick reply.")
 out["early_late"] = draft("operator", 20, "Quick reply.")
 out["early_next"] = draft("operator", 21, "Next stretch")
 respond("operator", "Next stretch, saved.")
+# AGTEC-9321. The draft id is assigned when the stream consumer RUNS, not when the draft is
+# queued, so a draft queued before the consumer started has no id while the response is being
+# saved: the counter still stands at the last id Hermes took, and the draft then arrives with a
+# HIGHER id than the save recorded. `early_late` above models an id already allocated at save
+# time, which is the case that works; this is the one that does not.
+_consumer.GatewayStreamConsumer._draft_id_counter = 25
+respond("operator", "Unallocated reply.")
+out["unallocated_late"] = draft("operator", 26, "Unallocated reply.")
+
 out["peer_done"] = done("dm:peer")
 
 before = len(client.frames)
