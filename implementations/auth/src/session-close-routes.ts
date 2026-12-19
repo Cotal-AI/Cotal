@@ -113,6 +113,9 @@ async function runClose(res: ServerResponse, ctx: HandlerCtx, args: { sessionId:
  */
 export async function handleSessionClose(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx): Promise<void> {
   if (req.method !== "POST") return send(res, 405, { error: "POST only", outcome: "not-executed" });
+  // As the public `/exchange` does: a browser is not a client of this surface, and keeping it off
+  // means no CORS story to get wrong on a route that revokes credentials.
+  if (req.headers.origin !== undefined) return send(res, 403, { error: "browser-origin requests are not served here", outcome: "not-executed" });
   if (!/^application\/json\b/.test(req.headers["content-type"] ?? ""))
     return send(res, 415, { error: "content-type must be application/json", outcome: "not-executed" });
   const header = req.headers.authorization;
