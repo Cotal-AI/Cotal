@@ -58,6 +58,7 @@ const sign = async (signer: SpaceAuth, name: Name, ttl: number, id = held[name])
   return mintCreds(signer, id, name === "goalWriter" ? "goal-writer" : name === "sessionLedger" ? "session-ledger" : "remote-manager", {
     principal: { owner, actor },
     ...(name === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(name === "sessionLedger" ? { sessionLedger: { instanceId: instanceId } } : {}),
     ...(name === "supervisor" || name === "executor" || name === "serve" ? { remoteManager: { instanceId, owner, actor } } : {}),
     expiresInSeconds: ttl,
   });

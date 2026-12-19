@@ -64,6 +64,7 @@ const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; console.l
 
 const S = "d32m", EP = "manager", EPJ = "jobsrv", CONN = "ibxconn0123456789";
 const SC_SID = "sessfixture0123456789ab"; // P2 item 6: a fixed session id for the session-caller fixture row
+const SL_IID = "sessledgerinstance00000000"; // P2 item 6: the serving instance the ledger fixture row is pinned to
 const UID = "u".repeat(26);
 const cap: EpCapability = { endpoint: EP, command: "spawn", target: { mode: "owner", tOwner: "u_abc" }, journal: true };
 
@@ -537,9 +538,11 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
   // authority that must survive the serving endpoint; splitting it from the rails on that lifetime
   // boundary is what removes the wildcard. The dedicated bucket makes its bucket-blind
   // STREAM.MSG.GET expose ONLY `session.>` rows (never the auth bucket's creds/gates) — the §13.9
-  // subject-blindness structural fix.
+  // subject-blindness structural fix. The write is pinned to the SERVING INSTANCE's own subtree, so
+  // one manager's ledger credential writes its own session rows and no other manager's; the read
+  // stays bucket-wide because the key rides a STREAM.MSG.GET payload and cannot be subject-limited.
   "session-ledger": { publish: [
-    `$KV.cotal_sessions_d32m.session.*`,
+    `$KV.cotal_sessions_d32m.session.sessledgerinstance00000000.*`,
     `$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m`,
     `$JS.API.STREAM.INFO.KV_cotal_sessions_d32m`,
     `$JS.API.INFO`,
@@ -601,7 +604,7 @@ put("drain-canceller", drainCancellerGrants(S, `cotal.${S}.epf.${EPJ}.eff.local.
   put("session-caller", { publish: scPerms.pub.allow, subscribe: scPerms.sub.allow });
   const ssPerms = permissionsFor("session-serving", S, { owner: "u_abc", actor: "cli", connId: CONN }, { sessionServing: { endpoint: EP, sessionId: SC_SID, epoch: 3 } }) as { pub: { allow: string[] }; sub: { allow: string[] } };
   put("session-serving", { publish: ssPerms.pub.allow, subscribe: ssPerms.sub.allow });
-  const slPerms = permissionsFor("session-ledger", S, { owner: "u_abc", actor: "cli", connId: CONN }, {}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const slPerms = permissionsFor("session-ledger", S, { owner: "u_abc", actor: "cli", connId: CONN }, { sessionLedger: { instanceId: SL_IID } }) as { pub: { allow: string[] }; sub: { allow: string[] } };
   put("session-ledger", { publish: slPerms.pub.allow, subscribe: slPerms.sub.allow });
 }
 

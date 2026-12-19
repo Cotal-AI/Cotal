@@ -51,6 +51,7 @@ const actors = remoteManagerActors(instanceId);
 const initialSign = (n: Duty) => mintCreds(auth, held[n], n === "goalWriter" ? "goal-writer" : n === "sessionLedger" ? "session-ledger" : n === "supervisor" ? "supervisor" : "remote-manager", {
   principal: { owner, actor: n === "serve" ? actors.supervisor : actors[n] }, expiresInSeconds: 12,
   ...(n === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(n === "sessionLedger" ? { sessionLedger: { instanceId: instanceId } } : {}),
   ...(["supervisor", "executor", "serve"].includes(n) ? { remoteManager: { instanceId, owner, actor: n === "serve" ? actors.supervisor : actors[n] } } : {}),
 });
 const staged = deferred<EpServeLedgerRow>(), release = deferred<void>(), renewalResult = deferred<{ ok: boolean; error?: string }>();

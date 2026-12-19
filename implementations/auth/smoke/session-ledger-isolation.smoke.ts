@@ -122,21 +122,21 @@ async function main() {
     const attachGrant = async () => { const reply = await call("attach", undefined, target); assert.ok(reply.ok); return (reply.data as any).grant; };
     const redeem = (grant: any, idpToken = token) => exchange({ idpToken, actor: "cli", view: "session-caller", sessionGrant: grant }, false);
     // The stand-in for a hosted Manager's own session-ledger credential: the minted profile the Manager holds.
-    ledgerConn = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger"), tls: false }), reconnect: false });
+    ledgerConn = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger", { sessionLedger: { instanceId: participant.state.instanceId } }), tls: false }), reconnect: false });
     const sessionKv = await new Kvm(ledgerConn).open(core.sessionsBucket(a.space));
-    const readRow = async (kv: typeof sessionKv, sessionId: string) => { const e = await kv.get(core.sessionLedgerKey(sessionId)); return e && e.operation === "PUT" ? { entry: e, row: e.json<core.SessionLedgerRow>() } : undefined; };
+    const readRow = async (kv: typeof sessionKv, sessionId: string, instanceId: string) => { const e = await kv.get(core.sessionLedgerKeyAt(instanceId, sessionId)); return e && e.operation === "PUT" ? { entry: e, row: e.json<core.SessionLedgerRow>() } : undefined; };
 
     // C4: a row stored under one key but naming another sessionId
     const claimed = await attachGrant(), victim = await attachGrant();
     check("C4 positive control: the legitimate holder redeems the claimed session", (await redeem(claimed)).status === 200);
-    const claimedRow = (await readRow(sessionKv, claimed.sessionId))!;
-    const victimRow = (await readRow(sessionKv, victim.sessionId))!;
+    const claimedRow = (await readRow(sessionKv, claimed.sessionId, claimed.serving.instanceId))!;
+    const victimRow = (await readRow(sessionKv, victim.sessionId, victim.serving.instanceId))!;
     assert.ok(claimedRow && victimRow);
-    await sessionKv.update(core.sessionLedgerKey(claimed.sessionId), JSON.stringify({ ...claimedRow.row, sessionId: victim.sessionId }), claimedRow.entry.revision);
+    await sessionKv.update(core.sessionLedgerKeyAt(claimed.serving.instanceId, claimed.sessionId), JSON.stringify({ ...claimedRow.row, sessionId: victim.sessionId }), claimedRow.entry.revision);
     const mismatched = await redeem(claimed);
     measurement("C4 a row whose sessionId differs from its key is refused at redemption and mints no bearer", mismatched.status !== 200 && mismatched.body.token === undefined);
-    const rewrittenRow = await readRow(sessionKv, claimed.sessionId);
-    if (rewrittenRow) await sessionKv.update(core.sessionLedgerKey(claimed.sessionId), JSON.stringify(claimedRow.row), rewrittenRow.entry.revision).catch(() => undefined);
+    const rewrittenRow = await readRow(sessionKv, claimed.sessionId, claimed.serving.instanceId);
+    if (rewrittenRow) await sessionKv.update(core.sessionLedgerKeyAt(claimed.serving.instanceId, claimed.sessionId), JSON.stringify(claimedRow.row), rewrittenRow.entry.revision).catch(() => undefined);
 
     // C3: a row served by another owner's hosted Manager is not redeemable by a rewritten holder
     rowWriter = await openAuthorityClient({ server: fx.servers, space: a.space, dataAccount: { pub: a.auth.account.pub, signingSeed: a.auth.account.signingSeed! }, label: `session-ledger-isolation:${a.space}`, grants: (id: string) => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
@@ -150,13 +150,13 @@ async function main() {
       const sessionId = core.mintSessionId(), serving = { instanceId: m.state.instanceId, epoch: m.epoch };
       const grant = core.mintSessionGrant({ space: a.space, endpoint: claimedRow.row.endpoint, sessionId, holder: { id: principal, lifecycleUid, processEpoch: 0 }, serving, ttlMs: 300_000, issuerKeyId: signer.keyId }, { sign: (input) => signer.sign(input) });
       const row = { ...claimedRow.row, sessionId, serving, holder: { principal, lifecycleUid }, grantSig: grant.sig, state: "active", exp: grant.exp };
-      await writerKv.create(core.sessionLedgerKey(sessionId), JSON.stringify(row));
+      await writerKv.create(core.sessionLedgerKeyAt(serving.instanceId, sessionId), JSON.stringify(row));
       return { sessionId, grant };
     };
     const foreign = await liveRow(otherParticipant, `${otherOwner}.cli`, otherUid);
     check("C3 positive control: the other owner's holder redeems the row its own Manager serves", (await redeem(foreign.grant, otherToken)).status === 200);
-    const foreignEntry = (await readRow(writerKv, foreign.sessionId))!;
-    await writerKv.update(core.sessionLedgerKey(foreign.sessionId), JSON.stringify({ ...foreignEntry.row, holder: { principal: `${owner}.cli`, lifecycleUid: ownerUid } }), foreignEntry.entry.revision);
+    const foreignEntry = (await readRow(writerKv, foreign.sessionId, otherParticipant.state.instanceId))!;
+    await writerKv.update(core.sessionLedgerKeyAt(otherParticipant.state.instanceId, foreign.sessionId), JSON.stringify({ ...foreignEntry.row, holder: { principal: `${owner}.cli`, lifecycleUid: ownerUid } }), foreignEntry.entry.revision);
     const own = await liveRow(participant, `${owner}.cli`, ownerUid);
     check("C3 control: the same owner redeems a row served by its own hosted Manager", (await redeem(own.grant)).status === 200);
     const rewritten = await redeem(foreign.grant);
@@ -170,10 +170,22 @@ async function main() {
     let liveReady = false;
     liveTransport = meshSessionTransport(liveNc, liveGrant); liveTransport.onReady(() => { liveReady = true; });
     check("C5 positive control: the session connection completes the terminal handshake", await until(() => liveReady));
-    const liveEntry = (await readRow(writerKv, liveGrant.sessionId))!;
-    await writerKv.update(core.sessionLedgerKey(liveGrant.sessionId), JSON.stringify({ ...liveEntry.row, holder: { principal: `${otherOwner}.cli`, lifecycleUid: otherUid } }), liveEntry.entry.revision);
+    const liveEntry = (await readRow(writerKv, liveGrant.sessionId, liveGrant.serving.instanceId))!;
+    await writerKv.update(core.sessionLedgerKeyAt(liveGrant.serving.instanceId, liveGrant.sessionId), JSON.stringify({ ...liveEntry.row, holder: { principal: `${otherOwner}.cli`, lifecycleUid: otherUid } }), liveEntry.entry.revision);
     const evictedAfterRewrite = await until(() => liveNc!.isClosed());
     measurement("C5 the session-connection sweep evicts the connection once the live row's holder is rewritten", evictedAfterRewrite);
+
+    // C6: the ledger credential is pinned to the instance it serves, so the BROKER refuses a write to
+    // another Manager's session row. `sessionKv` is a real minted `session-ledger` credential for the
+    // participant, and the two Managers are already proved distinct above.
+    const crossKey = core.sessionLedgerKeyAt(otherParticipant.state.instanceId, core.mintSessionId());
+    const ownKey = core.sessionLedgerKeyAt(participant.state.instanceId, core.mintSessionId());
+    const createAt = async (key: string) => { try { await sessionKv.create(key, JSON.stringify(claimedRow.row)); return "written"; } catch (e) { return (e as Error).message; } };
+    const ownResult = await createAt(ownKey);
+    check("C6 positive control: the ledger credential writes a row under its OWN serving instance", ownResult === "written");
+    const crossResult = await createAt(crossKey);
+    measurement("C6 the same credential cannot create a row under another Manager's serving instance",
+      crossResult !== "written" && /[Pp]ermission/.test(crossResult));
 
     // C1 (a host-local Manager row rewritten to name another owner) is not expressible here: the hosted
     // composition passes no local Manager (service-host.ts startAuthService), so no host-local gate can be a

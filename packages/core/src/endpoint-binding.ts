@@ -1430,17 +1430,27 @@ function selfMediatedGoalWriterRows(space: string, endpoint: string, connId: str
  *  structurally closing the §13.9 subject-blindness the auth bucket carries (creds + gates). The
  *  reply inbox is connection-scoped. NO auth-bucket, records-bucket, or messaging-plane grant.
  *
- *  NAMED RESIDUAL: `session.*` is one token wide and carries no endpoint component, because a
- *  `sessionId` is an opaque unguessable token with no endpoint inside it. So this credential can
- *  read and CAS any session row in its space, including another endpoint's. That was equally true
- *  of the credential it replaces; it is not a regression, and it is confined to ledger STATE — row
- *  state and credential ids — never to session bytes, which now require a per-session credential
- *  this profile cannot mint. */
-export function sessionLedgerGrants(space: string, connId: string): { publish: string[]; subscribe: string[] } {
+ *  The write is pinned to the SERVING INSTANCE's own subtree. A session row's key carries the
+ *  instance that serves it (`session.<instanceId>.<sessionId>`), so one manager's ledger credential
+ *  authorizes writes to its own sessions and to no other instance's. The credential it replaces held
+ *  `session.*`, one token wide and carrying no instance component, so it could CAS any session row
+ *  in its space including another manager's; that is the breadth this pin removes.
+ *
+ *  NAMED RESIDUAL: the READ stays bucket-wide. `kv.get` is a leader-served `STREAM.MSG.GET` whose
+ *  key rides the payload, so it cannot be subject-limited, and §13.6 requires a durable authority
+ *  that can still resolve a row after the endpoint serving it is gone. So this credential reads
+ *  every session row in its space and writes only its own, and the read is confined to ledger
+ *  STATE — row state and credential ids — never to session bytes, which require a per-session
+ *  credential this profile cannot mint. */
+export function sessionLedgerGrants(space: string, connId: string, instanceId: string): { publish: string[]; subscribe: string[] } {
   const SESS = sessionsBucket(space);
+  // Validated with the SAME token rule `sessionLedgerKeyAt` writes the key under, so a grant and the
+  // key it authorizes can never disagree on what an instance id is.
+  const iid = assertLifecycleToken(instanceId, "serving.instanceId");
   return {
     publish: [
-      `$KV.${SESS}.session.*`,              // ledger create/update — single-token key (`session.<id>`)
+      // ledger create/update — the serving instance's own subtree (`session.<instanceId>.<sessionId>`)
+      `$KV.${SESS}.session.${iid}.*`,
       `${JSAPI}.STREAM.MSG.GET.KV_${SESS}`, // kv.get: leader-served body-selected read, confined to the sessions bucket
       `${JSAPI}.STREAM.INFO.KV_${SESS}`,    // Kvm bind probe (§13.12)
       `${JSAPI}.INFO`,                       // JS-API context info (KV client)

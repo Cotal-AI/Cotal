@@ -15,7 +15,7 @@
  *            because §13.6 makes it the revocation authority that outlives the serving endpoint.
  */
 import {
-  permissionsFor, credentialLifetime, epsSubject, createSpaceAuth, mintCreds, credsClaims, newIdentity,
+  permissionsFor, credentialLifetime, epsSubject, sessionLedgerKeyAt, createSpaceAuth, mintCreds, credsClaims, newIdentity,
 } from "@cotal-ai/core";
 
 let ok = 0, fail = 0;
@@ -23,6 +23,8 @@ const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; console.l
 
 const SPACE = "sessserving", EP = "manager", EPOCH = 4;
 const A = "a".repeat(26), B = "b".repeat(26);
+/** The serving instance this ledger credential is minted for, and one that is not it. */
+const IID = "i".repeat(26), OTHER_IID = "j".repeat(26);
 const pr = { owner: "mgr", actor: "manager", connId: "conn0123456789abcdef" };
 const rows = (profile: "session-serving" | "session-ledger", opts: Record<string, unknown> = {}) => {
   const p = permissionsFor(profile, SPACE, pr, opts as never) as { pub?: { allow?: string[] }; sub?: { allow?: string[] } };
@@ -78,16 +80,41 @@ console.log("D. NO store reach: the serving side drives bytes and reads no ledge
 
 console.log("E. the LEDGER credential holds the bucket and NO rail");
 {
-  const l = rows("session-ledger");
+  const l = rows("session-ledger", { sessionLedger: { instanceId: IID } });
   const all = [...l.pub, ...l.sub];
   c("pub is EXACTLY [ ledger write, ledger read, bind probe, JS INFO ]",
-    JSON.stringify(l.pub) === JSON.stringify([`$KV.${SESS}.session.*`, `$JS.API.STREAM.MSG.GET.KV_${SESS}`, `$JS.API.STREAM.INFO.KV_${SESS}`, "$JS.API.INFO"]), l.pub);
+    JSON.stringify(l.pub) === JSON.stringify([`$KV.${SESS}.session.${IID}.*`, `$JS.API.STREAM.MSG.GET.KV_${SESS}`, `$JS.API.STREAM.INFO.KV_${SESS}`, "$JS.API.INFO"]), l.pub);
   c("sub is EXACTLY the connection-scoped reply inbox", JSON.stringify(l.sub) === JSON.stringify([inbox]), l.sub);
   c("NO eps row of any shape — the standing half has no rails to widen", !all.some((r) => r.includes(".eps.")), all);
   c("no auth-bucket row (creds/gates structurally unreachable)", !all.some((r) => r.includes("cotal_auth_")), all);
   c("no records-bucket row", !all.some((r) => r.includes("cotal_records_")), all);
-  c("the ONLY `*` is the single-token ledger key `session.*`", all.filter((r) => r.includes("*")).length === 1 && all.includes(`$KV.${SESS}.session.*`), all);
+  c("the ONLY `*` is the sessionId token under this instance's own subtree",
+    all.filter((r) => r.includes("*")).length === 1 && all.includes(`$KV.${SESS}.session.${IID}.*`), all);
   c("no broad `$KV.<sessions>.>`", !all.some((r) => r === `$KV.${SESS}.>` || r.endsWith(`.${SESS}.>`)), all);
+  // The write is pinned to the SERVING INSTANCE, so one manager's ledger credential authorizes its
+  // own session rows and no other manager's. `covers` is the broker's own subject-match rule: `*`
+  // matches one token, `>` matches the rest.
+  const covers = (grant: string, subject: string) => {
+    const g = grant.split("."), s = subject.split(".");
+    for (let i = 0; i < g.length; i++) {
+      if (g[i] === ">") return i === g.length - 1 && s.length > i;
+      if (i >= s.length || (g[i] !== "*" && g[i] !== s[i])) return false;
+    }
+    return g.length === s.length;
+  };
+  const mineKey = `$KV.${SESS}.${sessionLedgerKeyAt(IID, A)}`, theirsKey = `$KV.${SESS}.${sessionLedgerKeyAt(OTHER_IID, A)}`;
+  c("matcher control: `session.*` would have covered BOTH instances' rows (the breadth this removes)",
+    covers(`$KV.${SESS}.session.*`, `$KV.${SESS}.session.${A}`) && !covers(`$KV.${SESS}.session.*`, mineKey));
+  c("the write covers THIS instance's session row", l.pub.some((r) => covers(r, mineKey)), { mineKey, pub: l.pub });
+  c("the write covers NO row of another serving instance", !l.pub.some((r) => covers(r, theirsKey)), { theirsKey, pub: l.pub });
+  c("the write covers no key OUTSIDE the session family, under this instance or any other",
+    !l.pub.some((r) => covers(r, `$KV.${SESS}.epcred.${IID}.x`) || covers(r, `$KV.${SESS}.session.${IID}.${A}.extra`)), l.pub);
+  c("a pin that is not an instance-id token REFUSES rather than emitting a broadened subject",
+    ["", "*", ">", "a.b", "short", "A".repeat(26)].every((bad) => {
+      try { rows("session-ledger", { sessionLedger: { instanceId: bad } }); return false; } catch { return true; }
+    }));
+  c("the profile REFUSES with no pin at all (no unpinned ledger credential exists)",
+    (() => { try { rows("session-ledger"); return false; } catch { return true; } })());
 }
 
 console.log("F. lifetime classes: the rails are one-shot, only the ledger is standing");
