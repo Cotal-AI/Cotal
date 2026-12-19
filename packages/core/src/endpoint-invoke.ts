@@ -32,16 +32,39 @@ import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract
 export { BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
 export type { ResolvedCommand, ResolvedService } from "./endpoint-caller.js";
 
-/** Describe an endpoint, using registry discovery after an eligible class publish refusal. */
-export function describeEndpoint(
-  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions = {},
-): Promise<EndpointDiscovery> {
-  return discoverEndpoint(nc, space, endpoint, caller, opts, async (deadlineMs, signal) => {
+export type DiscoveredService = ResolvedService | (Pick<ResolvedService, "endpoint" | "owner" | "commands"> & { responder?: never });
+
+function registryDescriptor(nc: NatsConnection, space: string, caller: EpCaller) {
+  return async (deadlineMs: number, signal?: AbortSignal) => {
     const startedAt = performance.now();
     const description = await describeDirect(nc, space, REGISTRY_ENDPOINT, caller, { deadlineMs, signal, reportNoResponders: true });
     const commands = [REGISTRY_RESOLVE_COMMAND];
     return resolveDescription(nc, space, caller, description, { deadlineMs, signal, commands, optionalCommands: commands }, startedAt);
-  });
+  };
+}
+
+/** Describe an endpoint, using registry discovery after an eligible class publish refusal. */
+export function describeEndpoint(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions = {},
+): Promise<EndpointDiscovery> {
+  return discoverEndpoint(nc, space, endpoint, caller, opts, registryDescriptor(nc, space, caller));
+}
+
+/** Read the discoverable command surface without requiring an instance's invocation epoch. */
+export async function discoverService(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions = {},
+): Promise<DiscoveredService> {
+  const startedAt = performance.now();
+  const result = await discoverEndpoint(nc, space, endpoint, caller, opts, registryDescriptor(nc, space, caller), true);
+  if ("answer" in result) return resolveDescription(nc, space, caller, result, opts, startedAt);
+  const { owner } = result;
+  if (result.clusters.length === 0 && !result.declarations?.length) return { endpoint, owner, commands: new Map() };
+  const store = await contractStoreContext(nc, space);
+  const walk = closureWalk(endpoint, opts, startedAt);
+  const declarations = result.declarations ?? (await pooled(result.clusters, RESOLVE_MAX_INFLIGHT_READS, digest =>
+    fetchClusterDocument(store, digest, walk()))).flatMap(document => document.commands);
+  const entries = await compileCommands(store, declarations, walk, opts.signal);
+  return { endpoint, owner, commands: new Map(entries.map(entry => [entry.command, entry])) };
 }
 
 /**
@@ -239,7 +262,6 @@ async function resolveDescription(
 ): Promise<ResolvedService> {
   const { answer, responder, pinnedInstanceId, declarations, projectedCalls } = description;
   const { endpoint, owner, clusters } = answer.descriptor;
-  const deadlineMs = opts.deadlineMs ?? 10_000;
   const visible = new Set(declarations?.map(cmd => cmd.name) ?? clusters.flatMap(cl => cl.commands)
     .filter(name => projectedCalls === undefined || projectedCalls.has(name)));
   const requested = opts.commands === undefined ? visible : new Set(opts.commands);
@@ -254,13 +276,7 @@ async function resolveDescription(
   // 17-command surface measured 70 strictly sequential reads, 22 of them re-reads; at a WAN RTT
   // that is the whole latency). Each closure walk is still internally sequential and its §13.7
   // bounds are still counted per walk — the concurrency is BETWEEN walks, so no limit is widened.
-  const artifactMemo: ArtifactMemo = new Map();
-  const walk = (): ClosureWalk => {
-    const walkBudgetMs = Math.floor(deadlineMs - (performance.now() - startedAt));
-    if (walkBudgetMs <= 0)
-      throw new EpEnvelopeError("deadline-exceeded", `resolving ${endpoint} exhausted its ${deadlineMs}ms deadline before a contract-store read`);
-    return { artifactMemo, walkBudgetMs, ...(opts.signal ? { signal: opts.signal } : {}) };
-  };
+  const walk = closureWalk(endpoint, opts, startedAt);
   const store = await contractStoreContext(nc, space);
   const declared: ClusterCommand[] = declarations ?? (await pooled(
     clusters.filter(cl => cl.commands.some(command => requested.has(command))), RESOLVE_MAX_INFLIGHT_READS,
@@ -272,24 +288,7 @@ async function resolveDescription(
   // Keep document order for duplicate declarations in the direct describe path.
   // Each command needs two closures, so the pool runs at half the read bound to keep the in-flight
   // read count under it.
-  const resolved = await pooled(declared.filter(cmd => requested.has(cmd.name)), RESOLVE_MAX_INFLIGHT_READS / 2, async (cmd): Promise<ResolvedCommand> => {
-    opts.signal?.throwIfAborted();
-    // Each command recompiles its OWN validators (cheap, CPU-only) even when two commands share a
-    // closure digest: a compiled contract is not shared, only the artifact bytes behind it are.
-    const [input, output] = await Promise.all([
-      recompileClosure(store, cmd.inputDigest, walk()),
-      recompileClosure(store, cmd.outputDigest, walk()),
-    ]);
-    return {
-      command: cmd.name,
-      contract: { input, output },
-      class: cmd.class,
-      targeted: cmd.targeted,
-      modes: cmd.modes ?? [],
-      capability: cmd.capability,
-      ...(cmd.action ? { action: true as const } : {}),
-    };
-  });
+  const resolved = await compileCommands(store, declared.filter(cmd => requested.has(cmd.name)), walk, opts.signal);
   opts.signal?.throwIfAborted();
   const commands = new Map<string, ResolvedCommand>();
   for (const rc of resolved) {
@@ -310,6 +309,28 @@ async function resolveDescription(
     }
   }
   return { endpoint, owner, caller, responder, commands, ...(pinnedInstanceId !== undefined ? { pinnedInstanceId } : {}) };
+}
+
+function closureWalk(endpoint: string, opts: EndpointDiscoveryOptions, startedAt: number): () => ClosureWalk {
+  const deadlineMs = opts.deadlineMs ?? 10_000;
+  const artifactMemo: ArtifactMemo = new Map();
+  return () => {
+    opts.signal?.throwIfAborted();
+    const walkBudgetMs = Math.floor(deadlineMs - (performance.now() - startedAt));
+    if (walkBudgetMs <= 0)
+      throw new EpEnvelopeError("deadline-exceeded", `resolving ${endpoint} exhausted its ${deadlineMs}ms deadline before a contract-store read`);
+    return { artifactMemo, walkBudgetMs, ...(opts.signal ? { signal: opts.signal } : {}) };
+  };
+}
+
+async function compileCommands(store: ContractStoreContext, declarations: ClusterCommand[], walk: () => ClosureWalk, signal?: AbortSignal): Promise<ResolvedCommand[]> {
+  const commands = await pooled(declarations, RESOLVE_MAX_INFLIGHT_READS / 2, async cmd => {
+    const [input, output] = await Promise.all([recompileClosure(store, cmd.inputDigest, walk()), recompileClosure(store, cmd.outputDigest, walk())]);
+    return { command: cmd.name, contract: { input, output }, class: cmd.class, targeted: cmd.targeted,
+      modes: cmd.modes ?? [], capability: cmd.capability, ...(cmd.action ? { action: true as const } : {}) };
+  });
+  signal?.throwIfAborted();
+  return commands;
 }
 
 export type { SubmitAndFollowGoalOptions } from "./endpoint-goal-follow.js";

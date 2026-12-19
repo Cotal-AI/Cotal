@@ -13,7 +13,7 @@ import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { discoverService, resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
 import { RegistryDiscoveryError } from "./endpoint-discovery.js";
 import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
@@ -380,10 +380,24 @@ export class EndpointControlPlane {
     if (cached) return cached;
     const svc = await resolveService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
       deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, listing: this.listingCoordinates(),
+      presentedPublish: this.conn.watchDeletePermissions.get(this.conn.nc)?.(),
       ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
     });
     if (opts.instanceId === undefined) this.resolvedServices.set(endpoint, svc);
     return svc;
+  }
+
+  async discoverService(endpoint: string, opts: { refresh?: boolean; instanceId?: string } = {}): Promise<DiscoveredService> {
+    if (!this.conn.nc) throw new Error(this.notLiveMsg());
+    if (opts.instanceId !== undefined) return this.describeService(endpoint, opts);
+    if (opts.refresh) this.clearResolvedService(endpoint);
+    const cached = this.resolvedServices.get(endpoint);
+    if (cached && ![...cached.commands.values()].some(command => command.projectedForms !== undefined)) return cached;
+    const surface = await discoverService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
+      listing: this.listingCoordinates(), presentedPublish: this.conn.watchDeletePermissions.get(this.conn.nc)?.(),
+    });
+    if (surface.responder !== undefined) this.resolvedServices.set(endpoint, surface);
+    return surface;
   }
 
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
@@ -541,15 +555,14 @@ export class EndpointControlPlane {
       const needed = opts.follow ? [command, "goal-result"] : [command];
       const classSelected = opts.instanceId === undefined && opts.classInstanceId === undefined;
       const full = classSelected ? this.resolvedServices.get(endpoint) : undefined;
-      if (full && needed.every((name) => full.commands.has(name) && full.commands.get(name)?.projectedForms === undefined)) return full;
+      if (full && needed.every(name => full.commands.has(name) && !full.commands.get(name)?.projectedForms)) return full;
       const cacheKey = [...needed].sort().join("\u0000");
       const commandCache = classSelected ? this.resolvedCommandServices.get(endpoint) : undefined;
       const cached = commandCache?.get(cacheKey);
       if (cached) return cached;
       const svc = await resolveService(nc, this.identity.space, endpoint, caller, {
-        deadlineMs,
-        signal,
-        listing: this.listingCoordinates(),
+        deadlineMs, signal, listing: this.listingCoordinates(),
+        presentedPublish: this.conn.watchDeletePermissions.get(nc)?.(),
         invocation: { command, target: opts.target },
         commands: needed,
         ...(opts.follow && command !== "goal-result" ? { optionalCommands: ["goal-result"] } : {}),

@@ -98,8 +98,9 @@ says so. See [SPEC §13.20](../SPEC.md#1320-registry).
 Core clients accept listings from registry revisions 1 and 2. Registry hosts still serve
 revision 1, so `resolve` is unavailable and `see` is inactive.
 
-When a broker refuses the class `describe` publish for a non-reserved endpoint, an agent with
-a listing generation asks the registry to resolve the name. An explicit instance and a reserved
+When a broker refuses the class `describe` publish for a non-reserved endpoint, the agent asks
+the registry to resolve the name if its presented credential proves permission for that request.
+Opaque credentials without that evidence keep the original broker refusal. An explicit instance and a reserved
 endpoint keep their direct `describe` path. A registry refusal of `not visible` is final. If the
 broker reports no registry responder, the agent reports that resolution is not open yet without
 retrying the class `describe`.
@@ -124,7 +125,8 @@ command instead of the endpoint's own class `describe`, and the listing reports
   unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
   be read.
 
-`cotal_describe` and `cotal_invoke` use the resolved instance's pinned `describe` for its epoch.
+`cotal_describe` can read command contracts from a registry result without an instance epoch.
+`cotal_invoke` uses the resolved instance's pinned `describe` for its epoch.
 When `see` is allowed, the descriptor can disclose all of its clusters. The invocation handle
 only includes commands with a projected form on the caller's rail for the pinned instance.
 The client also checks the actual request against the form before sending it. A command in

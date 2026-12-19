@@ -19,6 +19,7 @@ import {
 type RegistryDescribe = (deadlineMs: number, signal?: AbortSignal) => Promise<ResolvedService>;
 type RegistryCallOptions = { deadlineMs?: number; signal?: AbortSignal };
 
+
 function checkContract(service: ResolvedService, command: string): void {
   const theirs = service.commands.get(command)?.contract;
   if ([REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2].some((contracts) => {

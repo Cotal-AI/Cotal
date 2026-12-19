@@ -695,14 +695,14 @@ export class CotalEndpoint extends EventEmitter {
     return this.controlPlane.followServiceGoal(endpoint, submit, deadlineMs, opts);
   }
 
-  /** The resolved, digest-verified command surface of `endpoint` as this connection's caller sees
-   *  it. Unpinned calls cache the complete discovery surface, and `refresh` drops both the full
-   *  handle and any command-specific invocation handles. `instanceId` selects one instance without
-   *  reading or populating either class cache, as a pinned invoke does. The caller's existing
-   *  credential must permit that route. */
+  /** Resolve a digest-verified invocation handle. `refresh` clears both class caches.
+   *  An explicit `instanceId` bypasses those caches and requires its pinned grant. */
   async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string } = {}): Promise<ResolvedService> {
     return this.controlPlane.describeService(endpoint, opts);
   }
+
+  /** Read command contracts without binding an invocation. */
+  discoverService = this.controlPlane.discoverService.bind(this.controlPlane);
 
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
    *  other connection reads the listing generation the issuer bound to the credential it presented,

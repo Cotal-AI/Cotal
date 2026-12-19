@@ -1079,7 +1079,8 @@ export function cotalToolSpecs(
               input: (c.contract.input.validate as { schema?: unknown }).schema,
               inputDigest: c.contract.input.closureDigest,
             }));
-          return endpointData(`${svc.endpoint}: owner ${svc.owner}, instance ${svc.responder.instanceId}, epoch ${svc.responder.epoch}, ${commands.length} commands.`, commands);
+          const responder = svc.responder ? `, instance ${svc.responder.instanceId}, epoch ${svc.responder.epoch}` : "";
+          return endpointData(`${svc.endpoint}: owner ${svc.owner}${responder}, ${commands.length} commands.`, commands);
         } catch (e) {
           return endpointFailure(`Couldn't describe ${endpoint}`, e);
         }

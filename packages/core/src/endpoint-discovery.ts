@@ -5,13 +5,17 @@ import {
 import { EpEnvelopeError, EP_UNANSWERED, type EpErrorCode } from "./endpoint-error.js";
 import { isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
 import { registryListingCaller, resolveRegistryEndpoint } from "./registry-client.js";
-import { REGISTRY_ENDPOINT, RESERVED_ENDPOINTS, type RegistryForm, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
+import { issuedPermitsPattern, type IssuedSubjectPermission } from "./issued-authority.js";
+import { epRequestGrantRows } from "./endpoint-grants.js";
+import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_GRANT, RESERVED_ENDPOINTS, type RegistryForm, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
 import { coversProjectedCall, projectedCallValues, projectedTargetPositions } from "./registry-call-coverage.js";
 import { subjectTarget, type EpVerbTarget } from "./endpoint-call.js";
 
 export interface EndpointDiscoveryOptions extends DescribeOptions {
   /** Presented credential coordinates for a listing generation on a legacy service rail. */
   listing?: { connId: string; exp: number };
+  /** Native publish permissions of the authenticated credential on this connection. */
+  presentedPublish?: IssuedSubjectPermission;
   commands?: readonly string[];
   optionalCommands?: readonly string[];
   /** Select a covered instance for this command and target when resolving for an invocation. */
@@ -24,6 +28,26 @@ export interface EndpointDiscovery extends AttributedDescribe {
   declarations?: RegistryResolveDeclaration[];
   /** Forms for the instance-bound invocation path, present only for a visible registry row. */
   projectedCalls?: Map<string, RegistryForm[]>;
+}
+
+export interface RegistryDiscoverySurface {
+  endpoint: string;
+  owner: string;
+  clusters: string[];
+  declarations?: RegistryResolveDeclaration[];
+}
+
+function registrySurface(row: RegistryResolveOutput["rows"][number]): RegistryDiscoverySurface {
+  if (row.owner === undefined) throw new EpEnvelopeError("internal", "reserved endpoint in registry discovery", undefined, "not-executed");
+  const verified = row.instances.filter(item => item.artifacts === "verified");
+  const supported = verified.filter(item => item.protocol.v === 1);
+  const hidden = row.commands.filter(command => "declarations" in command);
+  if (hidden.length > 0) return { endpoint: row.endpoint, owner: row.owner, clusters: [],
+    declarations: hidden.flatMap(command => command.declarations.length === 1 ? command.declarations : []) };
+  if (supported.length === 0 && verified.length > 0)
+    throw new EpEnvelopeError("unsupported-version", "endpoint discovery does not implement any verified instance protocol", undefined, "not-executed");
+  const clusters = supported.flatMap(item => "clusterDigests" in item ? item.clusterDigests as string[] : []);
+  return { endpoint: row.endpoint, owner: row.owner, clusters: [...new Set(clusters)] };
 }
 
 /** Registry discovery has already tried the class describe. Connection and command recovery must
@@ -105,10 +129,18 @@ async function describeListedInstance(
   throw noMatch ?? last ?? new EpEnvelopeError("unavailable", "no registered instance can be bound for this resolution", undefined, "not-executed");
 }
 
-export async function discoverEndpoint(
+export function discoverEndpoint(
   nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
   describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1],
-): Promise<EndpointDiscovery> {
+): Promise<EndpointDiscovery>;
+export function discoverEndpoint(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
+  describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1], discoveryOnly: true,
+): Promise<EndpointDiscovery | RegistryDiscoverySurface>;
+export async function discoverEndpoint(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
+  describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1], discoveryOnly = false,
+): Promise<EndpointDiscovery | RegistryDiscoverySurface> {
   const deadline = performance.now() + (opts.deadlineMs ?? 10_000);
   const remaining = () => {
     opts.signal?.throwIfAborted();
@@ -120,10 +152,12 @@ export async function discoverEndpoint(
     const description = await describeEndpoint(nc, space, endpoint, caller, opts);
     return { ...description, ...(opts.instanceId !== undefined ? { pinnedInstanceId: opts.instanceId } : {}) };
   } catch (refusal) {
-    if (!(refusal instanceof BrokerDescribeRefusal) || refusal.code !== "permission-denied" || refusal.outcome !== "not-executed"
+    if (!(refusal instanceof BrokerDescribeRefusal) || refusal.code !== "permission-denied" || refusal.outcome !== "not-executed" || opts.presentedPublish === undefined
       || opts.instanceId !== undefined || opts.classInstanceId !== undefined || RESERVED_ENDPOINTS.some(name => name === endpoint)) throw refusal;
     const listing = isIssuedCaller(caller) ? caller : opts.listing && await registryListingCaller(nc, space, caller, opts.listing, Math.min(3000, remaining()));
     if (listing === undefined) throw refusal;
+    const [resolveRow] = epRequestGrantRows(space, REGISTRY_RESOLVE_GRANT, listing);
+    if (!resolveRow || !issuedPermitsPattern(opts.presentedPublish, resolveRow)) throw refusal;
     try {
       const result = await resolveRegistryEndpoint(space, describeRegistry, { nc, caller: listing }, { endpoint }, {
         deadlineMs: remaining(), signal: opts.signal,
@@ -135,6 +169,7 @@ export async function discoverEndpoint(
       }
       if (result.resolution === undefined)
         throw new EpEnvelopeError("internal", "a successful registry resolve did not return a row", undefined, "not-executed");
+      if (discoveryOnly) return registrySurface(result.resolution.rows[0]);
       return await describeListedInstance(nc, space, caller, result.resolution.rows[0], opts, remaining);
     } catch (e) {
       // Only a broker control frame counts as a closed registry; a host's own unavailable reply
