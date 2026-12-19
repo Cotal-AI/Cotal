@@ -1,5 +1,10 @@
 # Upgrading a running deployment
 
+## Endpoint presence checks
+
+This update adds the authority's read-only endpoint presence check. Updating a space does not
+activate `see`, alter credentials, or change which endpoints are listed.
+
 ## Registry client compatibility
 
 Core clients can list endpoints from either registry revision 1 or revision 2. Hosts continue

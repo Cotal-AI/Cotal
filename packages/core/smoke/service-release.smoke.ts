@@ -12,7 +12,8 @@ import { Kvm } from "@nats-io/kv";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   authorizeServeGrant, contractDigest, createEndpointStreams, credentialIdOf, epAuthBucket, epcredRowKey, epgateKey,
-  endpointRegistrationBarrier, finalizeServeIssuance, isReachable, mintLifecycleUid, mintServiceCalloutJwt, openRecordsBucket, principalKey,
+  createSpaceAuth, endpointRegistrationBarrier, finalizeServeIssuance, isReachable, jwtFromCreds, mintCreds,
+  mintLifecycleUid, mintPublicUserJwt, mintServiceCalloutJwt, newIdentity, openRecordsBucket, presenceBucket, principalKey, subjectsOverlap,
   parseEndpointGate, parseLedgerRow, reconcileEndpointGate, registerServiceInstance, recordSpecKey, RECORD_KINDS,
   serveIssuanceGateKv, type EndpointGateRow, type EpIssuanceGate, type ServiceGateAuthority,
 } from "../src/index.js";
@@ -21,6 +22,19 @@ const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 
 const space = "service-release", endpoint = "org.example.release", owner = `u_${"a".repeat(26)}`, actor = "fixture";
+
+function assertNoPresenceWrite(profile: string, jwt: string) {
+  const { pub } = decode(jwt).nats as { pub?: { allow?: string[] } };
+  const allow = pub?.allow ?? [];
+  assert.ok(allow.length > 0, `${profile}: a missing publish allowlist does not confine writes`);
+  const bucket = presenceBucket(space);
+  const writes = [`$KV.${bucket}.>`, `$JS.API.STREAM.PURGE.KV_${bucket}`,
+    `$JS.API.STREAM.MSG.DELETE.KV_${bucket}`, `$JS.API.STREAM.UPDATE.KV_${bucket}`,
+    `$JS.API.STREAM.DELETE.KV_${bucket}`];
+  assert.deepEqual(allow.filter((row) => writes.some((subject) => subjectsOverlap(row, subject))), [],
+    `RB23: ${profile} holds no presence write row`);
+}
+
 const port = await freePort(), servers = `nats://127.0.0.1:${port}`;
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const broker = spawn("nats-server", ["-js", "-sd", dir, "-p", String(port), "-a", "127.0.0.1"], { stdio: "ignore" });
@@ -147,6 +161,7 @@ try {
   const mintArgs = { serve: grant, gate: native, principal: { owner, actor }, connection: serviceConnection,
     inboxNonce, admittedAt, accessExpiresAt, expiresAt: accessExpiresAt, pluginChannelsEnabled: false };
   const minted = await mintServiceCalloutJwt(mintAuth, mintArgs), claims = decode(minted.jwt);
+  assertNoPresenceWrite("native service callout", minted.jwt);
   assert.equal(minted.credentialId, credentialIdOf(minted.jwt));
   assert.equal(claims.name, principalKey(owner, actor).name, "callout authorized_user identifies the actual serving principal");
   assert.equal(claims.sub, serviceConnection.userNkey);
@@ -171,6 +186,15 @@ try {
   const ordinaryGrant = await authorizeServeGrant(records, { space, endpoint, instanceId: ordinaryId, epoch: 1, holder: { owner },
     authority: { authorize: () => ({ authorized: true, revision: 1 }) }, readProcessEpoch: () => 1,
     readClusterArtifact: (digest) => documents.get(digest) });
+  const auth = await createSpaceAuth(space);
+  const serveIssuance = serveIssuanceGateKv(kv, space, { endpoint, instanceId: ordinaryId });
+  const opts = { endpointServe: ordinaryGrant, serveIssuance, principal: { owner, actor } };
+  const creds = await mintCreds(auth, newIdentity(), "endpoint-serve", opts);
+  const jwt = jwtFromCreds(creds);
+  assert.ok(jwt, "the endpoint-serve mint returns a user JWT");
+  assertNoPresenceWrite("endpoint-serve credentials", jwt);
+  const publicMint = await mintPublicUserJwt(auth, newIdentity().id, "endpoint-serve", opts);
+  assertNoPresenceWrite("endpoint-serve public-JWT mint", publicMint.jwt);
   await finalizeServeIssuance(serveIssuanceGateKv(kv, space, { endpoint, instanceId: ordinaryId }), ordinaryGrant,
     { credentialId: mintLifecycleUid(), credentialKey: "fixture-key", holderActor: actor, sourceChain: ["root"], exp: Math.floor(Date.now() / 1000) + 30 });
   await assert.rejects(finalizeServeIssuance(serveIssuanceGateKv(kv, space, { endpoint, instanceId: ordinaryId }), ordinaryGrant,

@@ -162,6 +162,10 @@ missing either `run` input keeps ordinary legacy commands. Without signed `run`,
 `run-start`; with signed `run` but no eligible parent, the manager refuses with
 `ai.cotal.ep.unbound-caller-authority`. A failed issuance never retries on that rail.
 
+Credentials dedicated to serving a registered instance, including native service callout
+credentials, carry no permission to write presence. A manager's roster card comes from its
+separate supervisor credential.
+
 The registry's `endpoints` question ([control surface](control-discovery.mdx#listing-what-a-space-offers))
 also needs a generation, because the registry reads the caller's recorded ceiling. A credential on
 the legacy rail can carry a **listing generation** for it: one `ep.v1` request row that reaches
