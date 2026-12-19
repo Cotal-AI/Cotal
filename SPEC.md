@@ -7296,10 +7296,11 @@ read. Where `see` is evaluated, it lists an endpoint only when the caller's `see
 allowed, and lists it with empty `commands` when the caller may call none of them. A listed
 non-reserved endpoint's row keeps the shape above, and its instances' `state` and its `commands`
 and `unprojected` are resolved as `resolve` resolves them for a caller that may see the endpoint,
-from the same two sets (below). For a reserved endpoint (§15.7), `endpoints` lists only the
-instances its reserved projection covers, from the recorded ceiling alone, and leaves the endpoint
-out when none is covered. Either way an answer never names a command or form the ceiling does not
-cover.
+from the same two sets (below). Where `see` is evaluated, a reserved endpoint (§15.7) is listed
+with only the instances its reserved projection covers, from the recorded ceiling alone, and is left
+out when none is covered. Where `see` is not evaluated, a reserved endpoint is listed by the same
+rule as any other endpoint. In every case an answer never names a command or form the ceiling does
+not cover.
 
 **The ceiling.** On a space with a permission system the request rides `ep.v1` (§13.15). The
 registry reads the ceiling recorded for the generation the broker pinned on the subject, with a
