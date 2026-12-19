@@ -113,20 +113,20 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 16 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 17 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
-check("the agent cluster is ai.cotal.agent revision 16 with the queue commands",
-  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 16
-  && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move", agentDoc.commands.map((c) => c.name));
+check("the agent cluster is ai.cotal.agent revision 17 with the MCP change commands",
+  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 17
+  && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move,mcp-templates,mcp-change,mcp-change-state", agentDoc.commands.map((c) => c.name));
 check("every command is ephemeral, untargeted and without modes",
   agentDoc.commands.every((c) => c.class === "ephemeral" && c.targeted === false && c.modes === undefined));
 check("the prompt commands admit owner and grant; the other commands admit owner only",
   agentDoc.commands.map((c) => `${c.name}:${c.authorities?.join("+")}`).join()
-    === "prompts:owner+grant,prompt:owner+grant,prompt-answer:owner+grant,commands:owner,command:owner,command-cancel:owner,command-state:owner,interrupt:owner,set-name:owner,turn:owner,usage:owner,set-model:owner,set-label:owner,sent:owner,sent-item:owner,steer:owner,options:owner,set-option:owner,native-controls:owner,native-action:owner,native-action-state:owner,model-choices:owner,turn-now:owner,queue:owner,queue-move:owner",
+    === "prompts:owner+grant,prompt:owner+grant,prompt-answer:owner+grant,commands:owner,command:owner,command-cancel:owner,command-state:owner,interrupt:owner,set-name:owner,turn:owner,usage:owner,set-model:owner,set-label:owner,sent:owner,sent-item:owner,steer:owner,options:owner,set-option:owner,native-controls:owner,native-action:owner,native-action-state:owner,model-choices:owner,turn-now:owner,queue:owner,queue-move:owner,mcp-templates:owner,mcp-change:owner,mcp-change-state:owner",
   agentDoc.commands.map((c) => `${c.name}:${c.authorities?.join("+")}`));
 check("each command names its capability; queue is a sent read and queue-move is a command run",
   agentDoc.commands.map((c) => c.capability).join()
-    === "agent.prompts.read,agent.prompts.read,agent.prompts.answer,agent.commands.read,agent.commands.run,agent.commands.run,agent.commands.read,agent.turn.interrupt,agent.profile.write,agent.turn.start,agent.usage.read,agent.model.write,agent.profile.write,agent.sent.read,agent.sent.read,agent.turn.steer,agent.options.read,agent.options.write,agent.native.read,agent.native.write,agent.native.read,agent.model.read,agent.turn.now,agent.sent.read,agent.commands.run",
+    === "agent.prompts.read,agent.prompts.read,agent.prompts.answer,agent.commands.read,agent.commands.run,agent.commands.run,agent.commands.read,agent.turn.interrupt,agent.profile.write,agent.turn.start,agent.usage.read,agent.model.write,agent.profile.write,agent.sent.read,agent.sent.read,agent.turn.steer,agent.options.read,agent.options.write,agent.native.read,agent.native.write,agent.native.read,agent.model.read,agent.turn.now,agent.sent.read,agent.commands.run,agent.native.read,agent.native.write,agent.native.read",
   agentDoc.commands.map((c) => c.capability));
 check("the declared digests are the compiled contracts' closure digests",
   agentDoc.commands.every((c) => AGENT_CONTRACTS[c.name].input.closureDigest === c.inputDigest && AGENT_CONTRACTS[c.name].output.closureDigest === c.outputDigest));
@@ -330,7 +330,7 @@ check("the serve subscribe row has the request's 15 tokens and the reply row the
   serve.sub[0].split(".").length === 15 && serve.pub[0].split(".").length === 13);
 const own = epPrincipalOwnerGrantRows(SPACE, web);
 check("owner rows cover the declared owner commands with the caller's owner pinned in the head",
-  own.pub.join("|") === ["describe", "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices", "turn-now", "queue", "queue-move"]
+  own.pub.join("|") === ["describe", "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices", "turn-now", "queue", "queue-move", "mcp-templates", "mcp-change", "mcp-change-state"]
     .map((cmd) => `${P}.ep.prin.agent.u_alice.*.*.*.${cmd}.owner.u_alice.web.${CUID}.*`).join("|"), own.pub);
 check("owner rows: one reply read with the caller triple pinned", own.sub.join("|") === `${P}.ep.prin-reply.*.*.*.*.*.u_alice.web.${CUID}.*`);
 const grantee: EpCaller = { owner: "u_bob", actor: "builder", uid: UID2 };
@@ -358,10 +358,10 @@ throws("no grant row reads one sent item: sent-item admits owner only", () => ep
 throws("no grant row steers a turn: steer admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["steer"]), "admits");
 throws("no grant row reads settings: options admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["options"]), "admits");
 throws("no grant row writes a setting: set-option admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["set-option"]), "admits");
-for (const cmd of ["native-controls", "native-action", "native-action-state", "model-choices", "turn-now", "queue", "queue-move"])
+for (const cmd of ["native-controls", "native-action", "native-action-state", "model-choices", "turn-now", "queue", "queue-move", "mcp-templates", "mcp-change", "mcp-change-state"])
   throws(`no grant row reaches native controls: ${cmd} admits owner only`, () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, [cmd]), "admits");
 check("the (command, word) pairs come from the cluster constant",
-  principalRouteCommands("owner").join() === "describe,prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move"
+  principalRouteCommands("owner").join() === "describe,prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move,mcp-templates,mcp-change,mcp-change-state"
   && principalRouteCommands("grant").join() === "describe,prompts,prompt,prompt-answer" && Object.isFrozen(principalRouteCommands("owner")),
   { owner: principalRouteCommands("owner"), grant: principalRouteCommands("grant") });
 

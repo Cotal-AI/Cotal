@@ -1,0 +1,17 @@
+---
+"@cotal-ai/core": minor
+"@cotal-ai/connector-core": minor
+"@cotal-ai/connector-claude-code": minor
+"@cotal-ai/connector-opencode": minor
+"@cotal-ai/connector-codex": patch
+---
+
+The owner can add, enable, disable and remove an MCP server of any kind on a Claude Code or OpenCode
+agent from Cotal Cloud. The `agent` endpoint is revision 17 with three new commands: `mcp-templates`
+says what the runtime offers, `mcp-change` makes one change, and `mcp-change-state` reads it. They
+are served only over an authenticated TLS connection. Every `mcp-change` refusal carries one fixed
+detail and never echoes the request. A create or enable is refused when Cotal's records show more
+than one owner on the computer account. Claude Code seats save servers in their user-scope config for
+the next start, and a structured seat also adds them to the running session. OpenCode seats add them
+to the running session. OpenCode MCP rows no longer show the server's own title, and the Codex
+connector no longer logs the app-server's raw output.

@@ -1,0 +1,66 @@
+/**
+ * The MCP change contract, revision 17 (SPEC 13.22), and the sealed refusal of `mcp-change`, with no
+ * broker. Every case runs with its control in the same run. Secret-shaped values are canaries, and no
+ * refusal may carry one.
+ *
+ * Run: pnpm smoke:mcp-change-contract
+ */
+import { createSuite } from "@cotal-ai/smoke-kit";
+import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL } from "../src/agent-endpoint.js";
+import { jsonRepeatsKey, sealReply, sealedBodyFault, sealedCommand } from "../src/endpoint-sealed.js";
+
+const { check, finish } = createSuite();
+const RID = "r".repeat(36);
+const RT = { id: RID, startedAt: 1 };
+const CANARY = "canary-7f3c1e9a-not-a-secret";
+const key = (n: number) => `key${String(n).padStart(13, "0")}`;
+const defn = (over: Record<string, unknown> = {}) => ({
+  name: "docs", server: { transport: "http", url: "https://mcp.example.test/x", headers: { Authorization: { value: `Bearer ${CANARY}` } } }, ...over,
+});
+const leaks = (v: unknown) => JSON.stringify(v ?? null).includes(CANARY);
+
+// ── contract ──
+console.log("\ncontract");
+{
+  const names = AGENT_CLUSTER.commands.map((c) => c.name);
+  check("the cluster is revision 17 and ends with the three MCP commands", AGENT_CLUSTER.revision === 17 && names.slice(-3).join() === "mcp-templates,mcp-change,mcp-change-state", names);
+  check("the three MCP commands admit owner authority only", AGENT_CLUSTER.commands.filter((c) => c.name.startsWith("mcp-")).every((c) => c.authorities?.join() === "owner"));
+  const inOk = (v: unknown) => AGENT_CONTRACTS["mcp-change"].input.validate(v);
+  const base = { runtimeId: RID, key: key(1), templates: "t".repeat(16), op: "create", persistence: "session" };
+  check("a create with a header value validates; an extra field anywhere is refused",
+    inOk({ ...base, definition: defn() }) && !inOk({ ...base, definition: defn(), extra: 1 })
+    && !inOk({ ...base, definition: { ...defn(), server: { ...defn().server, extra: 1 } } }));
+  check("a value with CR or LF is refused by the schema; the same value without it validates",
+    !inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://a.test", headers: { X: { value: `a\r\n${CANARY}` } } } }) })
+    && inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://a.test", headers: { X: { value: `a ${CANARY}` } } } }) }));
+  check("a ref names a variable; a ref with a space is refused",
+    inOk({ ...base, definition: defn({ server: { transport: "stdio", command: "srv", env: { TOKEN: { ref: "MY_TOKEN" } } } }) })
+    && !inOk({ ...base, definition: defn({ server: { transport: "stdio", command: "srv", env: { TOKEN: { ref: "MY TOKEN" } } } }) }));
+  check("a URL with user info is refused; a plain one validates",
+    !inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://u:p@a.test" } }) }) && inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://a.test" } }) }));
+  const outOk = (v: unknown) => AGENT_CONTRACTS["mcp-change"].output.validate(v);
+  check("no output field can carry a definition: an echoed URL is refused, the closed reply validates",
+    outOk({ runtime: RT, key: key(1), state: { status: "unknown", final: true }, evidence: { durable: "not-applicable", live: "proved" } })
+    && !outOk({ runtime: RT, key: key(1), state: { status: "applied" }, url: "https://a.test" }));
+}
+
+// ── sealed refusals ──
+console.log("\nsealed refusals");
+{
+  const seal = sealedCommand("agent", "mcp-change")!;
+  check("only mcp-change is sealed", seal !== undefined && sealedCommand("agent", "native-action") === undefined && sealedCommand("agent", "mcp-templates") === undefined);
+  const body = (s: string) => new TextEncoder().encode(s);
+  check("a body over 24 KiB is refused before parsing; one under passes", sealedBodyFault(seal, new Uint8Array(24 * 1024 + 1)) === "envelope" && sealedBodyFault(seal, body("{}")) === undefined);
+  check("malformed UTF-8 is refused; well-formed passes", sealedBodyFault(seal, Uint8Array.of(0x7b, 0xff, 0x7d)) === "envelope" && sealedBodyFault(seal, body('{"a":"é"}')) === undefined);
+  check("a repeated key is refused, also behind an escape; distinct keys and repeats in sibling objects pass",
+    jsonRepeatsKey('{"a":1,"a":2}') && jsonRepeatsKey('{"a":1,"\\u0061":2}') && jsonRepeatsKey('{"x":{"b":1,"b":2}}')
+    && !jsonRepeatsKey('{"a":1,"b":2}') && !jsonRepeatsKey('[{"a":1},{"a":2}]') && !jsonRepeatsKey('{"a":"\\"a\\":"}'));
+  const sealed = sealReply(seal, { v: 1, id: "x", ok: false, error: { code: "bad-request", message: `args do not validate: /definition/server/headers/${CANARY}`, outcome: "not-executed" } });
+  check("a schema refusal is replaced by the fixed one, and the canary is gone",
+    !leaks(sealed) && sealed.error?.message === "refused (schema)" && sealed.error.details?.[0]?.kind === AGENT_MCP_CHANGE_DETAIL && sealed.error.outcome === "not-executed", sealed);
+  const internal = sealReply(seal, { v: 1, id: "x", ok: false, error: { code: "internal", message: `boom ${CANARY}` } });
+  check("an internal error is replaced too; a success passes through unchanged",
+    !leaks(internal) && internal.error?.details?.[0]?.reason === "internal" && sealReply(seal, { v: 1, id: "x", ok: true, data: { a: 1 } }).ok);
+}
+
+finish();

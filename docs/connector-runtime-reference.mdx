@@ -391,6 +391,23 @@ An action that the harness has not answered within 10 seconds reads `unknown` an
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
 Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3 and 2.5.1, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves MCP, session, history, checkpoint, skill, task and settings reads and a session rename.
 
+## MCP changes [#mcp-changes]
+
+The owner adds, enables, disables and removes an MCP server with `mcp-change`, reads what the runtime offers with `mcp-templates`, and reads how far a change got with `mcp-change-state`.
+They are served only on a connection that authenticates the owner and requires TLS.
+
+A connector opts in with an `mcp` dispatcher on its `commands` option:
+
+- `cells()` returns the templates and changes it offers, each with its persistence (`session` or `saved`), its effect (`now` or `next-start`) and the fields it carries. A locked cell carries a fixed reason.
+- `apply(request)` carries out one change and returns `{ durable, live }`, what it proved. The definition arrives as a `Confidential`, which prints as `[redacted]`; call `reveal()` only to hand it to the native writer. Throw `McpRefused` with a fixed reason when nothing was written. Any other throw settles the change as a final `unknown`.
+
+The runtime checks the account rule, the revisions, the cell and the definition before it calls `apply`.
+It locks create and enable when Cotal's records show more than one owner on the computer account, or when it cannot read them.
+MCP changes have their own slot and their own 64 records, so they never wait behind `native-action`.
+A call that has not returned after 60 seconds locks MCP changes until the runtime restarts.
+No definition field reaches a reply, a record or the log. Every refusal carries the detail `ai.cotal.agent.mcp-change` and a fixed reason.
+
+
 ## Commands before launch [#commands-before-launch]
 
 A launcher reads what a new agent will run with the Manager's `harness-commands` command, `{ agent, cwd }`, and starts the agent with one entry as its first turn with `spawn`'s `firstCommand`.
