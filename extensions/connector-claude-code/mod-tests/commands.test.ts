@@ -1,7 +1,7 @@
 // Cells for hooks/commands.js, run by `claude plugin test` with no session and no sign-in.
 // `pnpm smoke:claude-command-mod` runs them and checks the count.
 import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
-import type { On, SessionMessage } from 'claude-code'
+import type { On, SessionCompactResult, SessionMessage } from 'claude-code'
 import { rejected, STEER_AT_END, STEER_NOTE, STEER_SECTION } from '../hooks/commands.js'
 
 type Source = 'builtin' | 'user' | 'plugin' | 'mcp'
@@ -43,6 +43,10 @@ interface Options {
   usage?: { context: { tokens?: number; window: number }; cost?: { usd: number } }
   /** What a run command prints. */
   output?: string
+  /** Runs beneath a command's run, as Claude Code does the command's own work. */
+  ran?: (command: string) => void | Promise<void>
+  /** What a compaction beneath the mod comes to. A throw fails it. */
+  compacted?: () => SessionCompactResult | Promise<SessionCompactResult>
   model?: string
   /** The prompt the session is on, read at each call. */
   promptId?: () => string
@@ -113,10 +117,12 @@ function seat(on: On, options: Options = {}) {
   on('command.list', () => ({ value: options.list ?? LIST }))
   on('settings.read', ($, e) => ({ value: e.source === undefined ? options.settings?.merged ?? {} : options.settings?.sources?.[e.source] ?? {} }))
   on('command.describe', ($, e) => ({ description: e.description, argumentHint: e.argumentHint, isHidden: e.isHidden }))
-  on('command.run', ($, e) => {
+  on('command.run', async ($, e) => {
     record.runs.push([e.command, e.args])
+    await options.ran?.(e.command)
     return { text: options.output ?? '' }
   })
+  on('session.compact', () => options.compacted?.() ?? KEPT)
   on('prompt.submit', ($, e) => {
     record.prompts.push({ text: e.text, origin: e.origin })
     return options.drop !== undefined ? { drop: options.drop } : { text: e.text }
@@ -174,6 +180,16 @@ function seat(on: On, options: Options = {}) {
 }
 
 const start = ($: Engine) => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+// What Claude Code's own compaction hands up: the summary as a message, with the sizes around it.
+const KEPT: SessionCompactResult = { messages: [{ role: 'user', text: 'SUMMARY of the conversation', toolUses: [] }], tokensBefore: 152000, tokensAfter: 8000 }
+const TRANSCRIPT: SessionMessage[] = [{ role: 'user', text: 'a long conversation', toolUses: [] }]
+// The person's /compact as Claude Code raises it for the main conversation.
+const compactNow = ($: Engine) => $.session.compact({ trigger: 'manual', instructions: 'KEEP the plan', messages: TRANSCRIPT })
+// One that is not awaited: the cell reads how it ended from the run's answer. A compaction still open
+// when its cell ends is rejected by the test kit, which nothing else would handle.
+const compactLater = ($: Engine) => void compactNow($).catch(() => {})
+const COMPACTED = 'Compacted the conversation.'
+const real = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 // One model request of turn `turnId` at the launch model and effort, read to its end.
 async function step($: Engine, turnId: string, agentId?: string) {
   const stream = $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', effort: 'high', messageCount: 1, ...(agentId ? { agentId } : {}) })
@@ -190,9 +206,11 @@ const completes = ($: Engine) => (turnId: string): Stub => {
 describe('policy', () => {
   for (const name of ALLOWED) {
     test(`allow row: /${name} runs`, async ($, on) => {
-      const { ask, record } = seat(on)
+      // /compact answers once Claude Code says how its compaction ended (the `compact` cells below).
+      const compact = name === 'compact'
+      const { ask, record } = seat(on, compact ? { ran: async () => void await compactNow($) } : {})
       await start($)
-      expect(await ask({ op: 'run', command: name, args: 'a b' })).toEqual({ id: 'r1', op: 'run', outcome: 'started' })
+      expect(await ask({ op: 'run', command: name, args: 'a b' })).toEqual({ id: 'r1', op: 'run', outcome: 'started', ...(compact ? { output: COMPACTED } : {}) })
       expect(record.runs).toEqual([[name, 'a b']])
     })
   }
@@ -251,6 +269,125 @@ describe('policy', () => {
     expect(await ask({ op: 'list' })).toEqual({ id: 'r1', op: 'list', commands: [] })
     expect((await ask({ op: 'run', command: 'diff', args: '' })).outcome).toBe('refused')
     expect(record.runs).toHaveLength(0)
+  })
+})
+
+describe('compact', () => {
+  // The mod sets its waits once the command returned, so the clock moves after that.
+  const ranOnce = async (record: { runs: unknown[] }) => {
+    for (let i = 0; i < 200 && record.runs.length === 0; i++) await real(5)
+    await real(20)
+  }
+  test('a compaction Claude Code completes inside the command answers that it compacted', async ($, on) => {
+    const { ask, record } = seat(on, { ran: async () => void await compactNow($) })
+    await start($)
+    expect(await ask({ op: 'run', command: 'compact', args: 'keep the plan' })).toEqual({ id: 'r1', op: 'run', outcome: 'started', output: COMPACTED })
+    expect(record.runs).toEqual([['compact', 'keep the plan']])
+  })
+  test('a compaction that begins after the command returned is still this command\'s', async ($, on) => {
+    const { ask } = seat(on, { ran: () => void setTimeout(() => compactLater($), 1) })
+    await start($)
+    expect(await ask({ op: 'run', command: 'compact', args: '' })).toEqual({ id: 'r1', op: 'run', outcome: 'started', output: COMPACTED })
+  })
+  test('a compaction Claude Code skips answers skipped, without the reason', async ($, on) => {
+    const { ask } = seat(on, { ran: async () => void await compactNow($), compacted: () => ({ skip: 'SKIP-REASON a PreCompact hook blocked it' }) })
+    await start($)
+    const answer = await ask({ op: 'run', command: 'compact', args: '' })
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started', output: 'Claude Code skipped the compaction. The conversation is unchanged.' })
+    expect(JSON.stringify(answer)).not.toContain('SKIP-REASON')
+  })
+  test('a compaction that fails answers failed, without the error', async ($, on) => {
+    const { ask } = seat(on, { ran: () => compactNow($).then(() => {}, () => {}), compacted: () => { throw new Error('FAIL-TEXT the summarizer refused') } })
+    await start($)
+    const answer = await ask({ op: 'run', command: 'compact', args: '' })
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started', output: 'The compaction failed in Claude Code.' })
+    expect(JSON.stringify(answer)).not.toContain('FAIL-TEXT')
+  })
+  test('the summary, the instructions and the sizes are not in the answer, nor what /compact printed', async ($, on) => {
+    const { ask } = seat(on, { ran: async () => void await compactNow($), output: 'PRINTED by /compact' })
+    await start($)
+    const answer = JSON.stringify(await ask({ op: 'run', command: 'compact', args: '' }))
+    expect(answer).toBe(JSON.stringify({ id: 'r1', op: 'run', outcome: 'started', output: COMPACTED }))
+    for (const kept of ['SUMMARY', 'KEEP the plan', '152000', '8000', 'PRINTED']) expect(answer).not.toContain(kept)
+  })
+  test('no compaction within 10 s of the command\'s return answers started with no output', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record } = seat(on, { output: 'PRINTED by /compact' })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'compact', args: '' }).then((frame) => { answer = frame })
+    await ranOnce(record)
+    await clock.advance(9_999)
+    expect(answer).toBeUndefined()
+    await clock.advance(1)
+    await real(20)
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started' })
+  })
+  test('a compaction that began and has not ended after 240 s answers started with no output', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record } = seat(on, { ran: () => compactLater($), compacted: () => new Promise<SessionCompactResult>(() => {}) })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'compact', args: '' }).then((frame) => { answer = frame })
+    await ranOnce(record)
+    await clock.advance(239_999)
+    expect(answer).toBeUndefined()
+    await clock.advance(1)
+    await real(20)
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started' })
+  })
+  test('an automatic compaction does not answer the run', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record } = seat(on, { ran: async () => void await $.session.compact({ trigger: 'auto', messages: TRANSCRIPT }) })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'compact', args: '' }).then((frame) => { answer = frame })
+    await ranOnce(record)
+    expect(answer).toBeUndefined()
+    await clock.advance(10_000)
+    await real(20)
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started' })
+  })
+  test('a subagent\'s compaction does not answer the run', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record } = seat(on, { ran: async () => void await $.session.compact({ trigger: 'manual', agentId: 'a1', messages: TRANSCRIPT }) })
+    await start($)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'compact', args: '' }).then((frame) => { answer = frame })
+    await ranOnce(record)
+    expect(answer).toBeUndefined()
+    await clock.advance(10_000)
+    await real(20)
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started' })
+  })
+  test('a /compact typed at the seat passes through, and no later run takes it for its own', async ($, on) => {
+    const clock = mock.clock(on)
+    const { ask, record } = seat(on)
+    await start($)
+    expect(await compactNow($)).toEqual(KEPT)
+    expect(record.helper).toHaveLength(0)
+    let answer: Frame | undefined
+    void ask({ op: 'run', command: 'compact', args: '' }).then((frame) => { answer = frame })
+    await ranOnce(record)
+    await clock.advance(10_000)
+    await real(20)
+    expect(answer).toEqual({ id: 'r1', op: 'run', outcome: 'started' })
+  })
+  test('a second /compact while one waits answers started at once and takes no compaction', async ($, on) => {
+    // The first run's wait for a compaction to begin stays open: the clock does not move.
+    mock.clock(on)
+    let ends!: (result: SessionCompactResult) => void
+    const { ask, record } = seat(on, { compacted: () => new Promise<SessionCompactResult>((resolve) => { ends = resolve }) })
+    await start($)
+    let first: Frame | undefined
+    void ask({ op: 'run', command: 'compact', args: '' }).then((frame) => { first = frame })
+    await ranOnce(record)
+    expect(await ask({ op: 'run', command: 'compact', args: '' })).toEqual({ id: 'r2', op: 'run', outcome: 'started' })
+    compactLater($)
+    await real(20)
+    ends(KEPT)
+    await real(20)
+    expect(first).toEqual({ id: 'r1', op: 'run', outcome: 'started', output: COMPACTED })
   })
 })
 
