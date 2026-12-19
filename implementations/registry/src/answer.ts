@@ -12,7 +12,6 @@ import {
   assertLifecycleToken,
   assertNonce,
   canonicalJson,
-  ContractInvalidError,
   CoverageLimitError,
   EpEnvelopeError,
   EP_UNBOUND_CALLER_AUTHORITY,
@@ -23,8 +22,6 @@ import {
   mintLifecycleUid,
   projectCommandCoverage,
   REGISTRY_PAGE_LIMIT,
-  verifyClusterManifest,
-  verifyClusterRoot,
   type ClusterCommand,
   type CoverageParam,
   type CoveredForm,
@@ -41,6 +38,9 @@ import {
   type RegistryEndpointsOutput,
   type RegistryInstance,
 } from "@cotal-ai/core";
+import { readDeclarations } from "./declarations.js";
+
+export { answerResolve, type ResolveAnswerOptions, type ResolveReads, type TrustedView } from "./resolve.js";
 
 /** What the answer reads. Every method reads live state; nothing is cached across requests here
  *  except what the seam itself caches by an immutable key (a contract artifact by its digest). */
@@ -206,23 +206,7 @@ function unprojectedCoverage(
 async function declarations(reads: RegistryReads, endpoint: string, instanceId: string): Promise<{ commands: ClusterCommand[]; artifacts: RegistryInstance["artifacts"] } | undefined> {
   const digests = await reads.clusterDigests(endpoint, instanceId);
   if (digests === undefined) return undefined;
-  const commands: ClusterCommand[] = [];
-  try {
-    for (const digest of digests) {
-      const manifest = await reads.artifact(digest.replace(/^sha256:/, ""));
-      if (manifest === undefined) return { commands: [], artifacts: "missing" };
-      const root = verifyClusterManifest(digest, manifest).root;
-      const document = await reads.artifact(root.replace(/^sha256:/, ""));
-      if (document === undefined) return { commands: [], artifacts: "missing" };
-      commands.push(...verifyClusterRoot(root, document).commands);
-    }
-  } catch (e) {
-    if (e instanceof ContractInvalidError) return { commands: [], artifacts: "invalid" };
-    throw e;
-  }
-  // A name declared in two of its clusters is an ambiguous surface, which never authorizes (SPEC 13.7).
-  if (new Set(commands.map((c) => c.name)).size !== commands.length) return { commands: [], artifacts: "invalid" };
-  return { commands, artifacts: "verified" };
+  return readDeclarations((digest) => reads.artifact(digest), digests, 1);
 }
 
 async function endpointRow(

@@ -60,7 +60,7 @@ export class CoverageLimitError extends Error {
 
 /** Merge combinations that differ only at one parameter and together cover all its classes into one
  *  with `"*"` there, until none merge. The union of subjects is unchanged. */
-function mergeCovered(covered: CoverageCombination[], classes: readonly { p: CoverageParam; literals: readonly string[] }[]): CoverageCombination[] {
+export function mergeCovered(covered: CoverageCombination[], classes: readonly { p: CoverageParam; literals: readonly string[] }[]): CoverageCombination[] {
   let out = covered;
   for (let merged = true; merged;) {
     merged = false;
@@ -97,7 +97,7 @@ const VALIDATE: Record<CoverageParam, (v: string) => unknown> = {
   nonce: (v) => assertNonce(v),
 };
 
-function valid(param: CoverageParam, v: string): boolean {
+export function validCoverageParam(param: CoverageParam, v: string): boolean {
   try {
     VALIDATE[param](v);
     return true;
@@ -107,7 +107,7 @@ function valid(param: CoverageParam, v: string): boolean {
 }
 
 /** A value the parameter's grammar admits and no pattern names at its position. */
-function freshValue(param: CoverageParam, named: ReadonlySet<string>): string {
+export function freshCoverageValue(param: CoverageParam, named: ReadonlySet<string>): string {
   for (;;) {
     const v = param === "nonce" ? randomBytes(16).toString("base64url")
       : param === "instanceId" || param === "targetUid" ? mintLifecycleUid() : `zcov${randomBytes(8).toString("hex")}`;
@@ -121,19 +121,20 @@ function targetOf(mode: EpAuthzMode, v: Record<CoverageParam, string>): EpTarget
   return { mode, tOwner: v.targetOwner };
 }
 
-interface Form {
+export interface RequestCoverageForm {
   rail: CoveredForm["rail"];
   route?: EpRoute["mode"];
   mode?: EpAuthzMode;
+  commandAt: number;
   params: readonly CoverageParam[];
   build(values: Record<CoverageParam, string>): string;
 }
 
-function formsOf(space: string, endpoint: string, command: CoverageCommand, caller: EpCaller, generation: string | undefined): Form[] {
+export function requestCoverageForms(space: string, endpoint: string, command: CoverageCommand, caller: EpCaller, generation: string | undefined): RequestCoverageForm[] {
   const modes: (EpAuthzMode | undefined)[] = command.targeted ? [...(command.modes ?? [])] : [undefined];
   const callers: [CoveredForm["rail"], EpCaller][] = [["ep", { owner: caller.owner, actor: caller.actor, uid: caller.uid }]];
   if (generation !== undefined) callers.push(["ep.v1", { owner: caller.owner, actor: caller.actor, uid: caller.uid, generation } as EpCaller]);
-  const forms: Form[] = [];
+  const forms: RequestCoverageForm[] = [];
   for (const mode of modes) {
     const targetParams = mode === undefined ? [] : PARAMS_OF_MODE[mode];
     for (const [rail, c] of callers) {
@@ -141,6 +142,7 @@ function formsOf(space: string, endpoint: string, command: CoverageCommand, call
         const params: CoverageParam[] = [...(route === "inst" ? ["instanceId" as const] : []), ...targetParams, "nonce"];
         forms.push({
           rail, route, ...(mode !== undefined ? { mode } : {}), params,
+          commandAt: 5 + Number(rail === "ep.v1") + Number(route === "inst"),
           build: (v) => epRequestSubject(space, {
             route: route === "inst" ? { mode: "inst", instanceId: v.instanceId } : { mode: route },
             endpoint, command: command.name, ...(mode !== undefined ? { target: targetOf(mode, v) } : {}), caller: c, nonce: v.nonce,
@@ -150,7 +152,7 @@ function formsOf(space: string, endpoint: string, command: CoverageCommand, call
     }
     if (command.class === "journal")
       forms.push({
-        rail: "epj", ...(mode !== undefined ? { mode } : {}), params: targetParams,
+        rail: "epj", ...(mode !== undefined ? { mode } : {}), params: targetParams, commandAt: 4,
         build: (v) => epjSubject(space, { endpoint, command: command.name, ...(mode !== undefined ? { target: targetOf(mode, v) } : {}), caller }),
       });
   }
@@ -180,10 +182,10 @@ export function projectCommandCoverage(
   const out: CoveredForm[] = [];
   let over: string | undefined;
   let overCovered = false;
-  for (const form of formsOf(space, args.endpoint, args.command, args.caller, args.generation)) {
+  for (const form of requestCoverageForms(space, args.endpoint, args.command, args.caller, args.generation)) {
     // Locate each parameter by building once with distinct fresh values and finding them.
     const probe = {} as Record<CoverageParam, string>;
-    for (const p of form.params) probe[p] = freshValue(p, new Set(Object.values(probe)));
+    for (const p of form.params) probe[p] = freshCoverageValue(p, new Set(Object.values(probe)));
     const probeTokens = form.build(probe).split(".");
     for (const p of form.params)
       if (probeTokens.indexOf(probe[p]) !== probeTokens.lastIndexOf(probe[p])) throw new Error(`coverage: the ${p} probe is not unique in its subject`);
@@ -194,7 +196,7 @@ export function projectCommandCoverage(
       if (end === t.length ? t.length !== probeTokens.length : end >= probeTokens.length) return false;
       for (let i = 0; i < end; i++) {
         const p = paramAt.get(i);
-        if (t[i] !== "*" && (p === undefined ? t[i] !== probeTokens[i] : !valid(p, t[i]!))) return false;
+        if (t[i] !== "*" && (p === undefined ? t[i] !== probeTokens[i] : !validCoverageParam(p, t[i]!))) return false;
       }
       return true;
     };
@@ -205,8 +207,8 @@ export function projectCommandCoverage(
       const at = probeTokens.indexOf(probe[p]);
       const set = named(at);
       if (p === "instanceId") for (const i of args.instances ?? []) set.add(i);
-      const literals = [...set].filter((v) => valid(p, v)).sort();
-      return { p, at, literals, fresh: freshValue(p, set) };
+      const literals = [...set].filter((v) => validCoverageParam(p, v)).sort();
+      return { p, at, literals, fresh: freshCoverageValue(p, set) };
     });
     const total = classes.reduce((n, c) => n * (c.literals.length + 1), 1);
     if (total > limit) {

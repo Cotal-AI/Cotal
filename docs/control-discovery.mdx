@@ -96,7 +96,8 @@ says so. See [SPEC §13.20](../SPEC.md#1320-registry).
 ### Who can see an endpoint
 
 Core clients accept listings from registry revisions 1 and 2. Registry hosts still serve
-revision 1, so `resolve` is unavailable and `see` is inactive.
+revision 1. The registry has an internal `resolve` answer engine, but hosts do not subscribe
+to the command and `see` is inactive.
 
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
@@ -112,11 +113,16 @@ command instead of the endpoint's own class `describe`, and the listing reports
 - A caller that may see the endpoint gets the full row, with every instance, its cluster digests
   and the request forms its grants cover.
 - A caller that may not see it but may call some of its commands gets the owner, every registered
-  instance with its status, and the names and declarations of the commands it may call. It learns
-  no other command.
+  instance with its status, and the names and declarations of the commands it may call. The reply
+  gives no command-to-instance mapping. A declaration gives its `effect` only if every verified
+  instance with the same declaration apart from `effect` uses discovery protocol v2.
 - Any other caller gets one fixed refusal, `permission-denied` with the message "not visible". An
   unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
   be read.
+
+For a hidden endpoint the registry first checks the recorded ceiling, then looks for a request
+subject the current permissions also allow. Literal command names are decided from those rows.
+Wildcard-only names require verified declarations before the registry reads instance status.
 
 See [SPEC §13.20](../SPEC.md#1320-registry) and [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
 

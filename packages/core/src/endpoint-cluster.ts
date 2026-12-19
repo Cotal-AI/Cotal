@@ -92,6 +92,8 @@ export interface ClusterCommand {
   /** The acceptance-relative readiness bound, iff the command declares bounded readiness (§13.6).
    *  Persisted into the acceptance because it is goal state, not the request's decision deadline. */
   readinessDeadlineMs?: number;
+  /** Required under discovery protocol 2. */
+  effect?: "read" | "write";
 }
 
 /** The §13.7 cluster document: `{ urn, revision, attributes[], commands[], events[] }`.
@@ -153,7 +155,7 @@ export function buildClusterArtifacts<T extends ClusterDocument = ClusterDocumen
 /** Parse a cluster document at its consuming boundary. Violations are `contract-invalid`
  *  (a malformed contract ARTIFACT, §13.7's registration-time class — a reader of registered
  *  state converts this to its own loud failure). */
-export function parseClusterDocument(raw: unknown): ClusterDocument {
+export function parseClusterDocument(raw: unknown, protocol: 1 | 2 = 1): ClusterDocument {
   const o = isRec(raw) ? raw : invalid("not an object");
   if (typeof o.urn !== "string" || !URN.test(o.urn)) invalid(`urn ${JSON.stringify(o.urn)} is not a reverse-DNS cluster type URN`);
   if (typeof o.revision !== "number" || !Number.isSafeInteger(o.revision) || o.revision < 0) invalid("revision is not an unsigned integer");
@@ -265,6 +267,11 @@ export function parseClusterDocument(raw: unknown): ClusterDocument {
         invalid(`command "${name}" readinessDeadlineMs ${JSON.stringify(cmd.readinessDeadlineMs)} is not a non-negative safe integer (SPEC 13.11)`);
       readinessDeadlineMs = cmd.readinessDeadlineMs;
     }
+    let effect: "read" | "write" | undefined;
+    if (protocol === 2) {
+      if (cmd.effect !== "read" && cmd.effect !== "write") invalid(`command "${name}" must declare a v2 effect`);
+      effect = cmd.effect;
+    }
     return {
       name, class: cmd.class, targeted: cmd.targeted,
       ...(modes ? { modes } : {}),
@@ -274,6 +281,7 @@ export function parseClusterDocument(raw: unknown): ClusterDocument {
       ...(action ? { action } : {}),
       ...(admissionCeiling ? { admissionCeiling } : {}),
       ...(readinessDeadlineMs !== undefined ? { readinessDeadlineMs } : {}),
+      ...(effect !== undefined ? { effect } : {}),
     };
   });
   return { urn: o.urn, revision: o.revision, attributes: [...o.attributes], commands, events: [...o.events] };
@@ -306,12 +314,12 @@ export function verifyClusterManifest(closureDigest: string, manifest: unknown):
 /** Verify fetched ROOT cluster-document bytes against the manifest's `root` artifact digest and
  *  parse the command surface — the second half of the §13.7 two-digest read; a document that
  *  does not hash to `root` fails loud, never parses. */
-export function verifyClusterRoot(rootDigest: string, document: unknown): ClusterDocument {
+export function verifyClusterRoot(rootDigest: string, document: unknown, protocol: 1 | 2 = 1): ClusterDocument {
   if (!isContractDigest(rootDigest)) throw new ContractInvalidError(`${JSON.stringify(rootDigest)} is not a sha256 artifact digest`);
   const actual = contractDigest(document);
   if (actual !== rootDigest)
     throw new ContractInvalidError(`cluster document does not hash to its manifest root ${rootDigest} (content is ${actual}); a reader MUST verify fetched bytes and fail loud (SPEC 13.7)`);
-  return parseClusterDocument(document);
+  return parseClusterDocument(document, protocol);
 }
 
 // ---- the derived descriptor (§13.7 "Descriptor and describe") ----------------------------------
