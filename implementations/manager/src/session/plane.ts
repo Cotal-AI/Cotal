@@ -30,8 +30,10 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
   EpEnvelopeError,
+  isCasLoss,
   principalKey,
   sessionLedgerKeyAt,
+  writeRefusal,
   type AnchorResolver,
   type AttachSession,
   type SessionCredential,
@@ -73,8 +75,17 @@ export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: stri
       try {
         await currentKv().create(keyOf(row.sessionId), enc(row));
         return "created";
-      } catch {
-        return "exists"; // the one-use is burned (create-only CAS lost)
+      } catch (e) {
+        // `exists` is a CLAIM, not a shrug. Core's redemption reads it as "the issuing create-CAS
+        // is the one-use" and refuses the attach with `permission-denied`, saying the session is
+        // already redeemed (endpoint-session.ts). A bare catch here made every storage failure
+        // say that: a publish the grant does not carry, a timeout, a dropped connection, a broker
+        // that is not there. Measured on a mixed-version stack, a first attach failed that way
+        // before any input, and the message gave the operator no way to tell it from a real
+        // replay. So only the ONE condition that means the row is there answers `exists`.
+        if (isCasLoss(e)) return "exists"; // the one-use is burned (create-only CAS lost)
+        throw writeRefusal(e, keyOf(row.sessionId),
+          `the issuing create for session ${row.sessionId} is ambiguous; the attach fails closed (SPEC 13.6)`);
       }
     },
     async finalizeActive(id) {
