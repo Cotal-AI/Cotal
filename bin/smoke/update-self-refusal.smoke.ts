@@ -387,7 +387,9 @@ syncBuiltinESMExports();\n`);
   checkRetiredConnectorRecovery();
   chmodSync(installed, 0o755);
   writeFileSync(join(installed, "desktop-runtime.json"), "{}");
-  // The Linux app packages have no updater. macOS and Windows hand the update to the app (update-desktop-app smoke).
+  // A bare desktop-runtime.json, with no package format and no system updater beside it, is not an identified Linux package, so on
+  // Linux it is still refused. A package with its system updater goes to that updater (update-linux-package smoke). macOS and Windows
+  // hand the update to the app (update-desktop-app smoke).
   if (process.platform === "linux") {
     const desktop = run();
     writeFileSync(join(root, "desktop.stderr.log"), desktop.stderr ?? "");

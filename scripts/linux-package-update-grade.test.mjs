@@ -1,0 +1,292 @@
+// The Linux package update proof's receipt: three parts graded apart, from fixed words only.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
+
+// Exports a pending product adds are loaded inside each test, so a missing one fails that test alone.
+const grade = () => import('./linux-package-update-grade.mjs');
+
+const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', generation: 'none', ...extra });
+// Two readings fall inside the service's switch to the new worker, as the hosted run's did.
+const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old', generation: 'preparing' }), row(15, { generation: 'verifying' }),
+  row(30), row(60), row(120), row(300)];
+// The legacy receipt fields stay beside the run record's, so the cells that grade other parts read alike before and after the
+// versions part moves to the run record.
+const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt',
+  runOutcome: 'installed', runBefore: 'N', runAfter: 'N+1', lastInstalled: 'this-run' };
+const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered', releasedAfterTarget: true, seatProcessAtReply: 'alive', windowSeconds: 10 };
+const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
+const line = (lines, part) => lines.find(text => text.startsWith(`(${part}) `));
+// A reason is matched as written: words such as N+1 carry regular-expression characters.
+const failing = reason => new RegExp(`: FAIL \\(${reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)$`);
+
+test('the timer route with every part holding passes each part on its own line', () => {
+  const lines = gradeReceipt(timer());
+  assert.equal(line(lines, 'a'), '(a) unattended first hop: PASS (system-timer)');
+  assert.equal(line(lines, 'b'), '(b) service and Manager on N+1 at every sampled read from first reached (15 s) to final (300 s): PASS');
+  assert.equal(line(lines, 'c'), '(c) same seat at every sampled read, queued message received once by the same lifecycle: PASS');
+  assert.ok(lines.includes('manager at final: target'));
+  assert.ok(lines.includes('connector: NOT CLAIMED (the seat is a stand-in the live mover does not move)'));
+  assert.ok(lines.includes('reply source: stand-in reply, native conversation not exercised'));
+});
+
+test('a service that reaches the target and then falls back fails, though one read showed the target', () => {
+  const rows = [...steady.slice(0, 5), row(120, { service: 'old' }), row(300, { service: 'old' })];
+  assert.match(line(gradeReceipt(timer({ rows })), 'b'), /: FAIL \(service left the target at 120 s\)$/);
+});
+
+test('a seat lost after the target is reached fails continuity', () => {
+  const rows = [...steady.slice(0, 6), row(300, { seatAlive: 'no' })];
+  const lines = gradeReceipt(timer({ rows }));
+  assert.match(line(lines, 'c'), /: FAIL \(seat not alive at 300 s\)$/);
+  assert.match(line(lines, 'b'), /: PASS$/, 'the versions part is graded apart');
+});
+
+test('a Manager still on N is its own word and fails the versions part', () => {
+  const rows = steady.map(item => ({ ...item, manager: 'old' }));
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('manager at final: old'));
+  assert.match(line(lines, 'b'), /: FAIL \(Manager not on the target at 300 s\)$/);
+});
+
+test('a Manager that reports no version is unreported, never a pass', () => {
+  const rows = steady.map((item, index) => index < 2 ? item : { ...item, manager: 'unreported' });
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('manager at final: unreported'));
+  assert.match(line(lines, 'b'), /: FAIL \(Manager not on the target at 300 s\)$/);
+});
+
+test('a target first read at the final sample is one observation and proves no stability', () => {
+  const rows = [...steady.slice(0, 6).map(item => ({ ...item, service: 'old', manager: 'old' })), row(300)];
+  assert.match(line(gradeReceipt(timer({ rows })), 'b'), /: NOT PROVEN \(one target reading only, at 300 s\)$/);
+});
+
+test('the versions part needs the target package and a run record that installed it', () => {
+  for (const [field, value, reason] of [['packageAfter', 'N', 'package after: N'], ['runOutcome', 'failed', 'run outcome: failed'],
+    ['runBefore', 'other', 'run before: other'], ['runAfter', 'N', 'run after: N']]) {
+    assert.match(line(gradeReceipt(timer({ install: { ...installed, [field]: value } })), 'b'), failing(reason), field);
+  }
+});
+
+test('an unread or missing seat inventory fails continuity by its own word', () => {
+  for (const word of ['unread', 'absent', 'changed']) {
+    const rows = steady.map((item, index) => index === 3 ? { ...item, seatLifecycle: word } : item);
+    assert.match(line(gradeReceipt(timer({ rows })), 'c'), new RegExp(`: FAIL \\(seat lifecycle ${word} at 30 s\\)$`), word);
+  }
+});
+
+test('the queued message counts exactly one reply after the install, none before, from the same lifecycle, and the seat answers a later turn', () => {
+  for (const [change, reason] of [[{ replies: 0 }, 'queued replies: 0'], [{ replies: 2 }, 'queued replies: 2'],
+    [{ beforeInstall: 1 }, 'queued reply before install: 1'], [{ lifecycle: 'other' }, 'queued lifecycle: other'], [{ later: 'no-answer' }, 'later turn: no-answer']]) {
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
+  }
+});
+
+test('the held-delivery reading is printed but does not grade continuity', () => {
+  const lines = gradeReceipt(timer({ held: { replies: 0, deliveryCount: null } }));
+  assert.ok(lines.includes('held delivery (not graded): replies 0, delivery count unread'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+test('only the system timer is an unattended first hop; every stand-in is named and not claimed', () => {
+  assert.equal(authorityWord({ route: 'timer', timerFired: true, jobStartedUnit: false }), 'system-timer');
+  assert.equal(authorityWord({ route: 'timer', timerFired: false, jobStartedUnit: true }), 'runner-started-unit');
+  assert.equal(authorityWord({ route: 'app', userCall: 'refused', rootCall: 'started' }), 'root-stand-in-for-button');
+  assert.equal(authorityWord({ route: 'app', userCall: 'started' }), 'polkit-user');
+  assert.equal(authorityWord({ route: 'cli' }), 'not-reached');
+  for (const authority of ['runner-started-unit', 'root-stand-in-for-button', 'polkit-user', 'admin-approval (interim)']) {
+    assert.equal(line(gradeReceipt(timer({ authority })), 'a'), `(a) unattended first hop: NOT CLAIMED (${authority})`, authority);
+  }
+  assert.ok(gradeReceipt(timer()).includes('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised'));
+});
+
+test('a route without a seat grades no continuity and says so', () => {
+  const rows = steady.map(item => ({ ...item, seatLifecycle: 'none', seatAlive: 'none' }));
+  const lines = gradeReceipt({ route: 'app', authority: 'root-stand-in-for-button', install: installed, rows, queued: null });
+  assert.equal(line(lines, 'c'), '(c) continuity: NOT GRADED (no seat on this route)');
+  assert.match(line(lines, 'b'), /: PASS$/);
+});
+
+// The timer's own start is read from two complete systemd reads. A lost or partial read, an id that did not change or a
+// trigger that did not move forward is never an unattended first hop.
+const unitRead = (id, trigger, extra = {}) => ({ complete: true, InvocationID: id, ActiveState: 'inactive', Result: 'success', LastTriggerUSecMonotonic: trigger, ...extra });
+const idA = 'a'.repeat(32), idB = 'b'.repeat(32);
+
+test('the timer fired only when both reads are complete, the job is new and the trigger moved forward', async () => {
+  const { timerFired } = await grade();
+  assert.equal(timerFired(unitRead('', '0'), unitRead(idB, '100')), true, 'control: a first run after no earlier one');
+  assert.equal(timerFired(unitRead(idA, '100'), unitRead(idB, '200')), true, 'control: a later run');
+});
+
+test('a lost or partial read is not a timer start', async () => {
+  const { timerFired } = await grade();
+  for (const [label, before, after] of [
+    ['the after read lost', unitRead(idA, '100'), { complete: false }],
+    ['the before read lost', { complete: false }, unitRead(idB, '200')],
+    ['the after trigger missing', unitRead(idA, '100'), unitRead(idB, undefined)],
+    ['the after id missing', unitRead(idA, '100'), unitRead(undefined, '200')],
+    ['the after id not a systemd id', unitRead(idA, '100'), unitRead('not-an-id', '200')],
+    ['the trigger not a number', unitRead(idA, '100'), unitRead(idB, 'n/a')],
+  ]) assert.equal(timerFired(before, after), false, label);
+});
+
+test('a job that did not change, a trigger that went back or stayed, or a unit still running is not a timer start', async () => {
+  const { timerFired } = await grade();
+  for (const [label, before, after] of [
+    ['the same job', unitRead(idA, '100'), unitRead(idA, '200')],
+    ['the trigger went back', unitRead(idA, '100'), unitRead(idB, '0')],
+    ['the trigger stayed', unitRead(idA, '100'), unitRead(idB, '100')],
+    ['the unit still running', unitRead(idA, '100'), unitRead(idB, '200', { ActiveState: 'activating' })],
+  ]) assert.equal(timerFired(before, after), false, label);
+});
+
+test('the first hop line names its scope: the proof package, not the released bootstrap', () => {
+  assert.ok(gradeReceipt(timer()).includes('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised'));
+});
+
+// A seat reading names which part of the status was missing, so a gap is never read as the seat.
+test('each shape of a seat reading is its own word', async () => {
+  const { seatWord } = await grade();
+  const lifecycle = 'l'.repeat(26), space = 'proof';
+  const status = agents => ({ state: 'ready', ...(agents === undefined ? {} : { agents }) });
+  const row = (state, list) => ({ space, observedAt: '2026-12-15T00:00:00.000Z', state, ...(list ? { agents: list } : { message: 'x' }) });
+  const seat = uid => ({ name: 'seat', lifecycleUid: uid, state: 'running' });
+  for (const [label, observed, word] of [
+    ['no status', undefined, 'unread'],
+    ['no agents field', status(undefined), 'no-agents-field'],
+    ['no row for this space', status([{ ...row('read', []), space: 'other' }]), 'no-space-row'],
+    ['the space unreadable', status([row('unreadable')]), 'unreadable'],
+    ['read without the seat', status([row('read', [])]), 'absent'],
+    ['the same seat', status([row('read', [seat(lifecycle)])]), 'same'],
+    ['another lifecycle', status([row('read', [seat('m'.repeat(26))])]), 'changed'],
+  ]) assert.equal(seatWord(observed, { space, name: 'seat', lifecycle }), word, label);
+});
+
+// The service's own account of its switch, matched against the fixed texts the owner writes.
+test('the generation the service is waiting on reads as a closed word', async () => {
+  const { generationWord } = await grade();
+  const waiting = text => ({ generation: { installed: '1.0.1', running: '1.0.0', waiting: text } });
+  for (const [label, status, word] of [
+    ['no generation', {}, 'none'],
+    ['preparing', waiting('preparing activation'), 'preparing'],
+    ['verifying', waiting('Daemon worker verified retained Managers'), 'verifying'],
+    ['the worker exited', waiting('worker exited; waiting for systemd to restart it'), 'worker-exited'],
+    ['failed', waiting('activation failed: anything'), 'failed'],
+    ['any other text', waiting('something else'), 'other'],
+  ]) assert.equal(generationWord(status), word, label);
+});
+
+const app = (extra = {}) => ({ route: 'app', authority: 'root-stand-in-for-button', install: installed,
+  rows: steady.map(item => ({ ...item, seatLifecycle: 'none', seatAlive: 'none' })), queued: null,
+  noAgent: { adminInstall: 'refused', packageAfter: 'N', disable: 'refused', automaticOff: 'unchanged' }, ...extra });
+const noAgentLine = lines => lines.find(text => text.startsWith('(a2) '));
+const switchLine = lines => lines.find(text => text.startsWith('(a3) '));
+
+test('the administrator unit started with no polkit agent is refused and installs nothing', () => {
+  assert.equal(noAgentLine(gradeReceipt(app())), '(a2) administrator install with no polkit agent: refused, installs 0: PASS');
+  for (const [change, reason] of [[{ adminInstall: 'started' }, 'started'], [{ packageAfter: 'N+1' }, 'package after: N+1'], [{ adminInstall: 'unread' }, 'unread']]) {
+    const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
+    assert.match(noAgentLine(lines), failing(reason), reason);
+  }
+});
+
+test('turning automatic updates off with no polkit agent is refused and leaves the setting as it was', () => {
+  assert.equal(switchLine(gradeReceipt(app())), '(a3) turning automatic updates off with no polkit agent: refused, setting unchanged: PASS');
+  for (const [change, reason] of [[{ disable: 'started' }, 'started'], [{ automaticOff: 'changed' }, 'setting changed']]) {
+    const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
+    assert.match(switchLine(lines), failing(reason), reason);
+  }
+});
+
+test('the queued message counts only when it is released after both reached the target, to a seat still running', () => {
+  assert.ok(gradeReceipt(timer()).includes('queued message: released after both reached the target; duplicates counted for 10 s'));
+  for (const [change, reason] of [[{ releasedAfterTarget: false }, 'released before both reached the target'],
+    [{ seatProcessAtReply: 'gone' }, 'seat process gone at the reply']]) {
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
+  }
+});
+
+test('the daemon log lines are printed as evidence and never decide a grade', () => {
+  const journal = { 'generation changed': 1, 'activated worker': 0 };
+  const lines = gradeReceipt(timer({ journal }));
+  assert.ok(lines.includes('log evidence (not graded): generation changed 1, activated worker 0 (absent)'));
+  assert.match(line(lines, 'b'), /: PASS$/);
+});
+
+// The seat's own counts of what it received and what it sent. A missing or partial record is not zero, and a reply still
+// being published at the cutoff is inconclusive.
+test('the seat event record reads as closed counts, and a missing or partial record is not zero', async () => {
+  const { seatEvents } = await grade();
+  const full = { received: { queued: 1, later: 1 }, replied: { queued: 1, later: 1 }, publishing: { queued: 0, later: 0 }, publishFailed: 0 };
+  assert.deepEqual(seatEvents(JSON.stringify(full)), { state: 'read', ...full });
+  assert.deepEqual(seatEvents(undefined), { state: 'missing' });
+  assert.deepEqual(seatEvents('{"received":'), { state: 'partial' });
+  assert.deepEqual(seatEvents(JSON.stringify({ received: { queued: 1 } })), { state: 'partial' });
+  assert.deepEqual(seatEvents(JSON.stringify({ ...full, received: { queued: -1, later: 0 } })), { state: 'partial' });
+});
+
+test('the later turn says where it stopped, from the seat record', async () => {
+  const { laterTurnWord } = await grade();
+  const events = (later, replied, publishing = 0) => ({ state: 'read', received: { queued: 1, later }, replied: { queued: 1, later: replied },
+    publishing: { queued: 0, later: publishing }, publishFailed: 0 });
+  for (const [label, record, seen, word] of [
+    ['answered', events(1, 1), 1, 'answered'],
+    ['not received by the seat', events(0, 0), 0, 'not-received'],
+    ['received, not yet sent', events(1, 0), 0, 'not-sent'],
+    ['sent, not seen in time', events(1, 1), 0, 'sent-not-seen'],
+    ['still publishing at the cutoff', events(1, 0, 1), 0, 'inconclusive'],
+    ['the record missing', { state: 'missing' }, 0, 'record-missing'],
+    ['the record partial', { state: 'partial' }, 0, 'record-partial'],
+  ]) assert.equal(laterTurnWord(record, seen), word, label);
+});
+
+test('the Manager adopting the seat is counted from its own unit, and its process and instance print apart', () => {
+  const rows = steady.map(item => ({ ...item, managerProcess: item.at >= 120 ? 'new' : 'same', managerInstance: item.at >= 120 ? 'new' : 'same' }));
+  const lines = gradeReceipt(timer({ rows, journal: { 'adopted the seat': 1 } }));
+  assert.ok(lines.includes('log evidence (not graded): adopted the seat 1'));
+  assert.ok(lines.includes('manager at final: target, process new, instance new'));
+});
+
+// A reading that did not read the seat is never same, and the receipt counts every reading by its word, so a FAIL for a
+// missing field is told apart from a FAIL for a changed seat.
+test('the receipt counts the seat readings by word, and a reading with no agents field keeps continuity at FAIL', () => {
+  const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('seat readings: same 5, no-agents-field 2'));
+  assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
+  assert.ok(gradeReceipt(timer()).includes('seat readings: same 7'));
+});
+
+// Continuity is proven only by readings taken while the service switched to the new worker; a switch no reading caught
+// proves nothing.
+test('continuity is not proven when no reading fell inside the switch', () => {
+  assert.ok(gradeReceipt(timer()).includes('readings during the switch: 2'));
+  const rows = steady.map(item => ({ ...item, generation: 'none' }));
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('readings during the switch: 0'));
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no reading during the switch\)$/);
+});
+
+// A status answer that carried no agents field is counted on its own line, apart from continuity, so its return shows.
+test('the readings whose status had no agents field are counted on their own line', () => {
+  assert.ok(gradeReceipt(timer()).includes('readings whose status had no agents field: 0'));
+  const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('readings whose status had no agents field: 2'));
+  assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
+});
+
+// The run record is the one record of an install: the legacy receipt files may be absent or say something else.
+test('the versions part passes on the run record alone, whatever the legacy receipt files say', () => {
+  const run = { packageAfter: 'N+1', runOutcome: 'installed', runBefore: 'N', runAfter: 'N+1', lastInstalled: 'this-run' };
+  assert.match(line(gradeReceipt(timer({ install: run })), 'b'), /: PASS$/, 'legacy files absent');
+  const disagreeing = { ...run, receiptPhase: 'failed', receiptFrom: 'other', receiptTo: 'other', applied: 'absent' };
+  assert.match(line(gradeReceipt(timer({ install: disagreeing })), 'b'), /: PASS$/, 'legacy files disagree');
+});
+
+// The last-installed pointer must name this route's own run. Absent, unreadable or another run's is not this install.
+test('the versions part needs the last-installed pointer to name this run', () => {
+  for (const value of ['absent', 'other', 'unreadable']) {
+    assert.match(line(gradeReceipt(timer({ install: { ...installed, lastInstalled: value } })), 'b'), failing(`last installed: ${value}`), value);
+  }
+});

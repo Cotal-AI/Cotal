@@ -1,0 +1,801 @@
+/**
+ * HELD OUT of the gate: no package script and no ci-suites.d fragment names this file. Its red cells read RED until the commits that
+ * give the Linux package worker its run record, and move into the gate with them.
+ *
+ * The worker `desktop/src-tauri/installers/linux-update/package-update` runs as root, one systemd instance per mode. These cells run
+ * it as root in a disposable container (debian:12, no `--privileged`, no host path or socket mounted, removed by its recorded id),
+ * started directly with `bash`, with `INVOCATION_ID` set as systemd would set it and no systemd. The worker fixes its own PATH, so
+ * the package tools it calls are replaced inside the container: `apt-get`, `apt-cache`, `apt-config`, `dpkg-query`, `dpkg-deb` and
+ * `dpkg` are one stand-in that records each call, answers the calls the worker makes for a check and an install, and exits 1 for
+ * any other (fail closed). The stand-in `dpkg --install` records the candidate as installed; nothing is fetched or installed.
+ *
+ * Cells:
+ *  C0  control: an unknown mode exits 2 and writes nothing in the state folder;
+ *  C1  control: with automatic installs on, a plain install of a newer candidate installs it once;
+ *  C2  control of the stand-in itself: its dpkg selection query answers `cotal<TAB>install` unheld, `cotal<TAB>hold` when cotal is
+ *      the named hold, `cotal<TAB>install` when another package is held, and lists that package as `hold` only when no name is asked;
+ *  C3  control of the stand-in itself: each selection form answers as labelled: six tabs held and unheld, exit 2 with nothing on
+ *      stdout, empty, another package only, cotal twice, cotal with no state;
+ *  W1  RED: a check writes `runs/<INVOCATION_ID>.json`, ended, newer-available, changed no;
+ *  W2  RED: without INVOCATION_ID the worker refuses, installs nothing and writes no run file;
+ *  W3  RED: with automatic installs off, the plain install unit ends `refused opted-out` at stage check and fetches nothing;
+ *  W4  RED: with automatic installs off, the administrator unit installs, and its run file reads installed, changed yes;
+ *  W5  RED: a held package ends `refused held` at stage check under the plain install unit and fetches nothing;
+ *  W6  RED: a held package also stops the administrator unit with automatic installs off: `refused held`, nothing fetched;
+ *  W7  RED: an install writes `last-install.json` and `last-installed.json`, both naming its run;
+ *  W8  RED: after a check that fails at the network, no file in the state folder holds the version 0.0.0;
+ *  W9  RED: killed during the install command, the run file stays at stage install with changed maybe;
+ *  W10 RED: with 40 ended runs already recorded, a check leaves at most 38 run files, its own among them;
+ *  W11 RED: a dependency simulation that would change another package ends `failed metadata` at stage verify with changed no:
+ *      nothing is installed, the installed version stays, and the run never reaches stage install;
+ *  W12 RED: the same on an rpm package, where the requirements check is `rpm -F --test`;
+ *  W13 RED: when the system's APT configuration cannot be read (`apt-config dump` exits non-zero), a check ends `failed metadata`
+ *      at stage check with changed no, and nothing is fetched or installed;
+ *  W14 control: the timer's run with automatic installs off ends newer-available at check and fetches nothing;
+ *  W15 RED: the timer's run on a held package ends `refused held` at check and fetches nothing, with automatic installs on;
+ *  W16 control: on an rpm package with automatic installs on, a plain install installs once;
+ *  W17 RED: on an rpm package with automatic installs off, the plain install unit ends `refused opted-out` and fetches nothing;
+ *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once;
+ *  W19 NOT REACHED here: an APT preferences pin that keeps cotal at its installed version is a hold (see below);
+ *  W20 NOT REACHED here: an APT preferences pin for another package refuses nothing (see below);
+ *  W21 RED: an rpm versionlock entry for cotal is a hold: the plain install ends `refused held`;
+ *  W22 RED: an rpm `excludepkgs` naming cotal is a hold: the plain install ends `refused held`;
+ *  W23 control: an rpm versionlock entry for another package refuses nothing: the plain install installs once;
+ *  W24 control: the administrator unit installing while automatic installs are off leaves them off (the marker stays);
+ *  W25 control: a dpkg hold on another package refuses nothing: the plain install installs once;
+ *  W26 control: an rpm excludepkgs naming another package refuses nothing: the plain install installs once.
+ *  W27 RED: a hold printed with six tabs, as dpkg 1.21 prints it, refuses the plain install as held, fetching nothing;
+ *  W28 control: an unheld cotal printed with six tabs refuses nothing: the plain install installs once;
+ *  W29-W33 RED: a selection read that is not one exact, successful answer for cotal (exit 2 with nothing on stdout, empty, another
+ *      package only, cotal twice, cotal with no state) is unknown, never held: the worker ends the run failed metadata at stage
+ *      check with changed no, and fetches and installs nothing;
+ *  W34 control: with automatic installs off, a plain install refuses opted-out before any selection read, even when that read
+ *      would fail;
+ *  W35 control: a check of a held package records newer-available at check and fetches nothing; a check never refuses as held;
+ * Pointer observations (v8 sections 2, 4 and 5), producer side only. They choose no pointer semantics, deletion rule or recovery.
+ * "P" is a genuine prior run: a plain install the worker ran to `ended installed` in the same container, whose two pointer files are
+ * then seeded naming P, in v8 section 2's shape. Each cell reads its counters before it judges, and prints them.
+ *  W36 RED: an install stopped inside the install command (the existing W9 stop) leaves last-install.json naming this run and no
+ *      last-installed.json, with the install command reached once and the run at running/install/maybe. No write order is claimed;
+ *  W37 RED: the same with P recorded: last-install.json names this run and last-installed.json is byte for byte as before;
+ *  W38-W47 control: a run that ends without a verified install creates or changes no pointer: opted-out, held, failed before
+ *      install (network), a check that finds a newer version, and an up-to-date run, each once with no history and once with P
+ *      recorded. Each requires its own terminal outcome at check with changed no, and no download or install;
+ *  W48 RED: under pressure (P plus 40 ended runs started after it, then a check) at least one eligible run is pruned. This is the
+ *      independent control: a worker that prunes nothing is not counted as keeping anything;
+ *  W49 the files the pointers name (P) and the current run survive that pressure. NOT REACHED when W48's pressure pruned nothing.
+ *  W53-W57: APT's candidate under every pin (STANDIN_CANDIDATE) against the newest signed version with pins left out
+ *      (STANDIN_NEWEST), each as a plain install of a stand-in with 0.206.0 installed:
+ *  W53 control: newest equal to the installed version ends `none` at check;
+ *  W54 RED: newest older than the installed version ends `failed metadata` at check, nothing fetched;
+ *  W55 control: newest newer and APT's candidate the same version installs it once;
+ *  W56 RED: newest newer and APT's candidate kept at the installed version (a pin) ends `refused held` at check, nothing fetched;
+ *  W57 RED: newest newer and APT's candidate an intermediate version (a pin to it) ends `refused held` at check, nothing fetched;
+ *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
+ *      call: no version read, no lookup, no decision, nothing fetched;
+ *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
+ *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
+ *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
+ * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
+ * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
+ * separate.
+ *  - dpkg hold (W5, W6, W15, W25): a STAND-IN fact. The stand-in `dpkg --get-selections` answers `<package>\thold` for the package
+ *    a cell names (STANDIN_HOLD), and `install` otherwise.
+ *  - rpm versionlock and exclude (W21, W22, W23, W26): inert FIXTURE FILES that the stand-in dnf reads, never the worker. The
+ *    worker reads no lock or exclude file: it asks DNF's own decision for the exact target (`--assumeno upgrade cotal-<version>`),
+ *    and the stand-in answers that with the words DNF5 5.2.17 printed in the real control (a transaction listing cotal, "only
+ *    packages excluded by versionlock", "only excluded packages", or "Nothing to do."). The files' paths and forms are only the
+ *    stand-in's inputs; the real policy is proven on real DNF5 by the separate control.
+ *  - APT pin (W19, W20): NOT REACHED. apt applies a pin when it chooses the candidate, and this rig's apt-cache is a stand-in with
+ *    no repository, so apt's own reading cannot be reached here; that part of the product stays held.
+ * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
+ * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
+ *
+ * Needs docker and the debian:12 image. Run: tsx bin/smoke/linux-package-worker.smoke.ts
+ */
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+
+if (process.platform !== "linux") skipSuite("the package worker is Linux only");
+if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).status !== 0) skipSuite("docker is not available");
+
+const repo = resolve(import.meta.dirname, "../..");
+const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
+const IMAGE = "debian:12";
+const STATE = "/var/lib/cotal-package-update";
+const EXPECTED_CELLS = 61;
+// dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
+const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
+let passed = 0, failed = 0, unreached = 0;
+const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
+const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
+
+/** One stand-in for every package tool the worker calls, chosen by the name it was called by. */
+const STAND_IN = String.raw`#!/bin/bash
+name=${"$"}{0##*/}
+printf '%s %s\n' "$name" "$*" >> /run/standin.log
+installed=$(cat /run/standin-installed 2>/dev/null || echo "${"$"}{STANDIN_INSTALLED:-0.206.0}")
+candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
+case $name in
+  dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
+  apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
+  apt-cache)
+    # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
+    # none is set, so a cell that sets no pin reads both alike.
+    if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
+      printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "${"$"}{STANDIN_NEWEST:-$candidate}"; exit 0
+    fi
+    [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
+  apt-get)
+    case " $* " in
+      *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
+      *" download cotal="*) : > "cotal_${"$"}{candidate}_amd64.deb"; printf 'download\n' >> /run/standin.events; exit 0 ;;
+      *" --simulate "*)
+        printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
+        [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
+        exit 0 ;;
+    esac ;;
+  dpkg-deb)
+    case $3 in Package) echo cotal; exit 0 ;; Version) echo "$candidate"; exit 0 ;; Replaces*) exit 0 ;; esac ;;
+  dpkg)
+    case " $* " in
+      *" --get-selections "*)
+        # A labelled stand-in fact, not dpkg: the known packages are cotal and the one a cell names as held. Each line is the
+        # package, a tab and exactly hold or install. Named packages restrict the answer to those names; none lists every known one.
+        # STANDIN_SELECTION_FORM shapes the answer, as inert labelled inputs: one (one tab, the default), six (six tabs, the
+        # separator dpkg 1.21 prints), fail (exit 2, nothing on stdout, a permission message), empty, wrong (another package only),
+        # duplicate (cotal twice, hold and install) or malformed (cotal with no state).
+        form=${"$"}{STANDIN_SELECTION_FORM:-one}
+        case $form in
+          fail) echo 'dpkg: error: cannot access the dpkg status area: Permission denied' >&2; exit 2 ;;
+          empty) exit 0 ;;
+          wrong) printf 'libother\t\t\t\t\t\tinstall\n'; exit 0 ;;
+          duplicate) printf 'cotal\t\t\t\t\t\thold\ncotal\t\t\t\t\t\tinstall\n'; exit 0 ;;
+          malformed) printf 'cotal\n'; exit 0 ;;
+        esac
+        sep='\t'; [[ $form == six ]] && sep='\t\t\t\t\t\t'
+        held=${"$"}{STANDIN_HELD_PACKAGE:-}
+        known=(cotal); [[ -n $held && $held != cotal ]] && known+=("$held")
+        shift; [[ $# -gt 0 ]] && wanted=("$@") || wanted=("${"$"}{known[@]}")
+        for pkg in "${"$"}{wanted[@]}"; do
+          for each in "${"$"}{known[@]}"; do
+            [[ $pkg == "$each" ]] || continue
+            if [[ $each == "$held" ]]; then printf "%s${"$"}{sep}hold\n" "$each"; else printf "%s${"$"}{sep}install\n" "$each"; fi
+          done
+        done
+        exit 0 ;;
+      *" --install "*)
+        printf 'install\n' >> /run/standin.events
+        if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
+        printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+    esac ;;
+  rpm)
+    case " $* " in
+      *" -E "*) echo x86_64; exit 0 ;;
+      *" -q --queryformat "*" cotal ") printf '%s' "$installed"; exit 0 ;;
+      *" -qp --obsoletes "*) exit 0 ;;
+      *" -qp --queryformat "*) printf 'cotal %s x86_64' "$candidate"; exit 0 ;;
+      *" -F --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
+      *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+    esac ;;
+  rpmkeys) exit 0 ;;
+  dnf5|dnf-3)
+    # The version report the worker reads first: Fedora 45's DNF5 lines, or CentOS Stream 10's DNF4 lines for dnf-3.
+    # STANDIN_DNF_VERSION=bad makes dnf5 print a first line that is not a DNF5 version.
+    if [[ " $* " == " --version " ]]; then
+      printf 'version\n' >> /run/standin.events
+      if [[ $name == dnf-3 ]]; then printf '4.20.0\n  Installed: dnf-0:4.20.0-29.el10.noarch at Mon Jan  1 00:00:00 2026\n  Built    : builder@centos.org at Mon Jan  1 00:00:00 2026\n'
+      elif [[ ${"$"}{STANDIN_DNF_VERSION:-} == bad ]]; then printf 'dnf5 version 4.20.0\ndnf5 plugin API version 2.0\nlibdnf5 version 4.20.0\n'
+      else printf 'dnf5 version 5.4.6.0\ndnf5 plugin API version 2.0\nlibdnf5 version 5.4.6.0\n'; fi
+      exit 0
+    fi
+    printf 'dnf-call\n' >> /run/standin.events
+    case " $* " in
+      *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
+      *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
+      *" --assumeno upgrade cotal-"*)
+        # DNF5 5.2.17's measured answers (control v2) to the exact-target decision, chosen from the labelled fixture facts: a
+        # lock or an exclude naming cotal, the same package already installed, or none. A non-C locale answers in another
+        # language, as a translated DNF would, so a worker that does not force the C locale reads no known answer.
+        printf 'decision %s\n' "${"$"}{LC_ALL:-unset}" >> /run/standin.events
+        if [[ ${"$"}{LC_ALL:-} != C && ${"$"}{LC_ALL:-} != C.UTF-8 ]]; then echo 'Transaktionszusammenfassung'; exit 1; fi
+        locked=0 excluded=0
+        grep -qs '^cotal-' /etc/dnf/plugins/versionlock.list && locked=1
+        grep -Eqs '^excludepkgs=(.*[ ,])?cotal([ ,].*)?$' /etc/dnf/dnf.conf && excluded=1
+        if [[ $installed == "$candidate" ]]; then echo 'Nothing to do.'; exit 0
+        elif (( excluded )); then echo 'Failed to resolve the transaction:'; echo 'only excluded packages'; exit 1
+        elif (( locked )); then echo 'Failed to resolve the transaction:'; echo 'only packages excluded by versionlock'; exit 1
+        else
+          printf 'Package                Arch    Version                Repository          Size\nUpgrading:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n Upgrading:          1 package\nOperation aborted by the user.\n' "$candidate" "$installed"
+          exit 1
+        fi ;;
+    esac ;;
+esac
+printf 'unrecognized\n' >> /run/standin.events
+exit 1
+`;
+
+const scratch = mkdtempSync(join(tmpdir(), "linux-package-worker-"));
+const standInFile = join(scratch, "stand-in");
+writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
+
+const docker = (args: readonly string[], timeout = 120_000) => spawnSync("docker", args, { encoding: "utf8", timeout });
+
+interface Box { readonly id: string }
+/** A container with the worker at /usr/lib/Cotal, its state folder, a key file, and the stand-in under each tool's name. */
+function prepare(format: "deb" | "rpm" = "deb"): Box | undefined {
+  const created = docker(["run", "-d", "--network", "none", IMAGE, "sleep", "infinity"]);
+  const id = created.stdout.trim();
+  if (created.status !== 0 || !/^[0-9a-f]{64}$/.test(id)) return undefined;
+  const box = { id };
+  boxes.push(box);
+  const steps: (readonly string[])[] = [
+    ["exec", id, "install", "-d", "-m", "755", "/usr/lib/Cotal", STATE, "/usr/share/keyrings"],
+    ["cp", WORKER, `${id}:/usr/lib/Cotal/package-update`],
+    ["cp", standInFile, `${id}:/run/stand-in`],
+    ["exec", id, "bash", "-c", [
+      `printf '${format}\\n' > /usr/lib/Cotal/package-format`,
+      ": > /usr/lib/Cotal/cotal.repo",
+      ": > /usr/lib/Cotal/cotal.sources",
+      ": > /usr/share/keyrings/cotal-archive.asc",
+      ": > /run/standin.events",
+      ...TOOLS.map(tool => `install -m 755 /run/stand-in /usr/bin/${tool}`),
+      "ln -sfn dnf5 /usr/bin/dnf",
+    ].join(" && ")],
+  ];
+  return steps.every(step => docker(step).status === 0) ? box : undefined;
+}
+
+interface Run { readonly status: number | null; readonly events: readonly string[] }
+/** Run the worker in `mode` as root, as its unit would, after `setup`. `id` is the INVOCATION_ID, or undefined for none. */
+function work(box: Box, mode: string, id: string | undefined, env: Readonly<Record<string, string>> = {}): Run {
+  const flags = [...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]), ...(id ? ["-e", `INVOCATION_ID=${id}`] : [])];
+  const ran = docker(["exec", ...flags, box.id, "bash", "-c", `echo $$ > /run/worker.pid; exec bash /usr/lib/Cotal/package-update ${mode}`], 300_000);
+  const events = docker(["exec", box.id, "cat", "/run/standin.events"]).stdout.split("\n").filter(line => line !== "");
+  return { status: ran.status, events };
+}
+
+const shell = (box: Box, script: string) => docker(["exec", box.id, "bash", "-c", script]);
+/**
+ * A dpkg hold selection, as a labelled stand-in fact: the stand-in `dpkg --get-selections` answers `<package>\thold` for the package
+ * named here. Nothing is installed, registered or set in a package database; what dpkg itself would answer is not claimed.
+ */
+const STANDIN_HOLD = (pkg: string): Readonly<Record<string, string>> => ({ STANDIN_HELD_PACKAGE: pkg });
+function json(box: Box, path: string): Record<string, unknown> | undefined {
+  const read = docker(["exec", box.id, "cat", path]);
+  if (read.status !== 0) return undefined;
+  try { return JSON.parse(read.stdout) as Record<string, unknown>; } catch { return undefined; }
+}
+const runFile = (box: Box, id: string) => json(box, `${STATE}/runs/${id}.json`);
+const runId = (): string => randomBytes(16).toString("hex");
+const count = (events: readonly string[], word: string): number => events.filter(event => event === word).length;
+const line = (name: string, r: Run): void =>
+  console.log(`  COUNT ${name} exit=${r.status ?? "none"} downloads=${count(r.events, "download")} installs=${count(r.events, "install")} unrecognized=${count(r.events, "unrecognized")}`);
+const ended = (file: Record<string, unknown> | undefined, outcome: string, code: string | null, stage: string, changed: string): boolean =>
+  file?.state === "ended" && file.outcome === outcome && file.code === code && file.stage === stage && file.changed === changed;
+
+const names = {
+  c0: "an unknown mode exits 2 and writes nothing in the state folder",
+  c1: "with automatic installs on, a plain install of a newer candidate installs it once",
+  c2: "the stand-in dpkg selection answers exactly hold or install, and a query for cotal never reports another package's hold",
+  c3: "each stand-in selection form answers exactly as labelled",
+  w1: "a check writes its run file, ended, newer-available, changed no",
+  w2: "without INVOCATION_ID the worker installs nothing and writes no run file",
+  w3: "with automatic installs off, the plain install unit ends refused opted-out at check and fetches nothing",
+  w4: "with automatic installs off, the administrator unit installs and its run file reads installed, changed yes",
+  w5: "a held package ends refused held at check under the plain install unit and fetches nothing",
+  w6: "a held package also stops the administrator unit with automatic installs off",
+  w7: "an install writes both pointers, naming its run",
+  w8: "after a check that fails at the network, no state file holds the version 0.0.0",
+  w9: "killed during the install command, the run file stays at stage install with changed maybe",
+  w10: "with 40 ended runs recorded, a check leaves at most 38 run files, its own among them",
+  w11: "a simulation that would change another package ends failed metadata at verify, installs nothing and never reaches install",
+  w12: "on an rpm package, a failed requirements check ends failed metadata at verify and installs nothing",
+  w13: "an APT configuration that cannot be read ends failed metadata at check, and nothing is fetched or installed",
+  w14: "the timer's run with automatic installs off ends newer-available at check and fetches nothing",
+  w15: "the timer's run on a held package ends refused held at check and fetches nothing",
+  w16: "on an rpm package with automatic installs on, a plain install installs once",
+  w17: "on an rpm package with automatic installs off, the plain install unit ends refused opted-out and fetches nothing",
+  w18: "an argument after the mode selects nothing: only the worker's own newest candidate is installed, once",
+  w19: "an APT pin keeping cotal at its installed version refuses the plain install as held, fetching nothing",
+  w20: "an APT pin for another package refuses nothing: the plain install installs once",
+  w21: "an rpm versionlock entry for cotal refuses the plain install as held, fetching nothing",
+  w22: "an rpm excludepkgs naming cotal refuses the plain install as held, fetching nothing",
+  w23: "an rpm versionlock entry for another package refuses nothing: the plain install installs once",
+  w24: "the administrator unit installing while automatic installs are off leaves them off",
+  w25: "a dpkg hold on another package refuses nothing: the plain install installs once",
+  w26: "an rpm excludepkgs naming another package refuses nothing: the plain install installs once",
+  w27: "a hold printed with six tabs refuses the plain install as held, fetching nothing",
+  w28: "an unheld cotal printed with six tabs refuses nothing: the plain install installs once",
+  w29: "a selection read that fails with exit 2 and no output ends failed metadata at check: nothing fetched or installed, not held",
+  w30: "an empty selection answer ends failed metadata at check: nothing fetched or installed, not held",
+  w31: "a selection answer for another package only ends failed metadata at check: nothing fetched or installed, not held",
+  w32: "a selection answer naming cotal twice ends failed metadata at check: nothing fetched or installed, not held",
+  w33: "a selection answer for cotal with no state ends failed metadata at check: nothing fetched or installed, not held",
+  w34: "with automatic installs off, a plain install refuses opted-out even when the selection read would fail",
+  w35: "a check of a held package records newer-available at check and fetches nothing",
+  w36: "an install stopped in the install command leaves last-install naming it and no last-installed",
+  w37: "an install stopped in the install command after P leaves last-install naming it and last-installed unchanged",
+  w38: "an opted-out refusal with no history creates no pointer",
+  w39: "an opted-out refusal after P changes no pointer",
+  w40: "a held refusal with no history creates no pointer",
+  w41: "a held refusal after P changes no pointer",
+  w42: "a network failure before install with no history creates no pointer",
+  w43: "a network failure before install after P changes no pointer",
+  w44: "a check finding a newer version with no history creates no pointer",
+  w45: "a check finding a newer version after P changes no pointer",
+  w46: "an up-to-date run with no history creates no pointer",
+  w47: "an up-to-date run after P changes no pointer",
+  w48: "under pressure from 40 newer ended runs, at least one eligible run is pruned",
+  w49: "under that pressure, the run the pointers name and the current run survive",
+  w50: "a German locale in the unit's environment does not change how DNF's decision is read",
+  w51: "a dnf that resolves to DNF4 (dnf-3) is unsupported before any lookup or decision",
+  w53: "APT: the newest signed version equal to the installed one is up to date",
+  w54: "APT: a newest signed version older than the installed one fails metadata",
+  w55: "APT: a newest signed version that APT's own candidate also names installs once",
+  w56: "APT: a pin keeping the installed version over a newer signed one is held, fetching nothing",
+  w57: "APT: a pin to an intermediate version below the newest signed one is held, fetching nothing",
+  w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
+};
+
+const POINTERS = ["last-install.json", "last-installed.json"] as const;
+/** A file's exact text, or undefined when it cannot be read (absent included). */
+const raw = (box: Box, path: string): string | undefined => {
+  const read = docker(["exec", box.id, "cat", path]);
+  return read.status === 0 ? read.stdout : undefined;
+};
+const eventsNow = (box: Box): readonly string[] => docker(["exec", box.id, "cat", "/run/standin.events"]).stdout.split("\n").filter(event => event !== "");
+const pointerNames = (p: Record<string, unknown> | undefined, id: string): boolean =>
+  p?.kind === "cotal-linux-package-update-pointer" && p.schema === 1 && p.run === id;
+/**
+ * P: a genuine prior run the worker itself ends installed (0.206.0 to 0.207.0), then both pointers seeded naming it in v8 section 2's
+ * shape. Undefined when the install did not end verified.
+ */
+function provenP(box: Box): string | undefined {
+  const id = runId();
+  const r = work(box, "install", id);
+  if (r.status !== 0 || count(r.events, "install") !== 1 || !ended(runFile(box, id), "installed", null, "install", "yes")) return undefined;
+  const text = `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id}"}`;
+  const seeded = shell(box, POINTERS.map(file => `printf '%s\\n' '${text}' > ${STATE}/${file}`).join(" && "));
+  return seeded.status === 0 ? id : undefined;
+}
+/** One cell in its own container, with the reason it was not reached when it was not. */
+function inBoxWhy(name: string, body: (box: Box) => boolean | string, format: "deb" | "rpm" = "deb"): void {
+  const box = prepare(format);
+  if (!box) { notReached(name, "the container could not be prepared"); return; }
+  const result = body(box);
+  if (typeof result === "string") notReached(name, result);
+  else cell(name, result);
+}
+const NO_P = "the prior verified install P could not be set up, so there is no history to keep";
+
+/** One cell in its own container: NOT REACHED when the container could not be prepared or the run did not end. */
+function inBox(name: string, body: (box: Box) => boolean | "unreached", format: "deb" | "rpm" = "deb"): void {
+  const box = prepare(format);
+  if (!box) { notReached(name, "the container could not be prepared"); return; }
+  const result = body(box);
+  if (result === "unreached") notReached(name, "the worker run did not end");
+  else cell(name, result);
+}
+
+const boxes: Box[] = [];
+try {
+  inBox(names.c0, box => {
+    const r = work(box, "unknown", runId());
+    line("unknown_mode", r);
+    if (r.status === null) return "unreached";
+    return r.status === 2 && shell(box, `[ -z "$(ls -A ${STATE})" ]`).status === 0;
+  });
+  inBox(names.c2, box => {
+    const ask = (held: string | undefined, query: string) => shell(box, `${held ? `STANDIN_HELD_PACKAGE=${held} ` : ""}dpkg --get-selections ${query}`);
+    const answers = [
+      [ask(undefined, "cotal"), "cotal\tinstall\n"],
+      [ask("cotal", "cotal"), "cotal\thold\n"],
+      [ask("libother", "cotal"), "cotal\tinstall\n"],
+      [ask("libother", ""), "cotal\tinstall\nlibother\thold\n"],
+    ] as const;
+    const exact = answers.filter(([got, want]) => got.status === 0 && got.stdout === want).length;
+    console.log(`  COUNT stand_in_selection queries=${answers.length} exact=${exact}`);
+    return exact === answers.length;
+  });
+  inBox(names.c3, box => {
+    const ask = (form: string, held = "") => shell(box, `STANDIN_SELECTION_FORM=${form} ${held ? `STANDIN_HELD_PACKAGE=${held} ` : ""}dpkg --get-selections cotal`);
+    const six = "\t\t\t\t\t\t";
+    const answers = [
+      [ask("six", "cotal"), 0, `cotal${six}hold\n`],
+      [ask("six"), 0, `cotal${six}install\n`],
+      [ask("fail"), 2, ""],
+      [ask("empty"), 0, ""],
+      [ask("wrong"), 0, `libother${six}install\n`],
+      [ask("duplicate"), 0, `cotal${six}hold\ncotal${six}install\n`],
+      [ask("malformed"), 0, "cotal\n"],
+    ] as const;
+    const exact = answers.filter(([got, status, out]) => got.status === status && got.stdout === out).length;
+    console.log(`  COUNT stand_in_selection_forms forms=${answers.length} exact=${exact}`);
+    return exact === answers.length;
+  });
+  inBox(names.c1, box => {
+    const r = work(box, "install", runId());
+    line("install_on", r);
+    if (r.status === null) return "unreached";
+    return r.status === 0 && count(r.events, "install") === 1;
+  });
+  inBox(names.w1, box => {
+    const id = runId();
+    const r = work(box, "check", id);
+    line("check_newer", r);
+    if (r.status === null) return "unreached";
+    const file = runFile(box, id);
+    return file?.kind === "cotal-linux-package-update-run" && file.run === id && file.mode === "check" && ended(file, "newer-available", null, "check", "no");
+  });
+  inBox(names.w2, box => {
+    const r = work(box, "install", undefined);
+    line("install_without_invocation_id", r);
+    if (r.status === null) return "unreached";
+    return r.status !== 0 && count(r.events, "install") === 0 && shell(box, `[ -z "$(ls -A ${STATE}/runs 2>/dev/null)" ]`).status === 0;
+  });
+  inBox(names.w3, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_off_plain", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "opted-out", "check", "no");
+  });
+  inBox(names.w4, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "admin-install", id);
+    line("install_off_admin", r);
+    if (r.status === null) return "unreached";
+    const file = runFile(box, id);
+    return r.status === 0 && count(r.events, "install") === 1 && ended(file, "installed", null, "install", "yes") && file?.installedAfter === "0.207.0";
+  });
+  inBox(names.w5, box => {
+    const id = runId();
+    const r = work(box, "install", id, STANDIN_HOLD("cotal"));
+    line("install_held", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  });
+  inBox(names.w6, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "admin-install", id, STANDIN_HOLD("cotal"));
+    line("install_held_admin_off", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  });
+  inBox(names.w7, box => {
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_pointers", r);
+    if (r.status === null) return "unreached";
+    const pointer = (file: string) => json(box, `${STATE}/${file}`);
+    const named = (p: Record<string, unknown> | undefined) => p?.kind === "cotal-linux-package-update-pointer" && p.schema === 1 && p.run === id;
+    return named(pointer("last-install.json")) && named(pointer("last-installed.json"));
+  });
+  inBox(names.w8, box => {
+    const r = work(box, "check", runId(), { STANDIN_UPDATE_EXIT: "100" });
+    line("check_network_failure", r);
+    if (r.status === null) return "unreached";
+    return shell(box, `! grep -rqF 0.0.0 ${STATE}`).status === 0;
+  });
+  inBox(names.w9, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_KILL_WORKER: "1" });
+    line("install_killed", r);
+    const file = runFile(box, id);
+    return file?.stage === "install" && file.changed === "maybe" && file.state === "running" && file.outcome === null;
+  });
+  inBox(names.w10, box => {
+    const seeded = shell(box, [
+      `install -d -m 755 ${STATE}/runs`,
+      `for i in $(seq 1 40); do id=$(printf '%032x' "$i"); printf '{"kind":"cotal-linux-package-update-run","schema":1,"run":"%s","mode":"check","started":%d,"state":"ended","stage":"check","outcome":"none","code":null,"changed":"no","installedBefore":"0.206.0","candidate":"0.206.0","installedAfter":"0.206.0","resolvedBy":null,"ended":%d}\\n' "$id" "$i" "$i" > ${STATE}/runs/$id.json; done`,
+    ].join(" && "));
+    if (seeded.status !== 0) return "unreached";
+    const id = runId();
+    const r = work(box, "check", id);
+    line("check_retention", r);
+    if (r.status === null) return "unreached";
+    const files = shell(box, `ls -A ${STATE}/runs | grep -cE '^[0-9a-f]{32}\\.json$'`).stdout.trim();
+    console.log(`  COUNT retention run_files=${files}`);
+    return Number(files) <= 38 && runFile(box, id) !== undefined;
+  });
+  inBox(names.w11, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SIMULATE_EXTRA: "1" });
+    line("install_simulation_refused", r);
+    if (r.status === null) return "unreached";
+    const installed = shell(box, "dpkg-query -W cotal").stdout.trim();
+    return r.status === 1 && count(r.events, "install") === 0 && installed === "installed 0.206.0" && ended(runFile(box, id), "failed", "metadata", "verify", "no");
+  });
+  inBox(names.w12, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SIMULATE_EXTRA: "1" });
+    line("install_rpm_requirements_refused", r);
+    if (r.status === null) return "unreached";
+    const installed = shell(box, "rpm -q --queryformat '%{VERSION}' cotal").stdout.trim();
+    return r.status === 1 && count(r.events, "install") === 0 && installed === "0.206.0" && ended(runFile(box, id), "failed", "metadata", "verify", "no");
+  }, "rpm");
+  inBox(names.w13, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_APT_CONFIG_EXIT: "100" });
+    line("install_apt_config_unreadable", r);
+    if (r.status === null) return "unreached";
+    return r.status === 1 && count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+  });
+  inBox(names.w14, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "scheduled", id);
+    line("scheduled_off", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "newer-available", null, "check", "no");
+  });
+  inBox(names.w15, box => {
+    const id = runId();
+    const r = work(box, "scheduled", id, STANDIN_HOLD("cotal"));
+    line("scheduled_held", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  });
+  inBox(names.w16, box => {
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_on", r);
+    if (r.status === null) return "unreached";
+    return r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  }, "rpm");
+  inBox(names.w17, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_off_plain", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "opted-out", "check", "no");
+  }, "rpm");
+  inBox(names.w18, box => {
+    const id = runId();
+    const r = work(box, "install /run/stand-in --source=elsewhere cotal=0.205.0", id);
+    line("install_extra_arguments", r);
+    if (r.status === null) return "unreached";
+    const file = runFile(box, id);
+    const callerWords = Number(shell(box, "grep -cE 'elsewhere|--source|0\\.205\\.0|/run/stand-in' /run/standin.log").stdout.trim() || "0");
+    const ownFetch = Number(shell(box, "grep -cF 'download cotal=0.207.0' /run/standin.log").stdout.trim() || "0");
+    console.log(`  COUNT extra_arguments package_tool_calls_with_a_caller_word=${callerWords} fetches_of_the_own_candidate=${ownFetch}`);
+    return r.status === 0 && callerWords === 0 && ownFetch === 1 && count(r.events, "install") === 1 && ended(file, "installed", null, "install", "yes") && file?.installedAfter === "0.207.0" && file?.mode === "install";
+  });
+  /** A refusal as held: refused held at check, changed no, nothing fetched or installed. */
+  const refusedHeld = (box: Box, id: string, r: Run): boolean =>
+    count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "held", "check", "no");
+  /** A plain install that went through once. */
+  const installedOnce = (box: Box, id: string, r: Run): boolean =>
+    r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  const versionlock = (pkg: string) => `install -d /etc/dnf/plugins && printf '${pkg}-0:0.206.0-1.*\\n' > /etc/dnf/plugins/versionlock.list`;
+  const pinUnreached = "apt applies a pin when it chooses the candidate; this rig's apt-cache is a stand-in with no repository (no network, no signed index), so apt's own reading of the pin cannot be reached here and the pin part of the product stays held";
+  notReached(names.w19, pinUnreached);
+  notReached(names.w20, pinUnreached);
+  /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
+  /** Unsupported at check with exactly `versionReads` version reads and no other dnf call: no lookup, no decision, nothing
+   *  fetched or installed. A dnf that is not named dnf5 is refused before its version is read; a dnf5 is read once. */
+  const unsupportedBeforeLookup = (box: Box, id: string, r: Run, versionReads: number): boolean =>
+    r.status === 1 && count(r.events, "version") === versionReads && !r.events.includes("dnf-call")
+      && !r.events.some(event => event.startsWith("decision ")) && count(r.events, "download") === 0 && count(r.events, "install") === 0
+      && ended(runFile(box, id), "failed", "unsupported", "check", "no");
+  for (const [name, newest, candidate, expect, label] of [
+    [names.w53, "0.206.0", "0.206.0", "none", "install_apt_newest_equal"],
+    [names.w54, "0.205.0", "0.206.0", "older", "install_apt_newest_older"],
+    [names.w55, "0.207.0", "0.207.0", "installed", "install_apt_newest_candidate"],
+    [names.w56, "0.207.0", "0.206.0", "held", "install_apt_pin_installed"],
+    [names.w57, "0.208.0", "0.207.0", "held", "install_apt_pin_intermediate"],
+  ] as const) {
+    inBox(name, box => {
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_NEWEST: newest, STANDIN_CANDIDATE: candidate });
+      line(label, r);
+      if (r.status === null) return "unreached";
+      const nothing = count(r.events, "download") === 0 && count(r.events, "install") === 0;
+      if (expect === "installed") return installedOnce(box, id, r);
+      if (expect === "held") return nothing && r.status === 0 && refusedHeld(box, id, r);
+      if (expect === "none") return nothing && r.status === 0 && ended(runFile(box, id), "none", null, "check", "no");
+      return nothing && r.status === 1 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+    });
+  }
+  inBox(names.w51, box => {
+    if (shell(box, "ln -sfn dnf-3 /usr/bin/dnf").status !== 0) return "unreached";
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_dnf4", r);
+    if (r.status === null) return "unreached";
+    return unsupportedBeforeLookup(box, id, r, 0);
+  }, "rpm");
+  inBox(names.w52, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_DNF_VERSION: "bad" });
+    line("install_rpm_dnf5_bad_version", r);
+    if (r.status === null) return "unreached";
+    return unsupportedBeforeLookup(box, id, r, 1);
+  }, "rpm");
+  inBox(names.w50, box => {
+    const id = runId();
+    const r = work(box, "check", id, { LANG: "de_DE.UTF-8", LANGUAGE: "de", LC_ALL: "de_DE.UTF-8" });
+    line("check_rpm_german_locale", r);
+    if (r.status === null) return "unreached";
+    const asked = r.events.filter(event => event.startsWith("decision "));
+    return asked.length >= 1 && asked.every(event => event === "decision C") && count(r.events, "download") === 0 && ended(runFile(box, id), "newer-available", null, "check", "no");
+  }, "rpm");
+  for (const [name, setup, expect, format, label] of [
+    [names.w21, versionlock("cotal"), "held", "rpm", "install_rpm_versionlock_cotal"],
+    [names.w22, "install -d /etc/dnf && printf '[main]\\nexcludepkgs=cotal\\n' > /etc/dnf/dnf.conf", "held", "rpm", "install_rpm_exclude_cotal"],
+    [names.w23, versionlock("libother"), "installed", "rpm", "install_rpm_versionlock_other"],
+    [names.w26, "install -d /etc/dnf && printf '[main]\\nexcludepkgs=libother\\n' > /etc/dnf/dnf.conf", "installed", "rpm", "install_rpm_exclude_other"],
+  ] as const) {
+    inBox(name, box => {
+      if (shell(box, setup).status !== 0) return "unreached";
+      const id = runId();
+      const r = work(box, "install", id);
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return expect === "held" ? refusedHeld(box, id, r) : installedOnce(box, id, r);
+    }, format);
+  }
+  inBox(names.w25, box => {
+    const id = runId();
+    const r = work(box, "install", id, STANDIN_HOLD("libother"));
+    line("install_dpkg_hold_other", r);
+    if (r.status === null) return "unreached";
+    return installedOnce(box, id, r);
+  });
+  inBox(names.w27, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION_FORM: "six", ...STANDIN_HOLD("cotal") });
+    line("install_held_six_tabs", r);
+    if (r.status === null) return "unreached";
+    return refusedHeld(box, id, r);
+  });
+  inBox(names.w28, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION_FORM: "six" });
+    line("install_unheld_six_tabs", r);
+    if (r.status === null) return "unreached";
+    return installedOnce(box, id, r);
+  });
+  /** An unknown hold reading: the run ends failed metadata at check with changed no, and nothing is fetched or installed. */
+  const unknownHold = (box: Box, id: string, r: Run): boolean =>
+    count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+  for (const [name, form, label] of [
+    [names.w29, "fail", "install_selection_fails"],
+    [names.w30, "empty", "install_selection_empty"],
+    [names.w31, "wrong", "install_selection_other_only"],
+    [names.w32, "duplicate", "install_selection_twice"],
+    [names.w33, "malformed", "install_selection_no_state"],
+  ] as const) {
+    inBox(name, box => {
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_SELECTION_FORM: form });
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return unknownHold(box, id, r);
+    });
+  }
+  inBox(names.w34, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_SELECTION_FORM: "fail" });
+    line("install_off_selection_fails", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "refused", "opted-out", "check", "no");
+  });
+  inBox(names.w35, box => {
+    const id = runId();
+    const r = work(box, "check", id, STANDIN_HOLD("cotal"));
+    line("check_held", r);
+    if (r.status === null) return "unreached";
+    return count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "newer-available", null, "check", "no");
+  });
+  inBox(names.w24, box => {
+    shell(box, `touch ${STATE}/automatic-off`);
+    const id = runId();
+    const r = work(box, "admin-install", id);
+    line("install_admin_off_keeps_off", r);
+    if (r.status === null) return "unreached";
+    return installedOnce(box, id, r) && shell(box, `test -e ${STATE}/automatic-off`).status === 0;
+  });
+  for (const [name, history, label] of [[names.w36, "fresh", "stopped_install_fresh"], [names.w37, "seeded", "stopped_install_after_p"]] as const) {
+    inBoxWhy(name, box => {
+      const p = history === "seeded" ? provenP(box) : undefined;
+      if (history === "seeded" && !p) return NO_P;
+      const installedBefore = raw(box, `${STATE}/last-installed.json`);
+      const pFileBefore = p ? raw(box, `${STATE}/runs/${p}.json`) : undefined;
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_KILL_WORKER: "1", ...(p ? { STANDIN_CANDIDATE: "0.208.0" } : {}) });
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const file = runFile(box, id);
+      const atInstall = file?.state === "running" && file.stage === "install" && file.changed === "maybe" && file.outcome === null;
+      const lastInstall = pointerNames(json(box, `${STATE}/last-install.json`), id);
+      const installedAfter = raw(box, `${STATE}/last-installed.json`);
+      const lastInstalledOk = p ? installedAfter !== undefined && installedAfter === installedBefore : installedAfter === undefined;
+      const pFileKept = p ? raw(box, `${STATE}/runs/${p}.json`) === pFileBefore : true;
+      console.log(`  COUNT ${label} exit=${r.status ?? "none"} downloads=${downloads} installs=${installs} at_install_maybe=${atInstall ? 1 : 0} last_install_names_run=${lastInstall ? 1 : 0} last_installed_${p ? "unchanged" : "absent"}=${lastInstalledOk ? 1 : 0} p_file_unchanged=${pFileKept ? 1 : 0}`);
+      return installs === 1 && downloads === 1 && atInstall && lastInstall && lastInstalledOk && pFileKept;
+    });
+  }
+
+  const noAdvance = (name: string, label: string, seeded: boolean, mode: string, env: Readonly<Record<string, string>>, outcome: string,
+    code: string | null, before?: (box: Box) => void): void => {
+    inBoxWhy(name, box => {
+      const p = seeded ? provenP(box) : undefined;
+      if (seeded && !p) return NO_P;
+      before?.(box);
+      const pointersBefore = POINTERS.map(file => raw(box, `${STATE}/${file}`));
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, mode, id, env);
+      if (r.status === null) return "the worker run did not end";
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const pointersAfter = POINTERS.map(file => raw(box, `${STATE}/${file}`));
+      const pointersOk = seeded
+        ? pointersAfter.every((text, i) => text !== undefined && text === pointersBefore[i])
+        : pointersAfter.every(text => text === undefined);
+      const terminal = ended(runFile(box, id), outcome, code, "check", "no");
+      console.log(`  COUNT ${label} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} pointers_${seeded ? "unchanged" : "absent"}=${pointersOk ? 1 : 0}`);
+      return terminal && installs === 0 && downloads === 0 && pointersOk;
+    });
+  };
+  const off = (box: Box) => { shell(box, `touch ${STATE}/automatic-off`); };
+  const newer = { STANDIN_CANDIDATE: "0.208.0" };
+  noAdvance(names.w38, "opted_out_fresh", false, "install", {}, "refused", "opted-out", off);
+  noAdvance(names.w39, "opted_out_after_p", true, "install", newer, "refused", "opted-out", off);
+  noAdvance(names.w40, "held_fresh", false, "install", STANDIN_HOLD("cotal"), "refused", "held");
+  noAdvance(names.w41, "held_after_p", true, "install", { ...newer, ...STANDIN_HOLD("cotal") }, "refused", "held");
+  noAdvance(names.w42, "network_fresh", false, "install", { STANDIN_UPDATE_EXIT: "100" }, "failed", "network");
+  noAdvance(names.w43, "network_after_p", true, "install", { ...newer, STANDIN_UPDATE_EXIT: "100" }, "failed", "network");
+  noAdvance(names.w44, "check_newer_fresh", false, "check", {}, "newer-available", null);
+  noAdvance(names.w45, "check_newer_after_p", true, "check", newer, "newer-available", null);
+  noAdvance(names.w46, "up_to_date_fresh", false, "install", { STANDIN_CANDIDATE: "0.206.0" }, "none", null);
+  noAdvance(names.w47, "up_to_date_after_p", true, "install", {}, "none", null);
+
+  {
+    const box = prepare("deb");
+    const p = box ? provenP(box) : undefined;
+    const pStarted = box && p ? runFile(box, p)?.started : undefined;
+    if (!box) { notReached(names.w48, "the container could not be prepared"); notReached(names.w49, "the container could not be prepared"); }
+    else if (!p || typeof pStarted !== "number") { notReached(names.w48, NO_P); notReached(names.w49, NO_P); }
+    else {
+      const seed = shell(box, `for i in $(seq 1 40); do id=$(printf 'f%031x' "$i"); s=$((${pStarted} + i)); printf '{"kind":"cotal-linux-package-update-run","schema":1,"run":"%s","mode":"check","started":%d,"state":"ended","stage":"check","outcome":"none","code":null,"changed":"no","installedBefore":"0.207.0","candidate":"0.207.0","installedAfter":"0.207.0","resolvedBy":null,"ended":%d}\\n' "$id" "$s" "$s" > ${STATE}/runs/$id.json; done`);
+      const pFile = raw(box, `${STATE}/runs/${p}.json`);
+      const id = runId();
+      const r = seed.status === 0 ? work(box, "check", id) : undefined;
+      if (!r || r.status === null) { notReached(names.w48, "the history could not be seeded or the check did not end"); notReached(names.w49, "the check did not end"); }
+      else {
+        const seedsLeft = Number(shell(box, `n=0; for i in $(seq 1 40); do [ -e ${STATE}/runs/$(printf 'f%031x' "$i").json ] && n=$((n + 1)); done; echo $n`).stdout.trim() || "0");
+        const pSurvived = pFile !== undefined && raw(box, `${STATE}/runs/${p}.json`) === pFile;
+        const currentSurvived = runFile(box, id) !== undefined;
+        console.log(`  COUNT retention_pointers seeded=40 seeds_left=${seedsLeft} pointer_named_survived=${pSurvived ? 1 : 0} current_survived=${currentSurvived ? 1 : 0}`);
+        cell(names.w48, seedsLeft < 40);
+        if (seedsLeft >= 40) notReached(names.w49, "no eligible run was pruned, so survival proves nothing about what is always kept");
+        else cell(names.w49, pSurvived && currentSurvived);
+      }
+    }
+  }
+} catch {
+  failed++;
+  console.log("  ✗ FAIL: the suite could not run to its cells");
+} finally {
+  for (const box of boxes) docker(["rm", "-f", box.id]);
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+if (passed + failed + unreached !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${passed + failed + unreached} of its ${EXPECTED_CELLS} cells`); }
+if (unreached > 0) console.log(`NOT REACHED: ${unreached} cell(s) were not put to the code, so this run proves nothing for them`);
+console.log(`linux-package-worker.smoke: ${passed} passed, ${failed} failed, ${unreached} not reached`);
+emitSentinel({ passed, failed });
+process.exit(failed > 0 || unreached > 0 ? 1 : 0);

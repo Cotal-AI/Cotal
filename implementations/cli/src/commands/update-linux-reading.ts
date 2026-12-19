@@ -1,0 +1,174 @@
+/**
+ * What `cotal update` makes of the Linux package worker's run record: a running file against its unit (v8 §9, reconciling), a
+ * start against the runs it left (v8 §9, attribution A to I), and a reading's outcome, error code and sentence. Plain functions
+ * over plain data, graded against the shared fixture the desktop window answers to.
+ */
+import type { ErrorCode, Outcome } from "@cotal-ai/workspace";
+import { readingOf, type RunFile } from "./update-linux-runs.js";
+
+/** A reading: a fixed word, the run it is about when there is one, and the newest run when several are new. */
+export interface LinuxUpdateReading {
+  readonly reading: string;
+  readonly run?: string;
+  readonly newest?: string;
+}
+
+/** What systemd answered for a run's own unit: its state and invocation id, or that the read failed. */
+export interface UnitRead {
+  readonly activeState?: string;
+  readonly invocationId?: string;
+  readonly readFailed?: boolean;
+}
+
+/** One start of a unit: what `runs/` and the unit showed before it, what `runs/` showed after, the start's exit, and polkit's
+ *  own word when it positively reported a refusal. */
+export interface StartObservation {
+  readonly mode: string;
+  readonly before: { readonly names: readonly string[]; readonly unit: UnitRead };
+  readonly after: { readonly files: readonly unknown[]; readonly unreadableNames?: readonly string[] };
+  readonly startExit: number;
+  readonly polkit?: string;
+}
+
+/** The sentences a person sees for the reading words the entry uses, as the shared cases give them (result record v8c §2). */
+export const LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>> = {
+  ready: "Cotal {version} is installed.",
+  current: "You are up to date.",
+  available: "Cotal {version} is available.",
+  unconfirmed: "Cotal couldn\u2019t confirm whether the update finished.",
+};
+
+/** The sentence for each failure code a run can end with, as the shared cases give them. */
+export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>> = {
+  signature: "Cotal couldn\u2019t verify the update.",
+  network: "Cotal couldn\u2019t reach the update service.",
+  metadata: "Cotal couldn\u2019t read the update information.",
+  install: "Cotal couldn\u2019t install the update.",
+  unsupported: "The update didn\u2019t start.",
+};
+
+/** The sentence for each refusal: a worker policy's refusal by its code, and an administrator's refusal of a start, as the
+ *  shared cases give them. */
+export const LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
+  "opted-out": "Automatic updates are off on this computer. An administrator can approve an update with `cotal update --self`.",
+  held: "This computer\u2019s package policy blocked the Cotal update. Ask the administrator to check the package hold or version pin.",
+  "administrator-refused": "an administrator needs to approve this update",
+};
+
+/** The remedy a refusal carries, as the shared cases give it. */
+export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
+  "administrator-refused": "no update was started",
+};
+
+const fileName = (run: string) => `${run}.json`;
+const INVOCATION_ID = /^[0-9a-f]{32}$/;
+const isFile = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
+
+/**
+ * A file that has not ended, against its own mode's unit. Only `activating` with the file's own invocation id is in progress; a
+ * read that failed is unknown, never stopped or failed; any other answer is dead, and a dead file is read by how far it got.
+ */
+export function reconcileRun(file: unknown, unit: unknown): LinuxUpdateReading {
+  const run = isFile(file) ? file.run : "";
+  const reading = readingOf(file, run);
+  if (reading !== "valid") return { reading };
+  const own = file as RunFile;
+  if (own.state === "ended") throw new Error("reconcileRun reads only a run that has not ended");
+  const shown = (unit ?? {}) as UnitRead;
+  if (shown.readFailed === true) return { reading: "unknown" };
+  if (shown.activeState === "activating" && shown.invocationId === own.run) return { reading: "in-progress" };
+  if (own.state === "waiting") return { reading: "did-not-run" };
+  return { reading: own.stage === "install" ? "unconfirmed" : "stopped-before-install" };
+}
+
+/** The newest of several runs: the latest start, then the latest end, then the greater name, so the choice is the same every time. */
+function newestOf(files: readonly RunFile[]): RunFile {
+  return [...files].sort((a, b) => a.started - b.started || (a.ended ?? 0) - (b.ended ?? 0) || (a.run < b.run ? -1 : a.run > b.run ? 1 : 0)).at(-1)!;
+}
+
+/**
+ * Which run a start produced, by name, never by the start's exit alone (v8 §9, A to I). A run another start already had running
+ * is followed when it ends (B); one new ended file of the start's own mode is its latest run (A); anything else proves nothing.
+ */
+export function attributeStart(input: unknown): LinuxUpdateReading {
+  const start = input as StartObservation;
+  const before = new Set(start.before.names);
+  const files = start.after.files.filter(isFile);
+  // I: a new file that does not read is that, attributed to nothing.
+  const newNames = (start.after.unreadableNames ?? []).filter(name => !before.has(name));
+  const newFiles = files.filter(file => !before.has(fileName(file.run)));
+  for (const file of newFiles) {
+    const reading = readingOf(file, file.run);
+    if (reading !== "valid") return { reading };
+  }
+  if (newNames.length > 0) return { reading: "unreadable" };
+  // B: the unit was already running when the start was asked for. Only that invocation's own file, ended and of this mode, is the
+  // answer; whether it was listed before the start does not matter. Anything else proves nothing, and never falls through to A or C.
+  const unit = start.before.unit;
+  if (unit.activeState === "activating") {
+    const id = unit.invocationId;
+    if (typeof id !== "string" || !INVOCATION_ID.test(id)) return { reading: "unproven" };
+    const joined = files.find(file => file.run === id);
+    return joined && readingOf(joined, joined.run) === "valid" && joined.state === "ended" && joined.mode === start.mode
+      ? { reading: "joined", run: joined.run } : { reading: "unproven" };
+  }
+  const own = newFiles.filter(file => file.mode === start.mode);
+  // A: one new ended file of its own mode. The file wins over the start's exit.
+  if (own.length === 1) return own[0]!.state === "ended" ? { reading: "latest-run-of-mode", run: own[0]!.run } : { reading: "unproven" };
+  // C: two or more: the newest is shown, attributed to nobody.
+  if (own.length > 1) return { reading: "unproven", newest: newestOf(own).run };
+  // G: no new file, and polkit positively reported a refusal. No reply or a timeout is not a refusal (H).
+  if (newFiles.length === 0 && start.polkit === "refused") return { reading: "administrator-refused" };
+  // F, H, and a new file of another mode only.
+  return { reading: "unproven" };
+}
+
+/** The outcome, error code and sentence of a reading. */
+export interface LinuxUpdateResult {
+  readonly outcome: Outcome;
+  readonly code?: ErrorCode;
+  readonly message: string;
+  readonly remedy?: string;
+}
+
+const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
+const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
+
+/** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
+function resultOfFile(file: RunFile): LinuxUpdateResult {
+  if (readingOf(file, file.run) !== "valid") return unconfirmed();
+  // Whatever the outcome word, a run that may have changed the installation without proof is unknown.
+  if (file.changed === "maybe" || file.state !== "ended") return unconfirmed();
+  switch (file.outcome) {
+    case "installed": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) };
+    case "none": return { outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! };
+    case "newer-available": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) };
+    case "refused": {
+      // A worker policy's refusal before anything changed: automatic updates off, or the package held or pinned.
+      const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];
+      return sentence && (file.code === "opted-out" || file.code === "held")
+        ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
+    }
+    case "failed": {
+      const sentence = LINUX_UPDATE_FAILURE_SENTENCES[file.code ?? ""];
+      return sentence ? { outcome: "failed", code: "OPERATION_FAILED", message: sentence } : unconfirmed();
+    }
+    default: return unconfirmed();
+  }
+}
+
+/** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
+ *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
+export function resultOf(reading: LinuxUpdateReading, file?: unknown): LinuxUpdateResult {
+  switch (reading.reading) {
+    case "latest-run-of-mode":
+    case "joined":
+      return isFile(file) && file.run === reading.run ? resultOfFile(file) : unconfirmed();
+    case "administrator-refused":
+      return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
+        remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };
+    default:
+      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, did-not-run, stopped-before-install.
+      return unconfirmed();
+  }
+}
