@@ -367,15 +367,6 @@ try {
   const quietId = mintLifecycleUid(), quietInstance = mintLifecycleUid();
   const quietLedger = kvSessionLedger(quietSessions, quietInstance);
   const quietServing = credentialIdOf(`serving-${quietId}`);
-  // THE KEY MUST BE THERE FOR A REFUSED REVOKE TO MEAN ANYTHING. The pass reads the serving key
-  // before it asks for the half, so a row whose credential was never staged is passed over and
-  // nothing is asked. The two cells below measure a revoke that is ASKED FOR and fails, then one
-  // that is asked for again and succeeds, so this fixture stages the row a mint would have written.
-  await serveIssuanceGateKv(quietAuth, unswept.space, { endpoint: MANAGER_ENDPOINT, instanceId: quietInstance }).stage({
-    credentialId: quietServing, credentialKey: newIdentity().id, holderPrincipal: "local.worker",
-    endpoint: MANAGER_ENDPOINT, lifecycleUid: quietInstance, sourceChain: ["root"], state: "active",
-    exp: Date.now() + 600_000, generation: 1, processEpoch: 1, registrationRevision: 1, nameAuthorityRevision: 1,
-  });
   const quietRow: SessionLedgerRow = {
     sessionId: quietId, endpoint: MANAGER_ENDPOINT, serving: { instanceId: quietInstance, epoch: 1 },
     holder: { principal: "local.worker", lifecycleUid: quietHolder.mapping.lifecycleUid }, grantSig: "session-sweep-fixture",
@@ -389,6 +380,18 @@ try {
     { space: unswept.space, accountPublicKey: unswept.accountPublicKey, nowMs: Date.now() });
   check("the idle-work census reports an expired active session as unsettled work",
     !census.unknown && census.unsettledAuthorityRows > 0 && census.liveAuthorityRows === 0, census);
+
+  // THE KEY MUST BE THERE FOR A REFUSED REVOKE TO MEAN ANYTHING. The pass reads the serving key
+  // before it asks for the half, so a row whose credential was never staged is passed over and
+  // nothing is asked. The two cells below measure a revoke that is ASKED FOR and fails, then one
+  // asked for again that succeeds, so the row a mint would have written is staged here.
+  // AFTER the census, not before: a staged credential is a LIVE authority row, and the census cell
+  // above reads zero of those. Staging it earlier would make that cell measure this fixture.
+  await serveIssuanceGateKv(quietAuth, unswept.space, { endpoint: MANAGER_ENDPOINT, instanceId: quietInstance }).stage({
+    credentialId: quietServing, credentialKey: newIdentity().id, holderPrincipal: "local.worker",
+    endpoint: MANAGER_ENDPOINT, lifecycleUid: quietInstance, sourceChain: ["root"], state: "active",
+    exp: Date.now() + 600_000, generation: 1, processEpoch: 1, registrationRevision: 1, nameAuthorityRevision: 1,
+  });
 
   // 13-14. The pass itself, driven directly on the account NOTHING sweeps, so no service competes
   // for these rows. The revoker is the real one, on the account's own connection.

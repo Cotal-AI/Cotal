@@ -307,21 +307,6 @@ try {
   assert.equal(missingInstance.state, 'absent');
   const operator = await request(base, '/service-endpoint-host', 'POST', 403, JSON.stringify({ idpToken, request: { v: 1, kind: 'service-endpoint-host', requestId: 'c'.repeat(32), operation: 'admission-open', input: {} } }), {}, true);
   assert.match(String(operator.error), /operator/);
-  // Valid IdP proofs can still consume the refusal budget when native dispatch fails.
-  let nativeThrottles = 0;
-  for (let i = 0; i < 32; i++) {
-    const response = await fetch(base + '/manager-service-authority', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ idpToken, request: { actor: 'cli', kind: 'manager-managed-agent-runtime-status' } }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    assert([403, 429].includes(response.status), `Unexpected native refusal status: ${response.status}`);
-    if (response.status === 429) nativeThrottles++;
-    conforms(schemaFor('/manager-service-authority', 'post', response.status), await response.json());
-  }
-  assert(nativeThrottles > 0, 'Native dispatch failures after a valid proof must consume the public refusal budget');
-  await request(base, '/exchange', 'POST', 200, { idpToken, actor: 'cli' });
-
   // The SPEC 13.6 close. Its holder kind needs a redeemed session, which this fixture has no
   // manager to produce, so the row is PLANTED and the OPERATOR kind is driven over the loopback
   // face. The public face's share of the contract is still measured here: the holder kind reaches
@@ -364,6 +349,26 @@ try {
   } finally {
     await closeNc.close();
   }
+
+  // Valid IdP proofs can still consume the refusal budget when native dispatch fails. This runs
+  // AFTER the close block, which needs a budget it has not spent: the close route shares this same
+  // public budget, so a peer throttled here is answered 429 there before its bearer is read.
+  let nativeThrottles = 0;
+  for (let i = 0; i < 32; i++) {
+    const response = await fetch(base + '/manager-service-authority', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ idpToken, request: { actor: 'cli', kind: 'manager-managed-agent-runtime-status' } }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    assert([403, 429].includes(response.status), `Unexpected native refusal status: ${response.status}`);
+    if (response.status === 429) nativeThrottles++;
+    conforms(schemaFor('/manager-service-authority', 'post', response.status), await response.json());
+  }
+  assert(nativeThrottles > 0, 'Native dispatch failures after a valid proof must consume the public refusal budget');
+  // The budget is one budget. A peer that spent it on another public route is refused here too,
+  // and the refusal arrives before the bearer is verified, which is the point of having it.
+  await request(base, '/session/close', 'POST', 429, '{}', {}, true);
+  await request(base, '/exchange', 'POST', 200, { idpToken, actor: 'cli' });
 
   assert.equal(coverage.size, 14, 'Every documented operation must receive an actual HTTP request');
   assert.equal(success.size, 14, 'Every documented operation must produce a schema-valid HTTP 200 response');
