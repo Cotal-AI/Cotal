@@ -159,9 +159,10 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
     JSON.stringify(exists).includes('"reason":"exists","executed":false') && verdict(await l.change(change(t.revision, 9, "disable"), budget(), caller()) as never) === "applied", exists);
   d.next = () => Promise.reject(new Error(`native failure ${CANARY}`));
   const u = await l.change(create(t.revision, 2), budget(), caller());
+  d.next = undefined;
+  const after = verdict(await l.change(create(t.revision, 3), budget(), caller()) as never);
   check("a native error without proof settles a final unknown, and frees the slot for the next change",
-    JSON.stringify(u).includes('"final":true') && !leaks(u)
-    && (d.next = undefined, verdict(await l.change(create(t.revision, 3), budget(), caller()) as never) === "applied"));
+    JSON.stringify(u).includes('"final":true') && !leaks(u) && after === "applied", { u, after });
 }
 {
   mock.timers.enable({ apis: ["setTimeout"] });

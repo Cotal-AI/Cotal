@@ -6,9 +6,9 @@
  * sends for that command is replaced by one fixed message and one fixed detail, so no parser text,
  * schema path, property name or handler message reaches the caller.
  */
-import { AGENT_CMD_MCP_CHANGE, AGENT_MCP_CHANGE_DETAIL, AGENT_MCP_CHANGE_MAX_BYTES, AGENT_MCP_CHANGE_REASONS, type McpChangeReason } from "./agent-mcp-schema.js";
+import { AGENT_CMD_MCP_CHANGE, AGENT_MCP_CHANGE_DETAIL, AGENT_MCP_CHANGE_MAX_BYTES, AGENT_MCP_CHANGE_REASONS } from "./agent-mcp-schema.js";
 import type { EndpointReply } from "./endpoint-envelope.js";
-import type { EpEffectOutcome } from "./endpoint-error.js";
+import type { EpEffectOutcome, EpError } from "./endpoint-error.js";
 
 interface Sealed { readonly detail: string; readonly maxBytes: number; readonly reasons: readonly string[] }
 const SEALED: ReadonlyMap<string, Sealed> = new Map([
@@ -21,7 +21,7 @@ export function sealedCommand(endpoint: string, command: string): Sealed | undef
 }
 
 /** The fixed refusal a sealed command sends. `reason` is one of the seal's own reasons. */
-export function sealedError(seal: Sealed, code: string, reason: string, outcome: EpEffectOutcome | undefined): NonNullable<EndpointReply["error"]> {
+export function sealedError(seal: Sealed, code: string, reason: string, outcome: EpEffectOutcome | undefined): EpError {
   const r = seal.reasons.includes(reason) ? reason : "internal";
   return { code, message: `refused (${r})`, details: [{ kind: seal.detail, reason: r }], ...(outcome !== undefined ? { outcome } : {}) };
 }
@@ -41,10 +41,10 @@ export function sealedBodyFault(seal: Sealed, data: Uint8Array): "envelope" | un
 /** Replace a reply's refusal with the seal's fixed one. A refusal that already carries the seal's
  *  detail keeps its reason; any other becomes `schema` for a `bad-request` and `internal` otherwise. */
 export function sealReply(seal: Sealed, reply: EndpointReply): EndpointReply {
-  if (reply.ok || !reply.error) return reply;
+  if (reply.ok) return reply;
   const own = reply.error.details?.find((d) => d.kind === seal.detail);
-  const reason = typeof own?.reason === "string" ? own.reason as McpChangeReason : reply.error.code === "bad-request" ? "schema" : "internal";
-  return { ...reply, error: sealedError(seal, reply.error.code, reason, reply.error.outcome) };
+  const reason: string = typeof own?.reason === "string" ? own.reason : reply.error.code === "bad-request" ? "schema" : "internal";
+  return { v: reply.v, id: reply.id, ok: false, error: sealedError(seal, reply.error.code, reason, reply.error.outcome) };
 }
 
 /** Whether a JSON text has an object that names a key twice. A text that is not JSON answers false:
