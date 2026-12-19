@@ -71,6 +71,10 @@
  *  W55 control: newest newer and APT's candidate the same version installs it once;
  *  W56 RED: newest newer and APT's candidate kept at the installed version (a pin) ends `refused held` at check, nothing fetched;
  *  W57 RED: newest newer and APT's candidate an intermediate version (a pin to it) ends `refused held` at check, nothing fetched;
+ *  W58 RED: newest newer and no APT candidate at all (`Candidate: (none)`, a pin that keeps cotal from any version) ends
+ *      `refused held` at check, nothing fetched;
+ *  W59 control: no APT candidate and the newest signed version equal to the installed one ends `none` at check;
+ *  W60 RED: APT's policy read under the pins failing ends `failed metadata` at check, never a run left `running`;
  *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
  *      call: no version read, no lookup, no decision, nothing fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
@@ -107,7 +111,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 61;
+const EXPECTED_CELLS = 64;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
 let passed = 0, failed = 0, unreached = 0;
@@ -124,6 +128,7 @@ case $name in
   dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache)
+    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && exit "${"$"}STANDIN_POLICY_EXIT"
     # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
     # none is set, so a cell that sets no pin reads both alike.
     if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
@@ -339,6 +344,9 @@ const names = {
   w55: "APT: a newest signed version that APT's own candidate also names installs once",
   w56: "APT: a pin keeping the installed version over a newer signed one is held, fetching nothing",
   w57: "APT: a pin to an intermediate version below the newest signed one is held, fetching nothing",
+  w58: "APT: no candidate under the pins while a newer signed version exists is held, fetching nothing",
+  w59: "APT: no candidate under the pins with the newest signed version installed is up to date",
+  w60: "APT: a failed policy read under the pins ends failed metadata at check, never left running",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
 };
 
@@ -593,10 +601,13 @@ try {
     [names.w55, "0.207.0", "0.207.0", "installed", "install_apt_newest_candidate"],
     [names.w56, "0.207.0", "0.206.0", "held", "install_apt_pin_installed"],
     [names.w57, "0.208.0", "0.207.0", "held", "install_apt_pin_intermediate"],
+    [names.w58, "0.207.0", "(none)", "held", "install_apt_no_candidate_newer"],
+    [names.w59, "0.206.0", "(none)", "none", "install_apt_no_candidate_current"],
+    [names.w60, "0.207.0", "0.207.0", "unread", "install_apt_policy_fails"],
   ] as const) {
     inBox(name, box => {
       const id = runId();
-      const r = work(box, "install", id, { STANDIN_NEWEST: newest, STANDIN_CANDIDATE: candidate });
+      const r = work(box, "install", id, { STANDIN_NEWEST: newest, STANDIN_CANDIDATE: candidate, ...(expect === "unread" ? { STANDIN_POLICY_EXIT: "100" } : {}) });
       line(label, r);
       if (r.status === null) return "unreached";
       const nothing = count(r.events, "download") === 0 && count(r.events, "install") === 0;

@@ -150,7 +150,7 @@ apt_proxy_options() {
 }
 
 apt_candidate() {
-  local installed candidate
+  local installed
   installed=$(installed_version) || fail unsupported
   version "$installed" || fail unsupported
   from=$installed before=$installed
@@ -162,9 +162,7 @@ apt_candidate() {
   export APT_CONFIG=$work/apt.conf
   failure=network
   run timeout -k 15 120 apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update
-  candidate=$(apt-cache "${apt_opts[@]}" policy cotal | awk '/Candidate:/ { print $2 }')
-  version "$candidate" || fail metadata
-  policy_candidate=$candidate
+  policy_candidate=$(apt_policy_candidate) || fail metadata
   # The newest signed version with preference pins left out, so a version a pin keeps back is still known. It only names the
   # version: whether it may be installed is APT's own candidate above, under every pin, and nothing is fetched by this read.
   failure=metadata
@@ -174,6 +172,17 @@ apt_candidate() {
   version "$newest" || fail metadata
   target=$newest candidate_version=$newest
   [[ $newest == "$from" ]] || newer "$newest" "$from" || fail metadata
+}
+
+# APT's own candidate for cotal under every pin, read once: a version, or `none` when APT names no candidate, which a newer
+# signed version then reads as held. A failed read or any other answer returns 1, for the caller to record as metadata.
+apt_policy_candidate() {
+  local out candidate
+  out=$(timeout -k 15 60 env -u LANGUAGE -u LANG LC_ALL=C apt-cache "${apt_opts[@]}" policy cotal 2>/dev/null) || return 1
+  candidate=$(awk '/^ *Candidate:/ { n++; v = $2 } END { if (n == 1) print v }' <<< "$out")
+  [[ $candidate == '(none)' ]] && { printf none; return 0; }
+  version "$candidate" || return 1
+  printf '%s' "$candidate"
 }
 
 # The rpm updater runs only with DNF5, the one DNF whose lock and exclude decisions the updater has measured. On DNF4 a
