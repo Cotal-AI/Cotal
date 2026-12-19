@@ -20,6 +20,8 @@
  *  K1  an allowed concrete-filter history read and its fetch succeed on the broker (_access-history-live.ts)
  *  H2  no stream-wide DIRECT.GET or STREAM.MSG.GET on CHAT or the event payload stream: the broker refuses each
  *  G2  an observer and an admin minted with no governed input are the stock credential
+ *  H1, F1-F4, D1, H4, G1, P4  the history, delivery-bind and governed rows (_access-history-cells.ts)
+ *  H3  a governed observer's stream reads, refused by the broker (_access-history-live.ts)
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
@@ -37,6 +39,7 @@ import {
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { PROFILE_MINTS, SWEEP_SPACE } from "../../../packages/core/smoke/_profile-permissions.js";
+import { historyRowCells } from "./_access-history-cells.js";
 import { historyLiveCells } from "./_access-history-live.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
@@ -750,5 +753,7 @@ await cell("G2 an observer and an admin with no governed input are the stock cre
   }
   console.log("    G2 checked 2 profiles against the recorded digests and the stock wide rows");
 });
+
+await historyRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
 
 finish();

@@ -39,13 +39,12 @@ async function api(nc: NatsConnection, subject: string, body: unknown): Promise<
 
 /** One pull request. The broker delivers a stored message under its stream subject, not the reply subject,
  *  so the answer is read from a subscription on the connection's own inbox prefix, as the JetStream client does. */
-async function pull(live: LiveConn, subject: string, body: Uint8Array): Promise<Uint8Array> {
+async function ask(live: LiveConn, subject: string, body: Uint8Array, waitMs: number): Promise<Uint8Array | undefined> {
   const inbox = createInbox(live.inboxPrefix);
   const sub = live.nc.subscribe(inbox, { max: 1 });
-  const first = (async () => { for await (const message of sub) return message.data; throw new Error("the pull ended without an answer"); })();
-  first.catch(() => {});
+  const first = (async () => { for await (const message of sub) return message.data; return undefined; })();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), 3000); });
+  const expired = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), waitMs); });
   live.nc.publish(subject, body, { reply: inbox });
   try {
     return await Promise.race([first, expired]);
@@ -55,10 +54,15 @@ async function pull(live: LiveConn, subject: string, body: Uint8Array): Promise<
   }
 }
 
-/** One history read as the client makes it: a single-filter create, one pull, a delete. */
-async function readAllowed(reader: Reader, space: string, filter: string, expected: string, ck: Ck): Promise<void> {
+async function pull(live: LiveConn, subject: string, body: Uint8Array): Promise<Uint8Array> {
+  const answer = await ask(live, subject, body, 3000);
+  if (answer === undefined) throw new Error("timeout");
+  return answer;
+}
+
+const createOn = (reader: Reader, space: string, filter: string): Promise<unknown> => {
   const stream = chatStream(space);
-  const created = await api(reader.live.nc, `$JS.API.CONSUMER.CREATE.${stream}.${reader.consumer}.${filter}`, {
+  return api(reader.live.nc, `$JS.API.CONSUMER.CREATE.${stream}.${reader.consumer}.${filter}`, {
     stream_name: stream,
     action: "create",
     config: {
@@ -66,6 +70,12 @@ async function readAllowed(reader: Reader, space: string, filter: string, expect
       mem_storage: true, inactive_threshold: 30_000_000_000,
     },
   });
+};
+
+/** One history read as the client makes it: a single-filter create, one pull, a delete. */
+async function readAllowed(reader: Reader, space: string, filter: string, expected: string, ck: Ck): Promise<void> {
+  const stream = chatStream(space);
+  const created = await createOn(reader, space, filter);
   ck.eq(`${reader.label}: the create on the allowed filter answers with its consumer`, [field(created, "error"), field(created, "name")], [undefined, reader.consumer]);
   const next = await pull(reader.live, `$JS.API.CONSUMER.MSG.NEXT.${stream}.${reader.consumer}`, enc(JSON.stringify({ batch: 1, expires: 2_000_000_000 })));
   ck.eq(`${reader.label}: the fetch returns the stored message`, dec(next), expected);
@@ -135,5 +145,34 @@ export async function historyLiveCells(env: HistoryEnv): Promise<void> {
       ck.eq(`${reader.label}: nothing else was refused`, reader.live.violations.filter(v => !attempts.includes(v.subject)), []);
     }
     console.log(`    H2 refused ${refused} stream-wide gets as the broker's own permission violation, after a read that succeeded`);
+  });
+
+  await env.cell("H3 a governed observer reads only its own readers on allowed filters, and the broker refuses the rest", async ck => {
+    const stream = chatStream(space);
+    const id = newIdentity();
+    const governed = { allowSubscribe: ["work.open"], literalSubscribe: [], denySubscribe: [], eventActors: [] };
+    const creds = await mintCreds(env.auth, id, "observer", { governedRead: governed });
+    const observer: Reader = { label: "observer", live: await env.open(creds, id.id), id: id.id, consumer: historyReaderConsumer(id.id, 0) };
+    await readAllowed(observer, space, f.filter, f.stored, ck);
+    ck.eq("the allowed read draws no violation", observer.live.violations, []);
+
+    const other = chatSubject(space, "*", "*", "work.other");
+    const holder: Reader = { ...f.admin, consumer: historyReaderConsumer(f.admin.id, 1) };
+    ck.eq("control: the admin's reader holds the other channel", field(await createOn(holder, space, other), "error"), undefined);
+    const fetched = await ask(observer.live, `$JS.API.CONSUMER.MSG.NEXT.${stream}.${holder.consumer}`, enc(JSON.stringify({ batch: 1, expires: 1_000_000_000 })), 2500);
+    ck.eq("a fetch from another reader's consumer is refused", fetched === undefined ? undefined : dec(fetched), undefined);
+    ck.ok("and the refusal is the broker's permission violation", observer.live.violations.some(v => v.operation === "publish" && v.subject === `$JS.API.CONSUMER.MSG.NEXT.${stream}.${holder.consumer}`));
+
+    const own: Reader = { ...observer, consumer: historyReaderConsumer(id.id, 1) };
+    const created = await ask(own.live, `$JS.API.CONSUMER.CREATE.${stream}.${own.consumer}.${other}`, enc(JSON.stringify({
+      stream_name: stream, action: "create",
+      config: { name: own.consumer, filter_subject: other, ack_policy: "none", deliver_policy: "all", replay_policy: "instant", mem_storage: true, inactive_threshold: 30_000_000_000 },
+    })), 2500);
+    ck.eq("a create on a filter outside its reads is refused", created === undefined ? undefined : dec(created), undefined);
+    ck.ok("and the refusal is the broker's permission violation", observer.live.violations.some(v => v.operation === "publish" && v.subject === `$JS.API.CONSUMER.CREATE.${stream}.${own.consumer}.${other}`));
+    ck.eq("nothing else was refused", observer.live.violations.length, 2);
+    const removed = await api(holder.live.nc, `$JS.API.CONSUMER.DELETE.${stream}.${holder.consumer}`, {});
+    ck.eq("the admin's reader is deleted", field(removed, "success"), true);
+    console.log("    H3 checked 2 refusals as the broker's own permission violation, after an allowed read that succeeded");
   });
 }

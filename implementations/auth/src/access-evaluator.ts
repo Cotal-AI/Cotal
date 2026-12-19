@@ -6,7 +6,7 @@
  */
 
 import { holders } from "./access-grants.js";
-import { channelNames, forbids, ownerOf, principalKey, type Records } from "./access-match.js";
+import { channelNames, forbids, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
 import { rowsFor } from "./access-rows.js";
 
@@ -127,6 +127,8 @@ export type ChannelRowSet = {
 export type ChannelRows = {
   readonly read: ChannelRowSet;
   readonly post: ChannelRowSet;
+  /** The read patterns and names whose history create a read forbid overlaps. No create row is issued for them, so a reader that holds the forbidden messages serves them. */
+  readonly trustedReaderNames?: readonly string[];
   /** The actors of the principal's owner whose event channel a read forbid leaves open. */
   readonly eventActors: readonly string[];
 };
@@ -135,6 +137,8 @@ export type ChannelRows = {
 export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
   readonly ownerActors: readonly string[];
   readonly existingChannels?: readonly string[];
+  /** Told of each fixpoint the compile runs, so a test can count them. It changes no row. */
+  readonly observe?: FixpointObserver;
 };
 
 /**
@@ -144,9 +148,9 @@ export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
  * record or the principal is unreadable.
  */
 export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRows {
-  const { ownerActors, existingChannels: _existingChannels, ...stored } = input;
+  const { ownerActors, existingChannels: _existingChannels, observe, ...stored } = input;
   const snapshot = readInput({ ...stored, queries: [] });
-  const records = readRecords(snapshot);
+  const records: Records = { ...readRecords(snapshot), ...(observe === undefined ? {} : { observe }) };
   readQueries(records, [{ subject, action: "read", object: { kind: "channel", id: "any" } }]);
   const names = channelNames(records);
   const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
