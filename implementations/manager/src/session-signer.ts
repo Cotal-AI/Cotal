@@ -16,6 +16,9 @@ export interface SessionSigner {
   anchors(now?: number): SignerAnchor[];
   /** Renew when due, publishing the next anchor before the next key signs. */
   renew(publish: (anchors: SignerAnchor[]) => Promise<void>, now?: number): Promise<string | undefined>;
+  /** Record the anchor list this manager's status was last written with. Whoever writes the status
+   *  calls it once the write is acknowledged. `sign` refuses under a key that list does not name. */
+  notePublished(anchors: readonly SignerAnchor[]): void;
 }
 
 /**
@@ -26,11 +29,17 @@ export interface SessionSigner {
  * registration's first status. A later one is minted, published with the anchors still inside
  * their overlap, and only then adopted. When the publish fails the minted generation is dropped
  * and the current one keeps signing until its own window ends.
+ *
+ * The signer keeps the key ids of the last anchor list the status was written with, as the writer
+ * of the status reports them through `notePublished`. A key outside that list does not sign,
+ * because a verifier could not check what it signed. A write that drops a key still in use
+ * therefore fails at the next signature.
  */
 export class ManagerSessionSigner implements SessionSigner {
   readonly #rotating: RotatingSigner;
   #renewing: Promise<string | undefined> | undefined;
   #retryAt = 0;
+  #published: ReadonlySet<string> = new Set();
 
   /** `ownerId` names the key ids, as the session-ledger identity always has. */
   constructor(ownerId: string, now = Date.now()) {
@@ -54,7 +63,14 @@ export class ManagerSessionSigner implements SessionSigner {
   }
 
   sign(input: Uint8Array): Uint8Array {
-    return this.#rotating.current().keyPair.sign(input);
+    const current = this.#rotating.current();
+    if (!this.#published.has(current.keyId))
+      throw new Error(`session signing key ${current.keyId} has no anchor in this manager's service status, so nothing it signed could be verified`);
+    return current.keyPair.sign(input);
+  }
+
+  notePublished(anchors: readonly SignerAnchor[]): void {
+    this.#published = new Set(anchors.map((anchor) => anchor.keyId));
   }
 
   resolve(keyId: string): SignerAnchor | undefined {
@@ -68,7 +84,7 @@ export class ManagerSessionSigner implements SessionSigner {
 
   /**
    * Renew when the signing generation has reached its renewal point. `publish` writes the anchor
-   * list to the status and throws when the write did not land. Resolves the new key id, or
+   * list to the status, reports it through `notePublished`, and throws when the write did not land. Resolves the new key id, or
    * undefined when nothing was due or a failed publish is still holding off. One renewal runs at a
    * time: a second caller gets the one in flight.
    */
@@ -94,7 +110,8 @@ export class ManagerSessionSigner implements SessionSigner {
 
 /** What a remote manager's caller hands over beside its host-issued material. */
 export interface RemoteSessionSigner {
-  /** The session signing key whose anchors the caller put in the registration's first status.
-   *  When absent the manager makes its own and publishes its anchor before the session plane stands. */
+  /** The session signing key whose anchors the caller put in the registration's first status. The
+   *  caller tells it so with `notePublished` once that registration is acknowledged. When absent
+   *  the manager makes its own and publishes its anchor before the session plane stands. */
   sessionSigner?: SessionSigner;
 }

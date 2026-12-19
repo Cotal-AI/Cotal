@@ -4626,6 +4626,26 @@ the instance's own actors and its one-shot executor, whose grants name that inst
 No issued credential holds a wildcard over the `svc` status keys. The status writer also refuses a
 write whose epoch is not the instance's current process epoch (§13.9).
 
+**Redemption verifies the grant.** A redemption for a session rail presents the session grant to the
+verifier. When the serving instance's status at its current process epoch declares
+`sessionAnchors`, the verifier checks the presented grant against those anchors: the signature over
+the grant as presented, the signing key's `sessions` role and scope, the space, and the grant's
+window (§13.10). The verified grant must name the stored row's session, endpoint, serving instance
+and serving epoch, and its holder must be the redeeming principal at its lifecycle. A grant that
+fails any of these gets no credential, whatever the row says. The row must still be active and
+unexpired and carry the presented grant's signature. So the row decides that a session is live and
+the signed grant decides who holds it. A later check that admits a credential issued by this
+redemption reads the row alone.
+
+An instance whose status declares no `sessionAnchors` at that epoch started on a release before
+0.211.2. Its sessions are decided on the row alone, as they were. A later minor release removes
+the row-only path. Until then a Manager that has not restarted since updating is decided on the
+row alone.
+
+An instance does not sign under a key whose anchor is absent from the list its status was last
+written with. It throws at the signature, so a status write that drops a key still in use is seen
+at once and no grant exists that a verifier cannot check.
+
 ### 13.7 Contracts and discovery
 
 Manager revision 60 adds optional `resumeVersion: 3` to `prepare-preservation`. A coordinator
@@ -10854,6 +10874,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-19 | **A session redemption verifies the presented grant against the serving instance's published anchors (§13.6).** When the serving instance's status at its current process epoch declares `sessionAnchors`, the verifier checks the presented grant's signature, key role and scope, space and window against them, and requires the grant to name the row's session and the redeeming principal as holder. The stored row alone no longer decides who holds such a session. An instance that declares no anchors started before 0.211.2 and is decided on the row alone. A later minor release removes the row-only path. An instance throws instead of signing under a key whose anchor its status does not carry. |
 | 2026-12-19 | **A serving endpoint publishes its session signing anchors in its service status (§13.6), additive.** The `svc` status gains the optional `sessionAnchors`: 1 to 8 signing anchors that hold the `sessions` role. The field belongs to the instance. Its first anchor rides in the registration's first status at an epoch, and a renewed key signs only after its anchor is written. A supervisor write and an instance write that names none keep the stored anchors within their epoch, and they do not pass into a later epoch. A reader that predates the field ignores it. |
 | 2026-12-18 | **Native MCP actions say whether their effect lasts (§13.21, §13.22), additive.** The `agent` endpoint is revision 16. An `mcp-enable`, `mcp-disable` or `mcp-remove` offer in the `native-controls` output may carry `persistence: "session" \| "saved"`; absence means the persistence is not known, and other offers omit it. Only the `native-controls` output digest changes. The revision 11 through 15 output digest stays accepted on the principal route and gets the reply without persistence. A caller uses the revision 16 pin only when the addressed runtime's `describe` declares it and its reader opts in; otherwise it pins the earlier digest, and an opting-in reader with no verified common digest gets `unavailable`, `not-executed`, with an `ai.cotal.agent.native-controls-negotiation` detail. Other commands, their digests and presence are unchanged. |
 | 2026-12-18 | **A connector publishes context compaction inside a run (§13.19), additive.** The reviewed `cotal.*` `CUSTOM` names gain `cotal.context.compaction`, whose closed value is `{ attemptId, phase, reason? }` with `phase` one of `started`, `completed`, `failed` and `skipped`. It rides the event channel inside the open run, the frame envelope and protocol string are unchanged, and no registered schema in `spec/cotal.schema.json` changes. |

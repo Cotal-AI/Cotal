@@ -490,13 +490,14 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       // The session signing key exists before registration, so the first status a verifier can
       // read at this epoch already names its anchor.
       const sessionSigner = new ManagerSessionSigner(state.identities.sessionLedger.id);
+      const firstAnchors = sessionSigner.anchors();
       const registered = await registerRemoteManagerAuthority({
         space,
         server,
         owner: material.owner,
         instanceId: state.instanceId,
         serveActor: actors.serve,
-        status: { [SERVICE_SESSION_ANCHORS_FIELD]: sessionSigner.anchors() },
+        status: { [SERVICE_SESSION_ANCHORS_FIELD]: firstAnchors },
         prepareCreds: materialCredential(material, "executor", state.identities.executor),
         refreshPrepareCreds: async () => {
           const refreshed = await provider.managerServiceAuthority!({
@@ -513,6 +514,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         evict: async (principals) => (await maintain("evict-family-principal", state.instanceId, [...principals])).evictions!.map((e) => e.verifiedGone),
         reconcileForeignRegistration: async (instanceId) => { await maintain("reconcile-registration", instanceId); },
       });
+      sessionSigner.notePublished(firstAnchors);
       const artifacts = managerClusterArtifacts();
       // Registration already published every command-schema artifact through the scoped executor.
       // Activation carries only the canonical cluster document and its closure manifest: these are

@@ -7,21 +7,28 @@
  * manager signs grants with an in-memory key the auth plane never sees, so the verifiable artifact is
  * the durable `session.<sessionId>` row the manager's redemption wrote (create-only CAS, then
  * finalized `active`), read leader-served from the dedicated sessions store. The grant's signature
- * must equal the row's `grantSig`, so a forged or altered grant that reuses a session id refuses.
+ * must equal the row's `grantSig`.
+ *
+ * The row says a session is live. It does not say who holds it: every manager's session-ledger
+ * credential can write every row of the space. So once the serving manager's service status
+ * declares its session signing anchors (SPEC 13.6), the exchange verifies the presented grant
+ * against them and takes the holder from the grant. A manager from a release before that field
+ * declares none and is decided on the row alone until that path is removed.
  *
  * Run at the exchange (before a bearer is signed) and again at the callout mint (before the broker
  * credential exists), so a session that ends or a manager that restarts in between still refuses.
  */
 import type { JetStreamManager } from "@nats-io/jetstream";
-import { EpEnvelopeError, sessionLedgerKey, sessionsBucket, type SessionGrant } from "@cotal-ai/core";
+import { EpEnvelopeError, sessionLedgerKey, sessionsBucket, verifySessionGrant, type SessionGrant, type SignerAnchor } from "@cotal-ai/core";
 import type { UserTokenSession } from "./token.js";
 
 /** What the verifier reads: the leader-served session row, and the serving manager's current gate. */
 interface SessionRedemptionReads {
   jsm: JetStreamManager;
   space: string;
-  /** The serving manager gate's verdict for (owner, instanceId) and its current process epoch. */
-  managerGate: (owner: string, instanceId: string) => Promise<{ verdict: string; processEpoch?: number }>;
+  /** The serving manager gate's verdict for (owner, instanceId), its current process epoch, and the
+   *  session anchors the manager's status declares at that epoch. */
+  managerGate: (owner: string, instanceId: string) => Promise<{ verdict: string; processEpoch?: number; sessionAnchors?: readonly SignerAnchor[] }>;
 }
 
 interface Row {
@@ -52,16 +59,33 @@ async function readRow(r: SessionRedemptionReads, sessionId: string): Promise<Ro
   return JSON.parse(new TextDecoder().decode(m!.data)) as Row;
 }
 
+/** The presented grant, verified against the anchors the serving manager's status declares, must be
+ *  the grant of this row and name the row's holder, whom the caller has matched to the bearer. */
+async function verifyPresentedGrant(space: string, anchors: readonly SignerAnchor[], grant: unknown, row: Row, now: number): Promise<void> {
+  let verified: SessionGrant;
+  try {
+    verified = await verifySessionGrant(grant, { space, resolveAnchor: (keyId) => anchors.find((anchor) => anchor.keyId === keyId), now });
+  } catch (e) {
+    return deny(`the serving manager did not sign the presented session grant: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (verified.sessionId !== row.sessionId || verified.endpoint !== row.endpoint ||
+      verified.serving.instanceId !== row.serving.instanceId || verified.serving.epoch !== row.serving.epoch)
+    deny("the session grant is for another session than this row");
+  if (verified.holder.id !== row.holder.principal || verified.holder.lifecycleUid !== row.holder.lifecycleUid)
+    deny("the session grant names another holder than this bearer");
+}
+
 /**
  * Decide whether `principal` (owner + actor + lifecycleUid from a validated bearer) may hold the
- * session named by `claim`. `grantSig` is present at the exchange (the presented grant) and absent at
- * the callout, which re-checks the same row by its coordinates. Returns the session claim to stamp,
- * with the expiry taken from the ROW (unix seconds), never from the caller. THROWS to refuse.
+ * session named by `claim`. `grantSig` and `grant` are present at the exchange (the presented grant)
+ * and absent at the callout, which re-checks the same row by its coordinates for a bearer the
+ * exchange already bound. Returns the session claim to stamp, with the expiry taken from the ROW
+ * (unix seconds), never from the caller. THROWS to refuse.
  */
 export async function verifySessionRedemption(
   r: SessionRedemptionReads,
   principal: { owner: string; actor: string; lifecycleUid?: string },
-  claim: { endpoint: string; sessionId: string; epoch: number; grantSig?: string },
+  claim: { endpoint: string; sessionId: string; epoch: number; grantSig?: string; grant?: unknown },
   now: number = Date.now(),
 ): Promise<UserTokenSession> {
   const row = await readRow(r, claim.sessionId);
@@ -79,15 +103,19 @@ export async function verifySessionRedemption(
   const gate = await r.managerGate(principal.owner, row.serving.instanceId);
   if (gate.verdict !== "candidate") deny(`the serving manager ${row.serving.instanceId} is ${gate.verdict}`);
   if (gate.processEpoch !== row.serving.epoch) deny(`the serving manager's epoch is ${String(gate.processEpoch)}, not the session's ${row.serving.epoch}`);
+  // A manager that declares anchors at this epoch is never decided on the row alone again.
+  if (gate.sessionAnchors !== undefined && claim.grantSig !== undefined)
+    await verifyPresentedGrant(r.space, gate.sessionAnchors, claim.grant, row, now);
   return { endpoint: row.endpoint, sessionId: claim.sessionId, epoch: row.serving.epoch, exp: Math.floor(row.exp / 1000) };
 }
 
-/** The grant fields the exchange reads. The grant is never trusted for anything the row does not
- *  confirm: only its coordinates select the row, and its signature must equal the row's. */
-export function grantCoordinates(raw: unknown): { endpoint: string; sessionId: string; epoch: number; grantSig: string } {
+/** The grant fields the exchange reads, and the grant as presented. Its coordinates select the row
+ *  and its signature must equal the row's. Where the serving manager declares anchors the whole
+ *  grant is verified against them. */
+export function grantCoordinates(raw: unknown): { endpoint: string; sessionId: string; epoch: number; grantSig: string; grant: unknown } {
   const g = raw as Partial<SessionGrant> | null;
   if (!g || typeof g !== "object" || typeof g.sessionId !== "string" || typeof g.endpoint !== "string" ||
       typeof g.sig !== "string" || typeof g.serving?.epoch !== "number")
     throw new Error("sessionGrant is not a session grant");
-  return { endpoint: g.endpoint, sessionId: g.sessionId, epoch: g.serving.epoch, grantSig: g.sig };
+  return { endpoint: g.endpoint, sessionId: g.sessionId, epoch: g.serving.epoch, grantSig: g.sig, grant: raw };
 }
