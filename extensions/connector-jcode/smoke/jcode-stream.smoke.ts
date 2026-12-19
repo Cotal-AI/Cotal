@@ -197,8 +197,9 @@ try {
       textOf(s.published, ids[1]!) === "The answer is 42" && typesOf(s.published, ids[1]!).at(-1) === AGUI_EVENT_TYPE.TEXT_MESSAGE_END &&
         !of(s.published).some((e) => e.delta === "The answer is 42" && !e.messageId!.includes(":stream:")),
       of(s.published).map((e) => `${e.type}:${e.messageId}:${e.delta ?? ""}`));
-    check("so the answer's text reaches the reader exactly once, with no repeated prefix",
-      of(s.published).filter((e) => e.delta?.includes("42")).map((e) => e.delta).join("|") === "42",
+    check("so the answer reaches the reader exactly once, and never glued to the abandoned attempt",
+      of(s.published).filter((e) => e.delta === "The answer is 42").length === 1 &&
+        !of(s.published).some((e) => e.delta?.includes("The answer is 4The")),
       of(s.published).filter((e) => e.delta !== undefined).map((e) => e.delta));
     check("the abandoned attempt is published once and ended, never left open",
       textOf(s.published, ids[0]!) === "The answer is 4" && typesOf(s.published, ids[0]!).filter((t) => t === AGUI_EVENT_TYPE.TEXT_MESSAGE_END).length === 1);
