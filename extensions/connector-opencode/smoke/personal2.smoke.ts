@@ -82,9 +82,11 @@ try {
   const asked = await connect!.execute({ name: "oc_chat" }, { sessionID: B });
   const last = calls().at(-1)!;
   check("a call in a session connects that session only", asked.content.includes(ID) && last[last.indexOf("--session") + 1] === B);
-  check("a plain connect in a personal OpenCode chat asks the authority to suggest spawn and run", last.includes("--suggest") && !last.includes("--selection"));
+  const provisions = (): string[][] => calls().filter((c) => c[1] === "provision");
+  const plain = provisions().at(-1)!;
+  check("a plain connect in a personal OpenCode chat asks the authority to suggest spawn and run", plain.includes("--suggest") && !plain.includes("--selection"));
   await connect!.execute({ name: "oc_chat" }, { sessionID: B, capabilities: [] });
-  const baseline = calls().at(-1)!;
+  const baseline = provisions().at(-1)!;
   check("an empty capabilities list alone asks for neither: the baseline request and no suggestion",
     !baseline.includes("--suggest") && baseline[baseline.indexOf("--selection") + 1] === JSON.stringify(CONVERSATION_BASELINE));
   await stop();
