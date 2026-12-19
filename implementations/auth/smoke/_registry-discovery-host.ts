@@ -76,10 +76,16 @@ export async function checkDiscoveryHost({ account, server, implementation, call
   } finally { await fixture?.close(); await authority.close(); }
 }
 
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 function observeListingDrain(implementation: RegistryService) {
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const stopping = Promise.withResolvers<void>();
+  const entered = latch();
+  const release = latch();
+  const stopping = latch();
   const order: string[] = [];
   let armed = false;
   return {
