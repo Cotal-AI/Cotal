@@ -37,7 +37,12 @@ async function main() {
   let passed = 0, failed = 0;
   const measurement = (name: string, ok: boolean) => { if (ok) { passed++; console.log(`PASS ${name}`); } else { failed++; console.error(`FAIL ${name}`); } };
   const closedWithin = async (nc: Awaited<ReturnType<typeof connect>>, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end && !nc.isClosed()) await wait(50); return nc.isClosed(); };
-  const check = (name: string, c: unknown) => { assert.ok(c, name); passed++; console.log(`PASS ${name}`); };
+  // `extra` is folded into the assertion message rather than logged after it: `assert.ok` throws,
+  // so anything printed on the line below never reaches a failing run's output.
+  const check = (name: string, c: unknown, extra?: unknown) => {
+    assert.ok(c, extra === undefined ? name : `${name} :: ${JSON.stringify(extra)}`);
+    passed++; console.log(`PASS ${name}`);
+  };
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const until = async (fn: () => Promise<boolean> | boolean) => { for (let i = 0; i < 200; i++) { if (await fn()) return true; await wait(100); } return false; };
   const pair = await generateKeyPair("EdDSA", { extractable: true });
@@ -379,6 +384,92 @@ async function main() {
       await killAndAwaitExit(replica);
     }
     service = await startFullAuth();
+
+    // ---- AGTEC-9302 §6 cells 3-6: the SPEC §13.6 close, through its own routes ----------------
+    // Driven on a REAL redeemed session: the row is the serving manager's, the holder bearer is
+    // the one the exchange minted for it, and the two faces are the shipped service's own. Every
+    // refusal below must be byte-identical, so a caller cannot walk the route to learn which
+    // sessions exist or who holds them.
+    {
+      const { SESSION_CLOSE_PATH } = await import("../src/session-close-routes.js");
+      const closeGrant = await attachAgain();
+      const liveGrant = await attachAgain(); // the in-run control: untouched by every refusal below
+      const holderBearer = await exchange({ idpToken: token, actor: "cli", view: "session-caller", sessionGrant: closeGrant }, false);
+      assert.equal(holderBearer.status, 200);
+      const liveBearer = await exchange({ idpToken: token, actor: "cli", view: "session-caller", sessionGrant: liveGrant }, false);
+      assert.equal(liveBearer.status, 200);
+      const coords = (g: any) => ({ sessionId: g.sessionId as string, instanceId: g.serving.instanceId as string });
+      const closeAt = coords(closeGrant), liveAt = coords(liveGrant);
+      const post = async (face: "public" | "loopback", body: unknown, auth?: string) => {
+        const response = await fetch(`${face === "public" ? service!.publicUrl : service!.url}${SESSION_CLOSE_PATH}`, {
+          method: "POST", headers: { "content-type": "application/json", ...(auth !== undefined ? { authorization: auth } : {}) }, body: JSON.stringify(body),
+        });
+        return { status: response.status, body: await response.json() as any };
+      };
+      const holderPost = (body: unknown) => post("public", body, `Bearer ${holderBearer.body.token}`);
+      const operatorPost = (body: unknown) => post("loopback", body, `Bearer ${service!.cap}`);
+      const refusalOf = (r: { status: number; body: any }) => JSON.stringify({ status: r.status, body: r.body });
+
+      // Cell 5's refusal set, taken BEFORE the successful close so each one is answered while the
+      // session it names is live. An unknown session, a live session this bearer is no party to,
+      // and the right session at the wrong instance must be indistinguishable.
+      const unknown = await holderPost({ sessionId: core.mintSessionId(), instanceId: closeAt.instanceId, closer: { kind: "holder" } });
+      const notParty = await holderPost({ ...liveAt, closer: { kind: "holder" } });
+      const wrongInstance = await holderPost({ sessionId: closeAt.sessionId, instanceId: mintLifecycleUid(), closer: { kind: "holder" } });
+      const operatorOnPublic = await holderPost({ ...closeAt, closer: { kind: "operator" } });
+      check("§6.5/6.6 an unknown session, a non-party live session, a wrong instance and the operator kind on the public face give BYTE-IDENTICAL refusals",
+        refusalOf(unknown) === refusalOf(notParty) && refusalOf(notParty) === refusalOf(wrongInstance) && refusalOf(wrongInstance) === refusalOf(operatorOnPublic),
+        { unknown: refusalOf(unknown), notParty: refusalOf(notParty), wrongInstance: refusalOf(wrongInstance), operatorOnPublic: refusalOf(operatorOnPublic) });
+      // The CONTROL for that set: the same shape with the right coordinates and the right bearer
+      // succeeds, so the refusals above are the route refusing and not the route being broken.
+      const bodyNamesHolder = await holderPost({ ...closeAt, closer: { kind: "holder", id: `${owner}.cli`, lifecycleUid: scAct.lifecycleUid } });
+      check("§6.3 a body that names the holder is refused as an unknown field, so identity can only come from the bearer",
+        bodyNamesHolder.status === 400 && /unknown field "id"/.test(String(bodyNamesHolder.body.error)), bodyNamesHolder);
+      const noBearer = await post("public", { ...closeAt, closer: { kind: "holder" } });
+      check("§6.3 the holder face refuses a close carrying no bearer, with the same refusal",
+        refusalOf(noBearer) === refusalOf(unknown), { noBearer: refusalOf(noBearer) });
+      const holderOnLoopback = await operatorPost({ ...closeAt, closer: { kind: "holder" } });
+      check("§6.4b the holder kind posted to the loopback face WITH the capability gets the fixed refusal",
+        refusalOf(holderOnLoopback) === refusalOf(unknown), { holderOnLoopback: refusalOf(holderOnLoopback) });
+
+      // Cell 3: the holder closes its own live session on the public face, and the serving
+      // credential reads revoked before any sweep pass has run.
+      const closed = await holderPost({ ...closeAt, closer: { kind: "holder" } });
+      check("§6.3 the holder closes its own live attach session over the public face",
+        closed.status === 200 && closed.body.transitioned === true, closed);
+      const servingReader = await openAuthorityClient({ server: fx.servers, space: a.space, dataAccount: { pub: a.auth.account.pub, signingSeed: a.auth.account.signingSeed! }, label: `close-reader:${a.space}`, grants: (id: string) => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
+      try {
+        const sessionsKv = await new Kvm(servingReader.nc).open(core.sessionsBucket(a.space));
+        const closedRow = core.parseSessionLedgerRow((await sessionsKv.get(core.sessionLedgerKeyAt(closeAt.instanceId, closeAt.sessionId)))!.value, core.sessionLedgerKeyAt(closeAt.instanceId, closeAt.sessionId), closeAt.instanceId);
+        const servingEntry = await (await new Kvm(servingReader.nc).open(core.epAuthBucket(a.space))).get(core.epcredRowKey(core.MANAGER_ENDPOINT, closeAt.instanceId, closedRow.credServing));
+        check("§6.3 …and the SERVING credential row reads revoked before any sweep pass has run",
+          closedRow.state === "closed" && closedRow.revoked.serving === true &&
+          core.parseLedgerRow(servingEntry!.value, servingEntry!.key).state === "revoked", { closedRow });
+        // Cell 5's idempotent half: only a VERIFIED party gets the success. The same terminal row
+        // answered to a non-party must still be the fixed refusal, or the retry path is the oracle.
+        const second = await holderPost({ ...closeAt, closer: { kind: "holder" } });
+        check("§6.5 a verified party closing an already-terminal session answers success with transitioned: false",
+          second.status === 200 && second.body.transitioned === false, second);
+        const liveRowKey = core.sessionLedgerKeyAt(liveAt.instanceId, liveAt.sessionId);
+        const liveRow = core.parseSessionLedgerRow((await sessionsKv.get(liveRowKey))!.value, liveRowKey, liveAt.instanceId);
+        check("§6.3 the control session is untouched by every refusal and by the close beside it",
+          liveRow.state === "active" && liveRow.revoked.serving === false, { liveRow });
+
+        // Cell 4: the operator closes over the loopback face. The control is the same body on the
+        // public face, refused above, and the holder reaching the public face, which succeeded.
+        const operatorClosed = await operatorPost({ ...liveAt, closer: { kind: "operator" } });
+        check("§6.4 the operator closes over the loopback face, where the capability check precedes the body read",
+          operatorClosed.status === 200 && operatorClosed.body.transitioned === true, operatorClosed);
+        const operatorNoCap = await post("loopback", { ...liveAt, closer: { kind: "operator" } });
+        check("§6.4 …and the same body with no capability is refused by the capability check, not by the route",
+          operatorNoCap.status === 401 || operatorNoCap.status === 429, operatorNoCap);
+        const afterOperator = core.parseSessionLedgerRow((await sessionsKv.get(liveRowKey))!.value, liveRowKey, liveAt.instanceId);
+        check("§6.4 …and the operator's close revoked the serving half of that row too",
+          afterOperator.state === "closed" && afterOperator.revoked.serving === true, { afterOperator });
+      } finally {
+        await servingReader.close();
+      }
+    }
 
     const revokeGrant = await attachAgain();
     const revokeExchange = await exchange({ idpToken: token, actor: "cli", view: "session-caller", sessionGrant: revokeGrant }, false);
