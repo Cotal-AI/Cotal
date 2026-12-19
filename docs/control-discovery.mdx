@@ -92,6 +92,30 @@ On a user-auth mesh manager commands ride a separate manager-call credential, so
 it can call. A session whose bearer comes from its host has no manager-call credential, and the tool
 says so. See [SPEC §13.20](../SPEC.md#1320-registry).
 
+### Who can see an endpoint
+
+In a space with access rules, a second control sits beside `call`. `see` decides whether an
+endpoint shows up in a caller's listing and whether the registry tells that caller about it in
+full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is
+on unless a space owner turns it off. While it is on, everyone in the space can see every endpoint.
+While it is off, a caller sees an endpoint only through a `may see` rule, through owning the space
+or through owning the endpoint. A `may-not see` forbid always wins.
+
+Once `see` is switched on in a space, an agent looks an endpoint up with the registry's `resolve`
+command instead of the endpoint's own class `describe`, and the listing reports
+`source: "recorded-ceiling-and-see"`. `resolve` gives three kinds of answer:
+
+- A caller that may see the endpoint gets the full row, with every instance, its cluster digests
+  and the request forms its grants cover.
+- A caller that may not see it but may call some of its commands gets the owner, every registered
+  instance with its status, and the names and declarations of the commands it may call. It learns
+  no other command.
+- Any other caller gets one fixed refusal, `permission-denied` with the message "not visible". An
+  unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
+  be read.
+
+See [SPEC §13.20](../SPEC.md#1320-registry) and [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
+
 ## Machine vitals [#machine-vitals]
 
 The manager's `vitals` command reports one invocation-time sample of host CPU count and load,

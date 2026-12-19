@@ -165,8 +165,9 @@ missing either `run` input keeps ordinary legacy commands. Without signed `run`,
 The registry's `endpoints` question ([control surface](control-discovery.mdx#listing-what-a-space-offers))
 also needs a generation, because the registry reads the caller's recorded ceiling. A credential on
 the legacy rail can carry a **listing generation** for it: one `ep.v1` request row that reaches
-only `registry` `endpoints`, its reply row, and the read of its own accepted row. At the auth
-callout an `agent` connection and an unissued `manager-caller` view get one, with the bearer's
+only `registry` `endpoints`, its reply row, and the read of its own accepted row. In a space where
+`see` is switched on, the generation also carries the registry's `resolve` form
+([SPEC §13.7](../SPEC.md#137-contracts-and-discovery)). At the auth callout an `agent` connection and an unissued `manager-caller` view get one, with the bearer's
 expiry as its horizon. The evidence records the credential's complete ceiling. The accepted row's
 token is derived from the connection's inbox name and that expiry, so the client finds the row
 without being handed a token. If a row already exists under that token, the callout reuses its
