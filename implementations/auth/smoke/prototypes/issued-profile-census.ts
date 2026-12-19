@@ -86,7 +86,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     "session-caller": () => one("session-caller", { sessionCaller: { endpoint: "manager", sessionId: session, epoch: 1 } }),
     "dm-reader": () => one("dm-reader"),
     "session-serving": () => one("session-serving", { sessionServing: { endpoint: "manager", sessionId: session, epoch: 1 } }),
-    "session-ledger": () => one("session-ledger"),
+    "session-ledger": () => one("session-ledger", { sessionLedger: { instanceId: instance } }),
     "run-driver": () => one("run-driver", { runDriver: run }),
     "run-mediator": () => one("run-mediator", { runMediator: run }),
     "run-operator": () => one("run-operator", { runOperator: { endpoint: "manager", takeoverId: "take0001" } }),

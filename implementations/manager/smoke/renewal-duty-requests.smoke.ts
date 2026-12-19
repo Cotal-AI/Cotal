@@ -69,6 +69,7 @@ const sign = (n: Duty) => {
   return mintCreds(auth, held[n], n === "goalWriter" ? "goal-writer" : n === "sessionLedger" ? "session-ledger" : n === "supervisor" ? "supervisor" : "remote-manager", {
     principal: { owner, actor }, expiresInSeconds: TTL,
     ...(n === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(n === "sessionLedger" ? { sessionLedger: { instanceId: instanceId } } : {}),
     ...(["supervisor", "executor", "serve"].includes(n) ? { remoteManager: { instanceId, owner, actor } } : {}),
   });
 };

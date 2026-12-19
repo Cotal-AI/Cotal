@@ -576,9 +576,12 @@ export interface MintOpts {
   sessionCaller?: { endpoint: string; sessionId: string; epoch: number };
   /** `session-serving` profile only: the ONE §13.6 session this SERVING credential may
    *  serve — same three coordinates as {@link sessionCaller}, with the rail directions swapped.
-   *  REQUIRED for that profile; ignored by every other. The `session-ledger` profile takes no pin
-   *  at all: it holds no rail, so it has nothing to pin. */
+   *  REQUIRED for that profile; ignored by every other. */
   sessionServing?: { endpoint: string; sessionId: string; epoch: number };
+  /** `session-ledger` profile only: the serving instance whose session rows this ledger credential
+   *  may write. REQUIRED for that profile; ignored by every other. It pins no session, because the
+   *  §13.6 revocation authority outlives any one of them, and no rail, because it holds none. */
+  sessionLedger?: { instanceId: string };
   /** `run-driver` profile only (SPEC 14.6): the ONE run this credential drives, the takeover attempt
    *  it is minted for (names the replay durable), and the driving instance's id and epoch (the
    *  coordinates its timer schedules are addressed by). REQUIRED for that profile; ignored by every

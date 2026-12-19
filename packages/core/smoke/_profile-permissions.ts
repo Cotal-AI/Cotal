@@ -96,7 +96,7 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   "goal-writer": via("goal-writer", { goalWriter: { endpoint: EP } }),
   "session-caller": via("session-caller", { sessionCaller: { endpoint: EP, sessionId: MINE, epoch: EPOCH } }),
   "dm-reader": via("dm-reader"),
-  "session-ledger": via("session-ledger"),
+  "session-ledger": via("session-ledger", { sessionLedger: { instanceId: IID } }),
   "session-serving": via("session-serving", { sessionServing: { endpoint: EP, sessionId: MINE, epoch: EPOCH } }),
   "run-driver": via("run-driver", { runDriver: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000001", instanceId: IID, epoch: EPOCH } }),
   "run-mediator": via("run-mediator", { runMediator: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000003", instanceId: IID, epoch: EPOCH } }),

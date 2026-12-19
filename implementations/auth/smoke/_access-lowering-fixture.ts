@@ -270,7 +270,7 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   "goal-writer": mintOf("goal-writer", { goalWriter: { endpoint: "manager" } }),
   "session-caller": mintOf("session-caller", { sessionCaller: { endpoint: "manager", sessionId: F2_SESSION, epoch: 7 } }),
   "dm-reader": mintOf("dm-reader"),
-  "session-ledger": mintOf("session-ledger"),
+  "session-ledger": mintOf("session-ledger", { sessionLedger: { instanceId: F2_IID } }),
   "session-serving": mintOf("session-serving", { sessionServing: { endpoint: "manager", sessionId: F2_SESSION, epoch: 7 } }),
   "run-driver": mintOf("run-driver", { runDriver: { ...runCoordinates, takeoverId: "tk000001" } }),
   "run-mediator": mintOf("run-mediator", { runMediator: { ...runCoordinates, takeoverId: "tk000003" } }),

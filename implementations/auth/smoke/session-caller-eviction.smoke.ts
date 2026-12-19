@@ -251,11 +251,11 @@ async function main() {
     try { check("E1 a fresh attach admits a replacement after the ended session is refused", await socketWorks(freshNc)); }
     finally { await freshNc.close(); }
     const detachEvents = ["closed", "retired", "expired", "superseded", "elapsed exp", "delete", "purge"] as const;
-    const ledgerWriter = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger"), tls: false }), reconnect: false });
+    const ledgerWriter = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger", { sessionLedger: { instanceId: participant.state.instanceId } }), tls: false }), reconnect: false });
     const sessionKv = await new Kvm(ledgerWriter).open(core.sessionsBucket(a.space));
     try {
       const sessionAuth = await openSessionAuthStore(attackWriter.nc, a.space);
-      const ledger = kvManagerSessionLedger(sessionKv);
+      const ledger = kvManagerSessionLedger(sessionKv, participant.state.instanceId);
       const observerKv = await new Kvm(attackWriter.nc).open(core.sessionsBucket(a.space));
       const cliState = userAuthStateDir(root, a.space);
       mkdirSync(cliState, { recursive: true });
@@ -280,10 +280,10 @@ async function main() {
         } finally { await killAndAwaitExit(cli, "SIGKILL"); }
       };
       const beforeCliKeys = new Set<string>();
-      for await (const key of await observerKv.keys("session.*")) beforeCliKeys.add(key);
+      for await (const key of await observerKv.keys("session.>")) beforeCliKeys.add(key);
       const oneShot = await cliAttach("one-shot-terminal-fixture", async () => {
         const active: string[] = [];
-        for await (const key of await observerKv.keys("session.*")) {
+        for await (const key of await observerKv.keys("session.>")) {
           if (beforeCliKeys.has(key)) continue;
           const entry = await sessionKv.get(key);
           if (entry?.operation === "PUT" && entry.json<core.SessionLedgerRow>().state === "active") active.push(entry.json<core.SessionLedgerRow>().sessionId);
@@ -307,7 +307,7 @@ async function main() {
         const eventNc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ bearer: eventExchange.body.token, sentinelCreds: a.sentinelCreds, tls: false }), reconnect: false });
         try {
           await eventNc.flush(); check(`E1 ${event} control socket works`, !eventNc.isClosed());
-          const key = core.sessionLedgerKey(eventGrant.sessionId);
+          const key = core.sessionLedgerKeyAt(eventGrant.serving.instanceId, eventGrant.sessionId);
           if (event === "delete") await sessionKv.delete(key);
           else if (event === "purge") await sessionKv.purge(key);
           else if (event === "elapsed exp") {

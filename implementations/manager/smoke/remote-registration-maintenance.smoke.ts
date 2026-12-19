@@ -161,7 +161,7 @@ try {
     const barrier = endpointRegistrationBarrier(authKv, space, { endpoint: "manager", instanceId, opId: instanceId });
     for (const [actor, profile] of [[actors.goalWriter, "goal-writer"], [actors.sessionLedger, "session-ledger"]] as const) {
       const identity = newIdentity();
-      const creds = await mintCreds(auth, identity, profile, { principal: { owner, actor }, ...(profile === "goal-writer" ? { goalWriter: { endpoint: "manager" } } : {}) });
+      const creds = await mintCreds(auth, identity, profile, { principal: { owner, actor }, ...(profile === "goal-writer" ? { goalWriter: { endpoint: "manager" } } : { sessionLedger: { instanceId } }) });
       const observed = (await gate.observe())!;
       await commitSiblingIssuance(gate, observed, {
         credentialId: credentialIdOf(creds), credentialKey: identity.id,

@@ -118,7 +118,7 @@ const {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig,
   setupSpaceStreams, principalKey, registry, clearChannel, mintLifecycleUid, eventChannel,
   resolveService, invokeCommand, standaloneConnectOpts, EpEnvelopeError, epAuthBucket,
-  mintMembershipObserverCreds, observePlaneLivenessWithCreds, sessionsBucket, sessionLedgerKey, mintSessionId,
+  mintMembershipObserverCreds, observePlaneLivenessWithCreds, sessionsBucket, sessionLedgerKeyAt, mintSessionId,
 } = await import("@cotal-ai/core");
 const { connect: rawConnect } = await import("@nats-io/transport-node");
 const { Kvm } = await import("@nats-io/kv");
@@ -934,7 +934,9 @@ try {
       } catch (e) { return `refused: ${(e as Error).message}`; }
     };
     const grantNc = await rawConnect({ servers: SERVER, ...standaloneConnectOpts({ bearer: opCreds.bearer, sentinelCreds: opCreds.sentinelCreds, tls: false }), maxReconnectAttempts: 0 });
-    const ledgerNc = await rawConnect({ servers: SERVER, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "session-ledger"), tls: false }), maxReconnectAttempts: 0 });
+    // Opened once the attach has issued the grant: a ledger credential is pinned to the instance
+    // serving the session, which is the instance the grant names.
+    let ledgerNc: Awaited<ReturnType<typeof rawConnect>> | undefined;
     try {
       const claims0 = JSON.parse(Buffer.from(opCreds.bearer.split(".")[1], "base64url").toString("utf8")) as { sub: string; act: { actor: string; lifecycleUid: string } };
       const svc = await resolveService(grantNc, SPACE, "manager", { owner: claims0.sub, actor: claims0.act.actor, uid: claims0.act.lifecycleUid }, { deadlineMs: 10_000 });
@@ -962,11 +964,12 @@ try {
         tampered.status === 401 && tampered.body.token === undefined && /not the one this session was redeemed with/.test(tampered.body.error ?? ""), { status: tampered.status, error: tampered.body.error });
 
       // An expired session: the real row, re-filed under a fresh id with an expiry in the past.
+      ledgerNc = await rawConnect({ servers: SERVER, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "session-ledger", { sessionLedger: { instanceId: grant.serving.instanceId } }), tls: false }), maxReconnectAttempts: 0 });
       const kv = await new Kvm(ledgerNc).open(sessionsBucket(SPACE));
-      const live = JSON.parse(new TextDecoder().decode((await kv.get(sessionLedgerKey(grant.sessionId)))!.value)) as { exp: number; grantSig: string };
+      const live = JSON.parse(new TextDecoder().decode((await kv.get(sessionLedgerKeyAt(grant.serving.instanceId, grant.sessionId)))!.value)) as { exp: number; grantSig: string };
       const expiredId = mintSessionId();
       const expiredExp = Date.now() - 60_000;
-      await kv.create(sessionLedgerKey(expiredId), JSON.stringify({ ...live, sessionId: expiredId, exp: expiredExp }));
+      await kv.create(sessionLedgerKeyAt(grant.serving.instanceId, expiredId), JSON.stringify({ ...live, sessionId: expiredId, exp: expiredExp }));
       const expiredEx = await exchangeSession(idpToken, { ...grant, sessionId: expiredId, sig: live.grantSig });
       check("#2312: an expired session is refused at the exchange (401, the reason names the expiry)",
         expiredEx.status === 401 && expiredEx.body.token === undefined && /expired at/.test(expiredEx.body.error ?? ""), { status: expiredEx.status, error: expiredEx.body.error });
@@ -990,7 +993,7 @@ try {
         /refused: .*authorization violation/i.test(expiredDial), expiredDial);
     } finally {
       await grantNc.drain().catch(() => grantNc.close());
-      await ledgerNc.drain().catch(() => ledgerNc.close());
+      if (ledgerNc) await ledgerNc.drain().catch(() => ledgerNc!.close());
     }
   }
   const missing = await cliResult(["invoke", "manager", "attach", "--name", "missing", "--space", SPACE]);
