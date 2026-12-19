@@ -279,7 +279,7 @@ For a signed-in space, open the link, review the permissions and approve or deny
 
 After a gateway restart, ask the same saved chat to reconnect. Cotal can reuse its approval if the space still accepts it. Ask the chat to disconnect to retire that approval.
 
-Only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
+On a signed-in space, only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. On an open mesh no caller is authenticated. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
 
 The owner can read the connected session and its saved transcript. Cotal publishes completed native turns and their text from that session after approval, subject to the space's event payload policy. This placement offers no native writes. It uses the running gateway on Unix with Hermes 0.19.0. `cotal update` refreshes an installed plugin without enabling a disabled one. Restart the gateway when ready to load the new version. If the running plugin and CLI versions differ, the CLI refuses the request.
 

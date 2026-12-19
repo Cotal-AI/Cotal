@@ -17,7 +17,12 @@ Hermes and Pi gateway, the Claude Code `cotal_connect` host and the MCP-only hos
 Claude's own input as `updatedInput`, and keep planning denies it with the required note as Claude's
 message. A `PostToolBatch` no longer settles any prompt, because a tool name and input cannot tell one
 request from another, so the `batch` input of the Claude prompt module is removed: an answered prompt
-settles `unconfirmed` and is never shown as withdrawn. The owner session gains `promptOutcomeLabel`,
-which reads `withdrawn` as "closed without an answer", and keeps prompts that were open or sent when
-the agent's process stopped in `promptsStopped`, with "The agent's process stopped. If Claude still
-asks, answer in the terminal." in place of dropping them.
+settles `unconfirmed` and is never shown as withdrawn. A plan card needs Claude Code 2.1.285 or later;
+below it, or when the version is not known, the plan stays with Claude's dialog. The owner session
+gains `promptOutcomeLabel`, whose words say only what each outcome carries (`withdrawn` reads
+"Closed with no answer from Cotal."), and keeps prompts that were open or sent when it lost the
+agent's prompts in `promptsUnreachable`: "can't be reached right now" after a presence gap or an
+`unavailable` answer, and "process stopped" only once presence shows another runtime. Owner-only holds
+where the mesh authenticates callers; on an open mesh the authority word is self-asserted. A linked
+Keep planning note is counted in code points, as the desk counts it, so a note the desk accepts always
+reaches Claude.

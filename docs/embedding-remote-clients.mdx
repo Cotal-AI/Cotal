@@ -493,12 +493,14 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
   for another prompt or with a malformed state is refused, states never go back from `closed`, the
   list is read again when presence moves and after a reconnect, and a failed read leaves it stale
-  rather than empty. `unavailable` retires the prompts shown. A prompt that was open or sent when
-  its process stopped, by `unavailable` or by presence moving off that runtime, stays in
-  `state().promptsStopped` with "The agent's process stopped. If Claude still asks, answer in the
-  terminal." and no answer path, until that runtime lists its prompts again; at most 32 are kept.
-  `promptOutcomeLabel(state)` gives the words for a closed prompt: `withdrawn` reads "closed without
-  an answer", and a state that carries an accepted answer never reads as withdrawn. The settings and the read-back list
+  rather than empty. `unavailable` retires the prompts shown. A prompt that was open or sent when the
+  session lost the agent's prompts stays in `state().promptsUnreachable`, with no answer path, until
+  that runtime lists its prompts again; at most 32 are kept. Its `why` is `unreachable` ("This
+  agent's prompts can't be reached right now. If it is still asking, answer where it runs.") after
+  a presence gap or `unavailable`, which prove nothing stopped, and `stopped` ("This agent's process
+  stopped. ...") once presence shows another runtime. `promptOutcomeLabel(state)` gives the words for
+  a closed prompt: `withdrawn` reads "Closed with no answer from Cotal.", and a state that carries an
+  accepted answer never reads as withdrawn. The settings and the read-back list
   follow the same rule, and a read-back list that contradicts the one held is read again. A read a
   reconnect or a second presence move overtook is read again, up to four reads.
 - Every reply is judged against the newest runtime and counter the session has seen, also while a

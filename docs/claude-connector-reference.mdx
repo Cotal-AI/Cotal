@@ -329,8 +329,8 @@ withholds from user plugins. The guard stays enabled. If an organization disable
 native modules, its administrator must permit them before this connection path can work. Command
 hooks still report lifecycle status and activity; the native module owns incoming message delivery.
 That lifecycle pipe carries bounded metadata and nothing else. One command hook carries more: a
-tool permission sends that one tool name and its input to the conversation's prompt desk, where the
-same person who already answers a launched seat's permissions reads it
+tool permission sends that one tool name and its input to the conversation's prompt desk, which
+serves it to the conversation's owner alone
 ([a linked conversation's permissions](#linked-permissions)).
 
 A signed-in identity keeps its request and secret in private local recovery state. A lost create
@@ -757,12 +757,13 @@ plugin registers, with their matchers, are listed in the
 
 ## Tool permissions [#tool-permissions]
 
-A seat that Cotal launched serves Claude's tool permissions on its own `agent`
+A hook-based seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
-them from another session. No Manager has to run, and nothing is stored on the broker. A managed seat
+them from another session. Cotal's structured Claude launch has its own prompt path and disables plan
+mode, so the plan card below does not apply to it. No Manager has to run, and nothing is stored on the broker. A managed seat
 launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
 `--opt permission-mode=default` or another mode that asks. A conversation that joined with
-`cotal_connect` serves them the same way while its connection runs; see
+`cotal_connect` serves them too while its connection runs, with the differences in
 [a linked conversation's permissions](#linked-permissions).
 
 The plugin registers `PermissionRequest` with a timeout of 2147483 seconds, the longest Claude
@@ -784,20 +785,23 @@ a multiple choice's labels joined with `, `, or the answer typed. A question lef
 out. Dismissing the form denies the call with `The user dismissed the question without answering.`
 A question with no labelled choices, or over the content limit, stays with Claude's dialog.
 
-An `ExitPlanMode` opens a `plan` prompt. Its body is the plan Claude injects into the hook's input,
-as Markdown, and it offers `approve` and `keep-planning`, which needs a note. Approve allows the call
-with `updatedInput` equal to Claude's own input, so the plan runs as Claude wrote it. Keep planning
-denies the call, and the note is the message Claude reads. A plan that is missing, empty or over the
-content limit stays with Claude's dialog. When `/plan` opens a sidebar, Claude carries out the plan
+An `ExitPlanMode` opens a `plan` prompt on Claude Code 2.1.285 or later, the release whose hooks get
+the plan of the same response. Below it, or while the seat does not know the version (its command
+mod has not reported one), the plan stays with Claude's dialog. The prompt's body is the plan Claude
+injects into the hook's input, as Markdown, and it offers `approve` and `keep-planning`, which needs a
+note. Approve allows the call with `updatedInput` equal to Claude's own input, so the plan is
+unchanged; Claude then leaves plan mode under its own rules. Keep planning denies the call, and the
+note is the message Claude reads. A plan that is missing, empty or over the content limit stays with
+Claude's dialog. When `/plan` opens a sidebar, Claude carries out the plan
 without calling `ExitPlanMode`, so no prompt opens; the plugin adds no `ExitPlanMode` matcher, so it
 does not change which plan view Claude uses.
 
 Claude's dialog also answers a permission that arrives before the endpoint is served or while 32
 prompts are open or sent.
 
-Claude's permission hook names no tool call, so nothing Claude sends later can be tied to one prompt.
-A `PostToolBatch` names calls only by tool and input, and another request can carry the same tool and
-input, so the seat settles no prompt from a batch. It reports only this:
+A `PostToolBatch` entry carries the call's `tool_use_id`, but a `PermissionRequest` carries none, so
+no later batch can be matched to one prompt exactly; a tool name and input can belong to another
+request. The seat settles no prompt from a batch. It reports only this:
 
 | Prompt | What the seat sees | Outcome |
 | --- | --- | --- |
@@ -812,11 +816,15 @@ answer keeps it: it settles `unconfirmed` and is never `withdrawn`. A prompt tha
 still waits gives the hook no decision, and Claude's dialog goes on alone. `SessionEnd` and the
 connector stopping close every prompt.
 
-A reader shows each closed prompt by what its state proves. `withdrawn` reads "closed without an
-answer", whatever closed it. `unconfirmed` reads "submitted; the harness did not confirm it applied".
-When the agent's process stops while a prompt is open or sent, the reader keeps that prompt and shows
-"The agent's process stopped. If Claude still asks, answer in the terminal." It does not rebuild a
-prompt it never read.
+A reader shows each closed prompt by what its state carries. `withdrawn` reads "Closed with no answer
+from Cotal.", `undelivered` "Your answer was not handed to the agent.", `local` "Answered outside
+Cotal." and, with a late answer, "Answered elsewhere first. Your answer was not used." When the reader
+loses an agent's prompts, because presence stops showing them or a call answers `unavailable`, it
+keeps each prompt that was open or sent and shows "This agent's prompts can't be reached right now. If
+it is still asking, answer where it runs." The same process can come back with the prompt still open.
+Only presence under another runtime proves the process stopped, and then the reader shows "This
+agent's process stopped. If it is still asking, answer where it runs." It does not rebuild a prompt it
+never read.
 
 What a hook can answer from Cloud depends on Claude:
 
@@ -840,9 +848,11 @@ A conversation you started yourself and joined with `cotal_connect` offers its t
 conversation holds. Its own dialog stays open at the keyboard, so whoever is there still answers
 first; the first answer of the two wins.
 
-Only you, its owner, read and answer them. The conversation's agent refuses `prompts`, `prompt` and
-`prompt-answer` from any caller that is not its owner, a grantee included, with `permission-denied`
-and nothing run. A seat Cotal launched still serves a grantee. The rule covers these three commands.
+Only you, its owner, read and answer them, on a space that authenticates callers. The conversation's
+agent refuses `prompts`, `prompt` and `prompt-answer` from a grantee with `permission-denied` and
+nothing run. A seat Cotal launched still serves a grantee. On an open mesh no caller is
+authenticated, so anyone who reaches the broker can claim to be the owner, as for every other command
+there. The rule covers these three commands.
 The conversation's transcript, which can show a tool's input and result, goes on its event channel,
 and whoever the space lets read that channel can read it: the channel keeps the space's normal read
 permissions.
@@ -853,6 +863,11 @@ a file only you can read, inside the folder that already holds the session's lif
 session gets a new key, and the file is removed when the connection closes and at `SessionEnd`. The
 hook reads it for its own session and transcript only. Missing, unreadable or mismatched material
 means the hook answers nothing and Claude's dialog decides.
+
+A subagent's prompt in a linked conversation does not close at the subagent's end, because that
+event reaches the host only over the personal lifecycle pipe, which no route signs and which never
+settles a prompt. An answered subagent prompt closes `unconfirmed` at its 15-minute bound or when the
+session ends; an unanswered one closes when its hook's connection closes or the prompt expires.
 
 A permission sends that one tool name and its input to the prompt desk, which serves it to you alone,
 for seven days. The input reaches the desk and nothing else. It is not logged, and it goes
@@ -875,6 +890,9 @@ holding for you and that connection's own id. The same short name on another MCP
 key in the input, a missing one, another connection's id, and a reference from another turn or
 another connection all go to the desk instead. So an image you send an unattended conversation is
 read without anyone at its keyboard.
+
+What this section says about the input covers the permission hook's copy only. The transcript can
+publish the same tool input and result on the event channel on its own, as above.
 
 The host reads the connection when the prompt opens and again when its answer arrives. A connection
 that stopped, was retired, or was re-bound in between answers nothing. Windows serves none of this,
