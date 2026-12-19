@@ -16,7 +16,7 @@
  */
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
-import type { OpenCode2ToolEditor } from "./opencode2-types.js";
+import { CODE_MODE_WITHHELD, type OpenCode2ToolEditor } from "./opencode2-types.js";
 
 export const INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn.";
@@ -87,6 +87,7 @@ export function buildCotalTools2(
     if (spec.name === "cotal_inbox") {
       defs.push({
         name: "cotal_inbox",
+        options: CODE_MODE_WITHHELD,
         description: INBOX_DESCRIPTION,
         input: spec.schema,
         async execute(args: unknown) {
@@ -104,6 +105,7 @@ export function buildCotalTools2(
     }
     defs.push({
       name: spec.name,
+      options: CODE_MODE_WITHHELD,
       description: spec.description,
       input: spec.schema,
       async execute(args: unknown) {

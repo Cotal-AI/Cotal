@@ -43,7 +43,7 @@ function notReached(names: readonly string[], why: string): void {
 const overlapOnly = process.argv.includes("--overlap");
 const shared = process.argv.includes("--shared-host");
 const realHost = shared && process.argv.includes("--native-server");
-const EXPECTED = realHost ? 23 : shared ? 21 : overlapOnly ? 15 : 23;
+const EXPECTED = realHost ? 23 : shared ? 21 : overlapOnly ? 15 : 25;
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}oc-setup-guard-`));
 /** The directory the fake server names for the seat's session, in the takeover script only: the gated script's answers carry none. */
 const seatDir = join(root, "work");
@@ -553,6 +553,21 @@ async function checkGated(): Promise<void> {
   check("accepting setup returns a teardown (control)", typeof stop === "function");
   check("concurrent successful callers share their teardown", typeof stop === "function" && stop === sameStop);
   check("the accepting session joins (control)", await until(() => present.get("Accepted") !== undefined && present.get("Accepted") !== "offline"));
+
+  // CODE MODE. OpenCode's `execute` tool runs JavaScript that calls other tools, and whatever it
+  // calls becomes part of `execute`'s OWN payload. The withholding that keeps `cotal_*` results out
+  // of stored payloads is keyed on the tool's name, so a Cotal tool reached through `execute` is
+  // stored under a name the withholding does not match. `options.codemode: false` is how a tool is
+  // kept out of the catalog `execute` can reach. The shared plugin sets it on every `cotal_*` tool
+  // it registers; this asserts the same thing on the path a managed seat actually launches.
+  //
+  // The length cell is not decoration. `every` over an empty array is true, so without it a run
+  // where the plugin registered nothing at all would read as a clean pass.
+  const addedCotal = accepted.addedTools.filter(t => t.name.startsWith("cotal_"));
+  check("the native plugin registered cotal_* tools at all (control)", addedCotal.length > 0);
+  check("every cotal_* tool the native plugin registers is withheld from Code Mode",
+    addedCotal.length > 0 && addedCotal.every(t => t.options?.codemode === false));
+
   const later = context();
   check("a completed setup makes later location boots inert", await plugin.setup(later) === undefined && later.sessionHooks.size === 0);
   accepted.end(); await stop?.();

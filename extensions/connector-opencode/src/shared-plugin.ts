@@ -2,7 +2,7 @@
 import { CONTROL_PROTOCOL_VERSION, controlCall } from '@cotal-ai/core/control-exchange';
 import { existsSync } from 'node:fs';
 import { cotalToolSpecs } from '@cotal-ai/connector-core';
-import type { OpenCode2Context } from './opencode2-types.js';
+import { CODE_MODE_WITHHELD, type OpenCode2Context } from './opencode2-types.js';
 import { INBOX_DESCRIPTION } from './tools.js';
 import { serveLifetime } from './shared-lifetime.js';
 import { routePath } from './shared-route-path.js';
@@ -51,7 +51,7 @@ export default { id: 'cotal-shared', async setup(ctx: OpenCode2Context) {
     if (!editor.remove) throw Error('shared host requires a removable tool catalog');
     for (const {id} of editor.list()) editor.remove(id);
     for (const spec of specs) {
-      editor.add({ name:spec.name, options:{codemode:false}, description:spec.name === 'cotal_inbox' ? INBOX_DESCRIPTION : spec.description, input:spec.schema, async execute(input, native) {
+      editor.add({ name:spec.name, options:CODE_MODE_WITHHELD, description:spec.name === 'cotal_inbox' ? INBOX_DESCRIPTION : spec.description, input:spec.schema, async execute(input, native) {
         const result = await send(native?.sessionID, {kind:'tool',name:spec.name,input}) as {content?: unknown};
         if (typeof result?.content !== 'string') throw Error('invalid tool reply');
         return {content:result.content};

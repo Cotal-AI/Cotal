@@ -62,6 +62,19 @@ export interface OpenCode2ToolContext {
   signal?: AbortSignal;
 }
 
+/** The `options` every `cotal_*` tool registers with, on every path that registers one.
+ *
+ *  OpenCode's Code Mode tool, `execute`, runs JavaScript that calls other tools, and whatever it
+ *  calls becomes part of `execute`'s own payload. The withholding that keeps Cotal tool results out
+ *  of stored payloads is keyed on the tool's NAME, so a Cotal tool reached through `execute` is
+ *  stored under a name that withholding does not match, and its result is kept. `codemode: false`
+ *  is how a tool is kept out of the catalog `execute` can reach.
+ *
+ *  One constant rather than an object literal at each registration site: the three paths that
+ *  register these tools are in three files, and the one that carried the literal was the only one
+ *  that carried it at all. */
+export const CODE_MODE_WITHHELD = { codemode: false } as const;
+
 export interface OpenCode2ToolEditor {
   remove?(id: string): void;
   add(def: { name: string; options?: { codemode: boolean }; description: string; input: unknown; execute(input: unknown, context?: OpenCode2ToolContext): Promise<{ content: string }> }): void;
