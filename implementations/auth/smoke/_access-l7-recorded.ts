@@ -45,7 +45,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile goal-writer", was: "profile goal-writer", digest: "08c95e0774fbfefdc5c947f5c4a044d39b7e304e6def04d630a4bba04798b8b8" },
   { key: "profile session-caller", was: "profile session-caller", digest: "686e5c68071524fd209a19248a70cdc9e15fd34b051152a1a4cc547269030f09" },
   { key: "profile dm-reader", was: "profile dm-reader", digest: "02ce4d712dce4999cc04356bd4017e2aa67d9ad488ab8f65b8df7124c31e85ff" },
-  { key: "profile session-ledger", was: "profile session-ledger", digest: "023ad507ac373776b253b6b158d9fd9d332d8cd1053e0ea715f86984eb1c4c2d" },
+  { key: "profile session-ledger", was: "profile session-ledger", digest: "acfcbea55b5b810bd09a09ff7da2227f5baabd16224a03a14a6c966a5ef95cbf" },
   { key: "profile session-serving", was: "profile session-serving", digest: "dae1949f90dc34d2510df4a7ddfcb86995f6eade105cd3cb0eb692d3bc420857" },
   { key: "profile run-driver", was: "profile run-driver", digest: "25fac0667bed685d26dbec7c46364c81bf56e429785f0361830d3208e8e2b738" },
   { key: "profile run-mediator", was: "profile run-mediator", digest: "f9296a5d6cd932582998d89a4c1db71a2e62dc9b30494e54ff8083f35a405b19" },
@@ -69,7 +69,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "site grant-bound.ts channelCeiling", was: "site grant-bound.ts:129 channelCeiling", digest: "0ab780a22c8f3a1d317e02a5ed71718e6258cb196cd286163744345180a235a7" },
   { key: "site provision-jwt.ts mintCreds", was: "site provision-jwt.ts:769 mintCreds", digest: "58fe7b1af2b050fd235d624e001c056c958866fe9572d18e2d446988d5b34ebc" },
   { key: "site provision-jwt.ts listing mint rows (a binding on permissionsFor)", was: "site provision-jwt.ts:853 listing mint rows (a binding on permissionsFor)", digest: "da63bc64fcd7ddce2acbb4dff7d3220056c36cc84be2644a1cc5aabe2f031321" },
-  { key: "site provision-jwt.ts mintPublicUserJwt", was: "site provision-jwt.ts:928 mintPublicUserJwt", digest: "99c21f4e703f5a0b5ba646dcd37d85565c1da56e63722d81130ef54bfb2f9f6f" },
+  { key: "site provision-jwt.ts mintPublicUserJwt", was: "site provision-jwt.ts:928 mintPublicUserJwt", digest: "1a848d09b12578c6081fafe626fac1a78cdba5e87ce4bed01dab2445ccebf1f9" },
   { key: "site workspace endpoint-caller.ts standalone caller", was: "site workspace endpoint-caller.ts:129 standalone caller", digest: "986c7de93c75958dcaa80a80e1c54cd0b01923e3be2ba17e25405b069c2f8a9f" },
 ];
 

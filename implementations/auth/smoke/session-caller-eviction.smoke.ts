@@ -280,10 +280,10 @@ async function main() {
         } finally { await killAndAwaitExit(cli, "SIGKILL"); }
       };
       const beforeCliKeys = new Set<string>();
-      for await (const key of await observerKv.keys("session.*")) beforeCliKeys.add(key);
+      for await (const key of await observerKv.keys("session.>")) beforeCliKeys.add(key);
       const oneShot = await cliAttach("one-shot-terminal-fixture", async () => {
         const active: string[] = [];
-        for await (const key of await observerKv.keys("session.*")) {
+        for await (const key of await observerKv.keys("session.>")) {
           if (beforeCliKeys.has(key)) continue;
           const entry = await sessionKv.get(key);
           if (entry?.operation === "PUT" && entry.json<core.SessionLedgerRow>().state === "active") active.push(entry.json<core.SessionLedgerRow>().sessionId);
