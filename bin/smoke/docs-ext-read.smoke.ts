@@ -40,7 +40,20 @@ function run(args: string[], extraEnv: Record<string, string> = {}) {
     env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdg, COTAL_HOME: join(home, ".cotal-home"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", ...extraEnv },
     encoding: "utf8",
     timeout: 60_000,
+    // `docs spec --json` is ONE JSON line carrying the whole spec, and it passed spawnSync's
+    // default maxBuffer (measured on Node 24: the capture stops at 1,114,112 bytes). The envelope
+    // below was then parsed from a prefix of the answer and died as
+    // `SyntaxError: Unterminated string in JSON at position 1111928` — a message that names a
+    // column in a document nobody wrote, and reads nothing like "the capture was cut off".
+    maxBuffer: 64 * 1024 * 1024,
   });
+  // spawnSync reports a cut capture, a timeout and a failed spawn in `error`, never in `status`.
+  // Reading `stdout` without checking it is how the truncation above arrived as a JSON syntax
+  // error. A refusal under test still sets `status`, not `error`, so no negative cell wants this.
+  if (r.error) {
+    const code = (r.error as NodeJS.ErrnoException).code ?? r.error.message;
+    throw new Error(`cotal ${args.join(" ")}: the capture is not readable (${code}), so no cell below can grade it`);
+  }
   const stdout = r.stdout ?? "";
   const lines = stdout.split("\n").filter(Boolean);
   const envelope = lines.length === 1 && lines[0]!.startsWith("{") ? (JSON.parse(lines[0]!) as Envelope) : undefined;
