@@ -1,5 +1,14 @@
 # @cotal-ai/owner-session
 
+## 0.211.0
+
+### Patch Changes
+
+- 7f2c599: Keep a pending steer open when a later sent list reuses its id for a different request, run or process.
+- Updated dependencies [0a87edb]
+- Updated dependencies [e7f2c9f]
+  - @cotal-ai/core@0.211.0
+
 ## 0.210.0
 
 ### Minor Changes

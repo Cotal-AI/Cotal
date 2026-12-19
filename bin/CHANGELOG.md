@@ -1,5 +1,35 @@
 # cotal-ai
 
+## 0.211.0
+
+### Minor Changes
+
+- 7b751e3: A viewer can now see when an agent compacts its context inside a running turn. The Claude Code and OpenCode 2.x connectors publish a `cotal.context.compaction` event with an attempt id and a phase of `started`, `completed`, `failed` or `skipped`, and the reason `auto` or `manual` where the app says which. The value is closed: it never carries the summary, the instructions, error text or token counts, and a producer refuses anything else. Claude Code publishes from the plugin's `session.compact` hook for automatic compactions and from the structured seat's compaction status. A compaction between turns publishes nothing. `cotal console` and the dashboard's raw frame text print a plain line for each phase.
+
+### Patch Changes
+
+- Updated dependencies [0a87edb]
+- Updated dependencies [7b751e3]
+- Updated dependencies [7a4c1be]
+- Updated dependencies [7f2c599]
+- Updated dependencies [dbe4a19]
+- Updated dependencies [573ea32]
+- Updated dependencies [60c6820]
+- Updated dependencies [e7f2c9f]
+- Updated dependencies [0ff4704]
+- Updated dependencies [09374e6]
+  - @cotal-ai/core@0.211.0
+  - @cotal-ai/auth@0.211.0
+  - @cotal-ai/connector-core@0.211.0
+  - @cotal-ai/cli@0.211.0
+  - @cotal-ai/workspace@0.211.0
+  - @cotal-ai/owner-session@0.211.0
+  - @cotal-ai/delivery@0.211.0
+  - @cotal-ai/manager@0.211.0
+  - @cotal-ai/registry@0.211.0
+  - @cotal-ai/runtime@0.211.0
+  - @cotal-ai/seat@0.211.0
+
 ## 0.210.0
 
 ### Minor Changes

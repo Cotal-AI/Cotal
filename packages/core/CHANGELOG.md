@@ -1,5 +1,15 @@
 # @cotal-ai/core
 
+## 0.211.0
+
+### Minor Changes
+
+- e7f2c9f: Let native MCP enable, disable, and remove offers say whether their effects last for the running session or are saved to harness configuration. Readers that pin the earlier native-controls contract still get the original reply shape.
+
+### Patch Changes
+
+- 0a87edb: Add the channel-policy inputs an issuer uses to lower access rules into an agent's channel rows, and the auth compile that produces them. No caller passes them yet, so minted credentials are unchanged. SPEC §15.4 now states that, when access rules are compiled into a principal's rows, an exact `events.<owner>.<actor>` grant confers that actor's payload reads only to a principal with payload authority over it, and that a channel-side tag, a pattern or `same` never does.
+
 ## 0.210.0
 
 ### Minor Changes

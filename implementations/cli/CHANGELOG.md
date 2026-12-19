@@ -1,5 +1,20 @@
 # @cotal-ai/cli
 
+## 0.211.0
+
+### Patch Changes
+
+- 7a4c1be: A restarted conversation takes its approval back when the computer's sign-in is older than its saved expiry time. The saved expiry is advisory: once it has passed, the connector asks the provider, and only the provider's refusal ends the sign-in. Before this, such a sign-in made every new approval one that could not be resumed, with no message, so each restart asked the person again. A pending request now says before the person decides when its approval will not survive a restart, and names the sign-in command with the space's provider address. If the sign-in arrives while the request is pending, the next `cotal_connect` replaces the request with one that can be resumed, unless the person has already approved it. The message for a saved approval with no resume proof now names the cause.
+- 09374e6: A conversation keeps resuming at the address its approval was made at, even after this computer's registration for that space changes address. One rule now picks where a saved approval resumes: the current registration while its trust fingerprint matches, and otherwise the registration the approval recorded, taken only when those pins hash to the saved trust. A record saved without those pins rebuilds them from the discovery document at its own exchange address, over a pinned fetch, and accepts only the credential path they name. The approved address carries a resume and nothing else: a changed name or selection, and an approval made without a resume proof, are refused there as before, before anything is requested, written or replaced. The resume and the live check that describes a saved approval share the rule, so a restarted conversation and its connection status never disagree. An unconfirmable registration still refuses and keeps the saved identity.
+- Updated dependencies [0a87edb]
+- Updated dependencies [7a4c1be]
+- Updated dependencies [7f2c599]
+- Updated dependencies [e7f2c9f]
+  - @cotal-ai/core@0.211.0
+  - @cotal-ai/workspace@0.211.0
+  - @cotal-ai/owner-session@0.211.0
+  - @cotal-ai/seat@0.211.0
+
 ## 0.210.0
 
 ### Patch Changes
