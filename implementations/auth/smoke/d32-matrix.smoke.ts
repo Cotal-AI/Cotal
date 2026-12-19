@@ -286,6 +286,11 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$KV.cotal_auth_d32m.sessionconn.*",
     "$KV.cotal_auth_d32m.consent.*",
     "$KV.cotal_auth_d32m.conn.>",
+    // The §13.6 expiry sweep: the sessions store's shape probe, its leader-served walk, and the row
+    // write that marks a swept session. Only the mint writer sweeps, so no other principal holds it.
+    "$JS.API.STREAM.INFO.KV_cotal_sessions_d32m",
+    "$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m",
+    "$KV.cotal_sessions_d32m.session.>",
     // Chat admission and sweep: holder index, owner quota, sweep cursor (exact arity, no `.>`).
     "$KV.cotal_auth_d32m.chatholder.*.*",
     "$KV.cotal_auth_d32m.chatowner.*",
@@ -736,6 +741,9 @@ for (const [principal, v] of Object.entries(gen)) for (const row of [...v.publis
     // KV_cotal_records: the dedicated bucket is the §13.9 subject-blindness structural fix. The
     // per-session SERVING credential holds no store read at all, so it is absent from this list.
     "session-ledger:KV_cotal_sessions_d32m",
+    // The mint writer reads the same store for the §13.6 expiry sweep's leader-served walk, which
+    // preserves the KV-Operation markers `keys()` filters out. It is the only sweeping principal.
+    "auth-writer:KV_cotal_sessions_d32m",
   ]);
   c("the STREAM.MSG.GET holder set equals the enumerated trusted list exactly",
     holders.size === expected.size && [...holders].every((h) => expected.has(h)), [...holders].sort());
