@@ -392,9 +392,9 @@ cluster document, its closure digest and each distinct schema root.
 ### Owner session reader [#owner-session-reader]
 
 `@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
-cluster revision 16. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+cluster revision 17. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
 takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
-`turnNow`, `steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`turnNow`, `steer`, `sessionSteer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
 `setModel`, `options`, `setOption`, `sentDetail`, `queueOrder`, `queueMove` and `usage`:
 
 - `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
@@ -452,6 +452,13 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
   age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
   clock set back never makes an expired key young.
+- `sessionSteer(text, key?)` hands the owner's words once to the seat's harness session while
+  `Serves.sessionSteer` is true. It resolves with what a page shows, and `sessionSteerLabel(item)`
+  gives the words: "Sent", "Handed to the agent, not confirmed yet", "Not known if it arrived", or
+  "Not sent" with the reason. Each request gives the agent 15 s. Pass an earlier item's `key` with
+  the same text to learn a lost answer: the repeat goes to the process the key first went to, only
+  within 15 minutes, and never sends the words again. A key the agent refused before sending is
+  forgotten. The session never falls back to `steer` or `turn`.
 - A turn or command can appear in the read-back list before its reply arrives. The first
   matching reply keeps the status the current list shows, even if the session never saw
   `queued`. An id the session held before the call or a second reply naming the same id

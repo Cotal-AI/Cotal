@@ -71,8 +71,9 @@ export interface SessionTransport {
   readonly seat: SeatId;
   /** Call one `agent` endpoint command as the seat's owner. With `pin`, only that process may take
    *  it. Rejects with {@link CallRefused}. For `describe`, omit the empty argument object when
-   *  constructing the wire request. */
-  call(command: string, args: Record<string, unknown>, pin?: ProcessPin): Promise<CallAnswer>;
+   *  constructing the wire request. `deadlineMs`, when given, is the request time to give the agent;
+   *  a host that cannot set it gives its own, which must be at least 12 s for `session-steer`. */
+  call(command: string, args: Record<string, unknown>, pin?: ProcessPin, deadlineMs?: number): Promise<CallAnswer>;
   /** The seat's presence now, undefined while it is offline or absent. */
   presence(): SeatPresence | undefined;
   /** Call `onChange` on every presence change of the seat. Returns a function that stops. */

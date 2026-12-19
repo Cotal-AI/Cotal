@@ -1,5 +1,5 @@
 /**
- * The `agent` endpoint, revision 16 (SPEC 13.22): the fixed command set an agent serves about itself
+ * The `agent` endpoint, revision 17 (SPEC 13.22): the fixed command set an agent serves about itself
  * on the principal route (SPEC 13.21). `prompts`, `prompt` and `prompt-answer` serve the questions
  * an agent's harness stops to ask: a tool permission, a question, a plan, a form. `commands` lists
  * the harness commands and skills the agent runs, `command` queues one, `command-cancel` cancels a
@@ -9,7 +9,8 @@
  * the harness runs from its next turn. `set-name` changes the agent's display name, and `set-label`
  * the label it shows in place of that name. `sent` lists what the owner sent it this endpoint open,
  * and `sent-item` reads one item's words, answer and state. `steer` hands the owner's words to the
- * turn the agent is running, for the run the owner is looking at. `turn-now` stops the turn the agent
+ * turn the agent is running, for the run the owner is looking at. `session-steer` hands them once to
+ * the harness's session where the harness cannot pin them to one turn. `turn-now` stops the turn the agent
  * is running and puts the owner's new or queued turn ahead of ordinary work. `queue` reads the take
  * order and `queue-move` reorders a queued turn within its part. `options` and `set-option` read and
  * change the harness's session settings. `native-controls` reads the harness's native controls (its

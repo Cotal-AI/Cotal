@@ -5,7 +5,7 @@
  * client, so a smoke can drive either with a fake space and `live-mesh.ts` binds it to a real one.
  * Its frames are the shared session reader's (`@cotal-ai/owner-session`).
  */
-import type { NativeActionInput, NativeActionOutput, NativeActionStateInput, NativeControlsInput, NativeControlsOutput, Presence, PresenceAgentEndpoint } from "@cotal-ai/core";
+import type { NativeActionInput, NativeActionOutput, NativeActionStateInput, NativeControlsInput, NativeControlsOutput, Presence, PresenceAgentEndpoint, SessionSteerOutput } from "@cotal-ai/core";
 import type { AguiEventLike as SessionAguiEvent, SessionFrame } from "@cotal-ai/owner-session";
 
 /** One application a manager can launch, with its model catalog. */
@@ -282,6 +282,11 @@ export interface Mesh {
    *  as {@link readNativeControls}. A rejection's `outcome` says whether it may have run: only
    *  `not-executed` proves it did not. Never retried here. */
   runNativeAction?(seat: SeatRef, runtimeId: string, args: NativeActionCall): Promise<NativeActionOutput>;
+  /** Hand the owner's words once to the seat's harness session (SPEC 13.22 `session-steer`) at the
+   *  process `runtimeId` names, for a new send and for a repeat alike, so a repeat never reaches a
+   *  process that replaced the one the first request went to. Gives the agent 15 s. Never retried
+   *  here. Rejects with {@link AgentCallFailed}; only `not-executed` proves nothing was sent. */
+  sessionSteer?(seat: SeatRef, runtimeId: string, args: { readonly text: string; readonly key: string }): Promise<SessionSteerOutput>;
   /** Read how far a native action got (SPEC 13.22 `native-action-state`) at the process that took it. */
   readNativeActionState?(seat: SeatRef, runtimeId: string, args: NativeActionStateCall): Promise<NativeActionOutput>;
   /** The saved sessions a harness keeps for `cwd` on one Manager's host, before any seat exists

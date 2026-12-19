@@ -11,6 +11,8 @@ import { createNameLane } from "./agent-name.js";
 import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
 import { steerHandler, steerLaneFor } from "./agent-steer.js";
 import type { SteerAttachment } from "./steer-lane.js";
+import { sessionSteerHandler, sessionSteerLaneFor } from "./agent-session-steer.js";
+import type { SessionSteerAttachment } from "./session-steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
 import { nativeHandlers, nativeLaneFor } from "./agent-native.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
@@ -100,6 +102,7 @@ export async function openAgentEndpoint(
   opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
+  if (opts.dispatcher?.steer && opts.dispatcher.sessionSteer) throw new TypeError("a connector serves at most one of steer and session-steer");
   await (contractsReady ??= prepareContracts());
   const max = ep.maxPayload;
   if (max < PROMPT_DESK_MIN_MAX_PAYLOAD)
@@ -146,11 +149,17 @@ export async function openAgentEndpoint(
     steer: (req, budget, signal) => steer!.steer(req, budget, signal),
     detach: () => steer?.detach(),
   };
+  // The session-steer lane is the runtime's too, with its own keys and slot, and serves only where the
+  // connection authenticates the owner.
+  const sessionSteerLane = sessionSteerLaneFor(ep.runtimeId, warn);
+  let sessionSteer: SessionSteerAttachment | undefined;
   const serve = ep.servePrincipal({ handlers: [
     ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
-    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
+    ...store.handlers, steerHandler(steerFor), sessionSteerHandler(() => sessionSteer ?? sessionSteerLane.attach(undefined, authed)),
+    ...optionHandlers(options), ...nativeHandlers(native),
   ] });
   steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
+  sessionSteer = sessionSteerLane.attach(opts.dispatcher?.sessionSteer, authed);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
   desk.served(serve.ready);
@@ -163,9 +172,12 @@ export async function openAgentEndpoint(
       // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
       // sees the flag without its counter or a counter beside a false flag.
       const nativeFlagsNow = native.flags();
-      const reach = steerFor.reach();
-      const steerAs = steerFor.as();
-      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
+      const sessionSteered = sessionSteer?.served() === true;
+      const reach = sessionSteered ? sessionSteer?.reach() : steerFor.reach();
+      // The owner's words go to the session as the person's own message.
+      const steerAs = sessionSteered ? "user" : steerFor.as();
+      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(opts.dispatcher?.sessionSteer ? { sessionSteer: sessionSteered } : {}),
+        ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
         nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
     }
     // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
@@ -186,10 +198,12 @@ export async function openAgentEndpoint(
   showServed();
   showSent();
   opts.dispatcher?.watch?.(showServed);
+  opts.dispatcher?.sessionSteer?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     hold.stop();
     ep.off("transport", onTransport);
     steerFor.detach();
+    sessionSteer?.detach();
     detachOptions();
     detachNative();
     desk.close();

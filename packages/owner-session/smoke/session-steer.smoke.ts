@@ -1,0 +1,109 @@
+/**
+ * `session-steer` on `openSession` (SPEC 13.22, agent cluster revision 17), over a fake transport.
+ * Each cell carries its control: the flag and its timing words, a send pinned to the process presence
+ * shows with a 15 s request time, a repeat carried to the first process after presence moved, the
+ * reader labels for each answer, and no repeat after a not-executed refusal or past 15 minutes.
+ *
+ * Run: tsx packages/owner-session/smoke/session-steer.smoke.ts
+ */
+import { createSuite } from "@cotal-ai/smoke-kit";
+import type { SessionFrame } from "../src/frames.js";
+import { NotServed, openSession, servesOf } from "../src/session.js";
+import { SESSION_STEER_CALL_MS, SessionSteerKeys, sessionSteerLabel } from "../src/session-steer.js";
+import { CallRefused, type CallAnswer, type ProcessPin, type RailRead, type SeatPresence, type SessionTransport } from "../src/transport.js";
+
+const { check, finish } = createSuite();
+const UID = "u".repeat(26);
+
+class FakeSeat implements SessionTransport {
+  readonly seat = { owner: "u_alice", actor: "coder" };
+  presenceNow: SeatPresence | undefined;
+  calls: { command: string; args: Record<string, unknown>; pin?: ProcessPin; deadlineMs?: number }[] = [];
+  answer: (args: Record<string, unknown>) => unknown = () => ({ id: "a".repeat(26), state: "queued" });
+  private listeners = new Set<() => void>();
+  constructor(serves: Record<string, unknown>, runtime = "rt1") { this.presenceNow = this.row(serves, runtime); }
+  row(serves: Record<string, unknown>, runtime: string): SeatPresence {
+    return { status: "working", lifecycleUid: UID, runtime: { id: runtime }, agentEndpoint: { interrupt: true, turn: true, images: false, usage: false, ...serves } } as SeatPresence;
+  }
+  async call(command: string, args: Record<string, unknown>, pin?: ProcessPin, deadlineMs?: number): Promise<CallAnswer> {
+    this.calls.push({ command, args, ...(pin ? { pin } : {}), ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
+    if (command !== "session-steer") throw new CallRefused(`no handler for ${command}`, "unimplemented", "not-executed", pin);
+    return { data: this.answer(args), process: pin! };
+  }
+  presence() { return this.presenceNow; }
+  watchPresence(onChange: () => void) { this.listeners.add(onChange); return () => void this.listeners.delete(onChange); }
+  frames(_onFrame: (f: SessionFrame) => void) { return () => {}; }
+  async history(): Promise<{ events: RailRead; payloads: RailRead }> { return { events: { frames: [] }, payloads: { frames: [] } }; }
+  move(runtime: string) { this.presenceNow = this.row({ sessionSteer: true }, runtime); for (const l of this.listeners) l(); }
+}
+
+// ── presence: the flag and the timing words ──
+const p = (e: Record<string, unknown>) => ({ status: "working", lifecycleUid: UID, runtime: { id: "rt1" }, agentEndpoint: { interrupt: true, turn: true, images: false, usage: false, ...e } }) as SeatPresence;
+const s1 = servesOf(p({ sessionSteer: true, steerReach: "tool-boundary", steerAs: "user" }));
+check("sessionSteer shows with its timing words", s1.sessionSteer && !s1.steer && s1.steerReach === "tool-boundary" && s1.steerAs === "user");
+const s2 = servesOf(p({ steerReach: "tool-boundary" }));
+check("control: with neither flag, no timing word shows", !s2.sessionSteer && s2.steerReach === undefined);
+const s3 = servesOf(p({ steer: true, sessionSteer: true }));
+check("a row claiming both flags is not taken as a session steer", !s3.sessionSteer && s3.steer);
+
+// ── a send ──
+{
+  const seat = new FakeSeat({ sessionSteer: true });
+  const s = openSession(seat);
+  const item = await s.sessionSteer("check the tests");
+  const call = seat.calls.find((c) => c.command === "session-steer");
+  check("a send goes to the process presence shows, with the owner's text, a fresh key and a 15 s request time",
+    call?.pin?.runtimeId === "rt1" && call.args.text === "check the tests" && /^[A-Za-z0-9_-]{16,64}$/.test(String(call.args.key)) && call.deadlineMs === SESSION_STEER_CALL_MS && SESSION_STEER_CALL_MS >= 12_000);
+  check("queued shows as Sent", item.shown === "sent" && sessionSteerLabel(item) === "Sent");
+
+  // The answer was lost; presence moved to another runtime. The repeat goes to the first one.
+  seat.answer = () => { throw new CallRefused("no reply", "deadline-exceeded", "unknown"); };
+  const lost = await s.sessionSteer("more words");
+  check("deadline-exceeded shows as not known", lost.shown === "not-known" && sessionSteerLabel(lost) === "Not known if it arrived");
+  seat.move("rt2");
+  seat.answer = () => ({ id: "b".repeat(26), state: "handed-over" });
+  const again = await s.sessionSteer("more words", lost.key);
+  const repeat = seat.calls.at(-1);
+  check("the repeat carries the runtime the first request went to, not the one presence shows now", repeat?.pin?.runtimeId === "rt1" && repeat.args.key === lost.key);
+  check("handed-over shows as handed to the agent, not confirmed", again.shown === "handed-over" && sessionSteerLabel(again) === "Handed to the agent, not confirmed yet");
+  const fresh = await s.sessionSteer("new words");
+  check("control: a new send goes to the runtime presence shows now", seat.calls.at(-1)?.pin?.runtimeId === "rt2" && fresh.shown === "handed-over");
+  const other = await s.sessionSteer("other text", lost.key).then(() => "sent", (e: Error) => e.message);
+  check("a repeat with other text is refused before anything is sent", other.includes("same text"));
+
+  seat.answer = () => ({ id: "c".repeat(26), state: "turn-started", changed: true });
+  const changed = await s.sessionSteer("x");
+  check("changed adds the harness note", sessionSteerLabel(changed).includes("changed the message"));
+
+  seat.answer = () => { throw new CallRefused("busy", "unavailable", "not-executed"); };
+  const before = seat.calls.length;
+  const refused = await s.sessionSteer("y");
+  check("not-executed shows as not sent, with the reason", refused.shown === "not-sent" && sessionSteerLabel(refused).startsWith("Not sent: busy"));
+  const reuse = await s.sessionSteer("y", refused.key).then(() => "sent", (e: Error) => e.message);
+  check("a key refused before dispatch is forgotten, so it is never repeated", reuse.includes("no such session-steer key") && seat.calls.length === before + 1);
+}
+
+// ── not served ──
+{
+  const seat = new FakeSeat({ steer: true });
+  const s = openSession(seat);
+  const r = await s.sessionSteer("hi").then(() => undefined, (e: unknown) => e);
+  check("a seat without sessionSteer refuses before anything is sent, and never falls back to steer", r instanceof NotServed && seat.calls.length === 0);
+}
+
+// ── the repeat window ──
+{
+  let t = 0;
+  const keys = new SessionSteerKeys(() => t);
+  const pin = { uid: UID, runtimeId: "rt1" };
+  const k = keys.fresh(pin, "w");
+  keys.done(k);
+  t = 15 * 60_000 - 1;
+  const inside = keys.again(k, "w");
+  keys.done(k);
+  t = 15 * 60_000;
+  const past = (() => { try { keys.again(k, "w"); return "allowed"; } catch (e) { return (e as Error).message; } })();
+  check("a key repeats within 15 minutes of the first request, and not after", inside.runtimeId === "rt1" && past.includes("repeat window"));
+}
+
+finish();

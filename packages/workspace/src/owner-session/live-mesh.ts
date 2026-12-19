@@ -7,6 +7,8 @@
 import {
   AGENT_CMD_NATIVE_ACTION,
   AGENT_CMD_NATIVE_ACTION_STATE,
+  AGENT_CMD_SESSION_STEER,
+  type SessionSteerOutput,
   AGENT_CMD_NATIVE_CONTROLS,
   AGENT_CMD_SET_LABEL,
   AGENT_CMD_SET_NAME,
@@ -39,7 +41,7 @@ import {
   type SetLabelIO,
   type SetNameIO,
 } from "@cotal-ai/core";
-import { companionOf, decodeFrame } from "@cotal-ai/owner-session";
+import { companionOf, decodeFrame, SESSION_STEER_CALL_MS } from "@cotal-ai/owner-session";
 import { connectTargetOrThrow, isConnectRefusal, ownManagerInstances, resolveTargetOrThrow, SignInChangedError, signInChange, userSignInAuth } from "../connect.js";
 import { managerMachineId } from "../machine-identity.js";
 import { resolveControlTarget } from "../control-target.js";
@@ -508,7 +510,7 @@ function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaul
 
 /** The seat's `agent` endpoint (SPEC 13.22), called as its owner. Agents serve it on every space
  *  (SPEC 13.21). */
-function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "optionsCounter" | "nativeCounter" | "served" | "readNativeControls" | "runNativeAction" | "readNativeActionState"> {
+function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "optionsCounter" | "nativeCounter" | "served" | "readNativeControls" | "runNativeAction" | "readNativeActionState" | "sessionSteer"> {
   const { observer, caller } = c;
   /** The seat's current presence row, when it is live and is the incarnation the bridge holds. */
   const row = (seat: SeatRef) => {
@@ -516,7 +518,7 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
     return observer.getRoster().find((s) => s.card.id === id && s.lifecycleUid === seat.lifecycleUid && s.status !== "offline" && s.status !== "asleep");
   };
   /** One `agent` endpoint call to the process `runtime` names, as the seat's owner. */
-  const pinned = async (seat: SeatRef, runtime: string, command: string, args: Record<string, unknown>): Promise<unknown> => {
+  const pinned = async (seat: SeatRef, runtime: string, command: string, args: Record<string, unknown>, deadlineMs = AGENT_CALL_MS): Promise<unknown> => {
     const contract = AGENT_CONTRACTS[command];
     if (!contract) throw new AgentCallFailed(`the agent endpoint has no command ${command}`, "unimplemented");
     let reply;
@@ -527,7 +529,7 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
         command,
         authority: "owner",
         args,
-        deadlineMs: AGENT_CALL_MS,
+        deadlineMs,
         ...(command === AGENT_CMD_NATIVE_CONTROLS
           ? { readerAccepts: [contract.output.closureDigest, nativeControlsContractFor().output.closureDigest] }
           : { contract }),
@@ -553,6 +555,10 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
 
     async runNativeAction(seat, runtimeId, args) {
       return (await pinned(seat, runtimeId, AGENT_CMD_NATIVE_ACTION, { ...args, runtimeId })) as NativeActionOutput;
+    },
+
+    async sessionSteer(seat, runtimeId, args) {
+      return (await pinned(seat, runtimeId, AGENT_CMD_SESSION_STEER, { text: args.text, key: args.key }, SESSION_STEER_CALL_MS)) as SessionSteerOutput;
     },
 
     async readNativeActionState(seat, runtimeId, args) {

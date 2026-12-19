@@ -10,6 +10,7 @@
 import { randomBytes } from "node:crypto";
 import type { SentAdmission } from "./sent-store.js";
 import type { SteerDispatcher } from "./steer-lane.js";
+import type { SessionSteerDispatcher } from "./session-steer-lane.js";
 import type { OptionDispatcher } from "./option-lane.js";
 import type { NativeDispatcher } from "./native-lane.js";
 import type { TurnImageStore } from "./turn-image-store.js";
@@ -126,6 +127,11 @@ export interface CommandDispatcher {
    *  expected-turn guard and native evidence that a success means the words were enqueued and that a
    *  refusal means they were not. Without it, `steer` is `unimplemented`. */
   readonly steer?: SteerDispatcher;
+  /** What the connector provides to serve `session-steer` (SPEC 13.22, revision 17): one hand-over
+   *  of the owner's words to the harness session, answered at the first native signal. A connector
+   *  provides at most one of `steer` and `sessionSteer`. Without it, `session-steer` is
+   *  `unimplemented`. */
+  readonly sessionSteer?: SessionSteerDispatcher;
   /** What the connector provides to serve `options` and `set-option` (SPEC 13.22): fresh reads of the
    *  harness's settings, and writes it checks against its own state when it sends. Without it, both
    *  are `unimplemented`. */

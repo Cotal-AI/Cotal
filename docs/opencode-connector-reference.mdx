@@ -581,6 +581,15 @@ OpenCode 2.x's [`prompt` endpoint](https://opencode.ai/docs/build/api#tag-sessio
 session's inbox. It has no expected execution ID, so Cotal cannot offer steering pinned to a
 displayed turn. A later execution can consume a submitted steer before cancellation arrives;
 the native cancellation route also succeeds when the item is already gone.
+It serves `session-steer` instead, on a seat whose launched binary is a published stable release from
+2.1.2 to 2.6.5, once the launch's session is attached. Each send posts the owner's words as a `steer`
+delivery under a fresh message id. The answer is `queued` at the prompt reply or the
+`session.inbox.enqueued` event that names that id in the session, and unknown when neither comes
+within 10 s. Cotal's own prompt hook passes the words through unchanged, so `changed` reports what
+other hooks did, by text, delivery, files, agents and skills. A session not found, a closed session
+and a body OpenCode rejects are refusals; any other error is unknown. A send commits a revert the
+person has staged in that session, as any prompt they type does. A person's own connected OpenCode
+chat does not serve it yet.
 On 2.x the connector reads the session it launched
 through OpenCode's message list, `GET /api/session/:id/message`, from its first record, and publishes
 each item once it is final. Text and reasoning are final when their model step has finished

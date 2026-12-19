@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 16 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 17 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -23,10 +23,12 @@ import {
   AGENT_QUEUE_MOVE_INPUT_SCHEMA, AGENT_QUEUE_MOVE_OUTPUT_SCHEMA,
 } from "./agent-queue-schema.js";
 export * from "./agent-queue-schema.js";
+import { AGENT_CMD_SESSION_STEER, AGENT_SESSION_STEER_INPUT_SCHEMA, AGENT_SESSION_STEER_OUTPUT_SCHEMA } from "./agent-session-steer-schema.js";
+export * from "./agent-session-steer-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 16;
+export const AGENT_CLUSTER_REVISION = 17;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -864,7 +866,7 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 16. Every command is untargeted. Only the prompt commands admit
+/** The command rows of revision 17. Every command is untargeted. Only the prompt commands admit
  *  both authority words. All other commands admit owner authority only. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
@@ -883,6 +885,7 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_SENT, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_INPUT_SCHEMA, output: AGENT_SENT_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SENT_ITEM, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_SENT_ITEM_INPUT_SCHEMA, output: AGENT_SENT_ITEM_OUTPUT_SCHEMA },
   { name: AGENT_CMD_STEER, capability: "agent.turn.steer", authorities: ["owner"], input: AGENT_STEER_INPUT_SCHEMA, output: AGENT_STEER_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_SESSION_STEER, capability: "agent.turn.steer", authorities: ["owner"], input: AGENT_SESSION_STEER_INPUT_SCHEMA, output: AGENT_SESSION_STEER_OUTPUT_SCHEMA },
   { name: AGENT_CMD_OPTIONS, capability: "agent.options.read", authorities: ["owner"], input: AGENT_OPTIONS_INPUT_SCHEMA, output: AGENT_OPTIONS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SET_OPTION, capability: "agent.options.write", authorities: ["owner"], input: AGENT_SET_OPTION_INPUT_SCHEMA, output: AGENT_SET_OPTION_OUTPUT_SCHEMA },
   { name: AGENT_CMD_NATIVE_CONTROLS, capability: "agent.native.read", authorities: ["owner"], input: AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, output: AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA },

@@ -8,6 +8,7 @@ export class OpenCodeHttpError extends Error {
     readonly tag: string | undefined,
     readonly field: string | undefined,
     message: string,
+    readonly kind?: string,
   ) {
     super(message);
     this.name = "OpenCodeHttpError";
@@ -15,11 +16,11 @@ export class OpenCodeHttpError extends Error {
 
   static async from(res: Response, path: string): Promise<OpenCodeHttpError> {
     const raw = await res.text().catch(() => "");
-    let parsed: { _tag?: unknown; field?: unknown } = {};
+    let parsed: { _tag?: unknown; field?: unknown; kind?: unknown } = {};
     try { parsed = JSON.parse(raw) as typeof parsed; } catch {}
     const text = (v: unknown) => (typeof v === "string" ? v : undefined);
     const body = Buffer.from(raw).subarray(0, 2048).toString("utf8");
-    return new OpenCodeHttpError(res.status, text(parsed._tag), text(parsed.field), `OpenCode HTTP ${res.status} ${res.statusText} for ${path}${body ? `: ${body}` : ""}`);
+    return new OpenCodeHttpError(res.status, text(parsed._tag), text(parsed.field), `OpenCode HTTP ${res.status} ${res.statusText} for ${path}${body ? `: ${body}` : ""}`, text(parsed.kind));
   }
 }
 
