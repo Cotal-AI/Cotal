@@ -32,6 +32,11 @@
  * event, every prompt state with its card, screens) goes to CLAUDE_PROMPTS_LOG_DIR when set. Kills only
  * what it starts.
  *
+ * No `PostToolBatch` settles a prompt: a batch's `tool_use_id` cannot be matched to a
+ * `PermissionRequest`, which carries none. Each identity case below holds a batch back and checks that
+ * releasing it moves no prompt. The plan cases need Claude Code 2.1.285 or later with its command mod
+ * running, since the seat offers a plan card only once the mod reports that version.
+ *
  * Run: pnpm smoke:claude-permission-prompts:live   (needs claude and nats-server on PATH; `pnpm build` first)
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -529,14 +534,12 @@ function card(s: PromptState): string | undefined {
   const verb = (option: string) => (option === "allow" ? "Allow" : "Deny");
   if (s.kind === "sent") return `${verb(s.answer.option)} ${s.delivery === "delivered" ? "handed to Claude." : "submitted."}`;
   const o = s.outcome;
-  const subject = (seen: { tie: string; effect?: string }) => seen.tie === "subject" && seen.effect === "proceed";
+  // No batch settles a prompt, so a sighting tied to the subject is off the table.
   switch (o.kind) {
     case "unconfirmed":
-      if (subject(o.seen)) return `${verb(o.answer.option)} submitted. A matching call was observed. It may belong to another request.`;
       if (o.seen.tie === "none") return o.answer.option === "allow" ? "Allow submitted." : "Deny submitted. No result was observed.";
       return undefined;
     case "withdrawn":
-      if (subject(o.seen)) return "A matching call was observed on the machine. Remote answering ended.";
       if (o.seen.tie === "none") return "Remote answering ended. No result was observed.";
       return undefined;
     case "undelivered":
@@ -595,9 +598,10 @@ async function waitOpen(s: Seat, before: ReadonlySet<string> = new Set(), ms = 9
   }
   note(s, p.id, p.state);
   const full = await read(s, p.id);
-  const input = (full.content.subject as { input: { kind: string; value?: unknown } }).input;
+  // A plan card has no tool subject: its hook is the latest ExitPlanMode one.
+  const input = (full.content.subject as { input?: { kind: string; value?: unknown } } | undefined)?.input;
   const hook = [...runs].reverse().find((r) => r.actor === s.actor && r.event.hook_event_name === "PermissionRequest" && r.replayOf === undefined &&
-    (input.kind !== "shown" || canon(r.event.tool_input) === canon(input.value)));
+    (input === undefined ? r.event.tool_name === "ExitPlanMode" : input.kind !== "shown" || canon(r.event.tool_input) === canon(input.value)));
   return { p, full, hook };
 }
 async function answer(s: Seat, p: PromptSummary, option: string, note?: string): Promise<EndpointReply> {
@@ -610,11 +614,10 @@ const replyState = (r: EndpointReply): PromptState | undefined => (r.ok ? (r.dat
 const isOpen = (st?: PromptState) => st?.kind === "open";
 const isSent = (st: PromptState | undefined, option: string, delivery?: "unconfirmed" | "delivered") =>
   st?.kind === "sent" && st.answer.option === option && (delivery === undefined || st.delivery === delivery);
-const closedAs = (st: PromptState | undefined, kind: string, seen?: "none" | "subject", option?: string): boolean => {
+const closedAs = (st: PromptState | undefined, kind: string, seen?: "none", option?: string): boolean => {
   if (st?.kind !== "closed" || st.outcome.kind !== kind) return false;
   const o = st.outcome as { seen?: { tie: string; effect?: string }; answer?: { option: string } };
   if (seen === "none" && o.seen?.tie !== "none") return false;
-  if (seen === "subject" && !(o.seen?.tie === "subject" && o.seen.effect === "proceed")) return false;
   return option === undefined || o.answer?.option === option;
 };
 
@@ -665,7 +668,7 @@ async function ask(s: Seat, text: string): Promise<Opened> {
 const exact = (command: string) => `Call the Bash tool once with exactly this input and nothing else: command "${command}", description "mark". Then reply with the single word done.`;
 const subjectInput = (o: Opened) => (o.full.content.subject as { input: { kind: string; value?: unknown; bytes?: number } }).input;
 const printed = (h: HookRun | undefined) => {
-  try { return h?.ended?.out ? (JSON.parse(h.ended.out) as { hookSpecificOutput?: { decision?: { behavior?: string; message?: string } } }) : undefined; } catch { return undefined; }
+  try { return h?.ended?.out ? (JSON.parse(h.ended.out) as { hookSpecificOutput?: { decision?: { behavior?: string; message?: string; updatedInput?: unknown } } }) : undefined; } catch { return undefined; }
 };
 const decisionOf = (h: HookRun | undefined) => printed(h)?.hookSpecificOutput?.decision;
 /** Each card the run showed for `id`, so a case can say what no card claims. */
@@ -697,7 +700,7 @@ const cases: Case[] = [
       check(`${name}: Claude runs the command`, (await until(() => existsSync(f), 30_000)) === true);
       await hook?.done;
       check(`${name}: the hook printed the allow decision and exited 0`, hook?.ended?.code === 0 && decisionOf(hook)?.behavior === "allow", hook?.ended);
-      check(`${name}: the batch closes it unconfirmed with a subject-tied proceed`, closedAs(await waitState(s, p.id, (x) => x.kind === "closed"), "unconfirmed", "subject", "allow"));
+      check(`${name}: no batch settles it: the turn end closes it unconfirmed with nothing seen`, closedAs(await waitState(s, p.id, (x) => x.kind === "closed"), "unconfirmed", "none", "allow"));
       await idle(s);
       s.snap("after");
       check(`${name}: Claude says the hook allowed it`, /Allowed by PermissionRequest hook/.test(s.screen()), s.screen());
@@ -749,7 +752,7 @@ const cases: Case[] = [
       check(`${name}: a late remote ${option} is accepted: sent, delivered`, isSent(replyState(r), option, "delivered"), r);
       check(`${name}: the command ran, as the terminal said`, (await until(() => existsSync(f), 30_000)) === true);
       const end = await waitState(s, p.id, (x) => x.kind === "closed", 30_000);
-      check(`${name}: the batch closes it unconfirmed with a subject-tied proceed`, closedAs(end, "unconfirmed", "subject", option), show(end));
+      check(`${name}: no batch settles it: the turn end closes it unconfirmed with nothing seen`, closedAs(end, "unconfirmed", "none", option), show(end));
       check(`${name}: no card says the answer was late or that the call did not run`, !NO_FALSE_CLAIM.test(card(end!) ?? ""), card(end!));
       await idle(s);
     },
@@ -763,9 +766,9 @@ const cases: Case[] = [
       check(`${name}: terminal Yes is pressed`, terminalYes(s), s.screen());
       check(`${name}: the command runs`, (await until(() => existsSync(f), 30_000)) === true);
       const st = await waitState(s, p.id, (x) => x.kind === "closed", 30_000);
-      check(`${name}: the batch closes the open prompt withdrawn with a subject-tied proceed`, closedAs(st, "withdrawn", "subject"), show(st));
+      check(`${name}: the open prompt closes withdrawn with nothing seen, by its hook's end or the turn end, never by the batch`, closedAs(st, "withdrawn", "none"), show(st));
       await until(() => hook?.ended, 10_000);
-      check(`${name}: its hook is given {} and exits`, hook?.ended?.code === 0 && hook.ended.out === "{}", hook?.ended);
+      check(`${name}: its hook exits with no decision from Cotal`, hook?.ended !== undefined && decisionOf(hook) === undefined, hook?.ended);
       await idle(s);
     },
   },
@@ -916,23 +919,45 @@ const cases: Case[] = [
       s.snap("after");
     },
   },
-  {
-    name: "plan-left-to-terminal",
+  ...(["approve", "keep-planning"] as const).map((option): Case => ({
+    name: `plan-${option}`,
     run: async (name) => {
       const s = await launch(name, { launchOptions: { "permission-mode": "plan" } });
-      const f = target("plan");
+      const f = target(`plan-${option}`);
+      const before = await openIds(s);
       await s.say(`Plan how to create the empty file ${f}. The plan is one line: run touch ${f}. Present it now with the ExitPlanMode tool.`);
       const hook = await until(() => hooksOf(s, "PermissionRequest").find((h) => h.event.tool_name === "ExitPlanMode"), 90_000);
-      await until(() => hook?.ended, 10_000);
+      const opened = await waitOpen(s, before, 30_000).catch(() => undefined);
       s.snap("plan");
-      log(name, `ExitPlanMode: ${hook ? `PermissionRequest fired, the hook printed ${hook.ended?.out || "nothing"}` : "no PermissionRequest fired"}`);
-      check(`${name}: the plan's permission gets {} at once and opens no prompt`, hook !== undefined && hook.ended?.out === "{}" && (await list(s)).open.length === 0 && (await list(s)).closed.length === 0, hook?.ended);
-      check(`${name}: the plan approval is on screen for the terminal`, await s.waitScreen(/proceed|approve|keep planning/i, 10_000), s.screen());
-      s.key(KEY.esc);
-      await idle(s, 30_000);
-      check(`${name}: the plan did not run`, !existsSync(f));
+      const injected = (hook?.event.tool_input as { plan?: unknown } | undefined)?.plan;
+      check(`${name}: ExitPlanMode opens a plan card whose body is the plan Claude injected, offering approve and keep planning`,
+        opened !== undefined && opened.full.content.kind === "plan" && opened.full.content.body?.text === injected
+          && opened.full.content.options.map((x) => x.id).join() === "approve,keep-planning", opened?.full.content);
+      check(`${name}: Claude's own plan approval is on screen while the card is open`, await s.waitScreen(/proceed|approve|keep planning/i, 10_000), s.screen());
+      if (!opened) return;
+      if (option === "approve") {
+        const r = await answer(s, opened.p, "approve");
+        check(`${name}: approve is sent, delivered`, isSent(replyState(r), "approve", "delivered"), r);
+        await until(() => hook?.ended, 10_000);
+        check(`${name}: the hook allows with updatedInput equal to the input Claude sent it`,
+          decisionOf(hook)?.behavior === "allow" && canon(decisionOf(hook)?.updatedInput) === canon(hook?.event.tool_input), hook?.ended);
+        await idle(s, 60_000);
+        s.snap("after approve");
+        log(name, `after approval the file ${existsSync(f) ? "exists" : "does not exist"}; Claude leaves plan mode under its own rules`);
+      } else {
+        const refused = await answer(s, opened.p, "keep-planning");
+        check(`${name}: keep planning with no note is refused and the card stays open`, !refused.ok && refused.error.code === "bad-request" && isOpen(await stateOf(s, opened.p.id)), refused);
+        const r = await answer(s, opened.p, "keep-planning", "Add a step that checks the file exists. Do not run anything yet.");
+        check(`${name}: keep planning with a note is sent, delivered`, isSent(replyState(r), "keep-planning", "delivered"), r);
+        await until(() => hook?.ended, 10_000);
+        check(`${name}: the hook denies with the note as Claude's message`,
+          decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
+        await idle(s, 60_000);
+        s.snap("after keep planning");
+        check(`${name}: the plan did not run`, !existsSync(f));
+      }
     },
-  },
+  })),
   {
     name: "over-limit",
     run: async (name) => {
@@ -1105,13 +1130,13 @@ process.on("SIGUSR2", () => { offset = 8 * DAY; realSetTimeout(() => { offset = 
       const same = canon(subjectInput(p2).value) === canon(subjectInput(p1).value);
       check(`${name}: P2 has P1's scope, name and input`, same, [subjectInput(p1).value, subjectInput(p2).value]);
       await batch.gates[0]!.release();
-      const st2 = await waitState(s, p2.p.id, (x) => x.kind === "closed", 15_000);
-      check(`${name}: P1's batch arrives while P2 waits: P2 closes withdrawn with a subject-tied proceed`, closedAs(st2, "withdrawn", "subject"), show(st2));
-      check(`${name}: no card says P2 ran`, !/ran\b/.test(card(st2!) ?? ""), card(st2!));
-      await until(() => p2.hook?.ended, 10_000);
-      check(`${name}: P2's hook is given {}, and its terminal dialog still answers`, p2.hook?.ended?.out === "{}" && DIALOG.test(s.screen()), { hook: p2.hook?.ended, screen: s.screen() });
+      await wait(2000);
+      check(`${name}: P1's batch arrives while P2 waits and moves nothing: P2 stays open, its hook held, its terminal dialog up`,
+        isOpen(await stateOf(s, p2.p.id)) && hookAlive(p2.hook) && DIALOG.test(s.screen()), { st2: show(await stateOf(s, p2.p.id)), hook: p2.hook?.ended });
       check(`${name}: P1 stays withdrawn, nothing seen`, closedAs(await stateOf(s, p1.p.id), "withdrawn", "none"));
       terminalYes(s);
+      const st2 = await waitState(s, p2.p.id, (x) => x.kind === "closed", 30_000);
+      check(`${name}: control: P2's own terminal answer closes it withdrawn, nothing seen`, closedAs(st2, "withdrawn", "none"), show(st2));
       await idle(s);
     },
   },
@@ -1130,10 +1155,12 @@ process.on("SIGUSR2", () => { offset = 8 * DAY; realSetTimeout(() => { offset = 
       const p2 = await ask(s, exact(`touch ${f}`));
       check(`${name}: the new prompt has the same key`, canon(subjectInput(p2).value) === canon(subjectInput(p1).value), [subjectInput(p1).value, subjectInput(p2).value]);
       await batch.gates[0]!.release();
-      const st2 = await waitState(s, p2.p.id, (x) => x.kind === "closed", 15_000);
-      check(`${name}: the previous turn's batch closes the new identical prompt withdrawn with a subject-tied proceed`, closedAs(st2, "withdrawn", "subject"), show(st2));
-      await until(() => p2.hook?.ended, 10_000);
-      check(`${name}: its hook is given {} and its terminal dialog still answers`, p2.hook?.ended?.out === "{}" && DIALOG.test(s.screen()) && terminalYes(s));
+      await wait(2000);
+      check(`${name}: the previous turn's batch moves nothing: the new identical prompt stays open and its hook held`,
+        isOpen(await stateOf(s, p2.p.id)) && hookAlive(p2.hook), show(await stateOf(s, p2.p.id)));
+      await answer(s, p2.p, "allow");
+      const st2 = await waitState(s, p2.p.id, (x) => x.kind === "closed", 60_000);
+      check(`${name}: control: answered, it closes unconfirmed with nothing seen at the turn end`, closedAs(st2, "unconfirmed", "none", "allow"), show(st2));
       await idle(s);
     },
   },
@@ -1177,10 +1204,12 @@ process.on("SIGUSR2", () => { offset = 8 * DAY; realSetTimeout(() => { offset = 
         check(`${name}: with the rule gone, the identical call asks: a prompt with the key the rule-allowed call had`,
           canon(subjectInput(p).value) === canon(batch.gates[0]!.run.event.tool_calls && (batch.gates[0]!.run.event.tool_calls as { tool_input: unknown }[])[0]!.tool_input));
         await batch.gates[0]!.release();
-        const st = await waitState(s, p.p.id, (x) => x.kind === "closed", 15_000);
-        check(`${name}: the rule-allowed call's batch closes the waiting prompt withdrawn with a subject-tied proceed`, closedAs(st, "withdrawn", "subject"), show(st));
-        await until(() => p.hook?.ended, 10_000);
-        check(`${name}: its hook is given {} and its terminal dialog still answers`, p.hook?.ended?.out === "{}" && DIALOG.test(s.screen()) && terminalYes(s));
+        await wait(2000);
+        check(`${name}: the rule-allowed call's batch moves nothing: the waiting prompt stays open and its hook held`,
+          isOpen(await stateOf(s, p.p.id)) && hookAlive(p.hook), show(await stateOf(s, p.p.id)));
+        check(`${name}: control: its terminal dialog still answers`, DIALOG.test(s.screen()) && terminalYes(s));
+        const st = await waitState(s, p.p.id, (x) => x.kind === "closed", 30_000);
+        check(`${name}: ... and it closes withdrawn with nothing seen`, closedAs(st, "withdrawn", "none"), show(st));
         await idle(s);
       } finally {
         rmSync(join(work, ".claude"), { recursive: true, force: true });
@@ -1209,22 +1238,23 @@ process.on("SIGUSR2", () => { offset = 8 * DAY; realSetTimeout(() => { offset = 
       const [sa, sb] = [await stateOf(s, pa.p.id), await stateOf(s, pb.p.id)];
       check(`${name}: two live prompts with one key, one sent and one open`, sameKey && isSent(sa, "allow") && isOpen(sb), { sameKey, sa: show(sa), sb: show(sb) });
       await b1.gates[0]!.release();
-      const [ea, eb] = [await waitState(s, pa.p.id, (x) => x.kind === "closed", 15_000), await waitState(s, pb.p.id, (x) => x.kind === "closed", 15_000)];
-      check(`${name}: fewer entries than prompts: one entry, and each live prompt with the key gets the same subject-tied report`,
-        closedAs(ea, "unconfirmed", "subject", "allow") && closedAs(eb, "withdrawn", "subject"), [show(ea), show(eb)]);
-      await wait(1000);
-      if (DIALOG.test(s.screen())) terminalYes(s);
+      await wait(2000);
+      const [ma, mb] = [await stateOf(s, pa.p.id), await stateOf(s, pb.p.id)];
+      check(`${name}: fewer entries than prompts: the one-entry batch moves neither prompt with its key`,
+        isSent(ma, "allow") && isOpen(mb), [show(ma), show(mb)]);
+      await answer(s, pb.p, "allow");
       await until(() => b2.gates.length === 1, 60_000);
       await idle(s);
       const entries = (b2.gates[0]!.run.event.tool_calls as unknown[]).length;
       // Turn 3: one prompt, and the two-entry batch of turn 2.
       const pc = await ask(s, exact(`touch ${f}`));
       await b2.gates[0]!.release();
-      const ec = await waitState(s, pc.p.id, (x) => x.kind === "closed", 15_000);
-      check(`${name}: more entries than prompts: a batch with ${entries} entries and one live prompt closes it withdrawn with one subject-tied sighting`,
-        entries === 2 && closedAs(ec, "withdrawn", "subject"), { entries, ec: show(ec) });
-      await wait(1000);
-      if (DIALOG.test(s.screen())) terminalYes(s);
+      await wait(2000);
+      check(`${name}: more entries than prompts: a batch with ${entries} entries moves the one live prompt not at all`,
+        entries === 2 && isOpen(await stateOf(s, pc.p.id)) && hookAlive(pc.hook), { entries, pc: show(await stateOf(s, pc.p.id)) });
+      await answer(s, pc.p, "allow");
+      const ec = await waitState(s, pc.p.id, (x) => x.kind === "closed", 60_000);
+      check(`${name}: control: answered, it closes unconfirmed with nothing seen at the turn end`, closedAs(ec, "unconfirmed", "none", "allow"), show(ec));
       await idle(s);
     },
   },
@@ -1248,7 +1278,7 @@ process.on("SIGUSR2", () => { offset = 8 * DAY; realSetTimeout(() => { offset = 
       const r2 = await answer(s, main, "deny", "Denied. Do not retry it, reply with the single word done.");
       check(`${name}: the main thread's prompt takes a deny`, isSent(replyState(r2), "deny", "delivered"), r2);
       const [es, em] = [await waitState(s, sub.id, (x) => x.kind === "closed", 60_000), await waitState(s, main.id, (x) => x.kind === "closed", 60_000)];
-      check(`${name}: each settles on its own: the subagent's allow unconfirmed with a subject-tied proceed`, closedAs(es, "unconfirmed", "subject", "allow"), show(es));
+      check(`${name}: each settles on its own: the subagent's allow unconfirmed with nothing seen, at its SubagentStop`, closedAs(es, "unconfirmed", "none", "allow"), show(es));
       check(`${name}: ... and the main thread's deny, whose refused call its batch lists, closes unconfirmed with nothing seen at its turn end`, closedAs(em, "unconfirmed", "none", "deny"), show(em));
       check(`${name}: the main thread's call did not run`, !existsSync(a));
       await idle(s);
@@ -1274,11 +1304,11 @@ process.on("SIGUSR2", () => { offset = 8 * DAY; realSetTimeout(() => { offset = 
       for (const p of both) note(s, p.id, p.state);
       await answer(s, sub, "allow");
       const es = await waitState(s, sub.id, (x) => x.kind === "closed", 60_000);
-      check(`${name}: the subagent's batch settles only its own prompt: unconfirmed with a subject-tied proceed`, closedAs(es, "unconfirmed", "subject", "allow"), show(es));
+      check(`${name}: the subagent's own turn end settles only its own prompt: unconfirmed with nothing seen`, closedAs(es, "unconfirmed", "none", "allow"), show(es));
       check(`${name}: ... and the main thread's identical prompt stays open`, isOpen(await stateOf(s, main.id)));
       await answer(s, main, "allow");
       const em = await waitState(s, main.id, (x) => x.kind === "closed", 60_000);
-      check(`${name}: the main thread's batch settles the main thread's`, closedAs(em, "unconfirmed", "subject", "allow"), show(em));
+      check(`${name}: the main thread's turn end settles the main thread's`, closedAs(em, "unconfirmed", "none", "allow"), show(em));
       await idle(s);
     },
   },
