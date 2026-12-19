@@ -6,7 +6,7 @@
  * the abandoned attempt and the retry are two parts and the saved text continues the retry's.
  */
 import { randomUUID } from "node:crypto";
-import type { AnyApiEvent, ApiEvent, JcodeClient } from "@1jehuang/jcode-sdk";
+import type { AnyApiEvent, ApiEvent, JcodeClient, UnknownApiEvent } from "@1jehuang/jcode-sdk";
 import { DeltaJournal, type DeltaJournalOptions, type StreamDelta } from "@cotal-ai/connector-core";
 
 export class JcodeDeltaStream {
@@ -43,7 +43,9 @@ export class JcodeDeltaStream {
     // continue. Every observed replacement carried an empty text, which journals nothing and leaves
     // the retry's first delta to open the part; a replacement that carried text and was dropped
     // would leave the part short of its beginning, and the saved reply would not continue it.
-    client.on("text_replace", (event: AnyApiEvent) => {
+    // `UnknownApiEvent` is the SDK's own type for an event it does not know: its fields are
+    // `unknown`, so the replacement text is read through a type test rather than asserted.
+    client.on("text_replace", (event: UnknownApiEvent) => {
       if (!mine(event)) return;
       delete this.keys.text;
       const replacement = event.text;
