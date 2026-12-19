@@ -15,7 +15,14 @@
  * A cell whose own setup or precondition fails throws RigDefect and is never counted as the future behaviour. E3 is a green control: the fresh-proof half of the rule
  * (a new attested admission after the break needs a new verified spawn) belongs to the write function's refusals, not to an exchange check.
  */
-import { AUTH_ENDPOINT, channelRoute, DISPLAY_LABEL_COMMANDS, epRequestGrantRows, mintGeneration, mintLifecycleUid, TAGS_CAPABILITY } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { AUTH_ENDPOINT, channelRoute, DISPLAY_LABEL_COMMANDS, EpEnvelopeError, epRequestGrantRows, holdIssuerSession, listingAcceptedToken, mintGeneration, mintLifecycleUid, readAcceptedRow, TAGS_CAPABILITY } from "@cotal-ai/core";
+import { calloutAuthority, managerGateReads } from "../src/callout-authority.js";
+import { chatConnectAuthority } from "../src/chat-session-authority.js";
+import { openConnectReader } from "../src/connect-reader.js";
+import { registryStores } from "../src/lifecycle-registry.js";
+import { ensureRootCredential } from "../src/root-credential.js";
+import { dataAccountAuth } from "../src/store.js";
 import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeAgentExchange, ledgerAuthorizeConnect, grantManagedActor, newActorToken, revokeManagedActor, withManagedGrantTransaction, type ActorRow } from "../src/ledger.js";
 import { NO_AGENT_LINKS } from "../src/agent-link-reader.js";
 import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
@@ -208,6 +215,93 @@ function resumeCells(r: Rig): Cell[] {
   ];
 }
 
+const LISTING_WAIT_MS = 10_000;
+
+/** The shipped `calloutAuthority` built as service.ts builds it, on this rig's own broker connection, ledger dir, registry and a held issuer session. */
+async function shippedAuthority(r: Rig) {
+  try {
+    const { nc, servers, auth } = r.wire, dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
+    const recordsJsm = await jetstreamManager(nc), reader = await openConnectReader(nc, r.space);
+    const issuer = holdIssuerSession({ servers, space: r.space, auth: dataAccountAuth(r.space, dataAccount), tls: false, name: `cotal:rig-listing:${r.space}` });
+    const hooks = calloutAuthority({
+      space: r.space, issuer, dir: r.dir, dataAccount, registry: r.reg, reader: () => reader, recordsJsm, refuse: () => {},
+      chat: chatConnectAuthority({ space: r.space, dir: r.dir, registry: r.reg, now: Date.now }),
+      gate: managerGateReads({ space: r.space, authKv: registryStores(r.reg).authKv, recordsJsm, localManager: () => undefined }),
+    });
+    return { hooks, close: () => issuer.close() };
+  } catch (e) { throw new RigDefect(`rig defect, not a finding: the shipped callout authority could not be built on the rig: ${e instanceof Error ? e.message : String(e)}`); }
+}
+
+/** The bearer of a door child from the real exchange, its root credential minted by stock's own ensureRootCredential as the auth service's mintConnectCredential does. */
+async function listingBearer(r: Rig, f: Linked): Promise<ValidatedUserToken> {
+  const got = await exchangeFor(f, f.row.actor, f.token, false, args => ensureRootCredential(r.reg, { ...args, managerInstance: `rig:${r.space}` }));
+  if (!got.ok) throw new RigDefect(`rig defect, not a finding: the exchange did not issue the bearer: ${scopeOf(got)}`);
+  precondition((got.token.act.scope ?? []).includes(TAGS_CAPABILITY) && got.token.act.credentialId !== undefined, "the bearer does not carry tags and a credential id, so it would not reach the release fence");
+  return got.token;
+}
+
+/** Runs `run` with a process unhandledRejection listener of its own, then waits until the listener fires or LISTING_WAIT_MS pass, and removes it. */
+async function watchRejections<T>(run: () => Promise<T>): Promise<{ out: T; caught: string[]; waitedMs: number }> {
+  const caught: string[] = [];
+  let fired = (): void => {};
+  const first = new Promise<void>(resolve => { fired = resolve; });
+  const listener = (reason: unknown): void => { caught.push(reason instanceof Error ? reason.message : String(reason)); fired(); };
+  process.on("unhandledRejection", listener);
+  try {
+    const out = await run();
+    const from = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([first, new Promise<void>(resolve => { timer = setTimeout(resolve, LISTING_WAIT_MS); })]);
+    clearTimeout(timer);
+    return { out, caught: [...caught], waitedMs: Date.now() - from };
+  } finally { process.off("unhandledRejection", listener); }
+}
+
+/** The listing cell: the shipped `issueListing`, reached through `calloutPermissions` as a callout reaches it. `beforeCommit` runs inside the mint, after the bearer's connect gate and the resolver read and before the listing commits. */
+function listingCells(r: Rig): Cell[] {
+  const listFor = (hooks: Awaited<ReturnType<typeof shippedAuthority>>["hooks"], f: Linked, bearer: ValidatedUserToken, connId: string, beforeCommit: () => void) => {
+    const issueListing: ListingIssuer = args => hooks.issueListing({ ...args, mint: listing => { beforeCommit(); return args.mint(listing); } });
+    return attempt(() => calloutPermissions(ledgerAclResolver(f.dir, hooks.links), undefined, undefined, undefined, undefined, issueListing)(bearer, connId, "rigreader"));
+  };
+  const rowOf = (bearer: ValidatedUserToken, connId: string) => attempt(() => readAcceptedRow(r.wire.nc, r.space, listingAcceptedToken(connId, bearer.exp)));
+  return [
+    { id: "E6-listing-release", label: "through the shipped calloutAuthority issueListing on the rig's broker, ledger and registry: a bearer that passed the connect gate on the intact edge, whose edge breaks just before its listing commits, is refused with the connect gate's own refusal, no listing row is released for its connection, and no unhandled rejection reaches the process; a child with an intact edge on the same authority is released first", run: async () => {
+      const { hooks, close } = await shippedAuthority(r);
+      try {
+        const intact = await doorChild(r), target = await doorChild(r), intactBearer = await listingBearer(r, intact), targetBearer = await listingBearer(r, target);
+        for (const bearer of [intactBearer, targetBearer]) {
+          const gate = await attempt(() => hooks.authorizeConnect(bearer));
+          precondition(gate.ok, `the bearer was not admitted by the shipped connect gate on the intact edge: ${gate.ok ? "" : gate.error.message}`);
+        }
+        const controlId = `rigc${mintLifecycleUid()}`, brokenId = `rigb${mintLifecycleUid()}`;
+        const control = await listFor(hooks, intact, intactBearer, controlId, () => {});
+        precondition(control.ok, `the control listing of the intact-edge child was refused: ${control.ok ? "" : control.error.message}`);
+        const controlRow = await rowOf(intactBearer, controlId);
+        precondition(controlRow.ok, `the control listing left no accepted row: ${controlRow.ok ? "" : controlRow.error.message}`);
+        console.log(`      OBSERVED E6-listing-release: the control listing of the intact-edge child was released and its accepted row names generation ${controlRow.ok ? controlRow.value.generation : ""}`);
+        let broke = false;
+        const watched = await watchRejections(() => listFor(hooks, target, targetBearer, brokenId, () => { target.breakLink(); broke = true; }));
+        precondition(broke, "the edge was not broken inside the listing issuance, so the cell did not reach the fence");
+        precondition(!await target.chainHolds(), "the fixture did not break the recorded edge");
+        console.log("      PASS E6-listing-release.precondition: the parent edge of the target child no longer holds after the break");
+        const gate = await attempt(() => ledgerAuthorizeConnect(target.dir, NO_AGENT_LINKS)(targetBearer));
+        const sentence = gate.ok ? undefined : gate.error.message;
+        precondition(sentence !== undefined, "the connect gate admitted the bearer after the edge broke");
+        const row = await rowOf(targetBearer, brokenId);
+        console.log(`      OBSERVED E6-listing-release: the row read for the broken connection ${row.ok ? "returned a row" : `refused with code ${row.error instanceof EpEnvelopeError ? row.error.code : "none (not an envelope error)"}: ${row.error.message}`}`);
+        console.log(`      OBSERVED E6-listing-release: the unhandledRejection listener waited ${watched.waitedMs} ms (at most ${LISTING_WAIT_MS} ms) and caught ${watched.caught.length}${watched.caught.map(line => `: ${JSON.stringify(line)}`).join("")}`);
+        await inner("E6-listing-release", 3, [
+          ["the listing is refused with the connect gate's own refusal for that bearer", () => must(!watched.out.ok && watched.out.error.message === sentence,
+            watched.out.ok ? "the listing was released after the edge broke" : `refused with ${JSON.stringify(watched.out.error.message)}, the connect gate says ${JSON.stringify(sentence)}`)],
+          ["no listing row was released for that connection", () => must(!row.ok && row.error instanceof EpEnvelopeError && row.error.code === "permission-denied" && /no accepted row for this token/.test(row.error.message) && /\b404\b/.test(row.error.message),
+            row.ok ? `an accepted row names generation ${row.value.generation}` : `the row read failed another way: ${row.error instanceof EpEnvelopeError ? `${row.error.code}: ` : ""}${row.error.message}`)],
+          ["no unhandled rejection reached the listener", () => must(watched.caught.length === 0, `${watched.caught.length} reached it: ${watched.caught.join("; ")}`)],
+        ]);
+      } finally { await close(); }
+    } },
+  ];
+}
+
 /** The broken-edge agent spawns: stock's own enrollment of its child, a name-only parent's child being the control that proves the rig can enroll at all. */
 function spawnCells(r: Rig): Cell[] {
   return [
@@ -216,6 +310,7 @@ function spawnCells(r: Rig): Cell[] {
       try { await r.enroll(control.request); }
       catch (e) { throw new RigDefect(`rig defect, not a finding: stock's enrollManagedAgent did not enroll a name-only parent's child on this rig: ${e instanceof Error ? e.message : String(e)}`); }
       precondition(findManagedActor(r.dir, r.owner, control.actor)?.originalDelegation === undefined && findManagedActor(r.dir, r.owner, control.actor) !== undefined, "the control child is not an unattested row");
+      console.log("      PASS E2-spawn.control: stock's enrollManagedAgent enrolled a name-only parent's child on this rig, as an unattested row with no originalDelegation");
       const f = await doorChild(r);
       f.breakLink();
       precondition(!await f.chainHolds(), "the fixture did not break the recorded edge");
@@ -239,6 +334,7 @@ export function managedAttestedExchangeCells(r: Rig): Cell[] {
   return [
     ...doorExchangeCells(r),
     ...resumeCells(r),
+    ...listingCells(r),
     ...spawnCells(r),
     { id: "E0", label: "baseline of TODAY's stock, green: with its original parent occurrence intact, the attested child's own exchange check admits it, with plugin channels off and on, and the intact chain verifies; the check that drops its tags after the occurrence breaks (E1) is only meaningful because this one passes first", green: true, run: async () => {
       const t = tree(r);

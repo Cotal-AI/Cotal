@@ -7,4 +7,8 @@
  */
 import { cotal } from "./plugin.js";
 import { setupCotal } from "./plugin2.js";
-export default { id: "cotal", server: cotal, setup: setupCotal };
+import sharedPlugin from "./shared-plugin.js";
+import { serveSharedSeat } from "./shared-seat.js";
+
+// The two managed entry points import this same bundle. Keep the personal copy self-contained.
+export default { id: "cotal", server: cotal, setup: setupCotal, sharedPlugin, serveSharedSeat };

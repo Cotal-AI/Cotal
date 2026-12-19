@@ -153,6 +153,9 @@ export interface LaunchOpts {
    *  recovery keeps `continueSession`, because a seat that never took a turn has no stored session
    *  yet. Manager-internal only, never a CLI/manifest/model-provided field. */
   reopenSession?: string;
+  /** Manager-only evidence for this one launch after a committed preservation cut.
+   * Never accepted from a request or retained for subsequent restarts. */
+  preservedExit?: true;
   /** Publish this session's AG-UI event plane to the agent's own event channel (see
    *  {@link Connector.eventChannel}), so an external observer or UI can read what the agent actually
    *  did as structured events rather than as prose (sets `COTAL_EVENTS`). Defaults to ON for a

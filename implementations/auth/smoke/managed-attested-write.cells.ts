@@ -112,9 +112,14 @@ type Target = typeof DEFAULT_TARGET;
 export interface DoorAnswer { status: number; body: Record<string, unknown> }
 type DoorCtx = Parameters<typeof handleVerifyManagedAgentEnrollment>[2];
 
+/** The one place a rig hands a handler a partial context: the members the route under test reads, cast to the handler's full context type. */
+export const partialCtx = <Ctx>(members: object): Ctx => members as unknown as Ctx;
+
 export interface Started { actor: string; tokenHash: string; actorToken: string; subject: string; request: RemoteManagedAgentEnrollmentRequest; }
 export interface Rig {
   space: string; dir: string; owner: string; reg: LifecycleRegistry; handoffs: KV;
+  /** The rig's own broker connection, address and space auth, for a cell that builds a shipped authority on them. */
+  wire: { nc: NatsConnection; servers: string; auth: SpaceAuth };
   name(): string;
   take: AttestedWriteDeps["takeObservedSpawnRequest"];
   parent(over?: Partial<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
@@ -350,7 +355,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
   const serveDoor = (): Promise<string> => doorUrl ??= new Promise((resolve, reject) => {
     grantActor(dir, { owner, actor: MANAGER_ACTOR, scope: [...PARENT_SCOPE, "supervise"], allowSubscribe: PARENT_ACL, allowPublish: PARENT_ACL });
     const server = createServer((req, res) => {
-      const ctx = { cap: CAP, dir, ...authority(), verifyManagedAgentRuntime: unserved, verifyManagedAgentPrepareRetirement: unserved } as unknown as DoorCtx;
+      const ctx = partialCtx<DoorCtx>({ cap: CAP, dir, ...authority(), verifyManagedAgentRuntime: unserved, verifyManagedAgentPrepareRetirement: unserved });
       handleVerifyManagedAgentEnrollment(req, res, ctx).catch((e: unknown) => { res.writeHead(500); res.end(JSON.stringify({ error: `rig defect, not a finding: ${e instanceof Error ? e.message : String(e)}` })); });
     });
     server.unref();
@@ -362,7 +367,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     });
   });
   return {
-    space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest,
+    space, dir, owner, reg, handoffs, name, requestFor, take: deps.takeObservedSpawnRequest, wire: { nc, servers: issuer.servers, auth: issuer.auth },
     enroll: async request => {
       streamsReady ??= (async () => { await setupSpaceStreams({ servers: issuer.servers, space, creds: await mintCreds(issuer.auth, newIdentity(), "provisioner") }); })();
       await streamsReady;

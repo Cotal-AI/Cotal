@@ -32,7 +32,10 @@ assert.equal(process.platform, "linux", "this smoke requires Linux systemd");
 assert.ok(process.getuid!() > 0, "run the smoke as the user whose service is being tested");
 assert.ok(process.argv.includes("--real-systemd"), "explicitly pass --real-systemd on a systemd test machine");
 const expectRootNode = process.argv.includes("--expect-root-node");
-const testOpenCode = process.argv.includes("--opencode-private");
+const sharedOpenCode = process.argv.includes("--opencode-shared");
+const privateOpenCode = process.argv.includes("--opencode-private");
+assert.ok(!(sharedOpenCode && privateOpenCode), "choose one OpenCode host mode");
+const testOpenCode = sharedOpenCode || privateOpenCode;
 if (expectRootNode) assert.equal(statSync(process.execPath).uid, 0, "hosted CI needs a root-owned Node binary");
 const pnpmExecutable = process.env.SMOKE_PNPM_BIN ?? "pnpm";
 
@@ -212,8 +215,18 @@ async function runCell(label: Cell, registry: string) {
         const { askManager } = await import('@cotal-ai/workspace/control');
         const { withIdpSessionDir } = await import('@cotal-ai/auth');
         const cwd = join(root, 'assignment'), workspace = daemonManagerRoot(name, daemonHome);
-        const directories = [cwd];
-        const provider = await startMockProvider(['gpt-6.2-sol']);
+        const directories = sharedOpenCode ? [cwd, join(root, 'second')] : [cwd];
+        // Release each tool call only after checking that worker's live Manager identity.
+        const pending = new Map<string, (uid?: string) => void>();
+        let closing = false;
+        const provider = await startMockProvider(['gpt-6.2-sol'], sharedOpenCode ? async r => {
+          if (closing || r.toolResult || !r.tools.includes('cotal_orientation') || r.tools.some(t => !t.startsWith('cotal_'))) return;
+          const worker = ['alpha', 'bravo'].find(key => r.last.includes(`shared-job-${key}`));
+          if (!worker || pending.has(worker)) return;
+          const uid = await new Promise<string | undefined>(resolve => pending.set(worker, resolve));
+          if (!uid) return;
+          return { name: 'cotal_orientation', args: '{}' };
+        } : undefined);
         const model = 'mock/gpt-6.2-sol';
         const config = join(home, '.config', 'cotal', 'config.json');
         const binary = realpathSync(join(userInfo().homedir, '.opencode/bin/opencode'));
@@ -230,7 +243,7 @@ async function runCell(label: Cell, registry: string) {
           mkdirSync(installerBin, { recursive: true, mode: 0o700 });
           symlinkSync(binary, join(installerBin, 'opencode'));
           mkdirSync(dirname(config), { recursive: true, mode: 0o700 });
-          const settings = {headless:true, model, directories, mode:'private'};
+          const settings = {headless:true, model, directories, ...(sharedOpenCode ? {admission:'open'} : {mode:'private'})};
           writeFileSync(config, JSON.stringify({connectors:{opencode:{managerHost:{workspace,space:name,settings}}}}), {flag:'wx',mode:0o600});
           const providerConfig = JSON.stringify({autoupdate:false,model,small_model:model,enabled_providers:['mock'],
             provider:{mock:{npm:'@ai-sdk/openai-compatible',name:'Mock',options:{baseURL:provider.url,apiKey:'fixture-only'},
@@ -240,7 +253,7 @@ async function runCell(label: Cell, registry: string) {
             writeFileSync(join(dir,'opencode.json'), providerConfig, {flag:'wx'});
           }
           const file = join(cwd,'result.mjs');
-          writeFileSync(file, 'export const total = 0;\n', {flag:'wx'});
+          if (privateOpenCode) writeFileSync(file, 'export const total = 0;\n', {flag:'wx'});
           const hosted = await start();
           const instanceId = hosted.instanceId;
           assert.ok(instanceId && hosted.pid);
@@ -248,6 +261,56 @@ async function runCell(label: Cell, registry: string) {
           console.log('PASS installed service and pinned Manager unit active');
           const target = await withIdpSessionDir(daemonHome, () => resolveControlTarget({space:name},'control-caller-privileged',instanceId,{onRefusal:'throw',readOnly:true}));
           const call = (op:string, args?:Record<string,unknown>) => askManager({versionSkew:s=>s,roster:async()=>[]},name,target.server,op,args,target.auth,'owner',60_000,{instanceId});
+          if (sharedOpenCode) {
+            const workers = ['alpha', 'bravo'];
+            const server = nativePids();
+            assert.equal(server.length, 1, 'one shared server at boot');
+            const inventory = async () => {
+              const reply = await call('ps');
+              assert.ok(reply.ok, `worker inventory refused: ${reply.code ?? 'unknown'}`);
+              assert.ok(Array.isArray(reply.data), 'worker inventory unavailable');
+              return reply.data as {name:string; lifecycleUid:string; cwd:string}[];
+            };
+            for (const [i, worker] of workers.entries()) {
+              const reply = await call('start', {name:worker, agent:'opencode', cwd:directories[i], model, events:false,
+                persona:{prompt:'Disposable arithmetic task.',subscribe:[],allowSubscribe:[],allowPublish:[],capabilities:[]},
+                prompt:`shared-job-${worker}`});
+              assert.ok(reply.ok, `shared launch refused: ${worker}`);
+            }
+            for (let i=0; i<240 && pending.size < 2; i++) await delay(125);
+            assert.equal(pending.size, 2, 'two native requests');
+            const seats = await inventory();
+            assert.equal(seats.length, 2);
+            assert.equal(new Set(seats.map(s => s.lifecycleUid)).size, 2);
+            assert.deepEqual(nativePids(), server);
+            console.log('PASS two workers on one original OpenCode 2.4.3 server');
+            for (const [i, worker] of workers.entries()) {
+              const seat = seats.find(s => s.name === worker);
+              assert.ok(seat?.lifecycleUid && seat.cwd === directories[i], 'worker directory or lifecycle mismatch');
+              pending.get(worker)!(seat.lifecycleUid);
+              const output = `lifecycle UID: ${seat.lifecycleUid}`;
+              const results = () => provider.requests().filter(r => r.toolResult && r.last.includes(`shared-job-${worker}`));
+              for (let j=0; j<240 && !results().length; j++) await delay(125);
+              assert.equal(results().length, 1, `tool result count: ${worker}`);
+              assert.ok(results()[0]!.text.includes(output), `wrong worker identity: ${worker}`);
+              assert.deepEqual(nativePids(), server);
+              const stopped = await call('stop', {name:worker, graceful:true});
+              assert.ok(stopped.ok && (stopped.data as {stopped?:boolean})?.stopped, 'shared stop unconfirmed');
+              const remaining = await inventory();
+              assert.deepEqual(remaining.map(s => s.name), workers.slice(i+1));
+              if (i===0) assert.equal(remaining[0]?.lifecycleUid, seats.find(s => s.name === 'bravo')?.lifecycleUid);
+              assert.deepEqual(nativePids(), server);
+            }
+            for (const worker of workers) {
+              const calls = provider.requests().filter(r => r.last.includes(`shared-job-${worker}`));
+              assert.equal(calls.filter(r => !r.toolResult).length, 1);
+              assert.equal(calls.filter(r => r.toolResult).length, 1);
+              assert.ok(calls.every(r => !r.text.includes(`shared-job-${worker === 'alpha' ? 'bravo' : 'alpha'}`)));
+              assert.ok(!calls[0]!.tools.some(t => ['read','write','edit','patch','bash','shell'].includes(t)));
+            }
+            console.log('PASS two isolated results, second after first worker stopped');
+            return;
+          }
           const patchText = '*** Begin Patch\n*** Update File: result.mjs\n@@\n-export const total = 0;\n+export const total = 221;\n*** End Patch';
           const launched = await call('start',{name:'alpha',agent:'opencode',cwd,model,events:false,
             persona:{prompt:'Disposable module task.',subscribe:[],allowSubscribe:[],allowPublish:[],capabilities:[]},
@@ -268,8 +331,15 @@ async function runCell(label: Cell, registry: string) {
           assert.ok(existsSync(`/proc/${hosted.pid}`), 'Manager exited before the worker stop check');
           console.log('PASS native worker stopped');
         } finally {
+          closing = true;
+          for (const release of pending.values()) release();
           try {
             await managerViaDaemon({paths},{op:'managers-stop'});
+            if (sharedOpenCode) {
+              for (let i=0; i<240 && native() > 0; i++) await delay(125);
+              assert.equal(native(), 0, 'shared host remained after Manager shutdown');
+              console.log('PASS no shared host after Manager shutdown');
+            }
           } finally { await provider.close(); }
         }
         return;

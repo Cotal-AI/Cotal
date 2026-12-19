@@ -65,7 +65,7 @@ function startHost(name: string, armed: boolean): { log: string; uid: string } {
   Object.assign(env, {
     COTAL_SPACE: space, COTAL_NAME: name, COTAL_ID: name, COTAL_SERVERS: servers, COTAL_LIFECYCLE_UID: uid,
     COTAL_CODEX_BIN: BIN, COTAL_CODEX_HOME: home, COTAL_CODEX_TUI: "0", COTAL_MODEL: "fake-model",
-    FAKE_CODEX_LOG: log, FAKE_CODEX_ROLLOUT: "1",
+    FAKE_CODEX_LOG: log, FAKE_CODEX_ROLLOUT: "1", FAKE_CODEX_BUILD: "0.172.0", FAKE_CODEX_RESTART_BUILD: "0.173.0",
     ...(armed ? { COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: home } : {}),
   });
   const child = spawn(join(repo, "node_modules/.bin/tsx"), [join(repo, "extensions/connector-codex/src/host-main.ts")], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -105,6 +105,10 @@ try {
   check("both seats came online and serve the agent endpoint", up, up ? undefined : out.join("").slice(-3000));
   check("the armed seat's presence says it serves steer", row("steerpeer")?.agentEndpoint?.steer === true, row("steerpeer")?.agentEndpoint);
   check("the seat with no event plane says it does not", row("plainpeer")?.agentEndpoint?.steer === false, row("plainpeer")?.agentEndpoint);
+  const armedCard = row("steerpeer")?.agentEndpoint;
+  const plainCard = row("plainpeer")?.agentEndpoint;
+  check("the armed 0.172.0 seat advertises user input on the next request", armedCard?.steerAs === "user" && armedCard.steerReach === "next-request", armedCard);
+  check("the unarmed seat omits both steer words", !!plainCard && plainCard.steerAs === undefined && plainCard.steerReach === undefined, plainCard);
   const principal = (name: string, uid: string): EpPrincipal => {
     const p = row(name)!;
     return { owner: p.card.owner!, actor: p.card.actor!, uid, runtimeId: p.runtime!.id };
@@ -136,6 +140,14 @@ try {
     ended && verdict(late) === "failed-precondition/not-executed" && steersSent(armed.log).length === 1, [verdict(late), steersSent(armed.log).length]);
   const off = await steer(principal("plainpeer", plain.uid), { text: "hello", run: run ?? { threadId: "t", runId: "r" }, key: "steer-key-host-000003" });
   check("the seat with no event plane answers unimplemented, not-executed", verdict(off) === "unimplemented/not-executed", verdict(off));
+
+  await operator.unicast(row("steerpeer")!.card.id, "DIE once");
+  const resumed = await until(() => {
+    const p = row("steerpeer");
+    return entries(armed.log).some(e => e.method === "thread/resume") && p?.status === "idle" && p.agentEndpoint?.steer === true
+      && p.agentEndpoint.steerAs === undefined && p.agentEndpoint.steerReach === undefined;
+  }, 30_000);
+  check("a 0.173.0 restart on the 0.172.0 thread withdraws both words", resumed, row("steerpeer")?.agentEndpoint);
 } finally {
   for (const h of hosts) await killAndAwaitExit(h).catch(() => {});
   await operator.stop().catch(() => {});
