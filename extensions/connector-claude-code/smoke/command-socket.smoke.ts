@@ -19,7 +19,9 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { cotalToolSpecs, MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
+import { claudeCommands } from "../src/commands.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { MAX_REQUEST_BYTES, type ModAnswer } from "../src/command-frames.js";
 
@@ -195,6 +197,20 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
 }
 
 async function refusals(feed: CommandFeed, path: string): Promise<void> {
+  // Stage just the mesh liveness facts. The command reader and its refusal are real.
+  const config: AgentConfig = {
+    space: "command-status", name: "seat", connector: "claude", kind: "agent", servers: "nats://127.0.0.1:1",
+    tls: false, subscribe: [], allowSubscribe: [], allowPublish: [],
+  };
+  let current: CommandFeed | undefined;
+  const commands = claudeCommands({ feed: () => current, interrupting: () => undefined, warn: (msg) => warnings.push(msg) });
+  const agent = new MeshAgent(config, {}, { commands });
+  Object.assign(agent, { _connected: true, _transportConnected: true });
+  const tool = cotalToolSpecs(config).find((s) => s.name === "cotal_connection_status")!;
+  const status = async () => JSON.parse((await tool.run(agent, config, {})).text);
+  check("no command feed is not version skew", !("commandIssue" in await status()));
+  current = feed;
+  check("a disconnected reader is not version skew", !("commandIssue" in await status()));
   const old = startReader("2.1.329");
   check("an old Claude is refused with its cause", await until(() => feed.unsupported() === "Claude Code 2.1.329 is older than 2.1.330"), feed.unsupported());
   check("the refused reader reports the refusal", await until(() => /refused this reader: Claude Code 2\.1\.329 is older/.test(old.stderr())), old.stderr());
@@ -202,6 +218,7 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   const told = old.stderr().match(/refused this reader/g)?.length;
   check("a refused reader does not say hello again", told === 1, old.stderr());
   old.child.kill("SIGTERM");
+  check("an old Claude is not version skew", !("commandIssue" in await status()));
 
   const unsubscribe = feed.streamCompactions("connected-session", () => {}, () => {});
   const skew = await rawHello(path, { op: "hello", mod: "0.0.1", claude: "2.1.400" });
@@ -211,10 +228,15 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   check("the server ends a refused reader's connection", closed);
   check("a reader of another version receives no scoped stream request", closed && skew.received() === `${skew.reply}\n`, skew.received());
   unsubscribe();
+  const skewed = await status();
+  check("a ready mesh reports the command mismatch and local remedy without quoting the reader",
+    skewed.state === "ready" && !("connectionIssue" in skewed) && skewed.commandIssue?.code === "claude-mod-version-mismatch" &&
+    skewed.commandIssue.message.includes("/reload-plugins") && !JSON.stringify(skewed).includes("0.0.1"), skewed);
   check("the skew cause stays until a later hello is accepted", feed.unsupported() === cause, feed.unsupported());
 
   const first = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.400" });
   check("a later hello is accepted", first.reply === '{"op":"ready"}' && feed.unsupported() === undefined, first.reply);
+  check("a matching reader clears the advice on the same agent", !("commandIssue" in await status()));
   const pending = settle(feed.request({ op: "list" }));
   const second = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.400" });
   check("a new hello replaces the earlier reader and rejects its requests", second.reply === '{"op":"ready"}' && (await within(first.closed)) && (await until(() => pending.state() === "rejected")) && /replaced/.test(pending.error()?.message ?? ""), pending.error()?.message);

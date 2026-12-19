@@ -1028,8 +1028,10 @@ While no mod serves the session, `commands` and `usage` answer `supported: false
   there yet.
 - Mods are off: `--bare`, `--safe-mode`, `disableAllHooks`, or an organization's
   `allowManagedModsOnly` or `allowManagedHooksOnly`.
-- The plugin's mod comes from another connector version than its MCP server. Reload the plugin or
-  restart the session.
+- The plugin's mod and its MCP server run different connector versions. When the server refuses
+  the mod for this reason, `cotal_connection_status` reports `commandIssue` with the code
+  `claude-mod-version-mismatch`. The mesh can still be `ready`. Run `/reload-plugins` in Claude
+  Code. The notice clears when a matching mod connects.
 - A host serving several sessions in one process ([below](#host-sessions-in-one-process)) names no
   Claude Code process for a session.
 

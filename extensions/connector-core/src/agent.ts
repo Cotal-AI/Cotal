@@ -667,6 +667,11 @@ export class MeshAgent extends EventEmitter {
     return this.agentEndpoint?.commands.queued ?? 0;
   }
 
+  /** Local command availability is independent of mesh liveness. */
+  get commandIssue() {
+    return this.options.commands?.commandIssue?.();
+  }
+
   /** Where this connector's dispatcher holds a turn's images, for a harness that takes no image
    *  bytes with a prompt. `cotal_turn_images` reads it for the connection it belongs to; a
    *  connector that hands its harness the images themselves keeps none. */

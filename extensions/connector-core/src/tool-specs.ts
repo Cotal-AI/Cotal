@@ -450,7 +450,8 @@ export function cotalToolSpecs(
         "problem. Also reports how many automatic (connector-managed) deliveries are still queued, " +
         "the local receive time of the oldest of those, and how long that queue has gone without " +
         "committing anything, so a seat that cannot be steered can say so. Also reports " +
-        "`connectorVersion`, the version of the connector this session runs. Read-only and local: it " +
+        "`connectorVersion`, the version of the connector this session runs. In Claude Code, `commandIssue` " +
+        "explains a confirmed plugin version mismatch even when the mesh is ready. Read-only and local: it " +
         "reads this session's MeshAgent directly and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
@@ -498,6 +499,12 @@ export function cotalToolSpecs(
             {
               state,
               connectorVersion: connectorVersion(),
+              ...(state !== "stopped" && agent.commandIssue === "claude-mod-version-mismatch" ? {
+                commandIssue: {
+                  code: "claude-mod-version-mismatch",
+                  message: "Native turns and commands are unavailable because the Cotal plugin and MCP server run different versions. Run /reload-plugins in Claude Code.",
+                },
+              } : {}),
               // The facts the state is derived from, so a caller that reads the combination
               // differently is not stuck with our reading of it.
               connected: agent.connected,

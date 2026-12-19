@@ -101,6 +101,7 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       return o.publishes?.() === true;
     },
     unsupported,
+    commandIssue: () => o.feed()?.versionMismatch ? "claude-mod-version-mismatch" : undefined,
     awaiting: () => o.feed()?.awaiting() ?? false,
     watch(changed) {
       const stop = o.feed()?.watch(changed);
