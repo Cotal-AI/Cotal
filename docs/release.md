@@ -61,7 +61,10 @@ the publish action runs.
 The command prints one UTC line for each step: `command`, `ready`, `merged`, `run`, `published`,
 `visible`, and `run rc`. The budget is ten minutes from `command` to `visible`. `visible` is the
 moment that `npm view cotal-ai@<version> version` answers. The upload ends about two minutes after
-the merge, and npm has then taken four to seven minutes to serve the new `cotal-ai` version. A
+the merge, and npm has then taken four to eleven minutes to serve the new `cotal-ai` version, while
+every scoped `@cotal-ai/*` package answers within a minute. A 404 on `cotal-ai` inside that window
+is npm, not a failed publish: `verify-install` polls for 25 minutes, so read its verdict rather than
+running the publish again. A
 command that you run after the pack is ready fits the budget. A command that you run right after a
 merge also waits for that merge's pack.
 
