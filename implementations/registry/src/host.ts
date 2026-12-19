@@ -1,5 +1,5 @@
 import {
-  EpEnvelopeError, REGISTRY_ENDPOINT, registry, serveEndpoint,
+  EpEnvelopeError, REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND, registry, serveEndpoint,
   type RegistryService, type RegistryServiceHandle, type RegistryServiceInputs,
 } from "@cotal-ai/core";
 import type { RegistryReads } from "./answer.js";
@@ -46,11 +46,15 @@ export async function startRegistryService(inputs: RegistryServiceInputs): Promi
     state: (endpoint, instance) => guarded((r) => r.state(endpoint, instance)),
     artifact: (digest) => guarded((r) => r.artifact(digest)),
   };
+  const checkListing = inputs.checkListingDiscovery;
   const commands = registryCommandDefs({ space, mode: "authed", reads, log }).map((def) => ({
     ...def,
     handler: async (ctx: Parameters<typeof def.handler>[0]) => {
+      const checkDiscovery = def.command === REGISTRY_ENDPOINTS_COMMAND ? checkListing : undefined;
+      if (checkDiscovery) await checkDiscovery();
       const bound = available();
       const result = await def.handler(ctx);
+      if (checkDiscovery) await checkDiscovery();
       if (available() !== bound) throw new EpEnvelopeError("unavailable", "the registry reader rebound during this request");
       return result;
     },

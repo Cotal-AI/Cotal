@@ -1,5 +1,12 @@
 # Upgrading a running deployment
 
+## Registry discovery decision readers
+
+Upgrade the auth and registry hosts before enabling any owner control that records discovery
+decisions. This release adds read-side support; it does not add an owner control or turn on
+`see`. The shipped deployment has no receipt source wired in this release. Upgrading does not
+record an On or a Stop.
+
 ## Terminal sessions verified against the manager's signing key
 
 On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager

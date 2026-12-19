@@ -93,6 +93,12 @@ On a user-auth mesh manager commands ride a separate manager-call credential, so
 it can call. A session whose bearer comes from its host has no manager-call credential, and the tool
 says so. See [SPEC §13.20](../SPEC.md#1320-registry).
 
+In a space without policy, a confirmed discovery Stop closes the listing. The broker has no
+`endpoints` responder, and direct `describe` and calls to other endpoints still work under their
+existing grants. A registry that is already answering listings returns `unavailable` if its
+authority cannot read the discovery decision. This applies to hosts with a discovery decision
+source. See [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
+
 ### Who can see an endpoint
 
 In a space with access rules, a second control sits beside `call`. `see` decides whether an

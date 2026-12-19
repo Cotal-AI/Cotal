@@ -179,6 +179,11 @@ name ([SPEC §13.15](../SPEC.md#1315-issued-authority)). In user mode, `CotalEnd
 chooses a fresh inbox name so the new connection can list its current grants even when it uses the
 same bearer. The owner, actor and lifecycle stay the same.
 
+The discovery decision reader uses receipts for the current creation of the space. The latest
+revision decides, including a legacy Stop at revision zero. An empty, readable receipt history
+means On. An unreadable history or a legacy receipt whose birth cannot be proved makes the
+decision unknown. Reading it writes no policy, receipt or grant.
+
 An issued credential asks on its own generation instead: an agent a
 manager spawns on a static mesh, and an interactive `manager-caller` view, carry the `endpoints`
 row from their first issuance. A credential issued before this release has no listing rows, and
