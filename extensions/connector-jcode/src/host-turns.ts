@@ -82,6 +82,10 @@ export interface HostTurnState {
   /** Set by the native controls: told of each client the host starts watching, so they follow its
    *  events from the first one. */
   nativeWatch?: () => void;
+  /** Why the daemon behind the bridge is not this launch's own, or undefined when it is. */
+  ownDaemon?: () => string | undefined;
+  /** Tells presence that what `session-steer` serves may have changed. */
+  sessionSteerChanged?: () => void;
   /** The seat's private Jcode home directory, whose `mcp.json` holds its configured MCP servers. */
   jcodeHome?: string;
   /** Tool count of the seat's proven `cotal` MCP server, for Jcode bridges that predate `mcp_ready`. */

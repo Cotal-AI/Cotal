@@ -1,13 +1,14 @@
 /**
  * The Jcode seat's own commands on its `agent` endpoint (SPEC 13.22): Jcode's native session
- * operations, `/plan`, `/fast`, the stop for a running turn, the owner's own turns, what Jcode
- * reports of its context, the switch of its model and effort, and truthful `unimplemented`
- * refusals for `steer` and `options`.
+ * operations, `/plan`, `/fast`, the stop for a running turn, the owner's own turns, the owner's
+ * session steers, what Jcode reports of its context, the switch of its model and effort, and a
+ * truthful `unimplemented` refusal for `options`.
  *
  * `clear` is not offered. Jcode answers it with a session status of `attached`, which the host's
  * turn tracking reads as a busy session, so the seat would stop taking messages after it.
  * `/compact mode` (`SetCompactionMode`) is internal to Jcode's TUI and not exposed on the Harness
- * API, Jcode's `soft_interrupt` lacks an expected-turn guard for `steer`, and Jcode interactive
+ * API, Jcode's `soft_interrupt` has no expected-turn guard, so it serves `session-steer` and not
+ * `steer`, and Jcode interactive
  * sessions have no tool approval gate or agent mode.
  */
 import { HarnessError, type JcodeClient } from "@1jehuang/jcode-sdk";
@@ -18,7 +19,7 @@ import { jcodeModelChoices, servesJcodeModelChoices } from "./model-choices.js";
 import { switchJcodeModel } from "./model-switch.js";
 import { jcodeNativeControls } from "./native-controls.js";
 import { buildJcodePlanPrompt } from "./plan-prompt.js";
-import { jcodeSteer } from "./steer.js";
+import { jcodeSessionSteer } from "./session-steer.js";
 import { jcodeUsage } from "./usage.js";
 
 type Session = Pick<JcodeClient, "cancel" | "compact" | "rewind" | "renameSession" | "request"> & {
@@ -109,6 +110,8 @@ export type JcodeCommandHost = Pick<
   | "model"
   | "contextWindow"
   | "nativeWatch"
+  | "ownDaemon"
+  | "sessionSteerChanged"
   | "jcodeRelease"
   | "historyPoints"
   | "jcodeHome"
@@ -129,13 +132,15 @@ export function jcodeCommands(
   const native = jcodeNativeControls(host as never, cwd, idle);
   const modelChoices = jcodeModelChoices(host);
   const commands = buildCommandMap(host, startTurn);
+  const sessionSteer = jcodeSessionSteer(host, () => host.ownDaemon?.() ?? "the connector cannot yet say which daemon it launched");
+  host.sessionSteerChanged = sessionSteer.changed;
   const hasRuntimeCommands = (): boolean => typeof host.client?.supports === "function" && host.client.supports("runtime_commands");
 
   return {
     targets: new Set<CommandTarget>(["command"]),
     images: true,
     native,
-    steer: jcodeSteer(),
+    sessionSteer: sessionSteer.dispatcher,
     options: { unsupported: () => JCODE_OPTIONS_UNSUPPORTED },
     turn: (turn) => startTurn(turn),
     usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),

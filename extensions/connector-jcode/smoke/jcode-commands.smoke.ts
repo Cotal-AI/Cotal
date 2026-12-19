@@ -20,10 +20,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError, JcodeClient } from "@1jehuang/jcode-sdk";
 import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
-import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
-import { JCODE_STEER_UNSUPPORTED } from "../src/steer.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
 let passed = 0;
@@ -295,7 +293,7 @@ console.log("Jcode set-model");
   host.reconnecting = false;
 }
 
-console.log("Jcode options, agent mode and owner steer refusals");
+console.log("Jcode options, agent mode and owner steer");
 {
   check("presence flags advertise neither options nor setOption", same(optionFlags(commands.options), { options: false, setOption: false }));
   const optLane = new OptionLane({ runtime: { id: "rt-jcode-opts", startedAt: 1 } });
@@ -307,17 +305,9 @@ console.log("Jcode options, agent mode and owner steer refusals");
     !writeOpt.ok && writeOpt.code === "unimplemented" && writeOpt.outcome === "not-executed" && writeOpt.message.includes(JCODE_OPTIONS_UNSUPPORTED),
     { readOpt, writeOpt });
 
-  const steerLane = new SteerLane();
-  const attachment = steerLane.attach(commands.steer);
-  const steerAns = await attachment.steer(
-    { text: "also check tests", run: { threadId: "session_1", runId: "run_1" }, key: "steer-key-no-guard01", envelopeId: "env-steer-1" },
-    { deadlineMs: 25_000, receivedAt: performance.now() },
-  );
-  check("steer is not advertised in presence and answers unimplemented naming the missing expected-turn guard",
-    !attachment.served() && attachment.reach() === undefined && attachment.as() === undefined &&
-      !steerAns.ok && steerAns.code === "unimplemented" && steerAns.outcome === "not-executed" &&
-      steerAns.message.includes(JCODE_STEER_UNSUPPORTED) && calls.length === 0,
-    { served: attachment.served(), steerAns });
+  check("steer is not offered: a Jcode seat serves session-steer instead", commands.steer === undefined && commands.sessionSteer !== undefined);
+  check("control: session-steer is not served while the release is unknown, and names why",
+    commands.sessionSteer?.unsupported()?.includes("1.0.0 to 1.11.8") === true && calls.length === 0, commands.sessionSteer?.unsupported());
 }
 
 console.log("Jcode set-model and fast over the Harness API");

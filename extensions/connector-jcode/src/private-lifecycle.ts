@@ -204,6 +204,33 @@ function recordedTreePids(jcodeHome: string): number[] {
   return [...pids];
 }
 
+/** Why the daemon behind this seat's bridge is not one this launch started, or undefined when it is.
+ * The bridge must still be the child this launch spawned, and every live server the private home's
+ * `servers.json` records must carry this launch's identity, which only the processes this launch
+ * started inherit. A daemon that was already running when the bridge started, as the bridge allows
+ * when its own spawn fails, carries none and is refused. */
+export function foreignDaemon(jcodeHome: string, bridge: ProcessIdentity, identityValue: string, probe: ProcessIdentityProbe = processIdentityProbe): string | undefined {
+  if (!processMatches(bridge) || !alive(bridge.pid)) return "the Jcode bridge this launch started is gone";
+  let registry: Record<string, { pid?: unknown }> | null;
+  try {
+    registry = JSON.parse(readFileSync(join(jcodeHome, "servers.json"), "utf8")) as typeof registry;
+  } catch {
+    return "the private Jcode home records no running daemon";
+  }
+  const pids = Object.values(registry ?? {}).map((entry) => Number(entry?.pid)).filter((pid) => isPid(pid) && alive(pid));
+  if (!pids.length) return "the private Jcode home records no running daemon";
+  for (const pid of pids) {
+    let proof: boolean | undefined;
+    try {
+      proof = launchIdentityProof(pid, identityValue, probe);
+    } catch {
+      proof = undefined;
+    }
+    if (proof !== true) return `the Jcode daemon ${pid} was not started by this launch`;
+  }
+  return undefined;
+}
+
 /** Whether `pid` runs, from one read of its process table entry. A zombie has exited. An entry that
  * cannot be read is asked of the kernel, so a failed read never reads as an exit. */
 const alive = (pid: number): boolean => {

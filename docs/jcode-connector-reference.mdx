@@ -317,6 +317,23 @@ one its user stopped, and the host closes that turn on its usual path.
 expected-turn guard, so a steer racing a turn's end can start a new turn in Jcode or enter the next
 one. Presence keeps `steer` false and `steer` calls answer `unimplemented`.
 
+It serves `session-steer` instead, on Jcode 1.0.0 to 1.11.8 as `jcode --version` reads the binary
+the seat launched, once the session is attached. Each send is one `soft_interrupt` that carries the
+request's id as `client_id`. The answer is `turn-started` when `soft_interrupt_injected` names that id
+in the session at `point: "turn_start"`, `inserted` when it names it at `B`, `C` or `D`, and
+`handed-over` when only the bridge's reply came within 10 s. The bridge's own `unknown_session` reply
+is a refusal; every other error is unknown. Words still queued when a turn ends wait for the next
+turn and do not start one. From 1.9.0 they can join after a tool call, and earlier at the next
+model request.
+
+The connector serves it only on a daemon it launched. Before each send it checks that the bridge it
+spawned still runs and that every live daemon `servers.json` records in the private `JCODE_HOME`
+carries the launch's own `JCODE_COTAL_LAUNCH_IDENTITY` value. A daemon that was already running,
+which Jcode's bridge accepts when its own spawn fails, carries none, so `session-steer` answers
+`unimplemented` until the next launch and presence shows `sessionSteer` false from its next write. A bridge recovery turns it off until the session is
+attached again. A person's own connected Jcode chat does not serve it: the Harness API does not
+say which daemon version is behind it.
+
 Jcode interactive sessions have no tool approval gate or permission mode: its safety queue serves
 ambient background runs only, and its bridge issues no permission prompts. The connector therefore
 declares neither `prompts` nor `askPermissions`, refuses `askPermissions`, `modes` and

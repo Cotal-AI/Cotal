@@ -55,6 +55,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     }
     hostState.bridgeRecoveryUsed = true;
     hostState.reconnecting = true;
+    hostState.sessionSteerChanged?.();
     hostState.turnActive = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
@@ -159,6 +160,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
       await shutdown(1);
     } finally {
       hostState.reconnecting = false;
+      hostState.sessionSteerChanged?.();
       if (!hostState.stopping && hasDriveWork()) void drive();
     }
   };
