@@ -1113,8 +1113,15 @@ export class MeshAgent extends EventEmitter {
    *  focus. Calls run one at a time (#662). `underway` names recalled items that already went out in
    *  part: an exclusion that lands after that does not hide one, since recall would then move past
    *  the rest of it (#613). */
-  async recallAmbient(underway: ReadonlySet<string> = new Set()): Promise<{ items: InboxItem[]; droppedChannels: string[] }> {
+  async recallAmbient(underway: ReadonlySet<string> = new Set()): Promise<{ items: InboxItem[]; droppedChannels: string[]; gapOnly?: string[] }> {
     return this.inboxState.recallAmbient(underway);
+  }
+
+  /** The channels of a `recallAmbient` result a reader has not been warned about yet this focus
+   *  episode, marking them warned. Only a caller about to render the warning calls this; see
+   *  {@link AgentInbox.takeUnshownDropped}. */
+  takeUnshownDropped(channels: readonly string[]): string[] {
+    return this.inboxState.takeUnshownDropped(channels);
   }
 
   /** The live holders of `role` on a fresh roster read, or undefined when the read failed. */

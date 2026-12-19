@@ -189,6 +189,54 @@ try {
     afterHole.unanswered === false && afterHole.dropped === false && says(afterHole.messages, "m2, the only post"),
     { dropped: afterHole.dropped, unanswered: afterHole.unanswered, since: lastSeq, texts: afterHole.messages.map(textOf) });
 
+  console.log("\nF. a loss strictly INSIDE the returned window");
+
+  // The completeness test used to look only at the HEAD of the window, so the same eviction was
+  // reported or hidden depending on where it fell: a gap before the first returned message was
+  // reported, a gap between the second and the third was not. These cells pin the interior, with
+  // controls that establish the hole really is interior. Measured before the window rule:
+  // `seqs [2,4,5]` with this channel's own position 3 evicted returned `dropped: false`.
+  const third = await mintAgent({ post: [channel] });
+  const C = endpoint({ creds: third.creds, lifecycleUid: third.lifecycleUid, consume: false,
+    registerPresence: false, watchPresence: false, card: { kind: "agent", name: "recall-third" } });
+  await C.start();
+
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 },
+    { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 });
+  await writer.multicast("w, the interior watermark", { channel });
+  await wait(300);
+  const wBase = await reader.recallChannel(channel, 0);
+  const wSince = wBase.seqs[wBase.seqs.length - 1]!;
+
+  // Three posts above it from three senders, so the per-subject cap governs them independently:
+  // the writer's survivor, then the peer's doomed post, then the third sender's survivor above it,
+  // then the peer's replacement, which displaces the doomed one and leaves the hole in the middle.
+  await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 },
+    { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 });
+  await writer.multicast("x1 the first survivor above the watermark", { channel });
+  await wait(250);
+  await other.multicast("x2 doomed and in the middle", { channel });
+  await wait(250);
+  await C.multicast("x3 above the doomed one", { channel });
+  await wait(250);
+  await other.multicast("x4 displacing x2", { channel });
+  await wait(450);
+
+  const inner = await reader.recallChannel(channel, wSince);
+  console.log(`    recall(since=${wSince}) -> dropped=${inner.dropped} seqs=${JSON.stringify(inner.seqs)}`);
+  check("CONTROL the middle post really was evicted, so the loss below is real and not assumed",
+    inner.unanswered === false && !says(inner.messages, "x2 doomed"), { texts: inner.messages.map(textOf) });
+  check("CONTROL a survivor sits BELOW the hole, so the window does not start at it",
+    says(inner.messages, "x1 the first survivor"), { seqs: inner.seqs });
+  check("CONTROL a survivor sits ABOVE the hole, so the window does not end at it",
+    says(inner.messages, "x3 above the doomed one"), { seqs: inner.seqs });
+  check("CONTROL the head is contiguous, so a head-only test has nothing to report",
+    inner.seqs.length > 0 && inner.seqs[0]! === wSince + 1,
+    { firstReturned: inner.seqs[0], since: wSince, expected: wSince + 1 });
+  check("a loss strictly inside the returned window is reported",
+    inner.dropped === true || inner.unanswered === true,
+    { dropped: inner.dropped, unanswered: inner.unanswered, seqs: inner.seqs });
+
   console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
 } finally {

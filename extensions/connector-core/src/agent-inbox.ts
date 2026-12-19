@@ -184,6 +184,27 @@ export class AgentInbox {
    *  the connection stayed up from the copy's arrival to the answer (#662). */
   private transportDrops = 0;
   private focusRecallUnsafeChannels = new Set<string>();
+  /** Channels whose incomplete recall has already been SHOWN TO A READER in this focus episode.
+   *  Cleared wherever `focusRecallUnsafeChannels` is, so a fresh focus says it again. */
+  private droppedShown = new Set<string>();
+
+  /** The channels of `droppedChannels` a reader has not been told about yet this focus episode,
+   *  marking them told. The warning rendered from this list says the same sentence whatever caused
+   *  the gap, so naming a channel twice adds nothing a reader can act on, and a plugin channel now
+   *  reports an unaccounted position on most reads: it shares one stream with every other plugin
+   *  channel in its space, so a sibling's post leaves a position this reader's window cannot
+   *  account for.
+   *
+   *  THE MARK BELONGS AT THE RENDER, NOT AT THE RECALL. `recallAmbient` is also called
+   *  programmatically, and marking there let a caller that displays nothing consume the one
+   *  telling, after which the reader was never warned at all. That is silence, which is the
+   *  failure this warning exists to prevent, so only a caller that is about to show the list
+   *  calls this. `droppedChannels` itself stays complete for every other caller. */
+  takeUnshownDropped(channels: readonly string[]): string[] {
+    const fresh = channels.filter((c) => !this.droppedShown.has(c));
+    for (const c of fresh) this.droppedShown.add(c);
+    return fresh;
+  }
 
   /** The latest successful, non-empty inbox drain in this session. */
   get lastInboxDrainedAt(): number | undefined {
@@ -1324,6 +1345,7 @@ export class AgentInbox {
       this.focusIdless = new Map();
       this.focusIdlessEntries = 0;
       this.focusRecallUnsafeChannels.clear();
+      this.droppedShown.clear();
       this.enteringFocus = this._attention !== "focus";
       try {
         const route = this.port.read.channelRoutingMode();
@@ -1345,6 +1367,7 @@ export class AgentInbox {
         this.focusIdless = new Map();
         this.focusIdlessEntries = 0;
         this.focusRecallUnsafeChannels.clear();
+        this.droppedShown.clear();
         throw error;
       }
       this.enteringFocus = false;
@@ -1358,6 +1381,7 @@ export class AgentInbox {
       this.focusIdless = new Map();
       this.focusIdlessEntries = 0;
       this.focusRecallUnsafeChannels.clear();
+      this.droppedShown.clear();
       this.resetRecallWalk();
     }
     this._attention = mode;
@@ -1379,17 +1403,21 @@ export class AgentInbox {
    *  focus. Calls run one at a time (#662). `underway` names recalled items that already went out in
    *  part: an exclusion that lands after that does not hide one, since recall would then move past
    *  the rest of it (#613). */
-  async recallAmbient(underway: ReadonlySet<string> = new Set()): Promise<{ items: InboxItem[]; droppedChannels: string[] }> {
+  async recallAmbient(underway: ReadonlySet<string> = new Set()): Promise<{ items: InboxItem[]; droppedChannels: string[]; gapOnly?: string[] }> {
     const run = this.recallLock.then(() => this.recallAmbientOnce(underway));
     this.recallLock = run.catch(() => {});
     return run;
   }
 
-  private async recallAmbientOnce(underway: ReadonlySet<string>): Promise<{ items: InboxItem[]; droppedChannels: string[] }> {
+  private async recallAmbientOnce(underway: ReadonlySet<string>): Promise<{ items: InboxItem[]; droppedChannels: string[]; gapOnly?: string[] }> {
     if (this._attention !== "focus" || this.focusSince === undefined)
-      return { items: [], droppedChannels: [] };
+      return { items: [], droppedChannels: [], gapOnly: [] };
     const items: InboxItem[] = [];
     const droppedChannels: string[] = [];
+    /** The subset of `droppedChannels` reported ONLY by the sequence-gap test, which a plugin
+     *  channel trips on most reads because it shares one stream with its siblings. A caller that
+     *  renders a warning throttles these and shows every other reason every time. */
+    const gapOnly: string[] = [];
     for (const channel of this.port.read.joinedChannels()) {
       if (!isConcreteChannel(channel)) {
         droppedChannels.push(channel);
@@ -1448,7 +1476,11 @@ export class AgentInbox {
         const tally = tallies.get(digest);
         if (tally) this.bindIdless(tally, epoch, list);
       }
-      let incomplete = dropped;
+      // Kept apart from `dropped` on purpose. A copy this read could not place, or an inbox too
+      // full to take one, is a local condition this reader can act on, and it is as rare as it ever
+      // was. The sequence-gap test is the one that now fires on most reads of a plugin channel, so
+      // only a channel reported for THAT reason alone is throttled by the caller rendering it.
+      let incompleteLocal = false;
       for (const [i, m] of messages.entries()) {
         if (m.id !== "") {
           if (underway.has(m.id) || !this.focusExcludedIds.has(m.id)) items.push(this.toInboxItem(m, "channel", true));
@@ -1461,13 +1493,13 @@ export class AgentInbox {
         if (tally?.bound.has(seq)) continue;
         // Still unsure after the last read: neither claimed nor handed back, and reported.
         if (this.idlessUnsure(tally, epoch, seq)) {
-          incomplete = true;
+          incompleteLocal = true;
           continue;
         }
         // A full inbox leaves it in the stream for a later call, rather than evict something else.
         const fresh = this.inbox.length < MAX_INBOX ? this.reserveIdless(digest, channel) : undefined;
         if (!fresh) {
-          incomplete = true;
+          incompleteLocal = true;
           continue;
         }
         const copy: IdlessCopy = { epoch, frontier: seq, ready: Promise.resolve(), seq };
@@ -1475,10 +1507,11 @@ export class AgentInbox {
         this.buffer(this.toInboxItem(m, "channel", true), { ack: () => {} }, true, { digest, copy });
       }
       if (tallies === this.focusIdless) this.settleIdlessRead(channel, epoch, retained);
-      if (incomplete) droppedChannels.push(channel);
+      if (incompleteLocal || dropped) droppedChannels.push(channel);
+      if (dropped && !incompleteLocal) gapOnly.push(channel);
     }
     items.sort((a, b) => a.ts - b.ts);
-    return { items, droppedChannels };
+    return { items, droppedChannels, gapOnly };
   }
 
   exportHandoffState(surfacedIds: readonly string[]): AgentInboxHandoffState {
