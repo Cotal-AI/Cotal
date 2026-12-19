@@ -493,7 +493,12 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
   for another prompt or with a malformed state is refused, states never go back from `closed`, the
   list is read again when presence moves and after a reconnect, and a failed read leaves it stale
-  rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
+  rather than empty. `unavailable` retires the prompts shown. A prompt that was open or sent when
+  its process stopped, by `unavailable` or by presence moving off that runtime, stays in
+  `state().promptsStopped` with "The agent's process stopped. If Claude still asks, answer in the
+  terminal." and no answer path, until that runtime lists its prompts again; at most 32 are kept.
+  `promptOutcomeLabel(state)` gives the words for a closed prompt: `withdrawn` reads "closed without
+  an answer", and a state that carries an accepted answer never reads as withdrawn. The settings and the read-back list
   follow the same rule, and a read-back list that contradicts the one held is read again. A read a
   reconnect or a second presence move overtook is read again, up to four reads.
 - Every reply is judged against the newest runtime and counter the session has seen, also while a
@@ -564,7 +569,7 @@ asks one Manager instance for a harness's saved sessions before launch
 ([`harness-sessions`](control-discovery.mdx#harness-sessions)) and rejects with `AgentCallFailed` when
 that Manager does not list them.
 
-`decodeFrame`, `FrameLog`, `PromptList`, `SentTracker`, `SentList`, `OptionList` and the option
+`decodeFrame`, `FrameLog`, `PromptList`, `promptOutcomeLabel`, `SentTracker`, `SentList`, `OptionList` and the option
 helpers are exported for a reader that keeps its own state. On this machine,
 `@cotal-ai/workspace/owner-session` reads a space over NATS for the ACP bridge and the CLI console.
 
