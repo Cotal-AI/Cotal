@@ -190,19 +190,61 @@ async function move(route, call, say, context = {}) {
     return authorityWord({ route, timerFired: fired, jobStartedUnit: false });
   }
   context.noAgent = await noAgentStarts(call, say);
-  const asUser = await call('systemctl', ['--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
-  const userCall = asUser.exit === 0 ? 'started' : 'refused';
+  // The app starts the install unit itself; the CLI is run as a person would run it and starts the unit it selects.
+  const start = route === 'app'
+    ? asRoot => call(asRoot ? 'sudo' : 'systemctl', [...(asRoot ? ['-n', 'systemctl'] : []), '--system', '--no-ask-password', 'start', installUnit], 1_900_000)
+    : asRoot => asRoot ? call('sudo', ['-n', 'env', '-i', 'PATH=/usr/sbin:/usr/bin:/sbin:/bin', 'HOME=/root', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', cli, 'update', '--self'], 1_900_000)
+      : call(cli, ['update', '--self'], 1_900_000);
+  const watch = await watchInvocation(call);
+  const asUser = await start(false);
+  // The CLI exits non-zero for a run that started and failed, so a unit run seen during its call also counts as started.
+  const userCall = asUser.exit === 0 || (route === 'cli' && watch.seen()) ? 'started' : 'refused';
   say(`user call: ${userCall}`);
-  // The run this route started, by the install unit's own invocation id after the start returned.
-  const ownRun = async () => {
-    const unit = await systemUnit(call, 'cotal-package-update@install.service', ['InvocationID']);
-    if (unit.complete && /^[0-9a-f]{32}$/.test(unit.InvocationID ?? '')) context.ownRun = unit.InvocationID;
-  };
-  if (userCall === 'started') { await ownRun(); return authorityWord({ route, userCall }); }
-  const asRoot = await call('sudo', ['-n', 'systemctl', '--system', '--no-ask-password', 'start', 'cotal-package-update@install.service'], 1_900_000);
-  if (asRoot.exit === 0) await ownRun();
+  if (route === 'cli') say(`cli as the user: ${cliResult(asUser, context.versions)}`);
+  const asRoot = userCall === 'started' ? undefined : await start(true);
+  if (route === 'cli' && asRoot) say(`cli as root: ${cliResult(asRoot, context.versions)}`);
+  context.ownRun = await watch.stop();
+  say(`own run: ${context.ownRun ? 'seen while the unit ran' : 'not seen'}`);
+  if (userCall === 'started') return authorityWord({ route, userCall });
   say('polkit rule: not exercised (no local active session on a hosted runner)');
   return authorityWord({ route, userCall, rootCall: asRoot.exit === 0 ? 'started' : 'refused' });
+}
+
+const installUnit = 'cotal-package-update@install.service';
+
+/**
+ * The install unit's own invocation id, read while it runs. A oneshot instance can be unloaded once it ends, after which systemd
+ * reports no id, so the id is read during the start rather than after it returns. Only an id that differs from the one before
+ * the start, read while the unit was active, is this route's run.
+ */
+async function watchInvocation(call) {
+  const read = () => systemUnit(call, installUnit, ['ActiveState', 'InvocationID']);
+  const before = (await read()).InvocationID ?? '';
+  let seen, stopped = false;
+  const loop = (async () => {
+    while (!stopped && !seen) {
+      const unit = await read();
+      if (unit.complete && ['activating', 'active', 'deactivating'].includes(unit.ActiveState)
+        && /^[0-9a-f]{32}$/.test(unit.InvocationID ?? '') && unit.InvocationID !== before) seen = unit.InvocationID;
+      else await delay(200);
+    }
+  })();
+  return { seen: () => seen, stop: async () => { stopped = true; await loop; return seen; } };
+}
+
+const cliSentences = [
+  [/^Cotal (\S+) is installed\.$/, 'installed'], [/^You are up to date\.$/, 'current'], [/^Cotal (\S+) is available\.$/, 'available'],
+  [/^Cotal couldn\u2019t confirm whether the update finished\.$/, 'unconfirmed'],
+];
+
+/** The CLI's exit and its printed result line as closed words; its text never leaves the runner. */
+function cliResult(result, versions) {
+  if (result.timeout) return 'exit unread, said unread';
+  const lines = result.stdout.split('\n').map(text => text.trim()).filter(Boolean);
+  const match = lines.length === 1 ? cliSentences.map(([pattern, word]) => [pattern.exec(lines[0]), word]).find(([found]) => found) : undefined;
+  const value = match?.[0][1];
+  const mark = value === undefined ? '' : value === versions.source ? ' N' : value === versions.target ? ' N+1' : ' other';
+  return `exit ${Number.isSafeInteger(result.exit) ? result.exit : 'unread'}, said ${match ? `${match[1]}${mark}` : lines.length === 0 ? 'nothing' : 'other'}`;
 }
 
 /** Count the fixed lines per unit. A unit whose read failed is left out and named, never counted as zero. */
@@ -393,7 +435,7 @@ async function prove(context) {
     setStage(`move N to N+1 by the ${route} route`);
     const since = Date.now();
     const moved = {};
-    const authority = await move(route, call, say, moved);
+    const authority = await move(route, call, say, Object.assign(moved, { versions }));
     say(`first-hop authority: ${authority}`);
     const movedAt = Date.now();
     const install = await readInstall(call, versions, say, moved.ownRun);
@@ -448,11 +490,6 @@ async function main() {
   const setStage = name => { stage = name; };
   say(`route ${route}`);
   try {
-    if (route === 'cli') {
-      say('first-hop authority: not-reached');
-      say('route cli: NOT REACHED (the package route of cotal update is not on this head)');
-      return;
-    }
     const root = mkdtempSync('/tmp/cotal-update-proof-');
     const project = join(root, 'project');
     const env = { ...process.env, COTAL_HOME: join(process.env.HOME, '.cotal'), XDG_CONFIG_HOME: join(process.env.HOME, '.config'), TMPDIR: root };

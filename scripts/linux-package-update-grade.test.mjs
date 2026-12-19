@@ -94,6 +94,9 @@ test('only the system timer is an unattended first hop; every stand-in is named 
   assert.equal(authorityWord({ route: 'app', userCall: 'refused', rootCall: 'started' }), 'root-stand-in-for-button');
   assert.equal(authorityWord({ route: 'app', userCall: 'started' }), 'polkit-user');
   assert.equal(authorityWord({ route: 'cli' }), 'not-reached');
+  assert.equal(authorityWord({ route: 'cli', userCall: 'refused', rootCall: 'started' }), 'root-stand-in-for-button');
+  assert.equal(authorityWord({ route: 'cli', userCall: 'started' }), 'polkit-user');
+  assert.equal(authorityWord({ route: 'cli', userCall: 'refused', rootCall: 'refused' }), 'not-reached');
   for (const authority of ['runner-started-unit', 'root-stand-in-for-button', 'polkit-user', 'admin-approval (interim)']) {
     assert.equal(line(gradeReceipt(timer({ authority })), 'a'), `(a) unattended first hop: NOT CLAIMED (${authority})`, authority);
   }

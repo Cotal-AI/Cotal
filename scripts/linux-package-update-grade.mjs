@@ -9,7 +9,7 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 /** Who started the worker for this route, as one closed word. Only the system timer is unattended. */
 export function authorityWord({ route, timerFired = false, jobStartedUnit = false, userCall, rootCall }) {
   if (route === 'timer') return jobStartedUnit ? 'runner-started-unit' : timerFired ? 'system-timer' : 'not-reached';
-  if (route === 'app') {
+  if (route === 'app' || route === 'cli') {
     if (userCall === 'started') return 'polkit-user';
     return userCall === 'refused' && rootCall === 'started' ? 'root-stand-in-for-button' : 'not-reached';
   }
