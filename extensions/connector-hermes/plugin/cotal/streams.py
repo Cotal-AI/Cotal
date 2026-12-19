@@ -65,19 +65,6 @@ def draft(client: Any, chat_id: str, draft_id: int, content: str) -> None:
         client.delta(key, delta)
 
 
-def saved(chat_id: Optional[str]) -> Optional[str]:
-    """Close the stream open in ``chat_id`` for the model response about to be recorded, and return
-    its key."""
-    if not chat_id:
-        return None
-    with _lock:
-        stream = _open.pop(chat_id, None)
-        if stream is None:
-            return None
-        _closed[chat_id] = stream["draft"]
-        return stream["key"]
-
-
 def turn_done(client: Any, chat_id: str) -> None:
     """The gateway finished a message in ``chat_id``: end a stream no saved response closed, as an
     interrupted reply leaves."""
@@ -111,7 +98,11 @@ def response_saved(platform: str, text: bool) -> Optional[str]:
     A draft the consumer has not run yet holds NO draft id while the record is written: the id is
     assigned when the consumer runs, so the count of ids taken does not cover it and it arrives
     ABOVE that count. The seal is what drops it, because it is a fact about the chat rather than
-    about an id. The count is kept beside the seal for the drafts that do hold an id by then."""
+    about an id. The count is kept beside the seal for the drafts that do hold an id by then.
+
+    Closing the stream and sealing the chat are ONE critical section. A draft that took the lock
+    between them would find no stream open and no seal yet, and would stream against a record
+    already written, under a key the record does not name."""
     with _lock:
         if platform != "cotal" or not (_open or text):
             return None
@@ -120,13 +111,17 @@ def response_saved(platform: str, text: bool) -> Optional[str]:
     chat = get_session_env("HERMES_SESSION_CHAT_ID", "")
     if not chat:
         return None
-    key = saved(chat)
-    with _lock:
-        _sealed.add(chat)
-    if key is None and text:
-        # Hermes counts draft ids up across the process, in a class attribute of its consumer.
-        from gateway.stream_consumer import GatewayStreamConsumer
+    # Hermes counts draft ids up across the process, in a class attribute of its consumer. Read
+    # before the lock: the section below must not import while it holds it.
+    from gateway.stream_consumer import GatewayStreamConsumer
 
-        with _lock:
-            _closed[chat] = max(_closed.get(chat, 0), int(GatewayStreamConsumer._draft_id_counter))
-    return key
+    taken = int(GatewayStreamConsumer._draft_id_counter)
+    with _lock:
+        stream = _open.pop(chat, None)
+        _sealed.add(chat)
+        if stream is not None:
+            _closed[chat] = max(_closed.get(chat, 0), stream["draft"])
+            return stream["key"]
+        if text:
+            _closed[chat] = max(_closed.get(chat, 0), taken)
+    return None
