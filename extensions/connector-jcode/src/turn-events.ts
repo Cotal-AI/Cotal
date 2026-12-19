@@ -13,15 +13,33 @@ export function watchTurnEvents(
 ): void {
   const { agent, closeEventRun, relayTurnCondition, finishHostIdleTurn, publishInboundHealth } = deps;
   let tuiTurnError: { sessionId: string; error: Error } | undefined;
-  connected.on("session_status", (event: ApiEvent) => {
-    if (!("session_id" in event) || event.session_id !== hostState.sessionId || event.ev !== "session_status") return;
-    // Advisory idle between tool rounds does not mean the Cotal-owned run() has ended.
-    // steerPending keys off sessionBusy() (driving || turnActive) so that pulse cannot drop a DM.
-    const started = !hostState.turnActive && event.status !== "idle";
-    hostState.turnActive = event.status !== "idle";
+  const busy = (): void => {
+    const started = !hostState.turnActive;
+    hostState.turnActive = true;
     if (started && !hostState.driving) relayTurnCondition(null);
-    if (!hostState.turnActive) void finishHostIdleTurn();
-    else publishInboundHealth();
+    publishInboundHealth();
+  };
+  const idle = (): void => {
+    const ended = hostState.turnActive;
+    hostState.turnActive = false;
+    // A host-owned run keeps driving through advisory idle pulses between tool rounds.
+    if (ended && !hostState.driving) publishInboundHealth();
+    void finishHostIdleTurn();
+  };
+  connected.on("session_status", (event: ApiEvent) => {
+    if (event.ev !== "session_status" || event.session_id !== hostState.sessionId) return;
+    if (event.status === "idle") idle();
+    else busy();
+  });
+  // The terminal can start a provider request without a session_status. Use the phases
+  // Jcode's bridge counts as active so an owner's run cannot take the terminal's turn_done.
+  connected.on("connection_phase", (event: AnyApiEvent) => {
+    if (event.ev !== "connection_phase" || !hostState.sessionId || event.session_id !== hostState.sessionId ||
+        connected !== hostState.client || hostState.turnActive || hostState.hostRun) return;
+    const phase = event.phase;
+    if (phase === "authenticating" || phase === "connecting" || phase === "sending request" ||
+        phase === "waiting for response" || phase === "streaming" ||
+        (typeof phase === "string" && phase.startsWith("retrying ("))) busy();
   });
   // A terminal turn can fail without a busy status. The stop names the session even when the
   // following error does not. Keep the failure until turn_done, without changing admission state.
@@ -33,7 +51,8 @@ export function watchTurnEvents(
   connected.on("harness_error", (event: ApiEvent) => {
     if (event.ev !== "error" || ("session_id" in event && event.session_id !== hostState.sessionId)) return;
     const error = new HarnessError(String(event.code ?? "internal"), String(event.message ?? "harness error"));
-    if (hostState.turnActive && !hostState.hostRun && hostState.sessionId)
+    if (hostState.turnActive && !hostState.hostRun && hostState.sessionId &&
+        ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
     if (hostState.driving) return;
     agent.releaseInFlight(hostState.surfacedIds);
@@ -51,8 +70,7 @@ export function watchTurnEvents(
       // as finished.
       if (!hostState.hostRun) closeEventRun(tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined);
       tuiTurnError = undefined;
-      hostState.turnActive = false;
-      void finishHostIdleTurn();
+      idle();
     }
   });
 }
