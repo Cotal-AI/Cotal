@@ -29,6 +29,8 @@ export interface ServiceSpec {
   activation?: Record<string, unknown>;
 }
 
+type DiscoveryServiceSpec = Omit<ServiceSpec, "protocol"> & { protocol: { v: 1 | 2 } };
+
 /** The `svc….status` value: the instance's own convergence projection, written epoch-fenced
  *  through its `epr` rail (§13.9: the writer reads the epoch from the broker-authenticated
  *  subject, never from payload). `state` is a bounded token; readers key on
@@ -101,7 +103,9 @@ function svcFail(what: string): never {
 /** Validate a `svc….spec` value at its consuming boundary (§13.3: every plane is
  *  runtime-validated; mediated-writer state that does not validate is a writer bug, never a
  *  data error). The body's endpoint must AGREE with the key's endpoint qualifier. */
-export function parseServiceSpec(raw: unknown, key: { endpoint: string }): ServiceSpec {
+export function parseServiceSpec(raw: unknown, key: { endpoint: string }): ServiceSpec;
+export function parseServiceSpec(raw: unknown, key: { endpoint: string }, versions: "v1-or-v2"): DiscoveryServiceSpec;
+export function parseServiceSpec(raw: unknown, key: { endpoint: string }, versions?: "v1-or-v2"): DiscoveryServiceSpec {
   const o = isRec(raw) ? raw : svcFail("not an object");
   if (typeof o.endpoint !== "string") svcFail("endpoint");
   if (endpointToken(o.endpoint) !== endpointToken(key.endpoint)) svcFail("endpoint disagrees with the record key");
@@ -114,9 +118,9 @@ export function parseServiceSpec(raw: unknown, key: { endpoint: string }): Servi
   if (o.endpointType !== undefined && typeof o.endpointType !== "string") svcFail("endpointType");
   if (!Array.isArray(o.clusterDigests) || o.clusterDigests.length === 0 || !o.clusterDigests.every(isContractDigest))
     svcFail("clusterDigests must be a non-empty array of sha256 digests");
-  if (!isRec(o.protocol) || o.protocol.v !== 1) svcFail("protocol.v");
+  if (!isRec(o.protocol) || (o.protocol.v !== 1 && !(versions === "v1-or-v2" && o.protocol.v === 2))) svcFail("protocol.v");
   if (o.activation !== undefined) parseActivationPolicy(o.activation); // closed schema, capacity REQUIRED (§13.6)
-  return o as unknown as ServiceSpec;
+  return o as unknown as DiscoveryServiceSpec;
 }
 
 /** Validate a `svc….status` value at its consuming boundary. */
@@ -198,4 +202,3 @@ export async function assertServiceNameAuthority(endpoint: string, owner: string
     throw new EpEnvelopeError("internal", `the name-authority revision for "${endpoint}" is ${JSON.stringify(snapshot.revision)}, not an unsigned integer`);
   return snapshot.revision;
 }
-

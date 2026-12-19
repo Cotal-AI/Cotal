@@ -2,6 +2,7 @@
  *  The `endpoints` answer over the real reads on a throwaway broker: service records and contract
  *  artifacts as registration leaves them, and a caller's ceiling as issuance records it. */
 import { randomBytes } from "node:crypto";
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,13 +11,14 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  DEV_OWNER, EP_UNBOUND_CALLER_AUTHORITY, EpEnvelopeError, VOID_SCHEMA_DIGEST, contractArtifactCanonicalBytes, contractStoreContext,
+  DEV_OWNER, EP_UNBOUND_CALLER_AUTHORITY, EpEnvelopeError, VOID_SCHEMA_DIGEST, canonicalJson, contractArtifactCanonicalBytes, contractStoreContext,
   ensureIssuedStores, epRequestGrantRows, epRequestSubject, importNativeSubjectPermissions, isReachable, issuedBucket, mintGeneration,
   mintLifecycleUid, newIdentity, openIssuedStore, parseEpSubject, publishContractArtifact, recordsBucket, setupSpaceStreams, singleDocumentClosure,
   type EpCaller, type IssuedAuthorityRef, type ParsedEpRequest,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { answerEndpoints, natsRegistryReads, type RegistryAnswerOptions } from "../src/index.js";
+import { answerEndpoints, natsRegistryReads, type RegistryAnswerOptions, type ResolveAnswerOptions } from "../src/index.js";
+import * as hostAnswers from "../src/answer.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 
 const suite = createSuite();
@@ -50,10 +52,10 @@ try {
     if (publish) for (const value of [document, manifest]) await publishContractArtifact(contracts, contractArtifactCanonicalBytes(value));
     return closureDigest;
   };
-  const register = async (endpoint: string, instanceId: string, clusterDigest: string | string[]) => {
+  const register = async (endpoint: string, instanceId: string, clusterDigest: string | string[], v: 1 | 2 = 1) => {
     const token = endpoint.split(".").join("_");
     const clusterDigests = typeof clusterDigest === "string" ? [clusterDigest] : clusterDigest;
-    await records.put(`svc.${token}.${instanceId}.spec`, JSON.stringify({ endpoint, owner: DEV_OWNER, clusterDigests, protocol: { v: 1 } }));
+    await records.put(`svc.${token}.${instanceId}.spec`, JSON.stringify({ endpoint, owner: DEV_OWNER, clusterDigests, protocol: { v } }));
     await records.put(`svc.${token}.${instanceId}.status`, JSON.stringify({ epoch: 1, state: "ready", observedSpecRevision: 1 }));
   };
 
@@ -88,6 +90,53 @@ try {
   const refusal = async (run: () => Promise<unknown>) => {
     try { await run(); return undefined; } catch (e) { return e; }
   };
+
+  {
+    const resolveEndpoint = "resolve.example";
+    const versions = [mintLifecycleUid(), mintLifecycleUid()];
+    const status = command("status");
+    const v2Status = { ...status, effect: "read" };
+    const registeredCluster = async (body: object) => {
+      const document = { urn: "ai.example.resolve", revision: 1, attributes: [], events: [], commands: [body] };
+      const { manifest, closureDigest } = singleDocumentClosure(document);
+      for (const artifact of [document, manifest]) await publishContractArtifact(contracts, contractArtifactCanonicalBytes(artifact));
+      return closureDigest;
+    };
+    const resolveCaller = { ...caller, generation: mintGeneration(exp) };
+    const resolveRef = { space, ...resolveCaller };
+    const permissions = importNativeSubjectPermissions({ pub: { allow: epRequestGrantRows(space,
+      { endpoint: resolveEndpoint, command: "status" }, resolveCaller) } });
+    await store.release(await store.stage({ version: 1, ref: resolveRef, sources: [], permissions, expiresAt: exp }), async () => {});
+    const subject = parseEpSubject(epRequestSubject(space, { route: { mode: "one" }, endpoint: "registry", command: "resolve",
+      caller: resolveCaller, nonce: randomBytes(16).toString("base64url") })) as ParsedEpRequest;
+    const options: ResolveAnswerOptions = { space, log: authed.log, reads: reads.resolve, view: {
+      check: async () => {},
+      binding: async (name) => name === resolveEndpoint ? { endpoint: name, owner: DEV_OWNER } : undefined,
+      see: async () => false,
+      currentRows: async () => permissions.publish,
+      state: reads.state,
+    } };
+    const answer: typeof import("../src/answer.js").answerResolve = Reflect.get(hostAnswers, "answerResolve");
+    assert.equal(typeof answer, "function", "the registry host has no resolve answer");
+    const resolve = () => answer(options, { subject }, { endpoint: resolveEndpoint });
+    await register(resolveEndpoint, versions[1]!, await registeredCluster(v2Status), 2);
+    for (const [other, expected] of [[status, status], [command("another"), v2Status]]) {
+      await register(resolveEndpoint, versions[0]!, await registeredCluster(other!));
+      const result = await resolve();
+      const instanceFields = versions.map((instanceId, ix) => ({ instanceId, protocol: { v: ix + 1 }, artifacts: "verified", state: "ready" }))
+        .sort((a, b) => a.instanceId < b.instanceId ? -1 : 1);
+      suite.check(`resolve reads real verified v1/v2 records with v1 declaring ${other!.name}`,
+        canonicalJson(result.rows[0].commands) === canonicalJson([{ name: "status", declarations: [expected] }])
+        && result.rows[0].instances.every((instance, ix) => Object.keys(instance).sort().join() === "artifacts,instanceId,protocol,state"
+          && instance.instanceId === instanceFields[ix]?.instanceId && instance.protocol.v === instanceFields[ix]?.protocol.v
+          && instance.artifacts === "verified" && instance.state === "ready") && result.rows[0].instances.length === 2, result);
+    }
+    await store.retire(resolveRef);
+    const revoked = await refusal(resolve);
+    suite.check("resolve refuses a retired generation through the real disclosure reader",
+      revoked instanceof EpEnvelopeError && revoked.code === "permission-denied", revoked);
+    for (const id of versions) await records.delete(`svc.resolve_example.${id}.spec`);
+  }
 
   const page = await answerEndpoints(authed, ctxFor(issued), {});
   const alpha = page.rows.find((r) => r.endpoint === "alpha.example");

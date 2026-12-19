@@ -25,10 +25,11 @@ import {
   type ContractStoreContext,
 } from "@cotal-ai/core";
 import type { RegistryReads } from "./answer.js";
+import type { ResolveReads } from "./resolve.js";
 
 const dec = new TextDecoder("utf-8", { fatal: true });
 
-export async function natsRegistryReads(nc: NatsConnection, space: string): Promise<RegistryReads> {
+export async function natsRegistryReads(nc: NatsConnection, space: string): Promise<RegistryReads & { resolve: ResolveReads }> {
   const jsm: JetStreamManager = await jetstreamManager(nc, { checkAPI: false });
   // The evidence store's shape is verified before any first-message read is trusted (SPEC 13.15).
   assertIssuedStoreConfig((await jsm.streams.info(`KV_${issuedBucket(space)}`)).config, space, issuedBucket(space));
@@ -49,20 +50,23 @@ export async function natsRegistryReads(nc: NatsConnection, space: string): Prom
     return JSON.parse(dec.decode(reply.data));
   };
 
-  return {
+  const instances = async (endpoint?: string) => {
+    const tokenFilter = endpoint === undefined ? "*" : endpointToken(endpoint);
+    const info = await jsm.streams.info(`KV_${bucket}`, { subjects_filter: `${prefix}svc.${tokenFilter}.*.spec` });
+    const out: { endpoint: string; instanceId: string }[] = [];
+    for (const subject of Object.keys(info.state.subjects ?? {})) {
+      const [kind, token, instanceId, part, extra] = subject.slice(prefix.length).split(".");
+      if (!subject.startsWith(prefix) || kind !== "svc" || !token || !instanceId || part !== "spec" || extra !== undefined
+        || (tokenFilter !== "*" && token !== tokenFilter))
+        throw new EpEnvelopeError("internal", "the records store listed a service key outside its grammar; the listing was not inferred");
+      endpointToken(endpointNameOf(token));
+      out.push({ endpoint: endpointNameOf(token), instanceId: assertLifecycleToken(instanceId, "instanceId") });
+    }
+    return out;
+  };
+  const reads: RegistryReads = {
     observe: async (ref) => (await store.observe(ref)).evidence,
-    instances: async () => {
-      const info = await jsm.streams.info(`KV_${bucket}`, { subjects_filter: `${prefix}svc.*.*.spec` });
-      const out: { endpoint: string; instanceId: string }[] = [];
-      for (const subject of Object.keys(info.state.subjects ?? {})) {
-        const [kind, token, instanceId, part, extra] = subject.slice(prefix.length).split(".");
-        if (!subject.startsWith(prefix) || kind !== "svc" || !token || !instanceId || part !== "spec" || extra !== undefined)
-          throw new EpEnvelopeError("internal", "the records store listed a service key outside its grammar; the listing was not inferred");
-        endpointToken(endpointNameOf(token));
-        out.push({ endpoint: endpointNameOf(token), instanceId: assertLifecycleToken(instanceId, "instanceId") });
-      }
-      return out;
-    },
+    instances,
     clusterDigests: async (endpoint, instanceId) => {
       const raw = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.spec`);
       return raw === undefined ? undefined : parseServiceSpec(raw, { endpoint }).clusterDigests;
@@ -87,4 +91,14 @@ export async function natsRegistryReads(nc: NatsConnection, space: string): Prom
       return value;
     },
   };
+  const resolve: ResolveReads = {
+    observe: reads.observe,
+    artifact: reads.artifact,
+    instances: async (endpoint) => (await instances(endpoint)).map(({ instanceId }) => instanceId),
+    service: async (endpoint, instanceId) => {
+      const raw = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.spec`);
+      return raw === undefined ? undefined : parseServiceSpec(raw, { endpoint }, "v1-or-v2");
+    },
+  };
+  return { ...reads, resolve };
 }

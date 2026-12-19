@@ -1,11 +1,23 @@
 # Upgrading a running deployment
 
+## Registry discovery decision readers
+
+Upgrade the auth and registry hosts before enabling any owner control that records discovery
+decisions. This release adds read-side support; it does not add an owner control or turn on
+`see`. The shipped deployment has no receipt source wired in this release. Upgrading does not
+record an On or a Stop.
+
+## Endpoint presence checks
+
+This update adds the authority's read-only endpoint presence check. Updating a space does not
+activate `see`, alter credentials, or change which endpoints are listed.
+
 ## Registry client compatibility
 
 Core clients can list endpoints from either registry revision 1 or revision 2. Hosts continue
-to serve revision 1, so existing clients still work and credentials need no reissue. Update
-callers before any future cutover to revision 2. Earlier clients refuse its listing contract
-with `contract-mismatch`.
+to serve revision 1, so existing clients still work and credentials need no reissue. The internal
+`resolve` engine does not open a new registry subscription. Update callers before any future cutover
+to revision 2. Earlier clients refuse its listing contract with `contract-mismatch`.
 
 Agent clients can use registry `resolve` when the broker refuses a class `describe` and the
 client can verify the listing generation's resolve permission from its own credential.

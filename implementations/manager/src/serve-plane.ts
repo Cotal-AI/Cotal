@@ -538,7 +538,9 @@ export class ServePlane {
     const observed = await fence.observe();
     if (observed === null)
       throw new Error(`the issuance gate for ${MANAGER_ENDPOINT}/${iid} vanished; the session-ledger cred cannot join its §13.1 revocation family`);
-    const creds = await mintCreds(auth, identity, "session-ledger");
+    // Pinned to the same registration instanceId: the rows this credential writes are the keys
+    // `sessionLedgerKeyAt` puts under this instance, so it can write its own sessions and no peer's.
+    const creds = await mintCreds(auth, identity, "session-ledger", { sessionLedger: { instanceId: iid } });
     const exp = inspectCredHealth(creds).exp;
     if (exp === undefined)
       throw new Error(`the session-ledger credential for ${MANAGER_ENDPOINT}/${iid} is unbounded; the §13.1 ledger row requires an expiry`);

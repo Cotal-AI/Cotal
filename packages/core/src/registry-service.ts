@@ -13,6 +13,8 @@ export interface RegistryServiceInputs {
   /** The host aborts before releasing its authority-plane claim, including during startup. */
   signal: AbortSignal;
   log: (line: string) => void;
+  /** The authority's discovery check for listing requests, including before releasing a result. */
+  checkListingDiscovery?: () => Promise<void>;
   /** A failed reader rebind makes the owning lane unavailable; it never becomes an empty listing. */
   onFailure: (reason: string) => void;
 }

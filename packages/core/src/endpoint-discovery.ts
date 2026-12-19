@@ -7,7 +7,7 @@ import { isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
 import { registryListingCaller, resolveRegistryEndpoint } from "./registry-client.js";
 import { issuedPermitsPattern, type IssuedSubjectPermission } from "./issued-authority.js";
 import { epRequestGrantRows } from "./endpoint-grants.js";
-import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_GRANT, RESERVED_ENDPOINTS, type RegistryForm, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
+import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_GRANT, REGISTRY_RESERVED_ENDPOINTS, type RegistryForm, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
 import { coversProjectedCall, projectedCallValues, projectedTargetPositions } from "./registry-call-coverage.js";
 import { subjectTarget, type EpVerbTarget } from "./endpoint-call.js";
 
@@ -153,7 +153,7 @@ export async function discoverEndpoint(
     return { ...description, ...(opts.instanceId !== undefined ? { pinnedInstanceId: opts.instanceId } : {}) };
   } catch (refusal) {
     if (!(refusal instanceof BrokerDescribeRefusal) || refusal.code !== "permission-denied" || refusal.outcome !== "not-executed" || opts.presentedPublish === undefined
-      || opts.instanceId !== undefined || opts.classInstanceId !== undefined || RESERVED_ENDPOINTS.some(name => name === endpoint)) throw refusal;
+      || opts.instanceId !== undefined || opts.classInstanceId !== undefined || REGISTRY_RESERVED_ENDPOINTS.some(name => name === endpoint)) throw refusal;
     const listing = isIssuedCaller(caller) ? caller : opts.listing && await registryListingCaller(nc, space, caller, opts.listing, Math.min(3000, remaining()));
     if (listing === undefined) throw refusal;
     const [resolveRow] = epRequestGrantRows(space, REGISTRY_RESOLVE_GRANT, listing);

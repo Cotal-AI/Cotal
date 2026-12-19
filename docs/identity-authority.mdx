@@ -162,6 +162,10 @@ missing either `run` input keeps ordinary legacy commands. Without signed `run`,
 `run-start`; with signed `run` but no eligible parent, the manager refuses with
 `ai.cotal.ep.unbound-caller-authority`. A failed issuance never retries on that rail.
 
+Credentials dedicated to serving a registered instance, including native service callout
+credentials, carry no permission to write presence. A manager's roster card comes from its
+separate supervisor credential.
+
 The registry's `endpoints` question ([control surface](control-discovery.mdx#listing-what-a-space-offers))
 also needs a generation, because the registry reads the caller's recorded ceiling. A credential on
 the legacy rail can carry a **listing generation** for it: one `ep.v1` request row that reaches
@@ -179,6 +183,15 @@ activated, an `agent` connection is refused instead, and the client reconnects u
 name ([SPEC §13.15](../SPEC.md#1315-issued-authority)). In user mode, `CotalEndpoint.reconnect()`
 chooses a fresh inbox name so the new connection can list its current grants even when it uses the
 same bearer. The owner, actor and lifecycle stay the same.
+
+The registry's `resolve` engine starts with the same disclosure read. It checks the current
+publish permissions from the space authority separately. The two sets must permit the same
+request subject for a command to count as callable. The answer does not authorize an invocation.
+
+The discovery decision reader uses receipts for the current creation of the space. The latest
+revision decides, including a legacy Stop at revision zero. An empty, readable receipt history
+means On. An unreadable history or a legacy receipt whose birth cannot be proved makes the
+decision unknown. Reading it writes no policy, receipt or grant.
 
 An issued credential asks on its own generation instead: an agent a
 manager spawns on a static mesh, and an interactive `manager-caller` view, carry the `endpoints`
