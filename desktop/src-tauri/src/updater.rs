@@ -15,7 +15,7 @@ pub fn compiled_config() -> serde_json::Value {
     serde_json::json!({"schema":1,"endpoints":[ENDPOINT],"test":cfg!(feature = "updater-e2e")})
 }
 
-#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_check() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
@@ -23,11 +23,11 @@ pub async fn app_update_check() -> Result<UpdateView, String> { Ok(UpdateView::d
 #[tauri::command]
 pub async fn app_update_download() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
-#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_apply() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
-#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(None) }
 
@@ -35,7 +35,43 @@ pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(No
 #[tauri::command]
 pub fn app_update_service_record() -> Result<Option<serde_json::Value>, String> { Ok(None) }
 
-#[cfg(all(test, any(not(cotal_updater), target_os = "linux")))]
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn app_update_check(app: tauri::AppHandle, manual: bool) -> Result<UpdateView, String> {
+    use crate::linux_update::{check_result, check_skips, receipt_revision, request, snapshot};
+    let version = app.package_info().version.to_string();
+    let before = snapshot(&version)?;
+    if !manual || check_skips(before.phase) { return Ok(before); }
+    let revision = receipt_revision();
+    let result = request("check").await;
+    let after = snapshot(&version)?;
+    check_result(result, after, revision, receipt_revision())
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<UpdateView, String> {
+    use crate::linux_update::{apply_action, request, snapshot, ApplyAction};
+    let version = app.package_info().version.to_string();
+    let before = snapshot(&version)?;
+    if !explicit { return Ok(before); }
+    match apply_action(before.phase) {
+        ApplyAction::Nothing => return Ok(before),
+        ApplyAction::Install => {}
+    }
+    let result = request("install").await;
+    let after = snapshot(&version)?;
+    if after.phase != "failed" { result?; }
+    Ok(after)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn app_update_receipt() -> Result<Option<crate::update_receipt::Receipt>, String> {
+    crate::linux_update::applied()
+}
+
+#[cfg(all(test, not(cotal_updater), not(target_os = "linux")))]
 mod disabled_tests {
     #[test]
     fn no_key_commands_cannot_produce_a_candidate_or_download() {
