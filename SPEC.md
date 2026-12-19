@@ -10627,6 +10627,10 @@ matching name, with or without a channel (above).
 
 The issuer MUST NOT truncate a list or drop any other row to make a literal row fit.
 
+If the rows that do not depend on a literal name already exceed the budget, the issuer returns the
+named outcome `base-does-not-fit` with those patterns, issues no credential and stores nothing. The
+row builder reports this outcome; the path that wires the issuer refuses the mint.
+
 The §13.9 policy gate of 65,024 bytes applies to every JWT on every mint path. Each path checks
 the smaller of that gate and its own transport bound: the CONNECT control line
 (`MAX_MINTED_JWT_BYTES`) for a credential presented on CONNECT, and the smaller of the

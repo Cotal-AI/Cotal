@@ -128,7 +128,7 @@
     "packages/core/src/issued-authority.ts": [177],
     "packages/core/src/kv-scan.ts": [162],
     "packages/core/src/membership-feed.ts": [573],
-    "packages/core/src/provision-permissions.ts": [577],
+    "packages/core/src/provision-permissions.ts": [494],
     "packages/lang/src/engine/ctx.ts": [779],
     "packages/lang/src/grammar-resolve.ts": [283, 202],
     "packages/lang/src/grammar.ts": [229],
