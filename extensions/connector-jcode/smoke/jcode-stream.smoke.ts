@@ -205,6 +205,31 @@ try {
     check("the run still closes", (await s.endTurn(em)) === "run-1");
   }
 
+  // Every observed replacement carried an empty text. One that carries text must open the new part
+  // with it, or the part is short of its beginning and the saved reply does not continue it, which
+  // is the same defect by another route.
+  console.log("a retry whose replacement carries text");
+  {
+    const s = seat();
+    const em = await s.boot();
+    s.say("text_delta", { text: "Draft that is dropped", message_id: "msg-A" });
+    await lineWritten();
+    await em.pump();
+    s.say("text_replace", { text: "The answer ", message_id: "msg-B" });
+    s.say("text_delta", { text: "is 42", message_id: "msg-B" });
+    await lineWritten();
+    s.save(reply({ type: "text", text: "The answer is 42" }));
+    await em.pump();
+    const ids = streamIds(s.published);
+    check("the replacement's text opens the retry's part, which the saved reply then continues",
+      ids.length === 2 && textOf(s.published, ids[1]!) === "The answer is 42" &&
+        typesOf(s.published, ids[1]!).at(-1) === AGUI_EVENT_TYPE.TEXT_MESSAGE_END &&
+        !of(s.published).some((e) => e.delta === "The answer is 42" && !e.messageId!.includes(":stream:")),
+      { ids, texts: ids.map((id) => textOf(s.published, id)) });
+    check("and the dropped draft stays a part of its own", textOf(s.published, ids[0]!) === "Draft that is dropped");
+    check("the run closes", (await s.endTurn(em)) === "run-1");
+  }
+
   console.log("deferred MCP tool payloads");
   for (const name of ["mcp_call", "mcp"]) {
     for (const tool of ["cotal_inbox", "read"]) {

@@ -38,8 +38,16 @@ export class JcodeDeltaStream {
     // runtime. Dropping the key here is what keeps the two attempts apart: kept, one key would carry
     // the abandoned attempt's text followed by the retry's, the saved reply would continue neither,
     // and the answer would publish a second time as a message of its own.
+    //
+    // The replacement's own text opens the new part, so the part holds what the saved reply will
+    // continue. Every observed replacement carried an empty text, which journals nothing and leaves
+    // the retry's first delta to open the part; a replacement that carried text and was dropped
+    // would leave the part short of its beginning, and the saved reply would not continue it.
     client.on("text_replace", (event: AnyApiEvent) => {
-      if (mine(event)) delete this.keys.text;
+      if (!mine(event)) return;
+      delete this.keys.text;
+      const replacement = event.text;
+      if (typeof replacement === "string") this.delta("text", replacement);
     });
     client.on("token_usage", (event: ApiEvent) => {
       if (mine(event)) this.keys = {};
