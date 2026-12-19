@@ -40,7 +40,7 @@ try {
   const recordsAtStart = (await jsm.streams.info(`KV_${recordsBucket(space)}`)).state.messages;
   const empty = await observe();
   check("a complete native observation proves an idle account", empty.state === "quiescent" && empty.complete && empty.reasons.length === 0, empty);
-  check("coverage counts include twelve eager streams, three consumers and no initialization records", empty.counts.streams === 12 && empty.counts.consumers === 3 && empty.counts.authRecords === 0 && recordsAtStart === 0 && empty.counts.records === recordsAtStart, empty.counts);
+  check("coverage counts include thirteen eager streams, three consumers and no initialization records", empty.counts.streams === 13 && empty.counts.consumers === 3 && empty.counts.authRecords === 0 && recordsAtStart === 0 && empty.counts.records === recordsAtStart, empty.counts);
   const mismatch = await observeSpaceQuiescence({ ...opts, accountPublicKey: createAccount().getPublicKey() });
   check("a credential for another account is refused before source reads", mismatch.state === "unknown" && !mismatch.complete && mismatch.counts.streams === 0 && mismatch.reasons[0]?.source === "identity");
   const long = await mintCreds(account.auth, newIdentity(), "space-quiescence-reader", { expiresInSeconds: 600 });

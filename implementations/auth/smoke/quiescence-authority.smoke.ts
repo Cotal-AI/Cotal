@@ -4,7 +4,7 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { credRowKey, epAuthBucket, isPermissionDenied, lifecycleHeadKey, mintLifecycleUid, recordsBucket,
-  retirementFrontierStreams, spaceQuiescenceReaderGrants } from "@cotal-ai/core";
+  retirementFrontierStreams, sessionsBucket, spaceQuiescenceReaderGrants } from "@cotal-ai/core";
 import { activateLifecycle, beginHeadRetirementWithinBarrier, completeHeadRetirementWithinBarrier,
   freezeGate, observeGate, retireGate } from "../src/lifecycle-registry.js";
 import { finalizeAgentMint, stageAgentMint, stageIntentKey } from "../src/credential-ledger.js";
@@ -25,8 +25,9 @@ try {
   const kvm = new Kvm(readerConnection);
   const auth = await kvm.open(epAuthBucket(fx.space), { allow_direct: false });
   const records = await kvm.open(recordsBucket(fx.space), { allow_direct: false });
+  const sessions = await kvm.open(sessionsBucket(fx.space), { allow_direct: false });
   const observe = (at = expiredAt, accountPublicKey = fx.accountPublicKey) =>
-    observeAuthorityQuiescence(auth, records, { space: fx.space, accountPublicKey, nowMs: at });
+    observeAuthorityQuiescence(auth, records, sessions, { space: fx.space, accountPublicKey, nowMs: at });
   const clear = async () => { const r = await observe(); return !r.unknown && r.liveAuthorityRows === 0 && r.unsettledAuthorityRows === 0; };
   check("an initialized authority plane without actors is observed clear", await clear());
   const alias = { owner: "local", actor: "worker", managerInstance: "fixture" };

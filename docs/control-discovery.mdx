@@ -101,6 +101,9 @@ source. See [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
 
 ### Who can see an endpoint
 
+Core clients accept listings from registry revisions 1 and 2. Registry hosts still serve
+revision 1, so `resolve` is unavailable and `see` is inactive.
+
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
 full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is
@@ -120,6 +123,12 @@ command instead of the endpoint's own class `describe`, and the listing reports
 - Any other caller gets one fixed refusal, `permission-denied` with the message "not visible". An
   unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
   be read.
+
+In a space that evaluates `see`, a service instance must not publish an endpoint card to the
+space roster. After a visibility change that removes access, the authority must verify the end of
+old serving credentials that could write presence. It then checks the recorded serving principals
+for endpoint cards over a full six-second presence TTL. The change remains pending while that
+check is incomplete. A manager's supervisor announcement and agent presence are outside `see`.
 
 See [SPEC §13.20](../SPEC.md#1320-registry) and [SPEC §15.7](../SPEC.md#157-endpoint-visibility).
 

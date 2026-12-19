@@ -4,9 +4,10 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { encodeUser } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
 import {
   chatStream, credsFromJwt, endpointToken, eptReqStreamName, fanoutDurableConfig, inboxReaderConfig, inboxStream,
-  markLedgerRowRevoked, mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams, standaloneConnectOpts, timerWriterConsumerConfig,
+  markLedgerRowRevoked, mintCreds, mintLifecycleUid, newIdentity, sessionsBucket, setupSpaceStreams, standaloneConnectOpts, timerWriterConsumerConfig, walkKvLatest,
   type SessionLedgerRow,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -54,14 +55,19 @@ try {
   check("revoked root and child rows remain stored but count as neither live nor root", revoked.complete && revoked.state === "quiescent" &&
     revoked.counts.liveAuthorityRows === 0 && revoked.counts.liveRootCredentialRows === 0, revoked);
 
-  const ledger = kvSessionLedger(authKv);
-  const session = async (lifeMs: number): Promise<SessionLedgerRow> => {
-    const sessionId = mintLifecycleUid(), instanceId = mintLifecycleUid(), endpoint = "org.example.quiet";
+  // The session ledger is its OWN store (SPEC 13.6/13.12). Planting these rows in the auth store
+  // is what the census used to read, and a census that reads the auth store reports a space with
+  // live sessions as settled.
+  const sessionsKv = await new Kvm(writer).open(sessionsBucket(space));
+  const ledger = kvSessionLedger(sessionsKv);
+  const session = async (lifeMs: number, scope?: string): Promise<SessionLedgerRow> => {
+    const sessionId = mintLifecycleUid(), instanceId = scope ?? mintLifecycleUid(), endpoint = "org.example.quiet";
     const row: SessionLedgerRow = { sessionId, endpoint, serving: { instanceId, epoch: 1 },
       holder: { principal: "local.worker", lifecycleUid: actor.mapping.lifecycleUid }, grantSig: "owned-ledger-fixture",
       credCaller: `${actor.mapping.lifecycleUid}.${sessionId}.c`, credServing: `${endpointToken(endpoint)}.${instanceId}.${sessionId}.s`,
       revoked: { caller: false, serving: false }, state: "issuing", exp: Date.now() + lifeMs };
-    assert.equal(await ledger.createIssuing(row), "created"); assert.equal((await ledger.read(sessionId))?.state, "issuing");
+    const at = scope === undefined ? ledger : kvSessionLedger(sessionsKv, scope);
+    assert.equal(await at.createIssuing(row), "created"); assert.equal((await at.read(sessionId))?.state, "issuing");
     return row;
   };
   const row = await session(60_000), issuing = await observe();
@@ -97,11 +103,27 @@ try {
   await ledger.markRevoked(expiredActive.sessionId, expiredActive.credCaller); await ledger.markRevoked(expiredActive.sessionId, expiredActive.credServing);
   check("the final positive control is quiescent without deleting ledger history", (await observe()).state === "quiescent" &&
     (await ledger.read(row.sessionId))?.state === "closed" && (await ledger.read(expired.sessionId))?.state === "expired" && (await ledger.read(expiredActive.sessionId))?.state === "expired");
+
+  // A row under the INSTANCE-SCOPED key is the same authority and is counted the same way.
+  const scopeId = mintLifecycleUid();
+  const scoped = await session(60_000, scopeId), scopedSeen = await observe();
+  check("a session row under the instance-scoped key is unsettled authority too",
+    scopedSeen.complete && scopedSeen.state === "active" && scopedSeen.counts.unsettledAuthorityRows > 0, scopedSeen);
+  const scopedLedger = kvSessionLedger(sessionsKv, scopeId);
+  await scopedLedger.transitionTerminal(scoped.sessionId, "expired");
+  await scopedLedger.markRevoked(scoped.sessionId, scoped.credCaller); await scopedLedger.markRevoked(scoped.sessionId, scoped.credServing);
+  check("collecting the scoped row clears its debt", (await observe()).state === "quiescent");
+  // The census reads this store with `STREAM.MSG.GET`, which cannot be limited to a subject, so the
+  // bound on what it can read is the store's own content. This names every family in it: both
+  // session key shapes and nothing else.
+  const families = new Set((await walkKvLatest(sessionsKv, ">")).map(e => e.key.split(".").length === 3 ? "session.<instanceId>.<sessionId>" : e.key.startsWith("session.") ? "session.<sessionId>" : e.key));
+  check("the sessions store holds the two session key shapes and nothing else",
+    families.size === 2 && families.has("session.<sessionId>") && families.has("session.<instanceId>.<sessionId>"), [...families]);
 } catch (error) {
   check(`harness: ${error instanceof Error ? error.stack : String(error)}`, false);
 } finally {
   await writer?.close(); await fx.close();
-  if (passed() + failed() !== 14) check(`cell count: ran ${passed() + failed()}, expected 14`, false);
+  if (passed() + failed() !== 17) check(`cell count: ran ${passed() + failed()}, expected 17`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);

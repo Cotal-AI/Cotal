@@ -3,8 +3,12 @@ import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessObject, AccessPerson, AccessPrincipal, AccessRule, AccessSelector,
 } from "./access-evaluator.js";
 
+/** Told once for each fixpoint a decision runs, with the action and object it decides. */
+export type FixpointObserver = (label: "holders" | "payloadHolders", action: AccessAction, object: AccessObject) => void;
+
 /** The records an evaluation reads, already validated and indexed. */
 export type Records = {
+  readonly observe?: FixpointObserver;
   readonly rules: readonly AccessRule[];
   readonly assignments: ReadonlyMap<string, readonly AccessAssignment[]>;
   readonly people: ReadonlyMap<string, AccessPerson>;

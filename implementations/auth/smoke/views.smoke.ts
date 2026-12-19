@@ -91,6 +91,18 @@ await rejects("managerInstanceId refuses to mint without manager-caller",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "admin", scope: ["admin"], lifecycleUid: smokeUid, managerInstanceId: "m".repeat(26) }), "valid only with view");
 await rejects("session-caller refuses to mint without a session claim",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", lifecycleUid: smokeUid }), "come together or not at all");
+{
+  // The serving instance is optional on the claim: a bearer minted before the field existed carries
+  // none, and one that carries it round-trips with the same instance.
+  const scoped = { ...SESSION, sessionId: mintSessionId(), instanceId: "i".repeat(26) };
+  const token = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", scope: [], lifecycleUid: smokeUid, session: scoped });
+  const v = await validateUserToken(token, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
+  check("a session claim that names the serving instance round-trips mint → validate",
+    v.act.session?.instanceId === scoped.instanceId && v.act.session.sessionId === scoped.sessionId, v.act.session);
+  await rejects("a session claim whose instance is not a lifecycle token refuses to mint",
+    () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", scope: [], lifecycleUid: smokeUid, session: { ...SESSION, instanceId: "Not-A-Token" } }),
+    "serving instance");
+}
 await rejects("a session claim refuses to mint with another view",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "admin", scope: ["admin"], lifecycleUid: smokeUid, session: SESSION }), "come together or not at all");
 await rejects(

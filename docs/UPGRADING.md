@@ -7,6 +7,18 @@ decisions. This release adds read-side support; it does not add an owner control
 `see`. The shipped deployment has no receipt source wired in this release. Upgrading does not
 record an On or a Stop.
 
+## Endpoint presence checks
+
+This update adds the authority's read-only endpoint presence check. Updating a space does not
+activate `see`, alter credentials, or change which endpoints are listed.
+
+## Registry client compatibility
+
+Core clients can list endpoints from either registry revision 1 or revision 2. Hosts continue
+to serve revision 1, so existing clients still work and credentials need no reissue. Update
+callers before any future cutover to revision 2. Earlier clients refuse its listing contract
+with `contract-mismatch`.
+
 ## Terminal sessions verified against the manager's signing key
 
 On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager

@@ -157,7 +157,8 @@ export async function observeSpaceQuiescenceInWorker(opts: SpaceQuiescenceOption
     }
     const auth = await kvm.open(resources.auth, { allow_direct: false });
     const records = await kvm.open(resources.records, { allow_direct: false });
-    const authority = await observeAuthorityQuiescence(auth, records, { space: opts.space, accountPublicKey: opts.accountPublicKey, nowMs: startedAt });
+    const sessions = await kvm.open(resources.sessions, { allow_direct: false });
+    const authority = await observeAuthorityQuiescence(auth, records, sessions, { space: opts.space, accountPublicKey: opts.accountPublicKey, nowMs: startedAt });
     if (finished) return result;
     result.counts.authRecords = authority.authRecords;
     result.counts.records = authority.lifecycleRecords;

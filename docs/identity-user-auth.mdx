@@ -427,7 +427,12 @@ exchange face only `channel-writer`, `channel-purger`, `manager-caller`, `sessio
 
 The `session-caller` view is how `cotal attach` opens a seat's session on a user-auth mesh. It needs
 no ledger scope, because the session grant is the authority. The exchange takes the grant with the
-login proof and leader-reads the redeemed `session.<id>` row. It issues the bearer only when the row
+login proof and leader-reads the redeemed session row. It reads it at
+`session.<instance>.<id>`, under the serving manager the grant names, and falls back to the older
+`session.<id>` only when nothing has ever been written at the scoped key. A deleted scoped row ends
+the session rather than sending the read to the older key, and a row under a scoped key must name
+that manager. This release writes the older key alone, so the scoped read changes no session yet.
+It issues the bearer only when the row
 names that same session, is active and unexpired, its signature equals the presented grant's, its holder is this owner and
 actor at this lifecycle, its endpoint and serving epoch match, and the serving manager's gate is open
 at that epoch. When that manager's service status declares its session signing anchors, the exchange
@@ -466,6 +471,19 @@ during a failed read. Retry and diagnostic memory each retain at most 1024 keys.
 Closing the auth service aborts its session sweep and waits for its current broker call, bounded
 by that call's own timeout. Connections admitted before these authenticated records were
 introduced cannot be selected this way and end at their existing expiry.
+
+The auth service also ends sessions that ran out of time. A session is normally closed by the
+manager serving it, and the case this pass covers is a manager that crashed, was killed or lost its
+connection, where nothing on that side runs again. Every 30 seconds the service walks the session
+store, and for each session past its expiry it sets the row to `expired` and revokes both per-session
+credentials. A credential is marked revoked on the row only once its revoke succeeded, so a failure
+leaves the mark unset and a later pass retries that one credential. A row that is already closed and
+still owes a revoke is picked up the same way. A pass reads at most 64 keys and continues from there
+on the next pass, re-reading each key before it acts on it, and starts again from the beginning of
+the store when it reaches the end. The pass never deletes a row: a session row that is gone takes
+both credential ids with it, so a deleted key is reported as corruption with a line naming the key.
+`sessionSweepMs` sets the interval for a hosted service between 100 and 3600000 milliseconds. There
+is no flag for it and no request field sets it.
 
 The auth-store receipt family contains session ids, holder principals and lifecycle ids.
 Profiles holding body-selected auth-store reads can read those values, including remote manager

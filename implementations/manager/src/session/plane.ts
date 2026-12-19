@@ -50,7 +50,8 @@ const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
  *  KV (never the auth bucket — §13.9 subject-blindness confinement). Drives the SAME core row/key
  *  types as implementations/auth's ledger with the manager's own KV CAS: the
  *  one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are revision-pinned
- *  updates (a lost CAS returns false / retries on the next sweep, never a silent overwrite). */
+ *  updates (a lost CAS returns false, and the auth service's §13.6 sweep retries it, never a silent
+ *  overwrite). */
 export function kvManagerSessionLedger(source: KV | (() => KV)): SessionLedger {
   const currentKv = typeof source === "function" ? source : () => source;
   const dec = (v: Uint8Array): SessionLedgerRow => JSON.parse(new TextDecoder().decode(v)) as SessionLedgerRow;
@@ -96,7 +97,7 @@ export function kvManagerSessionLedger(source: KV | (() => KV)): SessionLedger {
       if (credId === row.credCaller) row.revoked.caller = true;
       else if (credId === row.credServing) row.revoked.serving = true;
       else return;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); } catch { /* the next sweep retries */ }
+      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); } catch { /* the auth service's sweep retries */ }
     },
   };
 }
@@ -250,7 +251,7 @@ export class ManagerSessionPlane {
     } catch (e) {
       this.#registry.remove(sessionId);
       // A failure anywhere after the one-use was burned leaves a row that must not stay live: mark
-      // it terminal and revoke whatever was staged. Best-effort — the §13.6 expiry sweep is the
+      // it terminal and revoke whatever was staged. Best-effort — the auth service's §13.6 sweep is the
       // durable backstop, and the original refusal is what the caller must see.
       await this.#collect(sessionId, "closed").catch(() => {});
       throw e;
@@ -273,7 +274,7 @@ export class ManagerSessionPlane {
    * Retire one session's serving side. ORDER IS LOAD-BEARING: the connection closes FIRST and
    * unconditionally, because closing it is the immediate kill and must not be contingent on a
    * durable write succeeding. The ledger transition and the credential revoke follow; if either
-   * fails the rail is already dead, the row keeps its unmarked credential id, and §13.6's sweep
+   * fails the rail is already dead, the row keeps its unmarked credential id, and the auth service's sweep
    * retries exactly that id on every later pass. Idempotent.
    */
   async #teardown(sessionId: string, state: SessionTerminalState = "closed"): Promise<void> {
@@ -287,7 +288,7 @@ export class ManagerSessionPlane {
   }
 
   /** Move the ledger row terminal and revoke the serving credential by name, marking the revoke
-   *  only when it SUCCEEDED (§13.6: an unmarked id is what makes the sweep's retry real). */
+   *  only when it SUCCEEDED (§13.6: an unmarked id is what makes the auth service's retry real). */
   async #collect(sessionId: string, state: SessionTerminalState): Promise<void> {
     let row: SessionLedgerRow | undefined;
     try { row = await this.#ledger.read(sessionId); } catch { /* unreadable: the sweep still collects it */ }
@@ -297,7 +298,7 @@ export class ManagerSessionPlane {
       await this.#deps.servingCredential.revoke(row.credServing);
       await this.#ledger.markRevoked(sessionId, row.credServing);
     } catch {
-      /* the mark stays unset — the §13.6 sweep retries exactly this id */
+      /* the mark stays unset — the auth service's §13.6 sweep retries exactly this id */
     }
   }
 

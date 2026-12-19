@@ -56,6 +56,7 @@ import {
   serveIssuanceGateKv,
   type EndpointGateRow,
   sessionLedgerKey,
+  sessionLedgerKeyAt,
   assertSessionStateTransition,
   sweepSessionRow,
   SESSION_TERMINAL_STATES,
@@ -141,7 +142,7 @@ export async function openSessionAuthStore(nc: NatsConnection, space: string): P
 
 // ---- the session ledger over session.<sessionId> rows ------------------------------------------
 
-function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
+function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRow {
   let o: unknown;
   try {
     o = JSON.parse(dec.decode(raw));
@@ -163,10 +164,16 @@ function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
     typeof r.state !== "string" || !states.includes(r.state) || !uint(r.exp)
   )
     throw new EpEnvelopeError("internal", `the session row ${key} does not validate; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  // KEY BINDING: the embedded sessionId MUST equal the `session.<id>` key, so a key-mismatched
-  // poison row can never make a transition/sweep/release act on a DIFFERENT session.
-  if (key !== sessionLedgerKey(r.sessionId))
-    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${sessionLedgerKey(r.sessionId)}); a key-mismatched row never authorizes (SPEC 13.6)`);
+  // KEY BINDING: the embedded sessionId MUST equal the key the row was read at, so a
+  // key-mismatched poison row can never make a transition/sweep/release act on a DIFFERENT
+  // session. Under a scoped key the row must also name THAT key's serving instance: a row under
+  // one instance's subtree that names another is that instance's row by its own account, and
+  // acting on it here would let a credential narrowed to one instance collect another's session.
+  const expected = scope === undefined ? sessionLedgerKey(r.sessionId) : sessionLedgerKeyAt(scope, r.sessionId);
+  if (key !== expected)
+    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${expected}); a key-mismatched row never authorizes (SPEC 13.6)`);
+  if (scope !== undefined && r.serving.instanceId !== scope)
+    throw new EpEnvelopeError("internal", `the session row at ${key} names serving instance "${r.serving.instanceId}", not the instance its key scopes it to; a cross-instance row never authorizes (SPEC 13.6)`);
   // CREDENTIAL-ID BINDING: each id must be the DETERMINISTIC per-party coordinate, so a
   // semantically poisoned row cannot swap the caller/serving rails.
   if (r.credCaller !== callerCredId(r.holder.lifecycleUid, r.sessionId) || r.credServing !== servingCredId(r.endpoint, r.serving.instanceId, r.sessionId))
@@ -174,11 +181,27 @@ function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
   return r as SessionLedgerRow;
 }
 
+/** A sessions-store handle that can read and CAS a row and cannot remove one. */
+export type SessionRowStore = Pick<KV, "get" | "create" | "update">;
+
 /** The real-KV {@link SessionLedger}: create-only CAS for the one-use `issuing` row,
- *  revision-pinned CAS for every transition, monotonic states enforced on the write path. */
-export function kvSessionLedger(kv: KV): SessionLedger {
+ *  revision-pinned CAS for every transition, monotonic states enforced on the write path.
+ *
+ *  With `instanceId`, every key is the §13.6 INSTANCE-SCOPED shape
+ *  (`session.<instanceId>.<sessionId>`) and a row must name that instance; without it, the older
+ *  `session.<sessionId>`. The sweep binds one of these per key it walks, so the two shapes share
+ *  ONE parser, one CAS discipline and one marker rule instead of a second adapter that could
+ *  disagree with this one.
+ *
+ *  The handle is narrowed to {@link SessionRowStore}: a session row is never deleted (a deleted row
+ *  takes both credential ids with it, §13.12), and a KV delete is a publish to the row's OWN subject
+ *  with a `KV-Operation` header, so no subject grant can exclude it. The TYPE is what excludes it —
+ *  no `delete` or `purge` call compiles against this handle. */
+export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): SessionLedger {
+  const keyOf = (sessionId: string): string =>
+    instanceId === undefined ? sessionLedgerKey(sessionId) : sessionLedgerKeyAt(instanceId, sessionId);
   const readEntry = async (sessionId: string) => {
-    const key = sessionLedgerKey(sessionId);
+    const key = keyOf(sessionId);
     const entry = await kv.get(key);
     if (!entry) return undefined;
     // A DEL/PURGE marker is CORRUPTION, never absence: session rows are terminal-state
@@ -187,7 +210,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
     // reconciliation ("nothing to reconcile") and every sweep.
     if (entry.operation !== "PUT")
       throw new EpEnvelopeError("failed-precondition", `the session row ${key} carries a ${entry.operation} marker; a session row is never deleted (corruption, not absence, SPEC 13.12)`);
-    return { row: parseRow(entry.value, key), revision: entry.revision };
+    return { row: parseRow(entry.value, key, instanceId), revision: entry.revision };
   };
   return {
     async read(sessionId) {
@@ -195,7 +218,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
     },
     async createIssuing(row) {
       try {
-        await kv.create(sessionLedgerKey(row.sessionId), enc.encode(JSON.stringify(row)));
+        await kv.create(keyOf(row.sessionId), enc.encode(JSON.stringify(row)));
         return "created";
       } catch (e) {
         if (isCasLoss(e)) return "exists";
@@ -206,7 +229,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
       const cur = await readEntry(sessionId);
       if (!cur || cur.row.state !== "issuing") return false;
       try {
-        await kv.update(sessionLedgerKey(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: "active" })), cur.revision);
+        await kv.update(keyOf(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: "active" })), cur.revision);
         return true;
       } catch (e) {
         if (isCasLoss(e)) return false; // a racing close/sweep/barrier won
@@ -220,7 +243,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
         if ((SESSION_TERMINAL_STATES as readonly string[]).includes(cur.row.state)) return false;
         assertSessionStateTransition(cur.row.state, to);
         try {
-          await kv.update(sessionLedgerKey(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: to })), cur.revision);
+          await kv.update(keyOf(sessionId), enc.encode(JSON.stringify({ ...cur.row, state: to })), cur.revision);
           return true;
         } catch (e) {
           if (isCasLoss(e)) continue; // re-read: terminal now → false; still live → retry the pin
@@ -238,7 +261,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
           throw new EpEnvelopeError("failed-precondition", `credential ${credentialId} is not named by session ${sessionId}; marks are by-name (SPEC 13.6)`);
         if (cur.row.revoked[which]) return;
         try {
-          await kv.update(sessionLedgerKey(sessionId), enc.encode(JSON.stringify({ ...cur.row, revoked: { ...cur.row.revoked, [which]: true } })), cur.revision);
+          await kv.update(keyOf(sessionId), enc.encode(JSON.stringify({ ...cur.row, revoked: { ...cur.row.revoked, [which]: true } })), cur.revision);
           return;
         } catch (e) {
           if (isCasLoss(e)) continue;
@@ -415,6 +438,29 @@ export interface SessionHookDeps {
   now?: () => number;
 }
 
+/** Revoke ONE per-session credential by id against the AUTH store's normative credential-ledger
+ *  row, marking it revoked (monotonic). A NEVER-STAGED id re-revokes successfully (idempotent — the
+ *  refuse-and-collect path and the sweep's terminal-row retry both revoke ids whose stage may not
+ *  have run); an existing row's marker/parse discipline stays loud.
+ *
+ *  Standalone because the two parties that revoke live in DIFFERENT stores: the credential rows are
+ *  auth-store families (`cred.`, `epcred.`), while a session row sits in the dedicated sessions
+ *  store. The §13.6 sweep drives session rows from that store and revokes through THIS seam, so
+ *  both paths revoke by the same rule rather than through two implementations. */
+export function sessionCredentialRevoker(store: SessionAuthStore, registry: LifecycleRegistry): SessionRedemptionHooks["revokeCredential"] {
+  assertStore(store);
+  registryStores(registry); // brand check: a hand-assembled registry never authorizes a revoke
+  if (registry.space !== store.space)
+    throw new EpEnvelopeError("failed-precondition", `the lifecycle registry is bonded to space "${registry.space}", not the auth store's "${store.space}"; cross-space authority never composes (SPEC 13.12)`);
+  return async (id: string) => {
+    const key = credLedgerKey(id);
+    const entry = await store.kv.get(key);
+    if (!entry) return; // a dead (never-staged) id re-revokes successfully
+    if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
+    await markLedgerRowRevoked(store.kv, key);
+  };
+}
+
 /** Build the production {@link SessionRedemptionHooks} over the branded auth store + the
  *  sealed D13 registry/reader (both brands enforced — a hand-assembled context never
  *  authorizes, at construction for the store/registry and at first use for the reader). */
@@ -575,16 +621,7 @@ export function sessionRedemptionHooks(deps: SessionHookDeps): SessionRedemption
       }
     },
     releaseCredential: release,
-    async revokeCredential(id) {
-      // Route to the NORMATIVE ledger row and mark it revoked (monotonic). A NEVER-STAGED id
-      // re-revokes successfully (idempotent — the refuse-and-collect path revokes ids whose
-      // stage may not have run); an existing row's marker/parse discipline stays loud.
-      const key = credLedgerKey(id);
-      const entry = await kv.get(key);
-      if (!entry) return; // a dead (never-staged) id re-revokes successfully
-      if (key.startsWith("cred.")) await assertOrdinaryRegistryMutation(registry, { lifecycleUid: key.split(".")[1] });
-      await markLedgerRowRevoked(kv, key);
-    },
+    revokeCredential: sessionCredentialRevoker(deps.store, registry),
     ...(now ? { now } : {}),
   };
 }

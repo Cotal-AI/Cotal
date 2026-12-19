@@ -7,8 +7,18 @@
 import { EVENT_CHANNEL_PREFIX } from "./event-channel.js";
 import { eventPayloadReadSubjects, eventPayloadSubject } from "./event-payloads.js";
 import { channelRoute } from "./plugin-channel-route.js";
-import { assertValidChannel, chatSubject, spacePrefix, subjectsOverlap } from "./subjects.js";
+import { assertValidChannel, chatSubject, spacePrefix, subjectPatternCovers, subjectsOverlap } from "./subjects.js";
 import type { MintOpts } from "./provision-jwt.js";
+
+/** The routes no deny row overlaps. A pinned history create is kept only for these: the allowed part of a wider filter is not a finite set of filters, so a create that overlaps a deny is omitted. */
+export function routesClearOf<T extends { readonly subject: string }>(routes: readonly T[], denied: readonly string[]): T[] {
+  return routes.filter(route => !denied.some(deny => subjectsOverlap(deny, route.subject)));
+}
+
+/** The routes a deny row does not wholly cover: the reads a credential still has. */
+export function routesNotCovered<T extends { readonly subject: string }>(routes: readonly T[], denied: readonly string[]): T[] {
+  return routes.filter(route => !denied.some(deny => subjectPatternCovers(deny, route.subject)));
+}
 
 const OWNER_TOKEN = /^[A-Za-z0-9_]+$/;
 

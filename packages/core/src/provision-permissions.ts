@@ -1,7 +1,8 @@
 import { spaceQuiescenceReaderGrants } from "./space-quiescence-resources.js";
-import { eventPayloadReadSubjects, eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
-import { channelPolicy } from "./channel-policy.js";
-import { spacePrefix, chatWildcard, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
+import { eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
+import { channelPolicy, routesClearOf, routesNotCovered } from "./channel-policy.js";
+import { observerPermissions } from "./provision-observer-permissions.js";
+import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
 import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
@@ -263,6 +264,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     for (const input of AGENT_CHANNEL_POLICY)
       if (opts[input] !== undefined)
         throw new Error(`permissionsFor: ${input} is agent channel policy and "${profile}" mints no channel rows, so it would be dropped (SPEC 15.4)`);
+  if (opts.governedRead !== undefined && profile !== "observer" && profile !== "admin")
+    throw new Error(`permissionsFor: governedRead is the observer and admin read policy and "${profile}" mints no governed rows, so it would be dropped (SPEC 15.4)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
   if (opts.environmentManager) throw new Error(`permissionsFor: environmentManager pins cannot ride ${profile}`);
   if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled); // scoped server-side Plane-3 infra
@@ -429,112 +432,12 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   const PAYLOAD = eventPayloadStream(space);
   const KV = `KV_${presenceBucket(space)}`;
   const CHKV = `KV_${channelBucket(space)}`; // channel registry (read-only for everyone)
-  const MEMKV = `KV_${membershipBucket(space)}`; // derived graph membership feed (read-only — dashboard)
   const DLVKV = `KV_${deliveryBucket(space)}`; // delivery lease/readiness (read-only — Component 6 health)
   // Validate both principal tokens; the reply inbox keys on the connection nkey (see MintPrincipal).
   principalKey(pr.owner, pr.actor);
   const inbox = `_INBOX_${pr.connId}.>`;
 
-  if (profile === "observer" || profile === "admin") {
-    // Read-only: live feed via tap, history + presence via ephemeral/ordered consumers it
-    // creates on CHAT + the presence KV. No chat/inst/svc/ctl publish → can't post.
-    //   observer — sub chat.> only; DM_<space>/svc never named → DMs + anycast structurally
-    //     invisible (step-6 inbox scoping means it can't sniff deliveries either).
-    //   admin — sub widened to the MESSAGING plane, enumerated (SPEC 13.9/13.11): the
-    //     dashboard's tap also sees DMs (inst.>) and anycast (svc.>) live, PLUS DM-stream read
-    //     verbs so it can backfill DM history. A deliberate god-view over messaging only: a
-    //     space-wide `>` would additionally plain-subscribe every v0.4 endpoint request rail
-    //     (collecting the reply nonces the queue-qualified-only rule protects) and every
-    //     core-only session frame, so the ep/epe/epf/epj/ept/epr/epw/eps/epc planes are
-    //     deliberately excluded. DMs are plaintext + ACL-gated, so mint this only for a
-    //     trusted audit dashboard. CONSUMER.CREATE on DM_<space> is the DM-confidentiality
-    //     surface — granted here ONLY for this elevated read-only profile, never to agents.
-    const sub = [
-      ...eventPayloadReadSubjects(space, pr.owner, [], profile === "admin"),
-      ...(profile === "admin"
-        ? [chatWildcard(space), `${spacePrefix(space)}.inst.>`, `${spacePrefix(space)}.svc.>`, inbox]
-        : [chatWildcard(space), inbox]),
-    ];
-    // History readers (channelHistory, multiChannelHistory, dmHistory) are named consumers keyed on
-    // this connection's reader id (see MintPrincipal.readerId). The profile may delete exactly those
-    // names and no other consumer (#4123): each read deletes its readers when it ends, so polling no
-    // longer fills the stream's consumer limit.
-    const readerId = pr.readerId ?? pr.connId;
-    const readerDeletes = (stream: string) =>
-      Array.from({ length: HISTORY_READERS }, (_, i) => `$JS.API.CONSUMER.DELETE.${stream}.${historyReaderConsumer(readerId, i)}`);
-    const allow = [
-      `$JS.API.STREAM.INFO.${PAYLOAD}`,
-      ...eventPayloadReadSubjects(space, pr.owner, [], profile === "admin").flatMap(subject =>
-        Array.from({ length: HISTORY_READERS }, (_, i) => `$JS.API.CONSUMER.CREATE.${PAYLOAD}.${historyReaderConsumer(readerId, i)}.${subject}`)),
-      ...Array.from({ length: HISTORY_READERS }, (_, i) => [
-        `$JS.API.CONSUMER.INFO.${PAYLOAD}.${historyReaderConsumer(readerId, i)}`,
-        `$JS.API.CONSUMER.MSG.NEXT.${PAYLOAD}.${historyReaderConsumer(readerId, i)}`,
-      ]).flat(),
-      ...readerDeletes(PAYLOAD),
-      "$JS.API.INFO",
-      `$JS.API.STREAM.INFO.${CHAT}`,
-      `$JS.API.STREAM.INFO.${KV}`,
-      // NO stream-wide CONSUMER.DELETE on any stream this profile reads (#691). Its watch consumers
-      // are client-named ordered consumers (`oc_<nuid>_<serial>`, the serial bumped on every
-      // rebuild), so the only expressible grant for them is stream-wide, and stream-wide let one
-      // observer delete another principal's live watch cursors and the delivery daemon's fan-out
-      // durable. The broker reaps those consumers at their inactive threshold instead, and the
-      // client treats a refused delete of its own watch consumer as that designed outcome.
-      //
-      // history reader consumer: a multi-filter create can't encode its filter in the subject → bare
-      // form; the .> form covers the single-filter named create.
-      `$JS.API.CONSUMER.CREATE.${CHAT}`,
-      `$JS.API.CONSUMER.CREATE.${CHAT}.>`,
-      `$JS.API.CONSUMER.INFO.${CHAT}.>`,
-      `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.>`,
-      ...readerDeletes(CHAT),
-      `$JS.ACK.${CHAT}.>`,
-      `$JS.API.CONSUMER.CREATE.${KV}.>`, // kv.watch ordered consumer (roster is public)
-      `$JS.API.CONSUMER.INFO.${KV}.>`,
-      // Channel registry read (watch + direct kv.get + enriched listChannels) — config is
-      // world-readable. STREAM.MSG.GET is the verb kv.get() rides (the bucket has no allow_direct).
-      `$JS.API.STREAM.INFO.${CHKV}`,
-      `$JS.API.STREAM.MSG.GET.${CHKV}`,
-      `$JS.API.CONSUMER.CREATE.${CHKV}.>`,
-      `$JS.API.CONSUMER.INFO.${CHKV}.>`,
-      // Derived graph-membership feed (broker-sourced who-is-subscribed) — watch + direct kv.get. The
-      // silent-reader set is sensitive, so read is admin/observer-only (this elevated profile), never an
-      // agent. Read-only: no `$KV.${membershipBucket}` publish — only the `membership-rw` cred writes it.
-      `$JS.API.STREAM.INFO.${MEMKV}`,
-      `$JS.API.STREAM.MSG.GET.${MEMKV}`,
-      // The snapshot read (`readMembership`) is paged batched Direct Gets whose request subject is the
-      // bare stream, binding no consumer (#4123): this profile may not delete a scan's consumer, so a
-      // consumer per read stayed to the inactive threshold and each refused delete was a broker log
-      // line. The reply subject is caller-chosen, the same vector the consumer create below already
-      // grants on this bucket, so the read reaches no byte the watch could not.
-      `$JS.API.DIRECT.GET.${MEMKV}`,
-      `$JS.API.CONSUMER.CREATE.${MEMKV}.>`,
-      `$JS.API.CONSUMER.INFO.${MEMKV}.>`,
-      // Delivery lease/readiness: READ-ONLY (STREAM.INFO + kv.get), the same pair the `agent` arm
-      // below already carries for its non-gating `cotal_channels` health surface. A read-only
-      // DIAGNOSTIC profile needs this axis for the same reason an agent does, and more: without it
-      // an operator-facing surface can only report the daemon's PROCESS, which is green while the
-      // responder is unbound (#1576). No `$KV.${deliveryBucket(space)}` publish — the lease has
-      // exactly one writer, the `delivery` cred, and that is unchanged here.
-      `$JS.API.STREAM.INFO.${DLVKV}`,
-      `$JS.API.STREAM.MSG.GET.${DLVKV}`,
-      "$JS.FC.>", // ordered-consumer flow control
-    ];
-    if (profile === "admin") {
-      // DM history backfill (dmHistory): same bare-form gotcha as CHAT — filter_subjects is
-      // plural so the create lands on the bare subject; the .> form covers named consumers.
-      allow.push(
-        `$JS.API.STREAM.INFO.${DM}`,
-        `$JS.API.CONSUMER.CREATE.${DM}`,
-        `$JS.API.CONSUMER.CREATE.${DM}.>`,
-        `$JS.API.CONSUMER.INFO.${DM}.>`,
-        `$JS.API.CONSUMER.MSG.NEXT.${DM}.>`,
-        ...readerDeletes(DM),
-        `$JS.ACK.${DM}.>`,
-      );
-    }
-    return { sub: { allow: sub }, pub: { allow } };
-  }
+  if (profile === "observer" || profile === "admin") return observerPermissions(profile, space, pr, opts);
 
   // ---- agent ----
   // No silent fallthrough: every non-agent profile is handled above, so anything else reaching here is a
@@ -604,7 +507,9 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     // old unfiltered DIRECT.GET.<CHAT> (which could fetch ANY message regardless of channel). The
     // name is the agent's own, so info/fetch/delete can't reach a peer's consumer. NO broad
     // CONSUMER.CREATE.<CHAT> / .> deny here: NATS deny beats allow, which would also kill these.
-    ...channelHistoryRows(chatHistD, readRoutes),
+    // A create whose filter overlaps a read deny is omitted: the allowed part of a wider filter is not a finite set of
+    // filters, and a consumer holds every message its filter matches (SPEC 15.4). The names go to the trusted reader.
+    ...channelHistoryRows(chatHistD, routesClearOf(readRoutes, policy.subscribeDeny)),
     `$JS.API.CONSUMER.INFO.${CHAT}.${chatHistD}`,
     `$JS.API.CONSUMER.MSG.NEXT.${CHAT}.${chatHistD}`,
     `$JS.API.CONSUMER.DELETE.${CHAT}.${chatHistD}`,
@@ -618,7 +523,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     // name. A client older than 0.163.0 does that during start, and a permitted read answers that
     // the consumer is absent, which that client treats as nothing to bind. A refused publish fails
     // the start. It gets NO grant on the INBOX (mixed pre-auth) stream either.
-    ...(allowSubscribe.length > 0 ? [
+    ...(routesNotCovered(readRoutes, policy.subscribeDeny).length > 0 ? [
       `$JS.API.CONSUMER.INFO.${DLV}.${dlvD}`,
       `$JS.API.CONSUMER.MSG.NEXT.${DLV}.${dlvD}`,
       `$JS.ACK.${DLV}.${dlvD}.>`,
