@@ -73,3 +73,45 @@ test('package removal stops the unit of every mode the worker accepts', () => {
   assert.deepEqual(workerModes.filter(mode => !prermModes.includes(mode)), [], 'missing from the prerm stop loop');
   assert.deepEqual(workerModes.filter(mode => !postrmModes.includes(mode)), [], 'missing from the postrm stop list');
 });
+
+// The package's maintainer scripts run as root while a package manager holds its lock: each fixes its own PATH and locale, and
+// none works inside the updater's state folder through a symlink. Setup refuses one; removal leaves it in place and still runs.
+// The behaviour itself, with a real symlink, is shown by the rootless reproduction recorded with the change.
+const hook = name => readFileSync(new URL(`command-line/linux-${name}`, installers), 'utf8');
+const SYMLINK_GUARD = 'if [ -L "$state" ]; then';
+
+test('each package hook fixes its PATH and locale before it runs anything', () => {
+  for (const name of ['postinst', 'prerm', 'postrm']) {
+    const body = hook(name).split('\n').filter(line => line !== '' && !line.startsWith('#'));
+    assert.deepEqual(body.slice(0, 2), ['PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH', 'LC_ALL=C; export LC_ALL'], name);
+  }
+});
+
+/** The text of the `if [ -L "$state" ]; then ... fi` block, and every use of the state folder before it. */
+function guarded(name) {
+  const text = hook(name);
+  const at = text.indexOf(SYMLINK_GUARD);
+  const block = at < 0 ? '' : text.slice(at, text.indexOf('\nfi\n', at));
+  const usesBefore = [...text.slice(0, Math.max(at, 0)).matchAll(/"\$state(\/[^"]*)?"/g)].map(match => match[0]);
+  return { at, block, usesBefore };
+}
+
+test('setup refuses a state folder that is a symlink, loudly, before it uses the folder', () => {
+  const { at, block, usesBefore } = guarded('postinst');
+  assert.ok(at > 0, 'the guard exists');
+  assert.match(block, />&2/, 'it names the symlink on stderr');
+  assert.match(block, /\bexit 1\b/, 'and fails');
+  assert.deepEqual(usesBefore, [], 'nothing uses the state folder before the guard');
+});
+
+test('removal leaves a state folder symlink in place with one warning, and still stops the units', () => {
+  for (const name of ['prerm', 'postrm']) {
+    const { at, block, usesBefore } = guarded(name);
+    assert.ok(at > 0, `${name}: the guard exists`);
+    assert.match(block, />&2/, `${name}: a warning on stderr`);
+    assert.doesNotMatch(block, /\bexit 1\b/, `${name}: removal is not refused`);
+    assert.deepEqual(usesBefore, [], `${name}: nothing uses the state folder before the guard`);
+    assert.match(hook(name), /systemctl stop/, `${name}: the units are still stopped`);
+  }
+});
+
