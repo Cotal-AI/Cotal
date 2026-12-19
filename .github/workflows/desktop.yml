@@ -119,7 +119,14 @@ jobs:
     # The render suite grows with every case. At 1,018 cases it took 35 to 41 minutes on a hosted runner,
     # and the two steps after it take about 5 more. At 45 the job was cancelled in the Rule 0 step with
     # every case so far passing.
-    timeout-minutes: 75
+    #
+    # Measured on the last three tag runs, `pnpm --dir desktop test:render` alone took 59.5, 61.0 and
+    # 65.7 minutes (v0.211.3, v0.212.0, v0.213.0) and the whole job 64.5, 66.7 and 72.0. At 72 of 75 the
+    # next cut would have been cancelled with every case passing, which is the one failure mode this
+    # number exists to avoid, and a version-PR run skips render so nothing would have shown it first.
+    # 110 holds that trend for several more cuts. The growth itself is the thing to fix and is tracked
+    # separately; raising the ceiling is not a fix for it.
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
