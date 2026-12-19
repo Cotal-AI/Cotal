@@ -39,7 +39,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
 /** Source with comments removed. EVERY source-reading cell below uses this. The `extension.ts`
  *  cells stripped comments and said why — prose that MENTIONS a flag would otherwise be counted as
- *  a launch shape — and then the `mcp.ts` and `agent.ts` cells read raw source ten lines later, so
+ *  a launch shape — and then the `mcp-worker.ts` and `agent.ts` cells read raw source ten lines later, so
  *  a comment naming `whenConnected` satisfied them with the call deleted. A review found that; the
  *  defence now lives in one helper instead of in one cell's discipline. */
 const strip = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
@@ -77,9 +77,11 @@ check("BOTH pass --plugin-dir, so the plugin's hooks are actually loaded",
 
 // ---- 3. the emitter race ----
 // The event plane lives in `claude-events.ts`, which the MCP server and the personal native host
-// both build; its emitter factory is the guarded start. `mcp.ts` still owns the shutdown order.
+// both build; its emitter factory is the guarded start. The shutdown order lives in the worker's
+// own `close`, which moved out of `mcp.ts` into `mcp-worker.ts`: reading the old path left the
+// ordering cell asking a file that no longer stops anything.
 const plane = strip(read("src/claude-events.ts"));
-const mcp = strip(read("src/mcp.ts"));
+const worker = strip(read("src/mcp-worker.ts"));
 const iWait = plane.indexOf("await waitLive(");
 const iStart = plane.indexOf("return AguiEmitter.start");
 console.log("\nthe emitter — it must not start against an unbound endpoint:");
@@ -103,9 +105,9 @@ check("event pumps use the same connection wait as emitter startup",
   /\n\s*waitLive,\s*\n\s*\}\);/.test(plane));
 check("an existing bind without live transport cannot release the event wait",
   /if \(agent\.connected && agent\.transportConnected\) \{ release\(\); resolve\(\); \}/.test(plane));
-const iAbort = mcp.indexOf("plane?.stop();");
+const iAbort = worker.indexOf("plane?.stop();");
 check("shutdown cancels event waiting before it closes the endpoint",
-  /stop: \(\) => stop\.abort\(\)/.test(plane) && iAbort !== -1 && iAbort < mcp.indexOf("await agent.stop();"));
+  /stop: \(\) => stop\.abort\(\)/.test(plane) && iAbort !== -1 && iAbort < worker.indexOf("await agent.stop();"));
 
 const agent = strip(readFileSync(join(root, "..", "connector-core", "src", "agent.ts"), "utf8"));
 check("connector-core exposes a PUBLIC bounded wait for callers outside the op methods",
