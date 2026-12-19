@@ -1,0 +1,121 @@
+/**
+ * Live cells for history and stream reads (SPEC 15.4, JetStream paragraph), run on the broker of
+ * access-lowering.smoke.ts. One fixture: a stored message on an allowed and on another channel, an
+ * agent that may read the allowed one, and an observer and an admin.
+ *
+ *  K1  an allowed concrete-filter history read succeeds, and so does the fetch from its consumer
+ *  H2  no stream-wide DIRECT.GET or STREAM.MSG.GET on CHAT or the event payload stream: the broker refuses each
+ */
+import {
+  chatHistDurable, chatStream, chatSubject, createSpaceAuth, DEV_OWNER, eventPayloadStream, historyReaderConsumer, mintCreds, mintLifecycleUid,
+  newIdentity, setupSpaceStreams,
+} from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
+
+export type LiveConn = { readonly nc: NatsConnection; readonly violations: { operation: string; subject: string }[] };
+
+export type Ck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
+
+export type HistoryEnv = {
+  readonly auth: Awaited<ReturnType<typeof createSpaceAuth>>;
+  readonly space: string;
+  readonly servers: string;
+  readonly open: (creds: string, id: string) => Promise<LiveConn>;
+  readonly cell: (name: string, body: (ck: Ck) => Promise<void> | void) => Promise<void>;
+};
+
+type Reader = { readonly label: string; readonly live: LiveConn; readonly id: string; readonly consumer: string };
+
+const enc = (value: string): Uint8Array => new TextEncoder().encode(value);
+const dec = (value: Uint8Array): string => new TextDecoder().decode(value);
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const field = (value: unknown, key: string): unknown => (typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined);
+
+async function api(nc: NatsConnection, subject: string, body: unknown): Promise<unknown> {
+  const reply = await nc.request(subject, enc(JSON.stringify(body)), { timeout: 3000 });
+  const parsed: unknown = JSON.parse(dec(reply.data));
+  return parsed;
+}
+
+/** One history read as the client makes it: a single-filter create, one pull, a delete. */
+async function readAllowed(reader: Reader, space: string, filter: string, expected: string, ck: Ck): Promise<void> {
+  const stream = chatStream(space);
+  const created = await api(reader.live.nc, `$JS.API.CONSUMER.CREATE.${stream}.${reader.consumer}.${filter}`, {
+    stream_name: stream,
+    action: "create",
+    config: {
+      name: reader.consumer, filter_subject: filter, ack_policy: "none", deliver_policy: "all", replay_policy: "instant",
+      mem_storage: true, inactive_threshold: 30_000_000_000,
+    },
+  });
+  ck.eq(`${reader.label}: the create on the allowed filter answers with its consumer`, [field(created, "error"), field(created, "name")], [undefined, reader.consumer]);
+  const next = await reader.live.nc.request(`$JS.API.CONSUMER.MSG.NEXT.${stream}.${reader.consumer}`, enc(JSON.stringify({ batch: 1, expires: 2_000_000_000 })), { timeout: 3000 });
+  ck.eq(`${reader.label}: the fetch returns the stored message`, dec(next.data), expected);
+  const removed = await api(reader.live.nc, `$JS.API.CONSUMER.DELETE.${stream}.${reader.consumer}`, {});
+  ck.eq(`${reader.label}: its own reader is deleted`, field(removed, "success"), true);
+}
+
+type Fixture = {
+  readonly agent: Reader;
+  readonly observer: Reader;
+  readonly admin: Reader;
+  readonly filter: string;
+  readonly stored: string;
+  readonly anySubject: string;
+};
+
+async function fixture(env: HistoryEnv): Promise<Fixture> {
+  const { auth, space } = env;
+  await setupSpaceStreams({ servers: env.servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  const poster = newIdentity();
+  const posting = await env.open(await mintCreds(auth, poster, "operator"), poster.id);
+  const stored = "the allowed message";
+  for (const [channel, text] of [["work.open", stored], ["work.other", "another channel"]] as const) {
+    const ack = await posting.nc.request(chatSubject(space, DEV_OWNER, poster.id, channel), enc(text), { timeout: 3000 });
+    const reply: unknown = JSON.parse(dec(ack.data));
+    if (field(reply, "stream") !== chatStream(space)) throw new Error(`the ${channel} message was not stored in ${chatStream(space)}`);
+  }
+  const agentId = newIdentity(), observerId = newIdentity(), adminId = newIdentity();
+  const uid = mintLifecycleUid();
+  const agentCreds = await mintCreds(auth, agentId, "agent", { lifecycleUid: uid, allowSubscribe: ["work.open"] });
+  return {
+    agent: { label: "agent", live: await env.open(agentCreds, agentId.id), id: agentId.id, consumer: chatHistDurable(DEV_OWNER, agentId.id, uid) },
+    observer: { label: "observer", live: await env.open(await mintCreds(auth, observerId, "observer"), observerId.id), id: observerId.id, consumer: historyReaderConsumer(observerId.id, 0) },
+    admin: { label: "admin", live: await env.open(await mintCreds(auth, adminId, "admin"), adminId.id), id: adminId.id, consumer: historyReaderConsumer(adminId.id, 0) },
+    filter: chatSubject(space, "*", "*", "work.open"),
+    stored,
+    anySubject: chatSubject(space, DEV_OWNER, poster.id, "work.other"),
+  };
+}
+
+export async function historyLiveCells(env: HistoryEnv): Promise<void> {
+  const f = await fixture(env);
+  const { space } = env;
+
+  await env.cell("K1 an allowed concrete history read and its fetch succeed", async ck => {
+    for (const reader of [f.agent, f.observer, f.admin]) {
+      await readAllowed(reader, space, f.filter, f.stored, ck);
+      ck.eq(`${reader.label}: the allowed read draws no violation`, reader.live.violations, []);
+    }
+    console.log("    K1 checked 3 readers: create, fetch and delete each succeeded");
+  });
+
+  await env.cell("H2 no stream-wide get is available, and the broker refuses each", async ck => {
+    await readAllowed(f.agent, space, f.filter, f.stored, ck);
+    let refused = 0;
+    for (const reader of [f.agent, f.observer, f.admin]) {
+      const attempts: string[] = [];
+      for (const stream of [chatStream(space), eventPayloadStream(space)])
+        attempts.push(`$JS.API.DIRECT.GET.${stream}`, `$JS.API.DIRECT.GET.${stream}.${f.anySubject}`, `$JS.API.STREAM.MSG.GET.${stream}`);
+      for (const subject of attempts) reader.live.nc.publish(subject, enc(JSON.stringify({ seq: 1 })), { reply: `_INBOX_${reader.id}.h2` });
+      await reader.live.nc.flush().catch(() => {});
+      await wait(500);
+      for (const subject of attempts) {
+        ck.ok(`${reader.label}: ${subject} is a permissions violation`, reader.live.violations.some(v => v.operation === "publish" && v.subject === subject));
+        refused++;
+      }
+      ck.eq(`${reader.label}: nothing else was refused`, reader.live.violations.filter(v => !attempts.includes(v.subject)), []);
+    }
+    console.log(`    H2 refused ${refused} stream-wide gets as the broker's own permission violation, after a read that succeeded`);
+  });
+}
