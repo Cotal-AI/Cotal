@@ -308,7 +308,8 @@ async function resolveDescription(
         throw new EpEnvelopeError("not-found", `command "${name}" has no compatible projected form`, undefined, "not-executed");
     }
   }
-  return { endpoint, owner, caller, responder, commands, ...(pinnedInstanceId !== undefined ? { pinnedInstanceId } : {}) };
+  return { endpoint, owner, caller, responder, commands, ...(pinnedInstanceId !== undefined ? { pinnedInstanceId } : {}),
+    ...(projectedCalls !== undefined ? { projected: true } : {}) };
 }
 
 function closureWalk(endpoint: string, opts: EndpointDiscoveryOptions, startedAt: number): () => ClosureWalk {

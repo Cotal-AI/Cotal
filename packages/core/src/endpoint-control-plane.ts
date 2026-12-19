@@ -392,7 +392,7 @@ export class EndpointControlPlane {
     if (opts.instanceId !== undefined) return this.describeService(endpoint, opts);
     if (opts.refresh) this.clearResolvedService(endpoint);
     const cached = this.resolvedServices.get(endpoint);
-    if (cached && ![...cached.commands.values()].some(command => command.projectedForms !== undefined)) return cached;
+    if (cached && !cached.projected) return cached;
     const surface = await discoverService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
       listing: this.listingCoordinates(), presentedPublish: this.conn.watchDeletePermissions.get(this.conn.nc)?.(),
     });
@@ -555,7 +555,7 @@ export class EndpointControlPlane {
       const needed = opts.follow ? [command, "goal-result"] : [command];
       const classSelected = opts.instanceId === undefined && opts.classInstanceId === undefined;
       const full = classSelected ? this.resolvedServices.get(endpoint) : undefined;
-      if (full && needed.every(name => full.commands.has(name) && !full.commands.get(name)?.projectedForms)) return full;
+      if (full && !full.projected && needed.every(name => full.commands.has(name))) return full;
       const cacheKey = [...needed].sort().join("\u0000");
       const commandCache = classSelected ? this.resolvedCommandServices.get(endpoint) : undefined;
       const cached = commandCache?.get(cacheKey);
@@ -572,7 +572,7 @@ export class EndpointControlPlane {
       assertCurrent();
       // Pinned resolves never enter either class cache. Narrow unpinned handles stay in their own
       // command-set cache, so they cannot truncate discovery or evict another command's handle.
-      if (classSelected && ![...svc.commands.values()].some(entry => entry.projectedForms !== undefined)) {
+      if (classSelected && !svc.projected) {
         let byCommand = this.resolvedCommandServices.get(endpoint);
         if (!byCommand) {
           byCommand = new Map();

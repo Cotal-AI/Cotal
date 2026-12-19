@@ -66,6 +66,8 @@ export interface ResolvedService {
   caller: EpCaller;
   responder: { instanceId: string; epoch: number };
   commands: Map<string, ResolvedCommand>;
+  /** The registry projected this invocation surface, which may be empty. */
+  projected?: true;
   /** Set when the service was resolved PINNED to one instance's `inst` route (`--on`):
    *  {@link invokeCommand} then routes commands to that exact instance, never the class `one` queue,
    *  so a multi-manager space can be addressed per-instance. Absent ⇒ class anycast (the default). */

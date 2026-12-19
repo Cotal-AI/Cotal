@@ -251,6 +251,21 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     assert.equal(hidden.responder, undefined);
     assert.equal(attempts.pinned.length, before);
   });
+  await t.test("an empty projected invocation handle does not hide discoverable metadata", async () => {
+    answer = resolveData(visibleRow);
+    const fresh = await endpointClient.discoverService(endpoint, { refresh: true });
+    assert.deepEqual([...fresh.commands.keys()], ["status", "run", "inspect"]);
+    const projected = await endpointClient.describeService(endpoint);
+    assert.equal(projected.commands.size, 0);
+    assert.equal(await endpointClient.describeService(endpoint), projected);
+    const metadata = (surface: typeof fresh) => [...surface.commands.values()].map(({ contract, ...command }) => ({
+      ...command, input: contract.input.closureDigest, output: contract.output.closureDigest,
+    }));
+    const afterCachedResolve = await endpointClient.discoverService(endpoint);
+    assert.deepEqual(metadata(afterCachedResolve), metadata(fresh));
+    const refreshed = await endpointClient.discoverService(endpoint, { refresh: true });
+    assert.deepEqual(metadata(refreshed), metadata(fresh));
+  });
   await t.test("a hidden class-only call remains refused without an instance epoch", async () => {
     const classOnly = await connect({ servers, user: "classonly", pass: "classonly" });
     t.after(() => classOnly.close());
