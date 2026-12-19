@@ -190,10 +190,11 @@ export class SessionSteerLane {
 
   private admit(d: SessionSteerDispatcher, open: () => boolean, req: SessionSteerRequest): Promise<SessionSteerAnswer> {
     if (!open()) return Promise.resolve(refuse("unavailable", "this agent is stopping"));
-    if (!this.room()) return Promise.resolve(refuse("resource-exhausted", "this agent holds too many session-steer keys now; try again later"));
     if (this.slot) return Promise.resolve(refuse("unavailable", "another session steer is being handed over; send again under a new key"));
     if (req.deadlineMs - (this.now() - req.receivedAt) < SESSION_STEER_MIN_BUDGET_MS)
       return Promise.resolve(refuse("unavailable", "too little of the request's time is left to hand the words over and answer"));
+    // Room is reclaimed only for a call that dispatches, in the step that binds its key.
+    if (!this.room()) return Promise.resolve(refuse("resource-exhausted", "this agent holds too many session-steer keys now; try again later"));
     return this.dispatch(d, req);
   }
 

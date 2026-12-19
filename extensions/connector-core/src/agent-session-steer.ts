@@ -34,8 +34,13 @@ export function sessionSteerHandler(lane: () => SessionSteerAttachment): EpPrinc
         deadlineMs: ctx.request.deadlineMs ?? 30_000, receivedAt: ctx.receivedAtMonotonicMs,
       }, ctx.signal);
       // A dispatch already made is answered by the lane; a serve that stops first answers unknown.
-      const stopped = new Promise<SessionSteerAnswer>((resolve) => ctx.signal.addEventListener("abort", () => resolve(STOPPED), { once: true }));
-      const answer = await Promise.race([sent, stopped]);
+      // The listener goes when the race settles, whichever side wins, so finished calls leave none.
+      let onStop!: () => void;
+      const stopped = new Promise<SessionSteerAnswer>((resolve) => {
+        onStop = () => resolve(STOPPED);
+        ctx.signal.addEventListener("abort", onStop, { once: true });
+      });
+      const answer = await Promise.race([sent, stopped]).finally(() => ctx.signal.removeEventListener("abort", onStop));
       if (answer.ok) return answer.output;
       throw new EpEnvelopeError(answer.code, answer.message, answer.heldId !== undefined ? [sessionSteerConflict(answer.heldId)] : undefined, answer.outcome);
     },

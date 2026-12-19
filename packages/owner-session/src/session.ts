@@ -109,13 +109,13 @@ export class NotServed extends Error {
   override readonly name = "NotServed";
 }
 
-const steering = (e: PresenceAgentEndpoint): boolean => e.steer === true || e.sessionSteer === true;
+// A row that claims both `steer` and `sessionSteer` is not one this reader trusts for either.
+const steering = (e: PresenceAgentEndpoint): boolean => (e.steer === true) !== (e.sessionSteer === true);
 
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
-    // A row that claims both is not one this reader trusts for either.
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true && e.sessionSteer !== true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
     sessionSteer: e.sessionSteer === true && e.steer !== true,
     turnNow: e.turnNow === true, prompts: p.prompts !== undefined,
     ...(steering(e) && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
