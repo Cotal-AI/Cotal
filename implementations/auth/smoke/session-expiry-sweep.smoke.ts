@@ -4,9 +4,14 @@
  * any more stops being authority on its own (SPEC §13.6).
  *
  * Every cell plants its row with the account's own connection and then reads it back through the
- * ledger. A credential the sweep must revoke is a REAL credential-ledger row, staged and finalized
- * through the shipped registry, so "revoked" is read off that row and not only off the mark the
+ * ledger. A credential the sweep must revoke is a REAL credential-ledger row, written through the
+ * shipped writer for its family, so "revoked" is read off that row and not only off the mark the
  * session row carries.
+ *
+ * Rows are planted under the INSTANCE-SCOPED key, because that is the only key whose row has its
+ * ids routed: a bare-key row carries no instance, so the rule binding a row to its own serving
+ * instance cannot hold it, and the sweep moves it terminal without revoking anything. One cell
+ * plants a bare-key row for exactly that.
  *
  * The second account runs NO auth service. It is the control: the census reads a planted row there
  * while nothing sweeps it, so "the census calls this unsettled" is not a race with the sweep.
@@ -18,14 +23,15 @@ import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { Kvm } from "@nats-io/kv";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
-  credRowKey, endpointToken, epAuthBucket, credsFromJwt, mintCreds, mintLifecycleUid, newIdentity,
-  parseLedgerRow, recordsBucket, sessionsBucket, setupSpaceStreams, standaloneConnectOpts,
-  type SessionLedgerRow,
+  credRowKey, credentialIdOf, epAuthBucket, epcredRowKey, credsFromJwt, MANAGER_ENDPOINT, mintCreds, mintLifecycleUid,
+  newIdentity, parseLedgerRow, recordsBucket, serveIssuanceGateKv, sessionsBucket, setupSpaceStreams,
+  standaloneConnectOpts,
+  type SessionCredentialRef, type SessionLedgerRow,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { activateLifecycle, openLifecycleRegistry } from "../src/lifecycle-registry.js";
 import { finalizeAgentMint, stageAgentMint } from "../src/credential-ledger.js";
-import { kvSessionLedger } from "../src/session-ledger.js";
+import { kvSessionLedger, openSessionAuthStore, sessionCredentialRevoker } from "../src/session-ledger.js";
 import { observeAuthorityQuiescence } from "../src/quiescence-authority.js";
 import { startAuthService } from "../src/index.js";
 import { sweepSessionStore } from "../src/session-store-sweep.js";
@@ -65,49 +71,124 @@ try {
   const uid = holder.mapping.lifecycleUid;
   const sessionsKv = await new Kvm(writer).open(sessionsBucket(space));
   const authKv = await new Kvm(writer).open(epAuthBucket(space));
-  const ledger = kvSessionLedger(sessionsKv);
-  const endpoint = "org.example.sweep";
+  const bareLedger = kvSessionLedger(sessionsKv);
 
-  /** Plant one session row plus a REAL caller credential row the sweep has to revoke by name. */
-  const plant = async (state: SessionLedgerRow["state"], expMs: number, revoked = { caller: false, serving: false }): Promise<SessionLedgerRow> => {
+  /** A real `epcred.manager.<instanceId>.<credentialId>` row, written through the shipped serve
+   *  writer, so a revoke of it is a revoke of the row a mint would have produced. */
+  const stageServing = async (instanceId: string, credentialId: string): Promise<void> => {
+    await serveIssuanceGateKv(authKv, space, { endpoint: MANAGER_ENDPOINT, instanceId }).stage({
+      credentialId, credentialKey: newIdentity().id, holderPrincipal: "local.worker",
+      endpoint: MANAGER_ENDPOINT, lifecycleUid: instanceId, sourceChain: ["root"], state: "active",
+      exp: Date.now() + 600_000, generation: 1, processEpoch: 1, registrationRevision: 1, nameAuthorityRevision: 1,
+    });
+  };
+  const rowState = async (key: string): Promise<string> => {
+    const entry = await authKv.get(key);
+    if (!entry) return "absent";
+    if (entry.operation !== "PUT") return entry.operation;
+    return parseLedgerRow(entry.value, key).state;
+  };
+
+  /**
+   * Plant one session row under its own instance-scoped key. `serving` picks which shape the
+   * serving id carries and whether its credential row exists: a digest always has one, and the
+   * `<sessionId>.s` literal is planted with one, without one, or with a deletion marker, which are
+   * the three states the keyed read has to tell apart.
+   *
+   * The CALLER half always gets a real `cred.` row. The sweep must leave it alone, and a row that
+   * was never written could not show that.
+   */
+  const plant = async (
+    state: SessionLedgerRow["state"],
+    expMs: number,
+    serving: "digest" | "literal" | "literal-staged" | "literal-deleted" = "digest",
+    revoked = { caller: false, serving: false },
+  ): Promise<SessionLedgerRow & { ledger: ReturnType<typeof kvSessionLedger> }> => {
     const sessionId = mintLifecycleUid(), instanceId = mintLifecycleUid();
-    const credentialId = `${sessionId}.c`;
-    const staged = await stageAgentMint(registry, { lifecycleUid: uid, credentialId, holderPrincipal: "local.worker", sourceChain: ["root"], exp: Date.now() + 600_000 });
+    const staged = await stageAgentMint(registry, { lifecycleUid: uid, credentialId: `${sessionId}.c`, holderPrincipal: "local.worker", sourceChain: ["root"], exp: Date.now() + 600_000 });
     await finalizeAgentMint(registry, staged);
+    const credServing = serving === "digest" ? credentialIdOf(`serving-${sessionId}`) : `${sessionId}.s`;
+    if (serving === "digest" || serving === "literal-staged") await stageServing(instanceId, credServing);
+    if (serving === "literal-deleted") {
+      await stageServing(instanceId, credServing);
+      await authKv.delete(epcredRowKey(MANAGER_ENDPOINT, instanceId, credServing));
+    }
+    const ledger = kvSessionLedger(sessionsKv, instanceId);
     const row: SessionLedgerRow = {
-      sessionId, endpoint, serving: { instanceId, epoch: 1 },
+      sessionId, endpoint: MANAGER_ENDPOINT, serving: { instanceId, epoch: 1 },
       holder: { principal: "local.worker", lifecycleUid: uid }, grantSig: "session-sweep-fixture",
-      credCaller: `${uid}.${credentialId}`, credServing: `${endpointToken(endpoint)}.${instanceId}.${sessionId}.s`,
+      credCaller: `${sessionId}.c`, credServing,
       revoked: { ...revoked }, state: "issuing", exp: expMs,
     };
     assert.equal(await ledger.createIssuing(row), "created");
-    if (state === "active" || state !== "issuing") assert.equal(await ledger.finalizeActive(sessionId), true);
-    if (state !== "issuing" && state !== "active") assert.equal(await ledger.transitionTerminal(sessionId, state), true);
-    if (revoked.caller) await ledger.markRevoked(sessionId, row.credCaller);
-    if (revoked.serving) await ledger.markRevoked(sessionId, row.credServing);
-    return { ...row, state };
+    assert.equal(await ledger.finalizeActive(sessionId), true);
+    if (state !== "active") assert.equal(await ledger.transitionTerminal(sessionId, state), true);
+    if (revoked.serving) await ledger.markRevoked(sessionId, credServing);
+    return { ...row, state, ledger };
   };
-  const callerCredentialRevoked = async (row: SessionLedgerRow): Promise<boolean> => {
-    const entry = await authKv.get(credRowKey(uid, `${row.sessionId}.c`));
-    return entry?.operation === "PUT" && parseLedgerRow(entry.value, entry.key).state === "revoked";
+  const callerRowState = (row: SessionLedgerRow) => rowState(credRowKey(uid, row.credCaller));
+  const servingRowState = (row: SessionLedgerRow) => rowState(epcredRowKey(MANAGER_ENDPOINT, row.serving.instanceId, row.credServing));
+  const revisionOf = async (key: string): Promise<number | undefined> => {
+    const entry = await sessionsKv.get(key);
+    return entry?.operation === "PUT" ? entry.revision : undefined;
   };
+  const scopedKey = (row: SessionLedgerRow) => `session.${row.serving.instanceId}.${row.sessionId}`;
 
-  const expiredActive = await plant("active", Date.now() - 1_000);
-  const closedHalf = await plant("closed", Date.now() + 600_000, { caller: false, serving: true });
-  const live = await plant("active", Date.now() + 600_000);
-  check("the planted rows start as planted: one expired active, one closed with the caller still owed, one live",
-    (await ledger.read(expiredActive.sessionId))?.state === "active" &&
-    (await ledger.read(closedHalf.sessionId))?.state === "closed" &&
-    (await ledger.read(live.sessionId))?.state === "active" &&
-    !(await callerCredentialRevoked(expiredActive)) && !(await callerCredentialRevoked(closedHalf)));
+  const expiredDigest = await plant("active", Date.now() - 1_000, "digest");
+  const live = await plant("active", Date.now() + 600_000, "digest");
+  const noEntry = await plant("closed", Date.now() + 600_000, "literal");
+  const literalStaged = await plant("closed", Date.now() + 600_000, "literal-staged");
+  const literalDeleted = await plant("closed", Date.now() + 600_000, "literal-deleted");
+  check("the planted rows start as planted: a digest row past its exp, a live one, and three literal rows whose keys read absent, present and deleted",
+    (await expiredDigest.ledger.read(expiredDigest.sessionId))?.state === "active" &&
+    (await servingRowState(expiredDigest)) === "active" && (await callerRowState(expiredDigest)) === "active" &&
+    (await servingRowState(noEntry)) === "absent" && (await servingRowState(literalStaged)) === "active" &&
+    ["DEL", "PURGE"].includes(await servingRowState(literalDeleted)),
+    { noEntry: await servingRowState(noEntry), staged: await servingRowState(literalStaged), deleted: await servingRowState(literalDeleted) });
 
-  // A row the walk must report rather than skip, and a row that must not stop the pass. Both are
+  // A bare-key row: no instance in its key, so the sweep moves it terminal and routes neither id.
+  const bareId = mintLifecycleUid(), bareInstance = mintLifecycleUid();
+  const bareServing = credentialIdOf(`serving-${bareId}`);
+  await stageServing(bareInstance, bareServing);
+  const bareRow: SessionLedgerRow = {
+    sessionId: bareId, endpoint: MANAGER_ENDPOINT, serving: { instanceId: bareInstance, epoch: 1 },
+    holder: { principal: "local.worker", lifecycleUid: uid }, grantSig: "session-sweep-fixture",
+    credCaller: `${bareId}.c`, credServing: bareServing,
+    revoked: { caller: false, serving: false }, state: "issuing", exp: Date.now() - 1_000,
+  };
+  assert.equal(await bareLedger.createIssuing(bareRow), "created");
+  assert.equal(await bareLedger.finalizeActive(bareId), true);
+
+  // Rows the walk must report rather than skip, and rows that must not stop the pass. All are
   // planted before the service starts, so the first pass already meets them.
-  const tombstoned = await plant("active", Date.now() - 1_000);
-  await sessionsKv.delete(`session.${tombstoned.sessionId}`);
-  const poisonId = mintLifecycleUid();
-  await sessionsKv.create(`session.${poisonId}`, new TextEncoder().encode("{ not a session row"));
-  const alongsidePoison = await plant("active", Date.now() - 1_000);
+  const tombstoned = await plant("active", Date.now() - 1_000, "digest");
+  await sessionsKv.delete(scopedKey(tombstoned));
+  const poisonInstance = mintLifecycleUid(), poisonId = mintLifecycleUid();
+  await sessionsKv.create(`session.${poisonInstance}.${poisonId}`, new TextEncoder().encode("{ not a session row"));
+  // A refused row whose POISONED fields name a real credential key. A pass that computed a key from
+  // a row that failed the id rules would revoke this; it must still be active afterwards.
+  const refusedInstance = mintLifecycleUid(), refusedId = mintLifecycleUid();
+  const refusedServing = credentialIdOf(`serving-${refusedId}`);
+  await stageServing(refusedInstance, refusedServing);
+  await sessionsKv.create(`session.${refusedInstance}.${refusedId}`, new TextEncoder().encode(JSON.stringify({
+    sessionId: refusedId, endpoint: MANAGER_ENDPOINT, serving: { instanceId: refusedInstance, epoch: 1 },
+    holder: { principal: "local.worker", lifecycleUid: uid }, grantSig: "session-sweep-fixture",
+    credCaller: `${refusedId}.c`, credServing: refusedServing, revoked: { caller: false, serving: false },
+    state: "active", exp: Date.now() - 1_000, soWhat: "an unknown field the closed schema refuses",
+  })));
+  // The same shape still in life, which must be left alone, and a value that is not an object.
+  const inLifeInstance = mintLifecycleUid(), inLifeId = mintLifecycleUid();
+  await sessionsKv.create(`session.${inLifeInstance}.${inLifeId}`, new TextEncoder().encode(JSON.stringify({
+    sessionId: inLifeId, endpoint: MANAGER_ENDPOINT, serving: { instanceId: inLifeInstance, epoch: 1 },
+    holder: { principal: "local.worker", lifecycleUid: uid }, grantSig: "session-sweep-fixture",
+    credCaller: `${inLifeId}.c`, credServing: credentialIdOf(`serving-${inLifeId}`),
+    revoked: { caller: false, serving: false }, state: "active", exp: Date.now() + 600_000,
+    soWhat: "an unknown field the closed schema refuses",
+  })));
+  const scalarInstance = mintLifecycleUid(), scalarId = mintLifecycleUid();
+  await sessionsKv.create(`session.${scalarInstance}.${scalarId}`, new TextEncoder().encode('"not an object"'));
+  const scalarBefore = await revisionOf(`session.${scalarInstance}.${scalarId}`);
+  const alongsidePoison = await plant("active", Date.now() - 1_000, "digest");
 
   const log: string[] = [];
   service = await startAuthService({
@@ -117,129 +198,152 @@ try {
   });
   const logged = (needle: string) => log.some((line) => line.includes(needle));
 
-  // 1. An expired row nobody can close any more ends on its own, and its credential is revoked.
-  const collected = await until(() => ledger.read(expiredActive.sessionId), r => r?.state === "expired" && r.revoked.caller && r.revoked.serving);
-  check("an expired active session is ended and both its credentials are marked revoked",
-    collected?.state === "expired" && collected.revoked.caller === true && collected.revoked.serving === true, collected);
-  check("the serving session's caller credential row is really revoked, not only marked",
-    await until(() => callerCredentialRevoked(expiredActive), v => v) === true);
+  // 1. An expired row nobody can close any more ends on its own, and its SERVING credential is
+  // revoked. The caller row is the control: the sweep never touches that half.
+  const collected = await until(() => expiredDigest.ledger.read(expiredDigest.sessionId), r => r?.state === "expired" && r.revoked.serving);
+  check("an expired active session is ended and its serving credential is marked revoked, with the caller half untouched",
+    collected?.state === "expired" && collected.revoked.serving === true && collected.revoked.caller === false, collected);
+  check("the serving credential row is really revoked, and the caller credential row is still active",
+    await until(() => servingRowState(expiredDigest), v => v === "revoked") === "revoked" &&
+    (await callerRowState(expiredDigest)) === "active");
 
-  // 2. A closed row whose other half never completed is retried until it does.
-  const retried = await until(() => ledger.read(closedHalf.sessionId), r => r?.revoked.caller === true);
-  check("a terminal row with one unmarked credential has that credential revoked by a later pass",
-    retried?.state === "closed" && retried.revoked.caller === true && retried.revoked.serving === true, retried);
-  check("that retry revoked the real credential row too", await callerCredentialRevoked(closedHalf) === true);
-
-  // 3. The sweep is not a reaper: a session still inside its life is untouched.
+  // 2. The sweep is not a reaper: a session still inside its life is untouched.
   await wait(SWEEP_MS * 4);
-  const untouched = await ledger.read(live.sessionId);
-  check("a live session is left alone: still active, neither credential revoked",
-    untouched?.state === "active" && !untouched.revoked.caller && !untouched.revoked.serving &&
-    !(await callerCredentialRevoked(live)), untouched);
+  const untouched = await live.ledger.read(live.sessionId);
+  check("a live session is left alone: still active, nothing revoked",
+    untouched?.state === "active" && !untouched.revoked.serving && (await servingRowState(live)) === "active", untouched);
 
-  // 4. A deletion marker is SEEN. The control is `kv.keys()` over the same store: it filters the
-  // marker away, so a sweep that enumerated with it would skip this key silently. The contrast is
-  // what makes "the walk reports it" a property of the walk rather than of the fixture.
+  // 3. §3.3 row 1. A terminal row whose `<sessionId>.s` key holds NO entry is collected with no
+  // revoke, and NOTHING is written to the row: the half is re-derived by the read on every pass.
+  const noEntryBefore = await revisionOf(scopedKey(noEntry));
+  await wait(SWEEP_MS * 4);
+  const noEntryAfter = await noEntry.ledger.read(noEntry.sessionId);
+  check("a literal serving id whose key reads no entry is collected with no revoke and no write to the row",
+    noEntryAfter?.state === "closed" && noEntryAfter.revoked.serving === false &&
+    (await revisionOf(scopedKey(noEntry))) === noEntryBefore && (await servingRowState(noEntry)) === "absent",
+    { noEntryBefore, now: await revisionOf(scopedKey(noEntry)), row: noEntryAfter });
+
+  // 4. §3.3 row 2. The same spelling with a credential at the key takes the digest path.
+  const stagedAfter = await until(() => literalStaged.ledger.read(literalStaged.sessionId), r => r?.revoked.serving === true);
+  check("a literal serving id whose key holds a credential is revoked by name and marked",
+    stagedAfter?.revoked.serving === true && await until(() => servingRowState(literalStaged), v => v === "revoked") === "revoked",
+    stagedAfter);
+
+  // 5. §3.3 row 3. A deletion marker is not absence: nothing is marked, the row is not collected,
+  // and the key is reported on consecutive passes, which is what the row-phase report buys.
+  const deletedAfter = await literalDeleted.ledger.read(literalDeleted.sessionId);
+  const markerReports = () => log.filter((l) => l.includes(epcredRowKey(MANAGER_ENDPOINT, literalDeleted.serving.instanceId, literalDeleted.credServing))).length;
+  check("a literal serving id whose key carries a deletion marker is left unmarked and reported on more than one pass",
+    deletedAfter?.revoked.serving === false && await until(markerReports, n => n >= 2) >= 2,
+    { row: deletedAfter, reports: markerReports() });
+
+  // 6. §3.5. A bare-key row past its exp is moved terminal and routes neither id.
+  const bareAfter = await until(() => bareLedger.read(bareId), r => r?.state === "expired");
+  check("a bare-key row past its exp is moved terminal and neither of its ids is routed",
+    bareAfter?.state === "expired" && bareAfter.revoked.serving === false && bareAfter.revoked.caller === false &&
+    (await rowState(epcredRowKey(MANAGER_ENDPOINT, bareInstance, bareServing))) === "active",
+    bareAfter);
+
+  // 7. §3.4. A refused row past its exp is moved terminal with only `state` changed, and the
+  // credential its poisoned fields name is still active: no key was computed from those fields.
+  const refusedRaw = await until(async () => {
+    const e = await sessionsKv.get(`session.${refusedInstance}.${refusedId}`);
+    return e?.operation === "PUT" ? JSON.parse(new TextDecoder().decode(e.value)) as Record<string, unknown> : undefined;
+  }, v => v?.state === "expired");
+  check("a parse-refused row past its exp is moved to expired with only its state changed",
+    refusedRaw?.state === "expired" && refusedRaw.soWhat === "an unknown field the closed schema refuses" &&
+    refusedRaw.credServing === refusedServing, refusedRaw);
+  check("and the credential its refused fields name was never revoked",
+    (await rowState(epcredRowKey(MANAGER_ENDPOINT, refusedInstance, refusedServing))) === "active");
+
+  // 8. §3.4, the other two shapes: in life, and not an object.
+  const inLifeEntry = await sessionsKv.get(`session.${inLifeInstance}.${inLifeId}`);
+  const inLifeRaw = inLifeEntry?.operation === "PUT" ? JSON.parse(new TextDecoder().decode(inLifeEntry.value)) as Record<string, unknown> : undefined;
+  check("an in-life parse-refused row is reported and left active, and a value that is not an object is left byte-identical",
+    inLifeRaw?.state === "active" && (await revisionOf(`session.${scalarInstance}.${scalarId}`)) === scalarBefore &&
+    await until(() => logged(scalarId), v => v) === true,
+    { inLifeRaw, scalarBefore, scalarNow: await revisionOf(`session.${scalarInstance}.${scalarId}`) });
+
+  // 9. A deletion marker on a SESSION key is SEEN. The control is `kv.keys()` over the same store:
+  // it filters the marker away, so a sweep that enumerated with it would skip this key silently.
   const keyed: string[] = [];
   for await (const k of await sessionsKv.keys("session.>")) keyed.push(k);
   check("a deletion marker under session.> is reported, and kv.keys() does not even list that key",
-    await until(() => logged(`session.${tombstoned.sessionId}`), v => v) === true &&
-    !keyed.includes(`session.${tombstoned.sessionId}`),
-    { reported: log.filter((l) => l.includes(tombstoned.sessionId)), keyedHasIt: keyed.includes(`session.${tombstoned.sessionId}`) });
+    await until(() => logged(scopedKey(tombstoned)), v => v) === true && !keyed.includes(scopedKey(tombstoned)),
+    { reported: log.filter((l) => l.includes(tombstoned.sessionId)), keyedHasIt: keyed.includes(scopedKey(tombstoned)) });
 
-  // 5. A malformed row is collected and reported, and the valid row planted beside it in the same
-  // pass is still ended. The valid row is the control: a poison row that aborted the pass would
-  // have left it active.
-  const beside = await until(() => ledger.read(alongsidePoison.sessionId), r => r?.state === "expired");
+  // 10. A malformed row is reported and the valid row planted beside it in the same pass is still
+  // ended. The valid row is the control: a poison row that aborted the pass would have left it active.
+  const beside = await until(() => alongsidePoison.ledger.read(alongsidePoison.sessionId), r => r?.state === "expired");
   check("a malformed row is reported and the valid row in the same pass is still collected",
-    await until(() => logged(`session.${poisonId}`), v => v) === true && beside?.state === "expired",
+    await until(() => logged(poisonId), v => v) === true && beside?.state === "expired",
     { reported: log.filter((l) => l.includes(poisonId)), beside });
 
-  // 6. A fully-collected terminal row is never written again. The control is a row that DOES change
-  // in the same window, so "unchanged" cannot be a sweep that simply was not running.
-  const revisionOf = async (sessionId: string): Promise<number | undefined> => {
-    const entry = await sessionsKv.get(`session.${sessionId}`);
-    return entry?.operation === "PUT" ? entry.revision : undefined;
-  };
-  const settledBefore = await revisionOf(expiredActive.sessionId);
-  const movingBefore = await revisionOf(live.sessionId);
-  await ledger.transitionTerminal(live.sessionId, "closed"); // the control row now needs collecting
-  await until(() => ledger.read(live.sessionId), r => r?.revoked.caller === true);
-  check("a fully-collected row is not written again while another row in the same passes is",
-    (await revisionOf(expiredActive.sessionId)) === settledBefore &&
-    (await revisionOf(live.sessionId)) !== movingBefore,
-    { settledBefore, settledNow: await revisionOf(expiredActive.sessionId), movingBefore, movingNow: await revisionOf(live.sessionId) });
+  // 11. A collected terminal row is never written again. The control is a row that DOES change in
+  // the same window, so "unchanged" cannot be a sweep that simply was not running.
+  const settledBefore = await revisionOf(scopedKey(expiredDigest));
+  const movingBefore = await revisionOf(scopedKey(live));
+  await live.ledger.transitionTerminal(live.sessionId, "closed"); // the control row now needs collecting
+  await until(() => live.ledger.read(live.sessionId), r => r?.revoked.serving === true);
+  check("a collected row is not written again while another row in the same passes is",
+    (await revisionOf(scopedKey(expiredDigest))) === settledBefore &&
+    (await revisionOf(scopedKey(live))) !== movingBefore,
+    { settledBefore, settledNow: await revisionOf(scopedKey(expiredDigest)), movingBefore, movingNow: await revisionOf(scopedKey(live)) });
 
-  // 7. The census, on the account where NOTHING sweeps, calls an expired active row unsettled.
+  // 12. The census, on the account where NOTHING sweeps, calls an expired active row unsettled.
   const quietWriter = await owned(unswept.space, unswept);
   const quietRegistry = await openLifecycleRegistry(quietWriter, unswept.space);
   const quietHolder = await activateLifecycle(quietRegistry, { owner: "local", actor: "worker", managerInstance: "fixture" });
   const quietSessions = await new Kvm(quietWriter).open(sessionsBucket(unswept.space));
-  const quietLedger = kvSessionLedger(quietSessions);
+  const quietAuth = await new Kvm(quietWriter).open(epAuthBucket(unswept.space));
   const quietId = mintLifecycleUid(), quietInstance = mintLifecycleUid();
+  const quietLedger = kvSessionLedger(quietSessions, quietInstance);
   const quietRow: SessionLedgerRow = {
-    sessionId: quietId, endpoint, serving: { instanceId: quietInstance, epoch: 1 },
+    sessionId: quietId, endpoint: MANAGER_ENDPOINT, serving: { instanceId: quietInstance, epoch: 1 },
     holder: { principal: "local.worker", lifecycleUid: quietHolder.mapping.lifecycleUid }, grantSig: "session-sweep-fixture",
-    credCaller: `${quietHolder.mapping.lifecycleUid}.${quietId}.c`,
-    credServing: `${endpointToken(endpoint)}.${quietInstance}.${quietId}.s`,
+    credCaller: `${quietId}.c`, credServing: credentialIdOf(`serving-${quietId}`),
     revoked: { caller: false, serving: false }, state: "issuing", exp: Date.now() - 1_000,
   };
   assert.equal(await quietLedger.createIssuing(quietRow), "created");
   assert.equal(await quietLedger.finalizeActive(quietId), true);
-  const quietAuth = await new Kvm(quietWriter).open(epAuthBucket(unswept.space));
   const quietRecords = await new Kvm(quietWriter).open(recordsBucket(unswept.space));
   const census = await observeAuthorityQuiescence(quietAuth, quietRecords, quietSessions,
     { space: unswept.space, accountPublicKey: unswept.accountPublicKey, nowMs: Date.now() });
   check("the idle-work census reports an expired active session as unsettled work",
     !census.unknown && census.unsettledAuthorityRows > 0 && census.liveAuthorityRows === 0, census);
 
-  // 8-11. The pass itself, driven directly on the account NOTHING sweeps, so no service competes
-  // for these rows. The revoker is injected at the dependency `sweepSessionStore` already takes:
-  // no credential-ledger row is staged for these, because what is under test is which MARK the row
-  // carries after a revoke failed, and the mark is set only by a revoke that returned.
+  // 13-14. The pass itself, driven directly on the account NOTHING sweeps, so no service competes
+  // for these rows. The revoker is the real one, on the account's own connection.
   const quietJsm = await jetstreamManager(quietWriter);
-  const plantQuiet = async (expMs: number): Promise<SessionLedgerRow> => {
-    const sessionId = mintLifecycleUid(), instanceId = mintLifecycleUid();
-    const row: SessionLedgerRow = {
-      sessionId, endpoint, serving: { instanceId, epoch: 1 },
-      holder: { principal: "local.worker", lifecycleUid: quietHolder.mapping.lifecycleUid },
-      grantSig: "session-sweep-fixture",
-      credCaller: `${quietHolder.mapping.lifecycleUid}.${sessionId}.c`,
-      credServing: `${endpointToken(endpoint)}.${instanceId}.${sessionId}.s`,
-      revoked: { caller: false, serving: false }, state: "issuing", exp: expMs,
-    };
-    assert.equal(await quietLedger.createIssuing(row), "created");
-    assert.equal(await quietLedger.finalizeActive(sessionId), true);
-    return { ...row, state: "active" };
-  };
-  const sweepQuiet = async (revokeCredential: (id: string) => void | Promise<void>, over?: { now?: () => number; marginMs?: number }) =>
+  const quietStore = await openSessionAuthStore(quietWriter, unswept.space);
+  const quietRevoker = sessionCredentialRevoker(quietStore, quietRegistry);
+  const sweepQuiet = async (
+    revokeCredential: (ref: SessionCredentialRef) => void | Promise<void>,
+    over?: { now?: () => number; marginMs?: number },
+  ) =>
     sweepSessionStore({
       jsm: quietJsm, kv: quietSessions, space: unswept.space, revokeCredential,
+      readServingKey: async (ref) => {
+        const entry = await quietAuth.get(ref.key);
+        return !entry ? "absent" : entry.operation === "PUT" ? "present" : "deleted";
+      },
       seq: 1, maxRows: 64, signal: new AbortController().signal, ...over,
     });
 
-  const failing = await plantQuiet(Date.now() - 1_000);
-  const intact = await plantQuiet(Date.now() - 1_000);
-  const refused = `${failing.credCaller}`;
-  await sweepQuiet((id) => { if (id === refused) throw new Error("the fixture refuses this credential"); });
-  const afterFailure = await quietLedger.read(failing.sessionId);
-  const afterSuccess = await quietLedger.read(intact.sessionId);
-  check("a revoke that fails leaves ITS mark unset while the other id on the same row is marked",
-    afterFailure?.state === "expired" && afterFailure.revoked.caller === false && afterFailure.revoked.serving === true,
-    afterFailure);
-  check("the row beside it in the same pass is fully collected, so the failure was local to one id",
-    afterSuccess?.state === "expired" && afterSuccess.revoked.caller === true && afterSuccess.revoked.serving === true,
-    afterSuccess);
+  const asked: SessionCredentialRef[] = [];
+  await sweepQuiet((ref) => { asked.push(ref); throw new Error("the fixture refuses this credential"); });
+  const afterFailure = await quietLedger.read(quietId);
+  check("a revoke that fails leaves its mark unset, and the pass asked for the SERVING half alone, at the key core routed it to",
+    afterFailure?.state === "expired" && afterFailure.revoked.serving === false && afterFailure.revoked.caller === false &&
+    asked.length === 1 && asked[0]!.id === quietRow.credServing &&
+    asked[0]!.key === epcredRowKey(MANAGER_ENDPOINT, quietInstance, quietRow.credServing),
+    { asked, afterFailure });
 
-  // The retry asks for EXACTLY the id that was left unmarked. The already-marked ids of both rows
-  // are the control: a pass that retried by row rather than by id would name them again.
-  const retryAsked: string[] = [];
-  await sweepQuiet((id) => { retryAsked.push(id); });
-  const retriedQuiet = await quietLedger.read(failing.sessionId);
-  check("a later pass retries exactly the unmarked id and names no already-marked one",
-    retriedQuiet?.revoked.caller === true && retryAsked.includes(refused) &&
-    !retryAsked.includes(failing.credServing) && !retryAsked.includes(intact.credCaller),
-    { retryAsked, retriedQuiet });
+  const retried: SessionCredentialRef[] = [];
+  await sweepQuiet((ref) => { retried.push(ref); return quietRevoker(ref); });
+  const retriedRow = await quietLedger.read(quietId);
+  check("a later pass retries exactly that half and the mark is set once the revoke returned",
+    retriedRow?.revoked.serving === true && retried.length === 1 && retried[0]!.id === quietRow.credServing, { retried, retriedRow });
 
   const refusal = async (run: () => Promise<unknown>): Promise<string> => {
     try { await run(); return "accepted"; } catch (e) { return e instanceof Error ? e.message : String(e); }
@@ -256,7 +360,7 @@ try {
   await service?.close();
   for (const nc of connections) await nc.close().catch(() => {});
   await fx.close();
-  if (passed() + failed() !== 14) check(`cell count: ran ${passed() + failed()}, expected 14`, false);
+  if (passed() + failed() !== 17) check(`cell count: ran ${passed() + failed()}, expected 17`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);
