@@ -82,6 +82,11 @@
  *      check, and installs nothing;
  *  W63 RED: a selection read that fails just before the install ends `failed metadata` with changed no, and installs nothing;
  *  W64 RED: a policy read that fails just before the install ends `failed metadata` with changed no, and installs nothing;
+ *      W61-W64 each download once, then stop before the install: W63 and W64 end at stage verify;
+ *  W65 RED: a pointer that is a FIFO does not hold the run: a check ends newer-available, and prunes nothing;
+ *  W66 RED: a pointer that is a symlink to a valid pointer is not followed: with 40 ended runs it reads as unreadable, so the
+ *      check prunes nothing, the run it names included;
+ *  W67 RED: a downloaded package whose file name starts with a dash reaches dpkg-deb and dpkg as ./<name>, never as an option;
  *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
  *      call: no version read, no lookup, no decision, nothing fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
@@ -118,7 +123,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 68;
+const EXPECTED_CELLS = 71;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
 let passed = 0, failed = 0, unreached = 0;
@@ -155,13 +160,16 @@ case $name in
   apt-get)
     case " $* " in
       *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
-      *" download cotal="*) : > "cotal_${"$"}{candidate}_amd64.deb"; printf 'download\n' >> /run/standin.events; exit 0 ;;
+      *" download cotal="*)
+        if [[ -n ${"$"}{STANDIN_DASH_NAME:-} ]]; then : > "-cotal_${"$"}{candidate}_amd64.deb"; else : > "cotal_${"$"}{candidate}_amd64.deb"; fi
+        printf 'download\n' >> /run/standin.events; exit 0 ;;
       *" --simulate "*)
         printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
         [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
         exit 0 ;;
     esac ;;
   dpkg-deb)
+    printf 'path %s\n' "$2" >> /run/standin.paths
     case $3 in Package) echo cotal; exit 0 ;; Version) echo "$candidate"; exit 0 ;; Replaces*) exit 0 ;; esac ;;
   dpkg)
     case " $* " in
@@ -195,6 +203,7 @@ case $name in
         done
         exit 0 ;;
       *" --install "*)
+        printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
         printf 'install\n' >> /run/standin.events
         if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
         printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
@@ -372,6 +381,9 @@ const names = {
   w62: "an APT pin set just before the install refuses it as held, installing nothing",
   w63: "a selection read that fails just before the install ends failed metadata, installing nothing",
   w64: "a policy read that fails just before the install ends failed metadata, installing nothing",
+  w65: "a pointer that is a FIFO does not hold the run, which ends newer-available and prunes nothing",
+  w66: "a pointer that is a symlink is not followed: it reads as unreadable, and nothing is pruned",
+  w67: "a downloaded file name starting with a dash reaches dpkg-deb and dpkg as ./<name>",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
 };
 
@@ -694,10 +706,39 @@ try {
       line(label, r);
       if (r.status === null) return "unreached";
       const file = runFile(box, id);
-      if (count(r.events, "install") !== 0 || file?.changed !== "no") return false;
-      return expect === "held" ? r.status === 0 && ended(file, "refused", "held", "check", "no") : r.status === 1 && file?.outcome === "failed" && file?.code === "metadata";
+      if (count(r.events, "download") !== 1 || count(r.events, "install") !== 0) return false;
+      return expect === "held" ? r.status === 0 && ended(file, "refused", "held", "check", "no") : r.status === 1 && ended(file, "failed", "metadata", "verify", "no");
     });
   }
+  // A pointer that is not a regular file. Forty ended runs are seeded first, so a read pointer would let the check prune.
+  const seedEnded = (box: Box): boolean => shell(box, `for i in $(seq 1 40); do id=$(printf '%032x' "$i"); printf '{"kind":"cotal-linux-package-update-run","schema":1,"run":"%s","mode":"check","started":%d,"state":"ended","stage":"check","outcome":"none","code":null,"changed":"no","installedBefore":"0.206.0","candidate":"0.206.0","installedAfter":"0.206.0","resolvedBy":null,"ended":%d}\\n' "$id" "$i" "$i" > ${STATE}/runs/$id.json; done`).status === 0;
+  const runsLeft = (box: Box): number => Number(shell(box, `ls ${STATE}/runs | grep -c '^[0-9a-f]\\{32\\}\\.json$'`).stdout.trim() || "-1");
+  inBox(names.w65, box => {
+    if (shell(box, `install -d ${STATE}/runs`).status !== 0 || !seedEnded(box) || shell(box, `mkfifo ${STATE}/last-installed.json`).status !== 0) return "unreached";
+    const id = runId();
+    const r = work(box, "check", id);
+    line("check_pointer_fifo", r);
+    if (r.status === null) return "unreached";
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && runsLeft(box) === 41;
+  });
+  inBox(names.w66, box => {
+    const named = "0".repeat(31) + "1";
+    if (shell(box, `install -d ${STATE}/runs`).status !== 0 || !seedEnded(box)
+      || shell(box, `printf '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${named}"}' > /run/elsewhere && ln -s /run/elsewhere ${STATE}/last-installed.json`).status !== 0) return "unreached";
+    const id = runId();
+    const r = work(box, "check", id);
+    line("check_pointer_symlink", r);
+    if (r.status === null) return "unreached";
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && runsLeft(box) === 41 && raw(box, "/run/elsewhere") !== undefined;
+  });
+  inBox(names.w67, box => {
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_DASH_NAME: "1" });
+    line("install_dash_file_name", r);
+    if (r.status === null) return "unreached";
+    const paths = (raw(box, "/run/standin.paths") ?? "").split("\n").filter(line => line !== "");
+    return installedOnce(box, id, r) && paths.length >= 4 && paths.every(path => path === "path ./-cotal_0.207.0_amd64.deb");
+  });
   inBox(names.w25, box => {
     const id = runId();
     const r = work(box, "install", id, STANDIN_HOLD("libother"));
