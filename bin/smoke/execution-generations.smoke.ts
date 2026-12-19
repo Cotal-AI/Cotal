@@ -229,7 +229,11 @@ try {
     `);
     const verify = (dir: string) => {
       const result = spawnSync(process.execPath, [join(dir, "dist/cotal.js"), dir === installed ? "staged" : "direct"], {
-        cwd: scratch, env: { ...process.env, COTAL_HOME: join(scratch, "move-home") }, encoding: "utf8", timeout: 15_000,
+        cwd: scratch,
+        // Strip `COTAL_` before the spread: the child is a real `cotal.js`, and an operator's own
+        // COTAL_ variable would otherwise decide what it reads here.
+        env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))), COTAL_HOME: join(scratch, "move-home") },
+        encoding: "utf8", timeout: 15_000,
       });
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stdout.trim(), "checked target");

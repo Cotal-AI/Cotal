@@ -416,6 +416,13 @@ try {
       pendingDurableLeaves: () => ["ghost"],
       listChannels: async () => [{ channel: "seen", messages: 3, config: undefined }],
       channelReplay: () => false,
+      // `listChannels` reads the routing mode to decide whether plugin-root channels are visible
+      // and whether an allow entry is matched the isolated way. Neither channel here has a plugin
+      // root, so this answer does not move any assertion below; it is `legacy` because the rest of
+      // this stand-in describes an ordinary authed endpoint, and `undefined` would say the mode is
+      // not known. Omitting it threw `ep(...).channelRoutingMode is not a function` and took the
+      // whole suite down before its first cell.
+      channelRoutingMode: () => "legacy",
     };
     const rows = await a2.listChannels();
     const ghost = rows.find((r) => r.channel === "ghost");
