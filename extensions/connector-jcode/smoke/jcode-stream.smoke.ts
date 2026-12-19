@@ -163,6 +163,43 @@ try {
     check("and the run still closes", (await s.endTurn(em)) === "run-1");
   }
 
+  // AGTEC-9319 M2. The cell above drives `retry_rollback`, which nothing in the delta stream
+  // handles, so it asserts only that deltas keep joining. On the wire an interrupted retry reports
+  // `text_replace`, measured 3/3 on each of v0.210.0 and v0.211.1: `text_delta` A, then
+  // `text_replace` on A with empty text, then `text_delta` B under a NEW message_id, then
+  // `text_done` and `token_usage`. `text_replace` and `text_done` are both absent from the SDK's
+  // KNOWN_EVENT_KINDS, so neither is typed and neither is handled. These cells record what the
+  // shipped pipeline does with that sequence today.
+  console.log("a provider retry, as the wire actually reports it");
+  {
+    const s = seat();
+    const em = await s.boot();
+    s.say("text_delta", { text: "The answer is 4", message_id: "msg-A" });
+    await lineWritten();
+    await em.pump();
+    const [first] = streamIds(s.published);
+    check("the first attempt streams", first !== undefined && textOf(s.published, first!) === "The answer is 4");
+    s.say("text_replace", { text: "", message_id: "msg-A" });
+    s.say("text_delta", { text: "The answer is ", message_id: "msg-B" });
+    s.say("text_delta", { text: "42", message_id: "msg-B" });
+    await lineWritten();
+    await em.pump();
+    check("today the retry joins the abandoned attempt under the SAME key, across two message ids",
+      streamIds(s.published).length === 1 && textOf(s.published, first!) === "The answer is 4The answer is 42",
+      { ids: streamIds(s.published), text: textOf(s.published, first!) });
+    s.say("text_done", { message_id: "msg-B" });
+    s.save(reply({ type: "text", text: "The answer is 42" }));
+    s.say("token_usage", { input: 10, output: 5 });
+    await em.pump();
+    const saved = of(s.published).filter((e) => e.delta === "The answer is 42" && !e.messageId!.includes(":stream:"));
+    check("so the saved answer does not continue the stream and publishes as a SECOND message",
+      saved.length === 1 && of(s.published).filter((e) => e.type === AGUI_EVENT_TYPE.TEXT_MESSAGE_START).length === 2,
+      of(s.published).map((e) => `${e.type}:${e.messageId}:${e.delta ?? ""}`));
+    check("and the reader sees the answer's text twice, once with a repeated prefix",
+      textOf(s.published, first!) === "The answer is 4The answer is 42" && saved[0]!.delta === "The answer is 42");
+    check("the run still closes", (await s.endTurn(em)) === "run-1");
+  }
+
   console.log("deferred MCP tool payloads");
   for (const name of ["mcp_call", "mcp"]) {
     for (const tool of ["cotal_inbox", "read"]) {
