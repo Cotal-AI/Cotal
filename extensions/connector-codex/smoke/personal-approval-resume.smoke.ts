@@ -150,5 +150,25 @@ try {
   checks++;
   console.log("  ✓ startup failure reports the final CLI diagnostic, while JSON and empty-stderr failures keep their own results");
 } finally { await diagnostic.close(); }
-assert.equal(checks, 8);
+{
+  const team = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
+  const s = scenario([pending]);
+  try {
+    await assert.rejects(s.host.open(THREAD, "probe", undefined, team, undefined, undefined, true), ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    assert(asked.includes("--suggest") && asked.includes("--selection"), "the pending request carries the suggestion");
+    const before = s.provisions().length;
+    await assert.rejects(s.host.open(THREAD, "probe", undefined, team, ID, undefined, false), /approval_id resumes only the unchanged request/);
+    assert.equal(s.provisions().length, before, "a call whose suggestion differs is refused before any CLI call");
+    await assert.rejects(s.host.open(THREAD, "probe", undefined, team, ID, undefined, true), ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked, "the unchanged request resumes as it was made");
+    await assert.rejects(s.host.open(THREAD, "probe", undefined, undefined, ID, undefined, false), ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked, "a resume that names no selection keeps the watched request's suggestion");
+    await assert.rejects(s.host.open(THREAD, "probe", undefined, team, undefined, undefined, false), ApprovalRequired);
+    assert(!s.provisions().at(-1)!.includes("--suggest"), "without approval_id the changed request replaces the pending one");
+    checks++;
+    console.log("  ✓ approval_id resumes only a request whose suggestion is unchanged");
+  } finally { await s.close(); }
+}
+assert.equal(checks, 9);
 console.log(`personal-approval-resume: ${checks} checks passed`);

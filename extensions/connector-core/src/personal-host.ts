@@ -280,8 +280,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     // Restore omitted choices only for the request whose decision reached this thread.
     if (approvalId !== undefined && watched && facts.cwd === watched.cwd) {
       space ??= watched.space;
-      selection ??= watched.selection;
-      suggest = watched.suggest === true;
+      // A call naming a selection is compared whole. One that names none resumes the request as it was made.
+      if (selection === undefined && watched.selection !== undefined) { selection = watched.selection; suggest = watched.suggest === true; }
     }
     const args = ["provision", "--require-approval", "--name", name, ...(space === undefined ? [] : ["--space", space]), "--session", thread,
       ...(facts.path ? ["--events"] : []), ...(selection ? ["--selection", JSON.stringify(selection)] : []), ...(suggest ? ["--suggest"] : [])];

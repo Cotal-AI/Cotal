@@ -18,7 +18,7 @@ const home = mkdtempSync(join(tmpdir(), "cotal-conversation-suggest-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
 process.env.HOME = home;
-const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection } = await import("@cotal-ai/core");
+const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested } = await import("@cotal-ai/core");
 const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace");
 await import("@cotal-ai/auth");
 const { saveIdpSession } = await import("../../auth/src/login.js");
@@ -81,6 +81,15 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
 let assertions = 0;
 const check = (name: string, test: () => unknown | Promise<unknown>) => Promise.resolve().then(test).then(() => { assertions++; console.log(`  ✓ ${name}`); });
 const savedOf = (dir: string) => JSON.parse(readFileSync(join(dir, "identity.json"), "utf8"));
+const run = async (values: Record<string, unknown>) => {
+  const chunks: string[] = [];
+  const write = process.stdout.write;
+  process.stdout.write = ((chunk: string | Uint8Array) => (chunks.push(String(chunk)), true)) as typeof process.stdout.write;
+  try { await appIdentity({ positionals: ["provision"], values, raw: [] } as never); }
+  finally { process.stdout.write = write; }
+  process.exitCode = 0;
+  return JSON.parse(chunks.join(""));
+};
 const BODY_KEYS = ["label", "requestId", "tokenHash", "v"];
 try {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -168,22 +177,50 @@ try {
     assert.deepEqual(changed.pending.proposed, proposal);
   });
   await check("an open mesh answers a suggesting host exactly as it answers any other", async () => {
-    const run = async (values: Record<string, unknown>) => {
-      const chunks: string[] = [];
-      const write = process.stdout.write;
-      process.stdout.write = ((chunk: string | Uint8Array) => (chunks.push(String(chunk)), true)) as typeof process.stdout.write;
-      try { await appIdentity({ positionals: ["provision"], values, raw: [] } as never); }
-      finally { process.stdout.write = write; }
-      process.exitCode = 0;
-      return JSON.parse(chunks.join(""));
-    };
     const before = authenticated;
     const plainReply = await run({ name: "open_app", space: "open_fixture" });
     assert.deepEqual(await run({ name: "open_app", space: "open_fixture", suggest: true }), plainReply);
     assert.match(plainReply.error, /needs its native session identity before connecting/);
     assert.equal(authenticated, before);
   });
-  assert.equal(assertions, 11);
+  await check("an empty capabilities request on a signed-in mesh opens a baseline request: no selection, no suggested", async () => {
+    const reply = await run({ name: "base", space: SPACE, session: "session-base", events: true, selection: JSON.stringify(CONVERSATION_BASELINE) });
+    assert.equal(reply.pending, true);
+    assert.equal(reply.proposed, null);
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+  });
+  await check("the same request on an open mesh is refused and sends nothing, whether or not it suggests", async () => {
+    const before = authenticated;
+    for (const suggest of [false, true]) {
+      const reply = await run({ name: "open_base", space: "open_fixture", session: "session-open-base", events: true, selection: JSON.stringify(CONVERSATION_BASELINE), suggest });
+      assert.equal(reply.ok, false);
+      assert.match(reply.error, /selects nothing/);
+    }
+    assert.equal(authenticated, before);
+  });
+  await check("a pending request whose suggestion changes is retired and replaced by a new request, both ways", async () => {
+    const suggested = await first("flip", "session-flip", true);
+    assert("pending" in suggested);
+    const withSuggestion = posts.at(-1)!;
+    assert.deepEqual(withSuggestion.suggested, ["run", "spawn"]);
+    const plainNow = await first("flip", "session-flip", false);
+    assert("pending" in plainNow);
+    assert.notEqual(plainNow.pending.requestId, suggested.pending.requestId, "a new request was opened");
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS, "the new request carries no old suggestion");
+    const suggestedAgain = await first("flip", "session-flip", true);
+    assert("pending" in suggestedAgain);
+    assert.notEqual(suggestedAgain.pending.requestId, plainNow.pending.requestId);
+    assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
+    const unchanged = await first("flip", "session-flip", true);
+    assert("pending" in unchanged && unchanged.pending.requestId === suggestedAgain.pending.requestId, "an unchanged request is replayed, not replaced");
+  });
+  await check("suggested is one grammar: a non-empty ascending subset of run and spawn", () => {
+    for (const ok of [["run"], ["spawn"], ["run", "spawn"]]) assert.deepEqual(checkConversationSuggested(ok), ok);
+    assert.deepEqual(checkConversationSuggested([...CONVERSATION_SUGGESTED]), ["run", "spawn"]);
+    for (const bad of [[], ["spawn", "run"], ["run", "run"], ["artifacts"], ["run", "spawn", "spawn"], "run", null, {}, [1]])
+      assert.throws(() => checkConversationSuggested(bad), /suggested/);
+  });
+  assert.equal(assertions, 15);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

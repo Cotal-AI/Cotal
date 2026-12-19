@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { conversationSelection } from "@cotal-ai/core";
 import { ApprovalRequired } from "@cotal-ai/connector-core";
 import { createAppHost, type ApprovalNotice } from "../src/app-host.js";
 
@@ -266,5 +267,34 @@ await cell("an approved but unclaimed request is retired before asking for a dif
   } finally { await s.close(); }
 });
 
-assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/15:\n${failures.join("\n")}`);
-console.log("APP APPROVAL RESUME TESTS PASSED (15/15)");
+const TEAM = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
+await cell("approval_id resumes only the request whose suggestion is unchanged; without it the pending request is replaced", async () => {
+  const s = scenario([pending()]);
+  try {
+    await s.bind();
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    assert.ok(asked.includes("--suggest") && asked.includes("--selection"), "the pending request carries the suggestion");
+    const before = s.provisions().length;
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, ID, undefined, false), /approval_id resumes only the unchanged request/);
+    assert.equal(s.provisions().length, before, "a call whose suggestion differs is refused before any CLI call");
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, ID, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked, "the unchanged request resumes as it was made");
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, false), (error: unknown) => error instanceof ApprovalRequired);
+    assert.ok(!s.provisions().at(-1)!.includes("--suggest"), "without approval_id the changed request replaces the pending one");
+  } finally { await s.close(); }
+});
+
+await cell("a resume that names no selection keeps the suggestion the watched request was made with", async () => {
+  const s = scenario([pending()]);
+  try {
+    await s.bind();
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, undefined, ID, undefined, false), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked);
+  } finally { await s.close(); }
+});
+
+assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/17:\n${failures.join("\n")}`);
+console.log("APP APPROVAL RESUME TESTS PASSED (17/17)");

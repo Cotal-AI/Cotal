@@ -358,7 +358,7 @@ async function provisionRequest(
   const root = identityRoot();
   mkSecretDir(root);
   privateDir(root);
-  const expected = { name, session, trust: trust(target), selection };
+  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
   const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
@@ -488,7 +488,7 @@ function restartNotice(record: SavedIdentity): string | undefined {
 type SavedPreparation = { reason?: string; resumed?: string; replacement?: boolean };
 
 async function prepareSavedIdentity(dir: string, expected: {
-  name: string; session: string; trust: string; selection?: ConversationSelection;
+  name: string; session: string; trust: string; selection?: ConversationSelection; suggested?: ConversationSuggested;
 }, authority: ConversationAuthority | undefined): Promise<SavedPreparation> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
@@ -519,8 +519,10 @@ async function prepareSavedIdentity(dir: string, expected: {
     throw new Error(RESUME_UNAVAILABLE);
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
+  // A replacement request never carries a suggestion, so only an original request can differ in it.
+  const suggestionChanged = previous.replaces === undefined && canonicalJson(previous.suggested ?? null) !== canonicalJson(expected.suggested ?? null);
   // Resolve the old request before replacing it. If approval raced us, retire the exact identity.
-  if (changed && previous.state === "creating" && previous.remote && !previous.remote.material) {
+  if ((changed || suggestionChanged) && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
       throw new Error("this native conversation still has a live inbox consumer; its pending request was not replaced");
     await retire(dir, (record) => record.state === "creating" && !record.remote?.material);
