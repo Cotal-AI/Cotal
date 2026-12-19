@@ -504,7 +504,11 @@ try {
   await operator?.stop().catch(() => {});
   nats.kill("SIGKILL");
   await sleep(100);
-  rmSync(root, { recursive: true, force: true });
+  // EVERY FIXTURE LOG THIS SUITE READS IS UNDER `root`, and a timed-out wait says which wait it was
+  // and nothing about what the fake saw. The logs are the only record of that, and they were being
+  // removed here on the way out, which is the run a reader most needs them from.
+  if (process.env.JCODE_PROVIDER_DISCONNECT_KEEP === "1") console.log(`KEEP ${root}`);
+  else rmSync(root, { recursive: true, force: true });
   rmSync(sockRoot, { recursive: true, force: true });
   releaseSockRoot();
 }
