@@ -399,7 +399,16 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   });
   // The owner's session steers. The version is the launched binary's, read by the launcher.
   const sessionSteerPassThrough = new Set<string>();
-  const sessionSteer = opencodeSessionSteer({ api: opencodeApi, version, session: () => createdSession, passThrough: sessionSteerPassThrough });
+  const sessionSteer = opencodeSessionSteer({
+    api: opencodeApi, version, session: () => createdSession, passThrough: sessionSteerPassThrough,
+    asleep: () => controller.signal.aborted || stopping !== undefined ? "this agent is stopping"
+      : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
+    hook: () => {
+      activeNativeHooks++;
+      let held = true;
+      return () => { if (held) { held = false; activeNativeHooks--; } };
+    },
+  });
   const agent = new MeshAgent(config, undefined, {
     commands: {
       ...commands.dispatcher,
@@ -710,9 +719,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     await target.session.hook("prompt", async (e) => {
       if (persona && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
       if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
+      if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
       // A session steer goes in as the owner sent it, so `changed` reports only what other hooks did.
       if (sessionSteerPassThrough.has(e.messageID)) return;
-      if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
       activeNativeHooks++;
       try {
         await turnEnd;

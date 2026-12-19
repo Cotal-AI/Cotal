@@ -46,12 +46,11 @@ export function admittedChanged(item: AdmittedItem, text: string): boolean {
   return p.text !== text || item.delivery !== "steer" || added(p.files) || added(p.agents) || added(p.skills);
 }
 
-/** A refusal OpenCode answers before its prompt hooks run: the session is not found, it is closed,
- *  or the request body failed validation. Anything else, a hook's own refusal included, may follow an
- *  effect. */
+/** A refusal OpenCode answers before its prompt hooks run: the session is closed, or the request
+ *  body failed validation. Anything else may follow an effect: a hook's own refusal, and a session
+ *  not found, which OpenCode can answer after it stored the words. */
 export function refusedBeforeHooks(e: unknown): boolean {
   if (!(e instanceof OpenCodeHttpError)) return false;
-  if (e.status === 404 && e.tag === "SessionNotFoundError") return true;
   if (e.status === 409 && e.tag === "ConflictError" && e.message.includes("Session is closed and read-only")) return true;
   return e.status === 400 && e.tag === "InvalidRequestError" && (e.kind === "Payload" || e.field === "sessionID");
 }
@@ -63,6 +62,10 @@ export interface SessionSteer2Deps {
   session(): string | undefined;
   /** The message ids of sends in flight: Cotal's own prompt hook passes them through unchanged. */
   readonly passThrough: Set<string>;
+  /** Why the seat takes no new work now: stopping, quiescing or asleep. */
+  asleep(): string | undefined;
+  /** A send in flight counts as a native hook from just before its `POST` until the `POST` settles. */
+  hook(): () => void;
 }
 
 export interface SessionSteer2 {
@@ -77,9 +80,12 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
   const release = sessionSteerRelease(deps.version);
   const waiting = new Map<string, { session: string; text: string; done(s: SessionSteerSignal): void }>();
   let notify = (): void => {};
+  let deleted: string | undefined;
   const unsupported = (): string | undefined => {
     if (!release) return `session-steer serves published OpenCode releases 2.1.2 to 2.6.5, and this seat runs ${deps.version?.trim() || "an unknown version"}`;
-    if (!deps.session()) return "the OpenCode session is not attached yet";
+    const session = deps.session();
+    if (!session) return "the OpenCode session is not attached yet";
+    if (session === deleted) return "the OpenCode session was deleted";
     return undefined;
   };
   const admitted = (messageId: string, session: unknown, item: AdmittedItem | undefined): void => {
@@ -89,6 +95,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
   };
   const dispatcher: SessionSteerDispatcher = {
     unsupported,
+    refuseNow: () => deps.asleep(),
     reach: () => "next-request",
     watch: (changed) => { notify = changed; },
     send: ({ id, text }, _handedOver, signal) => new Promise<SessionSteerSignal>((resolve, reject) => {
@@ -100,6 +107,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
       waiting.set(messageId, { session, text, done: (s) => { end(); resolve(s); } });
       deps.passThrough.add(messageId);
       signal.addEventListener("abort", end, { once: true });
+      const released = deps.hook();
       deps.api<{ data?: AdmittedItem & { id?: unknown; sessionID?: unknown } } | undefined>(
         `/api/session/${encodeURIComponent(session)}/prompt`,
         { method: "POST", body: JSON.stringify({ id: messageId, text, delivery: "steer" }), signal },
@@ -111,12 +119,17 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
           end();
           reject(refusedBeforeHooks(e) ? new SessionSteerRefused((e as Error).message) : e);
         },
-      );
+      ).finally(released);
     }),
   };
   return {
     dispatcher,
     event(ev) {
+      if (ev.type === "session.deleted") {
+        const id = (ev.data as { info?: { id?: unknown } } | undefined)?.info?.id;
+        if (typeof id === "string" && id === deps.session()) { deleted = id; notify(); }
+        return;
+      }
       if (ev.type !== "session.inbox.enqueued") return;
       const d = ev.data ?? {};
       if (typeof d.inboxID === "string") admitted(d.inboxID, d.sessionID, d.item as AdmittedItem | undefined);
