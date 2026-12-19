@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { connect, headers } from "@nats-io/transport-node";
 import type { NatsConnection, Subscription } from "@nats-io/transport-node";
 import {
-  isReachable, EpEnvelopeError, respondedButUnbound, EP_UNBOUND_RESPONDER, unansweredRequest, registryReadFailed, EP_UNANSWERED,
+  isReachable, EpEnvelopeError, EpReplyCurrencyError, respondedButUnbound, EP_UNBOUND_RESPONDER, unansweredRequest, registryReadFailed, EP_UNANSWERED,
   compileContract,
   parseEpSubject, epReplySubject, epeSubject, spacePrefix,
   epCall, epCast, epWatchEvents, epScatter,
@@ -391,7 +391,7 @@ try {
     const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 500, currentEpoch: () => 5 }));
     await sub.drain();
     c("epCall `one` rejects a superseded-incarnation reply as `expired` (currentEpoch=5 > answered 4, §13.2, the stale-reply rejection rule)",
-      e instanceof EpEnvelopeError && e.code === "expired", e instanceof Error ? e.message.slice(0, 120) : e);
+      e instanceof EpReplyCurrencyError && e.code === "expired" && e.outcome === "executed", e instanceof Error ? e.message.slice(0, 120) : e);
     // A caller-supplied `currentEpoch` is a REGISTRY read by this verb's contract (nothing of the
     // caller's is a bind), and the responder is BEHIND it: a superseded incarnation still connected
     // answered, so the reply is what is rejected. The marker says the reference is the registry and
@@ -430,7 +430,8 @@ try {
     // A `deadline-exceeded` raised AFTER the reply arrived (the currency read never settled) observed
     // no silence: it is NOT marked EP_UNANSWERED, so the code alone never earns a reachability verdict.
     const e = await caught(() => epCall(nc, SPACE, { mode: "one" }, opFor(), { deadlineMs: 300, currentEpoch: () => new Promise<number>(() => { /* never settles */ }) }));
-    c("a currency-read deadline after a valid reply is `deadline-exceeded` WITHOUT EP_UNANSWERED (the reply arrived)", e instanceof EpEnvelopeError && e.code === "deadline-exceeded" && !unansweredRequest(e), e);
+    c("a held successful reply's currency deadline is executed without an unanswered marker",
+      e instanceof EpReplyCurrencyError && e.code === "deadline-exceeded" && e.outcome === "executed" && !unansweredRequest(e), e);
     await sub.drain();
   }
 

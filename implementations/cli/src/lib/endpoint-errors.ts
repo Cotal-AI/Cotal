@@ -1,4 +1,4 @@
-import { BASELINE_LIFECYCLE_ENDPOINT, boundedValue, EpEnvelopeError, oneLine, unansweredRequest, type EpAttributedReply } from "@cotal-ai/core";
+import { BASELINE_LIFECYCLE_ENDPOINT, boundedValue, EpEnvelopeError, EpReplyCurrencyError, oneLine, unansweredRequest, type EpAttributedReply } from "@cotal-ai/core";
 import { CommandFailure, brokerAddressForDisplay, codeSpan, isCommandFailure, isConnectRefusal, nativeEndpointRefusal, type Presentation } from "@cotal-ai/workspace";
 
 export class NativeReplyError extends Error {
@@ -33,7 +33,10 @@ export function endpointFailure(error: unknown, target: Record<string, unknown>,
     const endpoint = typeof target.endpoint === "string" ? target.endpoint : "the endpoint";
     return new CommandFailure("refused", "TARGET_UNAVAILABLE", `no instance of ${endpoint} answered its contract read, so nothing is serving it or none could be reached`, { target, native, remedy: `start the service that serves ${endpoint}, then run the command again; ${serviceInventory(target.space, output)} lists this space's services`, cause: error });
   }
-  const code = nativeEndpointRefusal(native?.code);
+  const currencyRefusal = mayHaveInvoked && error instanceof EpReplyCurrencyError;
+  const code = nativeEndpointRefusal(native?.code) ?? (currencyRefusal && native?.outcome === "not-executed" ? "LIFECYCLE_BLOCKED" : undefined);
+  if (currencyRefusal && native?.outcome === "not-executed" && code)
+    return new CommandFailure("refused", code, "the reply says the command did not run, but its currency could not be verified", { target, native, cause: error });
   if ((!mayHaveInvoked || native?.outcome === "not-executed") && code) {
     const absoluteDirectoryRequired = mayHaveInvoked && native?.code === "failed-precondition"
       && target.endpoint === BASELINE_LIFECYCLE_ENDPOINT && (target.command === "resolve-cwd" || target.command === "list-dir" || target.command === "harness-commands")
@@ -45,8 +48,11 @@ export function endpointFailure(error: unknown, target: Record<string, unknown>,
       target, native, cause: error, ...(absoluteDirectoryRequired ? { remedy: "pass an absolute path on the manager host" } : {}),
     });
   }
+  const inspect = "inspect the original endpoint and request before another invocation";
+  if (currencyRefusal && native?.outcome === "executed")
+    return new CommandFailure("failed", "OPERATION_FAILED", "the command ran, but its reply could not be verified", { target, native, remedy: inspect, cause: error });
   if (!mayHaveInvoked || native?.outcome === "executed") return new CommandFailure("failed", "OPERATION_FAILED", mayHaveInvoked ? "the native endpoint reported an executed failure" : "the endpoint contract read did not complete", { target, native, cause: error });
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", "the invocation outcome is not confirmed; no blind retry was made", { target, native, remedy: "inspect the original endpoint and request before another invocation", cause: error });
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", "the invocation outcome is not confirmed; no blind retry was made", { target, native, remedy: inspect, cause: error });
 }
 
 /** `value` as one POSIX shell word, quoted when a shell would split or expand it. */

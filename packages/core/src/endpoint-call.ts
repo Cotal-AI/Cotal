@@ -9,6 +9,7 @@ import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
+import { EpReplyCurrencyError } from "./endpoint-error.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
 import { assertDisplayLabelReply } from "./display-label-reply.js";
 import type { RegistryForm } from "./registry-contract.js";
@@ -331,6 +332,26 @@ export interface EpAttributedReply {
   responder: { endpoint: string; instanceId: string; epoch: number };
 }
 
+type ReadCurrentEpoch = (instanceId: string, context: { answeredEpoch: number; remainingMs: number }) => Promise<number> | number;
+
+async function checkCallCurrency(op: EpVerbOp, attributed: EpAttributedReply, currentEpoch: ReadCurrentEpoch,
+  deadlineMs: number, started: number, reference: "bind" | "registry"): Promise<void> {
+  const { responder, reply } = attributed;
+  const remainingMs = deadlineMs - (performance.now() - started);
+  try {
+    if (remainingMs <= 0) throw new EpEnvelopeError("deadline-exceeded", `no budget left to verify the \`one\` responder's currency within ${deadlineMs}ms (SPEC 13.5)`);
+    const cur = await raceBounded(() => currentEpoch(responder.instanceId, { answeredEpoch: responder.epoch, remainingMs }),
+      remainingMs, `the \`one\` currency read for ${op.endpoint}.${op.command}`);
+    if (!Number.isSafeInteger(cur) || cur < 0)
+      throw new EpEnvelopeError("failed-precondition", `the \`one\` currency read returned a non-integer/negative epoch ${String(cur)}; a garbled currency read is refused as the read's own failure, never reported as responder staleness (SPEC 13.2)`);
+    if (responder.epoch !== cur) throw staleEpochRefusal(op, responder, cur, reference, "one");
+  } catch (error) {
+    const outcome = reply.ok ? "executed" : reply.error.outcome ?? "unknown";
+    if (error instanceof EpEnvelopeError) throw new EpReplyCurrencyError(error.code, error.message, error.details, outcome);
+    throw new EpReplyCurrencyError("internal", `the \`one\` currency read threw (${error instanceof Error ? error.message : String(error)}); the documented error catalog holds at this boundary (SPEC 13.3)`, undefined, outcome);
+  }
+}
+
 /** The stale-epoch refusal, worded by DIRECTION and by what the caller's reference epoch IS, and
  *  carrying the {@link EP_UNBOUND_RESPONDER} marker. Both rails reach it after an ATTRIBUTED reply:
  *  the responder received the request and answered it, at an epoch other than the caller's reference.
@@ -438,7 +459,7 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[] },
+  opts: { deadlineMs: number; currentEpoch?: ReadCurrentEpoch; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[] },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
@@ -455,8 +476,9 @@ export async function epCall(
   if (opts.projectedForms !== undefined) {
     const target = op.target && subjectTarget(op.target);
     const rail = isIssuedCaller(op.caller) ? "ep.v1" : "ep";
-    if (route.mode !== "inst" || !opts.projectedForms.some(form => form.rail === rail && form.route === route.mode
-      && form.mode === target?.mode && coversProjectedCall(form, { ...projectedCallValues(route.instanceId, target), nonce: req.n })))
+    const values = projectedCallValues(route.mode === "inst" ? route.instanceId : undefined, target);
+    if (!opts.projectedForms.some(form => form.rail === rail && form.route === route.mode
+      && form.mode === target?.mode && coversProjectedCall(form, { ...values, nonce: req.n })))
       throw new ProjectedCallRefusal();
   }
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
@@ -515,32 +537,7 @@ export async function epCall(
       throw new EpEnvelopeError("internal", `${op.endpoint} refused ${op.command} claiming to be served by ${refusal.servedBy.instanceId} epoch ${refusal.servedBy.epoch}, but the reply subject attributes it to ${r.instanceId} epoch ${r.epoch}; the body does not get to contradict its own attribution (SPEC 13.3)`);
     return attributed;
   }
-  if (route.mode === "one") {
-    // §13.2, the stale-reply rejection rule currency for the queue winner, bounded by the REMAINING budget so the whole
-    // call stays within ONE `deadlineMs` (deliberately NOT a second dedicated budget like scatter's
-    // `reconcileDeadlineMs`: a call's reply usually arrives well before T, leaving room to verify,
-    // whereas scatter's gather deterministically eats its whole deadline). The consequence is a
-    // deliberate disposition: a VALID reply that lands with no budget left to verify currency is
-    // `deadline-exceeded`, not the reply — the operation could not complete-and-verify within its
-    // budget. Recorded for the panel's §13.5 reconciliation (dedicated one-rail currency budget?).
-    const remaining = deadlineMs - (performance.now() - started);
-    if (remaining <= 0) throw new EpEnvelopeError("deadline-exceeded", `no budget left to verify the \`one\` responder's currency within ${deadlineMs}ms (SPEC 13.5)`);
-    // The hook is an untrusted caller-supplied boundary (same class as scatter's reconcile): its
-    // own throw is normalized into the documented catalog, and its VALUE is runtime-fenced — a
-    // NaN/garbled epoch compares unequal to any real epoch and would masquerade as staleness
-    // (`expired`), mislabeling a valid reply; fail loud as the read's own failure instead.
-    let cur: number;
-    try {
-      cur = await raceBounded(() => opts.currentEpoch!(attributed.responder.instanceId), remaining, `the \`one\` currency read for ${op.endpoint}.${op.command}`);
-    } catch (e) {
-      if (e instanceof EpEnvelopeError) throw e; // the bound's deadline-exceeded, or the hook's own structured refusal
-      throw new EpEnvelopeError("internal", `the \`one\` currency read threw (${e instanceof Error ? e.message : String(e)}); the documented error catalog holds at this boundary (SPEC 13.3)`);
-    }
-    if (!Number.isSafeInteger(cur) || cur < 0)
-      throw new EpEnvelopeError("failed-precondition", `the \`one\` currency read returned a non-integer/negative epoch ${String(cur)}; a garbled currency read is refused as the read's own failure, never reported as responder staleness (SPEC 13.2)`);
-    if (attributed.responder.epoch !== cur)
-      throw staleEpochRefusal(op, attributed.responder, cur, opts.currencyReference ?? "registry", "one");
-  }
+  if (route.mode === "one") await checkCallCurrency(op, attributed, opts.currentEpoch!, deadlineMs, started, opts.currencyReference ?? "registry");
   if (attributed.reply.ok) assertDisplayLabelReply(op.endpoint, op.command, args, attributed.reply.data);
   return attributed;
 }

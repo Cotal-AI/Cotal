@@ -66,7 +66,11 @@ export {
 export { hasStoredOrigin } from "./endpoint-provenance.js";
 export * from "./endpoint-describe-observation.js";
 export * from "./endpoint-verbs.js";
-export * from "./endpoint-invoke.js";
+export {
+  BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand, describeEndpoint, discoverService, invokeRepairingSplit,
+  recompileContractClosure, resolveService, submitAndFollowGoal, scatterCommand, contractDigestHexOf,
+  type ResolvedCommand, type ResolvedService, type DiscoveredService, type SubmitAndFollowGoalOptions,
+} from "./endpoint-invoke.js";
 export * from "./endpoint-work.js";
 export * from "./run-journal.js";
 export * from "./endpoint-action.js";

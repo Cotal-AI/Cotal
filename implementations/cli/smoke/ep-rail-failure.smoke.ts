@@ -20,13 +20,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import {
-  EpEnvelopeError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG,
+  EpEnvelopeError, EpReplyCurrencyError, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG,
   describeEndpoint, isReachable, parseEpSubject, epReplySubject, spacePrefix, unansweredRequest,
 } from "@cotal-ai/core";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { cliVersion } from "../src/lib/version.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { askManager, epRailFailure } from "../../../packages/workspace/dist/control/index.js";
+import { askManager, epRailFailure, managerFailure } from "../../../packages/workspace/dist/control/index.js";
 import { cliControl } from "../src/lib/control.js";
 
 let pass = 0, fail = 0;
@@ -132,6 +132,24 @@ console.log("epRailFailure polarity (hand-built errors, one per producer shape):
   c("pinned split: no --on hint (it was passed)", p.unanswered === false && !p.error?.includes("--on"), p);
   const x = epRailFailure(cliControl, ep("expired", "same instance, other epoch", [{ ...mark, answeredEpoch: 4, heldEpoch: 3, reference: "bind" }]), {});
   c("marked `expired` (stale-epoch bind): printed as is, no --on hint, NO verdict", x.unanswered === false && x.error === "expired: same instance, other epoch", x);
+}
+{
+  const target = { agent: "worker" };
+  const classify = (error: EpEnvelopeError) => managerFailure(epRailFailure(cliControl, error), "agent stop", target);
+  const inspect = "inspect the recorded manager, request and target before retrying";
+  for (const code of ["failed-precondition", "deadline-exceeded"] as const) {
+    const executed = classify(new EpReplyCurrencyError(code, "currency unconfirmed", undefined, "executed"));
+    c(`a held executed manager reply (${code}) reports a verification failure with inspect-first advice`,
+      executed.outcome === "failed" && executed.code === "OPERATION_FAILED" && executed.remedy === inspect
+      && executed.message.startsWith('the manager ran agent stop for agent "worker", but its reply could not be verified'), executed);
+    const refused = classify(new EpReplyCurrencyError(code, "currency unconfirmed", undefined, "not-executed"));
+    c(`a held not-executed manager reply (${code}) reports a refusal`, refused.outcome === "refused" && refused.code === "LIFECYCLE_BLOCKED", refused);
+  }
+  const unknown = classify(ep("deadline-exceeded", "no stop reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "stop" }]));
+  c("a manager call with no reply still reports an unknown outcome", unknown.outcome === "unknown" && unknown.code === "OPERATION_UNKNOWN", unknown);
+  const accepted = managerFailure({ ok: false, answered: true, code: "internal", nativeOutcome: "executed", error: "stop failed" }, "agent stop", target);
+  c("an accepted manager failure is still reported as a failure from the manager",
+    accepted.code === "OPERATION_FAILED" && accepted.message.startsWith("the manager reported") && accepted.remedy === undefined, accepted);
 }
 {
   const r = epRailFailure(cliControl, ep("permission-denied", "the describe for manager was REFUSED BY THE BROKER, not unanswered"));

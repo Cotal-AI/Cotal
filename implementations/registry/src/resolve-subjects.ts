@@ -131,8 +131,9 @@ function intersect(form: ServiceRequestForm, [ceiling, current]: RequestPermissi
 }
 
 export function resolveSubjects(ref: IssuedAuthorityRef, endpoint: string, permissions: RequestPermissions) {
-  const intersections = anyServiceForm(ref, endpoint).map((form) => intersect(form, permissions));
+  const intersections = anyServiceForm(ref, endpoint).map(request => ({ route: request.form.route, ...intersect(request, permissions) }));
   const literalNames = new Set(intersections.flatMap((form) => [...form.literalNames]));
   const permits = (command?: string) => intersections.some((form) => form.permits(command));
-  return { literalNames, permits, hasWildcard: () => intersections.some((form) => form.permitsWildcard(literalNames)) };
+  return { literalNames, permits, hasWildcard: () => intersections.some((form) => form.permitsWildcard(literalNames)),
+    permitsClass: (name: string) => intersections.some((form) => form.route === "one" && form.permits(name)) };
 }

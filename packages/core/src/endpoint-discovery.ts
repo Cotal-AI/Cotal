@@ -1,15 +1,18 @@
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
-  BrokerDescribeRefusal, DescribeNoResponders, describeEndpoint, type AttributedDescribe, type DescribeOptions,
+  BrokerDescribeRefusal, DescribeNoResponders, describeEndpoint, type AttributedDescribe, type DescribeOptions, type ResolvedService,
 } from "./endpoint-caller.js";
 import { EpEnvelopeError, EP_UNANSWERED, type EpErrorCode } from "./endpoint-error.js";
-import { isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
+import { epRequestSubject, isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
 import { registryListingCaller, resolveRegistryEndpoint } from "./registry-client.js";
 import { issuedPermitsPattern, type IssuedSubjectPermission } from "./issued-authority.js";
 import { epRequestGrantRows } from "./endpoint-grants.js";
 import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_GRANT, REGISTRY_RESERVED_ENDPOINTS, type RegistryForm, type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveOutput } from "./registry-contract.js";
 import { coversProjectedCall, projectedCallValues, projectedTargetPositions } from "./registry-call-coverage.js";
 import { subjectTarget, type EpVerbTarget } from "./endpoint-call.js";
+import type { RegistryRowCall, RegistryRead, BoundRow } from "./registry-row-call.js";
+
+type PrepareRowCall = (row: BoundRow, read: RegistryRead) => Promise<RegistryRowCall>;
 
 export interface EndpointDiscoveryOptions extends DescribeOptions {
   /** Presented credential coordinates for a listing generation on a legacy service rail. */
@@ -54,6 +57,33 @@ function registrySurface(row: RegistryResolveOutput["rows"][number]): RegistryDi
  *  not turn the registry's answer into another class describe. */
 export class RegistryDiscoveryError extends EpEnvelopeError {}
 
+function permitsInvocation(space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
+  instanceId?: string): boolean {
+  const { invocation, presentedPublish } = opts;
+  if (!invocation || !presentedPublish) return false;
+  const { command, target } = invocation;
+  let subject: string;
+  try {
+    subject = epRequestSubject(space, { endpoint, command, caller, target: target && subjectTarget(target),
+      route: instanceId === undefined ? { mode: "one" } : { mode: "inst", instanceId }, nonce: "a".repeat(22) });
+  } catch (error) {
+    throw new RegistryDiscoveryError("bad-request", error instanceof Error ? error.message : String(error), undefined, "not-executed");
+  }
+  return issuedPermitsPattern(presentedPublish, subject.replace(/[^.]+$/, "*"));
+}
+
+export function canReuseInvocation(space: string, caller: EpCaller, service: ResolvedService, opts: EndpointDiscoveryOptions): boolean {
+  const { pinnedInstanceId } = service;
+  if (pinnedInstanceId === undefined) return true;
+  if (!permitsInvocation(space, service.endpoint, caller, opts, pinnedInstanceId)) return false;
+  if (!service.projected) return true;
+  const invocation = opts.invocation!;
+  const target = invocation.target && subjectTarget(invocation.target);
+  const rail = isIssuedCaller(caller) ? "ep.v1" : "ep";
+  return service.commands.get(invocation.command)?.projectedForms?.some(form => form.rail === rail && form.route === "inst"
+    && form.mode === target?.mode && coversProjectedCall(form, projectedCallValues(pinnedInstanceId, target), ["nonce"])) ?? false;
+}
+
 function callableDeclarations(
   commands: RegistryResolveHiddenRow["commands"], description: AttributedDescribe,
 ): RegistryResolveDeclaration[] {
@@ -85,7 +115,8 @@ async function describeListedInstance(
   nc: NatsConnection, space: string, caller: EpCaller,
   row: RegistryResolveOutput["rows"][number],
   opts: EndpointDiscoveryOptions, remaining: () => number,
-): Promise<EndpointDiscovery> {
+  prepareRow?: PrepareRowCall, read?: RegistryRead,
+): Promise<EndpointDiscovery | RegistryRowCall> {
   const commands = row.commands.filter(command => "declarations" in command);
   const required = opts.commands?.filter(name => !opts.optionalCommands?.includes(name)) ?? [];
   const missing = commands.length === 0 ? undefined : required.find(name => !commands.some(command => command.name === name));
@@ -95,6 +126,9 @@ async function describeListedInstance(
   let noMatch: EpEnvelopeError | undefined;
   for (const { instanceId, protocol, artifacts } of row.instances) {
     if (artifacts !== "verified") continue;
+    const projected = commands.length === 0 ? projectedCalls(row, caller, instanceId, opts.invocation) : undefined;
+    if (prepareRow && opts.invocation && (!permitsInvocation(space, row.endpoint, caller, opts, instanceId)
+      || (projected && !projected.has(opts.invocation.command)))) continue;
     if (protocol.v !== 1) {
       last ??= new EpEnvelopeError("unsupported-version", `endpoint discovery does not implement protocol version ${protocol.v}`, undefined, "not-executed");
       continue;
@@ -109,7 +143,6 @@ async function describeListedInstance(
       if (descriptor.protocol?.v !== protocol.v)
         throw new EpEnvelopeError("unsupported-version", "the pinned describe protocol does not match the supported registry instance protocol", undefined, "not-executed");
       const declarations = commands.length === 0 ? undefined : callableDeclarations(commands, description);
-      const projected = declarations === undefined ? projectedCalls(row, caller, instanceId, opts.invocation) : undefined;
       const names = declarations?.map(command => command.name)
         ?? descriptor.clusters.flatMap(cluster => cluster.commands).filter(name => projected?.has(name));
       if (!required.every(name => names.includes(name))) {
@@ -126,6 +159,11 @@ async function describeListedInstance(
       last = e;
     }
   }
+  if (prepareRow && read && row.owner !== undefined) {
+    if (!permitsInvocation(space, row.endpoint, caller, opts))
+      throw noMatch ?? last ?? new RegistryDiscoveryError("permission-denied", "no permitted route for the registry invocation", undefined, "not-executed");
+    return prepareRow(row, read);
+  }
   throw noMatch ?? last ?? new EpEnvelopeError("unavailable", "no registered instance can be bound for this resolution", undefined, "not-executed");
 }
 
@@ -137,10 +175,14 @@ export function discoverEndpoint(
   nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
   describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1], discoveryOnly: true,
 ): Promise<EndpointDiscovery | RegistryDiscoverySurface>;
+export function discoverEndpoint(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
+  describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1], prepareRow: PrepareRowCall,
+): Promise<EndpointDiscovery | RegistryRowCall>;
 export async function discoverEndpoint(
   nc: NatsConnection, space: string, endpoint: string, caller: EpCaller, opts: EndpointDiscoveryOptions,
-  describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1], discoveryOnly = false,
-): Promise<EndpointDiscovery | RegistryDiscoverySurface> {
+  describeRegistry: Parameters<typeof resolveRegistryEndpoint>[1], mode?: true | PrepareRowCall,
+): Promise<EndpointDiscovery | RegistryDiscoverySurface | RegistryRowCall> {
   const deadline = performance.now() + (opts.deadlineMs ?? 10_000);
   const remaining = () => {
     opts.signal?.throwIfAborted();
@@ -159,18 +201,18 @@ export async function discoverEndpoint(
     const [resolveRow] = epRequestGrantRows(space, REGISTRY_RESOLVE_GRANT, listing);
     if (!resolveRow || !issuedPermitsPattern(opts.presentedPublish, resolveRow)) throw refusal;
     try {
-      const result = await resolveRegistryEndpoint(space, describeRegistry, { nc, caller: listing }, { endpoint }, {
-        deadlineMs: remaining(), signal: opts.signal,
-      });
+      const read: RegistryRead = (deadlineMs, signal, answeredBy) => resolveRegistryEndpoint(space, describeRegistry,
+        { nc, caller: listing }, { endpoint, ...(answeredBy === undefined ? {} : { answeredBy }) }, { deadlineMs, signal });
+      const result = await read(remaining(), opts.signal);
       if (result.reply.reply.ok === false) {
         const { code, message, details, outcome } = result.reply.reply.error;
         // The reply parser already checked the wire code, including extension codes.
-        throw new RegistryDiscoveryError(code as EpErrorCode, message, details, outcome);
+        throw new RegistryDiscoveryError(code as EpErrorCode, message, details, typeof mode === "function" ? "not-executed" : outcome);
       }
       if (result.resolution === undefined)
         throw new EpEnvelopeError("internal", "a successful registry resolve did not return a row", undefined, "not-executed");
-      if (discoveryOnly) return registrySurface(result.resolution.rows[0]);
-      return await describeListedInstance(nc, space, caller, result.resolution.rows[0], opts, remaining);
+      if (mode === true) return registrySurface(result.resolution.rows[0]);
+      return await describeListedInstance(nc, space, caller, result.resolution.rows[0], opts, remaining, mode, read);
     } catch (e) {
       // Only a broker control frame counts as a closed registry; a host's own unavailable reply
       // and the absence of an endpoint instance have different meanings.
@@ -179,7 +221,8 @@ export async function discoverEndpoint(
         || (e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed"
           && e.details?.some(d => d.kind === EP_UNANSWERED && d.endpoint === REGISTRY_ENDPOINT && d.command === "resolve")))
         throw new RegistryDiscoveryError("unavailable", "resolution not open yet", undefined, "not-executed");
-      if (e instanceof EpEnvelopeError) throw new RegistryDiscoveryError(e.code, e.message, e.details, e.outcome);
+      if (e instanceof EpEnvelopeError)
+        throw new RegistryDiscoveryError(e.code, e.message, e.details, typeof mode === "function" ? "not-executed" : e.outcome);
       throw e;
     }
   }

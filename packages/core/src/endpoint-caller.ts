@@ -8,7 +8,7 @@ import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { RegistryForm } from "./registry-contract.js";
-import { epCall, isNoRespondersMsg, noRespondersReplyTo, replySubjectFor, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
+import { assertDeadline, epCall, isNoRespondersMsg, noRespondersReplyTo, replySubjectFor, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
 import { epRequestSubject, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
 export const dec = new TextDecoder(), enc = new TextEncoder();
@@ -294,9 +294,7 @@ export async function invokeCommand(
   // intent in that contract's vocabulary (a targeted CLI stop has nothing left after the alias
   // becomes the target block). Contract-derived, never a guess: an input that requires fields
   // accepts neither form and still refuses loud at the pre-publish validation below.
-  let sendArgs = args;
-  if (sendArgs === undefined && !resolved.contract.input.validate(null) && resolved.contract.input.validate({}))
-    sendArgs = {};
+  const sendArgs = marshalCallArgs(args, resolved.contract.input);
   const describeBound = (instanceId: string): number => {
     if (instanceId !== service.responder.instanceId) {
       // The refusal is unchanged; what it SAYS is not. One message used to cover two situations
@@ -334,16 +332,18 @@ export async function invokeCommand(
   const bind = opts.currentEpoch === undefined
     ? { instanceId: service.pinnedInstanceId ?? service.responder.instanceId, epoch: service.responder.epoch }
     : undefined;
-  const deadline = Date.now() + (opts.deadlineMs ?? 10_000);
+  const nowMs = () => Math.floor(performance.now());
+  const deadline = nowMs() + assertDeadline(opts.deadlineMs ?? 10_000);
+  const remaining = () => deadline - nowMs();
   const track = tracksServiceReplies(nc);
-  const issue = (route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number }) => epCall(nc, space, route, {
+  const issue = (route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number }, deadlineMs: number) => epCall(nc, space, route, {
     endpoint: service.endpoint, command, contract: resolved.contract, caller,
     ...(sendArgs !== undefined ? { args: sendArgs } : {}),
     ...(opts.target ? { target: opts.target } : {}),
     ...(bind !== undefined ? { bind } : {}),
     ...(opts.id !== undefined ? { id: opts.id } : {}),
   }, {
-    deadlineMs: deadline - Date.now(),
+    deadlineMs,
     signal: opts.signal,
     ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
@@ -354,7 +354,11 @@ export async function invokeCommand(
     // the handle is the stale side); a caller-supplied hook is a registry read by epCall's contract.
     currencyReference: opts.currentEpoch ? "registry" : "bind",
   });
-  const call = (route: Parameters<typeof issue>[0]) => track ? withServiceReplyTracking(nc, () => issue(route)) : issue(route);
+  const call = (route: Parameters<typeof issue>[0], exhausted?: EpEnvelopeError) => {
+    const budget = remaining();
+    if (budget <= 0) throw exhausted ?? new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before publish", undefined, "not-executed");
+    return track ? withServiceReplyTracking(nc, () => issue(route, budget)) : issue(route, budget);
+  };
   // `--on`: a PINNED service routes to its exact instance's `inst` rail (the same instance the
   // describe resolved to, at its resolved epoch), never the class `one` queue — so the command reaches
   // the addressed manager in a multi-manager space. The describeBound currency check still holds:
@@ -369,9 +373,13 @@ export async function invokeCommand(
     // holds just the `inst` rail of the instance it names, and this handle's describe already reached
     // an instance, attested by the broker. So the same bound request goes once to that instance's
     // rail; a credential without that row is refused there too, and that refusal stands.
-    if (opts.noInstanceRepair || !(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed" || deadline <= Date.now()) throw e;
-    return call({ mode: "inst", instanceId: service.responder.instanceId, epoch: service.responder.epoch });
+    if (opts.noInstanceRepair || !(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed") throw e;
+    return call({ mode: "inst", instanceId: service.responder.instanceId, epoch: service.responder.epoch }, e);
   }
+}
+
+export function marshalCallArgs(args: Record<string, unknown> | undefined, input: CompiledContract) {
+  return args === undefined && !input.validate(null) && input.validate({}) ? {} : args;
 }
 
 /** The refusal a goal-following call meets on a handle whose endpoint serves no `goal-result`: an

@@ -411,7 +411,7 @@ export interface EpError {
   details?: EpErrorDetail[];
   /** §13.3. A responder refusing BEFORE dispatching to the handler MUST carry `not-executed`;
    *  one refusing AFTER the handler ran MUST carry `executed`; one that cannot tell MUST carry
-   *  `unknown` rather than guess. Absent on a caller-raised refusal, which is not a reply. */
+   *  `unknown` rather than guess. A caller's currency refusal can adopt the held reply's outcome. */
   outcome?: EpEffectOutcome;
 }
 
@@ -432,3 +432,6 @@ export class EpEnvelopeError extends Error {
     };
   }
 }
+
+/** Local rejection of an attributed reply during the class call's currency check. */
+export class EpReplyCurrencyError extends EpEnvelopeError {}

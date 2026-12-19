@@ -435,6 +435,12 @@ including with a short `--timeout`, it reports `OPERATION_UNKNOWN` and exits 3. 
 that the command did not run. Inspect the original endpoint and request before another invocation;
 do not blindly retry with a longer timeout.
 
+If the client receives a reply but cannot verify that it came from a current instance, it reports
+the outcome stated by that reply. A reply that says the command ran gives `OPERATION_FAILED` and
+the same advice to inspect the endpoint and request before retrying. A reply that says the command
+did not run gives a refusal. A reply that does not establish whether the command ran still gives
+`OPERATION_UNKNOWN`.
+
 `--server` overrides the registry's broker URL and `--creds` names a creds file for an off-registry connection. A targeted command takes `--name <agent>` (resolved to the agent's current principal through
 `inspect`) or `--self`. `--admin` uses the admin instrument credential, whose cross-agent reach rides
 the operator-only `any` authorization mode. Neither command has compile-time knowledge of any

@@ -8,6 +8,7 @@ import {
   DEV_OWNER,
   EP_UNANSWERED,
   EpEnvelopeError,
+  EpReplyCurrencyError,
   GOAL_BEARING_COMMANDS,
   MANAGER_START_PAYLOAD_FLOOR,
   goalFollowRefusal,
@@ -335,6 +336,8 @@ export type ManagerReply = ControlReply & {
   selectedSeatChanged?: true;
   /** Typed local target resolution refusal, never a Manager's native reply code. */
   targetRefusal?: RefusalCode;
+  /** The client held a reply but could not verify its currency. */
+  replyCurrencyRefused?: true;
   unanswered?: boolean; answered?: true; preSubmitRefusal?: true; managerInstanceId?: string; managerEpoch?: number; observationCause?: { code?: string; outcome?: string }; intent?: ManagerRequestIntent; request?: ManagerRequestReceipt; nativeOutcome?: "executed" | "not-executed" | "unknown";
 };
 
@@ -346,14 +349,24 @@ export function managerFailure(reply: ManagerReply, operation: string, target: u
   if (reply.nativeOutcome === "not-executed" && sleep && reply.error)
     return new CommandFailure("refused", "LIFECYCLE_BLOCKED", reply.error, { target, native: { code: AGENT_ASLEEP_CODE, outcome: reply.nativeOutcome } });
   const native = { code: reply.code, outcome: reply.nativeOutcome, ...(reply.preSubmitRefusal ? { detail: { phase: "target-resolution", actionSubmitted: false } } : reply.request || reply.intent ? { detail: { request: reply.request ?? null, intent: reply.intent ?? null, observation: reply.observationCause ?? null } } : {}) };
-  const code = reply.preSubmitRefusal ? reply.targetRefusal ?? nativeEndpointRefusal(reply.code) : nativeEndpointRefusal(reply.code);
+  const code = (reply.preSubmitRefusal ? reply.targetRefusal : undefined) ?? nativeEndpointRefusal(reply.code)
+    ?? (reply.replyCurrencyRefused && reply.nativeOutcome === "not-executed" ? "LIFECYCLE_BLOCKED" : undefined);
   const agent = (target as { agent?: unknown } | null)?.agent;
   const what = typeof agent === "string" ? `${operation} for agent "${oneLine(agent)}"` : operation;
   const reason = reply.error ? `: ${oneLine(reply.error)}` : "";
   if (reply.preSubmitRefusal && code) return new CommandFailure("refused", code, reply.error ? oneLine(reply.error) : `${operation} was not submitted because its target could not be resolved`, { target, native, remedy: `run ${codeSpan(rosterCommand)} to check the selected manager and agent name` });
-  if (reply.nativeOutcome === "not-executed" && code) return new CommandFailure("refused", code, `the manager refused ${what} before execution${reason}`, { target, native, remedy: "nothing ran; fix what the manager reported, then run the command again" });
-  if (reply.nativeOutcome === "executed" && !reply.unanswered) return new CommandFailure("failed", "OPERATION_FAILED", `the manager reported that ${what} failed${reason}`, { target, native });
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `the manager did not confirm the outcome of ${what}; it was not submitted again${reason}`, { target, native, remedy: "inspect the recorded manager, request and target before retrying" });
+  if (reply.nativeOutcome === "not-executed" && code) {
+    if (reply.replyCurrencyRefused)
+      return new CommandFailure("refused", code, `the reply says the manager did not run ${what}, but its currency could not be verified${reason}`, { target, native });
+    return new CommandFailure("refused", code, `the manager refused ${what} before execution${reason}`, { target, native, remedy: "nothing ran; fix what the manager reported, then run the command again" });
+  }
+  const inspect = "inspect the recorded manager, request and target before retrying";
+  if (reply.nativeOutcome === "executed" && !reply.unanswered) {
+    if (reply.replyCurrencyRefused)
+      return new CommandFailure("failed", "OPERATION_FAILED", `the manager ran ${what}, but its reply could not be verified${reason}`, { target, native, remedy: inspect });
+    return new CommandFailure("failed", "OPERATION_FAILED", `the manager reported that ${what} failed${reason}`, { target, native });
+  }
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `the manager did not confirm the outcome of ${what}; it was not submitted again${reason}`, { target, native, remedy: inspect });
 }
 
 /** A describe that drew no answer means the command after it was never sent, so it is refused, as
@@ -421,7 +434,8 @@ export interface ManagerPin {
 export function epRailFailure(client: ControlClient, e: unknown, pin?: ManagerPin, managerVersion?: string): ManagerReply {
   if (e instanceof RosterDialFailure) return { ok: false, code: "unavailable", unanswered: false, error: e.message };
   if (!(e instanceof EpEnvelopeError)) return { ok: false, unanswered: false, error: e instanceof Error ? e.message : String(e) };
-  return { ...controlReplyFromThrown(e, epRailMessage(client, e, pin, managerVersion)), unanswered: unansweredRequest(e) };
+  return { ...controlReplyFromThrown(e, epRailMessage(client, e, pin, managerVersion)), unanswered: unansweredRequest(e),
+    ...(e instanceof EpReplyCurrencyError ? { replyCurrencyRefused: true, nativeOutcome: e.outcome } : {}) };
 }
 
 function epRailMessage(client: ControlClient, e: EpEnvelopeError, pin?: ManagerPin, managerVersion?: string): string {

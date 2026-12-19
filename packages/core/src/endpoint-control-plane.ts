@@ -13,9 +13,10 @@ import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { discoverService, resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
-import { RegistryDiscoveryError } from "./endpoint-discovery.js";
+import { discoverService, resolveService, resolveServiceInvocation, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { canReuseInvocation, RegistryDiscoveryError, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
 import { ProjectedCallRefusal } from "./registry-call-coverage.js";
+import { invokeRegistryRow, type RegistryRowCall } from "./registry-row-call.js";
 import type { GoalResultFact } from "./endpoint-action.js";
 import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
@@ -533,6 +534,34 @@ export class EndpointControlPlane {
     }
   }
 
+  private async resolveInvocation(nc: NatsConnection, endpoint: string, caller: EpCaller,
+    opts: EndpointDiscoveryOptions & { invocation: NonNullable<EndpointDiscoveryOptions["invocation"]>; follow?: boolean },
+    assertCurrent: () => void): Promise<ResolvedService | RegistryRowCall> {
+    const classSelected = opts.instanceId === undefined && opts.classInstanceId === undefined;
+    const needed = opts.commands ?? [];
+    const canReuse = (service: ResolvedService) => canReuseInvocation(this.identity.space, caller, service, opts);
+    const full = classSelected ? this.resolvedServices.get(endpoint) : undefined;
+    if (full && !canReuse(full)) this.resolvedServices.delete(endpoint);
+    else if (full && !full.projected && needed.every(name => full.commands.has(name))) return full;
+    const cacheKey = [...needed].sort().join("\u0000");
+    const commandCache = classSelected ? this.resolvedCommandServices.get(endpoint) : undefined;
+    const cached = commandCache?.get(cacheKey);
+    if (cached && canReuse(cached)) return cached;
+    if (cached) commandCache?.delete(cacheKey);
+    const service = await resolveServiceInvocation(nc, this.identity.space, endpoint, caller, opts)
+      .catch((error: unknown) => { assertCurrent(); throw error; });
+    assertCurrent();
+    if (classSelected && "responder" in service && !service.projected) {
+      let byCommand = this.resolvedCommandServices.get(endpoint);
+      if (!byCommand) {
+        byCommand = new Map();
+        this.resolvedCommandServices.set(endpoint, byCommand);
+      }
+      byCommand.set(cacheKey, service);
+    }
+    return service;
+  }
+
   private async invokeServiceOnce(
     endpoint: string,
     command: string,
@@ -547,56 +576,41 @@ export class EndpointControlPlane {
       if (nc !== this.conn.nc || this.conn.retiringConnection?.nc === nc)
         throw new EpEnvelopeError("unavailable", this.notLiveMsg());
     };
-    const resolve = async (signal = opts.signal, deadlineMs = opts.deadlineMs ?? 10_000): Promise<ResolvedService> => {
+    type Invocation = ResolvedService | RegistryRowCall;
+    const resolve = async (signal = opts.signal, deadlineMs = opts.deadlineMs ?? 10_000): Promise<Invocation> => {
       assertCurrent();
       signal?.throwIfAborted();
       if (retryDeadline !== undefined) deadlineMs = Math.min(deadlineMs, retryDeadline - Date.now());
       if (deadlineMs <= 0) throw new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before resolve", undefined, "not-executed");
       const needed = opts.follow ? [command, "goal-result"] : [command];
-      const classSelected = opts.instanceId === undefined && opts.classInstanceId === undefined;
-      const full = classSelected ? this.resolvedServices.get(endpoint) : undefined;
-      if (full && !full.projected && needed.every(name => full.commands.has(name))) return full;
-      const cacheKey = [...needed].sort().join("\u0000");
-      const commandCache = classSelected ? this.resolvedCommandServices.get(endpoint) : undefined;
-      const cached = commandCache?.get(cacheKey);
-      if (cached) return cached;
-      const svc = await resolveService(nc, this.identity.space, endpoint, caller, {
+      return this.resolveInvocation(nc, endpoint, caller, {
         deadlineMs, signal, listing: this.listingCoordinates(),
         presentedPublish: this.conn.watchDeletePermissions.get(nc)?.(),
-        invocation: { command, target: opts.target },
+        invocation: { command, target: opts.target }, follow: opts.follow,
         commands: needed,
         ...(opts.follow && command !== "goal-result" ? { optionalCommands: ["goal-result"] } : {}),
         ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
         ...(opts.classInstanceId !== undefined ? { classInstanceId: opts.classInstanceId } : {}),
-      }).catch((error: unknown) => { assertCurrent(); throw error; });
-      assertCurrent();
-      // Pinned resolves never enter either class cache. Narrow unpinned handles stay in their own
-      // command-set cache, so they cannot truncate discovery or evict another command's handle.
-      if (classSelected && !svc.projected) {
-        let byCommand = this.resolvedCommandServices.get(endpoint);
-        if (!byCommand) {
-          byCommand = new Map();
-          this.resolvedCommandServices.set(endpoint, byCommand);
-        }
-        byCommand.set(cacheKey, svc);
-      }
-      return svc;
+      }, assertCurrent);
     };
     const invokeOpts = { ...(opts.target ? { target: opts.target } : {}), ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}), ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}) };
-    const invokeResolved = (service: ResolvedService, signal?: AbortSignal): Promise<EpAttributedReply> => {
+    const invokeResolved = (service: Invocation, signal?: AbortSignal): Promise<EpAttributedReply> => {
       assertCurrent();
       signal?.throwIfAborted();
-      const unfollowable = opts.follow ? goalFollowRefusal(service) : undefined;
+      const unfollowable = opts.follow && "responder" in service ? goalFollowRefusal(service) : undefined;
       if (unfollowable) return Promise.resolve(unfollowable);
       const deadlineMs = retryDeadline === undefined ? invokeOpts.deadlineMs : retryDeadline - Date.now();
       if (deadlineMs !== undefined && deadlineMs <= 0)
         throw new EpEnvelopeError("deadline-exceeded", "the invocation deadline elapsed before publish", undefined, "not-executed");
-      return withServiceReplyTracking(nc, () => invokeCommand(nc, this.identity.space, service, command, args, { ...invokeOpts, deadlineMs, signal }));
+      const callOpts = { ...invokeOpts, deadlineMs, signal };
+      return withServiceReplyTracking(nc, () => "row" in service
+        ? invokeRegistryRow(nc, this.identity.space, caller, service, args, callOpts)
+        : invokeCommand(nc, this.identity.space, service, command, args, callOpts));
     };
     // A `failed-precondition` from the resolve is its own refusal, raised before any command was
     // published, so resolving once more is a repair. The repair spends what is left of the same
     // deadline, and with nothing left the refusal stands.
-    const resolveFirst = async (signal = opts.signal, deadline = Date.now() + (opts.deadlineMs ?? 10_000)): Promise<ResolvedService> => {
+    const resolveFirst = async (signal = opts.signal, deadline = Date.now() + (opts.deadlineMs ?? 10_000)): Promise<Invocation> => {
       try {
         return await resolve(signal, deadline - Date.now());
       } catch (e) {
@@ -606,11 +620,11 @@ export class EndpointControlPlane {
         return await resolve(signal, left);
       }
     };
-    const doInvoke = async (service: ResolvedService, signal = opts.signal): Promise<EpAttributedReply> => {
+    const doInvoke = async (service: Invocation, signal = opts.signal): Promise<EpAttributedReply> => {
       signal?.throwIfAborted();
       try {
         let r = await invokeResolved(service, signal);
-        if (service.pinnedInstanceId !== undefined && opts.instanceId === undefined) return r;
+        if ("responder" in service && service.pinnedInstanceId !== undefined && opts.instanceId === undefined) return r;
         // THE RESPONDER FENCED IT (§13.2 `ai.cotal.ep.bind-refused`): a class member saw the call
         // was bound to a different incarnation and refused BEFORE running the command.
         //
@@ -669,7 +683,7 @@ export class EndpointControlPlane {
           let reissueTarget;
           try {
             reissueTarget = await resolve(signal);
-            const unfollowable = opts.follow ? goalFollowRefusal(reissueTarget) : undefined;
+            const unfollowable = opts.follow && "responder" in reissueTarget ? goalFollowRefusal(reissueTarget) : undefined;
             if (unfollowable) throw new Error(unfollowable.reply.error.message);
           } catch (reissue) {
             throw new EpEnvelopeError(
@@ -683,7 +697,9 @@ export class EndpointControlPlane {
               "not-executed",
             );
           }
+          service = reissueTarget;
           r = await invokeResolved(reissueTarget, signal);
+          if ("responder" in service && service.pinnedInstanceId !== undefined && opts.instanceId === undefined) return r;
           if (unmappedHere(r)) unmapped = r;
         }
         return replyRefusedBeforeEffect(r.reply.error) ? unmapped ?? r : r;
@@ -716,7 +732,8 @@ export class EndpointControlPlane {
           // not a retry — nothing is re-issued by it, and for a command that is not repeat-safe the
           // next call is the caller's, made after it has verified.
           this.clearResolvedService(endpoint);
-          if ((service.pinnedInstanceId !== undefined && opts.instanceId === undefined) || !isRepeatSafeCommand(endpoint, command)) throw e;
+          if ("row" in service || (service.pinnedInstanceId !== undefined && opts.instanceId === undefined)
+            || !isRepeatSafeCommand(endpoint, command)) throw e;
           return await invokeResolved(await resolve(signal), signal);
         }
         throw e;
@@ -729,7 +746,7 @@ export class EndpointControlPlane {
       if (!opts.follow) return await doInvoke(await resolveFirst());
       // Resolve and confirm observation before submission. Hold the barrier continuously across
       // both phases, then release when the command answers so accepted goals can outlive recovery.
-      let service: ResolvedService;
+      let service: Invocation;
       return await this.followServiceGoal(endpoint, async (signal) => {
         try { return await doInvoke(service, signal); }
         finally { release(); }

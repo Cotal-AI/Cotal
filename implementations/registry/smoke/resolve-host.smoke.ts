@@ -261,6 +261,12 @@ test("13.14.9,10: a journal declaration survives passivation; after withdrawal o
   f.config.ceiling = f.config.current = publish(epjSubject(space, { endpoint, command: "status", caller }));
   assert.deepEqual((await f.ask()).rows[0], { endpoint, owner, instances: [{ ...statusFields(i1), state: "exited" }],
     commands: [{ name: "status", declarations: [journal] }] });
+  f.gates.set(i1, { row: { ...gateBase, state: "open" }, storedAtCeilSeconds: 101 });
+  for (const name of ["status", "*"]) {
+    f.config.ceiling = f.config.current = publish(row(name));
+    assert.equal(Reflect.get((await f.ask()).rows[0].instances[0]!, "epoch"), 1);
+  }
+  f.config.ceiling = f.config.current = publish(epjSubject(space, { endpoint, command: "status", caller }));
   f.records.clear();
   assert.deepEqual((await f.ask()).rows[0], { endpoint, owner, instances: [], commands: [{ name: "status", declarations: [] }] });
   f.config.ceiling = f.config.current = publish(row("*"));
@@ -274,6 +280,52 @@ const serviceBase: ServiceGateAuthority = {
   v: 1, state: "approved", assignmentDigest: VOID_SCHEMA_DIGEST, lifecycleUid: i1, rootCredentialId: i2,
   rootExpiresAt: 200, approvalDigest: VOID_SCHEMA_DIGEST, approvalExpiresAt: null, callerCeiling: [], activationIssued: false,
 };
+
+test("class resolve takes its provisional epochs from the state gate read", async () => {
+  const f = fixture([i1, i2, i3].map(instanceId => ({ instanceId, version: 1, commands: [status] })));
+  const setGate = (id: string, row: EndpointGateRow) => f.gates.set(id, { row, storedAtCeilSeconds: 101 });
+  setGate(i1, { ...gateBase, state: "open", processEpoch: 0 });
+  setGate(i2, { ...gateBase, state: "frozen", op: { ...op, kind: "takeover" } });
+  const epochs = async (answeredBy?: string) => (await f.ask(endpoint, undefined, answeredBy)).rows[0].instances
+    .map(instance => "epoch" in instance ? instance.epoch : undefined);
+  for (const see of [false, true]) {
+    f.config.see = see;
+    for (const command of ["status", "*"]) {
+      f.config.ceiling = f.config.current = publish(row(command));
+      assert.deepEqual(await epochs(), [0, 1, undefined]);
+      assert.deepEqual(await epochs(i1), [0, 1, undefined]);
+      assert.deepEqual(await epochs(i2), [0, undefined, undefined]);
+      const absentId = mintLifecycleUid();
+      assert.deepEqual(await epochs(absentId), [0, 1, undefined]);
+      assert.ok(!f.events.includes(`gate:${absentId}`));
+    }
+    for (const pattern of [row("status", { instanceId: i1 }), row("status", "all"), epjSubject(space, { endpoint, command: "status", caller })]) {
+      f.config.ceiling = f.config.current = publish(pattern);
+      assert.deepEqual(await epochs(), [undefined, undefined, undefined]);
+      assert.deepEqual(await epochs(i1), [undefined, undefined, undefined]);
+    }
+  }
+  f.config.ceiling = f.config.current = publish(row("status"));
+  f.reports.set(i1, { state: "exited", epoch: 20, observedSpecRevision: 10 });
+  assert.deepEqual(await epochs(), [0, 1, undefined]);
+  assert.deepEqual(await epochs(i1), [undefined, 1, undefined]);
+  f.reports.set(i1, { state: "escalated", epoch: 20, observedSpecRevision: 10 });
+  setGate(i2, { ...gateBase, state: "frozen", op: { ...op, kind: "registration" } });
+  assert.deepEqual(await epochs(), [undefined, undefined, undefined]);
+  setGate(i2, { ...gateBase, state: "open" });
+  f.reports.delete(i2);
+  assert.deepEqual(await epochs(), [undefined, undefined, undefined]);
+  f.reports.set(i2, { state: "ready", epoch: 20, observedSpecRevision: 10 });
+  assert.deepEqual(await epochs(), [undefined, 1, undefined]);
+  f.faults.set(`svc:${i1}`, new Error("fixture svc fault"));
+  assert.equal((await refusal(f.ask())).code, "unavailable");
+  f.config.see = false;
+  f.config.current = publish();
+  for (const answeredBy of [undefined, i1]) {
+    assert.deepEqual(await refusal(f.ask(endpoint, undefined, answeredBy)), fixed);
+    assert.deepEqual(await refusal(f.ask(absent, undefined, answeredBy)), fixed);
+  }
+});
 
 test("13.14.8: registration, status revision, escalation and retirement precedence", async () => {
   const f = fixture();
@@ -317,7 +369,10 @@ test("13.14.8: standalone expiry and revocation include their exact grace window
   const revoked = { ...serviceBase, state: "revoked" as const };
   setGate(revoked, "retirement");
   assert.equal(await state(171_999), "ready");
+  assert.equal(Reflect.get((await f.ask()).rows[0].instances[0]!, "epoch"), 1);
+  assert.equal(Reflect.get((await f.ask(endpoint, undefined, i1)).rows[0].instances[0]!, "epoch"), undefined);
   assert.equal(await state(172_000), "revoked");
+  assert.equal(Reflect.get((await f.ask()).rows[0].instances[0]!, "epoch"), undefined);
   setGate({ ...revoked, approvalExpiresAt: 150 }, "registration");
   assert.equal(await state(171_999), "expired");
   assert.equal(await state(172_000), "revoked");

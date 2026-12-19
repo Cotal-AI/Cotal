@@ -98,12 +98,12 @@ export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, versio
     },
   };
   return { events, faults, logs, config, records, artifacts, gates, reports, confirmed,
-    ask: async (requested = name, replyFits: NonNullable<EpServeContext["replyFits"]> = () => true): Promise<RegistryResolveOutput> => {
+    ask: async (requested = name, replyFits: NonNullable<EpServeContext["replyFits"]> = () => true, answeredBy?: string): Promise<RegistryResolveOutput> => {
     // Keep the baseline runnable against a module that has no resolve entry point yet.
     const answer: typeof import("../src/answer.js").answerResolve = Reflect.get(hostAnswers, "answerResolve");
     assert.equal(typeof answer, "function", "the registry host has no resolve answer");
     const ctx = { subject, replyFits };
-    const result = await answer(options, ctx, { endpoint: requested });
+    const result = await answer(options, ctx, { endpoint: requested, ...(answeredBy === undefined ? {} : { answeredBy }) });
     assert.equal(REGISTRY_CONTRACTS_V2.resolve!.output.validate(result), true, JSON.stringify(result));
     return result;
   } };

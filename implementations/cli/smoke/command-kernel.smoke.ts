@@ -817,13 +817,14 @@ async function completionOut(positionals: string[]): Promise<string> {
   assert.equal(unknown.outcome, "unknown");
   assert.notEqual(unknown.remedy, remedy);
   assert.equal(classify("manager", "resolve-cwd", { outcome: "executed" }).outcome, "failed");
+  assert.equal(classify("manager", "resolve-cwd", { outcome: "executed" }).message, "the native endpoint reported an executed failure");
 }
 
 // --- a contract read no instance answered says so, and names how to start what serves it ----------
 // `auth mint --endpoint`, `ep describe` and `ep invoke` read the contract first, and with nothing
 // serving the endpoint that read used to end as a failed read with no Next.
 {
-  const { EP_UNANSWERED, EpEnvelopeError } = await import("@cotal-ai/core");
+  const { EP_UNANSWERED, EpEnvelopeError, EpReplyCurrencyError } = await import("@cotal-ai/core");
   const { endpointFailure } = await import("../src/lib/endpoint-errors.js");
   const target = { space: "s", endpoint: "com.example.reviews" };
   const silent = new EpEnvelopeError("deadline-exceeded", "no describe reply from com.example.reviews within 10000ms on the ep rail", [{ kind: EP_UNANSWERED, endpoint: "com.example.reviews", command: "describe", rail: "ep" }]);
@@ -833,6 +834,17 @@ async function completionOut(positionals: string[]): Promise<string> {
   assert.equal(read.remedy, "start the service that serves com.example.reviews, then run the command again; `cotal service --space s` lists this space's services", "its Next names how to start what serves it");
   assert.equal(endpointFailure(silent, target, true).outcome, "unknown", "an unanswered call that may have run stays unknown");
   assert.equal(endpointFailure(new EpEnvelopeError("deadline-exceeded", "the closure walk exhausted its budget"), target, false).code, "OPERATION_FAILED", "a deadline without the unanswered marker stays a failed read");
+  for (const code of ["failed-precondition", "deadline-exceeded", "internal"] as const) {
+    const executed = endpointFailure(new EpReplyCurrencyError(code, "currency unconfirmed", undefined, "executed"), target, true);
+    assert.equal(`${executed.outcome}/${executed.code}`, "failed/OPERATION_FAILED");
+    assert.equal(executed.message, "the command ran, but its reply could not be verified");
+    assert.equal(executed.remedy, "inspect the original endpoint and request before another invocation");
+    assert.deepEqual(executed.native, { code, outcome: "executed" });
+    const refused = endpointFailure(new EpReplyCurrencyError(code, "currency unconfirmed", undefined, "not-executed"), target, true);
+    assert.equal(`${refused.outcome}/${refused.code}`, "refused/LIFECYCLE_BLOCKED");
+    const unknown = endpointFailure(new EpReplyCurrencyError(code, "currency unconfirmed", undefined, "unknown"), target, true);
+    assert.equal(`${unknown.outcome}/${unknown.code}`, "unknown/OPERATION_UNKNOWN");
+  }
 }
 
 // --- a paired caller's issuance intent reads back as `auth mint --endpoint` wrote it --------------

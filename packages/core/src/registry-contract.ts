@@ -83,10 +83,12 @@ export interface RegistryEndpointsOutput {
 
 export interface RegistryResolveInput {
   endpoint: string;
+  answeredBy?: string;
 }
 
 export interface RegistryResolveInstance extends RegistryInstance {
   protocol: { v: 1 | 2 };
+  epoch?: number;
 }
 
 export type RegistryResolveDeclaration = Omit<ClusterCommand, "authorities">;
@@ -97,9 +99,10 @@ export interface RegistryResolveVisibleRow extends RegistryEndpointRow {
 }
 
 /** Reserved endpoints have no owner binding. */
-export type RegistryResolveReservedRow = Omit<RegistryResolveVisibleRow, "endpoint" | "owner"> & {
+export type RegistryResolveReservedRow = Omit<RegistryResolveVisibleRow, "endpoint" | "owner" | "instances"> & {
   endpoint: (typeof REGISTRY_RESERVED_ENDPOINTS)[number];
   owner?: never;
+  instances: (Omit<RegistryResolveInstance, "epoch"> & { clusterDigests: string[] })[];
 };
 
 export interface RegistryResolveHiddenRow {
@@ -202,7 +205,7 @@ const COMMAND_NAME = { type: "string", pattern: "^[a-z0-9-]{1,32}$", not: { cons
 const OWNER = { ...TOKEN, pattern: "^[A-Za-z0-9_]+$" } as const;
 const POSITIVE_INTEGER = { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER } as const;
 
-const RESOLVE_INSTANCE = {
+const RESOLVE_BASE_INSTANCE = {
   ...INSTANCE,
   required: [...INSTANCE.required, "protocol"],
   properties: {
@@ -212,10 +215,20 @@ const RESOLVE_INSTANCE = {
   },
 } as const;
 
+const RESOLVE_RESERVED_INSTANCE = {
+  ...RESOLVE_BASE_INSTANCE,
+  required: [...RESOLVE_BASE_INSTANCE.required, "clusterDigests"],
+  properties: { ...RESOLVE_BASE_INSTANCE.properties, clusterDigests: { type: "array", minItems: 1, items: DIGEST } },
+} as const;
+
+const EPOCH = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const RESOLVE_INSTANCE = {
+  ...RESOLVE_BASE_INSTANCE,
+  properties: { ...RESOLVE_BASE_INSTANCE.properties, epoch: EPOCH },
+} as const;
 const RESOLVE_VISIBLE_INSTANCE = {
-  ...RESOLVE_INSTANCE,
-  required: [...RESOLVE_INSTANCE.required, "clusterDigests"],
-  properties: { ...RESOLVE_INSTANCE.properties, clusterDigests: { type: "array", minItems: 1, items: DIGEST } },
+  ...RESOLVE_RESERVED_INSTANCE,
+  properties: { ...RESOLVE_RESERVED_INSTANCE.properties, epoch: EPOCH },
 } as const;
 
 const RESOLVE_VISIBLE_ROW = {
@@ -234,7 +247,7 @@ const RESOLVE_RESERVED_ROW = {
   properties: {
     ...ENDPOINTS_ROW.properties,
     endpoint: RESERVED_NAME,
-    instances: { type: "array", minItems: 1, items: RESOLVE_VISIBLE_INSTANCE },
+    instances: { type: "array", minItems: 1, items: RESOLVE_RESERVED_INSTANCE },
   },
 } as const;
 
@@ -301,7 +314,8 @@ const RESOLVE_HIDDEN_ROW = {
 } as const;
 
 const RESOLVE_INPUT = {
-  type: "object", additionalProperties: false, required: ["endpoint"], properties: { endpoint: RESOLVE_NAME },
+  type: "object", additionalProperties: false, required: ["endpoint"],
+  properties: { endpoint: RESOLVE_NAME, answeredBy: RESOLVE_BASE_INSTANCE.properties.instanceId },
 } as const;
 
 const RESOLVE_OUTPUT = {

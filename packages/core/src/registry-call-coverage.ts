@@ -19,8 +19,8 @@ export function coversProjectedCall(form: RegistryForm, values: Record<string, s
     }));
 }
 
-export function projectedCallValues(instanceId: string, target?: EpTarget): Record<string, string> {
-  const values: Record<string, string> = { instanceId };
+export function projectedCallValues(instanceId: string | undefined, target?: EpTarget): Record<string, string> {
+  const values: Record<string, string> = instanceId === undefined ? {} : { instanceId };
   if (target && "tOwner" in target) values.targetOwner = target.tOwner;
   if (target && "tActor" in target) values.targetActor = target.tActor;
   if (target && "tUid" in target) values.targetUid = target.tUid;

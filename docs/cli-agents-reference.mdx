@@ -138,6 +138,11 @@ A lifecycle that a live manager of yours holds without reporting it running is n
 still be starting there, so the spawn refuses `CONFLICT` and names that manager. Any other held-name
 refusal stands as the manager or the mesh gave it, as `CONFLICT`.
 
+If a manager answers an agent command but the client cannot verify that reply, the CLI reports
+`OPERATION_FAILED` when the reply says the command ran. Inspect the recorded manager, request and
+target before retrying. A reply that says the command did not run gives a refusal. An unconfirmed
+outcome still gives `OPERATION_UNKNOWN`.
+
 
 ### Foreground actor allocation
 

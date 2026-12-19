@@ -29,6 +29,7 @@ import { assertCommandToken, type EpCaller } from "./endpoint-subjects.js";
 import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, describeEndpoint as describeDirect, invokeCommand } from "./endpoint-caller.js";
 import { discoverEndpoint, type EndpointDiscovery, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
 import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract.js";
+import { prepareRegistryRowCall, type RegistryRowCall } from "./registry-row-call.js";
 export { BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
 export type { ResolvedCommand, ResolvedService } from "./endpoint-caller.js";
 
@@ -234,6 +235,39 @@ export async function resolveService(
   caller: EpCaller,
   opts: EndpointDiscoveryOptions = {},
 ): Promise<ResolvedService> {
+  validateResolveOptions(opts);
+  const startedAt = performance.now();
+  const description = await describeEndpoint(nc, space, endpoint, caller, opts);
+  return resolveDescription(nc, space, caller, description, opts, startedAt);
+}
+
+export async function resolveServiceInvocation(
+  nc: NatsConnection, space: string, endpoint: string, caller: EpCaller,
+  opts: EndpointDiscoveryOptions & { invocation: NonNullable<EndpointDiscoveryOptions["invocation"]>; follow?: boolean },
+): Promise<ResolvedService | RegistryRowCall> {
+  validateResolveOptions(opts);
+  const startedAt = performance.now();
+  const result = await discoverEndpoint(nc, space, endpoint, caller, opts, registryDescriptor(nc, space, caller),
+    async (row, read) => {
+      const walk = closureWalk(endpoint, opts, startedAt);
+      let context: ReturnType<typeof contractStoreContext> | undefined;
+      const store = () => context ??= contractStoreContext(nc, space);
+      const service = await prepareRegistryRowCall(row, caller, opts.invocation.command, opts.invocation.target, {
+        declarations: async digests => {
+          const readContext = await store();
+          return (await pooled(digests, RESOLVE_MAX_INFLIGHT_READS, digest => fetchClusterDocument(readContext, digest, walk())))
+            .flatMap(document => document.commands);
+        },
+        contract: async declaration => (await compileCommands(await store(), [declaration], walk, opts.signal))[0]!.contract,
+      }, read);
+      if (opts.follow)
+        throw new EpEnvelopeError("failed-precondition", "a registry class call has no pinned instance for goal following", undefined, "not-executed");
+      return service;
+    });
+  return "answer" in result ? resolveDescription(nc, space, caller, result, opts, startedAt) : result;
+}
+
+function validateResolveOptions(opts: EndpointDiscoveryOptions): void {
   if (opts.commands !== undefined) {
     if (!Array.isArray(opts.commands) || opts.commands.length === 0)
       throw new EpEnvelopeError("failed-precondition", "commands must be a non-empty array when a resolve is narrowed");
@@ -250,11 +284,6 @@ export async function resolveService(
       catch (e) { throw new EpEnvelopeError("failed-precondition", `invalid optional command: ${(e as Error).message}`); }
     }
   }
-  // `deadlineMs` bounds the WHOLE resolve: the describe spends from it, and each closure walk is
-  // budgeted with what remains, so a slow store read fails the resolve at the caller's deadline.
-  const startedAt = performance.now();
-  const description = await describeEndpoint(nc, space, endpoint, caller, opts);
-  return resolveDescription(nc, space, caller, description, opts, startedAt);
 }
 
 async function resolveDescription(

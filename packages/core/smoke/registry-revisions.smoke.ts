@@ -9,11 +9,11 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
-  CotalEndpoint, DEV_OWNER, EpEnvelopeError, acceptedBucket, buildClusterArtifacts, buildClusterDocument, contractArtifactCanonicalBytes,
+  CotalEndpoint, DEV_OWNER, EP_BIND_REFUSED, EpEnvelopeError, EpReplyCurrencyError, acceptedBucket, buildClusterArtifacts, buildClusterDocument, contractArtifactCanonicalBytes,
   contractStoreContext, createEndpointStreams, deriveReplySubject, describeEndpoint, ensureIssuedStores,
   epInstanceServeFilter, epIssuedInstanceServeFilter, epIssuedServeFilter, epRequestGrantRows, epServeFilter, importNativeSubjectPermissions, invokeCommand, isReachable,
   listingAcceptedToken, mintGeneration, mintLifecycleUid, parseEpSubject, publishContractArtifact, resolveService,
-  serviceContractTable, writeAcceptedRow,
+  serviceContractTable, unansweredRequest, writeAcceptedRow,
 } from "../src/index.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import * as registry from "../src/registry-contract.js";
@@ -58,6 +58,10 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   const registryRail = epIssuedServeFilter(space, "one", "registry");
   const deniedClass = [classRail, epServeFilter(space, "one", endpoint), epIssuedServeFilter(space, "one", "manager")];
   const deniedInstanceDescribe = `cotal.${space}.ep.inst.example_service.*.describe.>`;
+  const classInspect = epServeFilter(space, "one", endpoint).replace(/>$/, "inspect.>");
+  const pinnedInspect = epInstanceServeFilter(space, endpoint, responder.instanceId).replace(/>$/, "inspect.owner.allowed.>");
+  const deniedCache = [epServeFilter(space, "one", endpoint).replace(/>$/, "describe.>"),
+    epInstanceServeFilter(space, endpoint, responder.instanceId).replace(/>$/, "inspect.owner.another.>")];
   const config = join(dir, "nats.conf");
   writeFileSync(config, `authorization { users: [
     {user: server, password: server},
@@ -66,7 +70,8 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
       epIssuedInstanceServeFilter(space, endpoint, other.instanceId), epInstanceServeFilter(space, endpoint, other.instanceId),
     ])}}}},
     {user: old, password: old, permissions: {publish: {deny: ${JSON.stringify([...deniedClass, registryRail.replace(/>$/, "resolve.>")])}}}}
-    {user: classonly, password: classonly, permissions: {publish: {deny: ${JSON.stringify([epServeFilter(space, "one", endpoint).replace(/>$/, "describe.>"), deniedInstanceDescribe])}}}}
+    {user: classonly, password: classonly, permissions: {publish: {deny: ${JSON.stringify([epServeFilter(space, "one", endpoint).replace(/>$/, "describe.>"), deniedInstanceDescribe])}}}},
+    {user: cached, password: cached, permissions: {publish: {deny: ${JSON.stringify(deniedCache)}}}}
   ] }`);
   const broker = spawn("nats-server", ["-c", config, "-js", "-sd", dir, "-p", String(port), "-a", "127.0.0.1"], { stdio: "ignore" });
   const release = teardownOnSignal(broker, dir);
@@ -109,13 +114,20 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   const serviceClusters = await publish(serviceDoc, serviceContractTable([status, run, targeted]).artifactValues());
   const registryClusters = await publish(registryDoc, registry.registryContractArtifactValuesV2());
   const registryResponder = { instanceId: mintLifecycleUid(), epoch: 11 };
+  let currencyReplica: { from: typeof responder; transport: NatsConnection } | undefined;
+  let repairCurrencySplit = false;
   const attempts = { classDescribe: 0, registryDescribe: 0, resolve: 0, pinned: [] as string[], calls: 0 };
-  function serve(filter: string, from: typeof responder, answer: (command: string) => object) {
+  type RequestBody = { id: string; args?: { answeredBy?: string }; bind?: typeof responder };
+  function serve(filter: string, from: typeof responder, answer: (command: string, body: RequestBody) => object | undefined,
+    routeReply?: (body: RequestBody) => { from: typeof responder; transport: NatsConnection }) {
     return nc.subscribe(filter, { callback: (err, msg) => {
       assert.ifError(err);
       const request = parseEpSubject(msg.subject);
       assert.ok(request?.plane === "request");
-      nc.publish(deriveReplySubject(space, request, from), JSON.stringify({ v: 1, id: msg.json<{ id: string }>().id, ...answer(request.command) }));
+      const body = msg.json<RequestBody>();
+      const route = routeReply?.(body) ?? { from, transport: nc };
+      const reply = answer(request.command, body);
+      if (reply !== undefined) route.transport.publish(deriveReplySubject(space, request, route.from), JSON.stringify({ v: 1, id: body.id, ...reply }));
     } });
   }
   const describe = (name: string, clusters: typeof serviceClusters) => ({ ok: true, data: { public: true, descriptor: {
@@ -132,7 +144,8 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     return describe("registry", registryClusters);
   }
   const registryDescribeSub = serve(registryRail.replace(/>$/, "describe.>"), registryResponder, registryDescribe);
-  serve(epServeFilter(space, "one", "registry"), registryResponder, registryDescribe);
+  serve(epServeFilter(space, "one", "registry"), registryResponder, registryDescribe,
+    () => (repairCurrencySplit ? currencyReplica : undefined) ?? { from: registryResponder, transport: nc });
   function instanceCommand(command: string) {
     if (command === "describe") { attempts.pinned.push(responder.instanceId); return describe(endpoint, serviceClusters); }
     assert.ok(command === "status" || command === "inspect");
@@ -145,14 +158,35 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     attempts.pinned.push(other.instanceId);
     return describe(endpoint, serviceClusters);
   });
-  const instances = [other, responder].map(({ instanceId }) => ({ instanceId, state: null, artifacts: "verified", protocol: { v: 1 } }));
-  const hiddenRow = { endpoint, owner: DEV_OWNER, instances, commands: [{ name: "status", declarations: [serviceDoc.commands[0]!] }] };
+  const instances = [other, responder].map(({ instanceId }): registry.RegistryResolveInstance =>
+    ({ instanceId, state: null, artifacts: "verified", protocol: { v: 1 } }));
+  const hiddenRow: registry.RegistryResolveHiddenRow = { endpoint, owner: DEV_OWNER, instances, commands: [{ name: "status", declarations: [serviceDoc.commands[0]!] }] };
   const visibleRow: registry.RegistryResolveVisibleRow = { endpoint, owner: DEV_OWNER, instances: instances.map(value => ({
     ...value, artifacts: "verified", protocol: { v: 1 }, clusterDigests: serviceClusters.map(cluster => cluster.digest),
   })), commands: [] };
   const resolveData = (row: typeof hiddenRow | typeof visibleRow) => ({ ok: true, data: { rows: [row], source } });
   let answer = resolveData(hiddenRow) as object;
-  const resolveSub = serve(registryRail.replace(/>$/, "resolve.>"), registryResponder, () => { attempts.resolve++; return answer; });
+  let currencyAnswer: object | undefined;
+  let silenceCurrencyRead = false;
+  const answeredBy: (string | undefined)[] = [];
+  const resolveSub = serve(registryRail.replace(/>$/, "resolve.>"), registryResponder, (_command, body) => {
+    attempts.resolve++;
+    answeredBy.push(body.args?.answeredBy);
+    if (currencyReplica && body.args?.answeredBy !== undefined) {
+      const { from } = currencyReplica;
+      if (!repairCurrencySplit) {
+        repairCurrencySplit = true;
+        assert.deepEqual(body.bind, registryResponder);
+        return { ok: false, error: { code: "failed-precondition", message: "registry bind split", outcome: "not-executed",
+          details: [{ kind: EP_BIND_REFUSED, endpoint: "registry", command: "resolve", boundTo: body.bind, servedBy: from }] } };
+      }
+      assert.deepEqual(body.bind, from);
+      currencyReplica = undefined;
+      repairCurrencySplit = false;
+    }
+    if (silenceCurrencyRead && body.args?.answeredBy !== undefined) return undefined;
+    return body.args?.answeredBy === undefined ? answer : currencyAnswer ?? answer;
+  }, body => (body.args?.answeredBy !== undefined ? currencyReplica : undefined) ?? { from: registryResponder, transport: nc });
   await nc.flush();
   const resolve = (name = endpoint, opts = {}) => resolveService(callerNc, space, name, caller, { deadlineMs: 2000, presentedPublish, ...opts });
   async function withUnansweredDescribe(run: () => Promise<void>) {
@@ -305,6 +339,151 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
       assert.equal(attempts.calls, before);
     } finally { state.conn.nc = callerNc; }
   });
+  await t.test("class-only invocation makes one logical post-reply registry read", async () => {
+    const classOnly = await connect({ servers, user: "classonly", pass: "classonly" });
+    t.after(() => classOnly.close());
+    const replica = await connect({ servers, user: "server", pass: "server" });
+    t.after(() => replica.close());
+    let commandReply = { ok: true, data: null } as object;
+    const callSub = serve(epServeFilter(space, "one", endpoint).replace(/>$/, "status.>"), responder, (_command, body) => {
+      assert.equal(body.bind, undefined);
+      attempts.calls++;
+      return commandReply;
+    });
+    const presented = importNativeSubjectPermissions({ pub: { deny: [
+      epServeFilter(space, "one", endpoint).replace(/>$/, "describe.>"), deniedInstanceDescribe,
+      epInstanceServeFilter(space, endpoint, responder.instanceId), epInstanceServeFilter(space, endpoint, other.instanceId),
+    ] } }).publish;
+    state.conn.nc = classOnly;
+    state.conn.watchDeletePermissions.set(classOnly, () => presented);
+    const ready = { ...instances[1]!, state: "ready", epoch: responder.epoch };
+    answer = resolveData({ ...hiddenRow, instances: [ready] });
+    const before = attempts.resolve;
+    try {
+      await nc.flush();
+      const call = () => endpointClient.invokeService(endpoint, "status");
+      assert.equal((await call()).reply.ok, true);
+      assert.equal(attempts.resolve, before + 2);
+      assert.deepEqual(answeredBy.slice(-2), [undefined, responder.instanceId]);
+      currencyAnswer = resolveData({ ...hiddenRow, instances: [{ ...ready, epoch: ready.epoch + 1 }] });
+      await assert.rejects(call, { code: "expired", outcome: "executed", details: [{ kind: "ai.cotal.ep.unbound-responder",
+        endpoint, command: "status", answeredBy: responder.instanceId, answeredEpoch: ready.epoch, heldEpoch: ready.epoch + 1,
+        reference: "registry", pinned: false }] });
+      currencyAnswer = resolveData({ ...hiddenRow, instances: [{ ...ready, state: "exited" }] });
+      commandReply = { ok: false, error: { code: "expired", message: "refused", outcome: "not-executed" } };
+      await assert.rejects(call, { code: "failed-precondition", outcome: "not-executed" });
+      currencyAnswer = { ok: false, error: { code: "permission-denied", message: "not visible", outcome: "not-executed" } };
+      commandReply = { ok: true, data: null };
+      const beforeRefused = attempts.calls;
+      await assert.rejects(call, { code: "failed-precondition", outcome: "executed" });
+      assert.equal(attempts.calls, beforeRefused + 1);
+      assert.equal(attempts.resolve, before + 8);
+      currencyAnswer = undefined;
+      currencyReplica = { from: { instanceId: mintLifecycleUid(), epoch: 1 }, transport: replica };
+      const beforeSplit = attempts.calls;
+      assert.equal((await call()).reply.ok, true);
+      assert.equal(attempts.calls, beforeSplit + 1);
+      assert.equal(attempts.resolve, before + 11);
+      assert.deepEqual(answeredBy.slice(-3), [undefined, responder.instanceId, responder.instanceId]);
+      silenceCurrencyRead = true;
+      for (const outcome of ["executed", "not-executed"] as const) {
+        if (outcome === "not-executed") commandReply = { ok: false, error: { code: "expired", message: "refused", outcome } };
+        const beforeDeadline = attempts.calls;
+        await assert.rejects(() => endpointClient.invokeService(endpoint, "status", undefined, { deadlineMs: 400 }),
+          (error: unknown) => error instanceof EpReplyCurrencyError && error.code === "deadline-exceeded"
+            && error.outcome === outcome && !unansweredRequest(error));
+        assert.equal(attempts.calls, beforeDeadline + 1);
+      }
+      assert.deepEqual(answeredBy.slice(-2), [undefined, responder.instanceId]);
+      const calls = attempts.calls;
+      await assert.rejects(() => endpointClient.invokeService(endpoint, "status", undefined, { follow: true }),
+        { code: "failed-precondition", outcome: "not-executed" });
+      assert.equal(attempts.calls, calls);
+    } finally {
+      currencyReplica = undefined;
+      repairCurrencySplit = false;
+      silenceCurrencyRead = false;
+      currencyAnswer = undefined;
+      callSub.unsubscribe();
+      state.conn.nc = callerNc;
+    }
+  });
+  await t.test("a cached registry pin is reused only for the current target", async () => {
+    const cacheNc = await connect({ servers, user: "cached", pass: "cached" });
+    t.after(() => cacheNc.close());
+    const pinnedDescribe = epInstanceServeFilter(space, endpoint, responder.instanceId).replace(/>$/, "describe.>");
+    const presented = importNativeSubjectPermissions({ pub: { allow: [classInspect, pinnedInspect, pinnedDescribe, ...resolveRows] } }).publish;
+    const classSub = serve(classInspect, responder, (_command, body) => {
+      assert.equal(body.bind, undefined);
+      return { ok: true, data: null };
+    });
+    state.conn.nc = cacheNc;
+    state.conn.watchDeletePermissions.set(cacheNc, () => presented);
+    answer = resolveData({ ...hiddenRow, instances: [{ ...instances[1]!, state: "ready", epoch: responder.epoch }],
+      commands: [{ name: "inspect", declarations: [serviceDoc.commands.find(command => command.name === "inspect")!] }] });
+    const call = (owner: string) => endpointClient.invokeService(endpoint, "inspect", undefined,
+      { target: { mode: "owner", owner, actor: "caller", lifecycleUid: triple.uid } });
+    try {
+      await nc.flush();
+      const full = await endpointClient.describeService(endpoint, { refresh: true });
+      assert.equal(full.pinnedInstanceId, responder.instanceId);
+      const before = attempts.resolve;
+      assert.equal((await call("allowed")).reply.ok, true);
+      assert.equal(attempts.resolve, before);
+      assert.equal((await call("another")).reply.ok, true);
+      assert.deepEqual(answeredBy.slice(-2), [undefined, responder.instanceId]);
+      await endpointClient.discoverService(endpoint, { refresh: true });
+      assert.equal((await call("allowed")).reply.ok, true);
+      const cached = attempts.resolve;
+      assert.equal((await call("allowed")).reply.ok, true);
+      assert.equal(attempts.resolve, cached);
+      assert.equal((await call("another")).reply.ok, true);
+      assert.equal(attempts.resolve, cached + 2);
+    } finally {
+      classSub.unsubscribe();
+      state.conn.nc = callerNc;
+      await endpointClient.discoverService(endpoint, { refresh: true });
+    }
+  });
+  await t.test("visible class calls check forms, protocol, declarations and reached readiness in order", async () => {
+    const classOnly = await connect({ servers, user: "classonly", pass: "classonly" });
+    t.after(() => classOnly.close());
+    const filter = epServeFilter(space, "one", endpoint);
+    const presented = importNativeSubjectPermissions({ pub: { allow: [filter, ...resolveRows] } }).publish;
+    const form: registry.RegistryForm = { rail: "ep", route: "one", literals: { nonce: [] }, covered: [{ nonce: "*" }] };
+    const live = { ...visibleRow.instances[1]!, state: "ready", epoch: responder.epoch };
+    const sibling = { ...visibleRow.instances[0]!, state: "ready", epoch: other.epoch };
+    const entry: registry.RegistryCommand = { name: "status", class: "ephemeral", forms: [form], instances: [live.instanceId] };
+    const projected = { ...visibleRow, instances: [live, sibling], commands: [entry] };
+    const callSub = serve(filter.replace(/>$/, "status.>"), responder, instanceCommand);
+    state.conn.nc = classOnly;
+    state.conn.watchDeletePermissions.set(classOnly, () => presented);
+    try {
+      const before = attempts.calls;
+      const call = () => endpointClient.invokeService(endpoint, "status");
+      const badDigest = `sha256:${"b".repeat(64)}`;
+      const unsupported = { ...sibling, protocol: { v: 2 as const }, clusterDigests: [badDigest] };
+      const conflict = { ...status, capability: "example.conflict" };
+      const conflictingClusters = await publish(buildClusterDocument("example.conflict", 1, [conflict]), []);
+      await nc.flush();
+      const cases: [registry.RegistryResolveVisibleRow, string][] = [
+        [{ ...projected, instances: [], commands: [] }, "unavailable"],
+        [{ ...projected, instances: [live, unsupported], commands: [] }, "not-found"],
+        [{ ...projected, instances: [live, unsupported] }, "unsupported-version"],
+        [{ ...projected, instances: [{ ...live, state: "exited" }, sibling] }, "unavailable"],
+        [{ ...projected, instances: [live, { ...sibling, state: "retired", clusterDigests: conflictingClusters.map(cluster => cluster.digest) }] }, "contract-mismatch"],
+        [{ ...projected, commands: [{ ...entry, forms: [{ ...form, literals: { nonce: ["a".repeat(22)] }, covered: [{ nonce: "a".repeat(22) }] }] }] }, "permission-denied"],
+      ];
+      for (const [row, code] of cases) {
+        answer = resolveData(row);
+        await assert.rejects(call, { code, outcome: "not-executed" });
+        assert.equal(attempts.calls, before);
+      }
+      answer = resolveData(projected);
+      assert.equal((await call()).reply.ok, true);
+      assert.equal(attempts.calls, before + 1);
+    } finally { callSub.unsubscribe(); state.conn.nc = callerNc; }
+  });
   await t.test("hidden and visible rows skip responsive instances with unverified artifacts", async () => {
     const unverified = { instanceId: mintLifecycleUid(), epoch: 33 };
     let unverifiedDescribes = 0;
@@ -408,7 +587,7 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   assert.equal(attempts.classDescribe, 0);
 });
 
-test("registry deadline expires after describe without entering the invoke transport", async () => {
+test("registry budget exhaustion before publish stays a deadline refusal", async (t) => {
   const contract = registry.REGISTRY_CONTRACTS_V2.resolve!;
   const caller = { owner: DEV_OWNER, actor: "caller", uid: mintLifecycleUid(), generation: mintGeneration(Math.floor(Date.now() / 1000) + 60) };
   const service = { endpoint: "registry", owner: DEV_OWNER, caller, responder: { instanceId: mintLifecycleUid(), epoch: 1 }, commands: new Map([["resolve", {
@@ -419,12 +598,22 @@ test("registry deadline expires after describe without entering the invoke trans
     await new Promise(resolve => setTimeout(resolve, 40));
     return service;
   }, { nc: transport as NatsConnection, caller }, { endpoint }, { deadlineMs: 20 }), { code: "deadline-exceeded", outcome: "not-executed" });
+  const invoke = (deadlineMs: number) => invokeCommand(transport as NatsConnection, "test", service, "resolve", { endpoint }, { deadlineMs });
+  await assert.rejects(() => invoke(0), { code: "bad-request" });
+  let now = 0;
+  const clock = t.mock.method(performance, "now", () => now++);
+  try {
+    await assert.rejects(() => invoke(1), (error: unknown) => error instanceof EpEnvelopeError
+      && error.code === "deadline-exceeded" && error.outcome === "not-executed" && !unansweredRequest(error));
+  } finally { clock.mock.restore(); }
 });
 
 test("resolve accepts only the closed visibility and reserved row shapes", () => {
   const resolve = registry.REGISTRY_CONTRACTS_V2?.resolve;
   assert.ok(resolve, "revision-2 resolve contract is missing");
   assert.equal(resolve.input.validate({ endpoint }), true);
+  assert.equal(resolve.input.validate({ endpoint, answeredBy: instance.instanceId }), true);
+  assert.equal(resolve.input.validate({ endpoint, answeredBy: "*" }), false);
   assert.equal(resolve.input.validate({ endpoint, after: endpoint }), false);
   for (const bad of ["example..service", "example.-service", "example-.service", "service."])
     assert.equal(resolve.input.validate({ endpoint: bad }), false);
@@ -435,13 +624,16 @@ test("resolve accepts only the closed visibility and reserved row shapes", () =>
   const withDeclaration = (decl: unknown) => ({ ...hidden, commands: [{ ...command, declarations: [decl] }] });
   const withProtocolV2 = { ...withDeclaration(journal), instances: [{ ...instance, protocol: { v: 2 } }] };
   const mixed = { ...withProtocolV2, instances: [instance, { ...withProtocolV2.instances[0]!, instanceId: mintLifecycleUid() }] };
-  for (const row of [hidden, visible, reserved, withProtocolV2, mixed, { ...hidden, instances: [], commands: [{ ...command, declarations: [] }] }])
+  const withEpoch = { ...hidden, instances: [{ ...instance, epoch: 0 }] };
+  for (const row of [hidden, visible, reserved, withEpoch, withProtocolV2, mixed, { ...hidden, instances: [], commands: [{ ...command, declarations: [] }] }])
     assert.equal(resolve.output.validate(answer(row)), true, JSON.stringify(row));
   const invalid = [
     { ...hidden, commands: [] },
     { ...hidden, instances: visible.instances },
     { ...hidden, instances: [{ ...instance, protocol: { v: 3 } }] },
-    { ...hidden, instances: [{ ...instance, epoch: 0 }] },
+    { ...hidden, instances: [{ ...instance, epoch: -1 }] },
+    { ...hidden, instances: [{ ...instance, epoch: Number.MAX_SAFE_INTEGER + 1 }] },
+    { ...reserved, instances: [{ ...reserved.instances[0], epoch: 0 }] },
     { ...hidden, instances: [{ ...instance, protocol: { v: 1, epoch: 0 } }] },
     { ...hidden, unprojected: [] },
     { ...hidden, commands: [{ ...command, forms: [] }] },

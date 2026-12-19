@@ -112,6 +112,13 @@ endpoint keep their direct `describe` path. A registry refusal of `not visible` 
 broker reports no registry responder, the agent reports that resolution is not open yet without
 retrying the class `describe`.
 
+The dormant class invocation path checks the presented credential for the command and target.
+It prefers a permitted pinned instance that can describe the command. Otherwise it needs an
+eligible registry row and a second registry read to verify the answering instance after the reply.
+This path has no pre-execution instance fence. A currency refusal reports the outcome of the held
+reply, so a command can have run even when the client cannot accept its answer. User-mode bearer
+sessions do not present the publish rows this path needs.
+
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
 full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is
@@ -136,7 +143,7 @@ command instead of the endpoint's own class `describe`, and the listing reports
   be read.
 
 `cotal_describe` can read command contracts from a registry result without an instance epoch.
-`cotal_invoke` uses the resolved instance's pinned `describe` for its epoch.
+On the pinned registry path, `cotal_invoke` uses the resolved instance's `describe` for its epoch.
 When `see` is allowed, the descriptor can disclose all of its clusters. The invocation handle
 only includes commands with a projected form on the caller's rail for the pinned instance.
 The client also checks the actual request against the form before sending it. A command in
