@@ -6,7 +6,9 @@
  * launch route changed", while an incomplete manifest-only replacement or a tampered bootstrap
  * still refuses.
  *
- * Run: pnpm smoke:execution-installer-rerun
+ * Run: pnpm smoke:execution-generations, the gated chain whose first step is this file. It also
+ * had a single-file script of its own that nothing ran, which is how the chain of thirteen came
+ * to have one suite with a second name.
  */
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
