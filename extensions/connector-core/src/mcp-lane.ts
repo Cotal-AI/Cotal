@@ -20,7 +20,7 @@ import {
   type McpPersistenceOffer, type McpTemplate, type McpTemplatesOutput, type NativeRuntime,
 } from "@cotal-ai/core";
 import { Confidential } from "./confidential.js";
-import { hostAccount, mayRun } from "./host-account.js";
+import { mayRun } from "./host-account.js";
 import { NATIVE_HARNESS_MS, NATIVE_REPLY_RESERVE_MS, type NativeBudget, type NativeCaller } from "./native-lane.js";
 
 /** One change as the connector carries it out. `resourceId` names a row of the latest
@@ -100,7 +100,7 @@ export class McpLane {
   private runtime: NativeRuntime | undefined;
 
   constructor(private readonly rows: McpRowView, private readonly opts: McpLaneOptions = {}) {
-    this.account = opts.account ?? (() => hostAccount());
+    this.account = opts.account ?? (() => "unknown");
     this.now = opts.now ?? (() => performance.now());
   }
 

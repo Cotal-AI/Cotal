@@ -1,4 +1,5 @@
 import type { ExecutionConnector } from "./execution-connector.js";
+import { idpSessionDir } from "@cotal-ai/auth";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -416,7 +417,7 @@ export class SessionRecovery {
           discardLaunchArtifacts(spec.artifacts);
           return;
         }
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv };
+        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv, COTAL_SESSION_DIRECTORY: idpSessionDir() };
         const wanted = this.deps.managedPrincipal(a);
         const joinedAfter = this.deps.endpoint().getRoster()
           .filter((p) => p.card.id === wanted && p.lifecycleUid === a.lifecycleUid)

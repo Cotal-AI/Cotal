@@ -1,4 +1,5 @@
 import type { ExecutionConnector } from "./execution-connector.js";
+import { idpSessionDir } from "@cotal-ai/auth";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -1040,7 +1041,7 @@ export class SeatStart {
         spec = await connector.buildLaunch(launchOpts);
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
+        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), COTAL_SESSION_DIRECTORY: idpSessionDir() };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
       if (onceTask && !handle.waitForExit)

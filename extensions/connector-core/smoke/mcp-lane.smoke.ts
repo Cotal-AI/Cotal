@@ -5,7 +5,7 @@
  *
  * Run: pnpm smoke:mcp-lane
  */
-import { mkdtempSync, mkdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
@@ -13,7 +13,7 @@ import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type HostAccount, type McpChangeInput, type McpEvidence } from "@cotal-ai/core";
 import { Confidential } from "../src/confidential.js";
-import { hostAccount, protectedBroker } from "../src/host-account.js";
+import { SESSION_DIRECTORY_ENV, accountKey, hostAccount, protectedBroker, signInDirectory, spaceOwnerKey } from "../src/host-account.js";
 import { McpLane, McpRefused, type McpApplyRequest, type McpDispatcher } from "../src/mcp-lane.js";
 
 const { check, finish } = createSuite();
@@ -43,15 +43,32 @@ const leaks = (v: unknown) => JSON.stringify(v ?? null).includes(CANARY) || logs
 // ── the account rule ──
 console.log("\naccount");
 {
-  const home = mkdtempSync(join(tmpdir(), "cotal-mcp-acct-"));
-  check("a home with no accounts folder is one owner", hostAccount(home) === "single-owner");
-  mkdirSync(join(home, "daemon", "accounts", "a".repeat(64)), { recursive: true });
-  check("one signed-in account is one owner", hostAccount(home) === "single-owner");
-  mkdirSync(join(home, "daemon", "accounts", "b".repeat(64)));
-  check("two signed-in accounts are shared", hostAccount(home) === "shared");
-  const odd = mkdtempSync(join(tmpdir(), "cotal-mcp-acct-"));
-  mkdirSync(join(odd, "daemon", "accounts", "not-an-account"), { recursive: true });
-  check("a record Cotal cannot read is unknown", hostAccount(odd) === "unknown");
+  const OWNER = accountKey("https://idp.example.test", "sub-alice");
+  const home = (sessions: Record<string, unknown> | undefined, retained: string[] = []) => {
+    const dir = mkdtempSync(join(tmpdir(), "cotal-mcp-acct-"));
+    if (sessions) writeFileSync(join(dir, "idp-sessions.json"), JSON.stringify({ ver: 1, sessions }));
+    for (const r of retained) mkdirSync(join(dir, "daemon", "accounts", r), { recursive: true });
+    return dir;
+  };
+  const alice = { "https://idp.example.test/api/auth": { token: CANARY, sub: "sub-alice" } };
+  const bob = { "https://idp2.example.test/api/auth": { token: CANARY, sub: "sub-bob" } };
+  check("one sign-in that matches the caller's space owner serves", hostAccount(OWNER, home(alice)) === "single-owner");
+  check("two sign-ins refuse", hostAccount(OWNER, home({ ...alice, ...bob })) === "shared");
+  check("one sign-in for another owner refuses", hostAccount(OWNER, home(bob)) === "unknown");
+  check("no registry refuses, and an empty one refuses", hostAccount(OWNER, home(undefined)) === "unknown" && hostAccount(OWNER, home({})) === "unknown");
+  check("a space with no recorded owner refuses even with one sign-in", hostAccount(undefined, home(alice)) === "unknown");
+  check("a retained account directory with no sign-in does not block the one signed-in owner",
+    hostAccount(OWNER, home(alice, ["b".repeat(64), "c".repeat(64)])) === "single-owner");
+  const separate = home(alice);
+  check("a separate state home is read through COTAL_SESSION_DIRECTORY; without it the Cotal home is read",
+    signInDirectory({ [SESSION_DIRECTORY_ENV]: separate, COTAL_HOME: "/nowhere" }) === separate && signInDirectory({ COTAL_HOME: "/h" }) === "/h"
+    && hostAccount(OWNER, signInDirectory({ [SESSION_DIRECTORY_ENV]: separate })) === "single-owner");
+  const reg = mkdtempSync(join(tmpdir(), "cotal-mcp-reg-"));
+  mkdirSync(join(reg, "meshes"));
+  writeFileSync(join(reg, "meshes", `space.${Buffer.from("team", "utf8").toString("hex")}.json`), JSON.stringify({ space: "team", catalogOwner: OWNER }));
+  check("the space owner comes from the space record's catalogOwner; another space has none",
+    spaceOwnerKey("team", reg) === OWNER && spaceOwnerKey("other", reg) === undefined);
+  check("no account value reaches a log", !logs.some((l) => l.includes(CANARY)));
 }
 
 // ── the broker connection ──
