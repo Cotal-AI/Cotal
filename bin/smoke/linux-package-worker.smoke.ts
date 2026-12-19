@@ -75,6 +75,13 @@
  *      `refused held` at check, nothing fetched;
  *  W59 control: no APT candidate and the newest signed version equal to the installed one ends `none` at check;
  *  W60 RED: APT's policy read under the pins failing ends `failed metadata` at check, never a run left `running`;
+ *  W61-W64: the hold and the pin read again just before a deb install. STANDIN_LATE names what changes from the second read of
+ *      that answer on, so the first reads see no hold and the read before the install sees it:
+ *  W61 RED: a dpkg hold set after the first selection read ends `refused held` at check, and installs nothing;
+ *  W62 RED: an APT pin set after the first policy read (APT's candidate back at the installed version) ends `refused held` at
+ *      check, and installs nothing;
+ *  W63 RED: a selection read that fails just before the install ends `failed metadata` with changed no, and installs nothing;
+ *  W64 RED: a policy read that fails just before the install ends `failed metadata` with changed no, and installs nothing;
  *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
  *      call: no version read, no lookup, no decision, nothing fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
@@ -111,7 +118,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 64;
+const EXPECTED_CELLS = 68;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
 let passed = 0, failed = 0, unreached = 0;
@@ -124,11 +131,21 @@ name=${"$"}{0##*/}
 printf '%s %s\n' "$name" "$*" >> /run/standin.log
 installed=$(cat /run/standin-installed 2>/dev/null || echo "${"$"}{STANDIN_INSTALLED:-0.206.0}")
 candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
+# STANDIN_LATE changes one answer from its second read on: hold or selection-fails (dpkg's selection), pin or policy-fails (APT's
+# policy under the pins). The first read answers as usual.
+late() { local n; n=$(cat "/run/late-$1" 2>/dev/null || echo 0); echo $((n + 1)) > "/run/late-$1"; (( n >= 1 )); }
 case $name in
   dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache)
     [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && exit "${"$"}STANDIN_POLICY_EXIT"
+    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && late policy; then
+      [[ $STANDIN_LATE == policy-fails ]] && exit 100
+      printf 'cotal:
+  Installed: %s
+  Candidate: %s
+' "$installed" "$installed"; exit 0
+    fi
     # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
     # none is set, so a cell that sets no pin reads both alike.
     if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
@@ -149,6 +166,10 @@ case $name in
   dpkg)
     case " $* " in
       *" --get-selections "*)
+        if [[ ${"$"}{STANDIN_LATE:-} == hold || ${"$"}{STANDIN_LATE:-} == selection-fails ]] && late selection; then
+          [[ $STANDIN_LATE == selection-fails ]] && exit 2
+          STANDIN_HELD_PACKAGE=cotal
+        fi
         # A labelled stand-in fact, not dpkg: the known packages are cotal and the one a cell names as held. Each line is the
         # package, a tab and exactly hold or install. Named packages restrict the answer to those names; none lists every known one.
         # STANDIN_SELECTION_FORM shapes the answer, as inert labelled inputs: one (one tab, the default), six (six tabs, the
@@ -347,6 +368,10 @@ const names = {
   w58: "APT: no candidate under the pins while a newer signed version exists is held, fetching nothing",
   w59: "APT: no candidate under the pins with the newest signed version installed is up to date",
   w60: "APT: a failed policy read under the pins ends failed metadata at check, never left running",
+  w61: "a dpkg hold set just before the install refuses it as held, installing nothing",
+  w62: "an APT pin set just before the install refuses it as held, installing nothing",
+  w63: "a selection read that fails just before the install ends failed metadata, installing nothing",
+  w64: "a policy read that fails just before the install ends failed metadata, installing nothing",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
 };
 
@@ -654,6 +679,24 @@ try {
       if (r.status === null) return "unreached";
       return expect === "held" ? refusedHeld(box, id, r) : installedOnce(box, id, r);
     }, format);
+  }
+  // A deb install whose hold or pin appears after the first read: nothing is installed. A late hold or pin is recorded as a hold at
+  // check, like the first read's; a late read that fails is the update's information, at the stage it happened.
+  for (const [name, late, expect, label] of [
+    [names.w61, "hold", "held", "install_deb_hold_before_install"],
+    [names.w62, "pin", "held", "install_deb_pin_before_install"],
+    [names.w63, "selection-fails", "metadata", "install_deb_selection_fails_before_install"],
+    [names.w64, "policy-fails", "metadata", "install_deb_policy_fails_before_install"],
+  ] as const) {
+    inBox(name, box => {
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_LATE: late });
+      line(label, r);
+      if (r.status === null) return "unreached";
+      const file = runFile(box, id);
+      if (count(r.events, "install") !== 0 || file?.changed !== "no") return false;
+      return expect === "held" ? r.status === 0 && ended(file, "refused", "held", "check", "no") : r.status === 1 && file?.outcome === "failed" && file?.code === "metadata";
+    });
   }
   inBox(names.w25, box => {
     const id = runId();

@@ -239,6 +239,16 @@ rpm_decision() {
   else echo unknown; fi
 }
 
+# The hold and the pin are read again just before the install, as the rpm decision is: a hold or a pin that now keeps the
+# target back installs nothing and is recorded as a hold at check, like the first read's; an answer that does not read is
+# the update's information.
+deb_still_allowed() {
+  local selection candidate
+  selection=$(deb_selection) || fail metadata
+  candidate=$(apt_policy_candidate) || fail metadata
+  if [[ $selection == hold || $candidate != "$target" ]]; then stage=check; record ended refused held no; exit 0; fi
+}
+
 install_deb() {
   at_stage download
   run timeout -k 15 300 apt-get "${apt_opts[@]}" download "cotal=$target"
@@ -252,6 +262,7 @@ install_deb() {
   failure=metadata
   run timeout -k 15 120 apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends install "./${files[0]}"
   awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail metadata
+  deb_still_allowed
   before_install
   pointer last-install.json
   at_stage install maybe
