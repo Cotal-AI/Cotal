@@ -29,7 +29,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile restore", was: "profile restore", digest: "bc44b55542eb13db3d1ddb2abaec0476c0032b2efa0b939bd9e5dd8ab3e43f4b" },
   { key: "profile delivery", was: "profile delivery", digest: "03ff36b6bada3bd08f090e8b520b1937c40ec4d74c935707c09013f6b4680c83" },
   { key: "profile membership-rw", was: "profile membership-rw", digest: "7b72debc2744f07cdb54d0893277153730ff0932e110981660772d4841ed16a5" },
-  { key: "profile space-quiescence-reader", was: "profile space-quiescence-reader", digest: "2298be8a6949c8c510a7d49710d3a3ed96df57deaea6eff6d95d1cb535753494" },
+  { key: "profile space-quiescence-reader", was: "profile space-quiescence-reader", digest: "f1d88bc6e1bccf46a517ea41f380faf9270e29ec2c38a28d8949218ccad969bb" },
   { key: "profile probe", was: "profile probe", digest: "99317524d34d01a9f3d686a07669d27dae6bfa7baf385fc63ff5d5ddb6867490" },
   { key: "profile channel-writer", was: "profile channel-writer", digest: "de93782a186cb8ce1516e7b7005daf56ab53fea82f32880d029f41edc9c94dd1" },
   { key: "profile channel-purger", was: "profile channel-purger", digest: "f5581e635655c42457abc16ebb6ed3520a1eec1beb182c86fe2bb75c43e51899" },
@@ -45,7 +45,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile goal-writer", was: "profile goal-writer", digest: "08c95e0774fbfefdc5c947f5c4a044d39b7e304e6def04d630a4bba04798b8b8" },
   { key: "profile session-caller", was: "profile session-caller", digest: "686e5c68071524fd209a19248a70cdc9e15fd34b051152a1a4cc547269030f09" },
   { key: "profile dm-reader", was: "profile dm-reader", digest: "02ce4d712dce4999cc04356bd4017e2aa67d9ad488ab8f65b8df7124c31e85ff" },
-  { key: "profile session-ledger", was: "profile session-ledger", digest: "023ad507ac373776b253b6b158d9fd9d332d8cd1053e0ea715f86984eb1c4c2d" },
+  { key: "profile session-ledger", was: "profile session-ledger", digest: "acfcbea55b5b810bd09a09ff7da2227f5baabd16224a03a14a6c966a5ef95cbf" },
   { key: "profile session-serving", was: "profile session-serving", digest: "dae1949f90dc34d2510df4a7ddfcb86995f6eade105cd3cb0eb692d3bc420857" },
   { key: "profile run-driver", was: "profile run-driver", digest: "25fac0667bed685d26dbec7c46364c81bf56e429785f0361830d3208e8e2b738" },
   { key: "profile run-mediator", was: "profile run-mediator", digest: "f9296a5d6cd932582998d89a4c1db71a2e62dc9b30494e54ff8083f35a405b19" },
@@ -69,7 +69,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "site grant-bound.ts channelCeiling", was: "site grant-bound.ts:129 channelCeiling", digest: "0ab780a22c8f3a1d317e02a5ed71718e6258cb196cd286163744345180a235a7" },
   { key: "site provision-jwt.ts mintCreds", was: "site provision-jwt.ts:769 mintCreds", digest: "58fe7b1af2b050fd235d624e001c056c958866fe9572d18e2d446988d5b34ebc" },
   { key: "site provision-jwt.ts listing mint rows (a binding on permissionsFor)", was: "site provision-jwt.ts:853 listing mint rows (a binding on permissionsFor)", digest: "da63bc64fcd7ddce2acbb4dff7d3220056c36cc84be2644a1cc5aabe2f031321" },
-  { key: "site provision-jwt.ts mintPublicUserJwt", was: "site provision-jwt.ts:928 mintPublicUserJwt", digest: "99c21f4e703f5a0b5ba646dcd37d85565c1da56e63722d81130ef54bfb2f9f6f" },
+  { key: "site provision-jwt.ts mintPublicUserJwt", was: "site provision-jwt.ts:928 mintPublicUserJwt", digest: "1a848d09b12578c6081fafe626fac1a78cdba5e87ce4bed01dab2445ccebf1f9" },
   { key: "site workspace endpoint-caller.ts standalone caller", was: "site workspace endpoint-caller.ts:129 standalone caller", digest: "986c7de93c75958dcaa80a80e1c54cd0b01923e3be2ba17e25405b069c2f8a9f" },
 ];
 

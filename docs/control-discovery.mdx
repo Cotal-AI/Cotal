@@ -105,6 +105,13 @@ Core clients accept listings from registry revisions 1 and 2. Registry hosts sti
 revision 1. The registry has an internal `resolve` answer engine, but hosts do not subscribe
 to the command and `see` is inactive.
 
+When a broker refuses the class `describe` publish for a non-reserved endpoint, the agent asks
+the registry to resolve the name if its presented credential proves permission for that request.
+Opaque credentials without that evidence keep the original broker refusal. An explicit instance and a reserved
+endpoint keep their direct `describe` path. A registry refusal of `not visible` is final. If the
+broker reports no registry responder, the agent reports that resolution is not open yet without
+retrying the class `describe`.
+
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
 full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is
@@ -127,6 +134,16 @@ command instead of the endpoint's own class `describe`, and the listing reports
 - Any other caller gets one fixed refusal, `permission-denied` with the message "not visible". An
   unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
   be read.
+
+`cotal_describe` can read command contracts from a registry result without an instance epoch.
+`cotal_invoke` uses the resolved instance's pinned `describe` for its epoch.
+When `see` is allowed, the descriptor can disclose all of its clusters. The invocation handle
+only includes commands with a projected form on the caller's rail for the pinned instance.
+The client also checks the actual request against the form before sending it. A command in
+`unprojected` supplies no form for this path.
+When `see` is denied, they use the registry's callable declarations and verify the schemas at the
+declared digests. A callable name with no unambiguous declaration cannot be invoked through this
+path. The broker still checks the call to that instance.
 
 For a hidden endpoint the registry first checks the recorded ceiling, then looks for a request
 subject the current permissions also allow. Literal command names are decided from those rows.

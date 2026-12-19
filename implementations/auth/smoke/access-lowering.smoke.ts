@@ -675,7 +675,7 @@ const mintedRows = async (): Promise<unknown> => {
 };
 const publicRows = async (): Promise<unknown> => {
   const id = newIdentity();
-  const { jwt } = await mintPublicUserJwt(mintedAuth, id.id, "session-ledger", { principal: { owner: DEV_OWNER, actor: "ledger" }, lifecycleUid: UID });
+  const { jwt } = await mintPublicUserJwt(mintedAuth, id.id, "session-ledger", { principal: { owner: DEV_OWNER, actor: "ledger" }, lifecycleUid: UID, sessionLedger: { instanceId: L7_IID } });
   return canon(natsRows(natsOfJwt(jwt))).replaceAll(id.id, "<id>");
 };
 

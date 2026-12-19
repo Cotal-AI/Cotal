@@ -11,6 +11,8 @@ import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_
 import type { CompiledContract } from "./schema-profile.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
 import { assertDisplayLabelReply } from "./display-label-reply.js";
+import type { RegistryForm } from "./registry-contract.js";
+import { coversProjectedCall, projectedCallValues, ProjectedCallRefusal } from "./registry-call-coverage.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -55,7 +57,7 @@ export interface EpVerbOp {
 
 const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint8Array(24))); // 32 tokens of [A-Za-z0-9_-], 192 bits
 
-function subjectTarget(t: EpVerbTarget): EpTarget {
+export function subjectTarget(t: EpVerbTarget): EpTarget {
   if (t.mode === "self") return { mode: "self" };
   if (t.mode === "handle" || t.mode === "exact")
     return { mode: t.mode, tOwner: t.owner, tActor: t.actor, tUid: t.lifecycleUid };
@@ -196,7 +198,7 @@ export function assertDeadline(deadlineMs: number, what = "deadlineMs"): number 
  *  A responder CAN attach a 503 header to its own reply, so this header alone is not proof of broker
  *  authorship: callers must trust it ONLY on the reserved no-responders sentinel subject (which carries
  *  no responder publish grant), never on a normal reply subject. */
-function isNoRespondersMsg(msg: Msg): boolean {
+export function isNoRespondersMsg(msg: Msg): boolean {
   const h = msg.headers as { code?: number; status?: string } | null | undefined;
   return h != null && (h.code === 503 || h.status === "503");
 }
@@ -318,7 +320,7 @@ export function replySubjectFor(space: string, caller: EpCaller, n: string): str
 /** The reserved no-responders sentinel on the caller's OWN rail (SPEC 13.5/13.9): no responder
  *  holds a publish grant for `_nr._nr._nr`, so only the broker's control frame reaches it. On the
  *  versioned rail the sentinel carries the generation too, inside the caller's read filter. */
-function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string {
+export function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string {
   return `${spacePrefix(space)}.${epPlaneTokens(caller).join(".")}.reply._nr._nr._nr.${callerRailTokens(caller).join(".")}.${n}`;
 }
 
@@ -436,7 +438,7 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; minEpoch?: number; signal?: AbortSignal; fitArgs?: EpArgsFit; projectedForms?: readonly RegistryForm[] },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
@@ -450,6 +452,13 @@ export async function epCall(
   }
   const args = validatedArgs(op);
   const req = buildValidatedRequest(space, route, op, { replyExpected: true, deadlineMs }, args);
+  if (opts.projectedForms !== undefined) {
+    const target = op.target && subjectTarget(op.target);
+    const rail = isIssuedCaller(op.caller) ? "ep.v1" : "ep";
+    if (route.mode !== "inst" || !opts.projectedForms.some(form => form.rail === rail && form.route === route.mode
+      && form.mode === target?.mode && coversProjectedCall(form, { ...projectedCallValues(route.instanceId, target), nonce: req.n })))
+      throw new ProjectedCallRefusal();
+  }
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
   // Timed on the clock the exchange's own deadline timer runs on, so the time left below agrees with
   // that timer: a reply the timer let through was answered within the budget. The wall clock does not

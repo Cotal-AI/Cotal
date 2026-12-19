@@ -453,25 +453,30 @@ async function engine($) {
 
 const POINTS_MAX = 256;
 
-// A short digest of a prompt's text, so a rewind can check that the point it was offered still holds
-// the same prompt. It is a staleness check, not a secret.
+// A short staleness check, not a secret. The session id and native handles stay inside the mod.
 function digest(text) {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
   return h.toString(16).padStart(8, '0');
 }
 
-// The main conversation's rows since its last compaction, with the handles a rewind needs.
+// A rewind also discards everything after the selected prompt. Bind every point to the whole
+// ordered set of native rows, so a later exchange invalidates even a preview of an unchanged prompt.
 async function conversation($) {
-  const read = await $.session.messages({ id: await $.session.id() });
-  if (!Array.isArray(read)) throw new Error(read?.deny ?? 'Claude Code did not return the conversation');
-  return read;
+  const id = await $.session.id();
+  const messages = await $.session.messages({ id });
+  if (!Array.isArray(messages)) throw new Error(messages?.deny ?? 'Claude Code did not return the conversation');
+  const handles = messages.map(m => m.handle);
+  if (handles.some(h => !h)) throw new Error('Claude Code did not identify every conversation row');
+  const snapshot = digest(JSON.stringify([id, handles]));
+  return { id, messages, pointDigest: m => digest(snapshot + m.text) };
 }
 
 // The prompts a rewind can return to: each by its place in the conversation and its digest.
 async function checkpoints($) {
   // Claude Code keeps at least one row on a plugin's rewind, so the first prompt is no point.
-  const points = (await conversation($)).flatMap((m, index) => index > 0 && isPrompt(m) ? [{ index, digest: digest(m.text) }] : []);
+  const { messages, pointDigest } = await conversation($);
+  const points = messages.flatMap((m, index) => index > 0 && isPrompt(m) ? [{ index, digest: pointDigest(m) }] : []);
   return { op: 'checkpoints', points: points.slice(-POINTS_MAX) };
 }
 
@@ -479,11 +484,12 @@ async function checkpoints($) {
 // keeping the permission mode. With `preview` it only says whether that rewind can run now.
 async function rewind($, { index, digest: expected, preview }) {
   if (turnId !== undefined) return { op: 'rewind', outcome: 'refused', reason: 'a turn is running' };
-  const messages = await conversation($);
+  const { id, messages, pointDigest } = await conversation($);
   const point = messages[index];
-  if (index < 1 || !point || !isPrompt(point) || digest(point.text) !== expected) return { op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' };
+  if (index < 1 || !point || !isPrompt(point) || pointDigest(point) !== expected)
+    return { op: 'rewind', outcome: 'refused', reason: 'the conversation changed; refresh the checkpoints and preview again' };
   if (preview) return { op: 'rewind', outcome: 'restorable' };
-  const loaded = await $.session.load({ id: await $.session.id(), messages: messages.slice(0, index) });
+  const loaded = await $.session.load({ id, messages: messages.slice(0, index) });
   if (loaded.skip !== undefined) return { op: 'rewind', outcome: 'refused', reason: loaded.skip || 'a hook kept the conversation' };
   return { op: 'rewind', outcome: 'loaded' };
 }

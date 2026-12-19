@@ -31,7 +31,7 @@ import {
   assertSessionStateTransition,
   EpEnvelopeError,
   principalKey,
-  sessionLedgerKey,
+  sessionLedgerKeyAt,
   type AnchorResolver,
   type AttachSession,
   type SessionCredential,
@@ -46,24 +46,32 @@ import type { AttachEndReason } from "./bridge.js";
 
 const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
 
-/** A manager-local {@link SessionLedger} over `session.<id>` rows in the DEDICATED sessions bucket
- *  KV (never the auth bucket — §13.9 subject-blindness confinement). Drives the SAME core row/key
- *  types as implementations/auth's ledger with the manager's own KV CAS: the
- *  one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are revision-pinned
- *  updates (a lost CAS returns false, and the auth service's §13.6 sweep retries it, never a silent
- *  overwrite). */
-export function kvManagerSessionLedger(source: KV | (() => KV)): SessionLedger {
+/** A manager-local {@link SessionLedger} over the serving instance's OWN session rows in the
+ *  DEDICATED sessions bucket KV (never the auth bucket — §13.9 subject-blindness confinement).
+ *  Drives the SAME core row/key types as implementations/auth's ledger with the manager's own KV
+ *  CAS: the one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are
+ *  revision-pinned updates (a lost CAS returns false, and the auth service's §13.6 sweep retries it,
+ *  never a silent overwrite).
+ *
+ *  The key is `session.<instanceId>.<sessionId>` (§13.6), under the instance this plane serves.
+ *  Every row this manager writes therefore sits in a subtree of its own, which is what lets its
+ *  session-ledger credential be narrowed to that subtree instead of `session.*`, the whole space's
+ *  session rows. This plane only ever reads and writes sessions it established itself, so it needs
+ *  no key of another instance: a predecessor incarnation's rows belong to the predecessor, and the
+ *  auth service's sweep is what collects them. */
+export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: string): SessionLedger {
   const currentKv = typeof source === "function" ? source : () => source;
+  const keyOf = (sessionId: string): string => sessionLedgerKeyAt(instanceId, sessionId);
   const dec = (v: Uint8Array): SessionLedgerRow => JSON.parse(new TextDecoder().decode(v)) as SessionLedgerRow;
   const enc = (r: SessionLedgerRow): Uint8Array => new TextEncoder().encode(JSON.stringify(r));
   return {
     async read(id) {
-      const e = await currentKv().get(sessionLedgerKey(id));
+      const e = await currentKv().get(keyOf(id));
       return e && e.operation === "PUT" ? dec(e.value) : undefined;
     },
     async createIssuing(row) {
       try {
-        await currentKv().create(sessionLedgerKey(row.sessionId), enc(row));
+        await currentKv().create(keyOf(row.sessionId), enc(row));
         return "created";
       } catch {
         return "exists"; // the one-use is burned (create-only CAS lost)
@@ -71,33 +79,33 @@ export function kvManagerSessionLedger(source: KV | (() => KV)): SessionLedger {
     },
     async finalizeActive(id) {
       const kv = currentKv();
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
       if (row.state !== "issuing") return false;
       assertSessionStateTransition(row.state, "active");
       row.state = "active";
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
+      try { await kv.update(keyOf(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async transitionTerminal(id, to) {
       const kv = currentKv();
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
       if (TERMINAL.has(row.state)) return false;
       assertSessionStateTransition(row.state, to);
       row.state = to;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
+      try { await kv.update(keyOf(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async markRevoked(id, credId) {
       const kv = currentKv();
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return;
       const row = dec(e.value);
       if (credId === row.credCaller) row.revoked.caller = true;
       else if (credId === row.credServing) row.revoked.serving = true;
       else return;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); } catch { /* the auth service's sweep retries */ }
+      try { await kv.update(keyOf(id), enc(row), e.revision); } catch { /* the auth service's sweep retries */ }
     },
   };
 }
@@ -163,7 +171,7 @@ export class ManagerSessionPlane {
 
   constructor(deps: ManagerSessionPlaneDeps) {
     this.#deps = deps;
-    this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv);
+    this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv, deps.serving.instanceId);
     this.#maxSessions = deps.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
     if (!Number.isSafeInteger(this.#maxSessions) || this.#maxSessions < 1)
       throw new Error(`maxSessions must be a positive integer; got ${JSON.stringify(deps.maxSessions)}`);

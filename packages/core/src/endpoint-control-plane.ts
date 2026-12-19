@@ -13,7 +13,9 @@ import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { discoverService, resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { RegistryDiscoveryError } from "./endpoint-discovery.js";
+import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
 import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
@@ -376,9 +378,26 @@ export class EndpointControlPlane {
     if (opts.refresh) this.clearResolvedService(endpoint);
     const cached = opts.instanceId === undefined ? this.resolvedServices.get(endpoint) : undefined;
     if (cached) return cached;
-    const svc = await resolveService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), { deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}) });
+    const svc = await resolveService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
+      deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, listing: this.listingCoordinates(),
+      presentedPublish: this.conn.watchDeletePermissions.get(this.conn.nc)?.(),
+      ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
+    });
     if (opts.instanceId === undefined) this.resolvedServices.set(endpoint, svc);
     return svc;
+  }
+
+  async discoverService(endpoint: string, opts: { refresh?: boolean; instanceId?: string } = {}): Promise<DiscoveredService> {
+    if (!this.conn.nc) throw new Error(this.notLiveMsg());
+    if (opts.instanceId !== undefined) return this.describeService(endpoint, opts);
+    if (opts.refresh) this.clearResolvedService(endpoint);
+    const cached = this.resolvedServices.get(endpoint);
+    if (cached && !cached.projected) return cached;
+    const surface = await discoverService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
+      listing: this.listingCoordinates(), presentedPublish: this.conn.watchDeletePermissions.get(this.conn.nc)?.(),
+    });
+    if (surface.responder !== undefined) this.resolvedServices.set(endpoint, surface);
+    return surface;
   }
 
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
@@ -388,6 +407,11 @@ export class EndpointControlPlane {
   async listingCaller(): Promise<IssuedCaller | undefined> {
     if (!this.conn.nc) throw new Error(this.notLiveMsg());
     return registryListingCaller(this.conn.nc, this.identity.space, this.serviceCaller(), { connId: this.identity.connId, ...(this.cred.presentedExp !== undefined ? { exp: this.cred.presentedExp } : {}) });
+  }
+
+  private listingCoordinates(): { connId: string; exp: number } | undefined {
+    const exp = this.cred.presentedExp;
+    return exp === undefined ? undefined : { connId: this.identity.connId, exp };
   }
 
   /** One page of the registry's `endpoints` answer (SPEC 13.20) over this connection
@@ -469,6 +493,7 @@ export class EndpointControlPlane {
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
+      if (e instanceof RegistryDiscoveryError) throw e;
       let failure = e;
       // Nobody listened and nothing ran, so a handle that names no instance may point at one that
       // has since been replaced. Resolve afresh and call once more on the time left. A second
@@ -484,7 +509,7 @@ export class EndpointControlPlane {
           failure = again;
         }
       }
-      if (!(failure instanceof EpEnvelopeError) || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
+      if (!(failure instanceof EpEnvelopeError) || failure instanceof RegistryDiscoveryError || failure instanceof ProjectedCallRefusal || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
         || deadline <= Date.now()) throw failure;
       const refusal: EpEnvelopeError = failure;
       opts.signal?.throwIfAborted();
@@ -530,14 +555,15 @@ export class EndpointControlPlane {
       const needed = opts.follow ? [command, "goal-result"] : [command];
       const classSelected = opts.instanceId === undefined && opts.classInstanceId === undefined;
       const full = classSelected ? this.resolvedServices.get(endpoint) : undefined;
-      if (full && needed.every((name) => full.commands.has(name))) return full;
+      if (full && !full.projected && needed.every(name => full.commands.has(name))) return full;
       const cacheKey = [...needed].sort().join("\u0000");
       const commandCache = classSelected ? this.resolvedCommandServices.get(endpoint) : undefined;
       const cached = commandCache?.get(cacheKey);
       if (cached) return cached;
       const svc = await resolveService(nc, this.identity.space, endpoint, caller, {
-        deadlineMs,
-        signal,
+        deadlineMs, signal, listing: this.listingCoordinates(),
+        presentedPublish: this.conn.watchDeletePermissions.get(nc)?.(),
+        invocation: { command, target: opts.target },
         commands: needed,
         ...(opts.follow && command !== "goal-result" ? { optionalCommands: ["goal-result"] } : {}),
         ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
@@ -546,7 +572,7 @@ export class EndpointControlPlane {
       assertCurrent();
       // Pinned resolves never enter either class cache. Narrow unpinned handles stay in their own
       // command-set cache, so they cannot truncate discovery or evict another command's handle.
-      if (classSelected) {
+      if (classSelected && !svc.projected) {
         let byCommand = this.resolvedCommandServices.get(endpoint);
         if (!byCommand) {
           byCommand = new Map();
@@ -574,7 +600,7 @@ export class EndpointControlPlane {
       try {
         return await resolve(signal, deadline - Date.now());
       } catch (e) {
-        if (!(e instanceof EpEnvelopeError) || e.code !== "failed-precondition") throw e;
+        if (!(e instanceof EpEnvelopeError) || e instanceof RegistryDiscoveryError || e.code !== "failed-precondition") throw e;
         const left = deadline - Date.now();
         if (left <= 0) throw e;
         return await resolve(signal, left);
@@ -584,6 +610,7 @@ export class EndpointControlPlane {
       signal?.throwIfAborted();
       try {
         let r = await invokeResolved(service, signal);
+        if (service.pinnedInstanceId !== undefined && opts.instanceId === undefined) return r;
         // THE RESPONDER FENCED IT (§13.2 `ai.cotal.ep.bind-refused`): a class member saw the call
         // was bound to a different incarnation and refused BEFORE running the command.
         //
@@ -689,7 +716,7 @@ export class EndpointControlPlane {
           // not a retry — nothing is re-issued by it, and for a command that is not repeat-safe the
           // next call is the caller's, made after it has verified.
           this.clearResolvedService(endpoint);
-          if (!isRepeatSafeCommand(endpoint, command)) throw e;
+          if ((service.pinnedInstanceId !== undefined && opts.instanceId === undefined) || !isRepeatSafeCommand(endpoint, command)) throw e;
           return await invokeResolved(await resolve(signal), signal);
         }
         throw e;

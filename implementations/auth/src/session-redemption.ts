@@ -108,9 +108,9 @@ async function verifyPresentedGrant(space: string, anchors: readonly SignerAncho
  * and absent at the callout, which re-checks the same row by its coordinates for a bearer the
  * exchange already bound. `instanceId` selects the instance-scoped key: at the exchange it is the
  * serving instance the presented grant names, and at the callout it is the one the bearer's claim
- * carries, if any. Returns the session claim to stamp, with the expiry taken from the ROW (unix
- * seconds), never from the caller. The stamped claim does not yet name the instance, so a bearer
- * this exchange issues is re-checked at the callout under the bare key. THROWS to refuse.
+ * carries, if any. Returns the session claim to stamp, with the expiry and the serving instance
+ * taken from the ROW (unix seconds for the expiry), never from the caller, so the callout re-checks
+ * the row this decision read rather than a key the caller chose. THROWS to refuse.
  */
 export async function verifySessionRedemption(
   r: SessionRedemptionReads,
@@ -136,7 +136,10 @@ export async function verifySessionRedemption(
   // A manager that declares anchors at this epoch is never decided on the row alone again.
   if (gate.sessionAnchors !== undefined && claim.grantSig !== undefined)
     await verifyPresentedGrant(r.space, gate.sessionAnchors, claim.grant, row, now);
-  return { endpoint: row.endpoint, sessionId: claim.sessionId, epoch: row.serving.epoch, exp: Math.floor(row.exp / 1000) };
+  // The stamped instance is the ROW's, never the caller's claim: a bearer carries the key its
+  // session is actually stored under, so the callout's re-check reads the same row this decision
+  // read. A bearer minted before this release carries none and is re-checked under the bare key.
+  return { endpoint: row.endpoint, sessionId: claim.sessionId, epoch: row.serving.epoch, exp: Math.floor(row.exp / 1000), instanceId: row.serving.instanceId };
 }
 
 /** The grant fields the exchange reads, and the grant as presented. Its coordinates select the row

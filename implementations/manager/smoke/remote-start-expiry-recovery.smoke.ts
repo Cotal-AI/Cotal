@@ -73,6 +73,7 @@ const sign = (n: Name, ttl?: number) => {
   return mintCreds(auth, held[n], n === "goalWriter" ? "goal-writer" : n === "sessionLedger" ? "session-ledger" : "remote-manager", {
     principal: { owner, actor },
     ...(n === "goalWriter" ? { goalWriter: { endpoint: "manager" } } : {}),
+    ...(n === "sessionLedger" ? { sessionLedger: { instanceId: instanceId } } : {}),
     ...(n === "supervisor" || n === "executor" || n === "serve" ? { remoteManager: { instanceId, owner, actor } } : {}),
     ...(ttl !== undefined ? { expiresInSeconds: ttl } : {}),
   });
