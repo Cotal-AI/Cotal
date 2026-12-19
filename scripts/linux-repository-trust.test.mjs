@@ -72,9 +72,9 @@ test('an active refresh with no repository setting fails', { skip: !posix }, () 
   assert.deepEqual([all.status, all.output], [0, 'refresh=true\n'], 'control: fully configured and active');
 });
 
-// The package job holds no secret and reads no signing setting (desktop-linux-split.test.mjs), so it checks the four other
-// repository variables; the signing fingerprint and the three secrets are checked by the publish job, in their environment.
-const VARIABLES = ['URL', 'PUBLIC_KEY', 'BUCKET', 'ENDPOINT'];
+// The package job holds no secret (desktop-linux-split.test.mjs), so it checks the five repository variables, the public signing
+// fingerprint among them; the three secrets are checked by the publish job, in the environment that holds them.
+const VARIABLES = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'BUCKET', 'ENDPOINT'];
 test('a tag build of the Linux package fails before building when only some repository settings exist', { skip: !posix }, () => {
   const steps = desktop.jobs['linux-package'].steps;
   const gate = steps.find(step => step.id === 'repository');
@@ -83,7 +83,7 @@ test('a tag build of the Linux package fails before building when only some repo
   const run = (release, which) => runStep(gate, { RELEASE_BUILD: String(release), COTAL_LINUX_REPOSITORY_URL: '', COTAL_LINUX_REPOSITORY_PUBLIC_KEY: '', ...present(which) });
   const none = run(true, () => false);
   assert.deepEqual([none.status, none.output], [0, 'config=\n'], 'control: nothing configured builds the package with no updater');
-  for (const missing of [0, 1, 2, 3]) {
+  for (const missing of [0, 1, 2, 3, 4]) {
     const r = run(true, i => i !== missing);
     assert.equal(r.status, 1, `${VARIABLES[missing]} missing on a tag build`);
     assert.match(r.stdout, new RegExp(`COTAL_LINUX_REPOSITORY_${VARIABLES[missing]}`));

@@ -233,9 +233,11 @@ test('the Linux package carries the system updater only when a repository addres
   const build = steps.find(step => step.name === 'Build desktop packages');
   assert.ok(gate && build, 'the gate and the build are both in the package job');
   assert.ok(names.indexOf('Choose whether the packages carry the system updater') < names.indexOf('Build desktop packages'), 'the gate runs before the build');
-  // Besides the address and key it reads only whether each other repository variable exists, so a release can refuse a partial set.
-  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_PUBLIC_KEY', 'COTAL_LINUX_REPOSITORY_URL', 'HAS_BUCKET', 'HAS_ENDPOINT', 'HAS_PUBLIC_KEY', 'HAS_URL', 'RELEASE_BUILD'],
-    'the gate reads the repository address and key, whether each repository variable exists, and whether this is a release build');
+  // Besides the address, the key and the public signing fingerprint it reads only whether each repository variable exists, so a
+  // release can refuse a partial set.
+  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_PUBLIC_KEY', 'COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT', 'COTAL_LINUX_REPOSITORY_URL', 'HAS_BUCKET', 'HAS_ENDPOINT', 'HAS_PUBLIC_KEY', 'HAS_SIGNING_FINGERPRINT', 'HAS_URL', 'RELEASE_BUILD'],
+    'the gate reads the repository address, key and signing fingerprint, whether each repository variable exists, and whether this is a release build');
+  assert.equal(gate.env.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT, '${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}', 'the fingerprint is a public variable');
   assert.equal(gate.env.COTAL_LINUX_REPOSITORY_URL, '${{ vars.COTAL_LINUX_REPOSITORY_URL }}', 'the address comes from a variable, never a secret');
   assert.equal(gate.env.COTAL_LINUX_REPOSITORY_PUBLIC_KEY, '${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}', 'the key comes from the variable the repository already names');
   assert.equal(gate.env.RELEASE_BUILD, "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}");
@@ -244,9 +246,15 @@ test('the Linux package carries the system updater only when a repository addres
   assert.ok(!/COTAL_LINUX_REPOSITORY_KEY\b/.test(text_), 'one name for the key');
   assert.ok(!/RUNNER_OS -eq 'Linux'/.test(text_), 'no Linux branch is left in the macOS and Windows build');
   assert.ok(!text_.includes('cotal-linux-repository.asc'), 'no step reads a key file another runner wrote');
+  // The gate pins the public key the package carries, with the public fingerprint; it reads no secret, no updater signing key, and
+  // never imports or signs with a key. The key check only lists the public key file.
   const text = JSON.stringify(gate) + JSON.stringify(build);
-  for (const absent of ['secrets.', 'TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', 'gpg ', 'SIGNING'])
+  for (const absent of ['secrets.', 'TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', '--import', '--sign', '--clearsign', '--detach-sign', 'SIGNING_SUBKEY'])
     assert.ok(!text.includes(absent), `the Linux updater gate uses no ${absent}`);
+  assert.match(gate.run, /bash desktop\/scripts\/check-linux-package-key\.sh "\$key" "\$COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT"[\s\S]*exit 1[\s\S]*prepare-linux-repository\.mjs/,
+    'the key is pinned before the overlay is made');
+  const keyCheck = readFileSync(new URL('../desktop/scripts/check-linux-package-key.sh', import.meta.url), 'utf8');
+  assert.doesNotMatch(keyCheck, /--import|--sign|--clearsign|--detach-sign|secret-key/, 'the key check imports and signs nothing');
   assert.match(gate.run, /prepare-linux-repository\.mjs "\$COTAL_LINUX_REPOSITORY_URL" "\$key"/, 'the gate makes the overlay only with the existing preparation script');
   assert.match(gate.run, /-z \$COTAL_LINUX_REPOSITORY_URL && -z \$COTAL_LINUX_REPOSITORY_PUBLIC_KEY[\s\S]*echo 'config=' >> "\$GITHUB_OUTPUT"[\s\S]*exit 0/, 'with neither, no overlay');
   assert.match(gate.run, /COTAL_LINUX_REPOSITORY_URL is missing[\s\S]*exit 1/, 'a key without an address fails, naming the address');
