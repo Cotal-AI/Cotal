@@ -120,7 +120,7 @@ type Refusal = { state: "refused"; reason: string; versionMismatch: boolean };
 type Reader =
   | { state: "absent" }
   | Refusal
-  | { state: "ready"; socket: Socket };
+  | { state: "ready"; socket: Socket; claude: string };
 
 interface Pending { op: CommandAsk["op"]; resolve(answer: ModAnswer): void; reject(error: Error): void }
 
@@ -136,6 +136,8 @@ export interface CommandFeed {
   unsupported(): string | undefined;
   /** Only a reader refused for running another connector version establishes a mismatch. */
   readonly versionMismatch?: boolean;
+  /** The Claude Code version the accepted reader reported, or undefined while none is accepted. */
+  claudeVersion?(): string | undefined;
   /** True from the feed's opening until a reader says hello, accepted or refused, or the feed closes. A
    *  reader that leaves later does not make it true again. */
   awaiting(): boolean;
@@ -171,6 +173,8 @@ class CommandSocket implements CommandFeed {
   private streamId?: string;
 
   constructor(private readonly warn: (msg: string) => void) {}
+
+  readonly claudeVersion = (): string | undefined => (this.reader.state === "ready" ? this.reader.claude : undefined);
 
   readonly unsupported = (): string | undefined =>
     this.reader.state === "ready" ? undefined : this.reader.state === "refused" ? this.reader.reason : NO_READER;
@@ -271,7 +275,7 @@ class CommandSocket implements CommandFeed {
       s.end(`${JSON.stringify({ op: "refused", reason: refusal.reason })}\n`);
       return;
     }
-    this.setReader({ state: "ready", socket: s });
+    this.setReader({ state: "ready", socket: s, claude: frame.claude });
     s.write('{"op":"ready"}\n');
     this.askStream();
   }

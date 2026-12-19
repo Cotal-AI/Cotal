@@ -29,6 +29,21 @@ const OPEN_MS = 7 * 24 * 60 * 60 * 1000;
 const SETTLE_MS = 15 * 60 * 1000;
 /** The tool that presents a plan for approval. Claude injects the plan into its hook input. */
 const PLAN_TOOL = "ExitPlanMode";
+/** The first Claude Code release whose hooks get the plan of the same response (its changelog
+ *  records the fix of a missing or outdated plan in hooks there). Below it, or when the version is
+ *  not known, the plan stays with Claude's dialog. */
+const PLAN_FLOOR = [2, 1, 285] as const;
+
+/** Whether `version` is a Claude Code release at or above {@link PLAN_FLOOR}. */
+export function plansServed(version: string | undefined): boolean {
+  const release = version === undefined ? null : /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!release) return false;
+  for (const [i, floor] of PLAN_FLOOR.entries()) {
+    const part = Number(release[i + 1]);
+    if (part !== floor) return part > floor;
+  }
+  return true;
+}
 /** The message of a deny with no note. */
 const DENIED = "Permission denied.";
 
@@ -172,6 +187,9 @@ export function createClaudePrompts(opts: {
   desk(): PromptDesk | undefined;
   warn(msg: string): void;
   platform?: NodeJS.Platform;
+  /** The running Claude Code's version, when known. A plan opens a card only at or above the
+   *  release whose hooks carry the current plan. */
+  claudeVersion?(): string | undefined;
 }): ClaudePrompts {
   const gated = (opts.platform ?? process.platform) === "win32";
   if (gated)
@@ -199,7 +217,9 @@ export function createClaudePrompts(opts: {
         const input = canonicalJson(permission.input);
         p = { scope: permission.scope, answered: false };
         const ask = permission.tool === "AskUserQuestion" ? questionAsk(permission)
-          : permission.tool === PLAN_TOOL ? planAsk(permission) : toolAsk(permission, input);
+          : permission.tool === PLAN_TOOL ? (plansServed(opts.claudeVersion?.()) ? planAsk(permission)
+            : `the running Claude Code is not known to be ${PLAN_FLOOR.join(".")} or later, so its hook may carry an outdated plan`)
+          : toolAsk(permission, input);
         if (typeof ask === "string") {
           opts.warn(`Claude's own dialog asks this ${permission.tool}: ${ask}`);
           return leave();

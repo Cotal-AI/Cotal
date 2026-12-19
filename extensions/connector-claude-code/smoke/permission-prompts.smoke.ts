@@ -65,7 +65,7 @@ interface World {
   deskWarnings: string[];
 }
 
-function world(opts: { platform?: NodeJS.Platform; served?: boolean } = {}): World {
+function world(opts: { platform?: NodeJS.Platform; served?: boolean; claude?: string | null } = {}): World {
   let seq = 0;
   const ep = { nextPromptsSeq: () => ++seq, setPromptsPresence: async () => {}, maxPayload: 1 << 20 } as unknown as CotalEndpoint;
   const deskWarnings: string[] = [], moduleWarnings: string[] = [];
@@ -73,6 +73,7 @@ function world(opts: { platform?: NodeJS.Platform; served?: boolean } = {}): Wor
   const prompts = createClaudePrompts({
     desk: () => (opts.served === false ? undefined : desk), warn: (m) => moduleWarnings.push(m),
     ...(opts.platform ? { platform: opts.platform } : {}),
+    ...(opts.claude === null ? {} : { claudeVersion: () => opts.claude ?? "2.1.340" }),
   });
   const claude = createClaudeHandle();
   const handled: HookEvent[] = [], told: HookEvent[] = [];
@@ -486,6 +487,18 @@ const exitPlan = (input: unknown = PLAN_INPUT, extra: Record<string, unknown> = 
   void answer(w, id, "keep-planning", "split step 2 into unit and e2e");
   await flush();
   check("... with a note it denies, and the note is the message Claude reads", isDeepStrictEqual(h.output, denyOut("split step 2 into unit and e2e")), h.output);
+}
+for (const [label, claude] of [["2.1.284", "2.1.284"], ["an unknown version", null], ["a version that is not a release", "beta"]] as const) {
+  const w = world({ claude });
+  const h = fire(w, exitPlan());
+  await flush();
+  check(`ExitPlanMode on Claude Code ${label}: {} at once and no card, so Claude's dialog shows the plan`,
+    isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("2.1.285")), { out: h.output, warnings: w.moduleWarnings });
+}
+{
+  const w = world({ claude: "2.1.285" });
+  await hold(w, exitPlan());
+  check("control: ExitPlanMode on Claude Code 2.1.285 opens the plan card", list(w).open.length === 1);
 }
 for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }], ["a plan over the content limit", { plan: "x".repeat(300_000) }]] as const) {
   const w = world();

@@ -297,7 +297,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       const desk = h.conn.agent.prompts;
       return desk ? { id: h.conn.id, desk } : undefined;
     };
-    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}) });
+    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}),
+      claudeVersion: () => o.commands?.claudeVersion?.() });
     const current = held.get(id);
     if (current && !current.closing) current.prompts = server;
     else server.close();

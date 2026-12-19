@@ -67,6 +67,8 @@ export interface LinkedPromptOptions {
   live(): LiveConnection | undefined;
   /** That connection's held turn images, which the image read is checked against. */
   images?: TurnImageStore;
+  /** The running Claude Code's version, when its command mod reported one. */
+  claudeVersion?(): string | undefined;
   warn(msg: string): void;
 }
 
@@ -113,7 +115,7 @@ export async function serveLinkedPrompts(o: LinkedPromptOptions): Promise<Linked
   if (process.platform === "win32")
     throw new Error("a linked conversation's tool permissions are not served on Windows yet; its hook answers nothing and Claude's own dialog decides");
   const endpoint = controlEndpoint(o.space, o.name, []);
-  const prompts = createClaudePrompts({ desk: () => o.live()?.desk, warn: (msg) => o.warn(msg) });
+  const prompts = createClaudePrompts({ desk: () => o.live()?.desk, warn: (msg) => o.warn(msg), ...(o.claudeVersion ? { claudeVersion: o.claudeVersion } : {}) });
   const sockets = new Set<Socket>();
   const nothing = (sock: Socket, seal: (body: string) => SealedReply, handoff: boolean): void => {
     void writeControlReply(sock, seal("{}"), handoff);
