@@ -161,15 +161,12 @@ export async function reconcileSessionConnections(opts: {
             continue;
           }
           opts.retryLogged?.delete(key);
-          let state: SessionLedgerRow;
-          try { state = sessionState(raw, row); }
-          catch {
-            await opts.kv.purge(key, { previousSeq: message.seq, ttl: markerTtl });
-            forget(key);
-            opts.log?.("auth-plane: quarantined mismatched session connection authority");
-            continue;
-          }
-          ended = state.state !== "active" || state.exp <= Date.now();
+          // The receipt was written only after the row matched it. A row that now names another holder or
+          // session has ended this one, so its recorded connection is evicted like any other ended session.
+          try {
+            const state = sessionState(raw, row);
+            ended = state.state !== "active" || state.exp <= Date.now();
+          } catch { ended = true; }
         }
         if (!ended) { forget(key); continue; }
         if (pending.size >= MAX_PENDING_EVICTIONS) await Promise.race(pending);
