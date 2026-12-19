@@ -1,5 +1,11 @@
 # @cotal-ai/connector-hermes
 
+## 0.211.0
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
 ## 0.210.0
 
 No changes in this release.
