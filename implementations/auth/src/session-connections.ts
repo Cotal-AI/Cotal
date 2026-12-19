@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { JetStreamManager, MsgRequest } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { fromPublic } from "@nats-io/nkeys";
-import { EP_AUTH_MARKER_TTL_MS, assertLifecycleToken, epAuthBucket, parsePrincipalKey, sessionLedgerKey, sessionLedgerKeyAt, sessionsBucket, type EvictionResult, type KickTarget, type SessionLedgerRow } from "@cotal-ai/core";
+import { EP_AUTH_MARKER_TTL_MS, assertLifecycleToken, epAuthBucket, parsePrincipalKey, parseSessionLedgerRow, sessionLedgerKey, sessionLedgerKeyAt, sessionsBucket, type EvictionResult, type KickTarget, type SessionLedgerRow } from "@cotal-ai/core";
 import type { NativeIssuance } from "./native-issuance.js";
 
 /** Auth-host authenticated issuance evidence, including the session revision observed at release. */
@@ -38,13 +38,23 @@ function validateRow(raw: unknown): SessionConnection {
   assertLifecycleToken(r.lifecycleUid, "session holder lifecycle");
   return r;
 }
-function sessionState(raw: unknown, row: Pick<SessionConnection, "sessionId" | "principal" | "lifecycleUid">): SessionLedgerRow {
-  const state = raw as SessionLedgerRow | null;
-  if (!state || state.sessionId !== row.sessionId || state.holder?.principal !== row.principal || state.holder.lifecycleUid !== row.lifecycleUid ||
-    !["issuing", "active", "closed", "expired", "superseded", "retired"].includes(state.state) || !Number.isSafeInteger(state.exp))
+/** The row core's parser reads out of the stored message, bound to the holder the receipt names.
+ *  The parser's own key binding carries the session: the key was built from the receipt's
+ *  `sessionId`, so a row embedding another one is refused there. */
+function sessionState(read: StoredSession, row: Pick<SessionConnection, "principal" | "lifecycleUid">): SessionLedgerRow {
+  const state = parseSessionLedgerRow(read.msg.data, read.key, read.scope);
+  if (state.holder.principal !== row.principal || state.holder.lifecycleUid !== row.lifecycleUid)
     throw new Error("session connection authority does not match its recorded holder");
   return state;
 }
+
+type StoredSession = {
+  msg: NonNullable<Awaited<ReturnType<JetStreamManager["streams"]["getMessage"]>>>;
+  /** The key the message was read at, which the parser binds the row to. */
+  key: string;
+  /** The serving instance that key scopes the row to, absent at the bare key. */
+  scope: string | undefined;
+};
 
 /** The session's stored row, read at the instance-scoped key first and at the bare key only where
  *  that key has never been written. A deletion marker is returned as it is read, so a tombstoned
@@ -53,21 +63,22 @@ async function readSession(
   authority: { jsm: JetStreamManager; space: string },
   sessionId: string,
   instanceId: string | undefined,
-): Promise<Awaited<ReturnType<JetStreamManager["streams"]["getMessage"]>> | undefined> {
+): Promise<StoredSession | undefined> {
   const bucket = sessionsBucket(authority.space), stream = `KV_${bucket}`;
-  const at = async (key: string) => {
+  const at = async (key: string, scope: string | undefined): Promise<StoredSession | undefined> => {
     try {
-      return await authority.jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.${key}` });
+      const msg = await authority.jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.${key}` });
+      return msg ? { msg, key, scope } : undefined;
     } catch (e) {
       if ((e as { code?: unknown }).code === 10037) return undefined;
       throw e;
     }
   };
   if (instanceId !== undefined) {
-    const scoped = await at(sessionLedgerKeyAt(instanceId, sessionId));
+    const scoped = await at(sessionLedgerKeyAt(instanceId, sessionId), instanceId);
     if (scoped) return scoped;
   }
-  return at(sessionLedgerKey(sessionId));
+  return at(sessionLedgerKey(sessionId), undefined);
 }
 
 /** Persist signed broker coordinates only after observing the caller's live session authority. */
@@ -78,11 +89,11 @@ export async function recordSessionConnection(kv: KV, issuance: NativeIssuance, 
   fromPublic(issuance.userNkey);
   const key = `${PREFIX}${issuance.userNkey}`;
   const session = await readSession(authority, token.act.session.sessionId, token.act.session.instanceId);
-  if (!session || session.header?.get("KV-Operation")) throw new Error("session connection requires an existing active session");
+  if (!session || session.msg.header?.get("KV-Operation")) throw new Error("session connection requires an existing active session");
   const row = validateRow({ sessionId: token.act.session.sessionId, principal: `${token.owner}.${token.act.actor}`,
-    lifecycleUid: token.act.lifecycleUid, connection, releaseAfter: Date.now(), sessionRevision: session.seq,
+    lifecycleUid: token.act.lifecycleUid, connection, releaseAfter: Date.now(), sessionRevision: session.msg.seq,
     ...(token.act.session.instanceId !== undefined ? { instanceId: token.act.session.instanceId } : {}) });
-  const state = sessionState(session.json(), row);
+  const state = sessionState(session, row);
   if (state.state !== "active" || state.exp <= Date.now()) throw new Error("session connection requires an existing active session");
   const evidence: SignedSessionConnection = { v: 1, row, mac: signature(authority.secret, authority.space, key, row).toString("base64url") };
   try {
@@ -168,28 +179,20 @@ export async function reconcileSessionConnections(opts: {
         const session = await readSession(opts, row.sessionId, row.instanceId);
         opts.signal.throwIfAborted();
         // A verified receipt proves a real session revision was observed before access was released.
-        if (session && session.seq < row.sessionRevision) {
-          retry(key, `auth-plane: session authority revision ${session.seq} precedes authenticated receipt revision ${row.sessionRevision}; evidence retained for retry`);
+        if (session && session.msg.seq < row.sessionRevision) {
+          retry(key, `auth-plane: session authority revision ${session.msg.seq} precedes authenticated receipt revision ${row.sessionRevision}; evidence retained for retry`);
           continue;
         }
-        let ended = !session || !!session.header?.get("KV-Operation");
+        let ended = !session || !!session.msg.header?.get("KV-Operation");
         if (!ended) {
-          let raw: SessionLedgerRow;
-          try {
-            raw = session!.json<SessionLedgerRow>();
-            if (!raw || typeof raw !== "object" || typeof raw.sessionId !== "string" ||
-              typeof raw.holder?.principal !== "string" || typeof raw.holder.lifecycleUid !== "string" ||
-              !["issuing", "active", "closed", "expired", "superseded", "retired"].includes(raw.state) || !Number.isSafeInteger(raw.exp))
-              throw new Error("invalid session authority");
-          } catch {
-            retry(key, "auth-plane: session authority is unreadable; authenticated evidence retained for retry");
-            continue;
-          }
           opts.retryLogged?.delete(key);
-          // The receipt was written only after the row matched it. A row that now names another holder or
-          // session has ended this one, so its recorded connection is evicted like any other ended session.
+          // The receipt was written only after the row matched it. A row that now names another holder,
+          // or one this reader cannot parse, has ended this one: its recorded connection is evicted like
+          // any other ended session's, and no refused row is retained for retry. Failing closed is the
+          // only reading consistent with `recordSessionConnection`, which already refuses to write a
+          // receipt against a row that is not active and in life.
           try {
-            const state = sessionState(raw, row);
+            const state = sessionState(session!, row);
             ended = state.state !== "active" || state.exp <= Date.now();
           } catch { ended = true; }
         }

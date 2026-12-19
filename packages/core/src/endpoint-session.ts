@@ -72,6 +72,7 @@ import {
   assertLifecycleToken,
   endpointToken,
 } from "./endpoint-subjects.js";
+import { credRowKey, epcredRowKey } from "./lifecycle-state.js";
 import {
   verifyArtifactSignature,
   resolveAnchorForUse,
@@ -378,6 +379,98 @@ export function assertSessionStateTransition(from: SessionState, to: SessionStat
     throw new EpEnvelopeError("failed-precondition", `no transition re-enters "issuing" (the create-CAS is the only writer of that state, SPEC 13.6)`);
   if (from === "active" && to === "active")
     throw new EpEnvelopeError("failed-precondition", `session is already active (finalize is one-shot, SPEC 13.6)`);
+}
+
+// ---- one parser, and the two credential keys a row's ids route to ---------------------------
+
+/** The serving endpoint of every session a shipped path mints: the attach offer hard-codes it,
+ *  and it lives here rather than in the manager so {@link servingRowKey} can build a key from a
+ *  row alone without auth importing from an implementation package. */
+export const MANAGER_ENDPOINT = "manager";
+
+/** A minted credential's id. A serving half carries one of these when the mint produced a
+ *  credential, and the `<sessionId>.s` literal when it did not. */
+const CREDENTIAL_DIGEST = /^sha256-[0-9a-f]{64}$/;
+
+const SESSION_ROW_FIELDS: ReadonlySet<string> = new Set([
+  "sessionId", "endpoint", "serving", "holder", "grantSig", "credCaller", "credServing", "revoked", "state", "exp",
+]);
+
+const uint = (v: unknown): boolean => Number.isSafeInteger(v) && (v as number) >= 0;
+
+const rowDecoder = new TextDecoder();
+
+/**
+ * The one reader of a session row. Every reader of the sessions store goes through this, so the
+ * row has one grammar instead of one per reader, and the writer's convention is the one that
+ * holds: a reader cannot recompute the serving digest, which comes from the minted credential,
+ * so any reader deriving it refuses every real row.
+ *
+ * `key` is the key the bytes were read at and `scope` the serving instance its key scopes it to,
+ * absent for the unscoped `session.<sessionId>` key an earlier release wrote.
+ *
+ * What it enforces beyond the field types: the embedded `sessionId` equals the key's, a scoped
+ * row names that key's instance, the endpoint is {@link MANAGER_ENDPOINT}, and the two credential
+ * ids cannot be swapped. The anti-swap rule is a SHAPE rule rather than a derivation:
+ * `credCaller` is the writer's one caller shape, and `credServing` is either a minted id or the
+ * serving literal. Accepting the literal is a parse decision alone and says nothing about whether
+ * a credential row exists at the key it names; a keyed read decides that.
+ */
+export function parseSessionLedgerRow(raw: Uint8Array | string, key: string, scope?: string): SessionLedgerRow {
+  let o: unknown;
+  try {
+    o = JSON.parse(typeof raw === "string" ? raw : rowDecoder.decode(raw));
+  } catch {
+    throw new EpEnvelopeError("internal", `the session row ${key} is not JSON; garbled trusted-path state never authorizes (SPEC 13.3)`);
+  }
+  if (!isRec(o)) throw new EpEnvelopeError("internal", `the session row ${key} is not an object`);
+  for (const k of Object.keys(o))
+    if (!SESSION_ROW_FIELDS.has(k)) throw new EpEnvelopeError("internal", `the session row ${key} carries the unknown field "${k}" (closed schema, SPEC 13.3)`);
+  const r = o as Partial<SessionLedgerRow> & Record<string, unknown>;
+  const states: readonly string[] = ["issuing", "active", ...SESSION_TERMINAL_STATES];
+  if (
+    typeof r.sessionId !== "string" || typeof r.endpoint !== "string" ||
+    !isRec(r.serving) || typeof r.serving.instanceId !== "string" || !uint(r.serving.epoch) ||
+    !isRec(r.holder) || typeof r.holder.principal !== "string" || typeof r.holder.lifecycleUid !== "string" ||
+    typeof r.grantSig !== "string" || r.grantSig.length === 0 ||
+    typeof r.credCaller !== "string" || typeof r.credServing !== "string" || r.credCaller === r.credServing ||
+    !isRec(r.revoked) || typeof r.revoked.caller !== "boolean" || typeof r.revoked.serving !== "boolean" ||
+    typeof r.state !== "string" || !states.includes(r.state) || !uint(r.exp)
+  )
+    throw new EpEnvelopeError("internal", `the session row ${key} does not validate; garbled trusted-path state never authorizes (SPEC 13.3)`);
+  // KEY BINDING: the embedded sessionId MUST equal the key the row was read at, so a
+  // key-mismatched poison row can never make a transition/sweep/release act on a DIFFERENT
+  // session. Under a scoped key the row must also name THAT key's serving instance: a row under
+  // one instance's subtree that names another is that instance's row by its own account, and
+  // acting on it here would let a credential narrowed to one instance collect another's session.
+  const expected = scope === undefined ? sessionLedgerKey(r.sessionId) : sessionLedgerKeyAt(scope, r.sessionId);
+  if (key !== expected)
+    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${expected}); a key-mismatched row never authorizes (SPEC 13.6)`);
+  if (scope !== undefined && r.serving.instanceId !== scope)
+    throw new EpEnvelopeError("internal", `the session row at ${key} names serving instance "${r.serving.instanceId}", not the instance its key scopes it to; a cross-instance row never authorizes (SPEC 13.6)`);
+  // ENDPOINT: the serving route is hard-coded to the manager endpoint, so a row naming another
+  // one is refused here and no key is ever built from it. No shipped writer produces such a row.
+  if (r.endpoint !== MANAGER_ENDPOINT)
+    throw new EpEnvelopeError("internal", `the session row ${key} names serving endpoint "${r.endpoint}", not "${MANAGER_ENDPOINT}"; the serving route is the manager's alone (SPEC 13.6)`);
+  // CREDENTIAL-ID SHAPES: the two ids cannot be swapped. The caller carries the writer's one
+  // shape, and the serving carries a minted id or the serving literal, neither of which the
+  // caller shape can spell. The caller half routes under `cred.` and the serving under
+  // `epcred.`, so the two keys cannot collide even where both ids carry a dot.
+  if (r.credCaller !== `${r.sessionId}.c` || !(CREDENTIAL_DIGEST.test(r.credServing) || r.credServing === `${r.sessionId}.s`))
+    throw new EpEnvelopeError("internal", `the session row ${key} names credential ids of the wrong shape (caller "${r.credCaller}", serving "${r.credServing}"); a swapped or aliased id never authorizes (SPEC 13.6)`);
+  return r as SessionLedgerRow;
+}
+
+/** The credential-ledger key the row's CALLER id names, under the holder's own agent family. */
+export function callerRowKey(row: SessionLedgerRow): string {
+  return credRowKey(row.holder.lifecycleUid, row.credCaller);
+}
+
+/** The credential-ledger key the row's SERVING id names, under the manager endpoint's family for
+ *  the row's own serving instance. {@link parseSessionLedgerRow} has already refused any other
+ *  endpoint, so this builds a manager key or the row never reached here. */
+export function servingRowKey(row: SessionLedgerRow): string {
+  return epcredRowKey(MANAGER_ENDPOINT, row.serving.instanceId, row.credServing);
 }
 
 // ---- the redemption seam ----------------------------------------------------------------------

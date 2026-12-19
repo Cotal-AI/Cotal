@@ -47,10 +47,10 @@ import {
   EpEnvelopeError,
   epAuthBucket,
   isCasLoss,
-  endpointToken,
   epgateKey,
   serveIssuanceGateKv,
   type EndpointGateRow,
+  parseSessionLedgerRow,
   sessionLedgerKey,
   sessionLedgerKeyAt,
   assertSessionStateTransition,
@@ -69,9 +69,6 @@ import {
 import { markLedgerRowRevoked } from "./credential-ledger.js";
 
 const enc = new TextEncoder();
-const dec = new TextDecoder();
-const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
-const uint = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** The trusted per-space auth store: the KV BONDED to its space, constructed ONLY by
  *  {@link openSessionAuthStore} (so a caller can never hand-assemble a KV with a mismatched
@@ -126,44 +123,10 @@ export async function openSessionAuthStore(nc: NatsConnection, space: string): P
 
 // ---- the session ledger over session.<sessionId> rows ------------------------------------------
 
-function parseRow(raw: Uint8Array, key: string, scope?: string): SessionLedgerRow {
-  let o: unknown;
-  try {
-    o = JSON.parse(dec.decode(raw));
-  } catch {
-    throw new EpEnvelopeError("internal", `the session row ${key} is not JSON; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  }
-  if (!isRec(o)) throw new EpEnvelopeError("internal", `the session row ${key} is not an object`);
-  const allowed = new Set(["sessionId", "endpoint", "serving", "holder", "grantSig", "credCaller", "credServing", "revoked", "state", "exp"]);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the session row ${key} carries the unknown field "${k}" (closed schema, SPEC 13.3)`);
-  const r = o as Partial<SessionLedgerRow> & Record<string, unknown>;
-  const states: readonly string[] = ["issuing", "active", ...SESSION_TERMINAL_STATES];
-  if (
-    typeof r.sessionId !== "string" || typeof r.endpoint !== "string" ||
-    !isRec(r.serving) || typeof r.serving.instanceId !== "string" || !uint(r.serving.epoch) ||
-    !isRec(r.holder) || typeof r.holder.principal !== "string" || typeof r.holder.lifecycleUid !== "string" ||
-    typeof r.grantSig !== "string" || r.grantSig.length === 0 ||
-    typeof r.credCaller !== "string" || typeof r.credServing !== "string" || r.credCaller === r.credServing ||
-    !isRec(r.revoked) || typeof r.revoked.caller !== "boolean" || typeof r.revoked.serving !== "boolean" ||
-    typeof r.state !== "string" || !states.includes(r.state) || !uint(r.exp)
-  )
-    throw new EpEnvelopeError("internal", `the session row ${key} does not validate; garbled trusted-path state never authorizes (SPEC 13.3)`);
-  // KEY BINDING: the embedded sessionId MUST equal the key the row was read at, so a
-  // key-mismatched poison row can never make a transition/sweep/release act on a DIFFERENT
-  // session. Under a scoped key the row must also name THAT key's serving instance: a row under
-  // one instance's subtree that names another is that instance's row by its own account, and
-  // acting on it here would let a credential narrowed to one instance collect another's session.
-  const expected = scope === undefined ? sessionLedgerKey(r.sessionId) : sessionLedgerKeyAt(scope, r.sessionId);
-  if (key !== expected)
-    throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${expected}); a key-mismatched row never authorizes (SPEC 13.6)`);
-  if (scope !== undefined && r.serving.instanceId !== scope)
-    throw new EpEnvelopeError("internal", `the session row at ${key} names serving instance "${r.serving.instanceId}", not the instance its key scopes it to; a cross-instance row never authorizes (SPEC 13.6)`);
-  // CREDENTIAL-ID BINDING: each id must be the DETERMINISTIC per-party coordinate, so a
-  // semantically poisoned row cannot swap the caller/serving rails.
-  if (r.credCaller !== callerCredId(r.holder.lifecycleUid, r.sessionId) || r.credServing !== servingCredId(r.endpoint, r.serving.instanceId, r.sessionId))
-    throw new EpEnvelopeError("internal", `the session row ${key} names non-deterministic credential ids (caller "${r.credCaller}", serving "${r.credServing}"); a swapped/aliased id never authorizes (SPEC 13.6)`);
-  return r as SessionLedgerRow;
-}
+// The row's grammar is core's `parseSessionLedgerRow` (the one reader of a session row). This
+// module used to carry its own, which derived both credential ids from the row's coordinates and
+// so refused every row a manager has ever written: the serving digest comes from the minted
+// credential and no reader can recompute it.
 
 /** A sessions-store handle that can read and CAS a row and cannot remove one. */
 export type SessionRowStore = Pick<KV, "get" | "create" | "update">;
@@ -194,7 +157,7 @@ export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): Sessi
     // reconciliation ("nothing to reconcile") and every sweep.
     if (entry.operation !== "PUT")
       throw new EpEnvelopeError("failed-precondition", `the session row ${key} carries a ${entry.operation} marker; a session row is never deleted (corruption, not absence, SPEC 13.12)`);
-    return { row: parseRow(entry.value, key, instanceId), revision: entry.revision };
+    return { row: parseSessionLedgerRow(entry.value, key, instanceId), revision: entry.revision };
   };
   return {
     async read(sessionId) {
@@ -267,12 +230,6 @@ export function kvSessionLedger(kv: SessionRowStore, instanceId?: string): Sessi
 // unchanged.
 export { epgateKey } from "@cotal-ai/core";
 export type { EndpointGateRow } from "@cotal-ai/core";
-
-/** The DETERMINISTIC per-party credential ids: the caller under its holder lifecycle (the
- *  `cred.` family), the serving under its (endpoint, instanceId) (the `epcred.` family) — the
- *  id encodes the party and prefixes its own ledger key. */
-const callerCredId = (holderUid: string, sessionId: string): string => `${holderUid}.${sessionId}.c`;
-const servingCredId = (endpoint: string, instanceId: string, sessionId: string): string => `${endpointToken(endpoint)}.${instanceId}.${sessionId}.s`;
 
 /** Route a deterministic session credential id to its NORMATIVE ledger row key: `.c` ids live
  *  under the holder's agent family (`cred.<lifecycleUid>.<sessionId>.c`), `.s` ids under the

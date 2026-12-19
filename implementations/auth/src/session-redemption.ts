@@ -19,7 +19,7 @@
  * credential exists), so a session that ends or a manager that restarts in between still refuses.
  */
 import type { JetStreamManager } from "@nats-io/jetstream";
-import { EpEnvelopeError, sessionLedgerKey, sessionLedgerKeyAt, sessionsBucket, verifySessionGrant, type SessionGrant, type SignerAnchor } from "@cotal-ai/core";
+import { EpEnvelopeError, parseSessionLedgerRow, sessionLedgerKey, sessionLedgerKeyAt, sessionsBucket, verifySessionGrant, type SessionGrant, type SessionLedgerRow, type SignerAnchor } from "@cotal-ai/core";
 import type { UserTokenSession } from "./token.js";
 
 /** What the verifier reads: the leader-served session row, and the serving manager's current gate. */
@@ -31,15 +31,9 @@ interface SessionRedemptionReads {
   managerGate: (owner: string, instanceId: string) => Promise<{ verdict: string; processEpoch?: number; sessionAnchors?: readonly SignerAnchor[] }>;
 }
 
-interface Row {
-  sessionId: string;
-  endpoint: string;
-  serving: { instanceId: string; epoch: number };
-  holder: { principal: string; lifecycleUid: string };
-  grantSig: string;
-  state: string;
-  exp: number;
-}
+// The row this module reads is core's, parsed by core's parser: a shape of its own here would be
+// a fourth reader with a grammar the ledger and the sweep do not share.
+type Row = SessionLedgerRow;
 
 const deny = (why: string): never => {
   throw new EpEnvelopeError("permission-denied", `session redemption refused: ${why}`);
@@ -47,7 +41,7 @@ const deny = (why: string): never => {
 
 /** One leader-served read of a sessions-store key: the stored message, or nothing where the key has
  *  never been written. A deletion marker is a message, so a tombstoned key is present. */
-async function readKey(r: SessionRedemptionReads, key: string): Promise<{ deleted: boolean; row: Row } | undefined> {
+async function readKey(r: SessionRedemptionReads, key: string, scope?: string): Promise<{ deleted: boolean; row: Row } | undefined> {
   const bucket = sessionsBucket(r.space);
   let m;
   try {
@@ -58,7 +52,14 @@ async function readKey(r: SessionRedemptionReads, key: string): Promise<{ delete
   }
   if (!m) return undefined;
   if (m.header?.get("KV-Operation")) return { deleted: true, row: undefined as unknown as Row };
-  return { deleted: false, row: JSON.parse(new TextDecoder().decode(m.data)) as Row };
+  // Core's parser, the one reader of a session row. A row it refuses refuses the MINT: this path
+  // issues the caller's bearer, so reading these bytes more loosely than the ledger and the sweep
+  // do would mint against a row they will not act on.
+  try {
+    return { deleted: false, row: parseSessionLedgerRow(m.data, key, scope) };
+  } catch (e) {
+    return deny(`the session row at ${key} does not validate: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 /**
@@ -70,15 +71,14 @@ async function readKey(r: SessionRedemptionReads, key: string): Promise<{ delete
  */
 async function readRow(r: SessionRedemptionReads, sessionId: string, instanceId?: string): Promise<Row> {
   if (instanceId !== undefined) {
-    const scoped = await readKey(r, sessionLedgerKeyAt(instanceId, sessionId));
+    // The row is the session of the key it sits at, instance included: the parser is given the
+    // scope and refuses a row naming another serving instance, which under this one's subtree
+    // would be that instance's row by its own account. A refused scoped row is NOT retried at the
+    // bare key, because a retry would let a poisoned scoped row fall back to a key the instance
+    // rule cannot bind.
+    const scoped = await readKey(r, sessionLedgerKeyAt(instanceId, sessionId), instanceId);
     if (scoped?.deleted) deny(`the session row for ${sessionId} is deleted`);
-    if (scoped) {
-      // The row is the session of the key it sits at, instance included: a row naming another
-      // serving instance under this one's subtree would be that instance's row by its own account.
-      if (scoped.row.serving?.instanceId !== instanceId)
-        deny(`the row stored for session ${sessionId} under serving instance ${instanceId} names another serving instance`);
-      return scoped.row;
-    }
+    if (scoped) return scoped.row;
   }
   const bare = await readKey(r, sessionLedgerKey(sessionId));
   if (!bare) deny(`no session row for ${sessionId}`);
