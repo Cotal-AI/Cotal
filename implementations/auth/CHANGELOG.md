@@ -1,5 +1,15 @@
 # @cotal-ai/auth
 
+## 0.211.1
+
+### Patch Changes
+
+- 8566bf0: Session redemption now refuses a ledger row that names another session than the key it is stored at. The exchange and the callout read the row at `session.<sessionId>` for the presented session and stamped the `sessionId` the row named, so a row rewritten to name another session gave its holder a `session-caller` bearer for that other session. Both now refuse such a row and stamp the presented `sessionId`. The SPEC states the rule with the `session-caller` view.
+- f88b090: The session-connection sweep now evicts a connection whose session row was rewritten to name another holder or session. It used to drop the connection's receipt and leave the connection open. The eviction targets come from the receipt alone, and the receipt is removed only after the eviction is verified.
+- @cotal-ai/core@0.211.1
+  - @cotal-ai/lang@0.211.1
+  - @cotal-ai/workspace@0.211.1
+
 ## 0.211.0
 
 ### Patch Changes
