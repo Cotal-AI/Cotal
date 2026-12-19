@@ -472,6 +472,19 @@ Closing the auth service aborts its session sweep and waits for its current brok
 by that call's own timeout. Connections admitted before these authenticated records were
 introduced cannot be selected this way and end at their existing expiry.
 
+The auth service also ends sessions that ran out of time. A session is normally closed by the
+manager serving it, and the case this pass covers is a manager that crashed, was killed or lost its
+connection, where nothing on that side runs again. Every 30 seconds the service walks the session
+store, and for each session past its expiry it sets the row to `expired` and revokes both per-session
+credentials. A credential is marked revoked on the row only once its revoke succeeded, so a failure
+leaves the mark unset and a later pass retries that one credential. A row that is already closed and
+still owes a revoke is picked up the same way. A pass reads at most 64 keys and continues from there
+on the next pass, re-reading each key before it acts on it, and starts again from the beginning of
+the store when it reaches the end. The pass never deletes a row: a session row that is gone takes
+both credential ids with it, so a deleted key is reported as corruption with a line naming the key.
+`sessionSweepMs` sets the interval for a hosted service between 100 and 3600000 milliseconds. There
+is no flag for it and no request field sets it.
+
 The auth-store receipt family contains session ids, holder principals and lifecycle ids.
 Profiles holding body-selected auth-store reads can read those values, including remote manager
 issuers, lifecycle executors, goal writers, endpoint-serve executors and issued-store profiles.
