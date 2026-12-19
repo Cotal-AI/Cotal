@@ -155,6 +155,23 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
   const resolveSub = serve(registryRail.replace(/>$/, "resolve.>"), registryResponder, () => { attempts.resolve++; return answer; });
   await nc.flush();
   const resolve = (name = endpoint, opts = {}) => resolveService(callerNc, space, name, caller, { deadlineMs: 2000, presentedPublish, ...opts });
+  async function withUnansweredDescribe(run: () => Promise<void>) {
+    const abort = new AbortController();
+    const endpoint = "example.silent";
+    let entered!: () => void;
+    const published = new Promise<void>(resolve => { entered = resolve; });
+    const sub = nc.subscribe(epIssuedServeFilter(space, "one", endpoint), { callback: () => entered() });
+    await nc.flush();
+    const pending = assert.rejects(() => describeEndpoint(callerNc, space, endpoint, caller, { signal: abort.signal, deadlineMs: 5000 }), { name: "AbortError" });
+    try {
+      await Promise.race([published, pending.then(() => assert.fail("the silent describe ended before it published"))]);
+      await run();
+    } finally {
+      abort.abort();
+      sub.unsubscribe();
+      await pending;
+    }
+  }
   const brokerDenials: string[] = [];
   const statuses = callerNc.status();
   void (async () => {
@@ -211,6 +228,16 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     const before = attempts.pinned.length;
     await assert.rejects(() => resolve(), { code: "unsupported-version", outcome: "not-executed" });
     assert.equal(attempts.pinned.length, before);
+  });
+  await t.test("a concurrent unanswered describe does not stop failover past a dead instance", async () => {
+    const dead = { ...instances[0]!, instanceId: mintLifecycleUid() };
+    answer = resolveData({ ...hiddenRow, instances: [dead, instances[1]!] });
+    assert.equal((await resolve()).pinnedInstanceId, responder.instanceId);
+    await withUnansweredDescribe(async () => {
+      const before = brokerDenials.length;
+      assert.equal((await resolve()).pinnedInstanceId, responder.instanceId);
+      assert.equal(brokerDenials.length, before + 1);
+    });
   });
   await t.test("registry discovery reads visible and hidden declarations without a pinned describe", async () => {
     const before = attempts.pinned.length;
@@ -291,8 +318,13 @@ test("endpoint discovery after a broker-refused class describe", async (t) => {
     await nc.flush();
     const before = brokerDenials.length;
     await assert.rejects(() => resolve(), { code: "unavailable", outcome: "not-executed", message: "resolution not open yet" });
+    assert.equal(brokerDenials.length, before + 1);
+    await withUnansweredDescribe(async () => {
+      await assert.rejects(() => resolve(), { code: "unavailable", outcome: "not-executed", message: "resolution not open yet" });
+      assert.equal(brokerDenials.length, before + 2);
+    });
     await assert.rejects(() => resolve(endpoint, { presentedPublish: withoutResolve }), { code: "permission-denied", outcome: "not-executed", message: /REFUSED BY THE BROKER/ });
-    assert.equal(brokerDenials.length, before + 2);
+    assert.equal(brokerDenials.length, before + 3);
     const granted = await connect({ servers, user: "server", pass: "server" });
     const old = await connect({ servers, user: "old", pass: "old" });
     t.after(async () => { await old.close(); await granted.close(); });

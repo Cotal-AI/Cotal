@@ -8,8 +8,8 @@ import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { RegistryForm } from "./registry-contract.js";
-import { epCall, isNoRespondersMsg, noRespondersReplyTo, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
-import { epRequestSubject, epCallerReplyFilter, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
+import { epCall, isNoRespondersMsg, noRespondersReplyTo, replySubjectFor, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
+import { epRequestSubject, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
 export const dec = new TextDecoder(), enc = new TextEncoder();
 const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint8Array(24)));
@@ -151,18 +151,16 @@ export async function describeEndpoint(
     denialWatch = openPublishDenialWatch(nc, subject, () => new BrokerDescribeRefusal("permission-denied",
       `the describe for ${endpoint} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${subject}"${opts.instanceId !== undefined ? ` (the instance rail for ${opts.instanceId}: an instance-addressed call needs a credential minted with that instance, not a class-rail one)` : ""}. The responder may be perfectly healthy; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"), "describe");
     const got = new Promise<{ body: Record<string, unknown>; responder: { instanceId: string; epoch: number } }>((resolve, reject) => {
-      sub = nc.subscribe(epCallerReplyFilter(space, caller), {
+      // NATS delivers a no-responders frame to one matching subscription on this connection.
+      sub = nc.subscribe(replySubjectFor(space, caller, n), {
         callback: (err, msg) => {
           if (err) { reject(new EpEnvelopeError("unavailable", `describe reply subscription failed: ${err.message}`)); return; }
           if (sentinel !== undefined && msg.subject === sentinel) {
             if (isNoRespondersMsg(msg)) reject(new DescribeNoResponders(endpoint));
             return;
           }
-          // REQUEST-BIND off the reply SUBJECT first (§13.2): the responder triple + nonce are
-          // broker-pinned by the serve publish grant. A reply for a DIFFERENT endpoint, or on a
-          // nonce that is not the one we published (the rail is shared across our concurrent
-          // requests, and a hostile responder can publish at any nonce), is NOT ours — ignore it
-          // and keep waiting, never fail the honest describe on an injected reply.
+          // The serve grant pins the responder triple. Check the endpoint and request nonce
+          // on the reply subject before reading its body (§13.2).
           const parsed = parseEpSubject(msg.subject);
           if (!parsed || parsed.plane !== "reply" || parsed.endpoint !== endpoint || parsed.nonce !== n) return;
           // Then the body: it must parse as an EndpointReply and ECHO our request id on this
