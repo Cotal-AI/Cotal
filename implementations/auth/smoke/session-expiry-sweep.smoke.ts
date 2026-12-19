@@ -26,7 +26,7 @@ import {
   credRowKey, credentialIdOf, epAuthBucket, epcredRowKey, credsFromJwt, MANAGER_ENDPOINT, mintCreds, mintLifecycleUid,
   newIdentity, parseLedgerRow, recordsBucket, serveIssuanceGateKv, sessionsBucket, setupSpaceStreams,
   standaloneConnectOpts,
-  type SessionCredentialRef, type SessionLedgerRow,
+  type SessionCredentialRef, type SessionLedgerRow, type SessionTerminalState,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { activateLifecycle, openLifecycleRegistry } from "../src/lifecycle-registry.js";
@@ -99,7 +99,7 @@ try {
    * was never written could not show that.
    */
   const plant = async (
-    state: SessionLedgerRow["state"],
+    state: "active" | SessionTerminalState,
     expMs: number,
     serving: "digest" | "literal" | "literal-staged" | "literal-deleted" = "digest",
     revoked = { caller: false, serving: false },
