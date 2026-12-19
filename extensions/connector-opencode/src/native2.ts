@@ -8,7 +8,7 @@ import { extensions, mcpRowKey, mcpRows, rules } from "./native-views2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
 import { callNativeWrite, mcpOffers, mcpRecords, mcpWrite, openCodeLocation } from "./native-writes2.js";
 import { signInMcp } from "./mcp-sign-in2.js";
-import { openCodeMcp } from "./mcp-change2.js";
+import { openCodeMcp, writeMutex } from "./mcp-change2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
 import type { CredentialCustodyRefusal } from "./credential-eligibility.js";
 
@@ -90,11 +90,14 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; mcp
     if (credentialsOwned || credentialRefusal) writes.add("mcp-sign-in");
     for (const action of Object.keys(mcpWrite) as (keyof typeof mcpWrite)[]) writes.add(action);
   }
+  // One MCP write at a time, across mcp-change and the legacy native MCP actions.
+  const mutex = writeMutex();
   const mcp = version ? openCodeMcp({
     call: callNativeWrite(deps.api, deps.signal),
     directory: () => deps.session() !== undefined ? deps.localDirectory?.() : undefined,
     rowId: (key) => header("mcp", key, "MCP server", "profile").id,
     changed: invalidate,
+    mutex,
   }) : undefined;
   return {
     ...(mcp && { mcp }),
@@ -104,8 +107,9 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; mcp
         if (request.action === "task-stop" && stop) return stop.act(request, settle);
         if (!writes.has(request.action)) throw new NativeRefused("OpenCode does not serve this action.", "unimplemented");
         if (request.action === "mcp-sign-in" && !credentialsOwned) throw new NativeRefused("OpenCode MCP sign-in is locked.");
+        const act = () => actOnRoot(deps, header, request, credentialsOwned, (outcome) => { invalidate(); settle(outcome); });
         try {
-          const result = await actOnRoot(deps, header, request, credentialsOwned, (outcome) => { invalidate(); settle(outcome); });
+          const result = await (request.kind === "mcp" ? mutex.run(act) : act());
           if (result) return result;
         } catch (error) {
           if (error instanceof NativeRefused) throw error;

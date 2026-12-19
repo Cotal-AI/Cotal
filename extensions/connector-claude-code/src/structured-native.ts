@@ -9,6 +9,7 @@ import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { StructuredSessionReads } from "./structured-session-reads.js";
 import type { structuredTasks } from "./structured-tasks.js";
 import { record } from "./structured-transport.js";
+import type { LiveServer } from "./mcp-change.js";
 
 const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings", "rules", "hooks"]);
 const MAX_ROWS = 4096;
@@ -33,13 +34,23 @@ function count(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= AGENT_NATIVE_COUNT_MAX;
 }
 
-/** The names of the MCP servers a `mcp_status` reply lists. */
-export function mcpNames(reply: Record<string, unknown>): Set<string> {
-  const servers = Array.isArray(reply.mcpServers) ? reply.mcpServers : [];
-  return new Set(servers.flatMap((v) => { const name = record(v)?.name; return typeof name === "string" ? [name] : []; }));
+/** The MCP servers a `mcp_status` reply lists, with their native scope, or undefined when the reply
+ *  carries no inventory. A missing inventory is never read as an empty one. */
+export function mcpInventory(reply: Record<string, unknown>): LiveServer[] | undefined {
+  if (!Array.isArray(reply.mcpServers) || reply.mcpServers.length > MAX_ROWS) return undefined;
+  return reply.mcpServers.flatMap((v): LiveServer[] => {
+    const row = record(v);
+    if (!row || typeof row.name !== "string") return [];
+    return [{ name: row.name, scope: scopeKey(row), status: typeof row.status === "string" ? row.status : "unknown" }];
+  });
 }
 
-function mcpRows(reply: Record<string, unknown>, salt: Buffer, names?: Map<string, string>): NativeRow[] {
+/** The native scope of an inventory row: its `source`, else its `scope`. */
+function scopeKey(row: Record<string, unknown>): string {
+  return typeof row.source === "string" ? row.source : typeof row.scope === "string" ? row.scope : "unknown";
+}
+
+function mcpRows(reply: Record<string, unknown>, salt: Buffer, names?: Map<string, LiveServer>): NativeRow[] {
   const servers = reply.mcpServers;
   if (!Array.isArray(servers) || servers.length > MAX_ROWS) throw new Error("Claude Code did not report a bounded MCP inventory.");
   const seen = new Set<string>();
@@ -47,14 +58,26 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer, names?: Map<strin
     const row = record(value);
     if (!row || typeof row.name !== "string" || !DISPLAY_NAME.test(row.name) || seen.has(row.name)) return [];
     seen.add(row.name);
-    names?.set(rowId(salt, "mcp", row.name), row.name);
+    const scope = scopeKey(row);
+    // The row id binds the native scope, so a same-name server in another scope is another row.
+    const id = rowId(salt, "mcp", `${scope}\0${row.name}`);
+    names?.set(id, { name: row.name, scope, status: typeof row.status === "string" ? row.status : "unknown" });
     const status = connection(row.status);
     // Claude's server configuration can carry URLs, local paths and environment variables.
     // Project its transport only, and never include raw errors or tool descriptors.
-    return [{ id: rowId(salt, "mcp", row.name), title: row.name, scope: "session", actions: [], origin: "configured",
+    return [{ id, title: row.name, scope: nativeScope(scope), actions: [], origin: "configured",
       transport: transport(record(row.config)?.type), connection: status,
       ...(status === "connected" && Array.isArray(row.tools) && count(row.tools.length) ? { tools: row.tools.length } : {}) }];
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function nativeScope(scope: string): NativeRow["scope"] {
+  switch (scope) {
+    case "user": return "profile";
+    case "project": case "local": return "project";
+    case "managed": case "enterprise": return "managed";
+    default: return "session";
+  }
 }
 
 const EFFECTIVE_BOOLS = [
@@ -106,9 +129,9 @@ export function nativePage(query: NativeReadQuery, items: readonly NativeRow[]):
 /** Read effective state from the running binary, stop a confirmed live background command, and
  *  rename the seat's own session. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
-  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void; mcpName(id: string): string | undefined } {
+  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void; mcpRow(id: string): LiveServer | undefined } {
   const salt = randomBytes(32);
-  const mcpIds = new Map<string, string>();
+  const mcpIds = new Map<string, LiveServer>();
   let notify: (() => void) | undefined;
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
@@ -126,7 +149,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   } : {};
   return { ...writes, get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
     changed() { notify?.(); },
-    mcpName: (id) => mcpIds.get(id),
+    mcpRow: (id) => mcpIds.get(id),
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {

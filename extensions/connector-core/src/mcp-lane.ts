@@ -32,12 +32,15 @@ export interface McpApplyRequest {
   readonly definition?: Confidential<McpDefinition>;
   readonly resourceId?: string;
   readonly replace?: string;
+  /** Call immediately before the native write, after the adapter's own reads. It reads the account
+   *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails. */
+  readonly fence: () => void;
 }
 
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
 export class McpRefused extends Error {
   override readonly name = "McpRefused";
-  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked">) {
+  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked" | "shared-account" | "stopping" | "busy">) {
     super(`refused (${reason})`);
   }
 }
@@ -218,15 +221,22 @@ export class McpLane {
   private handOver(input: McpChangeInput, budget: NativeBudget, c: NativeCaller, digest: string): Promise<McpAnswer<McpChangeOutput>> {
     const record: McpRecord = { digest, caller: c.caller, envelope: c.envelopeId, state: { status: "pending" } };
     this.records.set(input.key, record);
-    // The account, the stop and the budget are read again right before the write.
-    if (RUN_OPS.has(input.op) && !mayRun(this.account())) return Promise.resolve(this.unbind(input.key, "shared-account"));
-    if (this.attached === 0) return Promise.resolve(this.unbind(input.key, "stopping", "unavailable"));
-    if (this.remaining(budget) < NATIVE_HARNESS_MS + NATIVE_REPLY_RESERVE_MS) return Promise.resolve(this.unbind(input.key, "busy", "unavailable"));
     this.busy = true;
     record.state = { status: "applying" };
-    const call = this.call(input);
-    const stuck = setTimeout(() => { this.stuck = true; this.warn("mcp-change: a native call did not return; MCP changes are locked until restart"); }, AGENT_MCP_STUCK_MS);
+    // The watchdog is armed before the dispatch, so a dispatcher that never returns still ends its
+    // record as a final unknown. `busy` stays held until the call itself settles.
+    const stuck = setTimeout(() => {
+      this.stuck = true;
+      if (record.state.status === "applying" || record.state.status === "pending") record.state = { status: "unknown", final: true };
+      this.warn("mcp-change: a native call did not return; MCP changes are locked until restart");
+    }, AGENT_MCP_STUCK_MS);
     stuck.unref?.();
+    const fence = (): void => {
+      if (RUN_OPS.has(input.op) && !mayRun(this.account())) throw new McpRefused("shared-account");
+      if (this.attached === 0) throw new McpRefused("stopping");
+      if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
+    };
+    const call = this.call(input, fence);
     const ended = call.then((evidence) => this.ended(record, input.persistence, evidence), (e: unknown) => this.ended(record, input.persistence, e))
       .finally(() => { clearTimeout(stuck); this.busy = false; });
     const bound = Math.min(NATIVE_HARNESS_MS, this.remaining(budget) - NATIVE_REPLY_RESERVE_MS);
@@ -237,14 +247,9 @@ export class McpLane {
     });
   }
 
-  private unbind(key: string, reason: McpChangeReason, code: EpErrorCode = "failed-precondition"): McpFailure {
-    this.records.delete(key);
-    return fail(code, reason);
-  }
-
-  private call(input: McpChangeInput): Promise<McpEvidence> {
+  private call(input: McpChangeInput, fence: () => void): Promise<McpEvidence> {
     const request: McpApplyRequest = Object.freeze({
-      key: input.key, op: input.op, persistence: input.persistence,
+      key: input.key, op: input.op, persistence: input.persistence, fence,
       ...(input.op === "create"
         ? { definition: new Confidential(structuredClone(input.definition)), ...(input.replace ? { replace: input.replace.resourceId } : {}) }
         : { resourceId: input.resourceId }),
@@ -257,6 +262,8 @@ export class McpLane {
   }
 
   private ended(r: McpRecord, persistence: McpPersistence, result: unknown): void {
+    // The watchdog already ended this record: a late answer changes nothing.
+    if (r.state.status === "unknown") return;
     if (result instanceof McpRefused) {
       r.state = { status: "refused", reason: result.reason, executed: false };
       return;
@@ -276,9 +283,11 @@ export class McpLane {
 function evidenceOf(v: unknown): McpEvidence | undefined {
   if (typeof v !== "object" || v === null) return undefined;
   const { durable, live } = v as Record<string, unknown>;
+  const { connection } = v as Record<string, unknown>;
   const d = ["proved", "absent", "not-applicable", "unknown"].includes(durable as string);
   const l = ["proved", "absent", "next-start", "unknown"].includes(live as string);
-  return d && l ? { durable, live } as McpEvidence : undefined;
+  const c = connection === undefined || ["connected", "connecting", "needs-auth", "failed", "disabled"].includes(connection as string);
+  return d && l && c ? { durable, live, ...(connection !== undefined ? { connection } : {}) } as McpEvidence : undefined;
 }
 
 /** Whether a definition uses only the fields its cell carries. */

@@ -76,9 +76,12 @@ export type McpChangeState =
   | { status: "applied" }
   | { status: "refused"; reason: McpChangeReason; executed: boolean }
   | { status: "unknown"; final: boolean };
+/** `live: proved` means the harness registered the change. `connection` is the server's native state
+ *  then, when the harness reports it: a registered server can still have failed or need sign-in. */
 export interface McpEvidence {
   durable: "proved" | "absent" | "not-applicable" | "unknown";
   live: "proved" | "absent" | "next-start" | "unknown";
+  connection?: "connected" | "connecting" | "needs-auth" | "failed" | "disabled";
 }
 export interface McpChangeOutput { runtime: NativeRuntime; key: string; state: McpChangeState; evidence?: McpEvidence }
 
@@ -150,6 +153,7 @@ export const AGENT_MCP_CHANGE_OUTPUT_SCHEMA = freeze(closed(["runtime", "key", "
   runtime: RUNTIME, key: KEY, state: STATE,
   evidence: closed(["durable", "live"], {
     durable: { enum: ["proved", "absent", "not-applicable", "unknown"] }, live: { enum: ["proved", "absent", "next-start", "unknown"] },
+    connection: { enum: ["connected", "connecting", "needs-auth", "failed", "disabled"] },
   }),
 }));
 export const AGENT_MCP_CHANGE_STATE_INPUT_SCHEMA = freeze(closed(["runtimeId", "key"], { runtimeId: RUNTIME_ID, key: KEY }));

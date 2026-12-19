@@ -86,7 +86,10 @@ function fake(): Fake {
     }),
     apply(r) {
       f.calls.push(r);
-      return f.next ? f.next(r) : Promise.resolve({ durable: "not-applicable", live: "proved" });
+      if (f.next) return f.next(r);
+      // A connector calls the fence right before its native write.
+      r.fence();
+      return Promise.resolve({ durable: "not-applicable", live: "proved" });
     },
   };
   return f;
@@ -188,9 +191,24 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   check("a call past the hand-over bound answers applying", JSON.stringify(a).includes('"applying"'));
   check("while it is with the harness a second change is busy",
     verdict(await l.change(create(t.revision, 2, { definition: defn({ name: "two" }) }), budget(), caller()) as never) === "unavailable/busy");
+  const before = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
   mock.timers.tick(AGENT_MCP_STUCK_MS); await flush();
   check("after 60 s every cell is locked with the restart reason", tpl().templates.every((x) => typeof x.availability === "object" && /restart/.test(x.availability.locked)));
+  const after = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
+  check("the watchdog ends a hung change as a final unknown (control: it read applying before the watchdog)",
+    before.includes('"applying"') && after.includes('"status":"unknown","final":true'), { before, after });
   mock.timers.reset();
+}
+{
+  const { l, d, tpl, setAccount } = open();
+  const t = tpl();
+  d.next = async (r) => { setAccount("shared"); r.fence(); return { durable: "not-applicable", live: "proved" }; };
+  const late = await l.change(create(t.revision, 1), budget(), caller());
+  check("an account that becomes shared after admission is caught by the fence before the write: refused shared-account, not executed",
+    JSON.stringify(late).includes('"reason":"shared-account","executed":false'), late);
+  setAccount("single-owner");
+  d.next = undefined;
+  check("(control) on a single-owner account the fence passes and the change applies", verdict(await l.change(create(tpl().revision, 2), budget(), caller()) as never) === "applied");
 }
 {
   const { l, tpl } = open();

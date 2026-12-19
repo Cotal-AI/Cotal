@@ -6,50 +6,123 @@
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { Confidential, McpRefused } from "@cotal-ai/connector-core";
-import { openCodeMcp, openCodeServerConfig } from "../src/mcp-change2.js";
+import { openCodeMcp, openCodeServerConfig, writeMutex } from "../src/mcp-change2.js";
 
 const { check, finish } = createSuite();
 const CANARY = "canary-7f3c1e9a-not-a-secret";
 const key = (n: number) => `key${String(n).padStart(13, "0")}`;
-const defn = (over: Record<string, unknown> = {}) => ({
-  name: "docs", server: { transport: "http", url: "https://mcp.example.test/x", headers: { Authorization: { value: `Bearer ${CANARY}` } } }, ...over,
-});
+const DIR = "/work/seat";
+const defn = (name = "docs") => ({ name, server: { transport: "http", url: "https://mcp.example.test/x", headers: { Authorization: { value: `Bearer ${CANARY}` } } } });
+const open = () => {};
+const create = (name = "docs", replace?: string, fence = open) =>
+  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, ...(replace ? { replace } : {}) });
+const rowOf = (name: string) => `row-${name}`.padEnd(16, "0");
+const refusal = async (p: Promise<unknown>) => p.then(() => "ok", (e: unknown) => e instanceof McpRefused ? e.reason : "unknown");
 
-// ── OpenCode session cell ──
+/** A fake OpenCode location: rows by name, an answer location, and what a PUT leaves behind. */
+function fakeOpenCode() {
+  const f = {
+    rows: [] as { name: string; status: string }[],
+    location: { directory: DIR } as Record<string, unknown>,
+    putStatus: "connected",
+    calls: [] as { path: string; method: string; body?: string }[],
+    gate: undefined as Promise<void> | undefined,
+    async call(path: string, init?: RequestInit): Promise<unknown> {
+      f.calls.push({ path, method: init?.method ?? "GET", ...(init?.body ? { body: String(init.body) } : {}) });
+      if (init?.method && f.gate) await f.gate;
+      const name = decodeURIComponent(/mcp\/([^/?]+)/.exec(path)?.[1] ?? "");
+      if (init?.method === "PUT") { f.rows = f.rows.filter((r) => r.name !== name); f.rows.push({ name, status: f.putStatus }); }
+      if (init?.method === "DELETE") f.rows = f.rows.filter((r) => r.name !== name);
+      if (path.includes("/disconnect")) f.rows = f.rows.map((r) => r.name === name ? { ...r, status: "disabled" } : r);
+      if (path.includes("/connect")) f.rows = f.rows.map((r) => r.name === name ? { ...r, status: "connected" } : r);
+      return { location: f.location, data: f.rows.map((r) => ({ name: r.name, status: { status: r.status } })) };
+    },
+  };
+  return f;
+}
+function seat(mutex = writeMutex()) {
+  const f = fakeOpenCode();
+  const d = openCodeMcp({ call: (p, i) => f.call(p, i), directory: () => DIR, rowId: (k) => rowOf(k), changed: () => {}, mutex });
+  return { f, d, mutex };
+}
+
 console.log("\nopencode");
 {
-  const servers = new Map<string, string>();
-  const calls: { path: string; method: string; body?: string }[] = [];
-  const dir = "/work/seat";
-  const d = openCodeMcp({
-    directory: () => dir, rowId: (k) => `row-${k}`.padEnd(16, "0"), changed: () => {},
-    call: async (path, init) => {
-      calls.push({ path, method: init?.method ?? "GET", ...(init?.body ? { body: String(init.body) } : {}) });
-      const name = decodeURIComponent(/mcp\/([^/?]+)/.exec(path)?.[1] ?? "");
-      if (init?.method === "PUT") servers.set(name, "connected");
-      if (init?.method === "DELETE") servers.delete(name);
-      if (path.includes("/disconnect")) servers.set(name, "disabled");
-      return { location: { directory: dir }, data: [...servers].map(([n, s]) => ({ name: n, status: { status: s } })) };
-    },
-  });
-  const ev = await d.apply({ key: key(1), op: "create", persistence: "session", definition: new Confidential(defn() as never) });
-  check("a session create PUTs the runtime config at the seat's location and proves it connected",
-    ev.live === "proved" && calls.some((c) => c.method === "PUT" && c.path.includes("location%5Bdirectory%5D") && c.body?.includes('"type":"remote"')));
-  let exists: unknown;
-  try { await d.apply({ key: key(2), op: "create", persistence: "session", definition: new Confidential(defn() as never) }); } catch (e) { exists = e; }
-  check("the same name without replace is refused exists and sends no second PUT",
-    exists instanceof McpRefused && exists.reason === "exists" && calls.filter((c) => c.method === "PUT").length === 1);
-  const replaced = await d.apply({ key: key(3), op: "create", persistence: "session", definition: new Confidential(defn() as never), replace: "row-docs".padEnd(16, "0") });
-  check("with replace naming its row, it is replaced", replaced.live === "proved" && calls.filter((c) => c.method === "PUT").length === 2);
-  const off = await d.apply({ key: key(4), op: "disable", persistence: "session", resourceId: "row-docs".padEnd(16, "0") });
-  const gone = await d.apply({ key: key(5), op: "remove", persistence: "session", resourceId: "row-docs".padEnd(16, "0") });
-  check("disable proves disabled and remove proves absent", off.live === "proved" && gone.live === "proved" && !servers.has("docs"));
+  const { f, d } = seat();
+  const ev = await d.apply(create());
+  check("a session create PUTs the runtime config at the seat's location and is registered with its connection",
+    ev.live === "proved" && ev.connection === "connected" && f.calls.some((c) => c.method === "PUT" && c.path.includes("location%5Bdirectory%5D") && c.body?.includes('"type":"remote"')), ev);
+  const exists = await refusal(d.apply(create()));
+  check("the same name without replace is refused exists and sends no second PUT", exists === "exists" && f.calls.filter((c) => c.method === "PUT").length === 1);
+  const replaced = await d.apply(create("docs", rowOf("docs")));
+  check("with replace naming its row, it is replaced", replaced.live === "proved" && f.calls.filter((c) => c.method === "PUT").length === 2);
+  const off = await d.apply({ key: key(4), op: "disable", persistence: "session", resourceId: rowOf("docs"), fence: open });
+  const gone = await d.apply({ key: key(5), op: "remove", persistence: "session", resourceId: rowOf("docs"), fence: open });
+  check("disable proves disabled and remove proves absent", off.live === "proved" && off.connection === "disabled" && gone.live === "proved" && !f.rows.some((r) => r.name === "docs"));
+}
+{
+  const { f, d } = seat();
+  f.putStatus = "needs_auth";
+  const ev = await d.apply(create("auth"));
+  f.putStatus = "failed";
+  const failed = await d.apply(create("broken"));
+  check("needs_auth after a create reports registered with needs-auth, and failed reports failed; neither is connected",
+    ev.live === "proved" && ev.connection === "needs-auth" && failed.live === "proved" && failed.connection === "failed", { ev, failed });
+}
+{
+  const { f, d } = seat();
+  f.location = { directory: "/elsewhere" };
+  const r = await refusal(d.apply(create()));
+  f.location = { directory: DIR };
+  const control = await d.apply(create());
+  check("a snapshot at another location proves nothing and sends nothing; at the seat's location it applies",
+    r === "unknown" && control.live === "proved" && f.calls.filter((c) => c.method === "PUT").length === 1, { r });
+}
+{
+  const { f, d } = seat();
+  f.rows = [{ name: "dup", status: "connected" }, { name: "dup", status: "connected" }];
+  const r = await refusal(d.apply({ key: key(6), op: "disable", persistence: "session", resourceId: rowOf("dup"), fence: open }));
+  f.rows = [{ name: "dup", status: "connected" }];
+  const control = await d.apply({ key: key(7), op: "disable", persistence: "session", resourceId: rowOf("dup"), fence: open });
+  check("two matching rows prove nothing (not-found, nothing sent); one row disables", r === "not-found" && control.live === "proved", { r });
+}
+{
+  const { f, d } = seat();
+  f.rows = [{ name: "cotal", status: "connected" }, { name: "docs", status: "connected" }];
+  const reserved = await refusal(d.apply({ key: key(8), op: "remove", persistence: "session", resourceId: rowOf("cotal"), fence: open }));
+  const reservedCreate = await refusal(d.apply(create("cotal-x", rowOf("cotal-x"))));
+  const plain = await d.apply({ key: key(9), op: "remove", persistence: "session", resourceId: rowOf("docs"), fence: open });
+  check("removing cotal and replacing a cotal- name are refused; removing docs is applied",
+    reserved === "locked" && reservedCreate === "locked" && plain.live === "proved" && f.rows.some((r) => r.name === "cotal"), { reserved, reservedCreate });
+}
+{
+  const mutex = writeMutex();
+  const { f, d } = seat(mutex);
+  let open!: () => void;
+  f.gate = new Promise((r) => { open = r; });
+  const order: string[] = [];
+  const change = d.apply(create("slow")).then(() => order.push("mcp-change"));
+  await new Promise((r) => setTimeout(r, 10));
+  const legacy = mutex.run(async () => { order.push("legacy"); });
+  await new Promise((r) => setTimeout(r, 10));
+  const waited = order.length === 0;
+  open();
+  await Promise.all([change, legacy]);
+  check("a legacy MCP action waits for an mcp-change in flight", waited && order.join() === "mcp-change,legacy", order);
+}
+{
+  const { f, d } = seat();
+  const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("shared-account"); })));
+  check("the fence runs after the location read and before the write: a refusing fence sends no PUT",
+    shut === "shared-account" && f.calls.length === 1 && f.calls[0]!.method === "GET", { shut, calls: f.calls });
+}
+{
   let refRefused: unknown;
   try { openCodeServerConfig({ name: "a", server: { transport: "stdio", command: "s", env: { T: { ref: "X" } } } }); } catch (e) { refRefused = e; }
   check("a ref is refused on the runtime route; a literal stdio server maps to local with its command list",
     refRefused instanceof McpRefused && JSON.stringify(openCodeServerConfig({ name: "a", server: { transport: "stdio", command: "s", args: ["-x"] } })) === '{"type":"local","command":["s","-x"]}');
+  const { d } = seat();
   check("the SSE cell is locked and saved is not offered",
     d.cells().templates.every((x) => (x.transport === "sse") === (typeof x.availability === "object") && x.persistence.every((p) => p.value === "session")));
 }
-
 finish();

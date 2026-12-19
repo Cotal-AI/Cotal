@@ -1,5 +1,4 @@
 import { resolve } from "node:path";
-import { CLAUDE_EXCLUSIVE_MCP_ENV } from "./mcp-change.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
@@ -274,7 +273,6 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const binary = hostExe ?? named;
     if (opts.carried) refuseCarriedLaunch(binary, env);
     if (opts.role) env.COTAL_ROLE = opts.role;
-    if (exclusive) env[CLAUDE_EXCLUSIVE_MCP_ENV] = "1";
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.backfillFloor !== undefined) env.COTAL_BACKFILL_FLOOR = String(opts.backfillFloor);
