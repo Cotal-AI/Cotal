@@ -20,8 +20,17 @@ import { readPromptMaterial, type PromptMaterial } from "./native-binding.js";
 import { callDigest, permissionDecision } from "./permission-wire.js";
 import { answeredInput, checkedAnswers } from "./question-prompt.js";
 
-/** The longest deny message this hook prints: the bound the prompt desk puts on an answer's note. */
-const DENY_MESSAGE_MAX_CHARS = 2000;
+/** The longest deny message this hook prints, in code points: the bound the prompt desk puts on an
+ *  answer's note, counted the way the desk's schema counts it, so every note the desk accepts reaches
+ *  Claude. */
+const DENY_MESSAGE_MAX_CODE_POINTS = 2000;
+
+/** How many code points `text` holds, as JSON Schema's `maxLength` counts them. */
+const codePoints = (text: string): number => {
+  let n = 0;
+  for (const _ of text) n++;
+  return n;
+};
 /** The one tool whose input an answer may change, and the only one a reply may carry values for. */
 const QUESTION_TOOL = "AskUserQuestion";
 /** The tool whose approval hands Claude its own input back as `updatedInput`. */
@@ -43,7 +52,7 @@ function decisionFrom(reply: string, sent: { prompt: string; digest: string; too
   if (answer.decision === "deny") {
     const message = answer.message;
     if (!spare.delete("message") || spare.size > 0) return undefined;
-    if (typeof message !== "string" || message === "" || message.length > DENY_MESSAGE_MAX_CHARS) return undefined;
+    if (typeof message !== "string" || message === "" || codePoints(message) > DENY_MESSAGE_MAX_CODE_POINTS) return undefined;
     return permissionDecision({ behavior: "deny", message });
   }
   if (answer.decision !== "allow") return undefined;
