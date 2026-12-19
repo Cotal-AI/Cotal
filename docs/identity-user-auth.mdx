@@ -448,7 +448,9 @@ keep the normal pass cadence. A whole-pass read failure backs off the pass inter
 30 seconds and reports one failure until a pass completes, which resets the interval to one
 second. A terminal,
 deleted or missing session row causes eviction only with authenticated evidence that the
-session existed when access was issued. Other sessions and control connections of the same actor
+session existed when access was issued. A row that names another holder or session than the receipt
+ends the receipt's session the same way: the recorded connection is evicted, and the receipt is
+kept until that eviction is verified. Other sessions and control connections of the same actor
 stay connected. Invalid receipt records are quarantined with purge markers whose TTL is
 `EP_AUTH_MARKER_TTL_MS` (3600 seconds).
 Unreadable session authority retains the authenticated receipt, evicts nothing and retries

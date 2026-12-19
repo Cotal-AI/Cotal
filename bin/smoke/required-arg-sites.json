@@ -72,7 +72,7 @@
   "implementations/auth/smoke/service-access-callout.smoke.ts": 1,
   "implementations/auth/smoke/session-caller-eviction.smoke.ts": 12,
   "implementations/auth/smoke/session-connection-guards.smoke.ts": 1,
-  "implementations/auth/smoke/session-ledger-isolation.smoke.ts": 2,
+  "implementations/auth/smoke/session-ledger-isolation.smoke.ts": 3,
   "implementations/auth/smoke/space-quiescence.smoke.ts": 1,
   "implementations/auth/smoke/_channel-tag-join.ts": 1,
   "implementations/auth/smoke/update-participant.fixture.ts": 1,
