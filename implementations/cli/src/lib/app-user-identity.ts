@@ -283,10 +283,10 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
 async function provisionOnSpace(
   target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
 ): Promise<UserAppResult> {
-  const first = await provisionRequest(target, name, session, events, selection, watch);
+  const first = await provisionRequest(target, name, session, events, selection, watch, suggest);
   if (!("signedInLate" in first)) return first;
   await retire(first.signedInLate, (record) => record.state === "creating" && !record.remote?.material);
-  const next = await provisionRequest(target, name, session, events, selection, watch);
+  const next = await provisionRequest(target, name, session, events, selection, watch, suggest);
   if ("signedInLate" in next) throw new Error("the pending request could not be replaced after sign-in; it was retained");
   const replaced = "This computer is now signed in, so the pending request was replaced by one whose approval can survive a restart. The earlier approval link no longer works.";
   return "pending" in next ? { ...next, reason: [replaced, next.reason].filter(Boolean).join(" ") } : next;
@@ -332,7 +332,7 @@ async function walkReplacementChain(o: {
  *  computer had a sign-in its provider accepts. Such a request carries no proof, and only a new
  *  request can carry one: the authority holds the first commitment. */
 async function provisionRequest(
-  target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false,
+  target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
 ): Promise<UserAppResult | { signedInLate: string }> {
   const selected = selectSavedApproval(target.space, session, name, selection);
   let { dir } = selected;
