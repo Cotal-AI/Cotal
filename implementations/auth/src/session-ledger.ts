@@ -58,6 +58,7 @@ import {
   SESSION_TERMINAL_STATES,
   type SessionCredentialRef,
   type SessionLedger,
+  type SessionLedgerRow,
   type SessionRedemptionHooks,
   type SessionTerminalState,
   type EpIssuanceGate,
