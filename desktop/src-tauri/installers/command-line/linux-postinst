@@ -1,6 +1,8 @@
 #!/bin/sh
 # Links /usr/bin/cotal to the app's command. A /usr/bin/cotal this package did not create belongs
 # to another installation (npm with a /usr prefix), so it is left as it is.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+LC_ALL=C; export LC_ALL
 link=/usr/bin/cotal
 target=/usr/lib/Cotal/bin/cotal
 if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
@@ -18,6 +20,11 @@ unlink_owned() { if [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; then rm -f -- 
 timer=/usr/lib/systemd/system/cotal-package-update.timer
 wants=/etc/systemd/system/timers.target.wants/cotal-package-update.timer
 state=/var/lib/cotal-package-update
+# The updater keeps its state only in a real folder: a symlink there is refused, and nothing is written through it.
+if [ -L "$state" ]; then
+  echo "Cotal: $state is a symlink, so the system updater was not set up. Replace it with a folder, then reinstall." >&2
+  exit 1
+fi
 if [ ! -f /usr/lib/Cotal/package-update ]; then
   if [ -d "$state" ]; then touch "$state/removing" || :; fi
   unlink_owned /etc/apt/sources.list.d/cotal-desktop.sources /usr/lib/Cotal/cotal-system.sources
