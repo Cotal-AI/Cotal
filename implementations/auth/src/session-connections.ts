@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { JetStreamManager, MsgRequest } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { fromPublic } from "@nats-io/nkeys";
-import { EP_AUTH_MARKER_TTL_MS, assertLifecycleToken, epAuthBucket, parsePrincipalKey, sessionLedgerKey, sessionsBucket, type EvictionResult, type KickTarget, type SessionLedgerRow } from "@cotal-ai/core";
+import { EP_AUTH_MARKER_TTL_MS, assertLifecycleToken, epAuthBucket, parsePrincipalKey, sessionLedgerKey, sessionLedgerKeyAt, sessionsBucket, type EvictionResult, type KickTarget, type SessionLedgerRow } from "@cotal-ai/core";
 import type { NativeIssuance } from "./native-issuance.js";
 
 /** Auth-host authenticated issuance evidence, including the session revision observed at release. */
@@ -13,6 +13,9 @@ interface SessionConnection {
   connection: KickTarget;
   releaseAfter: number;
   sessionRevision: number;
+  /** The serving instance whose scoped key the observed row was read at, where the bearer's claim
+   *  named one. A receipt written without it is reconciled against the bare key alone. */
+  instanceId?: string;
 }
 interface SignedSessionConnection { v: 1; row: SessionConnection; mac: string }
 const PREFIX = "sessionconn.";
@@ -24,7 +27,8 @@ function signature(secret: string, space: string, key: string, row: SessionConne
 }
 function validateRow(raw: unknown): SessionConnection {
   const r = raw as SessionConnection | null;
-  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).length !== 6 ||
+  if (r && typeof r === "object" && r.instanceId !== undefined) assertLifecycleToken(r.instanceId, "session serving instance");
+  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).length !== (r.instanceId === undefined ? 6 : 7) ||
     typeof r.sessionId !== "string" || typeof r.principal !== "string" || typeof r.lifecycleUid !== "string" ||
     !r.connection || !/^N[A-Z2-7]{55}$/.test(r.connection.serverId) || !Number.isSafeInteger(r.connection.cid) || r.connection.cid <= 0 ||
     !Number.isSafeInteger(r.releaseAfter) || r.releaseAfter <= 0 || !Number.isSafeInteger(r.sessionRevision) || r.sessionRevision <= 0)
@@ -42,6 +46,30 @@ function sessionState(raw: unknown, row: Pick<SessionConnection, "sessionId" | "
   return state;
 }
 
+/** The session's stored row, read at the instance-scoped key first and at the bare key only where
+ *  that key has never been written. A deletion marker is returned as it is read, so a tombstoned
+ *  scoped key ends the session instead of sending the read to the bare key (§13.6). */
+async function readSession(
+  authority: { jsm: JetStreamManager; space: string },
+  sessionId: string,
+  instanceId: string | undefined,
+): Promise<Awaited<ReturnType<JetStreamManager["streams"]["getMessage"]>> | undefined> {
+  const bucket = sessionsBucket(authority.space), stream = `KV_${bucket}`;
+  const at = async (key: string) => {
+    try {
+      return await authority.jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.${key}` });
+    } catch (e) {
+      if ((e as { code?: unknown }).code === 10037) return undefined;
+      throw e;
+    }
+  };
+  if (instanceId !== undefined) {
+    const scoped = await at(sessionLedgerKeyAt(instanceId, sessionId));
+    if (scoped) return scoped;
+  }
+  return at(sessionLedgerKey(sessionId));
+}
+
 /** Persist signed broker coordinates only after observing the caller's live session authority. */
 export async function recordSessionConnection(kv: KV, issuance: NativeIssuance, authority: { jsm: JetStreamManager; space: string; secret: string }): Promise<void> {
   const { token, connection } = issuance;
@@ -49,11 +77,11 @@ export async function recordSessionConnection(kv: KV, issuance: NativeIssuance, 
   if (!connection || !token.act.session || !token.act.lifecycleUid) throw new Error("session connection evidence requires broker coordinates and session authority");
   fromPublic(issuance.userNkey);
   const key = `${PREFIX}${issuance.userNkey}`;
-  const bucket = sessionsBucket(authority.space);
-  const session = await authority.jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${sessionLedgerKey(token.act.session.sessionId)}` });
+  const session = await readSession(authority, token.act.session.sessionId, token.act.session.instanceId);
   if (!session || session.header?.get("KV-Operation")) throw new Error("session connection requires an existing active session");
   const row = validateRow({ sessionId: token.act.session.sessionId, principal: `${token.owner}.${token.act.actor}`,
-    lifecycleUid: token.act.lifecycleUid, connection, releaseAfter: Date.now(), sessionRevision: session.seq });
+    lifecycleUid: token.act.lifecycleUid, connection, releaseAfter: Date.now(), sessionRevision: session.seq,
+    ...(token.act.session.instanceId !== undefined ? { instanceId: token.act.session.instanceId } : {}) });
   const state = sessionState(session.json(), row);
   if (state.state !== "active" || state.exp <= Date.now()) throw new Error("session connection requires an existing active session");
   const evidence: SignedSessionConnection = { v: 1, row, mac: signature(authority.secret, authority.space, key, row).toString("base64url") };
@@ -137,10 +165,7 @@ export async function reconcileSessionConnections(opts: {
         continue;
       }
       try {
-        const sessions = sessionsBucket(opts.space);
-        let session;
-        try { session = await opts.jsm.streams.getMessage(`KV_${sessions}`, { last_by_subj: `$KV.${sessions}.${sessionLedgerKey(row.sessionId)}` }); }
-        catch (e) { if ((e as { code?: unknown }).code !== 10037) throw e; }
+        const session = await readSession(opts, row.sessionId, row.instanceId);
         opts.signal.throwIfAborted();
         // A verified receipt proves a real session revision was observed before access was released.
         if (session && session.seq < row.sessionRevision) {

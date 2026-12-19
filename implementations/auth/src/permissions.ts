@@ -13,7 +13,7 @@ import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
 /** #2312: the identity plane's session decision (see `session-redemption.ts`). */
 export type SessionVerifier = (
   principal: { owner: string; actor: string; lifecycleUid?: string },
-  claim: { endpoint: string; sessionId: string; epoch: number },
+  claim: { endpoint: string; sessionId: string; epoch: number; instanceId?: string },
 ) => Promise<UserTokenSession>;
 
 /** Out-of-band key on a session-caller permission set: the grant expiry (unix seconds) the callout
@@ -181,7 +181,7 @@ export function calloutPermissions(
           throw new Error("callout permissions: session-caller needs the server-side session verifier");
         return verifySession(
           { owner: t.owner, actor: t.act.actor, lifecycleUid: t.act.lifecycleUid },
-          { endpoint: claim.endpoint, sessionId: claim.sessionId, epoch: claim.epoch },
+          { endpoint: claim.endpoint, sessionId: claim.sessionId, epoch: claim.epoch, ...(claim.instanceId !== undefined ? { instanceId: claim.instanceId } : {}) },
         ).then((s) => {
           if (s.exp !== claim.exp) throw new Error("callout permissions: the session row's expiry is not the bearer's session claim");
           return {
