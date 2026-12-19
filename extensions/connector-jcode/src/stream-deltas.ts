@@ -32,19 +32,14 @@ export class JcodeDeltaStream {
     client.on("reasoning_delta", (event: ApiEvent) => {
       if (mine(event) && event.ev === "reasoning_delta") this.delta("reasoning", event.text);
     });
-    // The harness reports an interrupted provider retry by replacing the text it has sent so far,
-    // then streaming the retry under a message id of its own. `text_replace` is not in the SDK's
-    // KNOWN_EVENT_KINDS, so it arrives untyped; the SDK's own guidance is to handle such an event at
-    // runtime. Dropping the key here is what keeps the two attempts apart: kept, one key would carry
-    // the abandoned attempt's text followed by the retry's, the saved reply would continue neither,
-    // and the answer would publish a second time as a message of its own.
-    //
-    // The replacement's own text opens the new part, so the part holds what the saved reply will
-    // continue. Every observed replacement carried an empty text, which journals nothing and leaves
-    // the retry's first delta to open the part; a replacement that carried text and was dropped
-    // would leave the part short of its beginning, and the saved reply would not continue it.
-    // `UnknownApiEvent` is the SDK's own type for an event it does not know: its fields are
-    // `unknown`, so the replacement text is read through a type test rather than asserted.
+    // An interrupted provider retry replaces the text sent so far and then streams the retry under
+    // a message id of its own. Dropping the key gives the retry a part of its own: kept, one part
+    // would carry the abandoned attempt's text followed by the retry's, the saved reply would
+    // continue neither, and the answer would publish a second time as a message of its own. The
+    // replacement's own text opens that part, so it holds what the saved reply continues; every
+    // observed replacement carried an empty text, which journals nothing. `text_replace` is not in
+    // the SDK's `KNOWN_EVENT_KINDS`, so it arrives as an `UnknownApiEvent` whose fields are
+    // `unknown` and the text is read through a type test.
     client.on("text_replace", (event: UnknownApiEvent) => {
       if (!mine(event)) return;
       delete this.keys.text;

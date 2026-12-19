@@ -231,6 +231,65 @@ try {
     check("the run closes", (await s.endTurn(em)) === "run-1");
   }
 
+  console.log("a retry whose reply is saved inside the same flush window");
+  {
+    const s = seat();
+    const em = await s.boot();
+    s.say("text_delta", { text: "First try", message_id: "msg-A" });
+    await lineWritten();
+    await em.pump();
+    // No flush between the retry's deltas and the save: the whole retry and its reply fall inside
+    // one window, which is the case that leaves nothing journaled when the saved record is read.
+    s.say("text_replace", { text: "", message_id: "msg-A" });
+    s.say("text_delta", { text: "Second try", message_id: "msg-B" });
+    s.save(reply({ type: "text", text: "Second try" }));
+    s.say("token_usage", { input: 4, output: 2 });
+    await em.pump();
+    await lineWritten();
+    await em.pump();
+    const saved = of(s.published).filter((e) => e.delta === "Second try");
+    check("the answer is published once, whether the retry's line reaches the reader before the save or after it",
+      saved.length === 1 && !of(s.published).some((e) => e.delta?.includes("First trySecond")),
+      of(s.published).map((e) => `${e.type}:${e.delta ?? ""}`));
+    check("and the first attempt is still published once", of(s.published).filter((e) => e.delta === "First try").length === 1);
+    check("the run closes", (await s.endTurn(em)) === "run-1");
+  }
+
+  console.log("replacements that must not reach this seat's stream");
+  {
+    const s = seat();
+    const em = await s.boot();
+    s.say("text_delta", { text: "Ours", message_id: "msg-A" });
+    await lineWritten();
+    await em.pump();
+    const [ours] = streamIds(s.published);
+    s.stream.watch(new EventEmitter() as unknown as JcodeClient, () => SID);
+    const other = new EventEmitter();
+    s.stream.watch(other as unknown as JcodeClient, () => SID);
+    other.emit("text_replace", { ev: "text_replace", session_id: "another_session", text: "" });
+    s.say("text_delta", { text: " continues", message_id: "msg-A" });
+    await lineWritten();
+    await em.pump();
+    check("a replacement for another session does not split this seat's part",
+      streamIds(s.published).length === 1 && textOf(s.published, ours!) === "Ours continues",
+      { ids: streamIds(s.published), text: textOf(s.published, ours!) });
+    // A replacement after the call's usage event has already cleared the keys names a part that is
+    // finished. It must not open one, and the next call must still stream under a key of its own.
+    s.save(reply({ type: "text", text: "Ours continues" }));
+    s.say("token_usage", { input: 3, output: 1 });
+    s.say("text_replace", { text: "", message_id: "msg-A" });
+    await lineWritten();
+    await em.pump();
+    check("a replacement after the reply was saved publishes nothing", streamIds(s.published).length === 1);
+    s.say("text_delta", { text: "Next call", message_id: "msg-C" });
+    await lineWritten();
+    s.save(reply({ type: "text", text: "Next call" }));
+    await em.pump();
+    const after = streamIds(s.published)[1];
+    check("and the next call streams under a key of its own", after !== undefined && textOf(s.published, after) === "Next call");
+    check("the run closes", (await s.endTurn(em)) === "run-1");
+  }
+
   console.log("deferred MCP tool payloads");
   for (const name of ["mcp_call", "mcp"]) {
     for (const tool of ["cotal_inbox", "read"]) {
