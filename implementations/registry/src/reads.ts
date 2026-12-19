@@ -40,14 +40,19 @@ export async function natsRegistryReads(nc: NatsConnection, space: string): Prom
   const artifacts = new Map<string, unknown>();
 
   /** One `svc` key, read per key. `undefined`: never written, deleted or purged. */
-  const svcKey = async (key: string): Promise<unknown> => {
+  const svcKey = async (key: string) => {
     const reply = await nc.request(`$JS.API.DIRECT.GET.KV_${bucket}.${prefix}${key}`, new Uint8Array(0), { timeout: 3000 });
     const code = reply.headers?.code ?? 0;
     const status = reply.headers?.get("Status") ?? "";
     if (code === 404 || status.startsWith("404")) return undefined;
     if (code >= 400 || status !== "") throw new EpEnvelopeError("unavailable", `the registry read of ${key} failed (${code || status})`);
     if (reply.headers?.get("KV-Operation")) return undefined;
-    return JSON.parse(dec.decode(reply.data));
+    return { value: JSON.parse(dec.decode(reply.data)) as unknown, sequence: reply.headers?.get("Nats-Sequence") };
+  };
+
+  const status: ResolveReads["status"] = async (endpoint, instanceId) => {
+    const row = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.status`);
+    return row === undefined ? undefined : parseServiceStatus(row.value);
   };
 
   const instances = async (endpoint?: string) => {
@@ -68,13 +73,10 @@ export async function natsRegistryReads(nc: NatsConnection, space: string): Prom
     observe: async (ref) => (await store.observe(ref)).evidence,
     instances,
     clusterDigests: async (endpoint, instanceId) => {
-      const raw = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.spec`);
-      return raw === undefined ? undefined : parseServiceSpec(raw, { endpoint }).clusterDigests;
+      const row = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.spec`);
+      return row === undefined ? undefined : parseServiceSpec(row.value, { endpoint }).clusterDigests;
     },
-    state: async (endpoint, instanceId) => {
-      const raw = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.status`);
-      return raw === undefined ? null : parseServiceStatus(raw).state;
-    },
+    state: async (endpoint, instanceId) => (await status(endpoint, instanceId))?.state ?? null,
     artifact: async (hex) => {
       if (artifacts.has(hex)) return artifacts.get(hex);
       let bytes: Uint8Array | undefined;
@@ -96,9 +98,14 @@ export async function natsRegistryReads(nc: NatsConnection, space: string): Prom
     artifact: reads.artifact,
     instances: async (endpoint) => (await instances(endpoint)).map(({ instanceId }) => instanceId),
     service: async (endpoint, instanceId) => {
-      const raw = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.spec`);
-      return raw === undefined ? undefined : parseServiceSpec(raw, { endpoint }, "v1-or-v2");
+      const row = await svcKey(`svc.${endpointToken(endpoint)}.${instanceId}.spec`);
+      if (row === undefined) return undefined;
+      const revision = Number(row.sequence);
+      if (!Number.isSafeInteger(revision) || revision <= 0)
+        throw new EpEnvelopeError("unavailable", "the service spec has no valid store revision");
+      return { ...parseServiceSpec(row.value, { endpoint }, "v1-or-v2"), revision };
     },
+    status,
   };
   return { ...reads, resolve };
 }

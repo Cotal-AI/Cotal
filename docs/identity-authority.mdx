@@ -186,7 +186,8 @@ same bearer. The owner, actor and lifecycle stay the same.
 
 The registry's `resolve` engine starts with the same disclosure read. It checks the current
 publish permissions from the space authority separately. The two sets must permit the same
-request subject for a command to count as callable. The answer does not authorize an invocation.
+request subject for a command to count as callable. For a reserved name, the recorded ceiling alone
+decides which instances are covered. The answer does not authorize an invocation.
 
 The discovery decision reader uses receipts for the current creation of the space. The latest
 revision decides, including a legacy Stop at revision zero. An empty, readable receipt history

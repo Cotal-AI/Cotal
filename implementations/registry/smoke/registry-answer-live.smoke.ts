@@ -55,8 +55,8 @@ try {
   const register = async (endpoint: string, instanceId: string, clusterDigest: string | string[], v: 1 | 2 = 1) => {
     const token = endpoint.split(".").join("_");
     const clusterDigests = typeof clusterDigest === "string" ? [clusterDigest] : clusterDigest;
-    await records.put(`svc.${token}.${instanceId}.spec`, JSON.stringify({ endpoint, owner: DEV_OWNER, clusterDigests, protocol: { v } }));
-    await records.put(`svc.${token}.${instanceId}.status`, JSON.stringify({ epoch: 1, state: "ready", observedSpecRevision: 1 }));
+    const observedSpecRevision = await records.put(`svc.${token}.${instanceId}.spec`, JSON.stringify({ endpoint, owner: DEV_OWNER, clusterDigests, protocol: { v } }));
+    await records.put(`svc.${token}.${instanceId}.status`, JSON.stringify({ epoch: 1, state: "ready", observedSpecRevision }));
   };
 
   const [A1, A2, A3, B1, G1, D1, E1, T1] = Array.from({ length: 8 }, () => mintLifecycleUid());
@@ -114,11 +114,12 @@ try {
       binding: async (name) => name === resolveEndpoint ? { endpoint: name, owner: DEV_OWNER } : undefined,
       see: async () => false,
       currentRows: async () => permissions.publish,
-      state: reads.state,
+      gate: async () => undefined,
+      revocationConfirmed: async () => { throw new Error("a missing gate has no revocation to confirm"); },
     } };
     const answer: typeof import("../src/answer.js").answerResolve = Reflect.get(hostAnswers, "answerResolve");
     assert.equal(typeof answer, "function", "the registry host has no resolve answer");
-    const resolve = () => answer(options, { subject }, { endpoint: resolveEndpoint });
+    const resolve = () => answer(options, { subject, replyFits: () => true }, { endpoint: resolveEndpoint });
     await register(resolveEndpoint, versions[1]!, await registeredCluster(v2Status), 2);
     for (const [other, expected] of [[status, status], [command("another"), v2Status]]) {
       await register(resolveEndpoint, versions[0]!, await registeredCluster(other!));
@@ -131,6 +132,14 @@ try {
           && instance.instanceId === instanceFields[ix]?.instanceId && instance.protocol.v === instanceFields[ix]?.protocol.v
           && instance.artifacts === "verified" && instance.state === "ready") && result.rows[0].instances.length === 2, result);
     }
+    const specKey = `svc.resolve_example.${versions[1]}.spec`;
+    const oldSpec = await records.get(specKey);
+    assert.ok(oldSpec);
+    const revision = await records.put(specKey, oldSpec.value);
+    const readState = async () => (await resolve()).rows[0].instances.find(({ instanceId }) => instanceId === versions[1])?.state;
+    suite.check("resolve treats a ready report as stale after the real JetStream spec revision advances", await readState() === null);
+    await records.put(`svc.resolve_example.${versions[1]}.status`, JSON.stringify({ epoch: 2, state: "ready", observedSpecRevision: revision }));
+    suite.check("resolve accepts the same ready report at the new JetStream spec revision", await readState() === "ready");
     await store.retire(resolveRef);
     const revoked = await refusal(resolve);
     suite.check("resolve refuses a retired generation through the real disclosure reader",

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import {
   DEV_OWNER, VOID_SCHEMA_DIGEST, endpointToken, epRequestSubject, importNativeSubjectPermissions,
   mintGeneration, mintLifecycleUid, parseEpSubject, REGISTRY_CONTRACTS_V2, singleDocumentClosure,
-  spacePrefix, type IssuedSubjectPermission, type RegistryResolveDeclaration, type RegistryResolveOutput,
+  spacePrefix, type EndpointGateRow, type EpServeContext, type IssuedSubjectPermission, type RegistryResolveDeclaration,
+  type RegistryResolveOutput, type ServiceStatus,
 } from "@cotal-ai/core";
 import * as hostAnswers from "../src/answer.js";
 
@@ -37,20 +38,24 @@ export const status: RegistryResolveDeclaration = {
 
 type FixtureInstance = { instanceId: string; version: 1 | 2; commands: object[] };
 
-export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, version: 1, commands: [status] }]) {
-  const records = new Map<string, { clusterDigests: string[]; protocol: { v: 1 | 2 } }>();
+export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, version: 1, commands: [status] }], name = endpoint) {
+  const records = new Map<string, { clusterDigests: string[]; protocol: { v: 1 | 2 }; revision: number }>();
   const artifacts = new Map<string, unknown>();
+  const gates = new Map<string, { row: EndpointGateRow; storedAtCeilSeconds: number }>();
+  const reports = new Map<string, ServiceStatus>();
+  const confirmed = new Set<string>();
   for (const { instanceId, version, commands } of instances) {
     const root = { urn: "ai.example.svc", revision: 1, attributes: [], events: [], commands };
     const { manifest, closureDigest } = singleDocumentClosure(root);
     artifacts.set(closureDigest.slice(7), manifest);
     artifacts.set(manifest.root.slice(7), root);
-    records.set(instanceId, { clusterDigests: [closureDigest], protocol: { v: version } });
+    records.set(instanceId, { clusterDigests: [closureDigest], protocol: { v: version }, revision: 10 });
+    reports.set(instanceId, { state: "ready", epoch: 1, observedSpecRevision: 10 });
   }
   const events: string[] = [];
   const faults = new Map<string, Error>();
   const logs: string[] = [];
-  const config = { ceiling: publish(row("status")), current: publish(row("status")), see: false };
+  const config = { ceiling: publish(row("status")), current: publish(row("status")), see: false, nowMs: Date.now() };
   function read<T>(label: string, value: T): T {
     events.push(label);
     const fault = faults.get(label);
@@ -58,16 +63,17 @@ export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, versio
     return value;
   }
   const options = {
-    space, log: (line: string) => logs.push(line),
+    space, log: (line: string) => logs.push(line), now: () => config.nowMs,
     reads: {
       observe: async (ref: unknown) => {
         assert.deepEqual(ref, { space, ...caller });
         return read("ceiling", { version: 1 as const, ref: { space, ...caller }, sources: [], expiresAt,
           permissions: { publish: config.ceiling, subscribe: publish() } });
       },
-      instances: async (name: string) => read("instances", name === endpoint ? [...records.keys()].reverse() : []),
+      instances: async (requested: string) => read("instances", requested === name ? [...records.keys()].reverse() : []),
       service: async (_name: string, id: string) => read(`svc:${id}`, records.get(id)),
       artifact: async (digest: string) => read(`artifact:${digest}`, artifacts.get(digest)),
+      status: async (_name: string, id: string) => read(`status:${id}`, reports.get(id)),
     },
     view: {
       check: async () => {
@@ -84,17 +90,20 @@ export function fixture(instances: FixtureInstance[] = [{ instanceId: i1, versio
         assert.equal(name, endpoint);
         return read("current", config.current);
       },
-      state: async (_name: string, id: string) => {
-        read(`gate:${id}`, undefined);
-        return read(`status:${id}`, "ready");
+      gate: async (_name: string, id: string) => read(`gate:${id}`, gates.get(id)),
+      revocationConfirmed: async (_name: string, id: string, assignmentDigest: string) => {
+        assert.equal(assignmentDigest, gates.get(id)?.row.serviceAuthority?.assignmentDigest);
+        return read(`revocation:${id}`, confirmed.has(id));
       },
     },
   };
-  return { events, faults, logs, config, records, artifacts, ask: async (name = endpoint): Promise<RegistryResolveOutput> => {
+  return { events, faults, logs, config, records, artifacts, gates, reports, confirmed,
+    ask: async (requested = name, replyFits: NonNullable<EpServeContext["replyFits"]> = () => true): Promise<RegistryResolveOutput> => {
     // Keep the baseline runnable against a module that has no resolve entry point yet.
     const answer: typeof import("../src/answer.js").answerResolve = Reflect.get(hostAnswers, "answerResolve");
     assert.equal(typeof answer, "function", "the registry host has no resolve answer");
-    const result = await answer(options, { subject }, { endpoint: name });
+    const ctx = { subject, replyFits };
+    const result = await answer(options, ctx, { endpoint: requested });
     assert.equal(REGISTRY_CONTRACTS_V2.resolve!.output.validate(result), true, JSON.stringify(result));
     return result;
   } };

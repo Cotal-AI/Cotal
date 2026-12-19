@@ -66,6 +66,28 @@ export class ServiceRequestForm {
     if (permission.allow.mode === "none") return [];
     return this.matching(permission.allow.patterns);
   }
+
+  /** One witness per compatible allow pair suffices: a fresh token only matches wildcard denies. */
+  permitsTogether(left: Pattern[], right: Pattern[], deny: string[], fresh: ReadonlyMap<number, string>,
+    fixed: ReadonlyMap<number, string>, wildcardCommand = false): boolean {
+    for (const a of left) for (const b of right) {
+      if (wildcardCommand && (a[this.commandAt] !== undefined || b[this.commandAt] !== undefined)) continue;
+      const tokens = [...this.tokens];
+      let compatible = true;
+      for (const [at] of this.params) {
+        const required = fixed.get(at) ?? a[at] ?? b[at];
+        if ((a[at] !== undefined && a[at] !== required) || (b[at] !== undefined && b[at] !== required)) {
+          compatible = false;
+          break;
+        }
+        tokens[at] = required ?? fresh.get(at)!;
+      }
+      if (!compatible) continue;
+      const subject = tokens.join(".");
+      if (!deny.some((pattern) => subjectMatches(pattern, subject))) return true;
+    }
+    return false;
+  }
 }
 
 export function serviceForms(ref: IssuedAuthorityRef, endpoint: string, command: CoverageCommand): RequestCoverageForm[] {
@@ -88,8 +110,6 @@ type SubjectIntersection = {
 
 type RequestPermissions = readonly [IssuedSubjectPermission, IssuedSubjectPermission?];
 
-/** One representative per compatible pair of allow patterns suffices: at every unfixed position
- * a fresh value can only match a wildcard in a deny row. */
 function intersect(form: ServiceRequestForm, [ceiling, current]: RequestPermissions): SubjectIntersection {
   const left = form.allows(ceiling);
   const right = current === undefined ? [[]] : form.allows(current);
@@ -104,24 +124,7 @@ function intersect(form: ServiceRequestForm, [ceiling, current]: RequestPermissi
     return [at, param === "command" ? freshCommand(named) : freshCoverageValue(param, named)];
   }));
   function permits(command?: string, wildcard = false): boolean {
-    for (const a of left) for (const b of right) {
-      const required = a[form.commandAt] ?? b[form.commandAt];
-      if (wildcard && required !== undefined) continue;
-      if (command !== undefined && required !== undefined && command !== required) continue;
-      const tokens = [...form.tokens];
-      let compatible = true;
-      for (const [at] of form.params) {
-        if (a[at] !== undefined && b[at] !== undefined && a[at] !== b[at]) {
-          compatible = false;
-          break;
-        }
-        tokens[at] = (at === form.commandAt ? command : undefined) ?? a[at] ?? b[at] ?? fresh.get(at)!;
-      }
-      if (!compatible) continue;
-      const subject = tokens.join(".");
-      if (!deny.some((pattern) => subjectMatches(pattern, subject))) return true;
-    }
-    return false;
+    return form.permitsTogether(left, right, deny, fresh, new Map(command === undefined ? [] : [[form.commandAt, command]]), wildcard);
   }
   return { literalNames, permits, permitsWildcard: (excluding) =>
     permits(freshCommand(new Set([...excluding, ...relevant.flatMap((p) => p[form.commandAt] ?? [])])), true) };
