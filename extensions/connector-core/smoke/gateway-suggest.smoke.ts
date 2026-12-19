@@ -1,6 +1,7 @@
 /** `cotal_connect` suggests spawn and run only for a host that opted in, only when `capabilities` is
- *  left out, and never on a resume handle. The tool and field text are the approved wording. */
+ *  left out, and an explicit empty list alone is the baseline request. The tool and field text are the approved wording. */
 import assert from "node:assert/strict";
+import { CONVERSATION_BASELINE } from "@cotal-ai/core";
 import { ApprovalRequired, type GatewayHost, type GatewayOptions } from "../src/gateway.js";
 import { inProcessGatewayTools } from "../src/gateway-inproc.js";
 
@@ -40,17 +41,33 @@ const check = (name: string, ok: unknown) => { assert.ok(ok, name); count++; con
 
 check("a stock host that leaves capabilities out asks to suggest", (await call(stock, {})).suggest === true);
 check("channels or a role alone still leave capabilities out", (await call(stock, { role: "worker" })).suggest === true);
-// An empty list on its own selects nothing and is refused before `open` (see selectionOf), so it is
-// paired with a channel here to reach the host.
 const empty = await call(stock, { channels: [{ channel: "team", access: "read" }], capabilities: [] });
-check("an explicit empty capabilities list suggests nothing", empty.suggest === false);
+check("an explicit empty capabilities list beside a channel suggests nothing", empty.suggest === false);
 const named = await call(stock, { capabilities: ["spawn"] });
 check("named capabilities suggest nothing and stay the selection", named.suggest === false && JSON.stringify(named.selection).includes('"spawn"'));
 const bare = await call(stock, {});
 check("a suggestion is never part of the selection", bare.selection === undefined);
-check("a resume handle never suggests", (await call(stock, { approval_id: ID })).suggest === false);
+check("a resume handle carries the call's own suggestion for the host to compare", (await call(stock, { approval_id: ID })).suggest === true);
 check("a gateway that was not opted in suggests nothing by default", (await call({ selection: true }, {})).suggest === false);
 check("a gateway with suggest but no selection suggests nothing", (await call({ suggest: true }, {})).suggest === false);
+
+const baselineOf = (value: unknown) => JSON.stringify(value) === JSON.stringify(CONVERSATION_BASELINE);
+const alone = await call(stock, { capabilities: [] });
+check("on an opted-in host an empty capabilities list alone is the baseline request with no suggestion", baselineOf(alone.selection) && alone.suggest === false);
+const refused = async (options: GatewayOptions, args: Record<string, unknown>, savedApproval?: () => Promise<string | undefined>) => {
+  opened.length = 0;
+  const tool = inProcessGatewayTools(savedApproval ? { ...host, savedApproval } : host, "fixture", options).find((t) => t.name === "cotal_connect")!;
+  const result = await tool.call({ name: "probe", ...args }, {});
+  return { opened: opened.length, text: JSON.stringify(result) };
+};
+const bareEmpty = await refused({ selection: true }, { capabilities: [] });
+check("a host that did not opt in still refuses an empty capabilities list alone", bareEmpty.opened === 0 && bareEmpty.text.includes("it selects nothing"));
+const saved = await refused({ ...stock }, { capabilities: [] }, async () => "Saved approval: name probe.");
+check("a saved approval is not resumed by an empty capabilities list", saved.opened === 0 && saved.text.includes("an explicit empty selection selects no permissions"));
+const unreadable = await refused({ ...stock }, { capabilities: [] }, async () => { throw new Error("unreadable"); });
+check("a saved approval that cannot be read keeps the refusal", unreadable.opened === 0);
+const withRole = await refused({ ...stock }, { capabilities: [], role: "worker" });
+check("an empty capabilities list with a role is not the baseline request", withRole.opened === 1);
 
 const description = (options: GatewayOptions) => connectOf(options).description;
 check("the tool text carries the approved sentence right after the one-request sentence",

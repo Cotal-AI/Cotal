@@ -111,14 +111,23 @@ export function conversationSelection(input: {
   });
 }
 
+/** What a host passes to `app-identity provision --selection` for an explicit `capabilities: []` with
+ *  no channels and no role. It is not a selection: {@link checkConversationSelection} refuses it. The
+ *  CLI opens a baseline request with it on a signed-in mesh and refuses it on every other, so an empty
+ *  list never becomes a local default persona's full grant. */
+export const CONVERSATION_BASELINE: ConversationSelection = { v: 1, channels: [], role: null, capabilities: [], endpoints: [] };
+
+export const isConversationBaseline = (value: unknown): boolean => JSON.stringify(value) === JSON.stringify(CONVERSATION_BASELINE);
+
 /** The capabilities a plain connect may suggest to the approval page. A suggestion is advisory: it is
  *  never part of a {@link ConversationSelection}, never a grant, and never refused for lack of access. */
 export type ConversationSuggested = readonly ("run" | "spawn")[];
 
-/** The one list stock sends: the closed set, ascending, once each. */
+/** The one list stock sends: both items, ascending. */
 export const CONVERSATION_SUGGESTED: ConversationSuggested = ["run", "spawn"];
 
-/** Refuse a suggestion outside the closed set, out of ascending order or with a repeat. */
+/** Accept only a non-empty, strictly ascending list of `run` and `spawn`, so the wire grammar is one
+ *  rule: `["run"]`, `["spawn"]` or `["run","spawn"]`. An authority answers anything else with 400. */
 export function checkConversationSuggested(value: unknown): ConversationSuggested {
   if (!Array.isArray(value) || !value.length) fail("suggested must be a non-empty list");
   const items = value.map((item) => {
