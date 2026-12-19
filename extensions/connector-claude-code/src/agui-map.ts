@@ -499,6 +499,38 @@ function interruptedRun(
 }
 
 /**
+ * The discriminator is the presence of a `tool_result` block, not the array-ness: each one maps to
+ * a `TOOL_CALL_RESULT` carrying the call's full content, followed by a `cotal.toolResult` marker for
+ * the same call at the same timestamp (see the call site for why an array may hold other blocks).
+ */
+function toolResultEvents(content: ClaudeBlock[], uuid: string, ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): AguiEvent[] {
+  const events: AguiEvent[] = [];
+  content.forEach((b, i) => {
+    if (b.type !== "tool_result" || !b.tool_use_id) return;
+    events.push(
+      toolCallResult({
+        messageId: `${uuid}#${i}`,
+        toolCallId: b.tool_use_id,
+        content: resultContent(b.content),
+        timestamp: ts,
+        ...(b.is_error || arrivalMeta
+          ? { cotal: { ...(b.is_error ? { isError: true } : {}), ...arrivalMeta } }
+          : {}),
+      }),
+    );
+    events.push(
+      toolResultMarker({
+        toolCallId: b.tool_use_id,
+        isError: b.is_error === true,
+        timestamp: ts,
+        ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
+      }),
+    );
+  });
+  return events;
+}
+
+/**
  * The owner's words for the running turn (`steer`, SPEC 13.22), which the command mod appends as
  * this plugin's row `cotal.steer` (hooks/commands.js), as a user message; no event for any other
  * entry. MEASURED on 2.1.333: the row is saved as an `attachment` entry of type `plugin_note` with
@@ -558,31 +590,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       //
       // The discriminator is the presence of a `tool_result` block, not the array-ness.
       const toolResults = Array.isArray(content) ? content.filter((b) => b.type === "tool_result" && b.tool_use_id) : [];
-      if (toolResults.length > 0) {
-        (content as ClaudeBlock[]).forEach((b, i) => {
-          if (b.type !== "tool_result" || !b.tool_use_id) return;
-          events.push(
-            toolCallResult({
-              messageId: `${uuid}#${i}`,
-              toolCallId: b.tool_use_id,
-              content: resultContent(b.content),
-              timestamp: ts,
-              ...(b.is_error || arrivalMeta
-                ? { cotal: { ...(b.is_error ? { isError: true } : {}), ...arrivalMeta } }
-                : {}),
-            }),
-          );
-          events.push(
-            toolResultMarker({
-              toolCallId: b.tool_use_id,
-              isError: b.is_error === true,
-              timestamp: ts,
-              ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
-            }),
-          );
-        });
-        return mapWork(opts, state, events, ts, arrivalMeta);
-      }
+      if (toolResults.length > 0) return mapWork(opts, state, toolResultEvents(content as ClaudeBlock[], uuid, ts, arrivalMeta), ts, arrivalMeta);
 
       // The prompt body. A string entry is its own body; an array entry with no tool results is a
       // prompt with attachments, whose body is the text a person actually typed. Non-text blocks

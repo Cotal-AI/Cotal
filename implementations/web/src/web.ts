@@ -851,47 +851,9 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     }
     // Delete a channel and its content. A write path, so it's POST-gated. The client reaches it
     // only through the controller's `deleteChannel`; nothing in the phase 1 shell calls that yet, and the operator's confirm
-    // arrives with the phase 2 UI. Purges with the
-    // channel-purger cred minted at startup (auth mode), the connection creds (open / --creds) or a
-    // per-delete channel-purger view (user mode), never the account seed. A wildcard / missing
-    // channel is a 400.
-    if (path === "/api/channel/delete" && req.method === "POST") {
-      if (lifecycle) return json(res, { error: "this service was explicitly configured read-only; no channel-purger authority or alternate transport was acquired", code: "PERMISSION_DENIED" }, 403);
-      const body = await readDeleteBody(req).catch((e: unknown) => {
-        // A body this server DECLINED TO READ is not a body with no channel in it. Flattening the
-        // refusal into `{}` here would answer "channel required", which tells the caller to add a
-        // field it already sent and never mentions the size, so the loud refusal has to survive
-        // this catch. A malformed body still means "channel required", unchanged.
-        if (e instanceof PayloadTooLarge || e instanceof BodyDeadlineExceeded) throw e;
-        return {} as { channel?: string };
-      });
-      const channel = typeof body.channel === "string" ? body.channel : "";
-      if (!channel) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "channel required" }));
-        return;
-      }
-      // BEFORE the purge, not after: this is the destructive route, and an aliasing name here
-      // deletes a channel the caller did not name. Throws a BadRequest, which the request frame
-      // turns into the same 400 and the same operator line every other refusal gets.
-      canonicalChannel(channel);
-      try {
-        const target = { servers: server, space, tls: conn.tls, channel };
-        // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
-        // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
-        // The label discovery bearer is the sign-in as it stands at this click, so a re-grant is followed.
-        const result = user
-          ? await userViewAuth(conn, "channel-purger").then(async (p: UserViewAuth) =>
-              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await currentSignIn(conn) }),
-            )
-          : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
-        return json(res, { ok: true, ...result });
-      } catch (e) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: purgeFailureText(e) }));
-        return;
-      }
-    }
+    // arrives with the phase 2 UI.
+    if (path === "/api/channel/delete" && req.method === "POST")
+      return handleChannelDelete(req, res, lifecycle, conn, user, purgeCreds, staticLabelCreds);
     // Post as the operator: a message to one channel, or a DM to one roster member.
     if (path === "/api/send" && req.method === "POST") {
       const answer = await sendAsOperator(post, poster, (id) => ep.getRoster().find((p) => p.card.id === id), () => readBody(req));
@@ -1056,6 +1018,55 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     }
   }
   await new Promise<void>(() => {});
+}
+
+/** Purges with the channel-purger cred minted at startup (auth mode), the connection creds
+ *  (open / --creds) or a per-delete channel-purger view (user mode), never the account seed. A
+ *  wildcard / missing channel is a 400. */
+async function handleChannelDelete(
+  req: IncomingMessage,
+  res: ServerResponse,
+  lifecycle: WebServiceLifecycle | undefined,
+  conn: Omit<Connection, "auth">,
+  user: UserViewAuth | undefined,
+  purgeCreds: string | undefined,
+  staticLabelCreds: string | undefined,
+): Promise<void> {
+  if (lifecycle) return json(res, { error: "this service was explicitly configured read-only; no channel-purger authority or alternate transport was acquired", code: "PERMISSION_DENIED" }, 403);
+  const body = await readDeleteBody(req).catch((e: unknown) => {
+    // A body this server DECLINED TO READ is not a body with no channel in it. Flattening the
+    // refusal into `{}` here would answer "channel required", which tells the caller to add a
+    // field it already sent and never mentions the size, so the loud refusal has to survive
+    // this catch. A malformed body still means "channel required", unchanged.
+    if (e instanceof PayloadTooLarge || e instanceof BodyDeadlineExceeded) throw e;
+    return {} as { channel?: string };
+  });
+  const channel = typeof body.channel === "string" ? body.channel : "";
+  if (!channel) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "channel required" }));
+    return;
+  }
+  // BEFORE the purge, not after: this is the destructive route, and an aliasing name here
+  // deletes a channel the caller did not name. Throws a BadRequest, which the request frame
+  // turns into the same 400 and the same operator line every other refusal gets.
+  canonicalChannel(channel);
+  try {
+    const target = { servers: conn.server, space: conn.space, tls: conn.tls, channel };
+    // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
+    // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
+    // The label discovery bearer is the sign-in as it stands at this click, so a re-grant is followed.
+    const result = user
+      ? await userViewAuth(conn, "channel-purger").then(async (p: UserViewAuth) =>
+          clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await currentSignIn(conn) }),
+        )
+      : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
+    return json(res, { ok: true, ...result });
+  } catch (e) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: purgeFailureText(e) }));
+    return;
+  }
 }
 
 /** Launch the dashboard through this exact Cotal entrypoint, then report success only after the

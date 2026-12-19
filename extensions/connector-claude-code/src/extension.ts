@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
@@ -98,6 +98,35 @@ function modelFlags(opts: LaunchOpts, passthrough: readonly (readonly [string, s
     env.COTAL_VARIANT = opts.variant;
   }
   return { args, env };
+}
+
+// Default (no shared servers): pass the config inline, unchanged. With shared servers, write it
+// to a file instead and pass the path. Either way the secret stays a `${VAR}` reference (Claude
+// expands it from the child env at launch — see the mcpKeys forwarding above), never the resolved
+// value, so nothing secret reaches disk or argv. We prefer the file when sharing because env
+// expansion is only *documented* for --mcp-config files (inline expansion does work today, but
+// isn't contracted), and a file keeps a potentially multi-server config off the process argv.
+// Verified end-to-end on claude 2.1.183: ${VAR} expands in the --mcp-config file and the value
+// is handed to the shared server. This is host-version behavior — if a future claude stops
+// expanding here, a shared server would receive a literal `${VAR}`; re-check on host upgrades.
+function pushMcpConfigArgs(
+  args: string[],
+  artifacts: string[],
+  shared: Record<string, McpServerSpec>,
+  mcpServers: Record<string, McpServerSpec>,
+  exclusive: boolean,
+): void {
+  let mcpConfig: string;
+  if (Object.keys(shared).length === 0) {
+    mcpConfig = JSON.stringify({ mcpServers });
+  } else {
+    // A private 0700 temp dir (unique per spawn) holds the 0600 config. It must outlive this call
+    // (Claude reads it at startup and on /mcp reconnect), so it is a launch artifact the launcher
+    // removes after the child exits.
+    mcpConfig = writeLaunchArtifact(artifacts, "cotal-mcp-", "mcp.json", JSON.stringify({ mcpServers }, null, 2));
+  }
+  if (exclusive) args.push("--strict-mcp-config");
+  args.push("--mcp-config", mcpConfig);
 }
 
 /**
@@ -328,26 +357,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       args.push(...images.args);
       Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
       Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
-      // Default (no shared servers): pass the config inline, unchanged. With shared servers, write it
-      // to a file instead and pass the path. Either way the secret stays a `${VAR}` reference (Claude
-      // expands it from the child env at launch — see the mcpKeys forwarding above), never the resolved
-      // value, so nothing secret reaches disk or argv. We prefer the file when sharing because env
-      // expansion is only *documented* for --mcp-config files (inline expansion does work today, but
-      // isn't contracted), and a file keeps a potentially multi-server config off the process argv.
-      // Verified end-to-end on claude 2.1.183: ${VAR} expands in the --mcp-config file and the value
-      // is handed to the shared server. This is host-version behavior — if a future claude stops
-      // expanding here, a shared server would receive a literal `${VAR}`; re-check on host upgrades.
-      let mcpConfig: string;
-      if (Object.keys(shared).length === 0) {
-        mcpConfig = JSON.stringify({ mcpServers });
-      } else {
-        // A private 0700 temp dir (unique per spawn) holds the 0600 config. It must outlive this call
-        // (Claude reads it at startup and on /mcp reconnect), so it is a launch artifact the launcher
-        // removes after the child exits.
-        mcpConfig = writeLaunchArtifact(artifacts, "cotal-mcp-", "mcp.json", JSON.stringify({ mcpServers }, null, 2));
-      }
-      if (exclusive) args.push("--strict-mcp-config");
-      args.push("--mcp-config", mcpConfig);
+      pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;
       if (def?.persona) {

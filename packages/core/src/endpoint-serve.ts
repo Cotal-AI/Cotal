@@ -858,34 +858,20 @@ export interface EpPrincipalServeHandle {
   stop(): Promise<void>;
 }
 
-/**
- * Serve a principal's own command set on the principal route (SPEC 13.21), on one connection.
- * `Endpoint.servePrincipal` is the entry point an agent uses: it requires a lifecycle UID, re-binds
- * on every replaced connection and owns the presence field.
+/** The table {@link servePrincipalRoute} serves, built and checked against the cluster before the
+ *  route subscribes.
  *
- * The cluster is a core constant, not a registration: construction parses it and refuses a command
- * that declares no `authorities`, one that is not ephemeral, one with a governed trait (this route
- * has no governed gate), and a set of defs that is not exactly the cluster's commands with compiled
- * contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
- * the same answer for every caller, and admits every authority word.
- *
- * The subscription is this process's own head with no queue group. Each request runs the shared
- * pipeline: a head that is not this process is dropped with no reply, the subject's authority word
- * MUST be one the command declares (`permission-denied`), and the reply goes to the subject derived
- * from this process and the parsed caller, never to a transport reply field.
- *
- * Stopping aborts every handler's `signal` and waits for each handler in flight until its request's
- * `deadlineMs` has passed since the request arrived, and no longer: the caller has stopped waiting
- * by then. The route refuses a `deadlineMs` over 30 s, so stop waits at most 30 s. A reply that comes
- * later is dropped.
- */
-export function servePrincipalRoute(
-  nc: NatsConnection,
-  space: string,
+ *  The cluster is a core constant, not a registration: this parses it and refuses a command that
+ *  declares no `authorities`, one that is not ephemeral, one with a governed trait (the route has no
+ *  governed gate), and a set of defs that is not exactly the cluster's commands with compiled
+ *  contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
+ *  the same answer for every caller, and admits every authority word. Every disagreement between the
+ *  declaration and the defs is a construction bug and throws, so the live route below holds a table
+ *  it can trust. */
+function principalServeTable(
   self: EpPrincipal,
   serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
-): EpPrincipalServeHandle {
-  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+): { byCommand: Map<string, PrincipalDef>; legacyNative: PrincipalDef | undefined } {
   const cluster = parseClusterDocument(serve.cluster);
   const declared = new Map(cluster.commands.map((c) => [c.name, c]));
   for (const c of cluster.commands) {
@@ -942,8 +928,17 @@ export function servePrincipalRoute(
     authorities: new Set(EP_PRINCIPAL_AUTHORITIES),
     handler: () => answer,
   });
-  const byCommand = new Map(defs.map((d) => [d.command, d]));
-  const legacyNative = legacyNativeControls(defs, serve.endpoint, cluster);
+  return { byCommand: new Map(defs.map((d) => [d.command, d])), legacyNative: legacyNativeControls(defs, serve.endpoint, cluster) };
+}
+
+export function servePrincipalRoute(
+  nc: NatsConnection,
+  space: string,
+  self: EpPrincipal,
+  serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
+): EpPrincipalServeHandle {
+  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+  const { byCommand, legacyNative } = principalServeTable(self, serve);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {
