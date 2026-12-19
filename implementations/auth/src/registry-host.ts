@@ -117,26 +117,36 @@ export async function openAuthRegistry(opts: RegistryHostOptions): Promise<Regis
     await running?.close();
     running = undefined;
   };
+  const confirmOff = async () => {
+    const hadLane = running !== undefined;
+    await stop();
+    if (hadLane && await readDiscovery?.() !== "off")
+      throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry close");
+    available();
+    return { state: "off", closed: true } as const;
+  };
   const refreshDiscovery = () => {
     const refresh = tail.then(async () => {
       available();
       const state = readDiscovery ? await readDiscovery() : "on";
       available();
       if (state === "unknown") throw new EpEnvelopeError("unavailable", "the discovery setting is unavailable");
-      if (state === "off") {
-        const hadLane = running !== undefined;
-        await stop();
-        if (hadLane && await readDiscovery?.() !== "off")
-          throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry close");
-        available();
-        return { state, closed: true } as const;
-      }
+      if (state === "off") return confirmOff();
       if (!serving) {
         await stop();
         available();
         await startRegistryLane({ ...opts, ...(readDiscovery ? { readDiscoveryDecision: readDiscovery } : {}),
           onCustody: (handle) => { running = handle; },
+          onFailure: (reason) => { controller.abort(); opts.onFailure(reason); },
         });
+        if (readDiscovery) {
+          const current = await readDiscovery();
+          if (current === "off") return confirmOff();
+          if (current === "unknown") {
+            await stop();
+            throw new EpEnvelopeError("unavailable", "the discovery setting changed during registry start");
+          }
+        }
         serving = true;
       }
       available();

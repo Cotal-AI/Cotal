@@ -68,12 +68,27 @@ export async function checkDiscoveryHost({ account, server, implementation, call
   const overlap = observeListingDrain(implementation);
   try {
     fixture = await openReceiptFixture(server, account);
-    await checkRegistryDiscovery({ caller, connection, space, suite, fixture, overlap, openHost: (readDiscoveryDecision, onStart) => openAuthRegistry({
+    const openHost: OpenFixtureHost = (readDiscoveryDecision, start, onFailure = reason => { throw new Error(reason); }) => openAuthRegistry({
       server, space, dataAccount, store, signal: new AbortController().signal, log, readDiscoveryDecision,
-      onCustody: () => {}, onFailure: (reason) => { throw new Error(reason); },
-      implementation: { ...overlap.implementation, start: async (inputs) => { onStart(); return overlap.implementation.start(inputs); } },
-    }) });
+      onCustody: () => {}, onFailure, implementation: { ...implementation, start },
+    });
+    const askClosed = () => askClosedListing(caller, connection(), space);
+    await checkRegistryDiscovery({ caller, suite, fixture, overlap, askClosed, openHost });
+    await checkDiscoveryLifecycle({ caller, suite, askClosed, openHost, implementation });
   } finally { await fixture?.close(); await authority.close(); }
+}
+
+type OpenFixtureHost = (
+  read: NonNullable<Parameters<typeof openAuthRegistry>[0]["readDiscoveryDecision"]>,
+  start: RegistryService["start"], onFailure?: (reason: string) => void,
+) => ReturnType<typeof openAuthRegistry>;
+
+async function askClosedListing(caller: CotalEndpoint, nc: NatsConnection, space: string) {
+  const listing = await caller.listingCaller();
+  assert.ok(listing);
+  const subject = epRequestSubject(space, { route: { mode: "one" }, endpoint: "registry", command: "endpoints", caller: listing, nonce: randomUUID() });
+  await assert.rejects(() => nc.request(subject, new Uint8Array(), { timeout: 2000 }),
+    (error) => error instanceof NoRespondersError || (error instanceof RequestError && error.isNoResponders()));
 }
 
 function latch() {
@@ -135,10 +150,10 @@ async function checkReceiptPermissions(space: string, suite: ReturnType<typeof c
   suite.check("minted profiles grant neither receipt access nor unscoped tag-store reads", grants.length === 0, grants.join("; "));
 }
 
-async function checkRegistryDiscovery({ caller, connection, space, fixture, openHost, overlap, suite }: {
-  caller: CotalEndpoint; connection: () => NatsConnection; space: string;
+async function checkRegistryDiscovery({ caller, askClosed, fixture, openHost, overlap, suite }: {
+  caller: CotalEndpoint; askClosed: () => Promise<void>;
   fixture: Awaited<ReturnType<typeof openReceiptFixture>>;
-  openHost: (read: NonNullable<Parameters<typeof openAuthRegistry>[0]["readDiscoveryDecision"]>, onStart: () => void) => ReturnType<typeof openAuthRegistry>;
+  openHost: OpenFixtureHost;
   overlap: ReturnType<typeof observeListingDrain>;
   suite: ReturnType<typeof createSuite>;
 }): Promise<void> {
@@ -150,25 +165,19 @@ async function checkRegistryDiscovery({ caller, connection, space, fixture, open
   await checkReceiptReads(suite);
   suite.check("RB14: a readable empty broker stream defaults to On without appending a decision", (await read()).state === "on" && await fixture.count() === 0);
   await fixture.append(legacy(birth), 1);
-  const askClosed = async () => {
-    const listing = await caller.listingCaller();
-    assert.ok(listing);
-    const subject = epRequestSubject(space, { route: { mode: "one" }, endpoint: "registry", command: "endpoints", caller: listing, nonce: randomUUID() });
-    await assert.rejects(() => connection().request(subject, new Uint8Array(), { timeout: 2000 }),
-      (error) => error instanceof NoRespondersError || (error instanceof RequestError && error.isNoResponders()));
-  };
   let starts = 0;
+  const start: RegistryService["start"] = async inputs => { starts++; return overlap.implementation.start(inputs); };
   const unexpected = () => Promise.resolve(undefined) as unknown as Promise<"on">;
   let startupError: unknown;
   try {
-    const unexpectedHost = await openHost(unexpected, () => { starts++; });
+    const unexpectedHost = await openHost(unexpected, start);
     await unexpectedHost.close();
   } catch (error) { startupError = error; }
   suite.check("RB15: an unexpected discovery source value refuses startup without subscribing",
     startupError instanceof EpEnvelopeError && startupError.code === "unavailable" && starts === 0, { startupError, starts });
   starts = 0;
   const authBefore = await caller.describeService("auth", { refresh: true });
-  const host = await openHost(async () => (await read()).state, () => { starts++; });
+  const host = await openHost(async () => (await read()).state, start);
   try {
     suite.check("RB21: a confirmed Stop fences registry subscriptions at startup", starts === 0);
     await askClosed();
@@ -203,6 +212,52 @@ async function checkRegistryDiscovery({ caller, connection, space, fixture, open
     await askClosed();
     suite.check("RB21: the broker reports no responders for endpoints after the close", true);
     suite.check("RB14: registry reconciliation never appends receipt rows", await fixture.count() === 4);
+  } finally { await host.close(); }
+}
+
+async function checkDiscoveryLifecycle({ caller, suite, askClosed, openHost, implementation }: {
+  caller: CotalEndpoint; suite: ReturnType<typeof createSuite>; askClosed: () => Promise<void>;
+  openHost: OpenFixtureHost; implementation: RegistryService;
+}) {
+  let state: "on" | "off" | "unknown" = "on";
+  const read = async () => state;
+  const startThen = (next: "off" | "unknown"): RegistryService["start"] => async inputs => {
+    const handle = await implementation.start(inputs);
+    await handle.bound();
+    state = next;
+    return handle;
+  };
+  let host: Awaited<ReturnType<OpenFixtureHost>> | undefined;
+  try {
+    host = await openHost(read, startThen("off"));
+    suite.check("RB21: a Stop during cold startup leaves no listing subscription", await askClosed().then(() => true, () => false));
+  } finally { await host?.close(); }
+
+  state = "off";
+  host = await openHost(read, startThen("unknown"));
+  try {
+    state = "on";
+    const reopened = await host.refreshDiscovery().then(result => result.state, error => error instanceof EpEnvelopeError && error.code);
+    suite.check("RB15: an unreadable decision during reopen returns unavailable and leaves no listing subscription",
+      reopened === "unavailable" && await askClosed().then(() => true, () => false), reopened);
+  } finally { await host.close(); }
+
+  state = "on";
+  const failed = latch();
+  let reader: NatsConnection | undefined;
+  let starts = 0;
+  host = await openHost(read, async inputs => { reader = inputs.reader; starts++; return implementation.start(inputs); }, () => failed.resolve());
+  try {
+    const initial = await caller.listEndpoints({});
+    assert.ok(!initial.unbound && initial.page);
+    await reader!.close();
+    await failed.promise;
+    const refresh = () => host!.refreshDiscovery().then(result => result.state, error => error instanceof EpEnvelopeError && error.code);
+    suite.check("an inner reader failure makes the outer registry handle unavailable", await refresh() === "unavailable");
+    state = "off";
+    const closed = await refresh();
+    state = "on";
+    suite.check("a failed registry handle cannot reopen after an Off then On", await refresh() === "unavailable" && closed === "unavailable" && starts === 1);
   } finally { await host.close(); }
 }
 
