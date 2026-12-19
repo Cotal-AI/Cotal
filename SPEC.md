@@ -1709,11 +1709,18 @@ The auth service lists the same observations to a signed-in human at `POST /mana
 both faces: it verifies the same IdP proof, derives the owner the same way, and answers every manager
 gate of that owner using the same candidate checks as selection. A listed candidate is registration evidence, not proof that the instance answers, and a
 failed read is unavailable, never an empty list.
-The `session-caller` view carries a required `act.session` claim `{endpoint, sessionId, epoch, exp}`
-(exp in unix seconds) and is valid with no other view; `act.session` is valid only with it. It needs no
+The `session-caller` view carries a required `act.session` claim
+`{endpoint, sessionId, epoch, exp, instanceId?}` (exp in unix seconds) and is valid with no other
+view; `act.session` is valid only with it. `instanceId` is the serving instance whose scoped key
+holds the row, and it is optional: a bearer minted before the field existed carries none. It needs no
 ledger scope: the redeemed §13.6 session grant is the authority. The human exchange accepts it only
 together with a `sessionGrant` body (each without the other is a 400), and the trusted auth path MUST
-leader-read the `session.<sessionId>` row from the dedicated sessions store before it signs. It MUST
+leader-read the session row from the dedicated sessions store before it signs. Where a serving
+instance is known, from the presented grant at the exchange or the claim at the callout, it MUST read
+`session.<instanceId>.<sessionId>` first and read `session.<sessionId>` only where that key has never
+been written; a deletion marker at the scoped key is present, so the session is gone and the bare key
+is not read. Where no serving instance is known, `session.<sessionId>` is the only key read. A row
+read at a scoped key MUST name that key's serving instance. It MUST
 refuse unless `row.sessionId` is the `sessionId` of the key the row was read at, the row is `active`,
 `row.grantSig` equals the presented grant's signature, the row's
 holder principal and lifecycle are the bearer's owner, actor and `lifecycleUid`, the endpoint and
@@ -4130,7 +4137,8 @@ grant exists. Frames are opaque; flow control is bounded (window declared in the
 overflow is `resource-exhausted`, never unbounded buffering). Close is explicit, and
 revocation has a **durable** named authority that survives the
 serving endpoint: the trusted auth path (the exchange/callout of §9/§10) persists a **session
-ledger row** at redemption, key `session.<sessionId>` in the auth store (§13.12), value
+ledger row** at redemption, key `session.<instanceId>.<sessionId>` under the serving instance, or
+`session.<sessionId>` as rows were written before that key existed, in the auth store (§13.12), value
 `{sessionId, endpoint, serving instance + epoch, holder (principal + lifecycleUid), both
 minted credential ids, per-credential revocation marks, state, exp}` (the endpoint is in the
 row because an `instanceId` is unique only within its endpoint, so every serving-party
@@ -11780,6 +11788,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-19 | **A session row is read under the serving instance's own key (§13.6, §13.12), additive.** The session ledger row has a second key shape, `session.<instanceId>.<sessionId>`, under the instance that serves the session. A reader that knows the serving instance, from the presented grant at the exchange or from the claim at the callout, reads that key first and reads the bare `session.<sessionId>` only where the scoped key has never been written; a deletion marker there is present, so the session is gone. A row read at a scoped key must name that key's instance. The `session-caller` claim gains the optional `instanceId`. A reader of an older release reads the bare key alone, and this release writes only that key, so no session is read or refused differently yet. |
 | 2026-12-19 | **Endpoint visibility: the `see` action and the registry's `resolve` (§6, §9, §13.7, §13.9, §13.14, §13.20, §15, Appendix B), changes the unimplemented §15 action set and adds `ai.cotal.registry` revision 2.** §15.1 gains the `see` action on endpoints, and §15.7 defines the space's discovery setting (on unless an owner records Off), its decision receipts, `see` activation, narrowing, the access paths and presence. In an activated space a governed caller resolves an endpoint through the registry's `resolve`, which answers a caller that may see the endpoint with the full row and a caller that may only call some commands with the owner, every registered instance's status and the declarations of the callable commands. A caller that may do neither gets one fixed refusal, the same as for an unregistered name, under every fault that does not answer every name alike. `endpoints` lists by `see` with the new `source` value `recorded-ceiling-and-see`. |
 | 2026-12-19 | **A session redemption verifies the presented grant against the serving instance's published anchors (§13.6).** When the serving instance's status at its current process epoch declares `sessionAnchors`, the verifier checks the presented grant's signature, key role and scope, space and window against them, and requires the grant to name the row's session and the redeeming principal as holder. The stored row alone no longer decides who holds such a session. An instance that declares no anchors started before 0.211.2 and is decided on the row alone. A later minor release removes the row-only path. An instance throws instead of signing under a key whose anchor its status does not carry. |
 | 2026-12-19 | **A serving endpoint publishes its session signing anchors in its service status (§13.6), additive.** The `svc` status gains the optional `sessionAnchors`: 1 to 8 signing anchors that hold the `sessions` role. The field belongs to the instance. Its first anchor rides in the registration's first status at an epoch, and a renewed key signs only after its anchor is written. A supervisor write and an instance write that names none keep the stored anchors within their epoch, and they do not pass into a later epoch. A reader that predates the field ignores it. |

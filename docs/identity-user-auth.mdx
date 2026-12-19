@@ -427,7 +427,12 @@ exchange face only `channel-writer`, `channel-purger`, `manager-caller`, `sessio
 
 The `session-caller` view is how `cotal attach` opens a seat's session on a user-auth mesh. It needs
 no ledger scope, because the session grant is the authority. The exchange takes the grant with the
-login proof and leader-reads the redeemed `session.<id>` row. It issues the bearer only when the row
+login proof and leader-reads the redeemed session row. It reads it at
+`session.<instance>.<id>`, under the serving manager the grant names, and falls back to the older
+`session.<id>` only when nothing has ever been written at the scoped key. A deleted scoped row ends
+the session rather than sending the read to the older key, and a row under a scoped key must name
+that manager. This release writes the older key alone, so the scoped read changes no session yet.
+It issues the bearer only when the row
 names that same session, is active and unexpired, its signature equals the presented grant's, its holder is this owner and
 actor at this lifecycle, its endpoint and serving epoch match, and the serving manager's gate is open
 at that epoch. When that manager's service status declares its session signing anchors, the exchange
