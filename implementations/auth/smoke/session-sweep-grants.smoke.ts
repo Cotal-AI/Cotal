@@ -39,7 +39,9 @@ const derived = environmentManagerAdmissionWriterGrants(SPACE, CONN).publish;
 const replica = calloutReplicaGrants(SPACE, CONN).publish;
 const census = spaceQuiescenceReaderGrants(SPACE, `_INBOX_${CONN}`).pub.allow;
 
-// The sweep runs on the auth MINT WRITER: the walk's two reads, and one write family.
+// The sweep's WALK and its `session.>` writes run on the auth MINT WRITER: the walk's two reads,
+// and one write family. Its serving-half revoke does not, and the cells at the end of this file
+// say where it runs instead and why it cannot run here.
 check("the mint writer reads the sessions stream and its position",
   reaches(writer, `$JS.API.STREAM.INFO.${sessions}`) && reaches(writer, `$JS.API.STREAM.MSG.GET.${sessions}`));
 check("the mint writer writes a session row at either key shape",

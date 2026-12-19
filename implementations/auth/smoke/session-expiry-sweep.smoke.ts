@@ -29,6 +29,7 @@ import {
   type SessionCredentialRef, type SessionLedgerRow, type SessionTerminalState,
 } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { authorityWriterGrants, openAuthorityClient } from "../src/authority-client.js";
 import { activateLifecycle, openLifecycleRegistry } from "../src/lifecycle-registry.js";
 import { finalizeAgentMint, stageAgentMint } from "../src/credential-ledger.js";
 import { kvSessionLedger, openSessionAuthStore, sessionCredentialRevoker } from "../src/session-ledger.js";
@@ -207,6 +208,41 @@ try {
     await until(() => servingRowState(expiredDigest), v => v === "revoked") === "revoked" &&
     (await callerRowState(expiredDigest)) === "active");
 
+  // 1b. §6 cell 2g's in-run CONTROL. The cell above ran through the shipped service's own sweep
+  // against a broker enforcing grants, so it is already a measurement of where that revoke runs.
+  // What it cannot show on its own is WHY it worked: a revoke that silently wrote nothing and a
+  // revoke the broker accepted both leave a row that reads revoked afterwards if something else
+  // revoked it. So the same operation is attempted on the MINT WRITER's own profile, which is
+  // where the revoke used to run, on a row of the same shape at a key of its own.
+  const mintWriter = await openAuthorityClient({
+    server: fx.servers, space, dataAccount: { pub: swept.auth.account.pub, signingSeed: swept.auth.account.signingSeed! },
+    label: `sweep-mint-writer-control:${space}`, grants: (id: string) => authorityWriterGrants(space, id), log: () => {},
+  });
+  try {
+    const controlIid = mintLifecycleUid(), controlCred = credentialIdOf(`control-${mintLifecycleUid()}`);
+    await stageServing(controlIid, controlCred);
+    const controlRef = { id: controlCred, key: epcredRowKey(MANAGER_ENDPOINT, controlIid, controlCred) };
+    const onMintWriter = sessionCredentialRevoker(await openSessionAuthStore(mintWriter.nc, space), registry);
+    const refused = await onMintWriter(controlRef).then(() => "accepted", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    // The CALLER family on the same profile and the same connection: it succeeds, so a refusal is
+    // the grant refusing this key and not a dead connection or a broken revoker.
+    const callerStaged = await stageAgentMint(registry, { lifecycleUid: uid, credentialId: `control-${controlIid}.c`, holderPrincipal: "local.worker", sourceChain: ["root"], exp: Date.now() + 600_000 });
+    await finalizeAgentMint(registry, callerStaged);
+    const callerRef = { id: `control-${controlIid}.c`, key: credRowKey(uid, `control-${controlIid}.c`) };
+    const callerOutcome = await onMintWriter(callerRef).then(() => "accepted", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    // An ABSENT key on the same profile: its precondition is raised before any publish, so a
+    // refusal is told apart from an absence rather than both reading as "did not work".
+    const absentRef = { id: controlCred, key: epcredRowKey(MANAGER_ENDPOINT, mintLifecycleUid(), controlCred) };
+    const absentOutcome = await onMintWriter(absentRef).then(() => "accepted", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    check("the mint writer's own profile CANNOT revoke a serving half, while it can revoke a caller half on the same connection, and an absent key refuses for a different reason",
+      refused !== "accepted" && /permission/i.test(refused) && callerOutcome === "accepted" &&
+      absentOutcome !== "accepted" && !/permission/i.test(absentOutcome) &&
+      (await rowState(controlRef.key)) === "active",
+      { refused, callerOutcome, absentOutcome });
+  } finally {
+    await mintWriter.close();
+  }
+
   // 2. The sweep is not a reaper: a session still inside its life is untouched.
   await wait(SWEEP_MS * 4);
   const untouched = await live.ledger.read(live.sessionId);
@@ -364,7 +400,7 @@ try {
   await service?.close();
   for (const nc of connections) await nc.close().catch(() => {});
   await fx.close();
-  if (passed() + failed() !== 18) check(`cell count: ran ${passed() + failed()}, expected 18`, false);
+  if (passed() + failed() !== 19) check(`cell count: ran ${passed() + failed()}, expected 19`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);
