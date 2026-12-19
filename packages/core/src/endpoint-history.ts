@@ -1332,9 +1332,23 @@ export class EndpointHistory {
     try {
       // Plugin credentials cannot read stream-wide retention metadata. A gap before the first
       // retained post may reflect eviction, so report it as possibly incomplete.
+      //
+      // THE POSITION THIS TEST READS MUST BE ONE THE CALLER IS GIVEN. It used to read `raw[0]`,
+      // which still holds this reader's OWN posts and everything else the loop above discarded,
+      // because own echoes are dropped three statements up and the test ran on the unfiltered list.
+      // So a discarded message sitting at `sinceSeq + 1` satisfied the test on behalf of a window
+      // the caller never saw, and a peer's message evicted above it went unreported: a silent loss,
+      // which is the one direction this read must never have. Reproduced in
+      // `packages/core/smoke/plugin-channel-recall.smoke.ts` (section B), where the reader's own
+      // post takes `sinceSeq + 1` and an evicted peer post above it returns `dropped: false`.
+      //
+      // `seqs` is empty with a non-empty `raw` when everything above the watermark was discarded.
+      // Nothing there can establish the window, so that case reports possibly-incomplete rather
+      // than borrowing a position the caller cannot see. An empty `raw` keeps its old meaning:
+      // nothing retained above the watermark, nothing claimed about it beyond today's answer.
       dropped = route.kind === "chat"
         ? await this.chatMayHaveLost(subject, sinceSeq)
-        : (raw[0]?.seq ?? 0) > sinceSeq + 1;
+        : seqs.length > 0 ? seqs[0]! > sinceSeq + 1 : raw.length > 0;
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
       this.deps.emit("error", e as Error);
