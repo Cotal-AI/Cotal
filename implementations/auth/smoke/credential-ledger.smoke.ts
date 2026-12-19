@@ -13,7 +13,10 @@
  *    intent, freeze, point-in-time family enumeration, revoke-all, real KICK with re-scan
  *    verification, epoch head CAS LAST, reopen at G+1 — plus resume idempotence, the
  *    fail-closed eviction path (gate STAYS frozen, epoch does NOT advance), stranger-opId
- *    refusal, and enumeration corruption probes (garbled row / DEL marker fail LOUD).
+ *    refusal, and enumeration corruption probes (garbled row / DEL marker fail LOUD);
+ *  - a revoke whose PUBLISH the connection's grant forbids answers `permission-denied` /
+ *    `not-executed` rather than an ambiguous retry, driven by a broker user granted everything
+ *    except the `epcred` family, with the granted connection's own revoke as the control.
  *
  * The victims are static conf users named in principal NAME-form (`local-victim` →
  * `local.victim` via CONNZ `authorized_user`, the same attribution lane as callout users —
@@ -30,7 +33,7 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  isReachable, EpEnvelopeError, createEndpointStreams, mintLifecycleUid, epAuthBucket,
+  isReachable, EpEnvelopeError, createEndpointStreams, mintLifecycleUid, epAuthBucket, epcredRowKey,
   evictDeniedPrincipal, MEMBERSHIP_INBOX_PREFIX,
 } from "@cotal-ai/core";
 import { openLifecycleRegistry, openSessionAuthStore } from "../src/index.js";
@@ -75,6 +78,8 @@ const dec = new TextDecoder();
 
 const PORT = await pickFreePort();
 const sd = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+// Plus one user granted everything except writing the `epcred` family, so a refused publish can be
+// driven against a real broker rather than simulated.
 // A conf broker with a REAL system account (CONNZ + KICK live) and an APP account holding the
 // trusted-auth user plus two victim users whose usernames are principal NAME-forms — CONNZ
 // surfaces a static user's name as `authorized_user`, which `principalFromConnz` resolves to
@@ -94,6 +99,9 @@ accounts {
       { user: "local-victim2", password: "pw", permissions: { publish: { allow: ["victim.>"] }, subscribe: { allow: ["victim.>", "_INBOX.>"] } } }
       { user: "local-victim3", password: "pw", permissions: { publish: { allow: ["victim.>"] }, subscribe: { allow: ["victim.>", "_INBOX.>"] } } }
       { user: "local-wedge", password: "pw", permissions: { publish: { allow: ["victim.>"] }, subscribe: { allow: ["victim.>", "_INBOX.>"] } } }
+      // Everything the ledger needs EXCEPT writing an epcred row. This is the shape a real
+      // mint-writer connection has: it reads the row fine and the broker refuses the write.
+      { user: "no-epcred", password: "pw", permissions: { publish: { allow: [">"], deny: ["$KV.${epAuthBucket(SPACE)}.epcred.>"] }, subscribe: { allow: [">"] } } }
     ]
   }
 }
@@ -120,6 +128,43 @@ try {
   await checkAgentLinkAuthority(nc, reg, c, rejects);
   await checkAgentLinkAdmission(nc, c, notReached);
   await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
+
+  // A PUBLISH THE GRANT DOES NOT CARRY IS NOT AN AMBIGUOUS WRITE. Measured on a real broker before
+  // this was fixed: the session expiry sweep's serving-half revoke was refused with `Permissions
+  // Violation for Publish` and answered `unavailable` reading "is ambiguous; the barrier retries",
+  // so a caller that believes its own error text retries a permanent wall forever. The row is
+  // written by the granted connection and the revoke is driven by one whose grant denies exactly
+  // that subject, which is the shape a real mint-writer connection has.
+  {
+    const deniedIid = mintLifecycleUid();
+    const deniedKey = epcredRowKey("manager", deniedIid, "epc00001");
+    await authKv.put(deniedKey, enc.encode(JSON.stringify({
+      credentialId: "epc00001", holderPrincipal: "local.victim", endpoint: "manager",
+      lifecycleUid: deniedIid, sourceChain: ["root"], state: "active", exp: NOW + 60_000,
+    })));
+    const deniedConn = await connect({ servers: `nats://127.0.0.1:${PORT}`, user: "no-epcred", pass: "pw", maxReconnectAttempts: 0 });
+    try {
+      const deniedKv = await new Kvm(deniedConn).open(epAuthBucket(SPACE));
+      // The read is granted, so a failure here would be the fixture rather than the subject under test.
+      c("the denied connection can still READ the row it may not write (the fixture is pointed at the write)",
+        (await deniedKv.get(deniedKey))?.operation === "PUT");
+      let thrown: unknown;
+      try { await markLedgerRowRevoked(deniedKv, deniedKey); } catch (e) { thrown = e; }
+      const env = thrown instanceof EpEnvelopeError ? thrown : undefined;
+      c("a revoke the grant forbids is permission-denied and not-executed, never an ambiguous retry",
+        env?.code === "permission-denied" && env.outcome === "not-executed" && !/is ambiguous/.test(env.message),
+        { code: env?.code, outcome: env?.outcome, message: (thrown as Error)?.message });
+      // The row must be untouched: a refused publish is a write that did not happen, and the
+      // envelope above says so, so the store has to agree with it.
+      const after = JSON.parse(dec.decode((await authKv.get(deniedKey))!.value)) as { state: string };
+      c("the row the denied revoke named is still active, which is what not-executed claims", after.state === "active", after);
+      // The control: the SAME call on the granted connection revokes. Without it, an envelope
+      // built by a broken fixture would read exactly like a correctly refused write.
+      c("the same revoke on the granted connection succeeds", (await markLedgerRowRevoked(authKv, deniedKey)) === "revoked");
+    } finally {
+      await deniedConn.close();
+    }
+  }
 
   console.log("A. activation + the mint protocol (observe → rows → pinned touch → release)");
   const act1 = await activateLifecycle(reg, { owner: "local", actor: "victim", managerInstance: MGR });

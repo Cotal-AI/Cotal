@@ -60,7 +60,7 @@ import type { KV } from "@nats-io/kv";
 import {
   EpEnvelopeError,
   assertLifecycleToken,
-  isCasLoss as isRawCasLoss,
+  isCasLoss as isRawCasLoss, writeRefusal,
   assertKeySegment,
   assertCredentialIdTail,
   assertHolderPrincipal,
@@ -344,7 +344,7 @@ export async function finalizeAgentMint(reg: LifecycleRegistry, staged: StagedAg
       await authKv.update(key, entry.value, revision);
     } catch (e) {
       if (isRawCasLoss(e)) return lose(key, "the pinned touch lost the CAS");
-      throw new EpEnvelopeError("unavailable", `the gate touch for ${key} is ambiguous; the mint fails closed (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+      throw writeRefusal(e, key, `the gate touch for ${key} is ambiguous; the mint fails closed (SPEC 13.1)`);
     }
   }
 }
