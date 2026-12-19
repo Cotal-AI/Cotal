@@ -14,7 +14,9 @@
  *     the plugin dir, the wake channel, the settings and the permission mode;
  *  2. a `reopenSession` launch whose transcript is absent refuses by name; a `continueSession` launch
  *     (crash recovery) resumes the transcript when there is one, and refuses by name when there is none
- *     or when it belongs to another folder;
+ *     or when it belongs to another folder; a validate-only launch makes the same refusals, so a
+ *     batch is refused before any of its seats starts; and a session that is a fork this connector
+ *     retained for the seat continues only while the copy on disk is the retained one;
  *  3. over the real control socket, `quiesce` on an idle seat answers the session id and its transcript
  *     file, both as the session-state file records them, and refuses while a turn runs;
  *  4. a message relayed while the seat is quiesced is held, and after `unquiesce` it reaches the next turn;
@@ -24,8 +26,8 @@
  */
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -105,6 +107,40 @@ async function child(): Promise<void> {
     writeFileSync(join(dirname(transcript), `${foreign}.jsonl`), `${JSON.stringify({ type: "user", sessionId: foreign, cwd: "/elsewhere", message: { role: "user", content: "x" } })}\n`, { mode: 0o600 });
     const strange = outcome({ continueSession: foreign });
     check("2b-3 a transcript of another folder refuses, naming the session", strange.spec === undefined && strange.error?.includes(foreign) === true, strange);
+
+    console.log("[2d] a validate-only launch makes the same refusals, and a retained fork is held to its copy");
+    const preflight = outcome({ continueSession: unborn, validateOnly: true });
+    check("2d-1 a validate-only launch refuses a session with no transcript, as the real launch does", preflight.spec === undefined && preflight.error?.includes(unborn) === true, preflight);
+    const sound = outcome({ continueSession: SESSION, validateOnly: true });
+    check("2d-2 a validate-only launch passes a session the real launch continues", sound.spec !== undefined, sound);
+    // A retained fork's record as the connector writes it beside the transcript: bound to the seat,
+    // the profile and the file object. The seat binding and the file pin are the stored format.
+    const { claudeLocalStore } = await import("../src/saved-session-record.js");
+    const profileId = claudeLocalStore(cwd, process.env)!.identity;
+    const seat = createHash("sha256").update(JSON.stringify([space, "sleeper", "a".repeat(32), cwd])).digest("hex");
+    const filePin = (path: string): string => { const info = lstatSync(path, { bigint: true }); return [info.dev, info.ino, info.birthtimeNs].join(":"); };
+    const records = [`cfr1_${"a".repeat(24)}`, `cfr1_${"b".repeat(24)}`].map((ref) => join(dirname(transcript), `.cotal-${ref}.json`));
+    writeFileSync(records[0], JSON.stringify({ seat, store: profileId, id: SESSION, pin: filePin(transcript) }), { mode: 0o600 });
+    // Another seat's record for the same session id, with a pin no file has.
+    writeFileSync(records[1], JSON.stringify({ seat: "0".repeat(64), store: profileId, id: SESSION, pin: "0:0:0" }), { mode: 0o600 });
+    const retained = outcome({ continueSession: SESSION, validateOnly: true });
+    check("2d-3 a retained fork whose copy is the retained one passes, and another seat's record does not count", retained.spec !== undefined, retained);
+    const changed = (o: { spec?: LaunchSpec; error?: string }): boolean => o.spec === undefined && /retained Claude fork.*missing or changed/.test(o.error ?? "");
+    // The same bytes in a new file: what a restore or a copy tool leaves behind.
+    const original = `${transcript}.retained`;
+    renameSync(transcript, original);
+    writeFileSync(transcript, readFileSync(original), { mode: 0o600 });
+    const replaced = outcome({ continueSession: SESSION, validateOnly: true });
+    check("2d-4 a retained fork replaced by an identical copy refuses in a validate-only launch", changed(replaced), replaced);
+    const replacedLaunch = outcome({ continueSession: SESSION });
+    check("2d-5 and refuses in the launch itself", changed(replacedLaunch), replacedLaunch);
+    unlinkSync(transcript);
+    const missing = outcome({ reopenSession: SESSION, validateOnly: true });
+    check("2d-6 a retained fork that is missing refuses for that reason before anything starts", changed(missing), missing);
+    renameSync(original, transcript);
+    const back = outcome({ continueSession: SESSION });
+    check("2d-7 with the retained copy back, the seat continues it by path", flagValue(back.spec?.args ?? [], "--resume") === transcript, back);
+    for (const path of records) unlinkSync(path);
 
     console.log("[2c] a first launch pins its session id, and names it before Claude starts");
     const managedRoot = join(root, "workspace");

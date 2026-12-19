@@ -10,13 +10,16 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
+import { assertRetainedForkKept } from "./retained-picker-fork.js";
 import { claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, ownsClaudeProject } from "./saved-session-record.js";
 
 /** Bound on the transcript read that proves it belongs to this session and folder. */
 const MAX_REOPEN_BYTES = 64 * 1024 * 1024;
 
 /** The argv that reopens `opts.reopenSession` or continues `opts.continueSession`, or nothing when
- *  the launch does neither. */
+ *  the launch does neither. It writes nothing, so a validate-only launch runs it too: a batch is
+ *  then refused before any of its seats starts. A session that is a retained fork of this seat is
+ *  first held to its retained copy. */
 export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
   const continuing = opts.continueSession !== undefined;
   const id = opts.reopenSession ?? opts.continueSession;
@@ -32,6 +35,7 @@ export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
   if (!cwd) return refuse("the launch names no working folder");
   const store = claudeLocalStore(cwd, env);
   if (!store?.initialized) return refuse(`Claude Code keeps no project folder for ${cwd} that this connector can pin`);
+  assertRetainedForkKept(opts, env, id);
   return ["--resume", transcriptFor(store.project, cwd, id, refuse)];
 }
 

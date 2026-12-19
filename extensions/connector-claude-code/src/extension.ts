@@ -306,6 +306,9 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const fieldArgs = launchFieldArgs(opts, passthrough);
     const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
     const retainedPath = reopenClaudePickerFork(opts, env);
+    // Checked here, before the validate-only return, so a session that cannot be continued refuses
+    // its whole batch before the Manager starts any seat of it.
+    const reopen = reopenArgs(opts, env);
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, so the
@@ -358,7 +361,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       Object.assign(env, chosen.env);
 
       if (opts.resume && approvedSnapshot === undefined && retainedPath === undefined) args.push("--resume", opts.resume, "--fork-session");
-      args.push(...reopenArgs(opts, env));
+      args.push(...reopen);
       if (opts.carried) Object.assign(env, placeCarried(opts.carried.home, opts.carried.transcript, opts.resume, opts.carried.cwd, mcpServers[MCP_SERVER_NAME]!));
 
       // Opaque connector options → native `claude` flags, RAW passthrough: `key=value` renders

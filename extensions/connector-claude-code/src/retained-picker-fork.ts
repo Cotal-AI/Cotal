@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
 import { claudeLocalStore, isClaudeSessionId, MAX_CLAUDE_FORK_BYTES, ownsClaudeProject } from "./saved-session-record.js";
 
 const RETAINED_REF = /^cfr1_[A-Za-z0-9_-]{24}$/;
+const MARKER_FILE = /^\.cotal-cfr1_[A-Za-z0-9_-]{24}\.json$/;
+const RETAINED_CHANGED = "The retained Claude fork is missing or changed; its original session will not be forked again.";
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const MAX_RECORD_BYTES = 4096;
 const copyPin = (stat: BigIntStats): string => [stat.dev, stat.ino, stat.birthtimeNs].join(":");
@@ -131,6 +133,45 @@ export function reopenClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv)
       return join(project, name);
     });
   } catch {
-    throw new Error("The retained Claude fork is missing or changed; its original session will not be forked again.");
+    throw new Error(RETAINED_CHANGED);
+  }
+}
+
+/** A seat that continues or reopens its session names the session id, not the reference its fork was
+ * retained under. When that session is a fork this connector retained for this seat, the copy on
+ * disk must still be the retained one, as it must when the launch carries the reference. The record
+ * is found by seat and session id among the project's retained records. A seat with no such record
+ * is left to the continue check. */
+export function assertRetainedForkKept(opts: LaunchOpts, env: NodeJS.ProcessEnv, sessionId: string): void {
+  let seat: string;
+  try {
+    seat = seatPin(opts);
+  } catch {
+    return; // no lifecycle or folder: no record can be this seat's
+  }
+  let inProject = false, retained = false;
+  try {
+    withProject(opts, env, (_project, pinned, store, assertCurrent) => {
+      inProject = true;
+      for (const name of readdirSync(pinned)) {
+        if (!MARKER_FILE.test(name)) continue;
+        let row: { seat?: unknown; store?: unknown; id?: unknown; pin?: unknown };
+        try {
+          row = JSON.parse(readSmallFile(join(pinned, name), MAX_RECORD_BYTES, true).toString("utf8"));
+        } catch {
+          continue; // not a record this connector can read, so not one it could have reopened by reference either
+        }
+        if (row?.seat !== seat || row.id !== sessionId) continue;
+        retained = true;
+        const info = lstatSync(join(pinned, `${sessionId}.jsonl`), { bigint: true });
+        if (row.store !== store || !privateFile(info) || copyPin(info) !== row.pin) throw new Error("fork destination changed");
+      }
+      assertCurrent();
+    });
+  } catch (error) {
+    // A project folder that cannot be pinned is refused by the continue check, by name.
+    if (!inProject) return;
+    if (retained) throw new Error(RETAINED_CHANGED);
+    throw new Error(`Claude could not read the retained fork records of this folder: ${(error as Error).message}`);
   }
 }
