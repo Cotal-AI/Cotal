@@ -135,3 +135,17 @@ test('the package gate refuses a package key that is not one public key holding 
   }
 });
 
+// The overlay script reads the key file itself, so it also refuses more than one armored block, whatever runs it.
+test('the overlay script refuses a key file with more than one armored block', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cotal-prepare-'));
+  const block = body => `-----BEGIN PGP PUBLIC KEY BLOCK-----\n${body}\n-----END PGP PUBLIC KEY BLOCK-----`;
+  const prepare = text => {
+    writeFileSync(join(dir, 'key.asc'), text);
+    return spawnSync(process.execPath, [new URL('../desktop/scripts/prepare-linux-repository.mjs', import.meta.url).pathname, 'https://example.invalid/cotal', join(dir, 'key.asc')], { encoding: 'utf8' }).status;
+  };
+  try {
+    assert.equal(prepare(block('ONE')), 0, 'control: one block');
+    assert.notEqual(prepare(`${block('ONE')}\n${block('TWO')}`), 0, 'two blocks');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
