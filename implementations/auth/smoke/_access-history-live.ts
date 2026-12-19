@@ -8,7 +8,7 @@
  */
 import {
   chatHistDurable, chatStream, chatSubject, createSpaceAuth, DEV_OWNER, eventPayloadStream, historyReaderConsumer, mintCreds, mintLifecycleUid,
-  newIdentity, setupSpaceStreams,
+  newIdentity, setupSpaceStreams, spacePrefix,
 } from "@cotal-ai/core";
 import { createInbox, type NatsConnection } from "@nats-io/transport-node";
 
@@ -23,6 +23,8 @@ export type HistoryEnv = {
   readonly open: (creds: string, id: string) => Promise<LiveConn>;
   readonly cell: (name: string, body: (ck: Ck) => Promise<void> | void) => Promise<void>;
 };
+
+type Arrival = { readonly subject: string; readonly reply: string | undefined; readonly data: Uint8Array };
 
 type Reader = { readonly label: string; readonly live: LiveConn; readonly id: string; readonly consumer: string };
 
@@ -39,10 +41,10 @@ async function api(nc: NatsConnection, subject: string, body: unknown): Promise<
 
 /** One pull request. The broker delivers a stored message under its stream subject, not the reply subject,
  *  so the answer is read from a subscription on the connection's own inbox prefix, as the JetStream client does. */
-async function ask(live: LiveConn, subject: string, body: Uint8Array, waitMs: number): Promise<Uint8Array | undefined> {
+async function arrival(live: LiveConn, subject: string, body: Uint8Array, waitMs: number): Promise<Arrival | undefined> {
   const inbox = createInbox(live.inboxPrefix);
   const sub = live.nc.subscribe(inbox, { max: 1 });
-  const first = (async () => { for await (const message of sub) return message.data; return undefined; })();
+  const first = (async (): Promise<Arrival | undefined> => { for await (const message of sub) return { subject: message.subject, reply: message.reply, data: message.data }; return undefined; })();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), waitMs); });
   live.nc.publish(subject, body, { reply: inbox });
@@ -53,6 +55,16 @@ async function ask(live: LiveConn, subject: string, body: Uint8Array, waitMs: nu
     sub.unsubscribe();
   }
 }
+
+async function ask(live: LiveConn, subject: string, body: Uint8Array, waitMs: number): Promise<Uint8Array | undefined> {
+  return (await arrival(live, subject, body, waitMs))?.data;
+}
+
+/** A stored message served by a consumer carries a stream subject and a $JS.ACK reply; an API or status reply carries neither. */
+const isDelivery = (arrived: Arrival, space: string): boolean =>
+  arrived.subject.startsWith(`${spacePrefix(space)}.chat.`) || (arrived.reply ?? "").startsWith(`$JS.ACK.${chatStream(space)}.`);
+
+const shown = (arrived: Arrival): string => `${arrived.subject} ${JSON.stringify(dec(arrived.data))}`;
 
 async function pull(live: LiveConn, subject: string, body: Uint8Array): Promise<Uint8Array> {
   const answer = await ask(live, subject, body, 3000);
@@ -159,8 +171,12 @@ export async function historyLiveCells(env: HistoryEnv): Promise<void> {
     const other = chatSubject(space, "*", "*", "work.other");
     const holder: Reader = { ...f.admin, consumer: historyReaderConsumer(f.admin.id, 1) };
     ck.eq("control: the admin's reader holds the other channel", field(await createOn(holder, space, other), "error"), undefined);
-    const fetched = await ask(observer.live, `$JS.API.CONSUMER.MSG.NEXT.${stream}.${holder.consumer}`, enc(JSON.stringify({ batch: 1, expires: 1_000_000_000 })), 2500);
-    ck.eq("a fetch from another reader's consumer is refused", fetched === undefined ? undefined : dec(fetched), undefined);
+    const fetched = await arrival(observer.live, `$JS.API.CONSUMER.MSG.NEXT.${stream}.${holder.consumer}`, enc(JSON.stringify({ batch: 1, expires: 1_000_000_000 })), 2500);
+    const served = fetched !== undefined && isDelivery(fetched, space) ? fetched : undefined;
+    const apiReply = fetched !== undefined && served === undefined ? fetched : undefined;
+    if (fetched !== undefined) console.log(`    H3 the fetch drew ${served === undefined ? "an API reply" : "a served message"} on ${shown(fetched)}`);
+    ck.eq(`a fetch from another reader's consumer is refused${served === undefined ? "" : `: served ${shown(served)}`}`, served === undefined ? undefined : dec(served.data), undefined);
+    ck.ok(`a fetch from another reader's consumer draws no JetStream API or status reply${apiReply === undefined ? "" : `: arrived ${shown(apiReply)}`}`, apiReply === undefined);
     ck.ok("and the refusal is the broker's permission violation", observer.live.violations.some(v => v.operation === "publish" && v.subject === `$JS.API.CONSUMER.MSG.NEXT.${stream}.${holder.consumer}`));
 
     const own: Reader = { ...observer, consumer: historyReaderConsumer(id.id, 1) };
