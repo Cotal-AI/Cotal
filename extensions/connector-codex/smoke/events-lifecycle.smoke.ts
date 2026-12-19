@@ -861,7 +861,7 @@ try {
 check(
   "teardown:the seats teardown is responsible for were RUNNING before it, so the cell below is not vacuous",
   seatPids.length >= 4 && aliveBeforeTeardown.length === seatPids.length - stoppedOnPurpose.size,
-  { started: seatPids.length, stoppedOnPurpose: stoppedOnPurpose.size, alive: aliveBeforeTeardown.length },
+  { started: seatPids, stoppedOnPurpose: [...stoppedOnPurpose], alive: aliveBeforeTeardown },
 );
 check("teardown:and not one of their process groups survived it", groupsGoneDuringTeardown, { still: seatPids.filter(alive), ...margin("teardown:process groups gone") });
 check("teardown:the owned broker exited before the store was touched", brokersExitedBeforeRemoval, {
