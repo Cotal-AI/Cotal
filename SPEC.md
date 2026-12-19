@@ -945,6 +945,36 @@ channel, under the read access above. It has two refusals that carry no part of 
   confirm, before the read or after it, that it still serves the shard on the same connection and, when
   it validates the route, under the same admitted route.
 
+**Continuity on a plugin channel.** Every plugin channel in a space shares `EXT_<space>`, so a stream
+sequence number moves for reasons that have nothing to do with the channel being read. A client cannot
+tell a position missing from its own window apart from another channel's message, because its credentials
+read neither the stream's retained floor nor another channel's subject. A `readHistory` reply for a plugin
+channel therefore carries one continuity field, `continuity`, with the value `intact` or `unknown`.
+
+`intact` means: over the interval from the caller's position to the snapshot the reply was computed from,
+every stream sequence is still retained. Nothing was evicted there, so nothing of this channel's was lost.
+`unknown` means the daemon did not establish that. It is not a claim that something was lost.
+
+The daemon computes it from one snapshot of `EXT_<space>`, taken once and used for both the rows and the
+field, and reports `unknown` rather than recomputing against a moved stream. The interval is
+`[since + 1, last]`, where `last` is the snapshot's last sequence. The value is `intact` when the interval
+is at or above the snapshot's first retained sequence **and** every sequence in it is retained; it is
+`unknown` otherwise, including when part of the interval lies below the retained floor, when the walk
+exceeds the read budget, and when the snapshot cannot be taken.
+
+Both terms are required. A sequence evicted by a per-subject limit leaves a gap inside the retained span,
+and messages evicted from the front of the stream leave no gap at all: they move the retained floor
+instead. A rule that counts gaps alone answers `intact` over an evicted prefix.
+
+An absent sequence is never attributed to a channel. An evicted message takes its subject with it, so no
+reader, the daemon included, can say afterwards which channel it belonged to. This is why the field has
+two values and not three: the daemon can prove that nothing was lost, and it cannot prove that something
+was. A caller that needs to act on `unknown` treats it as "this window is not established", not as a loss.
+
+`continuity` carries no sequence number, no count and no subject, so it discloses nothing about a channel
+the caller cannot read beyond the single bit that some message somewhere in the interval is gone. A read
+the daemon refuses stays a refusal and carries no continuity field; the refusals above are unchanged.
+
 **A route the daemon has not established.** While the daemon has not established the space's route, a
 `durableJoin` for a channel named `ext` or beginning `ext.` is refused with
 `durableJoin: channel "<channel>" is not available yet. Retry the join.`, and a `listMemberships` reply
