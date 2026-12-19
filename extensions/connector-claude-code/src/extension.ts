@@ -8,7 +8,7 @@ import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js
 import { HOST_EXE_ENV, resolveHostExe } from "./once-exit.js";
 import { HOOK_CONTEXT_CHARS } from "./hooks.js";
 import { launchFieldArgs } from "./launch-fields.js";
-import { CLAUDE_EFFORT_LEVELS, listClaudeModels } from "./models.js";
+import { CLAUDE_EFFORT_LEVELS, listClaudeModels, resolveClaudeModel } from "./models.js";
 import { imageFolder } from "./turn-images.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
@@ -138,6 +138,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     signIn: { status: ["claude", "auth", "status"], login: ["claude", "auth", "login"] },
   },
   listModels: listClaudeModels,
+  resolveModel: resolveClaudeModel,
   supportsModelVariant: true, // variant = claude's `--effort` level
   supportsModes: true, // fast and ultracode, rendered as claude's `--settings`
   supportsResume: true, // renders `--resume <id> --fork-session` (fork-from, never hijack) — see buildLaunch

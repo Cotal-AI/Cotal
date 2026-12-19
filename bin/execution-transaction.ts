@@ -79,10 +79,11 @@ export function publishExecutionTransaction(installed: string, path: string, res
   if (meta.name !== "cotal-ai" || typeof meta.version !== "string") throw new Error("invalid execution publication manifest");
   const finalBinding: ExecutionBinding = { name: "cotal-ai", version: meta.version, bootstrapSha256: executionSha256(bootstrap) };
   const replaced = replacedGeneration(installed, record.previous.descriptor);
-  const descriptor: ExecutionDescriptor | null = restore ? record.previous.descriptor : {
+  let descriptor: ExecutionDescriptor | null = restore ? record.previous.descriptor : {
     v: 1, binding: finalBinding, ...(record.launchEntry ? { launch: executionLaunchBinding(installed, record.launchEntry) } : {}), generation: { id: record.target.id, version: record.target.version, inventorySha256: record.target.inventorySha256, platform: process.platform, arch: process.arch, abi: process.versions.modules },
     ...(replaced ? { previous: { id: replaced.id, version: replaced.version, inventorySha256: replaced.inventorySha256 } } : {}),
   };
+  if (restore && descriptor) descriptor = refreshRestoredDescriptor(installed, descriptor, manifest, finalBinding);
   if (descriptor) {
     const transitional: ExecutionDescriptor = { ...descriptor, binding: current, bindings: [
       { ...current, bootstrapSha256: finalBinding.bootstrapSha256 }, finalBinding,
@@ -93,6 +94,25 @@ export function publishExecutionTransaction(installed: string, path: string, res
   if (descriptor) writeExecutionDescriptor(installed, descriptor);
   else rmSync(executionDescriptorPath(installed), { force: true });
   selectExecutionProgram(installed);
+}
+
+/** A package manager replacement between the journal and its restore changes the manifest the
+ *  restored descriptor names. Keep selecting the restored generation under the new package. */
+function refreshRestoredDescriptor(installed: string, descriptor: ExecutionDescriptor, manifest: string, restored: ExecutionBinding): ExecutionDescriptor {
+  const root = realpathSync.native(installed), manifestPath = join(root, "package.json");
+  const currentManifest = readFileSync(manifestPath, "utf8");
+  const launch = descriptor.launch, info = lstatSync(manifestPath, { bigint: true });
+  const replaced = currentManifest !== manifest || (launch !== undefined && (
+    String(info.dev) !== launch.dev || String(info.ino) !== launch.ino));
+  if (!replaced) return descriptor;
+  const meta = JSON.parse(currentManifest) as { name?: unknown; version?: unknown };
+  if (meta.name !== "cotal-ai" || typeof meta.version !== "string" || !meta.version) throw new Error("invalid installed execution manifest");
+  const { bindings: _, ...rest } = descriptor;
+  return {
+    ...rest,
+    binding: { name: "cotal-ai", version: meta.version, bootstrapSha256: restored.bootstrapSha256 },
+    ...(launch ? { launch: executionLaunchBinding(installed, launch.entry) } : {}),
+  };
 }
 
 export function completeExecutionTransaction(installed: string, path: string): void {

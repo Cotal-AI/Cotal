@@ -1,5 +1,11 @@
 # @cotal-ai/connector-core
 
+## 0.212.0
+
+### Patch Changes
+
+- beeea77: Agents can resolve an endpoint through the registry when the broker refuses its class describe. The client uses its listing generation, pins an authorized instance and verifies the command schemas. A registry visibility refusal or an absent registry is reported directly.
+
 ## 0.211.3
 
 No changes in this release.

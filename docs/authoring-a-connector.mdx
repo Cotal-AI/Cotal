@@ -96,6 +96,11 @@ Declare only the features your connector implements:
   A mode is a `toggle` with a boolean `default`, or a `choice` with `options` and the default option's id.
   When the model offers a mode that the account cannot use, list it with `unavailable` set to the application's own reason, so a launcher can show it disabled.
   The manager refuses a variant or mode a launch names that the model's row does not list, and a launch that turns an unavailable mode on, with its reason. Setting such a mode off, `false` or the choice's default, launches.
+  It also refuses a model the catalog lists neither as a row's `id` nor among its `aliases`, so list in `aliases` the other values the application takes for that row.
+  Set `incomplete` with a reason when the application also runs models the list does not show, such as whatever a custom endpoint serves; a launch that names only such a model is then left to the application.
+- Implement `resolveModel` if the application takes model values that no list can hold, such as aliases or other spellings.
+  Ask the application which model it runs for the value, and answer with that model's id, or with the value as given when it does not know it.
+  The manager asks only for a value the catalog does not list as named, passes the same options as `listModels`, and checks the launch against the row of the answer.
   It keeps the last catalog it read, from a `models` read or an earlier launch, and checks each launch against it, so only a launch that finds none kept waits on `listModels`.
   A catalog with two default models, a default that is not among its own values, or an empty `unavailable` reason is reported as unreadable.
 - Use `setup` and `pluginRoot` for connector-owned installation support when needed.
