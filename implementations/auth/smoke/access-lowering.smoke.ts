@@ -17,6 +17,11 @@
  *  L6  a channel-side tag condition and `same` give one literal row per matching name
  *  L6b a channel's existence changes no row
  *  L7  with no policy, every credential path mints the object it minted before, key by key against the recorded digests
+ *  K1  an allowed concrete-filter history read and its fetch succeed on the broker (_access-history-live.ts)
+ *  H2  no stream-wide DIRECT.GET or STREAM.MSG.GET on CHAT or the event payload stream: the broker refuses each
+ *  G2  an observer and an admin minted with no governed input are the stock credential
+ *  H1, F3-F6, D1, H4, G1, P4  the history, delivery-bind and governed rows (_access-history-cells.ts)
+ *  H3  a governed observer's stream reads, refused by the broker (_access-history-live.ts)
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
@@ -28,12 +33,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import {
-  channelCeiling, channelRoute, chatSubject, chatStream, createSpaceAuth, credsClaims, DEV_OWNER, eventPayloadStream, eventPayloadSubject,
+  channelCeiling, channelRoute, chatSubject, chatStream, chatWildcard, createSpaceAuth, credsClaims, DEV_OWNER, eventPayloadStream, eventPayloadSubject,
   grantOverreach, historyReaderConsumer, HISTORY_READERS, isReachable, mintCreds, mintLifecycleUid, mintPublicUserJwt, newIdentity,
   permissionsFor, serverConfig, spacePrefix, subjectMatches, type EpCaller, type MintOpts, type MintPrincipal,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { PROFILE_MINTS } from "../../../packages/core/smoke/_profile-permissions.js";
+import { PROFILE_MINTS, SWEEP_SPACE } from "../../../packages/core/smoke/_profile-permissions.js";
+import { historyRowCells } from "./_access-history-cells.js";
+import { historyLiveCells } from "./_access-history-live.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
   NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
@@ -183,12 +190,13 @@ const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ign
 const releaseBroker = teardownOnSignal(srv, dir);
 const conns: NatsConnection[] = [];
 
-type Live = { readonly nc: NatsConnection; readonly violations: { operation: string; subject: string }[] };
+type Live = { readonly nc: NatsConnection; readonly inboxPrefix: string; readonly violations: { operation: string; subject: string }[] };
 
 async function open(creds: string, id: string): Promise<Live> {
-  const nc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(creds)), inboxPrefix: `_INBOX_${id}`, maxReconnectAttempts: 0 });
+  const inboxPrefix = `_INBOX_${id}`;
+  const nc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(creds)), inboxPrefix, maxReconnectAttempts: 0 });
   conns.push(nc);
-  const live: Live = { nc, violations: [] };
+  const live: Live = { nc, inboxPrefix, violations: [] };
   void (async () => {
     for await (const status of nc.status())
       if (status.type === "error" && status.error instanceof PermissionViolationError) live.violations.push({ operation: status.error.operation, subject: status.error.subject });
@@ -256,6 +264,8 @@ try {
     console.log(`    L2 delivered ${delivered.length} message(s): ${delivered.join(", ")}`);
     ck.eq("only the allowed message is delivered; the denied one is filtered", delivered, [openSubject]);
   });
+
+  await historyLiveCells({ auth, space: brokerSpace, servers: SERVERS, open, cell });
 } finally {
   for (const nc of conns) await nc.close().catch(() => {});
   await killAndAwaitExit(srv);
@@ -722,5 +732,28 @@ await cell("L7 no policy, byte-identical credentials", async ck => {
   probe.set("profile observer", "1".repeat(64));
   ck.eq("keyedDiff names a missing, an extra and a different key", keyedDiff(recorded, probe), { missing: ["profile agent"], extra: ["profile extra"], different: ["profile observer"] });
 });
+
+// ---- G2 ----------------------------------------------------------------------------------------
+
+await cell("G2 an observer and an admin with no governed input are the stock credential", ck => {
+  const chat = chatWildcard(SWEEP_SPACE);
+  const chatStreamName = chatStream(SWEEP_SPACE);
+  const recorded = new Map(L7_RECORDED.map(({ key, digest }): [string, string] => [key, digest]));
+  for (const profile of ["observer", "admin"] as const) {
+    const make = PROFILE_MINTS[profile];
+    const minted = make().map(mint => ({ name: mint.name, permissions: mint.permissions }));
+    ck.eq(`${profile}: one mint`, minted.length, 1);
+    ck.eq(`${profile}: the digest is the recorded stock digest`, sha(minted), recorded.get(`profile ${profile}`));
+    ck.eq(`${profile}: a second mint is the same object`, sha(make().map(mint => ({ name: mint.name, permissions: mint.permissions }))), sha(minted));
+    const rows = rowsOf(minted[0]?.permissions ?? {});
+    ck.ok(`${profile}: the wide chat subscribe is present`, rows.sub.allow.includes(chat));
+    ck.eq(`${profile}: the bare and wide CHAT consumer creates are present`, [`$JS.API.CONSUMER.CREATE.${chatStreamName}`, `$JS.API.CONSUMER.CREATE.${chatStreamName}.>`].filter(row => rows.pub.allow.includes(row)).length, 2);
+    ck.ok(`${profile}: the wide CHAT info and fetch rows are present`, rows.pub.allow.includes(`$JS.API.CONSUMER.INFO.${chatStreamName}.>`) && rows.pub.allow.includes(`$JS.API.CONSUMER.MSG.NEXT.${chatStreamName}.>`));
+    ck.eq(`${profile}: no deny rows`, [rows.pub.deny, rows.sub.deny], [[], []]);
+  }
+  console.log("    G2 checked 2 profiles against the recorded digests and the stock wide rows");
+});
+
+await historyRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
 
 finish();

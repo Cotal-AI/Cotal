@@ -438,6 +438,9 @@ export async function startAuthService(inputs: HostedContextInputs & {
   connectLimits?: Partial<ConnectLimits>;
   /** Private broker fault rehearsal. The daemon CLI does not set it. */
   probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
+  /** Trusted-host only. Forwarded unchanged to {@link openAuthAuthorityPlane}, which bounds it to
+   *  100..3600000 ms. Absent: the 30 s default. No CLI flag and no request field sets it. */
+  sessionSweepMs?: number;
 }): Promise<AuthServiceHandle> {
   if (!inputs.context?.accountPublicKey || !inputs.context.lifecycleUid || !inputs.space || !inputs.servers || !inputs.stateDir)
     throw new Error("auth-service: hosted context needs an account, lifecycle, space, server and stateDir");
@@ -485,6 +488,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.calloutLimits !== undefined ? { calloutLimits: inputs.calloutLimits } : {}),
     ...(inputs.connectLimits !== undefined ? { connectLimits: inputs.connectLimits } : {}),
     ...(inputs.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: inputs.probeDisplayLabelWriter } : {}),
+    ...(inputs.sessionSweepMs !== undefined ? { sessionSweepMs: inputs.sessionSweepMs } : {}),
   });
   return { ...started.handle, readiness: (): HostedServiceState => ({ ...started.status(), context: inputs.context }) };
 }
@@ -600,6 +604,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     ...(o.issuerSessionTtlSeconds !== undefined ? { issuerSessionTtlSeconds: o.issuerSessionTtlSeconds } : {}),
     ...(o.serviceEndpoints !== undefined ? { serviceEndpoints: o.serviceEndpoints } : {}),
     sessionCalloutTimeoutMs: o.calloutLimits?.authTimeoutMs ?? 2000,
+    ...(o.sessionSweepMs !== undefined ? { sessionSweepMs: o.sessionSweepMs } : {}),
     ...(o.registry !== undefined ? { registry: o.registry, registryStore: secrets } : {}),
     ...(o.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.registryCredentialTtlSeconds } : {}),
     ...(o.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: o.probeDisplayLabelWriter } : {}),

@@ -1,7 +1,7 @@
 import { patternCovers } from "@cotal-ai/core";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
-  forbids, forbidsOver, isLive, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
+  forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
   type Eligible, type Records,
 } from "./access-match.js";
 
@@ -70,7 +70,8 @@ type Supplied = (who: AccessPrincipal, holds: Holds) => boolean;
  * until a pass adds nobody. Nothing starts in the set, so rules that rest only on each other supply
  * nothing.
  */
-function fixpoint(candidates: readonly AccessPrincipal[], supplied: Supplied): ReadonlySet<string> {
+function fixpoint(candidates: readonly AccessPrincipal[], supplied: Supplied, observe?: () => void): ReadonlySet<string> {
+  observe?.();
   const held = new Set<string>();
   const holds: Holds = who => held.has(principalKey(who));
   for (let grew = true; grew;) {
@@ -87,10 +88,21 @@ function fixpoint(candidates: readonly AccessPrincipal[], supplied: Supplied): R
   return held;
 }
 
-/** The principals that hold `action` on `object`. */
+/** The holders found for each action and object of one set of records, which never changes after it is read. */
+const found = new WeakMap<Records, Map<string, ReadonlySet<string>>>();
+
+/** The principals that hold `action` on `object`. A decision, the sources of a row and the payload authority of a name share one fixpoint. */
 export function holders(records: Records, action: AccessAction, object: AccessObject): ReadonlySet<string> {
+  const memo = found.get(records) ?? new Map<string, ReadonlySet<string>>();
+  found.set(records, memo);
+  const key = `${action} ${objectKey(object)}`;
+  const known = memo.get(key);
+  if (known !== undefined) return known;
   const candidates = everyone(records).filter(who => !forbids(records, who, action, object));
-  return fixpoint(candidates, (who, holds) => baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object));
+  const held = fixpoint(candidates, (who, holds) => baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object),
+    () => records.observe?.("holders", action, object));
+  memo.set(key, held);
+  return held;
 }
 
 function ownsPayload(records: Records, who: AccessPrincipal, owner: string): boolean {
@@ -114,7 +126,8 @@ export function payloadHolders(records: Records, object: AccessObject, owner: st
   const chat = holders(records, "read", object);
   const chatHolds: Holds = who => chat.has(principalKey(who));
   const candidates = everyone(records).filter(who => !forbids(records, who, "read", object));
-  return fixpoint(candidates, (who, holds) => ownsPayload(records, who, owner) || exactSource(records, holds, chatHolds, who, object));
+  return fixpoint(candidates, (who, holds) => ownsPayload(records, who, owner) || exactSource(records, holds, chatHolds, who, object),
+    () => records.observe?.("payloadHolders", "read", object));
 }
 
 /** The pattern a selector names, or none. */

@@ -465,6 +465,9 @@ export interface MintOpts {
   /** The actors of the principal's own owner whose event channels its read forbids leave open. A
    *  read deny that overlaps a wide payload or event row replaces that row with one per actor. */
   eventActors?: string[];
+  /** The channel read rules of an observer or admin credential (SPEC 15.4). Each list means what the
+   *  agent option of the same name means. */
+  governedRead?: { allowSubscribe: string[]; literalSubscribe: string[]; denySubscribe: string[]; eventActors: string[] };
   /** The agent's role — scopes its TASK-queue consumer to svc_<role>. */
   role?: string;
   /** Capabilities declared in the agent file (e.g. `"spawn"`). Each gates a set of manager ep
