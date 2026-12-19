@@ -411,15 +411,20 @@ async function main() {
       const refusalOf = (r: { status: number; body: any }) => JSON.stringify({ status: r.status, body: r.body });
 
       // Cell 5's refusal set, taken BEFORE the successful close so each one is answered while the
-      // session it names is live. An unknown session, a live session this bearer is no party to,
-      // and the right session at the wrong instance must be indistinguishable.
+      // session it names is live.
+      //
+      // `claimMismatch` is the sharpest of the four and is worth naming for what it is: BOTH
+      // sessions are held by the same principal, so the row-holder comparison passes for it. Only
+      // the rule that the bearer's own session claim must name the body's coordinates refuses it.
+      // A second human's bearer would be refused by the row comparison as well; this one has no
+      // such second line, so it measures that rule alone.
       const unknown = await holderPost({ sessionId: core.mintSessionId(), instanceId: closeAt.instanceId, closer: { kind: "holder" } });
-      const notParty = await holderPost({ ...liveAt, closer: { kind: "holder" } });
+      const claimMismatch = await holderPost({ ...liveAt, closer: { kind: "holder" } });
       const wrongInstance = await holderPost({ sessionId: closeAt.sessionId, instanceId: mintLifecycleUid(), closer: { kind: "holder" } });
       const operatorOnPublic = await holderPost({ ...closeAt, closer: { kind: "operator" } });
-      check("§6.5/6.6 an unknown session, a non-party live session, a wrong instance and the operator kind on the public face give BYTE-IDENTICAL refusals",
-        refusalOf(unknown) === refusalOf(notParty) && refusalOf(notParty) === refusalOf(wrongInstance) && refusalOf(wrongInstance) === refusalOf(operatorOnPublic),
-        { unknown: refusalOf(unknown), notParty: refusalOf(notParty), wrongInstance: refusalOf(wrongInstance), operatorOnPublic: refusalOf(operatorOnPublic) });
+      check("§6.5/6.6 an unknown session, a session this bearer's claim does not name, a wrong instance and the operator kind on the public face give BYTE-IDENTICAL refusals",
+        refusalOf(unknown) === refusalOf(claimMismatch) && refusalOf(claimMismatch) === refusalOf(wrongInstance) && refusalOf(wrongInstance) === refusalOf(operatorOnPublic),
+        { unknown: refusalOf(unknown), claimMismatch: refusalOf(claimMismatch), wrongInstance: refusalOf(wrongInstance), operatorOnPublic: refusalOf(operatorOnPublic) });
       // The CONTROL for that set: the same shape with the right coordinates and the right bearer
       // succeeds, so the refusals above are the route refusing and not the route being broken.
       const bodyNamesHolder = await holderPost({ ...closeAt, closer: { kind: "holder", id: `${owner}.cli`, lifecycleUid: scAct.lifecycleUid } });
