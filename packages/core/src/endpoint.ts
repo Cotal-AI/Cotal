@@ -91,8 +91,10 @@ import { newDeliveryState, type DeliveryState } from "./endpoint-delivery-state.
 import type { AnycastStatus } from "./anycast-requests.js";
 import {
   MEMBERSHIP_FEED_KEY,
+  isConcreteChannel,
   spaceWildcard,
 } from "./subjects.js";
+import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPermissionDenied } from "./permission-denied.js";
@@ -144,6 +146,14 @@ export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
 export type { MulticastOptions } from "./endpoint-messaging.js";
+
+/** A retained position on one concrete plugin channel. It carries no authority. */
+export interface PluginChannelPosition {
+  readonly space: string;
+  readonly channel: string;
+  readonly epoch: number;
+  readonly seq: number;
+}
 
 export class CotalEndpoint extends EventEmitter {
   readonly card: AgentCard;
@@ -1934,8 +1944,33 @@ export class CotalEndpoint extends EventEmitter {
     return this.connection.channelRoutingMode();
   }
 
+  /** A saved plugin position must agree with both this bind and the current registry,
+   *  even if a switch finished before this connection was cut. */
+  private async inPluginEpoch<T>(channel: string, epoch: number | undefined, read: (epoch: number) => Promise<T>): Promise<T> {
+    const nc = this.conn.nc;
+    if (!nc || epoch === undefined || this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch ||
+        !isConcreteChannel(channel) || !isRoutedPluginChannel(true, channel))
+      throw new Error("plugin channel position is no longer current");
+    const verify = async () => {
+      const projection = await readPluginChannelRouteProjection(nc, this.identity.space);
+      if (!projection.enabled || projection.epoch !== epoch || this.conn.nc !== nc ||
+          this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch)
+        throw new Error("plugin channel position is no longer current");
+    };
+    await verify();
+    const result = await read(epoch);
+    await verify();
+    return result;
+  }
+
+  /** Save a position for recall on this isolated plugin channel only. */
+  async channelFrontier(channel: string, options: { bindEpoch: true }): Promise<PluginChannelPosition>;
   /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
-  async channelFrontier(channel: string): Promise<number> {
+  async channelFrontier(channel: string): Promise<number>;
+  async channelFrontier(channel: string, options?: { bindEpoch: true }): Promise<number | PluginChannelPosition> {
+    if (options?.bindEpoch) return this.inPluginEpoch(channel, this.conn.pluginChannelEpoch, async epoch => ({
+      space: this.identity.space, channel, epoch, seq: await this.history.channelFrontier(channel),
+    }));
     if (!isRoutedPluginChannel(true, channel)) return this.chatFrontier();
     const mode = this.channelRoutingMode();
     if (mode === undefined) throw new Error("channel routing is not ready");
@@ -1995,9 +2030,13 @@ export class CotalEndpoint extends EventEmitter {
    */
   async recallChannel(
     channel: string,
-    sinceSeq: number,
+    sinceSeq: number | PluginChannelPosition,
   ): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }> {
-    return this.history.recallChannel(channel, sinceSeq);
+    if (typeof sinceSeq === "number") return this.history.recallChannel(channel, sinceSeq);
+    const { space, channel: savedChannel, epoch, seq } = sinceSeq;
+    if (space !== this.identity.space || savedChannel !== channel || !Number.isSafeInteger(seq) || seq < 0 || seq >= Number.MAX_SAFE_INTEGER)
+      throw new Error("invalid plugin channel position");
+    return this.inPluginEpoch(channel, epoch, () => this.history.recallChannel(channel, seq));
   }
 
   /** #1356: the presence bucket has been refusing writes since this time, or `undefined` when the

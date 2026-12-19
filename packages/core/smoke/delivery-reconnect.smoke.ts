@@ -213,6 +213,7 @@ async function checkEnabledPluginRecovery() {
     check("the replacement receives new posts through its live tail after replay", await waitFor(() =>
       replayed.some(({ id, historical, durable }) => id === liveAgain.id && !historical && !durable)));
 
+    const saved = await replacement.channelFrontier(channel, { bindEpoch: true });
     const oldFrontier = await replacement.channelFrontier(channel);
     await fixture.recreatePluginHistoryAtNextEpoch();
     hold = new Promise<void>((resolve) => { releaseBind = resolve; });
@@ -247,6 +248,47 @@ async function checkEnabledPluginRecovery() {
       replayed.filter(({ id }) => id === onNewRail.id).length === 1 &&
       replayed.filter(({ id, historical, durable }) => id === missedInNewEpoch.id && !historical && !durable).length === 1,
       replayed);
+
+    const second = await replacement.channelFrontier(channel);
+    for (let i = second; i < oldFrontier; i++) await writer.multicastWithAck("fill", { channel });
+    const later = await writer.multicastWithAck("new history", { channel });
+    check("replacement stream has passed the old cutoff", later.seq > oldFrontier);
+    const stale = (position: typeof saved) => replacement.recallChannel(channel, position).then(
+      () => false, (err) => err.message === "plugin channel position is no longer current");
+    check("a reset refuses the saved cutoff instead of returning unrelated posts", await stale(saved));
+    const beforeOff = await replacement.channelFrontier(channel, { bindEpoch: true });
+    const { registry } = fixture;
+    const next = await writer.multicastWithAck("same epoch", { channel, replyTo: later.msg.id });
+    await replacement.reconnect();
+    const rows = await replacement.recallChannel(channel, JSON.parse(JSON.stringify(beforeOff)));
+    check("a saved position survives a same-epoch reconnect and returns the matching reply and broker sequence",
+      beforeOff.space === space && beforeOff.channel === channel && beforeOff.epoch === 2 && beforeOff.seq === later.seq &&
+      !rows.dropped && !rows.unanswered && rows.messages.length === 1 && rows.messages[0]?.id === next.msg.id &&
+      rows.messages[0]?.replyTo === later.msg.id && rows.seqs[0] === next.seq);
+    for (const invalid of [{ space: "elsewhere" }, { channel: fixture.hiddenChannel }, { seq: -1 }, { seq: 1.5 }])
+      check("a foreign or malformed position is refused", await replacement.recallChannel(channel, { ...beforeOff, ...invalid })
+        .then(() => false, err => err.message === "invalid plugin channel position"));
+    const history = (replacement as unknown as { history: EndpointHistory }).history;
+    const recall = history.recallChannel.bind(history);
+    let readReply = false;
+    history.recallChannel = async (...args) => {
+      const page = await recall(...args);
+      readReply = page.messages.some(m => m.id === next.msg.id);
+      await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 3 }));
+      return page;
+    };
+    try {
+      check("a switch after the broker read withholds even a matching reply", await stale(beforeOff) && readReply);
+    } finally { history.recallChannel = recall; }
+    check("a stale live bind cannot issue a new position while the projection is off",
+      await replacement.channelFrontier(channel, { bindEpoch: true }).then(() => false, err => err.message === "plugin channel position is no longer current"));
+    await fixture.writeAuthority({ version: 1, enabled: false, epoch: 3 });
+    await fixture.writeAuthority({ version: 1, enabled: true, epoch: 4 });
+    await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 4 }));
+    await replacement.reconnect();
+    const afterOn = await writer.multicastWithAck("retained after switch", { channel });
+    check("the retained stream advanced after Off/On", afterOn.seq > later.seq);
+    check("Off/On refuses a saved cutoff on the same retained stream", await stale(beforeOff));
   } finally {
     await fixture.close();
   }
