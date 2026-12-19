@@ -1933,7 +1933,7 @@ pair("R6-15", "the same retired record carrying its chain lets the child be deri
 cell("E33 the queries are read once: a getter that answers differently the second time changes nothing", e33Cell);
 pair("E33", "the same getter whose first read is no array is refused on that read", e33Pair);
 
-const CELLS = 118;
+const CELLS = 123;
 const PER_LINE = 4;
 const MAX_LINE = 300;
 
