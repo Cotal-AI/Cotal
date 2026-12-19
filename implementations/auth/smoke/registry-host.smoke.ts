@@ -22,6 +22,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { registryService } from "../../registry/src/host.js";
 import { startDeliveryService } from "../../delivery/src/index.js";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, openAuthAuthorityPlane, startAuthService, type AuthServiceHandle } from "../src/index.js";
+import { checkDiscoveryHost } from "./_registry-discovery-host.js";
 import { claimRegistryIdentity } from "../src/registry-state.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "./_hosted-auth-fixture.js";
 
@@ -35,6 +36,7 @@ const origin = `http://127.0.0.1:${(idp.address() as AddressInfo).port}`;
 const services = new Map<string, AuthServiceHandle>();
 const deliveries: HostedServiceHandle[] = [];
 const clients: CotalEndpoint[] = [];
+const callerConnections = new Map<string, NatsConnection>();
 const fixtureConnections: NatsConnection[] = [];
 const captures = new Map<string, RegistryServiceInputs[]>();
 let plane: Awaited<ReturnType<typeof openAuthAuthorityPlane>> | undefined;
@@ -107,6 +109,7 @@ try {
     suite.check("the native fixture delivery service serves its account", await until(async () => (await delivery.readiness()).state === "ready"));
     const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer: await bearer(a), sentinelCreds: a.sentinelCreds,
       lifecycleUid: row.lifecycleUid!, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false,
+      onConnection: (nc) => callerConnections.set(a.space, nc),
       card: { owner, actor: "lister", name: "lister", kind: "agent" } });
     ep.on("error", () => {}); ep.on("warning", () => {});
     clients.push(ep);
@@ -188,6 +191,10 @@ try {
   await plane.close(); plane = undefined;
   suite.check("fenced registry connections close before plane close completes", fencedRegistry.connection.isClosed() && fencedRegistry.reader.isClosed());
   suite.check("fencing one tenant leaves the other registry available", (await list(clients[0]!)).rows.length === 1);
+
+  await services.get(a.space)!.close(); services.delete(a.space);
+  await checkDiscoveryHost({ account: a, server: fx.servers, implementation, caller: clients[0]!,
+    connection: () => callerConnections.get(a.space)!, suite });
 } catch (error) {
   suite.check("registry host lifecycle completes", false, error instanceof Error ? error.message : String(error));
 } finally {
