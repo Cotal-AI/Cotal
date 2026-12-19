@@ -7,17 +7,18 @@ import {
   contractStoreContext, publishContractArtifact, contractArtifactCanonicalBytes,
   provisionEndpointGateOpen, endpointRegistrationBarrier, serveIssuanceGateKv,
   readEndpointGateGeneration, registerServingInstance, mintLifecycleUid, rejectionText,
-  commitSiblingIssuance, credentialIdOf, newArtifactSigner, RotatingSigner,
-  generationAnchor, sessionsBucket, SESSION_GRANT_MAX_TTL_MS, epgateKey,
-  markLedgerRowRevoked, epcredRowKey,
+  commitSiblingIssuance, credentialIdOf, sessionsBucket, SESSION_GRANT_MAX_TTL_MS, epgateKey,
+  markLedgerRowRevoked, epcredRowKey, RECORD_KINDS, recordStatusKey, decodeRecordJson,
+  parseServiceStatus, writeServiceStatus, SERVICE_SESSION_ANCHORS_FIELD,
   type Identity, type SpaceAuth, type EpServeGrant, type EpServeHandle, type EpCommandDef,
-  type ServiceNameAuthority, type dialerFor,
+  type ServiceNameAuthority, type SignerAnchor, type dialerFor,
 } from "@cotal-ai/core";
 import { claimManagerSiblingIdentities } from "@cotal-ai/workspace";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT, managerClusterArtifacts, managerContractArtifactValues, type ManagerConnectorStatus } from "./manager-service-contract.js";
 import { ManagerSessionPlane, openSessionLedgerKv, type SessionServing } from "./session/index.js";
+import { ManagerSessionSigner, type SessionSigner } from "./session-signer.js";
 import type { ManagerOptions } from "./manager.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -130,6 +131,11 @@ export class ServePlane {
   /** Renews the session signing key long before its window closes. A key that expires unattended
    *  takes the whole session plane down until the manager is restarted, which kills live sessions. */
   sessionKeyRenewTimer?: ReturnType<typeof setInterval>;
+  /** The key that signs session grants. Made before registration so its first anchor rides in the
+   *  registration's first status. */
+  sessionSigner?: SessionSigner;
+  /** Whether the registration's status already carries {@link sessionSigner}'s anchors. */
+  private sessionAnchorsRegistered = false;
   /** The STABLE session-LEDGER identity (auth mode) — minted once at registration
    *  alongside the serve + goal-writer identities; a renewal re-mints the SAME nkey with a fresh
    *  bounded exp and re-stages its distinct credId into the §13.1 revocation family. The current
@@ -146,7 +152,7 @@ export class ServePlane {
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ServePlaneDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "credentialRenewal" | "goalWriter">, private readonly state: ManagerStartState) {}
 
   private get auth(): SpaceAuth | undefined { return this.state.auth; }
-  private get remoteAuthority(): Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing"> | undefined { return this.config.remoteAuthority; }
+  private get remoteAuthority(): Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing" | "sessionSigner"> | undefined { return this.config.remoteAuthority; }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get managerServeIdentity(): Identity { return this.deps.managerServeIdentity(); }
   private get leaseStopping(): boolean { return this.deps.leaseStopping(); }
@@ -308,6 +314,10 @@ export class ServePlane {
       const remote = this.remoteAuthority;
       this.parts.goalWriter.goalWriterIdentity = remote.identities.goalWriter;
       this.sessionLedgerIdentity = remote.identities.sessionLedger;
+      // A caller that registered with a signer's anchors hands the same signer over. Without one
+      // the session plane makes its own and publishes its anchor before it stands.
+      this.sessionSigner = remote.sessionSigner;
+      this.sessionAnchorsRegistered = remote.sessionSigner !== undefined;
       this.parts.goalWriter.goalWriterCreds = remote.goalWriterCreds;
       this.sessionLedgerCreds = remote.sessionLedgerCreds;
       const state = {
@@ -377,6 +387,11 @@ export class ServePlane {
     // the takeover barrier revokes a deposed manager's ledger cred alongside its goal-writer. The
     // per-session serving creds join the same family, each with its own fresh identity.
     this.sessionLedgerIdentity = siblings.sessionLedger;
+    // The session signing key exists before registration, so the first status a verifier can read
+    // at this epoch already names its anchor.
+    const sessionSigner = new ManagerSessionSigner(siblings.sessionLedger.id);
+    this.sessionSigner = sessionSigner;
+    this.sessionAnchorsRegistered = false;
     // One registration operation for this boot. Fresh executors may replace a dead connection, but
     // they must resume THIS freeze rather than minting a new op that discards Phase-2 progress.
     const registrationOpId = mintLifecycleUid();
@@ -439,7 +454,7 @@ export class ServePlane {
         // reopened past the slot's stamp.
         observeHolderGeneration: (holderInstanceId) =>
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
-        status: { connectors: [...this.connectorStatuses] },
+        status: { connectors: [...this.connectorStatuses], [SERVICE_SESSION_ANCHORS_FIELD]: sessionSigner.anchors() },
       });
       const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
       // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the
@@ -479,6 +494,7 @@ export class ServePlane {
       registration = await this.deps.withOpenServeConnection(completeRegistration).catch((e: unknown) => { throw this.deps.openMeshFrozenGateRefusal(e, iid); });
     }
     if (!registration) throw new Error("manager registration produced no serve authority");
+    this.sessionAnchorsRegistered = true;
     const { grant, creds, goalWriterCreds, sessionLedgerCreds } = registration;
     this.parts.goalWriter.goalWriterCreds = goalWriterCreds;
     this.sessionLedgerCreds = sessionLedgerCreds;
@@ -606,31 +622,25 @@ export class ServePlane {
       throw new Error("the manager session plane needs the serve grant epoch; registerManagerService must run first");
     const sw = { creds: (this.auth || this.remoteAuthority) ? this.sessionLedgerCreds : undefined } as SessionLedgerConnection;
     await this.dialSessionLedgerConnection(sw, identity);
-    // The session signing key ROTATES. It used to be minted once here with a flat 24h window and
-    // handed back frozen forever, so a manager that stayed up past 24h lost its session plane
-    // permanently: every attach failed closed with "outside its validity window", and the only
-    // recovery was restarting the manager, which kills every live session. It happened three times
-    // in one day. Failing closed on an expired key is correct (SPEC 13.10); the defect was that
-    // nothing ever renewed the key, so the correct refusal became permanent.
-    //
-    // Renewal is driven from two places on purpose - a timer below, and opportunistically before
-    // each signature. A timer alone stops if the loop is starved or the host suspends; an
-    // opportunistic check alone never fires on an idle plane that must sign after a long quiet
-    // period. Expiry now requires both to fail at once.
-    const rotating = new RotatingSigner((seq, now) => {
-      const kp = newArtifactSigner();
-      const keyId = seq === 0
-        ? `mgr-sessions-${identity.id.slice(0, 12)}`
-        : `mgr-sessions-${identity.id.slice(0, 12)}-g${seq}`;
-      return {
-        keyId,
-        keyPair: kp,
-        anchor: generationAnchor({
-          keyId, publicKey: kp.publicKey, owner: MANAGER_ENDPOINT, roles: ["sessions"],
-          scope: { sessions: [MANAGER_ENDPOINT] }, now, ttlMs: SESSION_GRANT_MAX_TTL_MS,
-        }),
-      };
-    }, Date.now());
+    // The session signing key rotates: a key that expired unattended took the whole session plane
+    // down until the manager was restarted, which kills every live session. Renewal is asked for
+    // from two places, a timer below and each signature, because a timer alone stops when the host
+    // suspends and a signature alone never comes on an idle plane.
+    const signer = this.sessionSigner ?? new ManagerSessionSigner(identity.id);
+    this.sessionSigner = signer;
+    if (!this.sessionAnchorsRegistered) {
+      // The registration carried no anchors for this key, so publish before anything is signed.
+      await this.publishSessionAnchors(signer.anchors());
+      this.sessionAnchorsRegistered = true;
+    }
+    const renew = (): void => {
+      void signer.renew((anchors) => this.publishSessionAnchors(anchors)).then(
+        (rotated) => {
+          if (rotated) console.error(`manager session signing key rotated to ${rotated}; its anchor was published before it signed, and earlier keys stay verifiable through their overlap`);
+        },
+        (error) => console.error(`! manager session signing key renewal did not publish its anchor, so the current key keeps signing until its window ends: ${rejectionText(error)}`),
+      );
+    };
     this.sessionPlane = new ManagerSessionPlane({
       space: this.config.space,
       // The session's serving identity is the persisted REGISTRATION instanceId, not the
@@ -638,14 +648,13 @@ export class ServePlane {
       // an ADVANCED epoch, so a client re-attaches by the same instance while the epoch fences the
       // old incarnation's sessions.
       serving: { instanceId: this.managerInstanceId, epoch: serveEpoch },
-      // Read through the rotator on EVERY use rather than capturing a key: signing takes the newest
-      // generation, and resolution accepts any generation still inside its overlap so an artifact
-      // signed a moment before a swap is not orphaned a moment after it.
+      // Read through the signer on every use rather than capturing a key: signing takes the newest
+      // published generation, and resolution accepts any generation still inside its overlap.
       signer: {
-        get keyId() { rotating.maybeRenew(Date.now()); return rotating.current().keyId; },
-        keyPair: { sign: (input: Uint8Array) => rotating.current().keyPair.sign(input) },
+        get keyId() { renew(); return signer.keyId; },
+        keyPair: { sign: (input: Uint8Array) => signer.sign(input) },
       },
-      resolveAnchor: (id) => rotating.resolve(id),
+      resolveAnchor: (id) => signer.resolve(id),
       get ledgerKv() { return sw.kv; },
       ttlMs: SESSION_GRANT_MAX_TTL_MS,
       servingCredential: this.sessionServingCredentials(),
@@ -655,14 +664,7 @@ export class ServePlane {
     // The belt to the signing path's braces: renew on a timer as well, so a plane that sits idle
     // for longer than a window still holds a live key when work finally arrives. Checked well
     // inside the renewal margin, unref'd so it never holds the process open.
-    const renewTimer = setInterval(() => {
-      const rotated = rotating.maybeRenew(Date.now());
-      if (rotated)
-        console.error(
-          `manager session signing key rotated to ${rotated} (previous generations stay verifiable ` +
-            `through their overlap; a key is never allowed to expire unattended)`,
-        );
-    }, 15 * 60 * 1000);
+    const renewTimer = setInterval(renew, 15 * 60 * 1000);
     renewTimer.unref?.();
     this.sessionKeyRenewTimer = renewTimer;
     console.error(`manager session plane standing (endpoint ${MANAGER_ENDPOINT}, epoch ${serveEpoch}, ${(this.auth || this.remoteAuthority) ? "scoped session-ledger cred, §13.1 family-staged" : "open/bare"})`);
@@ -777,6 +779,35 @@ export class ServePlane {
         this.sessionServingKeys.delete(credentialId);
       },
     };
+  }
+
+  /** Write the session anchors into this instance's own status, keeping every other field. It
+   *  runs over the one-shot scoped executor, or a bare connection on an open mesh, and is fenced on
+   *  this incarnation's epoch: a successor's registration makes it refuse. Throws when the write
+   *  did not land. */
+  private async publishSessionAnchors(anchors: readonly SignerAnchor[]): Promise<void> {
+    const epoch = this.serviceServe?.grant.epoch;
+    if (epoch === undefined) throw new Error("the manager has no serve grant; its session anchors have no status to ride in");
+    const instanceId = this.managerInstanceId;
+    const write = async ({ recordsKv, authKv }: { recordsKv: KV; authKv: KV }): Promise<void> => {
+      const key = recordStatusKey(RECORD_KINDS.svc, [MANAGER_ENDPOINT, instanceId]);
+      const stored = await recordsKv.get(key);
+      if (!stored || stored.operation !== "PUT") throw new Error(`the service status of ${MANAGER_ENDPOINT}/${instanceId} is absent`);
+      const status = parseServiceStatus(decodeRecordJson(stored.value, key));
+      if (status.epoch !== epoch) throw new Error(`the service status of ${MANAGER_ENDPOINT}/${instanceId} is at epoch ${status.epoch}, not this manager's ${epoch}`);
+      await writeServiceStatus(recordsKv, {
+        endpoint: MANAGER_ENDPOINT, instanceId, epoch,
+        status: { ...status, [SERVICE_SESSION_ANCHORS_FIELD]: anchors },
+        expectedStatusRevision: stored.revision,
+        readProcessEpoch: async () => {
+          const gate = await serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId }).observe();
+          if (gate === null) throw new Error(`no issuance gate for ${MANAGER_ENDPOINT}/${instanceId}`);
+          return gate.processEpoch;
+        },
+      });
+    };
+    if (this.auth || this.remoteAuthority) await this.deps.withEndpointServeExecutor(write);
+    else await this.deps.withOpenServeConnection(write);
   }
 
   /** Tear the session plane down (best-effort, both exit paths): end every live bridge with the

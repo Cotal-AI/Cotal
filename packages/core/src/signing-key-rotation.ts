@@ -87,24 +87,51 @@ export class RotatingSigner {
     return this.#generations;
   }
 
+  /** Whether the current generation has reached its renewal point. */
+  renewalDue(now: number): boolean {
+    return needsRenewal(this.current().anchor, now);
+  }
+
   /**
-   * Renew if the current generation has reached its renewal point, then drop generations whose
-   * overlap has passed. Idempotent and cheap: safe to call before every signature.
-   *
-   * Returns the new keyId when a rotation happened, so the owner can log a fact rather than a hope.
+   * Mint the next generation without signing with it. An owner whose verifiers read the anchor
+   * from a published record calls this, publishes the anchor, and only then calls {@link adopt}.
+   * If the publish fails the owner drops the returned generation: the current one keeps signing
+   * until its own window ends, and nothing is ever signed with a key no verifier can resolve.
    */
-  maybeRenew(now: number): string | undefined {
-    let rotated: string | undefined;
-    if (needsRenewal(this.current().anchor, now)) {
-      const next = this.#mint(this.#seq++, now);
-      this.#generations.push(next);
-      rotated = next.keyId;
-    }
+  mintNext(now: number): KeyGeneration {
+    return this.#mint(this.#seq++, now);
+  }
+
+  /** Sign with `next` from now on, and drop the generations whose overlap has passed. */
+  adopt(next: KeyGeneration, now: number): void {
+    this.#generations.push(next);
+    this.prune(now);
+  }
+
+  /** Drop the generations whose overlap has passed. */
+  prune(now: number): void {
     // Never drop the newest, whatever the clock says: a plane with no signer cannot serve at all,
     // and a key that is somehow already past its overlap is still better than nothing to sign with.
     const newest = this.#generations[this.#generations.length - 1];
     this.#generations = this.#generations.filter((g) => g === newest || now <= g.anchor.validTo + OVERLAP_MS);
-    return rotated;
+  }
+
+  /**
+   * Renew if the current generation has reached its renewal point, then drop generations whose
+   * overlap has passed. Idempotent and cheap: safe to call before every signature. For an owner
+   * that resolves its own anchors in process. An owner that publishes them uses {@link mintNext}
+   * and {@link adopt}.
+   *
+   * Returns the new keyId when a rotation happened, so the owner can log a fact rather than a hope.
+   */
+  maybeRenew(now: number): string | undefined {
+    if (!this.renewalDue(now)) {
+      this.prune(now);
+      return undefined;
+    }
+    const next = this.mintNext(now);
+    this.adopt(next, now);
+    return next.keyId;
   }
 }
 

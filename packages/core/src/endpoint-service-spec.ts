@@ -8,6 +8,7 @@ import { isContractDigest } from "./canonical.js";
 import { endpointToken, assertBoundedOwner } from "./endpoint-subjects.js";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import type { SupervisorWriteGrant } from "./endpoint-supervisor.js";
+import { parseSignerAnchor } from "./endpoint-signing.js";
 
 // ---- value shapes (§13.7 "Descriptor and describe") ------------------------------------------
 
@@ -56,6 +57,16 @@ export const SERVICE_ESCALATED = "escalated";
  *  {@link SupervisorWriteGrant} may originate them or the `escalated` state. */
 export const SERVICE_RESTART_HISTORY_FIELD = "restarts";
 export const SERVICE_RETIRED_MARK_FIELD = "retiredAt";
+/** The INSTANCE-OWNED status field carrying the anchors of the keys that sign the instance's
+ *  session grants (§13.6). Only the instance's own write at its process epoch sets or changes it.
+ *  `writeServiceStatus` in endpoint-service.ts carries the stored value forward through a supervisor write and
+ *  through an instance write that names none at the epoch that published them, so an instance
+ *  that published anchors at an epoch never returns to none within it. A status from an older
+ *  epoch carries no anchors that count: they are dropped with the first write of a later epoch. */
+export const SERVICE_SESSION_ANCHORS_FIELD = "sessionAnchors";
+/** The most anchors one status carries: the signing generation, the ones still inside their
+ *  overlap, and a successor being published. */
+export const SERVICE_SESSION_ANCHORS_MAX = 8;
 
 
 /** The §13.6 virtual activation policy (`spec.activation`), a CLOSED schema: `mode` is the
@@ -125,6 +136,25 @@ export function parseServiceStatus(raw: unknown): ServiceStatus {
       svcFail(`status.${SERVICE_RESTART_HISTORY_FIELD} is not an array of {t, epoch}`);
     const epochs = new Set((h as { epoch: number }[]).map((e) => e.epoch));
     if (epochs.size !== h.length) svcFail(`status.${SERVICE_RESTART_HISTORY_FIELD} has duplicate epochs (a fabricated count)`);
+  }
+  if (o[SERVICE_SESSION_ANCHORS_FIELD] !== undefined) {
+    // Verifiers take these keys from this record, so a garbled list makes the whole status
+    // unreadable rather than a status with fewer keys.
+    const a = o[SERVICE_SESSION_ANCHORS_FIELD];
+    if (!Array.isArray(a) || a.length === 0 || a.length > SERVICE_SESSION_ANCHORS_MAX)
+      svcFail(`status.${SERVICE_SESSION_ANCHORS_FIELD} is not an array of 1 to ${SERVICE_SESSION_ANCHORS_MAX} anchors`);
+    const keyIds = new Set<string>();
+    for (const entry of a as unknown[]) {
+      let anchor;
+      try {
+        anchor = parseSignerAnchor(entry);
+      } catch (e) {
+        return svcFail(`status.${SERVICE_SESSION_ANCHORS_FIELD}: ${(e as Error).message}`);
+      }
+      if (!anchor.roles.includes("sessions")) svcFail(`status.${SERVICE_SESSION_ANCHORS_FIELD} anchor ${anchor.keyId} does not hold the sessions role`);
+      if (keyIds.has(anchor.keyId)) svcFail(`status.${SERVICE_SESSION_ANCHORS_FIELD} names ${anchor.keyId} twice`);
+      keyIds.add(anchor.keyId);
+    }
   }
   if (o[SERVICE_RETIRED_MARK_FIELD] !== undefined) {
     if (!wireInt(o[SERVICE_RETIRED_MARK_FIELD])) svcFail(`status.${SERVICE_RETIRED_MARK_FIELD} is not a non-negative integer`);

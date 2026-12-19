@@ -26,7 +26,7 @@ import { isSupervisorWrite, type SupervisorWriteGrant } from "./endpoint-supervi
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: the runtime graph stays verbs → service
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
-import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
+import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, SERVICE_SESSION_ANCHORS_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
@@ -1024,7 +1024,9 @@ async function reopenGateAfterAbort(barrier: EpIssuanceBarrier, token: number, s
  *  {@link SupervisorWriteGrant} (`supervisor`), never revision presence. Without the grant this
  *  is an instance-side write: it may not carry the restart history, the retirement mark, or the
  *  `escalated` state (they are stripped on both create and update, and `escalated` refuses),
- *  and the stored supervisor fields ride forward untouched. */
+ *  and the stored supervisor fields ride forward untouched. The session anchors are the mirror
+ *  case: they are the instance's own, a supervisor write cannot set them, and the stored ones ride
+ *  forward within their epoch through every write that names none. */
 export async function writeServiceStatus(
   kv: KV,
   args: {
@@ -1051,6 +1053,10 @@ export async function writeServiceStatus(
       throw new EpEnvelopeError("failed-precondition", `an instance-side status write cannot ORIGINATE "${SERVICE_ESCALATED}" for "${args.endpoint}/${args.instanceId}"; escalation is the supervisor's branded authority (SPEC 13.6)`);
     delete raw[SERVICE_RESTART_HISTORY_FIELD];
     delete raw[SERVICE_RETIRED_MARK_FIELD];
+  } else {
+    // The session anchors are the instance's own (§13.6). A supervisor write neither originates
+    // nor changes them: whatever it supplied is dropped here and the stored value is copied below.
+    delete raw[SERVICE_SESSION_ANCHORS_FIELD];
   }
   const status: ServiceStatus = parseServiceStatus(raw);
   if (status.epoch !== args.epoch)
@@ -1095,6 +1101,14 @@ export async function writeServiceStatus(
       if (r[SERVICE_RESTART_HISTORY_FIELD] !== undefined) s[SERVICE_RESTART_HISTORY_FIELD] = r[SERVICE_RESTART_HISTORY_FIELD];
       if (r[SERVICE_RETIRED_MARK_FIELD] !== undefined) s[SERVICE_RETIRED_MARK_FIELD] = r[SERVICE_RETIRED_MARK_FIELD];
     }
+    // The stored session anchors ride forward within their epoch: through a supervisor write
+    // always, and through an instance write that names none, so an instance that published
+    // anchors at an epoch never returns to none within it. They do not cross into a later epoch,
+    // where a predecessor's keys must not count.
+    const next = status as Record<string, unknown>;
+    const anchors = (recorded as Record<string, unknown>)[SERVICE_SESSION_ANCHORS_FIELD];
+    if (anchors !== undefined && recorded.epoch === args.epoch && (bySupervisor || next[SERVICE_SESSION_ANCHORS_FIELD] === undefined))
+      next[SERVICE_SESSION_ANCHORS_FIELD] = anchors;
     return updateRecordEntry(kv, key, status, stored.revision);
   }
   // A DEREGISTRATION TOMBSTONE on the STATUS key is written over too, and for the same reason the
