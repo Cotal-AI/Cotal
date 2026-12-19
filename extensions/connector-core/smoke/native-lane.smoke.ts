@@ -408,7 +408,36 @@ console.log("\nsign-in and preview");
   const reread = l.state({ runtimeId: RID, key: key(30) }, caller());
   check("native-action-state before expiry still reads authorizing with the link, for a reader that reads it back from state",
     reread.ok && reread.data.state.status === "authorizing" && (reread.data.state as { url: string }).url === "https://auth.example/authorize?state=abc", reread);
-  await tick(300_001);
+  check("account-sign-in: the reply and the state read carry the same link and the same expiresAt",
+    a.ok && reread.ok && a.data.state.status === "authorizing" && reread.data.state.status === "authorizing"
+    && a.data.state.url === "https://auth.example/authorize?state=abc" && reread.data.state.url === a.data.state.url
+    && reread.data.state.expiresAt === a.data.state.expiresAt, { a, reread });
+  {
+    // mcp-sign-in is the action Cloud uses. A fresh lane, since key 30 holds this one's slot.
+    const MCP_LINK = "https://mcp-auth.example/authorize?state=mcp1";
+    const warned: string[] = [];
+    const m = fake();
+    m.rows.set("mcp", [mcpRow("s", [{ action: "mcp-sign-in", availability: "enabled" }])]);
+    const ml = new NativeLane({ now: () => performance.now(), wall: () => Date.now(), warn: (w) => warned.push(w) });
+    ml.bindRuntime(RT);
+    ml.attach(m, true);
+    const view = await firstPage(ml, "mcp");
+    let settleMcp!: (o: NativeSettlement) => void;
+    m.next = (_r, s) => { settleMcp = s; return Promise.resolve({ status: "authorizing", url: MCP_LINK, expiresAt: Date.now() + 120_000 }); };
+    const r = await ml.act(action(view.revision, "mcp-sign-in", id("mcps"), key(32)), budget(), caller());
+    const st = ml.state({ runtimeId: RID, key: key(32) }, caller());
+    check("mcp-sign-in: the reply and a state read before expiry carry the same link and the same expiresAt",
+      r.ok && st.ok && r.data.state.status === "authorizing" && st.data.state.status === "authorizing"
+      && r.data.state.url === MCP_LINK && st.data.state.url === MCP_LINK && st.data.state.expiresAt === r.data.state.expiresAt, { r, st });
+    await tick(120_001);
+    const gone = ml.state({ runtimeId: RID, key: key(32) }, caller());
+    check("mcp-sign-in (control): after expiry the state reads unknown and the link is gone",
+      status(gone) === "unknown" && !JSON.stringify(gone).includes("mcp-auth.example"), gone);
+    settleMcp({ status: "applied" });
+    check("mcp-sign-in: the native completion settles it applied", status(ml.state({ runtimeId: RID, key: key(32) }, caller())) === "applied");
+    check("no warn line carries a sign-in link", !warned.some((w) => w.includes("mcp-auth.example") || w.includes("auth.example")), warned);
+  }
+  await tick(300_001 - 120_001);
   check("after expiry the state reads unknown and the link is gone", status(l.state({ runtimeId: RID, key: key(30) }, caller())) === "unknown"
     && !JSON.stringify(l.state({ runtimeId: RID, key: key(30) }, caller())).includes("auth.example"));
   settle({ status: "applied" });
