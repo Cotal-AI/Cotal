@@ -27,7 +27,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { chatStream, dlvStream, dmStream, inboxStream, mintCreds, newIdentity, taskStream } from "@cotal-ai/core";
 import { AUTH_PIDFILE, deliveryCredsKey, findMesh, getSpaceAuth, localProcessPath, processStopped, readPidfile, spaceKey, userAuthStateDir, verifyIdentityPin, workspaceSecretStore } from "@cotal-ai/workspace";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { spawn } from "node:child_process";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 import { observeOwnedChild } from "./_foreground-owned-child.js";
@@ -340,6 +340,10 @@ async function controlCell(): Promise<void> {
     if (death.lever !== "dead") { setupFailed(LABELS.u9, `S4 did not leave the auth member positively dead (${death.lever})`); return; }
     stack.observe();
     const seen = new Set(stack.occurrences().map((o) => o.launchRequestId));
+    // The fixture guards the down it runs itself; this cell runs its own, so it carries the same
+    // proof. Without it a computed root that is not the sandbox would take the operator's own mesh
+    // down, and nothing in the probe would say so.
+    assertSmokeSandboxDown(stack.sandbox, ["down", "--yes"], { cwd: stack.mesh, env: stack.env });
     const down = await foregroundCliProbe(cliEntry, tsx, stack.mesh, stack.env, ["down", "--yes"], 120_000);
     const space = stack.space, server = stack.server;
     const up = await foregroundCliProbe(cliEntry, tsx, stack.mesh, stack.env, ["up", "--no-manager", "--user-auth", "--space", space, "--server", server, "--root", stack.mesh, "--json"], 180_000);
