@@ -92,6 +92,12 @@ async function read(f: Fixture, c: Control, requestId?: string) {
   return result;
 }
 
+export function assertOffEnforcement(current: Awaited<ReturnType<typeof read>>["current"], expected: "pending" | "in-force"): void {
+  assert.equal(current.state, "off");
+  assert.ok("enforcement" in current, "an Off read must report enforcement");
+  assert.equal(current.enforcement, expected);
+}
+
 async function checkReplay(f: Fixture) {
   const c = f.open();
   assert.equal((await read(f, c)).current.state, "on");
@@ -109,7 +115,7 @@ async function checkReplay(f: Fixture) {
   const pending = await read(f, restarted, "first");
   assert.equal(pending.request?.status, "committed");
   assert.equal(pending.request.receipt.changed, true);
-  assert.equal(pending.current.enforcement, "pending");
+  assertOffEnforcement(pending.current, "pending");
 
   const repeated = await write(f, restarted, input("repeat"));
   assert.equal(repeated.changed, false);
@@ -150,18 +156,18 @@ async function checkFence(f: Fixture, foreign: Fixture) {
   assert.equal(latest.revision, 3);
   release();
   assert.equal(await late, "superseded");
-  assert.equal((await read(f, c)).current.enforcement, "pending");
+  assertOffEnforcement((await read(f, c)).current, "pending");
   const wrongTenant = f.open(position => observed({ ...position, ...foreign.scope }));
   assert.equal(await wrongTenant.acknowledgeClose({ birth, operation: 3 }), "unconfirmed");
   const wrongNumber = f.open(position => observed({ ...position, operation: 1 }));
   assert.equal(await wrongNumber.acknowledgeClose({ birth, operation: 3 }), "unconfirmed");
   assert.equal(await c.acknowledgeClose({ birth, operation: 3 }), "complete");
-  assert.equal((await read(f, f.open())).current.enforcement, "in-force");
+  assertOffEnforcement((await read(f, f.open())).current, "in-force");
   assert.equal(await f.open().acknowledgeClose({ birth, operation: 3 }), "complete");
   assert.equal(f.operations().length, 5);
   f.changePolicy();
   assert.equal(await c.acknowledgeClose({ birth, operation: 3 }), "superseded");
-  assert.equal((await read(f, c)).current.enforcement, "pending");
+  assertOffEnforcement((await read(f, c)).current, "pending");
 }
 
 async function checkMixedAndTenants(f: Fixture, foreign: Fixture) {

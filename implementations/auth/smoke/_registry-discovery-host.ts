@@ -10,7 +10,7 @@ import { openAuthRegistry } from "../src/registry-host.js";
 import { discoveryReceiptKey, DISCOVERY_RECEIPT_PREFIX, readDiscoveryDecision } from "../src/discovery-decision.js";
 import type { HostedAuthAccount } from "./_hosted-auth-fixture.js";
 import { profileFixtures } from "./prototypes/issued-profile-census.js";
-import { checkDiscoveryOwnerControl, discoveryControlFixture, discoveryFixtureBirth, discoveryFixtureInput } from "./_discovery-owner-control.js";
+import { assertOffEnforcement, checkDiscoveryOwnerControl, discoveryControlFixture, discoveryFixtureBirth, discoveryFixtureInput } from "./_discovery-owner-control.js";
 
 const birth = "current-birth";
 const stop = {
@@ -97,7 +97,9 @@ async function checkOwnerStopOnBroker(caller: CotalEndpoint, askClosed: () => Pr
     const host = await openHost(source, countStart);
     try {
       assert.equal(starts, 1);
-      assert.equal((await caller.listEndpoints({})).page?.source, "recorded-ceiling");
+      const listing = await caller.listEndpoints({});
+      assert.equal(listing.unbound, false, "the fixture caller must have a bound listing before Stop");
+      assert.equal(listing.page?.source, "recorded-ceiling");
       const before = await caller.describeService("auth", { refresh: true });
       const control = fixture.open(async position => {
         const closed = await host.refreshDiscovery();
@@ -118,11 +120,11 @@ async function checkOwnerStopOnBroker(caller: CotalEndpoint, askClosed: () => Pr
       fault = false;
       const pending = await control.read(fixture.caller);
       assert.equal(pending.status, "read");
-      assert.equal(pending.current.enforcement, "pending");
+      assertOffEnforcement(pending.current, "pending");
       assert.equal(await control.acknowledgeClose(target), "complete");
       const confirmed = await control.read(fixture.caller);
       assert.equal(confirmed.status, "read");
-      assert.equal(confirmed.current.enforcement, "in-force");
+      assertOffEnforcement(confirmed.current, "in-force");
       const after = await caller.describeService("auth", { refresh: true });
       assert.equal(after.responder.instanceId, before.responder.instanceId);
       assert.deepEqual([...after.commands.keys()], [...before.commands.keys()]);
