@@ -1050,10 +1050,35 @@ describe('rewind', () => {
       ['sdk-session', [['user', 'h0'], ['assistant', 'h1'], ['user', 'h2'], ['assistant', 'h3']]],
     ])
   })
+  test('a later turn invalidates a preview without loading the earlier rows', async ($, on) => {
+    let rows = convo
+    const { ask, record } = seat(on, { messages: () => rows })
+    await start($)
+    const list = async () => (await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }).points
+    const point = (await list())[0]!
+    expect(await ask({ op: 'rewind', ...point, preview: true })).toEqual({ id: 'r2', op: 'rewind', outcome: 'restorable' })
+    rows = [...convo, user('fourth', 'h6'), reply('four', 'h7')]
+    expect((await ask({ op: 'rewind', ...point, preview: false })).outcome).toBe('refused')
+    expect(record.loads).toHaveLength(0)
+    const fresh = (await list())[0]!
+    expect(fresh.digest === point.digest).toBe(false)
+    expect((await ask({ op: 'rewind', ...fresh, preview: true })).outcome).toBe('restorable')
+  })
+  test('a replacement reply invalidates a preview even at the same length', async ($, on) => {
+    let rows = convo
+    const { ask, record } = seat(on, { messages: () => rows })
+    await start($)
+    const { points } = await ask({ op: 'checkpoints' }) as { points: { index: number; digest: string }[] }
+    const point = points[0]!
+    expect((await ask({ op: 'rewind', ...point, preview: true })).outcome).toBe('restorable')
+    rows = [...convo.slice(0, -1), reply('three', 'replacement')]
+    expect((await ask({ op: 'rewind', ...point, preview: false })).outcome).toBe('refused')
+    expect(record.loads).toHaveLength(0)
+  })
   test('a point whose prompt changed is refused unloaded', async ($, on) => {
     const { ask, record } = seat(on, { messages: () => convo })
     await start($)
-    expect(await ask({ op: 'rewind', index: 2, digest: '00000000', preview: false })).toEqual({ id: 'r1', op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' })
+    expect(await ask({ op: 'rewind', index: 2, digest: '00000000', preview: false })).toEqual({ id: 'r1', op: 'rewind', outcome: 'refused', reason: 'the conversation changed; refresh the checkpoints and preview again' })
     expect(record.loads).toHaveLength(0)
   })
   test('a hook that keeps the conversation is refused with its reason', async ($, on) => {
