@@ -10,6 +10,7 @@ import { openAuthRegistry } from "../src/registry-host.js";
 import { discoveryReceiptKey, DISCOVERY_RECEIPT_PREFIX, readDiscoveryDecision } from "../src/discovery-decision.js";
 import type { HostedAuthAccount } from "./_hosted-auth-fixture.js";
 import { profileFixtures } from "./prototypes/issued-profile-census.js";
+import { checkDiscoveryOwnerControl, discoveryControlFixture, discoveryFixtureBirth, discoveryFixtureInput } from "./_discovery-owner-control.js";
 
 const birth = "current-birth";
 const stop = {
@@ -75,6 +76,9 @@ export async function checkDiscoveryHost({ account, server, implementation, call
     const askClosed = () => askClosedListing(caller, connection(), space);
     await checkRegistryDiscovery({ caller, suite, fixture, overlap, askClosed, openHost });
     await checkDiscoveryLifecycle({ caller, suite, askClosed, openHost, implementation });
+    await checkDiscoveryOwnerControl();
+    await checkOwnerStopOnBroker(caller, askClosed, openHost, implementation.start);
+    suite.check("RB14/16/17/21: owner decisions, numbered close, mixed versions and tenant isolation", true);
   } finally { await fixture?.close(); await authority.close(); }
 }
 
@@ -82,6 +86,49 @@ type OpenFixtureHost = (
   read: NonNullable<Parameters<typeof openAuthRegistry>[0]["readDiscoveryDecision"]>,
   start: RegistryService["start"], onFailure?: (reason: string) => void,
 ) => ReturnType<typeof openAuthRegistry>;
+
+async function checkOwnerStopOnBroker(caller: CotalEndpoint, askClosed: () => Promise<void>, openHost: OpenFixtureHost,
+  start: RegistryService["start"]): Promise<void> {
+  const fixture = discoveryControlFixture(caller.space);
+  let fault = false, starts = 0;
+  const source = async () => fault ? "unknown" : (await fixture.discovery()).state;
+  const countStart: RegistryService["start"] = async inputs => { starts++; return start(inputs); };
+  try {
+    const host = await openHost(source, countStart);
+    try {
+      assert.equal(starts, 1);
+      assert.equal((await caller.listEndpoints({})).page?.source, "recorded-ceiling");
+      const before = await caller.describeService("auth", { refresh: true });
+      const control = fixture.open(async position => {
+        const closed = await host.refreshDiscovery();
+        if (closed.state !== "off") return undefined;
+        await askClosed();
+        const startProbe = await openHost(source, countStart);
+        await startProbe.close();
+        assert.equal(starts, 1);
+        return { ...position, closed: true, laterStartsFenced: true };
+      });
+      assert.deepEqual(fixture.operations(), []);
+      const stop = await control.write(fixture.caller, discoveryFixtureInput("stop"));
+      assert.equal(stop.status, "accepted");
+      assert.equal(Object.hasOwn(stop.receipt, "enforcement"), false);
+      const target = { birth: discoveryFixtureBirth, operation: 1 };
+      fault = true;
+      assert.equal(await control.acknowledgeClose(target), "unconfirmed");
+      fault = false;
+      const pending = await control.read(fixture.caller);
+      assert.equal(pending.status, "read");
+      assert.equal(pending.current.enforcement, "pending");
+      assert.equal(await control.acknowledgeClose(target), "complete");
+      const confirmed = await control.read(fixture.caller);
+      assert.equal(confirmed.status, "read");
+      assert.equal(confirmed.current.enforcement, "in-force");
+      const after = await caller.describeService("auth", { refresh: true });
+      assert.equal(after.responder.instanceId, before.responder.instanceId);
+      assert.deepEqual([...after.commands.keys()], [...before.commands.keys()]);
+    } finally { await host.close(); }
+  } finally { fixture.close(); }
+}
 
 async function askClosedListing(caller: CotalEndpoint, nc: NatsConnection, space: string) {
   const listing = await caller.listingCaller();
