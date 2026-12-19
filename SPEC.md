@@ -982,8 +982,12 @@ wedge: it can no longer prove continuity from that point, and its recovery is th
 below, to browse with no position and anchor again on the next post it receives.
 
 **The interval is the page, not the stream.** The interval a reply proves runs from the position's
-sequence plus one to the sequence of the **last post the reply returns**. A caller advances its position to
-that post and to nothing else; on an empty page it keeps the position it sent. Where the page reaches the
+sequence plus one to the sequence of the **last post the reply returns**.
+
+A caller advances its position through the posts it has **successfully handled**, in order, and never to
+the end of a page it has not finished. A page proves its interval; it does not license a jump over a post
+the caller could not process, and a caller that advanced on delivery rather than on handling would lose
+that post exactly as an eviction would. On an empty page it keeps the position it sent. Where the page reaches the
 end of the snapshot, the daemon walks internally to the snapshot's last sequence, and still returns only
 `intact` or `unknown`. The snapshot's last sequence is never returned, as a cursor or as a field: on an
 empty page, or after trailing traffic on sibling channels, it would report how much those siblings have
@@ -1004,12 +1008,36 @@ floor instead. So `intact` requires the retained floor to be at or below the pos
 **and** every sequence in the interval to be present. A rule that counts gaps alone answers `intact` over
 an evicted prefix.
 
-**A reader with no post yet.** A channel the caller has received nothing on has no position to anchor to,
-and it must not inherit one from the stream: a channel created today in an old space begins above every
-sequence its siblings already used, and measuring from the bottom of the stream would hold it at `unknown`
-for losses that happened before it existed. Such a caller browses with no position, and the first post it
-receives on that channel becomes the anchor for every later claim. Before that post there is nothing it
-could have lost.
+**A reader with no position yet.** A channel the caller has received nothing on has nothing to anchor to,
+and it must not inherit the bottom of the stream: a channel created today in an old space begins above
+every sequence its siblings already used, and measuring from there would hold it at `unknown` for losses
+that happened before it existed, including ones beyond any walk budget.
+
+The anchor is **start evidence recorded at activation**, not the first post the caller happens to see.
+The first post received is not the first published: posts can arrive between activation and the caller's
+first read, a replacement browsing one page sees only the newest of them, and an eviction can remove the
+earlier one entirely. Anchoring on what arrived would silently adopt a start above the real one and
+advance over the gap.
+
+Start evidence is one of two things, both decided from the **same snapshot** that decides whether the
+channel is empty and where the start boundary falls:
+
+- the channel's own last post at activation, its join frontier, which is a position in the ordinary sense
+  and valid under the rule above; or
+- on a channel with no post at activation, a **start token** the daemon seals, bound to the space, the
+  channel, the route epoch and the caller principal, its owner and actor. The snapshot position it stands
+  for is held inside the seal and is never a number the caller reads. Seal and bindings are checked on
+  every use under §9 item 6. A forged token, one from another channel or space, one from a superseded
+  epoch, and one presented by a different principal are all refused the way an invalid position is, and
+  no new start is minted for the presenting caller.
+
+The token binds the principal rather than a lifecycle, so an ordinary restart does not strand a reader.
+A takeover or restart that happens **before** the first delivery inherits whichever of the two the
+predecessor held. A takeover or restart with a **saved position** resumes from it and never re-anchors:
+re-anchoring would skip a post published before the new subscription took effect.
+
+A browse with no position is not start evidence and never becomes it. A position of zero keeps its
+meaning, a resume from the beginning, and is never upgraded into a start.
 
 **The budget is positions, not time.** The daemon examines at most `continuityWalkPositions` stream
 positions for one reply, default `10000`, settable by the operator with a floor of `1000`. Exceeding it
