@@ -36,6 +36,13 @@ const FREE_SLOT_ATTACH_END: Record<Exclude<FreeSlotCause, FreeSlotStopCause>, At
   "supervise-record-failed": "target-despawn",
 };
 
+/** The SPEC 13.6 end reason one free-slot cause gives a live attach session. Two callers need the
+ *  same answer and must not drift: the free-slot path, which reports it after the seat is gone, and
+ *  {@link ManagerSessionPlane.expectEnd}, which records it BEFORE the kill so the pty exit the kill
+ *  causes is not mistaken for the agent ending by itself. */
+export const attachEndForCause = (cause: FreeSlotCause): AttachEndReason =>
+  typeof cause === "string" ? FREE_SLOT_ATTACH_END[cause] : "target-despawn";
+
 /** Current manager-owned lifecycle operations used while allocating and releasing names. */
 export interface NamesCapacityDeps {
   agents(): Iterable<ManagedAgent>;
@@ -218,7 +225,7 @@ export class NamesCapacity {
     // End any live §13.6 attach session bound to THIS incarnation with the reason its cause names.
     // Fires once per agent on every free path (despawn / self-stop / reap / exit) via the `agents`
     // guard above; a no-op when no plane or no live session for the target.
-    this.deps.endSessionsForTarget(a.name, a.lifecycleUid, typeof cause === "string" ? FREE_SLOT_ATTACH_END[cause] : "target-despawn");
+    this.deps.endSessionsForTarget(a.name, a.lifecycleUid, attachEndForCause(cause));
     // The turn relay's reap hook: every pending run turn addressed to THIS incarnation is stamped
     // with the death, and its deadline terminal carries it as `agentDownAt`. The addressee is gone
     // and no successor may answer for it; the terminal is still the deadline's, not a new reason.
