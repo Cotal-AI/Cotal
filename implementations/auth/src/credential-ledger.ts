@@ -449,24 +449,37 @@ export async function enumerateOperationIntents(reg: LifecycleRegistry): Promise
  *  `evictPrincipal` capability for exactly this step). `verifiedGone` is the ONLY success. */
 export type EvictPrincipal = (principal: string) => Promise<EvictionResult>;
 
-/** The injected SESSION-PAIR reconciler (SPEC 13.1: a lifecycle barrier tears down BOTH halves
- *  of a session, not just the caller credential under `cred.<uid>.>`). For each distinct
- *  `session.<sessionId>` naming a revoked descendant, the barrier calls this to terminalize the
- *  `session.<sessionId>` row and revoke the paired serving `epcred.` row, and it RETURNS the
- *  serving row's CONNZ-attributable holder principal(s) so the barrier can UNION them into its
- *  verified-eviction set (SPEC 13.6: a takeover on either side revokes BOTH credentials WITH
- *  eviction — a row-only revocation would leave an already-connected serving session live).
- *  Injected (not imported) so the credential ledger never depends on the session adapter.
- *  Idempotent: an already-reconciled session still returns its principals (a resumed barrier
- *  must still evict). */
-export type ReconcileSessionPair = (sessionId: string) => Promise<{ servingPrincipals: readonly string[] }>;
-
-/** The barrier's injected capabilities. `reconcileSessionPair` is optional: a deployment with
- *  no sessions omits it, but a lifecycle that HAS session-derived credentials and omits it
- *  fails loud (a torn-down half would be left live). */
+/** The barrier's injected capabilities. */
 export interface TakeoverDeps {
   evictPrincipal: EvictPrincipal;
-  reconcileSessionPair?: ReconcileSessionPair;
+}
+
+/**
+ * A barrier REFUSES a credential whose source chain names a session, because tearing down the
+ * paired serving credential is not work this walk can do: the serving half lives under
+ * `epcred.<endpoint>.<instanceId>.<credentialId>` and is collected by the §13.6 session paths,
+ * which hold the session row and the authority to terminalize it.
+ *
+ * The refusal is UNCONDITIONAL, and that is a statement about REACH rather than about policy.
+ * Nothing in this build writes a row either barrier walk could arrive at:
+ *
+ * - The manager's redemption seam stages ONLY the serving half, under `epcred.`, and says so at
+ *   its own `releaseCredential` and `revokeCredential`: the caller id is one it never minted and
+ *   cannot revoke. It writes no `cred.<lifecycleUid>.<sessionId>.c` row.
+ * - The one writer that did stage such a caller row was this package's own duplicate redemption
+ *   seam, retired with this change (AGTEC-9299). It had no production caller: the manager builds
+ *   its own hooks over its own gates.
+ * - {@link revokeHandleSource} walks `bysrc.<issuerKeyId>.<id>.>`, and an index row is written
+ *   only for a HANDLE member of a chain ({@link stageAgentMint}), so a chain whose only member
+ *   names a session is indexed nowhere even if one appeared.
+ *
+ * So this throws only where the two families have been crossed, which is corruption. Taking an
+ * injected reconciler instead would keep "a barrier that silently did half the work" as the
+ * configurable case, which is what the optional dependency used to allow.
+ */
+function assertNoSessionDerived(sessionIds: ReadonlySet<string>, subject: string): void {
+  if (sessionIds.size === 0) return;
+  throw new EpEnvelopeError("failed-precondition", `${subject} names ${sessionIds.size} session-derived credential(s) (${[...sessionIds].sort().join(", ")}); a session's serving half is collected by the session paths that hold its row, and a barrier that revoked only the caller half would leave an already-connected serving session live (SPEC 13.1/13.6)`);
 }
 
 /** The durable takeover intent at `stage.<opId>` — captured BEFORE the freeze, so a crashed
@@ -548,7 +561,7 @@ export async function containLifecycleFamily(
 ): Promise<{ revokedRows: number; evictedPrincipals: string[] }> {
   await assertOrdinaryRegistryMutation(reg, args);
   const { authKv } = registryStores(reg);
-  const { evictPrincipal, reconcileSessionPair } = deps;
+  const { evictPrincipal } = deps;
   const family = await enumerateAgentFamily(reg, args.lifecycleUid);
   let revokedRows = 0;
   for (const item of family) {
@@ -560,16 +573,9 @@ export async function containLifecycleFamily(
       const parsed = parseSourceMember(member);
       if (parsed.kind === "session") sessionIds.add(parsed.sessionId);
     }
-  const servingPrincipals = new Set<string>();
-  if (sessionIds.size > 0) {
-    if (reconcileSessionPair === undefined)
-      throw new EpEnvelopeError("failed-precondition", `lifecycle ${args.lifecycleUid} has ${sessionIds.size} session-derived credential(s) but the ${args.barrier} barrier was given no session-pair reconciler; the serving half would be left live (SPEC 13.1)`);
-    for (const sid of [...sessionIds].sort())
-      for (const p of (await reconcileSessionPair(sid)).servingPrincipals) servingPrincipals.add(p);
-  }
+  assertNoSessionDerived(sessionIds, `the ${args.barrier} barrier for lifecycle ${args.lifecycleUid}`);
   const principals = new Set<string>(family.map((f) => f.row.holderPrincipal));
   principals.add(`${args.owner}.${args.actor}`);
-  for (const p of servingPrincipals) principals.add(p);
   const evicted: string[] = [];
   for (const principal of [...principals].sort()) {
     const res = await evictPrincipal(principal);
@@ -758,7 +764,7 @@ export async function revokeHandleSource(
   deps: TakeoverDeps,
 ): Promise<{ revokedRows: number; evictedPrincipals: string[] }> {
   const { authKv } = registryStores(reg);
-  const { evictPrincipal, reconcileSessionPair } = deps;
+  const { evictPrincipal } = deps;
   // 1. Freeze FIRST (idempotent resume over an already-frozen gate).
   const gate = await observeSourceGate(reg, args);
   if (gate === undefined)
@@ -784,14 +790,7 @@ export async function revokeHandleSource(
     }
     if ((await markLedgerRowRevoked(authKv, ref)) === "revoked") revokedRows++;
   }
-  // 3b. Tear down BOTH halves of any session-derived descendant (as the takeover barrier does),
-  // and JOIN the serving principals into the eviction set below (SPEC 13.6).
-  if (sessionIds.size > 0) {
-    if (reconcileSessionPair === undefined)
-      throw new EpEnvelopeError("failed-precondition", `handle ${args.issuerKeyId}.${args.id} has ${sessionIds.size} session-derived descendant credential(s) but the revocation was given no session-pair reconciler (SPEC 13.1)`);
-    for (const sid of [...sessionIds].sort())
-      for (const p of (await reconcileSessionPair(sid)).servingPrincipals) principals.add(p);
-  }
+  assertNoSessionDerived(sessionIds, `handle ${args.issuerKeyId}.${args.id}`);
   // 4. VERIFIED eviction of every descendant holder (SPEC 13.1: an already-connected descendant
   // credential is never silently left with live grants; acked only after this completes).
   const evicted: string[] = [];
