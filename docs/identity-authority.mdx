@@ -184,6 +184,10 @@ name ([SPEC §13.15](../SPEC.md#1315-issued-authority)). In user mode, `CotalEnd
 chooses a fresh inbox name so the new connection can list its current grants even when it uses the
 same bearer. The owner, actor and lifecycle stay the same.
 
+The registry's `resolve` engine starts with the same disclosure read. It checks the current
+publish permissions from the space authority separately. The two sets must permit the same
+request subject for a command to count as callable. The answer does not authorize an invocation.
+
 The discovery decision reader uses receipts for the current creation of the space. The latest
 revision decides, including a legacy Stop at revision zero. An empty, readable receipt history
 means On. An unreadable history or a legacy receipt whose birth cannot be proved makes the

@@ -27,7 +27,7 @@ export const REGISTRY_ENDPOINTS_GRANT: EpCapability = Object.freeze({ endpoint: 
 export const REGISTRY_RESOLVE_GRANT: EpCapability = Object.freeze({ endpoint: REGISTRY_ENDPOINT, command: REGISTRY_RESOLVE_COMMAND });
 
 const SEE_SOURCE = "recorded-ceiling-and-see";
-const RESERVED_ENDPOINTS = [REGISTRY_ENDPOINT, "auth", "delivery", "manager", "artifacts", "tool-results"] as const;
+export const REGISTRY_RESERVED_ENDPOINTS = Object.freeze([REGISTRY_ENDPOINT, "auth", "delivery", "manager", "artifacts", "tool-results"] as const);
 
 /** Where a page's rows came from. `recorded-ceiling`: the caller's recorded issued publish
  *  ceiling, source liveness not checked, so the broker or the endpoint may still refuse a listed
@@ -89,9 +89,7 @@ export interface RegistryResolveInstance extends RegistryInstance {
   protocol: { v: 1 | 2 };
 }
 
-export type RegistryResolveDeclaration = Omit<ClusterCommand, "authorities"> & {
-  effect?: "read" | "write";
-};
+export type RegistryResolveDeclaration = Omit<ClusterCommand, "authorities">;
 
 export interface RegistryResolveVisibleRow extends RegistryEndpointRow {
   owner: string;
@@ -100,7 +98,7 @@ export interface RegistryResolveVisibleRow extends RegistryEndpointRow {
 
 /** Reserved endpoints have no owner binding. */
 export type RegistryResolveReservedRow = Omit<RegistryResolveVisibleRow, "endpoint" | "owner"> & {
-  endpoint: (typeof RESERVED_ENDPOINTS)[number];
+  endpoint: (typeof REGISTRY_RESERVED_ENDPOINTS)[number];
   owner?: never;
 };
 
@@ -197,7 +195,7 @@ const RESOLVE_NAME = {
   type: "string", maxLength: 64, pattern: "^[a-z0-9][a-z0-9.-]*$",
   not: { pattern: "^.*(?:[-.]$|\\.[.-]|-\\.)" },
 } as const;
-const RESERVED_NAME = { enum: RESERVED_ENDPOINTS } as const;
+const RESERVED_NAME = { enum: REGISTRY_RESERVED_ENDPOINTS } as const;
 const BOUND_NAME = { ...RESOLVE_NAME, allOf: [{ not: RESERVED_NAME }] } as const;
 const DIGEST = { type: "string", pattern: "^sha256:[0-9a-f]{64}$" } as const;
 const COMMAND_NAME = { type: "string", pattern: "^[a-z0-9-]{1,32}$", not: { const: "describe" } } as const;
