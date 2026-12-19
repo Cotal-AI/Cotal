@@ -7,8 +7,8 @@ import { LIVENESS_PLANES } from "./liveness.js";
 import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
-import { acceptedReadGrant } from "./issued-authority.js";
-import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
+import { acceptedReadGrant, issuedHorizon } from "./issued-authority.js";
+import { REGISTRY_ENDPOINTS_GRANT, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 import { runDriverGrants, runMediatorGrants, runOperatorGrants } from "./run-driver-grants.js";
 import { transferReaderGrants, transferWriterGrants } from "./transfer.js";
 import { artifactDataPermissions, artifactSweeperPermissions } from "./artifact-permissions.js";
@@ -212,18 +212,52 @@ function principalRouteRows(space: string, pr: MintPrincipal, opts: MintOpts, ui
  *  connection nkey (`pr.connId`, which scopes the private reply inbox `_INBOX_<connId>`). Core does NOT
  *  fork on dev-vs-user — the composition root supplies the principal: the auth callout passes the derived
  *  owner + ledger actor + the per-connection ephemeral nkey; the static/dev mint passes
- *  `{owner:"local", actor:<id>, connId:<id>}` via {@link principalOf}. EXPORTED so the callout's injected
- *  `permissionsFor` hook can feed a validated principal straight into the same builder. */
+ *  `{owner:"local", actor:<id>, connId:<id>}` via {@link principalOf}. This projection uses the
+ *  incumbent grants for permission comparisons. Use {@link mintPermissionsFor} when signing. */
 export function permissionsFor(
   profile: Profile,
   space: string,
   pr: MintPrincipal,
   opts: MintOpts,
 ): Record<string, unknown> {
-  return withLegacyPluginChannelDeny(space, profilePermissions(profile, space, pr, opts), opts.pluginChannelsEnabled);
+  return withLegacyPluginChannelDeny(space, profilePermissions(profile, space, pr, opts, "not-activated"), opts.pluginChannelsEnabled);
 }
 
-function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts): Record<string, unknown> {
+export type SeeActivation = "not-activated" | "activated";
+
+/** Projects the permissions to sign. Unlike an incumbent projection, a mint must decide `see`. */
+export function mintPermissionsFor(
+  profile: Profile,
+  space: string,
+  pr: MintPrincipal,
+  opts: MintOpts & { seeActivation: SeeActivation },
+): Record<string, unknown> {
+  const { seeActivation } = opts;
+  if (seeActivation !== "not-activated" && seeActivation !== "activated")
+    throw new Error("mintPermissionsFor: explicit seeActivation is required");
+  return withLegacyPluginChannelDeny(space, profilePermissions(profile, space, pr, opts, seeActivation), opts.pluginChannelsEnabled);
+}
+
+function agentResolveGeneration(opts: MintOpts): string {
+  const generation = opts.listing?.generation ?? (opts.issued?.listing === true ? opts.issued.generation : undefined);
+  if (generation === undefined) throw new Error("mintPermissionsFor: an activated agent requires a listing generation");
+  if (issuedHorizon(generation) <= Math.floor(Date.now() / 1000))
+    throw new Error("mintPermissionsFor: an activated agent requires a live listing generation");
+  return generation;
+}
+
+function conflictsWithSeeSwap(cap: NonNullable<MintOpts["endpointCapabilities"]>[number]): boolean {
+  return (cap.endpoint === REGISTRY_RESOLVE_GRANT.endpoint && cap.command === REGISTRY_RESOLVE_GRANT.command) ||
+    (cap.command === "describe" && !cap.instanceOnly && (cap.routes === undefined || cap.routes.length > 0));
+}
+
+function checkSeeSwap(profile: Profile, opts: MintOpts, seeActivation: SeeActivation): void {
+  if (seeActivation === "activated" && (profile === "agent" || (profile === "deployer" && opts.controlTier === "privileged")) &&
+    opts.endpointCapabilities?.some(conflictsWithSeeSwap))
+    throw new Error("mintPermissionsFor: an activated profile cannot add explicit registry resolve or unpinned describe grants");
+}
+
+function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
   // Guard the connId BEFORE any profile builds `_INBOX_<connId>.>`: in user mode connId is a client-
   // chosen nonce (untrusted), so a metacharacter here would escalate the inbox grant to every inbox.
   // Assert once, for all profiles (each early-returning profile builds its own inbox from pr.connId).
@@ -244,6 +278,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error(`permissionsFor: a listing generation does not ride the "${profile}" view (SPEC 13.15)`);
   if (opts.listing && opts.issued)
     throw new Error("permissionsFor: an issued credential lists under its own generation; a listing generation beside it is refused (SPEC 13.15)");
+  checkSeeSwap(profile, opts, seeActivation);
   if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
     throw new Error("permissionsFor: display labels require a ledger-backed user callout mint with tags and a listing generation");
   if (opts.displayLabelPurge && (profile !== "agent" || !opts.listing || opts.ledgerKind !== "interactive" || !opts.capabilities?.includes(DISPLAY_LABEL_PURGE_SCOPE)))
@@ -402,7 +437,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "issued-store-recreate") return issuedStoreRecreatePermissions(space, pr); // the two issued-authority stores only
   if (profile === "control-caller-privileged") return controlCallerPermissions(space, pr, "privileged", opts); // ps/start reads
   if (profile === "control-caller-admin") return controlCallerPermissions(space, pr, "admin", opts); // any-mode stop/attach
-  if (profile === "deployer") return deployerPermissions(space, pr, opts.controlTier ?? "admin", opts); // spawn -f deploy authority (user-mode view rides privileged)
+  if (profile === "deployer") return deployerPermissions(space, pr, opts.controlTier ?? "admin", opts, seeActivation === "activated");
   if (profile === "session-caller") return sessionCallerPermissions(space, pr, opts.sessionCaller); // one §13.6 session's caller rails
   if (profile === "dm-reader") return dmReaderPermissions(space, pr); // one own dm_ durable, bind-only
   if (profile === "session-serving") return sessionServingPermissions(space, pr, opts.sessionServing); // one §13.6 session's SERVING rails
@@ -602,7 +637,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // seam (the IdP-adapter path) that must AGREE, never a second source of truth for the triple: a
   // divergent value would mint two reply rails on one credential, so it fails loud here.
   const epCaller: EpCaller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid }, opts);
-  const baseline = epBaselineGrantRows(space, epCaller);
+  const baseline = epBaselineGrantRows(space, epCaller, seeActivation === "activated" ? agentResolveGeneration(opts) : undefined);
   pubAllow.push(...baseline.pub);
   if (opts.issued) pubAllow.push(acceptedReadGrant(space, opts.issued.acceptedToken));
   const epSub: string[] = [...baseline.sub];

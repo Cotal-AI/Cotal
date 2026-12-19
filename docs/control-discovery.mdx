@@ -112,6 +112,9 @@ endpoint keep their direct `describe` path. A registry refusal of `not visible` 
 broker reports no registry responder, the agent reports that resolution is not open yet without
 retrying the class `describe`.
 
+Current credential mints keep the existing class `describe` grants. The mint can prepare the
+grant shape for a future `see` cutover, but this release does not activate that shape in any space.
+
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
 full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is

@@ -1,5 +1,10 @@
 # Upgrading a running deployment
 
+## Registry discovery credentials
+
+This update prepares the credential mint for a future `see` cutover. Upgrades and renewals keep
+the existing permission rows and require no credential reissue.
+
 ## Registry discovery decision readers
 
 Upgrade the auth and registry hosts before enabling any owner control that records discovery
