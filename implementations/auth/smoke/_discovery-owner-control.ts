@@ -27,7 +27,8 @@ interface Fixture {
   loseReply(): void;
   setMixed(): void;
   changePolicy(): void;
-  seedLegacy(): void;
+  seedLegacy(state?: Input["state"], revision?: number, changed?: boolean): void;
+  overrideDecision(decision: Snapshot["decision"]): void;
   close(): void;
 }
 
@@ -40,14 +41,15 @@ export const discoveryFixtureInput = (requestId: string, state: Input["state"] =
 const input = discoveryFixtureInput;
 const observed: ObserveClose = async position => ({ ...position, closed: true, laterStartsFenced: true });
 
-export function discoveryControlFixture(space: string): Fixture {
+export function discoveryControlFixture(space: string, account = `account-${space}`): Fixture {
   const dir = mkdtempSync(join(tmpdir(), "cotal-discovery-"));
   const path = join(dir, "operations.json");
-  const scope = { account: `account-${space}`, space };
+  const scope = { account, space };
   const caller = { ...scope, kind: "person", id: owner } as const;
   const standing = new Map([[owner, "tenure-one"]]);
   const uncertain = new Set<string>();
   let legacy: Omit<Receipt, "birth" | "inputDigest" | "effectiveChangeId"> | undefined;
+  let override: Snapshot["decision"] | undefined;
   let policyRevision = 0, onReady = true, lookups = 0, accesses = 0, loseReply = false;
   writeFileSync(path, "[]");
   const operations = () => JSON.parse(readFileSync(path, "utf8")) as Operation[];
@@ -61,19 +63,25 @@ export function discoveryControlFixture(space: string): Fixture {
     const log = operations();
     const writes = receipts(log);
     const effective = writes.findLast(row => row.receipt.changed);
-    const latest = writes.at(-1)?.receipt ?? legacy;
+    const native = writes.at(-1)?.receipt;
+    const latest = native ?? legacy;
+    const legacyCloseOperation = log.findLast(row => row.kind === "legacy-close");
     const decision: Snapshot["decision"] = latest ? {
       state: latest.state, revision: latest.revision,
-      ...("effectiveChangeId" in latest ? { effectiveChangeId: latest.effectiveChangeId as string | null } : {}),
+      ...(native ? { effectiveChangeId: native.effectiveChangeId } : {}),
+      ...(legacy?.changed && legacy.revision === latest.revision ? { legacyChangeRequestId: legacy.requestId } : {}),
+      ...(legacy?.state === "off" && latest.state === "off" && !effective ? { legacyOff: true } : {}),
       ...(effective ? { operation: effective.number } : {}),
     } : { state: "on", revision: 0, effectiveChangeId: null };
-    const { result, append } = decide({ birth, lastOperation: log.length, policyRevision, onReady, decision,
+    const { result, append } = decide({ birth, lastOperation: log.length, policyRevision, onReady, decision: override ?? decision, legacyCloseOperation,
       now: 1000 + log.length, ownerTenure: key => standing.get(key),
-      decisionOperation: number => writes.find(row => row.number === number),
+      closeOperation: number => log.filter(row => row.kind !== "registry-ack").find(row => row.number === number),
       closeAcknowledged: (number, revision) => log.some(row => row.kind === "registry-ack" && row.target === number
         && row.policyRevision === revision && row.outcome === "complete"),
       request: (requestedBirth, id) => {
         lookups++;
+        if (requestedBirth === "prior-birth" && id === legacy?.requestId && legacy)
+          return { status: "committed", receipt: { ...legacy, birth: requestedBirth } };
         if (requestedBirth !== birth) return { status: "absent" };
         const receipt = writes.find(row => row.receipt.requestId === id)?.receipt ?? (legacy?.requestId === id ? legacy : undefined);
         if (receipt) return { status: "committed", receipt };
@@ -91,7 +99,8 @@ export function discoveryControlFixture(space: string): Fixture {
   return { caller, scope, open, discovery, operations, standing, uncertain,
     lookups: () => lookups, accesses: () => accesses, loseReply: () => { loseReply = true; },
     setMixed: () => { onReady = false; }, changePolicy: () => { policyRevision++; },
-    seedLegacy: () => { legacy = { v: 1, revision: 0, state: "off", changed: false,
+    overrideDecision: decision => { override = decision; },
+    seedLegacy: (state = "off", revision = 0, changed = revision > 0) => { legacy = { v: 1, revision, state, changed,
       actor: { kind: "person", id: owner }, tenure: "tenure-one", requestId: "old-stop", at: 1 }; },
     close: () => rmSync(dir, { recursive: true }),
   };
@@ -159,6 +168,45 @@ async function checkReplay(f: Fixture) {
   assert.equal(f.operations().length, 3);
 }
 
+async function checkLegacyRepeat(state: Input["state"]) {
+  const f = discoveryControlFixture(`legacy-${state}`);
+  try {
+    f.seedLegacy(state, 1);
+    const c = f.open();
+    const legacy = { state, revision: 1 };
+    assert.deepEqual(await f.discovery(), legacy);
+    const receipt = await write(f, c, input("repeat", state, 1));
+    assert.equal(receipt.changed, false);
+    assert.equal(receipt.effectiveChangeId, "old-stop");
+    assert.deepEqual(await f.discovery(), { ...legacy, effectiveChangeId: "old-stop" });
+    const original = await read(f, c, "old-stop");
+    assert.equal(original.request?.status, "committed");
+    assert.equal(Object.hasOwn(original.request.receipt, "effectiveChangeId"), false);
+  } finally { f.close(); }
+}
+
+async function checkInvalidSnapshot() {
+  const f = discoveryControlFixture("invalid");
+  try {
+    const c = f.open();
+    for (const decision of [{ state: "off", revision: -1 }, { state: "off", revision: 1, effectiveChangeId: null },
+      { state: "off", revision: 1, effectiveChangeId: "" }] as const) {
+      f.overrideDecision(decision);
+      assert.deepEqual(await c.write(f.caller, input("stop")), { status: "unavailable" });
+      assert.deepEqual(await c.read(f.caller), { status: "unavailable" });
+    }
+    f.seedLegacy("off", 1, false);
+    f.overrideDecision({ state: "off", revision: 1 });
+    assert.deepEqual(await c.write(f.caller, input("no-proven-id")), { status: "unavailable" });
+    assert.deepEqual(await f.discovery(), { state: "off", revision: 1 });
+    f.standing.set(owner, "");
+    const before = f.lookups();
+    assert.deepEqual(await c.write(f.caller, { ...input("empty-tenure"), tenure: "" }), { status: "refused" });
+    assert.equal(f.lookups(), before);
+    assert.deepEqual(f.operations(), []);
+  } finally { f.close(); }
+}
+
 async function checkFence(f: Fixture, foreign: Fixture) {
   const c = f.open();
   await write(f, c, input("first"));
@@ -203,6 +251,16 @@ async function checkMixedAndTenants(f: Fixture, foreign: Fixture) {
   assert.equal(stop.changed, false);
   assert.equal(stop.revision, 0);
   assert.equal(stop.effectiveChangeId, null);
+  assertOffEnforcement((await read(f, c)).current, "pending");
+  assert.equal(await c.reconcileLegacyClose(birth), "complete");
+  assertOffEnforcement((await read(f, f.open())).current, "in-force");
+  assert.equal(await f.open().reconcileLegacyClose(birth), "complete");
+  assert.deepEqual(f.operations().map(row => row.kind), ["decision", "legacy-close", "registry-ack"]);
+  const lookups = f.lookups();
+  const prior = await c.read(f.caller, { birth: "prior-birth", requestId: "old-stop" });
+  assert.equal(prior.status, "read");
+  assert.deepEqual(prior.request, { status: "absent" });
+  assert.equal(f.lookups(), lookups);
   const other = foreign.open();
   const count = foreign.accesses();
   assert.deepEqual(await other.write(f.caller, input("first")), { status: "refused" });
@@ -217,10 +275,14 @@ async function checkMixedAndTenants(f: Fixture, foreign: Fixture) {
 }
 
 export async function checkDiscoveryOwnerControl(): Promise<void> {
-  const fixtures = ["replay", "fence", "mixed", "foreign"].map(discoveryControlFixture);
+  const fixtures = [discoveryControlFixture("replay"), discoveryControlFixture("fence"), discoveryControlFixture("mixed"),
+    discoveryControlFixture("mixed", "foreign-account")];
   try {
     await checkReplay(fixtures[0]!);
     await checkFence(fixtures[1]!, fixtures[3]!);
     await checkMixedAndTenants(fixtures[2]!, fixtures[3]!);
+    await checkLegacyRepeat("off");
+    await checkLegacyRepeat("on");
+    await checkInvalidSnapshot();
   } finally { for (const fixture of fixtures) fixture.close(); }
 }

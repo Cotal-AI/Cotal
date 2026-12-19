@@ -78,6 +78,7 @@ export async function checkDiscoveryHost({ account, server, implementation, call
     await checkDiscoveryLifecycle({ caller, suite, askClosed, openHost, implementation });
     await checkDiscoveryOwnerControl();
     await checkOwnerStopOnBroker(caller, askClosed, openHost, implementation.start);
+    await checkLegacyStopOnBroker(caller, askClosed, openHost, implementation.start);
     suite.check("RB14/16/17/21: owner decisions, numbered close, mixed versions and tenant isolation", true);
   } finally { await fixture?.close(); await authority.close(); }
 }
@@ -130,6 +131,35 @@ async function checkOwnerStopOnBroker(caller: CotalEndpoint, askClosed: () => Pr
       const after = await caller.describeService("auth", { refresh: true });
       assert.equal(after.responder.instanceId, before.responder.instanceId);
       assert.deepEqual([...after.commands.keys()], [...before.commands.keys()]);
+    } finally { await host.close(); }
+  } finally { fixture.close(); }
+}
+
+async function checkLegacyStopOnBroker(caller: CotalEndpoint, askClosed: () => Promise<void>, openHost: OpenFixtureHost,
+  start: RegistryService["start"]): Promise<void> {
+  const fixture = discoveryControlFixture(caller.space);
+  fixture.seedLegacy();
+  let starts = 0;
+  const source = async () => (await fixture.discovery()).state;
+  const countStart: RegistryService["start"] = async inputs => { starts++; return start(inputs); };
+  try {
+    const host = await openHost(source, countStart);
+    try {
+      const control = fixture.open(async position => {
+        const closed = await host.refreshDiscovery();
+        if (closed.state !== "off") return undefined;
+        await askClosed();
+        assert.equal(starts, 0);
+        return { ...position, closed: true, laterStartsFenced: true };
+      });
+      const pending = await control.read(fixture.caller);
+      assert.equal(pending.status, "read");
+      assertOffEnforcement(pending.current, "pending");
+      assert.equal(await control.reconcileLegacyClose(discoveryFixtureBirth), "complete");
+      const confirmed = await fixture.open().read(fixture.caller);
+      assert.equal(confirmed.status, "read");
+      assertOffEnforcement(confirmed.current, "in-force");
+      assert.deepEqual(fixture.operations().map(row => row.kind), ["legacy-close", "registry-ack"]);
     } finally { await host.close(); }
   } finally { fixture.close(); }
 }
