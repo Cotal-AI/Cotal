@@ -7,6 +7,8 @@ import type { KV, KvEntry } from "@nats-io/kv";
 import { RequestError, TimeoutError } from "@nats-io/transport-node";
 import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition, AttentionMode, ChannelMode } from "./types.js";
 import { processRuntime } from "./process-runtime.js";
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
+import { assertValidChannel, isConcreteChannel } from "./subject-grammar.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
@@ -443,6 +445,17 @@ export class EndpointPresence {
     await this.writePresence(true);
   }
 
+  /** The shared roster is not scoped to the reader's plugin grants. Keep the local map intact. */
+  private sharedChannelModes(): Record<string, ChannelMode> | undefined {
+    if (!this.channelModes || !this.parts.connection.withholdPluginModes()) return this.channelModes;
+    const shared = Object.entries(this.channelModes).filter(([channel]) => {
+      if (isRoutedPluginChannel(true, channel) || !isConcreteChannel(channel)) return false;
+      try { assertValidChannel(channel); return true; }
+      catch { return false; }
+    });
+    return shared.length ? Object.fromEntries(shared) : undefined;
+  }
+
   private async writePresence(retryMissing: boolean): Promise<void> {
     if (!this.identity.doRegister || !this.conn.kv) return; // observers watch but never publish their own record
     const p: Presence = {
@@ -459,7 +472,7 @@ export class EndpointPresence {
       activitySince: this.activitySince,
       activeAt: this.activeAt,
       attention: this.attentionMode,
-      channelModes: this.channelModes,
+      channelModes: this.sharedChannelModes(),
       prompts: this.parts.principalServe.servedPrompts(),
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
       sent: this.parts.principalServe.servedSent(),
@@ -927,10 +940,13 @@ export class EndpointPresence {
    *  not show a stale `[focus]` or "locally muted #x" hint - SPEC: attention removed on offline sweep,
    *  channel modes reset on restart. `statusSince` goes too: it dated the live status, and an observer
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
-   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
+   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. So does an `approval` or
+   *  `input` condition: an offline process waits on no one, and a caller must not wait on it. Any other
+   *  condition, such as `auth`, can say why the peer left. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
     const { sleep, ...row } = p;
-    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
+    const waiting = p.condition?.code === "approval" || p.condition?.code === "input";
+    return { ...row, status: "offline", statusSince: undefined, condition: waiting ? undefined : p.condition, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */

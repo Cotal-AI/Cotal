@@ -62,6 +62,7 @@ export { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/cor
 import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart, toolViewDefect, type ToolView } from "@cotal-ai/core";
 import { RUN_STARTED_EVENT, runStartedEventDefect, runStartedValueDefect } from "./run-started.js";
 export { RUN_STARTED_EVENT, RUN_ID_PATTERN, runStartedEventDefect, runStartedReference, runStartedValue } from "./run-started.js";
+import { COMPACTION_EVENT, compactionDefectPath, compactionMarkerDefect } from "./agui-compaction.js";
 
 /**
  * The AG-UI events this plane emits — the MAPPED SUBSET, not the whole protocol.
@@ -160,6 +161,14 @@ export interface CotalMeta {
    * enumeration built from a smaller sample misses, and missing it throws in production.
    */
   turnSource?: "human" | "channel" | "notification" | "sdk" | "auto-continuation" | "unknown";
+  /**
+   * How many images came with the prompt that began this run, on its `RUN_STARTED` only: an integer
+   * from 1 to `AGENT_TURN_IMAGES_MAX`, and absent when none did. A count and nothing else: no path,
+   * no reference, no media type and no bytes. A prompt typed with more images attached than a turn
+   * may carry reports that bound. It is what a viewer shows for a turn whose only content was
+   * images, which publishes no text message.
+   */
+  images?: number;
   /** What was cut to fit the wire, and how big it was. Set only by the sizing path. */
   truncated?: { field: string; originalBytes: number };
   /**
@@ -196,11 +205,15 @@ export const TOOL_RESULT_EVENT = "cotal.toolResult";
  * emitter alone writes it, for a call it classified as `cotal_run` by tool identity, and it carries
  * the call id and the run id and nothing else: no endpoint, no Manager instance, no result text.
  *
+ * The context compaction marker, {@link COMPACTION_EVENT}. It says that the app compacted the agent's
+ * context inside this run, and how that ended. Its value is an attempt id, a phase and an optional
+ * reason, and the closed schema refuses a summary, instructions, error text or counts.
+ *
  * Earlier revisions held `cotal.ask.opened` and `cotal.ask.settled`. Both were removed when ask
  * state left this plane, because nothing consumed them: the board answers what is owed, the plane
  * carries what is happening. They do not come back without a consumer.
  */
-export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT, RUN_STARTED_EVENT];
+export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT, RUN_STARTED_EVENT, COMPACTION_EVENT];
 
 /** The envelope version. One frame declares the AG-UI vocabulary version it was built against. */
 export const AGUI_PROTOCOL = "ag-ui/0.0.57";
@@ -432,6 +445,10 @@ export class AguiBrackets {
           const id = (e.value as { toolCallId: string }).toolCallId;
           if (this.tools.has(id))
             throw new AguiVocabularyError(`${RUN_STARTED_EVENT} for "${id}" while its call is still open`);
+        }
+        if (e.name === COMPACTION_EVENT) {
+          const defect = compactionMarkerDefect(e as { value?: unknown; rawEvent?: unknown });
+          if (defect !== undefined) throw new AguiVocabularyError(`${COMPACTION_EVENT} ${defect}`);
         }
         return;
 
@@ -1252,6 +1269,8 @@ export function toolResultValue(value: unknown): { toolCallId: string; isError?:
  *    `{ toolCallId, isError? }` and nothing more, so the marker cannot carry
  *    tool output past the fence that drops the result, and of one named
  *    {@link RUN_STARTED_EVENT}, which must be `{ toolCallId, runId }`.
+ * 4. The `value` of a `CUSTOM` named {@link COMPACTION_EVENT}, which must be
+ *    `{ attemptId, phase, reason? }` and nothing more.
  *
  * Returns the dotted path of the first unknown property found, e.g.
  * `"recovery"` for a frame-level extra, `"events[0].leaked"` for an
@@ -1289,6 +1308,10 @@ export function extraPropertyPath(part: Record<string, unknown>): string | undef
     if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === RUN_STARTED_EVENT) {
       if ("rawEvent" in e) return `events[${i}].rawEvent`;
       const defect = runStartedValueDefect(e.value);
+      if (defect !== undefined) return `events[${i}].${defect}`;
+    }
+    if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === COMPACTION_EVENT) {
+      const defect = compactionDefectPath(e);
       if (defect !== undefined) return `events[${i}].${defect}`;
     }
   }

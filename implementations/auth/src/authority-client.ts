@@ -108,7 +108,18 @@ export function authorityWriterGrants(space: string, connId: string): { publish:
   const base = baseAuthorityWriterGrants(space, connId);
   // Chat admission and the chat sweep run on this writer: the holder index, the owner quota and
   // the sweep cursor, each an exact-arity family (SPEC 13.9). Derived host writers do not get them.
-  return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, `$KV.${epAuthBucket(space)}.conn.>`, ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
+  //
+  // The §13.6 SESSION EXPIRY SWEEP also runs here, and only here: it revokes a per-session
+  // credential by name, which needs the `cred.>` and `epcred.>` writes of the base, and a callout
+  // replica holds neither, so a replica reads these rows and never sweeps them. The sweep adds the
+  // sessions store's leader-served reads and ONE write family, `session.>`, which is every key of
+  // that store: the rows it transitions and marks. It creates no consumer on that stream in any
+  // form, and holds no delete.
+  return { publish: [...base.publish, `$KV.${epAuthBucket(space)}.sessionconn.*`, `$KV.${epAuthBucket(space)}.consent.*`, `$KV.${epAuthBucket(space)}.conn.>`,
+    `$JS.API.STREAM.INFO.KV_${sessionsBucket(space)}`,
+    `$JS.API.STREAM.MSG.GET.KV_${sessionsBucket(space)}`,
+    `$KV.${sessionsBucket(space)}.session.>`,
+    ...chatAuthorityWriteSubjects(space)], subscribe: base.subscribe };
 }
 
 /** Host-private environment reservation writer. It adds manager gates and multi-segment operation

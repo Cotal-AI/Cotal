@@ -16,10 +16,10 @@
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AGUI_EVENT_TYPE, JsonlFileSource, StreamedParts, type AguiEvent, type Merged } from "@cotal-ai/connector-core";
+import { AGUI_EVENT_TYPE, AguiBrackets, JsonlFileSource, StreamedParts, type AguiEvent, type Merged } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
-import { ClaudeStreamOrder, ClaudeStreamPrimer, claudeStreamKey } from "../src/claude-stream.js";
+import { ClaudeStreamOrder, ClaudeStreamPrimer, StreamJournal, claudeStreamKey } from "../src/claude-stream.js";
 import { ClaudeStructuredTransport, STRUCTURED_FRAME_BYTES } from "../src/structured-transport.js";
 import { StructuredRunEvents } from "../src/structured-events.js";
 // @ts-expect-error the mod is plain JavaScript with no declarations
@@ -200,18 +200,43 @@ const readBytes = () => Number(/^rchar:\s*(\d+)/m.exec(readFileSync("/proc/self/
   }
 }
 
+{
+  const dir = mkdtempSync(join(tmpdir(), "cotal-claude-rebind-"));
+  const journal = new StreamJournal({ path: async (id) => join(dir, `${id}.deltas`), wake: () => {} });
+  try {
+    const old = join(dir, `${P}.jsonl`);
+    const current = join(dir, `${Q}.jsonl`);
+    for (const path of [old, current]) writeFileSync(path, "");
+    await journal.open(old);
+    const delayed = { session: P, transcript: old, key: k1, text: "delayed" };
+    const { journalPath } = await journal.open(current);
+    const fresh = { session: Q, transcript: current, key: k1, text: "fresh" };
+    journal.deltas([delayed, { ...fresh, session: P, text: "wrong session" },
+      { ...fresh, transcript: join(dir, "other", `${Q}.jsonl`), text: "wrong path" }, fresh]);
+    journal.endStreams();
+    const record = JSON.parse(readFileSync(journalPath, "utf8"));
+    check("a late helper cannot write into another conversation even with the same prompt key",
+      same(record.deltas, [{ key: k1, kind: "text", text: "fresh" }]) && same(record.ends, [k1]), record.deltas);
+  } finally {
+    journal.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 console.log("\nthe mod's relay");
 {
   type Handler = ($: unknown, e: Record<string, unknown>, next: (e: unknown) => Promise<unknown>) => Promise<unknown>;
   let handler: Handler | undefined;
   register((event: string, h: Handler) => { if (event === "classic.MessageDisplay") handler = h; });
   const relayed: Array<{ argv: string[]; frame: { id: string; op: string; deltas: Array<{ key: string; text: string }> } }> = [];
+  const native = { session_id: "ef5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a003", transcript_path: "/tmp/ef5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a003.jsonl" };
   const $ = {
+    session: { id: async () => native.session_id },
     plugin: { root: "/plugin" },
     clock: { after: (ms: number, fn: () => void) => { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; } },
     process: { run: async (argv: string[], init: { stdin: string }) => { relayed.push({ argv, frame: JSON.parse(init.stdin) }); return { exitCode: 0 }; } },
   };
-  const flush = (e: Record<string, unknown>) => handler!($, e, async () => ({}));
+  const flush = (e: Record<string, unknown>) => handler!($, { ...native, ...e }, async () => ({}));
   streamTo({ route: "/tmp/cotal-claude-cmd-1000/1-2.sock", id: "abcdefghijklmnopqrstuvwxyz" }, "/bundled runtime/cotal-node");
   await flush({ prompt_id: P, message_id: "m-a", index: 0, final: false, delta: "one\n" });
   await flush({ prompt_id: P, message_id: "s-a", agent_id: "agent-1", index: 0, final: true, delta: "subagent\n" });
@@ -229,6 +254,38 @@ console.log("\nthe mod's relay");
   check("...answers under the seat's stream id through the reader helper, at most one relay per 250 ms",
     relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["/bundled runtime/cotal-node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
     relayed.map((r) => r.argv));
+
+  let end: Handler | undefined;
+  const wake = await import(new URL("../hooks/native-wake.js", import.meta.url).href);
+  wake.register((event: string, h: Handler) => { if (event === "session.end") end = h; });
+  const session = { session: { id: async () => "old" }, state: { get: async () => ({}), set: async () => ({}) } };
+  const replacement = { route: relayed[0]!.argv[3]!, id: "zyxwvutsrqponmlkjihgfedcba" };
+  const run = $.process.run;
+  for (const change of ["reader replacement", "clear on the same reader"]) {
+    // Hold the first answer so a buffered line and an unfinished hook span the change.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    $.process.run = async (...args) => { const result = await run(...args); await held; return result; };
+    const message = { prompt_id: Q, message_id: "m-d" };
+    await flush({ ...message, delta: "first" });
+    const before = relayed.length;
+    await flush({ ...message, delta: "pending" });
+    await handler!($, { ...native, ...message, delta: "in hook" }, async () => {
+      if (change === "reader replacement") streamTo(replacement, "/bundled runtime/cotal-node");
+      else await end!(session, { reason: "clear" }, async () => ({}));
+      return {};
+    });
+    const nextPrompt = change === "reader replacement" ? P : Q;
+    await flush({ session_id: P, transcript_path: `/tmp/${P}.jsonl`, prompt_id: nextPrompt, message_id: "old", delta: "late" });
+    await flush({ prompt_id: nextPrompt, message_id: "m-e", delta: "fresh" });
+    release();
+    await new Promise((r) => setTimeout(r, 500));
+    const received = relayed.slice(before).map((r) => r.frame);
+    check(`${change}: only fresh text reaches the reader`, same(received, [
+      { id: replacement.id, op: "deltas", deltas: [{ session: native.session_id, transcript: native.transcript_path,
+        key: claudeStreamKey(nextPrompt, 1), text: "fresh" }] },
+    ]), received);
+  }
 }
 
 console.log("\nthe structured Claude stream");
@@ -252,6 +309,79 @@ console.log("\nthe structured Claude stream");
   check("structured stream and canonical assistant text merge exactly once", emitted.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("") === "one two", emitted);
   check("structured subagents, unarmed reasoning and duplicate terminals publish nothing", !JSON.stringify(emitted).includes("private reasoning") && !JSON.stringify(emitted).includes("child output") && emitted.filter((e) => e.type === "RUN_FINISHED").length === 1, emitted);
   check("the structured journal keeps Cotal tool markers but no private payload", emitted.some((e) => e.type === "TOOL_CALL_START") && !JSON.stringify(emitted).includes("hidden"), emitted);
+}
+
+console.log("\nthe structured Claude compaction");
+{
+  const SUMMARY = "SYNTHETIC-COMPACTION-SUMMARY-TEXT-NOT-A-SECRET";
+  const status = (value: Record<string, unknown>) => ({ type: "system", subtype: "status", ...value });
+  const run = (script: (frame: (v: Record<string, unknown>) => void, run: StructuredRunEvents) => void) => {
+    const emitted: AguiEvent[] = [];
+    const r = new StructuredRunEvents("native-thread", "run-1", (frames) => emitted.push(...frames));
+    const brackets = new AguiBrackets();
+    r.start();
+    script((v) => r.frame(v, false), r);
+    r.close("success");
+    let violation: string | undefined;
+    for (const e of emitted) {
+      try { brackets.accept(e); } catch (err) { violation ??= (err as Error).message; }
+    }
+    return { emitted, violation, open: brackets.open, wire: JSON.stringify(emitted) };
+  };
+  const assistant = (id: string, text: string) => ({ type: "assistant", message: { id, content: [{ type: "text", text }] } });
+  const labels = (emitted: AguiEvent[]) => emitted.filter((e) => e.type !== "TEXT_MESSAGE_CONTENT").map((e) =>
+    e.type === "CUSTOM" ? `${(e as unknown as { value: { phase: string } }).value.phase}:${(e as unknown as { value: { attemptId: string } }).value.attemptId}` : e.type);
+
+  const done = run((frame) => {
+    frame(assistant("m1", "before"));
+    frame(status({ status: "compacting", compact_output_chars: 0 }));
+    frame(status({ status: "compacting", compact_output_chars: 4000 }));
+    frame({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 190000, post_tokens: 20000 } });
+    frame(status({ status: null, compact_result: "success" }));
+    frame(assistant("m2", "after"));
+  });
+  check("structured: started once for several compacting statuses, then completed with the same attempt id, in order with the turn's events",
+    JSON.stringify(labels(done.emitted)) === JSON.stringify([
+      "RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_END", "started:run-1:c1", "completed:run-1:c1", "TEXT_MESSAGE_START", "TEXT_MESSAGE_END", "RUN_FINISHED",
+    ]) && done.violation === undefined && !done.open, { labels: labels(done.emitted), violation: done.violation });
+  const markers = done.emitted.filter((e) => e.type === "CUSTOM") as unknown as Array<{ value: Record<string, unknown> }>;
+  check("structured: the marker carries no reason, since the status frames name no trigger",
+    markers.every((m) => Object.keys(m.value).sort().join() === "attemptId,phase"), markers);
+  check("structured: the boundary's token counts are not published", !done.wire.includes("190000") && !done.wire.includes("20000"));
+
+  const failed = run((frame) => {
+    frame(status({ status: "compacting" }));
+    frame(status({ status: null, compact_result: "failed", compact_error: `upstream said ${SUMMARY}` }));
+  });
+  check("structured: a failed compaction publishes failed with the start's attempt id, and the error text is in no frame",
+    JSON.stringify(labels(failed.emitted)) === JSON.stringify(["RUN_STARTED", "started:run-1:c1", "failed:run-1:c1", "RUN_FINISHED"]) && !failed.wire.includes(SUMMARY) && failed.violation === undefined,
+    { labels: labels(failed.emitted), violation: failed.violation });
+
+  const twice = run((frame) => {
+    frame(status({ status: "compacting" }));
+    frame(status({ status: null, compact_result: "success" }));
+    frame(status({ status: "compacting" }));
+    frame(status({ status: null, compact_result: "success" }));
+  });
+  check("structured: a second compaction in the run gets its own attempt id",
+    JSON.stringify(labels(twice.emitted).filter((l) => l.includes(":"))) === JSON.stringify(["started:run-1:c1", "completed:run-1:c1", "started:run-1:c2", "completed:run-1:c2"]), labels(twice.emitted));
+
+  const unanswered = run((frame) => frame(status({ status: "compacting" })));
+  check("structured: a turn that closes with a compaction the app never ended ends it as skipped with the start's attempt id, and closes cleanly",
+    JSON.stringify(labels(unanswered.emitted)) === JSON.stringify(["RUN_STARTED", "started:run-1:c1", "skipped:run-1:c1", "RUN_FINISHED"]) && unanswered.violation === undefined && !unanswered.open, labels(unanswered.emitted));
+
+  const requesting = run((frame) => {
+    frame(status({ status: "requesting" }));
+    frame(status({ status: null }));
+    frame(status({ status: null, permissionMode: "default" }));
+  });
+  check("structured: other statuses publish nothing", !requesting.emitted.some((e) => e.type === "CUSTOM"), labels(requesting.emitted));
+
+  const bare = new Array<AguiEvent>();
+  const idle = new StructuredRunEvents("native-thread", "run-2", (frames) => bare.push(...frames));
+  idle.frame(status({ status: "compacting" }), false);
+  idle.frame(status({ status: null, compact_result: "success" }), false);
+  check("structured: a status with no run open publishes nothing and opens no run", bare.length === 0, bare);
 }
 
 {

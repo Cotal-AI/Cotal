@@ -206,7 +206,12 @@ for (const [label, config, expected] of [
   const calls: Array<{ endpoint: string; opts: { instanceId?: string; target?: { mode: string } } }> = [];
   const agent = new MeshAgent(config);
   (agent as unknown as { ep: unknown }).ep = {
-    describeService: async (endpoint: string, opts: { instanceId?: string }) => {
+    // `discoverService`, the endpoint's own name for it. The port member is called `describeService`
+    // and forwards to `ep().discoverService`, so a fake that offers the port's name offers nothing the
+    // describe path calls: it threw `is not a function`, the tool caught it as a describe failure, and
+    // `calls` stayed empty. Three of the four `generic manager describe` cells then read a stale
+    // `calls.at(-1)` and passed on `undefined === undefined`, which is why only one of them went red.
+    discoverService: async (endpoint: string, opts: { instanceId?: string }) => {
       calls.push({ endpoint, opts });
       return { endpoint, owner: "local", responder: { instanceId, epoch: 0 }, commands: new Map() };
     },

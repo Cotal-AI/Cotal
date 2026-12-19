@@ -153,6 +153,9 @@ export interface LaunchOpts {
    *  recovery keeps `continueSession`, because a seat that never took a turn has no stored session
    *  yet. Manager-internal only, never a CLI/manifest/model-provided field. */
   reopenSession?: string;
+  /** Manager-only evidence for this one launch after a committed preservation cut.
+   * Never accepted from a request or retained for subsequent restarts. */
+  preservedExit?: true;
   /** Publish this session's AG-UI event plane to the agent's own event channel (see
    *  {@link Connector.eventChannel}), so an external observer or UI can read what the agent actually
    *  did as structured events rather than as prose (sets `COTAL_EVENTS`). Defaults to ON for a
@@ -316,6 +319,9 @@ export type LaunchModes = Record<string, boolean | string>;
  *  a manager refuses either when this row does not list it. */
 export interface ModelInfo {
   id: string;
+  /** Other values the harness takes as {@link LaunchOpts.model} for this row, such as the full id an
+   *  alias row resolves to today. A launch that names one is checked against this row. */
+  aliases?: string[];
   name?: string;
   provider?: string;
   description?: string;
@@ -336,6 +342,10 @@ export interface ModelCatalog {
   /** Set by a connector whose install exposes no catalog it can list, saying why and what to pass
    *  instead. The manager reports that connector `supported: false` rather than as a failed read. */
   unavailable?: string;
+  /** Set by a connector whose harness also runs models this list does not show, such as any model a
+   *  custom endpoint serves, saying why. A launch that names only a model the list does not show is
+   *  then left to the harness. */
+  incomplete?: string;
 }
 
 export interface ModelCatalogOpts {
@@ -536,14 +546,31 @@ export interface Connector extends Extension {
   /** Connector-owned setup surface. The base CLI resolves this through the extension registry and
    * never carries a harness's asset names or native install commands itself. */
   readonly setup?: ExtensionRef;
+  /** Start an operator-selected host before the Manager admits seats. Return its async teardown.
+   * The Manager supplies the scope and pinned executables. The connector validates its own settings. */
+  startManagerHost?(opts: {
+    workspace: string;
+    space: string;
+    /** Verified Manager owner for a dedicated signed-in host. Absent for static auth. */
+    owner?: string;
+    binaries: Readonly<Record<string, string>>;
+    settings: Readonly<Record<string, unknown>>;
+  }): Promise<() => Promise<void>>;
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
   /** Optional model catalog hook. The manager calls this for selector UIs and keeps the last answer.
-   *  A launch may still name a model the catalog does not list, but a variant or modes it names are
-   *  checked against the kept catalog, and one its model's row does not list is refused. */
+   *  A launch's model, variant and modes are checked against the kept catalog, and one it does not
+   *  list is refused. Without this hook, or with a catalog that reports none, is incomplete or cannot
+   *  be read, a model named alone is left to the harness, and a variant or modes need a row. */
   listModels?(opts?: ModelCatalogOpts): ModelCatalog | Promise<ModelCatalog>;
+  /** The model the harness runs for `model`, a launch's value that the catalog lists neither as a row
+   *  nor among a row's aliases, as the harness itself resolves it. An alias or spelling it takes comes
+   *  back as the id of the model it runs, and a value it does not know comes back as given. The launch
+   *  is then checked against the row of the answer. A failed answer counts as a catalog that cannot be
+   *  read. Without this hook, such a value is checked as given. */
+  resolveModel?(model: string, opts?: ModelCatalogOpts): string | Promise<string>;
   /** The harness commands and skills its seats run. Absent: they run none, and the manager answers
    *  `supported: false` before launch. */
   readonly commands?: ConnectorCommands;

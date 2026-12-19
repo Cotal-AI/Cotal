@@ -16,7 +16,7 @@ import { contractDigest } from "./canonical.js";
 import { parseServiceRegistrationIdentity, serviceGateApprovalLive } from "./service-gate.js";
 import type { KV } from "@nats-io/kv";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
-import { isCasLoss as isRawCasLoss } from "./endpoint-records.js";
+import { isCasLoss as isRawCasLoss, writeRefusal } from "./endpoint-records.js";
 import { assertLifecycleToken } from "./endpoint-subjects.js";
 import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
 import type { EpGateState, EpIssuanceGate, EpServeLedgerRow } from "./endpoint-service.js";
@@ -35,7 +35,7 @@ export async function createRowByteIdempotent(kv: KV, key: string, value: unknow
     await kv.put(key, enc.encode(bytes), { previousSeq: 0 });
   } catch (e) {
     if (!isRawCasLoss(e))
-      throw new EpEnvelopeError("unavailable", `creating the row ${key} is ambiguous; the mint fails closed (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+      throw writeRefusal(e, key, `creating the row ${key} is ambiguous; the mint fails closed (SPEC 13.1)`);
     const existing = await kv.get(key);
     if (!existing || existing.operation !== "PUT" || dec.decode(existing.value) !== bytes)
       throw new EpEnvelopeError("conflict", `the row ${key} exists with FOREIGN content; a staged name never silently re-binds (SPEC 13.1)`);
@@ -59,7 +59,7 @@ export async function markLedgerRowRevoked(kv: KV, key: string): Promise<"revoke
       return "revoked";
     } catch (e) {
       if (isRawCasLoss(e)) continue;
-      throw new EpEnvelopeError("unavailable", `revoking the row ${key} is ambiguous; the barrier retries (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+      throw writeRefusal(e, key, `revoking the row ${key} is ambiguous; the barrier retries (SPEC 13.1)`);
     }
   }
   throw new EpEnvelopeError("unavailable", `revoking the row ${key} kept losing its pin; retry the barrier (SPEC 13.1)`);
@@ -87,7 +87,7 @@ export async function recordLedgerRowKey(kv: KV, key: string, credentialKey: str
       return "recorded";
     } catch (e) {
       if (isRawCasLoss(e)) continue;
-      throw new EpEnvelopeError("unavailable", `recording the key on the row ${key} is ambiguous; the barrier retries (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+      throw writeRefusal(e, key, `recording the key on the row ${key} is ambiguous; the barrier retries (SPEC 13.1)`);
     }
   }
   throw new EpEnvelopeError("unavailable", `recording the key on the row ${key} kept losing its pin; retry the barrier (SPEC 13.1)`);
@@ -209,7 +209,7 @@ export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: str
         return true;
       } catch (e) {
         if (isRawCasLoss(e)) return false; // a barrier froze/reopened since observation; the mint loses
-        throw new EpEnvelopeError("unavailable", `the serve-issuance gate touch for ${key} is ambiguous; the mint fails closed (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+        throw writeRefusal(e, key, `the serve-issuance gate touch for ${key} is ambiguous; the mint fails closed (SPEC 13.1)`);
       }
     },
     revoke: async (row: EpServeLedgerRow) => {
@@ -341,7 +341,7 @@ export async function saveEndpointRepairCursor(
       return await kv.create(key, bytes);
     } catch (e) {
       if (!isRawCasLoss(e))
-        throw new EpEnvelopeError("unavailable", `creating the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+        throw writeRefusal(e, key, `creating the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1)`);
       const existing = await kv.get(key);
       if (!existing || existing.operation !== "PUT" || dec.decode(existing.value) !== JSON.stringify(cursor))
         throw new EpEnvelopeError("conflict", `the repair cursor ${key} exists with FOREIGN content; refusing to reuse another repair's progress`);
@@ -353,7 +353,7 @@ export async function saveEndpointRepairCursor(
   } catch (e) {
     if (isRawCasLoss(e))
       throw new EpEnvelopeError("conflict", `the repair cursor ${key} lost its CAS; re-observe before skipping any holder`);
-    throw new EpEnvelopeError("unavailable", `writing the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+    throw writeRefusal(e, key, `writing the repair cursor ${key} is ambiguous; the repair stays frozen (SPEC 13.1)`);
   }
 }
 
@@ -371,7 +371,7 @@ export async function deleteEndpointRepairCursor(
   } catch (e) {
     if (isRawCasLoss(e))
       throw new EpEnvelopeError("conflict", `the repair cursor ${key} changed before cleanup; its freeze binding remains required before any later skip`);
-    throw new EpEnvelopeError("unavailable", `cleaning up the repair cursor ${key} is ambiguous; its freeze binding remains required before any later skip: ${(e as Error)?.message ?? String(e)}`);
+    throw writeRefusal(e, key, `cleaning up the repair cursor ${key} is ambiguous; its freeze binding remains required before any later skip`);
   }
 }
 
@@ -486,7 +486,7 @@ export function endpointRegistrationBarrier(
         return token;
       } catch (e) {
         if (isRawCasLoss(e)) return null; // a concurrent barrier froze first
-        throw new EpEnvelopeError("unavailable", `the endpoint gate freeze CAS for ${key} is ambiguous; the registration fails closed (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+        throw writeRefusal(e, key, `the endpoint gate freeze CAS for ${key} is ambiguous; the registration fails closed (SPEC 13.1)`);
       }
     },
     enumerate: async () => {
@@ -560,7 +560,7 @@ export function endpointRegistrationBarrier(
         return true;
       } catch (e) {
         if (isRawCasLoss(e)) return false;
-        throw new EpEnvelopeError("unavailable", `the endpoint gate reopen CAS for ${key} is ambiguous; leave frozen for reconciliation (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+        throw writeRefusal(e, key, `the endpoint gate reopen CAS for ${key} is ambiguous; leave frozen for reconciliation (SPEC 13.1)`);
       }
     },
     progress: {

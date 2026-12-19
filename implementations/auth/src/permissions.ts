@@ -5,7 +5,7 @@
  * enforces the token-specific invariants (derived owner, `act.scope` as the single capability authority)
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
-import { capabilityRole, permissionsFor as corePermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts } from "@cotal-ai/core";
+import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type SeeActivation } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
 import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
@@ -13,7 +13,7 @@ import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
 /** #2312: the identity plane's session decision (see `session-redemption.ts`). */
 export type SessionVerifier = (
   principal: { owner: string; actor: string; lifecycleUid?: string },
-  claim: { endpoint: string; sessionId: string; epoch: number },
+  claim: { endpoint: string; sessionId: string; epoch: number; instanceId?: string },
 ) => Promise<UserTokenSession>;
 
 /** Out-of-band key on a session-caller permission set: the grant expiry (unix seconds) the callout
@@ -34,12 +34,13 @@ export type UserCallerIssuer = (args: {
   mint: (issued: IssuedBinding) => Record<string, unknown>;
 }) => Promise<Record<string, unknown>>;
 
-/** The callout's listing seam (SPEC 13.15, "Listing issuance") for an agent connection or an
- *  unissued `manager-caller` view. `mint` builds the view's set with or without the binding, so
+/** The callout's listing seam (SPEC 13.15, "Listing issuance").
+ *  `mint` builds the view's set with or without the binding, so
  *  the evidence is the set that is signed. */
 export type ListingIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
+  seeActivation: SeeActivation;
   mint: (listing?: ListingBinding) => Record<string, unknown>;
 }) => Promise<Record<string, unknown>>;
 
@@ -123,6 +124,7 @@ export function calloutPermissions(
   resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
   const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
+    const seeActivation: SeeActivation = "not-activated";
     const permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
       corePermissionsFor(profile, space, principal, pluginChannelsEnabled ? { ...opts, pluginChannelsEnabled } : opts);
     if (t.act.view === "service-endpoint")
@@ -181,7 +183,7 @@ export function calloutPermissions(
           throw new Error("callout permissions: session-caller needs the server-side session verifier");
         return verifySession(
           { owner: t.owner, actor: t.act.actor, lifecycleUid: t.act.lifecycleUid },
-          { endpoint: claim.endpoint, sessionId: claim.sessionId, epoch: claim.epoch },
+          { endpoint: claim.endpoint, sessionId: claim.sessionId, epoch: claim.epoch, ...(claim.instanceId !== undefined ? { instanceId: claim.instanceId } : {}) },
         ).then((s) => {
           if (s.exp !== claim.exp) throw new Error("callout permissions: the session row's expiry is not the bearer's session claim");
           return {
@@ -193,7 +195,7 @@ export function calloutPermissions(
       if (t.act.view === "transfer-writer")
         return permissionsFor("transfer-writer", t.space, principal, { transferWriter: t.act.transferWriter! });
       if (t.act.view === "channel-purger" && issueListing)
-        return issueListing({ t, connId, mint: listing => permissionsFor("channel-purger", t.space,
+        return issueListing({ t, connId, seeActivation: "not-activated", mint: listing => permissionsFor("channel-purger", t.space,
           { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
       // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
       // row, which the equality check above already proved is the bearer's lifecycle.
@@ -217,19 +219,12 @@ export function calloutPermissions(
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
             && issueUserCaller ? issueUserCaller({ t, connId,
               ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) })
-            : issueListing ? issueListing({ t, connId, mint: (listing) => mint(listing ? { listing } : {}) }) : mint());
+            : issueListing ? issueListing({ t, connId, seeActivation: "not-activated", mint: (listing) => mint(listing ? { listing } : {}) }) : mint());
       }
-      return permissionsFor(
-        t.act.view,
-        t.space,
-        // The bearer's ledger lifecycle claim rides the principal: an operator INSTRUMENT view
-        // (deployer / control-caller-*) mints lifecycle-keyed ep caller rows (1c.2b) and refuses
-        // to mint without one - the claim was already asserted present + row-current above.
-        { ...principal, lifecycleUid: t.act.lifecycleUid },
-        // The user-mode deployer's ep rows carry the PRIVILEGED instrument set: the manager's
-        // owner-equality launch authorization governs, never the admin any-mode reach.
-        t.act.view === "deployer" ? { controlTier: "privileged" as const } : {},
-      );
+      const viewPrincipal = { ...principal, lifecycleUid: t.act.lifecycleUid };
+      if (t.act.view === "deployer")
+        return mintPermissionsFor("deployer", t.space, viewPrincipal, { controlTier: "privileged", pluginChannelsEnabled, seeActivation });
+      return permissionsFor(t.act.view, t.space, viewPrincipal, {});
     }
     // The ledger row's lifecycleUid rides the PRINCIPAL: core's agent arm mints the lifecycle-keyed
     // dm/dlv/chathist grant names from it (SPEC 13.1) and refuses to mint without one.
@@ -240,16 +235,17 @@ export function calloutPermissions(
     // The principal-route rows key on the row's kind, never a scope token (SPEC 13.21): a parent can
     // hand its scope tokens to the agents it spawns, and it cannot hand them its row kind. A
     // principal found in no ledger row space, such as a chat session, carries no kind and gets none.
-    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding) => permissionsFor(
+    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding) => mintPermissionsFor(
       "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
       { ...aclOpts, capabilities: minted, endpointCapabilities, ...(listing ? { listing } : {}), ...(kind !== undefined ? { ledgerKind: kind } : {}),
         ...(listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
-        ...(listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}) },
+        ...(listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
+        ...(pluginChannelsEnabled ? { pluginChannelsEnabled } : {}), seeActivation },
     );
     // The listing generation is decided on the complete set this connection is minted, endpoint
     // caller rights included, so its evidence is that set.
     const issue = (endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>) =>
-      issueListing ? issueListing({ t, connId, mint: (listing) => mint(endpointCapabilities, listing) }) : mint(endpointCapabilities);
+      issueListing ? issueListing({ t, connId, seeActivation, mint: (listing) => mint(endpointCapabilities, listing) }) : mint(endpointCapabilities);
     if (!resolveEndpointCaller) return issue();
     return resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
       ...(await issue(capabilities)), ...(expiresAt === undefined ? {} : { [ENDPOINT_CALLER_EXP]: expiresAt }),

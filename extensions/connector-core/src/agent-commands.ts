@@ -12,6 +12,7 @@ import type { SentAdmission } from "./sent-store.js";
 import type { SteerDispatcher } from "./steer-lane.js";
 import type { OptionDispatcher } from "./option-lane.js";
 import type { NativeDispatcher } from "./native-lane.js";
+import type { TurnImageStore } from "./turn-image-store.js";
 import { KeyTable, TurnNowStep, type TurnNowLane } from "./turn-now-keys.js";
 import { moveQueue, queueObserver, readQueue } from "./queue-move.js";
 import {
@@ -61,6 +62,8 @@ export interface CommandDispatcher {
    *  `commands` and `usage` answer `supported: false`, and `command`, `turn` and `interrupt` are
    *  `unimplemented` with that cause. Without it, the harness always runs them. */
   unsupported?(): string | undefined;
+  /** Confirmed cause for local status. Never forward the free-form refusal from `unsupported`. */
+  commandIssue?(): "claude-mod-version-mismatch" | undefined;
   /** Called once when the endpoint opens. The dispatcher calls `changed` each time what
    *  {@link unsupported} answers may have changed, and the agent then republishes the commands its
    *  presence says it serves. */
@@ -100,6 +103,10 @@ export interface CommandDispatcher {
   turn?(turn: AgentTurn): Promise<void>;
   /** The harness takes images with a turn. Without it, a `turn` with images is `unimplemented`. */
   readonly images?: boolean;
+  /** Where this connector holds a turn's images, for a harness whose prompt carries text only and
+   *  that reads no file the connector could write. The session reads them back through its own
+   *  Cotal tools, and a host offers `cotal_turn_images` to a connection whose dispatcher has one. */
+  readonly turnImages?: TurnImageStore;
   /** What the harness reports now. A field it has not reported yet is absent. Without it, or while
    *  {@link unsupported} names a cause, `usage` answers `supported: false`. */
   usage?(): Promise<AgentUsage>;
@@ -380,6 +387,38 @@ function waitForFirstCommand(dispatcher: CommandDispatcher, entry: Entry, releas
   timer.unref?.();
 }
 
+/** The lane's command table. It lives beside the lane rather than inside it because it is a mapping
+ *  from command name to an already-built operation, and nothing in it decides lane state. `isClosed`
+ *  is a getter rather than a value: `turn-now` and `interrupt` are answered against whether the lane
+ *  is closed at the moment of the call, not at the moment the table was built. */
+function laneHandlers(deps: {
+  dispatcher: CommandDispatcher | undefined;
+  enqueue: (job: Entry["job"], now?: boolean) => CommandOutput;
+  cancel: (input: CommandIdInput) => CommandStateOutput;
+  known: (id: string) => Entry;
+  step: TurnNowStep;
+  order: Parameters<typeof readQueue>[1];
+  moveKeys: KeyTable<QueueMoveOutput>;
+  isClosed: () => boolean;
+}): EpPrincipalCommandDef[] {
+  const { dispatcher, enqueue, cancel, known, step, order, moveKeys, isClosed } = deps;
+  return [
+    { command: "commands", contract: AGENT_CONTRACTS.commands, handler: () => listCommands(dispatcher) },
+    { command: "command", contract: AGENT_CONTRACTS.command, handler: (ctx) => runCommand(ctx, dispatcher, enqueue) },
+    { command: "command-cancel", contract: AGENT_CONTRACTS["command-cancel"], handler: (ctx) => cancel(ctx.request.args as unknown as CommandIdInput) },
+    { command: "command-state", contract: AGENT_CONTRACTS["command-state"], handler: (ctx) => ({ state: known((ctx.request.args as unknown as CommandIdInput).id).state }) },
+    { command: "turn", contract: AGENT_CONTRACTS.turn, handler: (ctx) => queueTurn(ctx, dispatcher, enqueue) },
+    { command: "turn-now", contract: AGENT_CONTRACTS["turn-now"], handler: (ctx) => turnNow(ctx, dispatcher, isClosed(), step) },
+    { command: "queue", contract: AGENT_CONTRACTS.queue, handler: (ctx) => readQueue(ctx, order) },
+    { command: "queue-move", contract: AGENT_CONTRACTS["queue-move"], handler: (ctx) => {
+      notSelf(ctx, "reorders its own queue");
+      return moveQueue(ctx, order, moveKeys);
+    } },
+    { command: "interrupt", contract: AGENT_CONTRACTS.interrupt, handler: (ctx) => interrupt(ctx, dispatcher, isClosed()) },
+    { command: "usage", contract: AGENT_CONTRACTS.usage, handler: () => readUsage(dispatcher) },
+  ];
+}
+
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
  *  id its spawn named, and waits until the harness runs commands. */
 export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
@@ -506,21 +545,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   }
 
   return {
-    handlers: [
-      { command: "commands", contract: AGENT_CONTRACTS.commands, handler: () => listCommands(dispatcher) },
-      { command: "command", contract: AGENT_CONTRACTS.command, handler: (ctx) => runCommand(ctx, dispatcher, enqueue) },
-      { command: "command-cancel", contract: AGENT_CONTRACTS["command-cancel"], handler: (ctx) => cancel(ctx.request.args as unknown as CommandIdInput) },
-      { command: "command-state", contract: AGENT_CONTRACTS["command-state"], handler: (ctx) => ({ state: known((ctx.request.args as unknown as CommandIdInput).id).state }) },
-      { command: "turn", contract: AGENT_CONTRACTS.turn, handler: (ctx) => queueTurn(ctx, dispatcher, enqueue) },
-      { command: "turn-now", contract: AGENT_CONTRACTS["turn-now"], handler: (ctx) => turnNow(ctx, dispatcher, closed, step) },
-      { command: "queue", contract: AGENT_CONTRACTS.queue, handler: (ctx) => readQueue(ctx, order) },
-      { command: "queue-move", contract: AGENT_CONTRACTS["queue-move"], handler: (ctx) => {
-        notSelf(ctx, "reorders its own queue");
-        return moveQueue(ctx, order, moveKeys);
-      } },
-      { command: "interrupt", contract: AGENT_CONTRACTS.interrupt, handler: (ctx) => interrupt(ctx, dispatcher, closed) },
-      { command: "usage", contract: AGENT_CONTRACTS.usage, handler: () => readUsage(dispatcher) },
-    ],
+    handlers: laneHandlers({ dispatcher, enqueue, cancel, known, step, order, moveKeys, isClosed: () => closed }),
     get queued() {
       return queued().length;
     },

@@ -1,5 +1,141 @@
 # @cotal-ai/core
 
+## 0.213.1
+
+### Patch Changes
+
+- 39bc23e: A saved position on an isolated plugin channel can now be bound to the routing epoch it was taken
+  in, so a reset cannot make it look valid.
+  
+  A channel can look isolated before and after a reset while the old position no longer names a safe
+  starting point, and the existing reads cannot tell those apart. `channelFrontier(channel,
+  { bindEpoch: true })` returns `{ space, channel, epoch, seq }` instead of a bare number, and
+  `recallChannel` accepts that whole value. It checks the routing projection before and after the
+  read and refuses when the binding is unknown or has changed, including a switch that finished
+  before this connection was cut.
+  
+  Opt-in: passing a number behaves as before and carries no epoch check. Existing callers are
+  unchanged, and the endpoint gains no broker grant.
+- 8f5e1a6: A session-ledger create the Manager could not perform no longer reports the session as already
+  redeemed.
+  
+  The Manager's own session-ledger adapter caught every exception from its create and answered
+  `exists`. That answer is a claim, not a shrug: core's redemption path reads it as the issuing
+  create-CAS having been burned and refuses the attach with `permission-denied`, saying the session is
+  already redeemed and that only an exact replay of the winning grant can re-release it. With a bare
+  catch, every storage failure said that. A publish the connection's grant does not carry, a timeout,
+  a dropped connection, a broker that is not there.
+  
+  Measured on a mixed-version stack: a first attach failed that way before any input, and the message
+  gave the operator no way to tell it from a real replay.
+  
+  Only a lost create-only CAS now answers `exists`. A refused publish answers `permission-denied` with
+  the outcome `not-executed`, and any other failure answers `unavailable` and says the outcome is
+  unknown.
+  
+  The `SessionLedger.createIssuing` contract in core now says this, so the next implementation of that
+  interface is told what `exists` means before it writes a catch. The interface had documented the
+  return values and not the failures, and both implementations had drifted apart on them.
+
+## 0.213.0
+
+### Minor Changes
+
+- f8873a2: A spawn now refuses a model its application's catalog does not list, before anything launches. Before, only a chosen variant or mode was checked, so a spawn that named a model the application could not run started a seat whose first turn failed. A catalog row may now list aliases: Claude lists the model each alias resolves to, so a spawn takes `claude-opus-5-5` as well as `opus`. A connector may also say which model its application runs for a value the list does not show: Claude asks `claude`, so a spawn takes `best`, `opusplan` and the `[1m]` forms as the listed model each runs. A catalog may also say it is incomplete: Claude does so unless it is signed in with a claude.ai subscription, since an API key or another endpoint can serve models its list does not show. The model is left to the application when it lists no catalog, its catalog is incomplete or reports none, or the catalog or that answer cannot be read.
+
+### Patch Changes
+
+- dac9ca7: An agent that stops or drops off the mesh while it waits for an approval or an answer no longer shows as waiting for one. Its offline roster row, in `cotal_roster`, `cotal who`, `cotal ps` and the dashboard, used to keep the `approval` or `input` condition with its age, such as `offline (approval for 7m)`, so a caller could keep waiting on a helper that was already gone. The offline record now drops those two conditions. Other conditions, such as `auth`, stay, because they can say why the agent left.
+- 04b545b: A credential-ledger write the broker refuses is reported as refused, not as ambiguous.
+  
+  The endpoint-serve credential ledger answered every failed write that was not a lost CAS with
+  `unavailable` and the words "is ambiguous", which for most failures is true: a timeout or a dropped
+  connection leaves a write that may have landed, and the caller should retry. A publish the
+  connection's grant does not carry is the opposite. The message never reached the stream, so nothing
+  was written, and a retry cannot change it, because a grant does not move under a retrying caller.
+  
+  Measured on a real broker: the session expiry sweep's serving-half revoke was refused with
+  `Permissions Violation for Publish` and reported as "is ambiguous; the barrier retries", so a
+  barrier reading its own error text retries a permanent wall for as long as it runs.
+  
+  Such a write now answers `permission-denied` with the outcome `not-executed`, and says that the
+  grant does not carry the subject and a retry cannot change it. Every other failure keeps the
+  wording it had. This covers the nine ledger write sites in core and the auth gate touch, which
+  share one classifier so the two cannot word the same refusal differently.
+- 45a5a0b: Prepare credential mints for registry resolution without changing the grants issued today. The dormant mint path binds `resolve` to an agent's listing generation and keeps class `describe` for the five reserved endpoints.
+
+## 0.212.0
+
+### Patch Changes
+
+- beeea77: Agents can resolve an endpoint through the registry when the broker refuses its class describe. The client uses its listing generation, pins an authorized instance and verifies the command schemas. A registry visibility refusal or an absent registry is reported directly.
+- 05252ef: A Manager now writes each session's ledger row under its own serving instance, and its session-ledger credential may no longer write another Manager's row. The credential held a one-token `session.*` grant, so any Manager in a space could overwrite any session's row, a peer's included. It is now also pinned to `session.<instanceId>.*` for the instance it was minted for, and the profile refuses to mint without that pin. The pin comes from the registration's own instance rather than from any new request field, and the one-token grant stays beside it while the unscoped key is still in use, so a Manager of an earlier release keeps working against an updated auth service. The session claim the exchange stamps carries the row's own serving instance rather than the caller's, so the callout re-checks the same row the exchange read.
+
+## 0.211.3
+
+### Patch Changes
+
+- 933fd47: Prepare the registry to resolve endpoints according to the caller's visibility and current call rights. The answer engine checks the recorded ceiling first and keeps hidden replies free of cluster digests and command-to-instance mappings. Registry hosts continue to serve revision 1.
+
+## 0.211.2
+
+### Patch Changes
+
+- c6bea2f: Keep a credential's history and stream reads inside the channels its read policy allows, when an issuer passes the channel-policy inputs. A pinned history create that overlaps a read forbid is omitted and its name is returned for a trusted reader, the delivery bind follows the reads a credential keeps, and an observer or admin given the new `governedRead` input holds only its own history readers and one create per allowed channel. No caller passes these inputs yet, so minted credentials are unchanged.
+- 98a28ff: Add the presence check needed to confirm that an endpoint visibility change is in force. The check names old serving credentials that still need verified eviction and requires repeated clean roster reads over six seconds. Tests also check that serving credentials have no presence write grants. This does not activate endpoint visibility rules or change existing grants.
+- 41a52a1: Prepare registry hosts to honor a recorded discovery Stop in spaces without policy. The read side uses only receipts for the current space birth and refuses listings when the decision cannot be read. The shipped deployment does not yet read or write discovery receipts.
+- 0eff7a2: Core clients can list endpoints from either registry revision 1 or revision 2. The revision 2 contract also defines `resolve` with closed response schemas for each visibility case. Registry hosts continue to serve revision 1.
+- 3eb96a9: A Manager now publishes the anchors of its session signing keys in its own service status, as `sessionAnchors`. The first anchor is in the status the registration writes, and a renewed key signs only after its anchor is written there. If that write fails, the current key keeps signing until its window ends. Core keeps the stored anchors through supervisor writes and through instance writes that name none, within one process epoch. Nothing reads the field yet.
+- d62340c: The auth service now ends sessions that ran out of time. A session is normally closed by the manager serving it; when that manager crashed, was killed or lost its connection, nothing collected the session and both of its per-session credentials stayed presentable until they expired on their own. Every 30 seconds the service walks the session store, sets an expired row to `expired`, revokes both credentials, and retries a credential whose revoke failed on a later pass. It walks with the leader-served stream read and creates no consumer, re-reads each key before acting on it, pins each write to that revision, and never deletes a row. The idle-work census reads the same store, so a space with live or uncollected sessions is no longer reported as settled. SPEC 13.6, 13.9 and 13.12 named the auth store for these rows and now name the dedicated sessions store, which is where they have been written.
+- 3fc07ff: A terminal session's ledger row has a second key under the instance that serves it, `session.<instanceId>.<sessionId>`. The exchange, the callout and the session-connection sweep read that key first where they know the serving instance, and read the older `session.<sessionId>` only where the scoped key has never been written. A deleted scoped row ends the session instead of sending the read to the older key, and a row stored under a scoped key must name that key's instance. The `session-caller` claim gains an optional `instanceId`. Nothing writes the new key yet, so no session is accepted or refused differently after this change.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Minor Changes
+
+- e7f2c9f: Let native MCP enable, disable, and remove offers say whether their effects last for the running session or are saved to harness configuration. Readers that pin the earlier native-controls contract still get the original reply shape.
+
+### Patch Changes
+
+- 0a87edb: Add the channel-policy inputs an issuer uses to lower access rules into an agent's channel rows, and the auth compile that produces them. No caller passes them yet, so minted credentials are unchanged. SPEC §15.4 now states that, when access rules are compiled into a principal's rows, an exact `events.<owner>.<actor>` grant confers that actor's payload reads only to a principal with payload authority over it, and that a channel-side tag, a pattern or `same` never does.
+
+## 0.210.0
+
+### Minor Changes
+
+- 773f5f9: A computer's owner can use the dedicated `agent-apps` scope to read installed harness versions from its hosted Manager. The read checks the running service and does not check sign-in or change any applications.
+
+### Patch Changes
+
+- 7b4ee24: The listing release fence now awaits the connect recheck, so a listing whose parent edge breaks before it commits is refused cleanly. readAcceptedRow reads the Direct Get status code: a missing row is refused as permission-denied, and any other failed read or an empty body throws instead of a JSON parse error.
+- 8251589: Expose the current channel route and the stream position for a channel. Endpoint observers can opt in to reading the route with their existing permissions.
+- b7d4322: Refuse a chat purge of an isolated plugin thread before changing history, labels or saved settings. For reserved chat names, verify that the same legacy routing epoch still applies before each cleanup step.
+- 5c12727: Use the space's channel route when joining, listing and posting to plugin threads. Chat wildcards no longer select plugin threads as destinations. Show that plugin joins use retained history. Keep plugin attention preferences local, so the roster no longer names muted plugin threads in its hints to senders.
+- 3c38fe9: Signed-in endpoints can list their current grants after `CotalEndpoint.reconnect()` even when the bearer has not changed.
+
+## 0.209.0
+
+### Minor Changes
+
+- 10cf0e7: Let a dedicated Linux Manager share one OpenCode 2 server for self-contained assignments that use only direct Cotal tools. Each worker keeps its own mesh identity and native conversation.
+
+## 0.208.0
+
+### Minor Changes
+
+- ba56fe0: Let a dedicated Linux Manager run private OpenCode 2 coding workers without terminal viewers. Ordinary Managers keep their terminal viewers. When an older preserved seat has no session record, recover its original conversation after exit or refuse to start it.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 3321862: The auth callout now records every connection it admits in user mode, so a credential's live connections can be found later. Each one gets a create-only `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` row in the auth store with a lifetime no shorter than the connection's JWT, and a failed write refuses the connect. The service endpoint arm records its connection too, under its native root credential. The auth service and the callout replica write the rows from their existing store connections, and the service callout writer writes the service endpoint rows. Those three connections gain create access to the `conn.` family, and binding the lifecycle registry now refuses a broker below NATS 2.12, which the per-row lifetime needs.
+- 2dfb6eb: A same-lifecycle credential reissue in a policy-enabled space can now rotate the lifecycle's root credential, and nothing calls it yet. The head moves its current root id by a revision-pinned compare-and-swap before the replacement is released, and any change other than a pure widening revokes the superseded root rows without dropping a live connection. The core export `headRotateCurrentRootCredential` takes a `headRevision`, the revision of the head read the caller decided on, and refuses with a conflict when the head is at another revision.
+
 ## 0.207.0
 
 ### Minor Changes

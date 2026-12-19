@@ -283,15 +283,66 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
 async function provisionOnSpace(
   target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
 ): Promise<UserAppResult> {
-  const store = workspaceSecretStore(target.root);
-  const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(store, target.space);
+  const first = await provisionRequest(target, name, session, events, selection, watch);
+  if (!("signedInLate" in first)) return first;
+  await retire(first.signedInLate, (record) => record.state === "creating" && !record.remote?.material);
+  const next = await provisionRequest(target, name, session, events, selection, watch);
+  if ("signedInLate" in next) throw new Error("the pending request could not be replaced after sign-in; it was retained");
+  const replaced = "This computer is now signed in, so the pending request was replaced by one whose approval can survive a restart. The earlier approval link no longer works.";
+  return "pending" in next ? { ...next, reason: [replaced, next.reason].filter(Boolean).join(" ") } : next;
+}
+
+/**
+ * Walk the saved replacement chain to the directory this pass writes in. Each step checks that the
+ * staged replacement is this conversation's, finishes any sign-in its record needs, and prepares it;
+ * a request id seen twice is a corrupt history rather than a loop to tolerate. `heldName` becomes the
+ * proofless name when a prior approval under this label was issued without proof.
+ */
+async function walkReplacementChain(o: {
+  root: string; dir: string; name: string; session: string;
+  expected: Parameters<typeof prepareSavedIdentity>[1];
+  authority: Parameters<typeof prepareSavedIdentity>[2];
+  prepared: Awaited<ReturnType<typeof prepareSavedIdentity>>;
+  saved: SavedIdentity | undefined;
+}): Promise<{ dir: string; reason?: string; resumed?: string; replaces?: string; heldName: string }> {
+  let { dir } = o;
+  let { reason, resumed } = o.prepared;
+  let replaces: string | undefined;
+  let heldName = HELD_APPROVAL_NAME;
+  const visited = new Set<string>();
+  for (let prior = o.prepared.replacement ? o.saved : undefined; prior;) {
+    if (prior.label === o.name && !prior.proof && hasIssuedApproval(prior)) heldName = HELD_PROOFLESS_NAME;
+    replaces = prior.requestId;
+    if (visited.has(replaces)) throw new Error("saved conversation approval history is invalid; no new approval was requested");
+    visited.add(replaces);
+    dir = join(o.root, replacementKey(prior, replaces));
+    const stagedRecord = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
+    if (stagedRecord && (stagedRecord.replaces !== replaces || stagedRecord.session !== o.session || stagedRecord.trust !== o.expected.trust))
+      throw new Error("the saved replacement does not match this conversation; it was retained");
+    if (stagedRecord?.accountKey) await requireResumeLogin(stagedRecord);
+    const staged = await prepareSavedIdentity(dir, o.expected, o.authority);
+    resumed = staged.resumed;
+    reason = staged.reason ?? reason;
+    prior = staged.replacement ? stagedRecord : undefined;
+  }
+  return { dir, reason, resumed, replaces, heldName };
+}
+
+/** One pass. `signedInLate` names a request the authority still holds undecided, made before this
+ *  computer had a sign-in its provider accepts. Such a request carries no proof, and only a new
+ *  request can carry one: the authority holds the first commitment. */
+async function provisionRequest(
+  target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false,
+): Promise<UserAppResult | { signedInLate: string }> {
   const selected = selectSavedApproval(target.space, session, name, selection);
   let { dir } = selected;
   const saved = selected.record;
+  const registered = target;
   if (saved?.remote && saved.session === session) {
-    if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) requireResumeLogin(saved);
-    if (hasIssuedApproval(saved) && saved.trust !== trust(target)) throw new Error(RESUME_UNAVAILABLE);
+    if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
+    if (hasIssuedApproval(saved)) target = await resumeRegistration(saved, target);
   }
+  const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(workspaceSecretStore(target.root), target.space);
   const authority = infra ? undefined : await discoverConversationAuthority(target).catch((error: unknown) => {
     if (saved?.proof && saved.state === "ready")
       throw new Error(`Conversation identity discovery did not confirm the saved authority. The saved identity was retained. ${oneLine((error as Error).message)}${FRESH_CONVERSATION}`, { cause: error });
@@ -309,25 +360,11 @@ async function provisionOnSpace(
   privateDir(root);
   const expected = { name, session, trust: trust(target), selection };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
-  let { reason, resumed } = prepared;
-  let replaces: string | undefined;
-  let heldName = HELD_APPROVAL_NAME;
-  const visited = new Set<string>();
-  for (let prior = prepared.replacement ? saved : undefined; prior;) {
-    if (prior.label === name && !prior.proof && hasIssuedApproval(prior)) heldName = HELD_PROOFLESS_NAME;
-    replaces = prior.requestId;
-    if (visited.has(replaces)) throw new Error("saved conversation approval history is invalid; no new approval was requested");
-    visited.add(replaces);
-    dir = join(root, replacementKey(prior, replaces));
-    const stagedRecord = existsSync(join(dir, RECORD)) ? read(dir) : undefined;
-    if (stagedRecord && (stagedRecord.replaces !== replaces || stagedRecord.session !== session || stagedRecord.trust !== expected.trust))
-      throw new Error("the saved replacement does not match this conversation; it was retained");
-    if (stagedRecord?.accountKey) requireResumeLogin(stagedRecord);
-    const staged = await prepareSavedIdentity(dir, expected, authority);
-    resumed = staged.resumed;
-    reason = staged.reason ?? reason;
-    prior = staged.replacement ? stagedRecord : undefined;
-  }
+  if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
+  const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
+  dir = chain.dir;
+  let { reason, resumed } = chain;
+  const { replaces, heldName } = chain;
   // A reconnect first finishes the previous explicit departure.
   if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
     try { await retireUserApp(dir); }
@@ -355,6 +392,7 @@ async function provisionOnSpace(
       // must advertise connection approval before anything authenticated is sent.
       if (!authority) throw new Error("this mesh has no human approval for a new conversation identity, so none was requested");
       if (!authority.approval) throw new Error("the selected mesh does not advertise connection approval v1; no identity was requested");
+      const accountKey = await account(provider)?.key(target.userAuth!.idp.url);
       mkSecretDir(dir);
       privateDir(dir);
       if (readdirSync(dir).length) throw new Error("conversation identity state is incomplete; it was retained for recovery");
@@ -366,7 +404,7 @@ async function provisionOnSpace(
         consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}), ...(suggestedFor(authority, suggest && !replaces) ? { suggested: CONVERSATION_SUGGESTED } : {}),
         remote: { url: authority.url, idpUrl: target.userAuth!.idp.url, approval: {} },
       };
-      attachResumeProof(record, authority, provider);
+      attachResumeProof(record, authority, accountKey);
       save(dir, record);
       if (process.platform !== "win32") { syncFile(root); syncFile(dirname(root)); }
     }
@@ -386,7 +424,9 @@ async function provisionOnSpace(
       if ("pending" in outcome) {
         record.remote.approval = { pending: outcome.pending.approval };
         save(dir, record);
-        return { pending: outcome.pending, ...(reason ? { reason } : {}) };
+        if (!record.accountKey && authority.resume && await account(provider)?.key(record.remote.idpUrl)) return { signedInLate: dir };
+        const told = [reason, restartNotice(record)].filter(Boolean).join(" ");
+        return { pending: outcome.pending, ...(told ? { reason: told } : {}) };
       }
       if (record.remote.material && JSON.stringify(record.remote.material) !== JSON.stringify(outcome.material))
         throw new Error("conversation identity replay changed its saved lifecycle or grant");
@@ -429,16 +469,20 @@ async function provisionOnSpace(
   } finally { lock.release(); }
 }
 
-function attachResumeProof(record: SavedIdentity, authority: ConversationAuthority, provider: AuthProvider): void {
-  const binding = account(provider);
-  let accountKey: string | undefined;
-  try { accountKey = binding?.key(record.remote!.idpUrl); }
-  catch { return; } // A legacy login without a subject still uses ordinary approval.
-  if (!accountKey) return;
+function attachResumeProof(record: SavedIdentity, authority: ConversationAuthority, accountKey: string | undefined): void {
+  if (!accountKey) return; // A sign-in that names no account still uses ordinary approval.
   record.accountKey = accountKey;
   if (!authority.resume) return;
   const resume = createResumeProof(record);
   if (resume) Object.assign(record, { proof: resume.proof, token: resume.tokenHash });
+}
+
+/** Why an approval of this request could not be taken back after a restart, or nothing when it can. */
+function restartNotice(record: SavedIdentity): string | undefined {
+  if (record.proof || !record.remote) return undefined;
+  const lost = "An approval of this request will not survive a restart of this conversation:";
+  return record.accountKey ? `${lost} the space does not offer approval resume, or this computer cannot keep a resume proof.`
+    : `${lost} this computer has no sign-in that names an account and that the provider accepts.${accountSignInHint(record.remote.idpUrl)} Then connect again; the pending request is replaced.`;
 }
 
 type SavedPreparation = { reason?: string; resumed?: string; replacement?: boolean };
@@ -469,7 +513,8 @@ async function prepareSavedIdentity(dir: string, expected: {
       (changed || previous.tokenHashOnly || previous.consumer.pid !== process.ppid)) {
     if (previous.trust === expected.trust && authority?.approval && matchesSavedAuthority(previous, authority)) {
       if (consumerGone(previous.consumer)) releaseUserApp(dir, false);
-      return replacementApproval(changed ? "This request differs from the saved approval." : "The saved approval has no resume proof.");
+      return replacementApproval(changed ? "This request differs from the saved approval."
+        : `The saved approval has no resume proof: ${previous.accountKey ? "resume was not available" : "this computer had no sign-in the provider accepted"} when it was requested.`);
     }
     throw new Error(RESUME_UNAVAILABLE);
   }
@@ -532,6 +577,37 @@ const FRESH_CONVERSATION = " If the problem persists, use a new conversation to 
 const RESUME_RETRY_MS = 10_000;
 const RESUME_UNAVAILABLE = `The space does not currently offer resume at the saved authority and trust pins. The saved identity was retained.${FRESH_CONVERSATION}`;
 
+/** The registration an issued approval resumes at: the one this computer now records while its
+ *  trust matches, and otherwise the one the person approved. Two addresses are never the same
+ *  address: the original pins are taken only when they hash to the saved trust, and anything else
+ *  refuses here rather than connecting somewhere the approval never saw. The approved registration
+ *  carries a resume of that approval and nothing else, so a record that cannot resume is refused
+ *  here and {@link provisionRequest} refuses every other outcome before it writes or sends. */
+async function resumeRegistration(record: SavedIdentity, current: MeshTarget): Promise<MeshTarget> {
+  if (trust(current) === record.trust) return current;
+  if (!record.proof || !matchesResumeBinding(record, record.proof)) throw new Error(RESUME_UNAVAILABLE);
+  const pins = record.retirementTarget ?? await rebuiltOriginalPins(record, current);
+  const original = pins ? { ...current, ...pins } : undefined;
+  if (!original || trust(original) !== record.trust) throw new Error(RESUME_UNAVAILABLE);
+  return original;
+}
+
+/** A record saved before original pins were stored names its registration only through the exchange
+ *  its identity was issued at. Read that registration from the exchange's own discovery document,
+ *  under the pinned-fetch rules, and keep the one credential path the rebuilt pins name. */
+async function rebuiltOriginalPins(record: SavedIdentity, current: MeshTarget): Promise<RetirementTarget | undefined> {
+  const exchange = record.remote?.material?.exchangeUrl;
+  if (!exchange) return undefined;
+  try {
+    const response = await pinnedFetch(discoveryDocumentUrl(new URL(exchange)).href, "the original conversation registration");
+    if (!response.ok) return undefined;
+    const checked = await checkDiscoveryDocument(response);
+    if (!checked.ok) return undefined;
+    const { space, server, tlsRequired, userAuth } = checked.value;
+    return { space, root: record.root, server, tlsRequired, userAuth: { ...current.userAuth, ...userAuth } };
+  } catch { return undefined; }
+}
+
 function savedApprovalDescription(record: SavedIdentity): string | undefined {
   const decision = record.remote?.material?.approval;
   if (!decision) return undefined;
@@ -546,8 +622,8 @@ function savedApprovalDescription(record: SavedIdentity): string | undefined {
 async function savedSpaceCanResume(record: SavedIdentity): Promise<boolean> {
   if (!record.accountKey || !record.proof || !record.remote?.material || !resumeToken({ ...record, proof: record.proof })) return false;
   try {
-    const target = await resolveTargetOrThrow({ space: record.space, readOnly: true });
-    if (trust(target) !== record.trust || !await isReachable(target.server)) return false;
+    const target = await resumeRegistration(record, await resolveTargetOrThrow({ space: record.space, readOnly: true }));
+    if (!await isReachable(target.server)) return false;
     const authority = requireResumeAuthority(record, await discoverConversationAuthority(target));
     checkConversationMaterial(record.remote.material, authority, record.requestId, record.selection, approvalExpectation(record.remote));
     return true;
@@ -576,19 +652,17 @@ export async function savedUserAppApproval(session: string | undefined): Promise
   const records = [...savedSessionRecords(session)].filter(({ record }) => hasIssuedApproval(record) && record.proof);
   const [record, other] = records.map((entry) => entry.record);
   if (!record?.proof || !record.accountKey || other) return undefined;
-  requireResumeLogin(record);
+  await requireResumeLogin(record);
   return await savedSpaceCanResume(record) ? savedApprovalDescription(record) : undefined;
 }
 
-function requireResumeLogin(record: SavedIdentity): void {
-  let key: string;
-  try {
-    const binding = account();
-    if (!binding) throw new Error("login check unavailable");
-    key = binding.key(record.remote!.idpUrl);
-  } catch (error) {
-    throw new Error("Sign in again with `cotal login` before reconnecting this conversation. The saved identity was retained.", { cause: error });
+async function requireResumeLogin(record: SavedIdentity): Promise<void> {
+  let key: string | undefined;
+  try { key = await account()?.key(record.remote!.idpUrl); }
+  catch (error) {
+    throw new ConversationRequestError(`The sign-in could not be checked with its provider. The saved identity was retained. ${oneLine((error as Error).message)}`, true);
   }
+  if (!key) throw new Error(`Sign in again before reconnecting this conversation.${accountSignInHint(record.remote!.idpUrl)} The saved identity was retained.`);
   if (record.accountKey && record.accountKey !== key)
     throw new Error("This conversation was approved by another account. Sign in with the original account or connect a different conversation for fresh approval. The saved identity was retained.");
 }
@@ -614,7 +688,7 @@ function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuth
 
 async function resumeSavedIdentity(record: SavedIdentity, discovered: ConversationAuthority | undefined): Promise<boolean> {
   if (!record.accountKey) throw new Error("The saved approval does not identify its approving account. Fresh approval is required.");
-  requireResumeLogin(record);
+  await requireResumeLogin(record);
   const material = checkedSavedMaterial(record, requireResumeAuthority(record, discovered), "connect");
   const token = record.proof && resumeToken({ ...record, proof: record.proof });
   if (!token || !material.approval) return false;
@@ -627,7 +701,7 @@ async function resumeSavedIdentity(record: SavedIdentity, discovered: Conversati
   };
   if (await probe()) return true;
   await wait(RESUME_RETRY_MS);
-  requireResumeLogin(record);
+  await requireResumeLogin(record);
   return probe();
 }
 

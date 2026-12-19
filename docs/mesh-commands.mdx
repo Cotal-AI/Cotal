@@ -26,10 +26,11 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 65. 48 commands.
+Cluster `ai.cotal.manager`, revision 66. 49 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
+| [`agent-apps`](#manager-agent-apps)                       | `manager.agent-apps`    | ephemeral | untargeted   |
 | [`vitals`](#manager-vitals)                               | `manager.vitals`        | ephemeral | untargeted   |
 | [`status`](#manager-status)                               | `manager.read`          | ephemeral | untargeted   |
 | [`ps`](#manager-ps)                                       | `manager.read`          | ephemeral | untargeted   |
@@ -78,6 +79,109 @@ Cluster `ai.cotal.manager`, revision 65. 48 commands.
 | [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`         | ephemeral | untargeted   |
 | [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`         | ephemeral | untargeted   |
 | [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`         | ephemeral | untargeted   |
+
+### manager agent-apps
+
+Registered declaration:
+
+```json
+{
+  "name": "agent-apps",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.agent-apps",
+  "inputDigest": "sha256:8d0e03721cf80ef6afa0a7ca4344f11daec5540595ccea6943f841261e2937d4",
+  "outputDigest": "sha256:192adf9845667d3cda8e7183a40ca0696a7660b30bfd131adabbc41a7a11d8b4"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "op"
+  ],
+  "properties": {
+    "op": {
+      "const": "list"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apps"
+  ],
+  "properties": {
+    "apps": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          "state": {
+            "enum": [
+              "installed",
+              "missing",
+              "unreported"
+            ]
+          },
+          "version": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "^[0-9][0-9A-Za-z.+-]{0,79}$"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "installed"
+              }
+            },
+            "required": [
+              "version"
+            ]
+          },
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "missing",
+                  "unreported"
+                ]
+              }
+            },
+            "not": {
+              "required": [
+                "version"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
 
 ### manager vitals
 

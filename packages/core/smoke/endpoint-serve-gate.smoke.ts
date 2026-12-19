@@ -295,8 +295,8 @@ try {
     await alignToSecond();
     const g1 = await mintCreds(auth, gwId, "goal-writer", { goalWriter: { endpoint: ENDPOINT } });
     const g2 = await mintCreds(auth, gwId, "goal-writer", { goalWriter: { endpoint: ENDPOINT } });
-    const s1 = await mintCreds(auth, swId, "session-ledger");
-    const s2 = await mintCreds(auth, swId, "session-ledger");
+    const s1 = await mintCreds(auth, swId, "session-ledger", { sessionLedger: { instanceId: IID } });
+    const s2 = await mintCreds(auth, swId, "session-ledger", { sessionLedger: { instanceId: IID } });
     const cg1 = credsClaims(g1), cg2 = credsClaims(g2), cs1 = credsClaims(s1), cs2 = credsClaims(s2);
     if (cg1.iat !== undefined && cg1.iat === cg2.iat && cg1.iat === cs1.iat && cg1.iat === cs2.iat && cg1.exp !== undefined)
       sameSecondSiblings = { g1, g2, s1, s2, exp: cg1.exp };

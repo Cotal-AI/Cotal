@@ -38,13 +38,20 @@ export type CommandAsk =
 
 export type CommandRequest = CommandAsk & { id: RequestId };
 
-/** Asks the mod to relay the reply text the session streams, as `deltas` answers under this id. The
- *  server sends it once to each reader it accepts, and only a seat that journals the text does. */
-export interface StreamRequest { id: RequestId; op: "stream" }
+/** Without a binding, relay reply deltas and compaction edges for a launched seat. With a binding,
+ *  relay only compaction edges from that conversation. The binding id lives across reader reconnects
+ *  but changes on a new mesh connection. `unstream` releases the matching request. */
+export type StreamRequest =
+  | { id: RequestId; op: "stream"; binding?: { session: string; id: RequestId } }
+  | { id: RequestId; op: "unstream" };
 
 /** Lines of reply text Claude Code showed, under the journal key the mod numbered them with
  *  (`claude-stream.ts`). */
-export interface ModDelta { key: string; text: string }
+export interface ModDelta { session: string; transcript: string; key: string; text: string }
+
+/** One edge of an automatic compaction the session's `session.compact` hook wraps: the mod's own
+ *  attempt id, the phase, and the trigger Claude Code reported. */
+export interface ModCompaction { attemptId: string; phase: "started" | "completed" | "failed" | "skipped"; reason?: "auto" | "manual" }
 
 /** The first line of a reader connection. `mod` is the connector version the reader was built
  *  from; `claude` is the version of the Claude Code session it runs in. */
@@ -62,7 +69,7 @@ export type EnginePlugin = EngineRow<"enabled" | "disabled" | "failed">;
 
 export type ModAnswer =
   | { id: RequestId; op: "list"; commands: ModCommand[] }
-  | { id: RequestId; op: "run"; outcome: "started" }
+  | { id: RequestId; op: "run"; outcome: "started"; output?: string }
   | { id: RequestId; op: "run"; outcome: "refused" | "not-found"; reason: string }
   | { id: RequestId; op: "interrupt"; outcome: "interrupted" | "idle"; reason?: string }
   | { id: RequestId; op: "prompt"; outcome: "submitted" }
@@ -89,7 +96,7 @@ export type ModAnswer =
    *  `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none. */
   | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[];
       session: string; renamable?: true; mode?: string; servers?: EngineServer[]; plugins?: EnginePlugin[]; rewind?: true }
-  /** Each prompt a rewind can return to, by its place in the conversation and a digest of its text. */
+  /** Each prompt a rewind can return to, by its index and a digest of the prompt and conversation snapshot. */
   | { id: RequestId; op: "checkpoints"; points: { index: number; digest: string }[] }
   | { id: RequestId; op: "rewind"; outcome: "restorable" | "loaded" }
   | { id: RequestId; op: "rewind"; outcome: "refused"; reason: string }
@@ -98,6 +105,10 @@ export type ModAnswer =
   | { id: RequestId; op: "rename"; outcome: "refused"; reason: string }
   /** Any number of these answer one {@link StreamRequest}. */
   | { id: RequestId; op: "deltas"; deltas: ModDelta[] }
+  /** One edge of a compaction, under the same stream id as `deltas`. */
+  | ({ id: RequestId; op: "compaction" } & ModCompaction)
+  /** The mod could not deliver an edge of a compaction: the attempts the seat has open lost their feed. */
+  | { id: RequestId; op: "lost" }
   | { id: RequestId; op: "error"; reason: string };
 
 export type ModFrame = ModHello | ModAnswer;
@@ -121,9 +132,12 @@ const EFFORT = /^[a-z]{1,16}$/;
 const MAX_COMMANDS = 2048;
 const MAX_TEXT = 4096;
 const MAX_REASON = 2000;
+/** What a run command printed, in code points. */
+const MAX_OUTPUT = 65536;
 /** `stream:<prompt id>:<n>`, as `claudeStreamKey` builds it. */
 const STREAM_KEY = /^stream:[0-9A-Za-z-]{1,64}:[1-9][0-9]{0,5}$/;
 const MAX_DELTAS = 256;
+const ATTEMPT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 type Fields = Record<string, unknown>;
 
@@ -238,8 +252,10 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     commands(f.commands);
   },
   run(f) {
-    if (f.outcome === "started") only(f, ["id", "op", "outcome"]);
-    else {
+    if (f.outcome === "started") {
+      only(f, ["id", "op", "outcome", "output"]);
+      if (Object.hasOwn(f, "output")) text(f.output, "output", 1, MAX_OUTPUT);
+    } else {
       only(f, ["id", "op", "outcome", "reason"]);
       oneOf(f.outcome, ["refused", "not-found"], "outcome");
       text(f.reason, "reason", 1, MAX_REASON);
@@ -343,10 +359,23 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     if (!Array.isArray(f.deltas) || f.deltas.length === 0 || f.deltas.length > MAX_DELTAS) refuse(`deltas is not 1 to ${MAX_DELTAS} entries`);
     for (const d of f.deltas) {
       if (!isFields(d)) refuse("a delta is not an object");
-      only(d, ["key", "text"]);
+      only(d, ["session", "transcript", "key", "text"]);
+      matches(d.session, SESSION, "session");
+      text(d.transcript, "transcript", 1, 4096);
       matches(d.key, STREAM_KEY, "key");
       if (typeof d.text !== "string" || d.text === "") refuse("a delta's text is not a non-empty string");
     }
+  },
+  compaction(f) {
+    only(f, ["id", "op", "attemptId", "phase", "reason"]);
+    matches(f.id, ID, "id");
+    matches(f.attemptId, ATTEMPT_ID, "attemptId");
+    oneOf(f.phase, ["started", "completed", "failed", "skipped"], "phase");
+    if (Object.hasOwn(f, "reason")) oneOf(f.reason, ["auto", "manual"], "reason");
+  },
+  lost(f) {
+    only(f, ["id", "op"]);
+    matches(f.id, ID, "id");
   },
   error(f) {
     only(f, ["id", "op", "reason"]);

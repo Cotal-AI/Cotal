@@ -1,5 +1,54 @@
 # @cotal-ai/connector-codex
 
+## 0.213.1
+
+### Patch Changes
+
+- ed0b7ce: A Codex app-server that dies now costs one restart, not two. Node reports a child's death twice, as `exit` and then as `close`, and the second report was settling a child the driver had already replaced. The restart budget counted one death as two crashes and launched a third app-server, so a seat could exhaust its three restarts after a single failure.
+
+## 0.213.0
+
+No changes in this release.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+### Patch Changes
+
+- 89e798c: Report that Codex 0.172.0 records steers as user messages and sends them on the next model request. Refresh this information when the app-server restarts.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
 ## 0.207.0
 
 ### Minor Changes

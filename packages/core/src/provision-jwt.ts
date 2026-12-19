@@ -14,7 +14,7 @@ import { isEnvironmentManagerProfile, type EnvironmentManagerGrantPin } from "./
 import { credsClaims, isAccountNkey, isUserNkey, type Identity } from "./identity.js";
 import { type BackupPermissionScope, type RestorePermissionScope } from "./backup.js";
 import type { Profile } from "./provision-permissions.js";
-import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, permissionsFor } from "./provision-permissions.js";
+import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, mintPermissionsFor } from "./provision-permissions.js";
 import { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 
 
@@ -452,6 +452,22 @@ export interface MintOpts {
    *  resolved by the caller). Each becomes a `chat.<id>.<ch>` publish grant. **Default-deny**:
    *  omitted/empty ⇒ no chat publish grant at all — publishing must be declared. */
   allowPublish?: string[];
+  /** Channel names and patterns an access rule lowered for read, besides the exact grants in
+   *  {@link MintOpts.allowSubscribe}. Plain data from the issuer: each one is a live read row and
+   *  a history create, and none confers a payload read (SPEC 15.4). */
+  literalSubscribe?: string[];
+  /** The same for post, besides the exact grants in {@link MintOpts.allowPublish}. */
+  literalPublish?: string[];
+  /** Channels and patterns a read forbid denies on live subscribe (SPEC 15.4). */
+  denySubscribe?: string[];
+  /** Channels and patterns a post forbid denies on publish (SPEC 15.4). */
+  denyPublish?: string[];
+  /** The actors of the principal's own owner whose event channels its read forbids leave open. A
+   *  read deny that overlaps a wide payload or event row replaces that row with one per actor. */
+  eventActors?: string[];
+  /** The channel read rules of an observer or admin credential (SPEC 15.4). Each list means what the
+   *  agent option of the same name means. */
+  governedRead?: { allowSubscribe: string[]; literalSubscribe: string[]; denySubscribe: string[]; eventActors: string[] };
   /** The agent's role — scopes its TASK-queue consumer to svc_<role>. */
   role?: string;
   /** Capabilities declared in the agent file (e.g. `"spawn"`). Each gates a set of manager ep
@@ -560,9 +576,12 @@ export interface MintOpts {
   sessionCaller?: { endpoint: string; sessionId: string; epoch: number };
   /** `session-serving` profile only: the ONE §13.6 session this SERVING credential may
    *  serve — same three coordinates as {@link sessionCaller}, with the rail directions swapped.
-   *  REQUIRED for that profile; ignored by every other. The `session-ledger` profile takes no pin
-   *  at all: it holds no rail, so it has nothing to pin. */
+   *  REQUIRED for that profile; ignored by every other. */
   sessionServing?: { endpoint: string; sessionId: string; epoch: number };
+  /** `session-ledger` profile only: the serving instance whose session rows this ledger credential
+   *  may write. REQUIRED for that profile; ignored by every other. It pins no session, because the
+   *  §13.6 revocation authority outlives any one of them, and no rail, because it holds none. */
+  sessionLedger?: { instanceId: string };
   /** `run-driver` profile only (SPEC 14.6): the ONE run this credential drives, the takeover attempt
    *  it is minted for (names the replay durable), and the driving instance's id and epoch (the
    *  coordinates its timer schedules are addressed by). REQUIRED for that profile; ignored by every
@@ -766,7 +785,7 @@ export async function mintCreds(
   const listing = await prepareStaticListing(auth.space, profile, pr, opts, validDates.exp);
   const perms = profile === "endpoint-serve"
     ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
-    : listing?.permissions ?? permissionsFor(profile, auth.space, pr, opts);
+    : listing?.permissions ?? mintPermissionsFor(profile, auth.space, pr, { ...opts, seeActivation: "not-activated" });
   const userJwt = await encodeUser(
     profile,
     fromPublic(identity.id),
@@ -849,8 +868,8 @@ async function prepareStaticListing(space: string, profile: Profile, pr: MintPri
   if (!pr.lifecycleUid) throw new Error("mintCreds: a listing generation is lifecycle-keyed; mint with opts.lifecycleUid");
   return prepareListing(
     seam,
-    { space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, connId: pr.connId, horizon: exp, sources: [], expiresAt: exp },
-    (binding) => permissionsFor(profile, space, pr, { ...opts, ...(binding ? { listing: binding } : {}) }),
+    { space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, connId: pr.connId, horizon: exp, sources: [], expiresAt: exp, seeActivation: "not-activated" },
+    (binding) => mintPermissionsFor(profile, space, pr, { ...opts, ...(binding ? { listing: binding } : {}), seeActivation: "not-activated" }),
   );
 }
 
@@ -925,7 +944,7 @@ export async function mintPublicUserJwt(
   };
   const perms = profile === "endpoint-serve"
     ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
-    : permissionsFor(profile, auth.space, pr, opts);
+    : mintPermissionsFor(profile, auth.space, pr, { ...opts, seeActivation: "not-activated" });
   const validDates = userValidDates(profile, opts);
   if (validDates.exp === undefined) throw new Error(`mintPublicUserJwt: profile "${profile}" must be bounded`);
   const jwt = await encodeUser(profile, fromPublic(publicId), fromPublic(auth.account.pub),

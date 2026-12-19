@@ -5,7 +5,7 @@ import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-del
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
-import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
+import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
 import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
@@ -96,6 +96,7 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
     ...baselineCallerCapabilities().filter((cap) => cap.endpoint === BASELINE_LIFECYCLE_ENDPOINT),
     ...(caps.includes("spawn") ? spawnCallerCapabilities(pr.owner) : []),
     ...(caps.includes("spawn") ? SPAWN_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command })) : []),
+    ...(caps.includes(MANAGER_AGENT_APPS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_AGENT_APPS_SCOPE }] : []),
     ...(caps.includes(MANAGER_VITALS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_VITALS_COMMAND }] : []),
     ...(caps.includes("run") ? runCallerCapabilities(pr.owner) : []),
     ...(caps.includes("admin") ? operatorInstrumentCapabilities("admin", pr.owner) : []),
@@ -658,6 +659,7 @@ function instrumentEpRows(
   tier: "privileged" | "admin",
   extra: EpCapability[] = [],
   opts: MintOpts = {},
+  reservedDescribe = false,
 ): { pub: string[]; sub: string[] } {
   if (!pr.lifecycleUid)
     throw new Error(`permissionsFor: an operator instrument's ep caller rows are lifecycle-keyed (SPEC 13.1/13.2) - mint with opts.lifecycleUid (mintLifecycleUid()) so the reply rail pins the instrument's own incarnation`);
@@ -665,7 +667,7 @@ function instrumentEpRows(
   const rows = epCallerGrantRows(space, [...operatorInstrumentCapabilities(tier, pr.owner), ...extra], epCaller);
   return {
     pub: [
-      epDescribeAllGrantRow(space, epCaller),
+      ...(reservedDescribe ? epReservedDescribeGrantRows(space, epCaller) : [epDescribeAllGrantRow(space, epCaller)]),
       `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
       ...(opts.issued ? [acceptedReadGrant(space, opts.issued.acceptedToken)] : []),
       ...rows.pub,
@@ -762,7 +764,7 @@ export function endpointServePermissions(space: string, pr: MintPrincipal, opts:
  *  the LIFETIME, not a manager re-check: minted from LOCAL same-checkout auth for one `spawn -f`,
  *  memory-only, dropped after deploy. If it is ever persisted, handed to user-supplied `--creds`, or
  *  reused as a general "read + admin" cred, revisit. */
-export function deployerPermissions(space: string, pr: MintPrincipal, epTier: "privileged" | "admin" = "admin", opts: MintOpts = {}): Record<string, unknown> {
+export function deployerPermissions(space: string, pr: MintPrincipal, epTier: "privileged" | "admin", opts: MintOpts, reservedDescribe: boolean): Record<string, unknown> {
   // The v0.4 ep rows of the deploy authority: static (admin) deploys carry the admin instrument
   // set; the user-mode deployer VIEW (privileged) carries the privileged set PLUS an untargeted
   // `launch` row — its launch stays owner-equality-authorized (the manager's ledger-derived admin
@@ -773,7 +775,7 @@ export function deployerPermissions(space: string, pr: MintPrincipal, epTier: "p
   const pinned = opts.endpointCapabilities ?? [];
   const ep = epTier === "admin"
     ? instrumentEpRows(space, pr, "admin", pinned, opts)
-    : instrumentEpRows(space, pr, "privileged", [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "launch" }, ...pinned], opts);
+    : instrumentEpRows(space, pr, "privileged", [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "launch" }, ...pinned], opts, reservedDescribe);
   const PKV = `KV_${presenceBucket(space)}`, CHKV = `KV_${channelBucket(space)}`;
   const MSHIP = `KV_${membershipBucket(space)}`, MGRKV = `KV_${managerBucket(space)}`;
   const DLVKV = `KV_${deliveryBucket(space)}`;

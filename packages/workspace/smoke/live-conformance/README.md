@@ -59,7 +59,7 @@ cannot show it, with the reason).
 10. With `askPermissions`, a tool call opens a prompt: approve runs the tool, deny does not.
 11. With `reasoningEvents`, reasoning is published.
 12. Tool arguments and results arrive on the payload rail.
-13. `sent` reads back the turn and the command from a second connection (revision 8).
+13. A second owner connection reads `sent` and `sent-item` from the same runtime (revision 8). It checks the turn receipt from cell 3 and the list entry for any command submitted in cell 2.
 14. `steer` joins the running turn, and stale and idle steers are refused (revision 9). When a seat answers `unavailable` with a pending `steer-state` detail, the cell watches `sent` and `sent-item` without sending a second steer and reports `no-evidence` with `NOT REACHED` if it does not settle in time.
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
 16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and MCP writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code lists MCP servers, plugins, its own session, conversation points, settings with the permission mode, rules and hooks through its command mod (Claude Code 2.1.333 or later), with the same private values hidden; tasks and every write except checkpoint preview and restore and session rename are refused, and a second owner connection sees the same catalog.
@@ -152,4 +152,7 @@ COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,1
 is decided by directives in the turn's own text: `ECHO:<token>`, `SLOW:<n>`, `HOLD`,
 `TOOL:<name>:<json>` and `THINK`. It also does what a model does with a harness's own readiness
 instruction ("Call the cotal_orientation tool"), and reads an image the harness hands it as a file.
+An image-only turn replaces the previous prompt. A Read result supplies an image for the current
+turn without counting as an attachment to the next prompt. `pnpm smoke:live-conformance-images` checks the
+image counts and replies on all three APIs, including a text turn after an image.
 A cell that needs a real model's judgement says no evidence on this route.

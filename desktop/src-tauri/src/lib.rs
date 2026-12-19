@@ -17,6 +17,8 @@ mod update_view;
 pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
+#[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
+mod update_run;
 pub mod app_activity;
 pub mod command_line;
 #[cfg(any(feature = "desktop", test))]
@@ -152,6 +154,12 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
+    #[serde(rename = "agent-app-setup")]
+    AgentAppSetup {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+    },
     #[serde(rename = "repair-plan")]
     RepairPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +232,7 @@ impl DesktopRequest {
             Self::AgentApps { .. } => "agent-apps",
             Self::AgentAppInstall { .. } => "agent-app-install",
             Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::AgentAppSetup { .. } => "agent-app-setup",
             Self::RepairPlan { .. } => "repair-plan",
             Self::RepairApply { .. } => "repair-apply",
         }
@@ -290,7 +299,7 @@ impl DesktopRequest {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
         // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
-        if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } = self {
+        if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } | Self::AgentAppSetup { name, .. } = self {
             let bytes = name.as_bytes();
             if bytes.is_empty()
                 || bytes.len() > 64
@@ -299,6 +308,9 @@ impl DesktopRequest {
             {
                 return Err("Invalid application name.".into());
             }
+        }
+        if let Self::AgentAppSetup { space: Some(space), .. } = self {
+            Self::ConnectCheck { space: space.clone() }.validate()?;
         }
         if let Self::AgentAppInstall { name, replace: Some(replace) } = self {
             if name != "codex" || !replace {
@@ -328,7 +340,7 @@ impl DesktopRequest {
 
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSetup { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else if matches!(self, Self::Stop { .. }) {
             300
@@ -563,6 +575,19 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&input).unwrap(),
             "native logout must forward {option} without adding fields"
         );
+    }
+
+    #[test]
+    fn agent_app_setup_validates_the_application_name() {
+        for (name, valid) in [("claude", true), ("connector-2", true), ("", false), ("-x", false), ("Claude", false), ("a b", false), ("../x", false), (&"a".repeat(65)[..], false)] {
+            assert_eq!(DesktopRequest::AgentAppSetup { name: name.into(), space: None }.validate().is_ok(), valid, "{name}");
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup","name":"claude"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup","name":"claude","args":["x"]}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup","name":"claude","space":"team"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-setup","name":"claude","space":"a b"}"#).unwrap().validate().is_err());
+        assert_eq!(DesktopRequest::AgentAppSetup { name: "claude".into(), space: None }.timeout_seconds(), 1200);
     }
 
     #[test]

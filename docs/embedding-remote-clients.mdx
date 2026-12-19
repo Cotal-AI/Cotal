@@ -395,7 +395,7 @@ cluster document, its closure digest and each distinct schema root.
 ### Owner session reader [#owner-session-reader]
 
 `@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
-cluster revision 15. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+cluster revision 16. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
 takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
 `turnNow`, `steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
 `setModel`, `options`, `setOption`, `sentDetail`, `queueOrder`, `queueMove` and `usage`:
@@ -419,15 +419,31 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   `credentialGeneration()` and `watchCredential()`, and includes the dispatch generation on answers
   and refusals. The session drops the old order and refreshes under the new credential. A pending
   move becomes `unknown` and its later answer is ignored.
+- `state().readBackFresh === true` means the kept rows in `readBack` match the current process,
+  credential generation and advertised `sent` counter. A reconnect or credential change clears
+  the flag until the session reads the list again, even if the rows stay the same. A missing
+  `readBackStale` warning alone does not establish freshness. Check `kept` on each row and match
+  a steer by its key, run and original process. A lost reply never authorizes a retry.
+- `sentDetail(id)` returns `agrees: false` and omits the message when the status or refusal code
+  differs from the kept row. The session reads the list again without resending the item.
+  If the queue is open, it refreshes both the list and the order, even during a pending queue read.
+- If a cancellation comes too late, `cancel(id)` keeps the original process's confirmed `started`,
+  `refused` or `unknown` state from the conflict reply. It reads the status if the reply lacks a
+  usable final state.
+- If `cancel(id)` or `follow(id)` is interrupted with an unknown outcome, the call rejects and the
+  session keeps tracking the accepted item. A later list or status read can settle it. If no process
+  answers (`unavailable` with `not-executed`), an unfinished item becomes `lost`.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process
   that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
   whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
   `lost` and is never sent again. A steer whose words wait in the connector's own list is refused
-  with the steer's own state `pending`, which the session records as `taken`. It moves to `started`
-  or `refused` when the seat's `sent` counter moves, and the session reads the list again, so the
-  page needs no second request. `Serves` carries `steerReach` and `steerAs` while the seat serves
+  with the steer's own state `pending`. The call still rejects if the current read-back list
+  already shows `started`, `refused` or `unknown` for that steer. In that case the session shows
+  the final state by the time the caller handles the rejection. Otherwise it shows `taken` until
+  the seat reports the outcome. In either order, the list settles a steer only when its id, key,
+  thread, run and original process match. `Serves` carries `steerReach` and `steerAs` while the seat serves
   steer and says so. A steer keeps its key. Asking again with it is a lookup only once
   the agent has answered for that key, with the steer's item or its own state: the agent binds a key
   when it hands the words over, and then answers what it answered first without handing them over
@@ -439,6 +455,10 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
   age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
   clock set back never makes an expired key young.
+- A turn or command can appear in the read-back list before its reply arrives. The first
+  matching reply keeps the status the current list shows, even if the session never saw
+  `queued`. An id the session held before the call or a second reply naming the same id
+  cannot confirm a new send.
 - The read-back list ends an item with a status and a code and no message. When it ends a turn,
   command or steer as `refused` or `unknown` before the agent's own state has reached the session,
   the item shows the generic text, and the session reads the agent's own reason once with the
@@ -503,6 +523,12 @@ At agent revision 11 the session reads and acts on the agent's native controls
   again.
 - `readNativeActionState(key)` reads how far an action this session sent got, from the process
   that took it.
+
+With revision 16, an `mcp-enable`, `mcp-disable`, or `mcp-remove` offer may say `persistence: "session"`
+for a runtime-only effect or `persistence: "saved"` for a change saved to harness configuration.
+A missing value means the effect's persistence is unknown. A transport uses the new output digest
+only when the reader accepts it and the addressed process declares it in `describe`. Include the
+selected digest in any page cache key. Readers that do not opt in use the original output digest.
 
 The session keeps these rules:
 

@@ -20,7 +20,7 @@ import {
   epPrincipalCallerReplyFilter, epPrincipalGrantRows, epPrincipalNoRespondersSubject, epPrincipalOwnerGrantRows,
   epPrincipalReplySubject, epPrincipalRequestSubject, epPrincipalServeFilter, epPrincipalServeGrantRows, epServeGrantRows,
   isPrincipalAuthority, mintLifecycleUid, parseClusterDocument, parseEndpointReply, parseEndpointRequest, parseEpSubject, permissionsFor,
-  importNativeSubjectPermissions, issuedPermitsPattern, grantOverreach, mintAcceptedToken, mintGeneration, type IssuedCaller,
+  importNativeSubjectPermissions, issuedPermitsPattern, grantOverreach, mintAcceptedToken, mintGeneration, mintPermissionsFor, type IssuedCaller,
   principalRouteCommands, isAgentCommandName, EpEnvelopeError, ContractInvalidError, chatHistDurable, assertValidLabel,
   type EndpointReply, type EndpointRequest, type EpCaller, type EpCapability, type EpPrincipal, type ParsedEpPrincipalRequest, type PromptContent,
 } from "../src/index.js";
@@ -113,10 +113,10 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 15 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 16 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
-check("the agent cluster is ai.cotal.agent revision 15 with the queue commands",
-  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 15
+check("the agent cluster is ai.cotal.agent revision 16 with the queue commands",
+  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 16
   && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices,turn-now,queue,queue-move", agentDoc.commands.map((c) => c.name));
 check("every command is ephemeral, untargeted and without modes",
   agentDoc.commands.every((c) => c.class === "ephemeral" && c.targeted === false && c.modes === undefined));
@@ -537,6 +537,23 @@ const sealedBytes = Buffer.byteLength(await encodeAuthorizationResponse(fromPubl
 console.log(`  interactive fixture at maximum lengths: ${Buffer.byteLength(innerJwt, "utf8")} JWT bytes, ${sealedBytes} sealed response bytes (floor ${MANAGER_START_PAYLOAD_FLOOR})`);
 check("the interactive fixture's sealed callout response at maximum lengths stays under the managed-space payload floor", sealedBytes < MANAGER_START_PAYLOAD_FLOOR, { sealedBytes, floor: MANAGER_START_PAYLOAD_FLOOR });
 
+const fitExp = Math.floor(Date.now() / 1000) + 600;
+const fitListing = { generation: mintGeneration(fitExp), acceptedToken: mintAcceptedToken() };
+const fitPrincipal = { owner: OWNER, actor: ACTOR, connId: callout.connId, lifecycleUid: MAXUID };
+const staticSwap = mintPermissionsFor("agent", MAXSPACE, fitPrincipal, { listing: fitListing, seeActivation: "activated" });
+const staticSwapBytes = await jwtBytes(staticSwap);
+check("the swapped standing baseline fits the CONNECT JWT bound at maximum identity lengths",
+  staticSwapBytes < MAX_MINTED_JWT_BYTES, { staticSwapBytes, bound: MAX_MINTED_JWT_BYTES });
+const userSwap = mintPermissionsFor("agent", MAXSPACE, { ...fitPrincipal, readerId: callout.readerId }, {
+  endpointCapabilities: caps, ledgerKind: "interactive", listing: fitListing, seeActivation: "activated",
+});
+const swappedInner = await encodeUser(ACTOR, holder, account, userSwap as never, { exp: fitExp });
+const swappedSealedBytes = Buffer.byteLength(await encodeAuthorizationResponse(fromPublic(holder.getPublicKey()), fromPublic(server.getPublicKey()), account,
+  { jwt: swappedInner, issuer_account: account.getPublicKey() }, { algorithm: Algorithms.v2 }), "utf8") + 44;
+check("the swapped maximum-capability interactive fixture fits the sealed response bound",
+  swappedSealedBytes > sealedBytes && swappedSealedBytes < MANAGER_START_PAYLOAD_FLOOR,
+  { incumbent: sealedBytes, swapped: swappedSealedBytes, floor: MANAGER_START_PAYLOAD_FLOOR });
+
 // ── the entry point: the package root serves the `agent` endpoint only ──
 check("the package root does not export the general principal serve: CotalEndpoint.servePrincipal serves agent with AGENT_CLUSTER",
   !("servePrincipalRoute" in coreRoot) && typeof coreRoot.CotalEndpoint.prototype.servePrincipal === "function");
@@ -590,7 +607,7 @@ check("turn-now answers { id, stopped, where, ahead?, as }, with ahead exactly w
 
 const TURN_NOW_R13_INPUT = "sha256:52e22be7a9c25a41839d0fa3284b09ef183655d60d1175663df165fb6e36a2ab";
 const TURN_NOW_R14_INPUT = "sha256:ee89302eafcf1f8864fd346ad28c3218dccec6101a705ab9171ebdea404b398f";
-check("revision 15 retains the revision 14 digest of the two-form turn-now input",
+check("the current revision retains the revision 14 digest of the two-form turn-now input",
   agentDoc.commands.find((c) => c.name === "turn-now")?.inputDigest === TURN_NOW_R14_INPUT);
 {
   let receive!: (err: null, msg: { subject: string; data: Uint8Array }) => void;

@@ -1,7 +1,7 @@
 import type { KV, KvEntry } from "@nats-io/kv";
 import { assertLifecycleToken, credRowKey, decodeRecordJson, endpointNameOf, epgateKey, issuanceGateKey, lifecycleHeadKey,
   parseEndpointGate, parseIssuanceGate, parseLedgerRow, parseLifecycleHead, parseNativeUidCustody,
-  parseRecordKey, sessionLedgerKey, uidReservationKey, walkKvLatest,
+  parseRecordKey, sessionLedgerKey, sessionLedgerKeyAt, uidReservationKey, walkKvLatest,
   type EpGateRow, type LifecycleMapping } from "@cotal-ai/core";
 import { readTakeoverIntent, stageIntentKey } from "./credential-ledger.js";
 import { readRetirementIntent } from "./retirement-barrier.js";
@@ -20,15 +20,19 @@ export interface AuthorityQuiescenceObservation {
 
 /** Read-only authority census. Both KVs must be leader-bound and bracketed by the caller's
  * stream-incarnation/sequence stability proof. Ledger expiry is milliseconds, not JWT seconds. */
-export async function observeAuthorityQuiescence(auth: KV, records: KV, pin: {
+export async function observeAuthorityQuiescence(auth: KV, records: KV, sessions: KV, pin: {
   space: string; accountPublicKey: string; nowMs: number;
 }): Promise<AuthorityQuiescenceObservation> {
   const result: AuthorityQuiescenceObservation = { unknown: false, authRecords: 0, lifecycleRecords: 0, liveAuthorityRows: 0, liveRootCredentialRows: 0, unsettledAuthorityRows: 0 };
   if (!Number.isSafeInteger(pin.nowMs) || pin.nowMs < 0) return { ...result, unknown: true };
-  let authEntries: KvEntry[], recordEntries: KvEntry[];
+  let authEntries: KvEntry[], recordEntries: KvEntry[], sessionEntries: KvEntry[];
   try {
     authEntries = await walkKvLatest(auth, ">");
     recordEntries = await walkKvLatest(records, ">");
+    // The session ledger is a store of its own (SPEC 13.6/13.12), so the census walks `session.>`
+    // THERE. Walking the auth store for it reports every space as settled however many sessions it
+    // holds, because that store has carried no session row since the family was split out.
+    sessionEntries = await walkKvLatest(sessions, "session.>");
   } catch { return { ...result, unknown: true }; }
   result.authRecords = authEntries.length;
   result.lifecycleRecords = recordEntries.length;
@@ -68,7 +72,6 @@ export async function observeAuthorityQuiescence(auth: KV, records: KV, pin: {
     } catch { result.unknown = true; }
   }
 
-  const sessions = kvSessionLedger(auth);
   for (const entry of authEntries) {
     try {
       if (family(entry.key, "gate")) {
@@ -98,18 +101,29 @@ export async function observeAuthorityQuiescence(auth: KV, records: KV, pin: {
           result.liveAuthorityRows++;
           if (row.sourceChain.length === 1 && row.sourceChain[0] === "root") result.liveRootCredentialRows++;
         }
-      } else if (family(entry.key, "session")) {
-        put(entry);
-        const sessionId = entry.key.slice(8);
-        if (sessionLedgerKey(sessionId) !== entry.key) throw new Error("invalid session key");
-        const row = await sessions.read(sessionId);
-        if (!row) throw new Error("session vanished");
-        if ((row.state === "issuing" || row.state === "active") && row.exp > pin.nowMs) result.liveAuthorityRows++;
-        const terminal = row.state !== "issuing" && row.state !== "active";
-        if (row.state === "issuing" || row.state === "active" && row.exp <= pin.nowMs ||
-            terminal && (!row.revoked.caller || !row.revoked.serving))
-          result.unsettledAuthorityRows++;
       }
+    } catch { result.unknown = true; }
+  }
+
+  for (const entry of sessionEntries) {
+    try {
+      put(entry);
+      // Both key shapes, read through the ledger bound to the shape the key carries, so a scoped
+      // row is held to the instance its key names exactly as the exchange and the sweep hold it.
+      const parts = entry.key.split(".");
+      const scope = parts.length === 3 ? assertLifecycleToken(parts[1]!, "serving.instanceId") : undefined;
+      const sessionId = parts[parts.length - 1]!;
+      const expected = scope === undefined ? sessionLedgerKey(sessionId) : sessionLedgerKeyAt(scope, sessionId);
+      if (parts.length < 2 || parts.length > 3 || expected !== entry.key) throw new Error("invalid session key");
+      const row = await kvSessionLedger(sessions, scope).read(sessionId);
+      if (!row) throw new Error("session vanished");
+      const live = row.state === "issuing" || row.state === "active";
+      if (live && row.exp > pin.nowMs) result.liveAuthorityRows++;
+      // Unsettled: anything still issuing, anything past its exp that no sweep pass has collected,
+      // and any terminal row whose credentials are not both confirmed revoked.
+      if (row.state === "issuing" || (live && row.exp <= pin.nowMs) ||
+          (!live && (!row.revoked.caller || !row.revoked.serving)))
+        result.unsettledAuthorityRows++;
     } catch { result.unknown = true; }
   }
 

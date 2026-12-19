@@ -2,7 +2,7 @@
 // socket or write to a running child's stdin, so a reader relays the seat server's requests on its
 // stdout and a one-shot helper carries each answer back.
 
-import { streamTo } from './stream.js';
+import { stopStream, streamTo } from './stream.js';
 
 const ALLOW = 'allow';
 const PANEL = 'refuse-panel';
@@ -67,9 +67,23 @@ const NAME = /^\S{1,128}$/u;
 const MAX_COMMANDS = 2048;
 const MAX_TEXT = 4096;
 const MAX_REASON = 2000;
+// What a command printed, as the started answer carries it. The frame line holds it with room to spare.
+const MAX_OUTPUT = 65536;
 
 // How long an interrupt waits for the aborted turn to complete.
 const COMPLETE_MS = 2000;
+
+// How long a remote /compact waits, from the command's return, for Claude Code to begin its
+// compaction and for a compaction that began to end.
+const COMPACT_BEGIN_MS = 10_000;
+const COMPACT_END_MS = 240_000;
+// What a remote /compact answers once Claude Code said how its compaction ended. The mod writes these
+// lines itself: the summary, the instructions, the skip reason, the error and the sizes are never read.
+const COMPACTIONS = {
+  completed: 'Compacted the conversation.',
+  skipped: 'Claude Code skipped the compaction. The conversation is unchanged.',
+  failed: 'The compaction failed in Claude Code.',
+};
 
 const described = new Map();
 let turnId;
@@ -101,6 +115,11 @@ const SETTLES_MAX = 256;
 let handing = false;
 // The main turn whose end went to the hooks beneath with no words waiting. It takes no more.
 let ending;
+// The remote /compact waiting to hear how its compaction ended: `{ began, report }`. Claude Code
+// hands a mod no result for a command, so the `session.compact` hook below reports the first
+// compaction of the main conversation the person's /compact starts while one waits. One typed at the
+// seat in that moment reads the same to a mod.
+let compaction;
 
 // What the model reads above the owner's words.
 export const STEER_NOTE = 'Cotal: your owner sent this from their Session while you work on this turn.';
@@ -165,12 +184,47 @@ async function run($, { command: name, args }) {
   if (!commands.some((entry) => entry.name === name)) return { op: 'run', outcome: 'not-found', reason: `no command named /${name} in this session` };
   const reason = refusal(commands, name);
   if (reason) return { op: 'run', outcome: 'refused', reason };
+  // One /compact waits at a time. A second one runs and answers with no word on how it ended.
+  const watch = name === 'compact' && compaction === undefined ? watchCompaction() : undefined;
+  let ran;
   try {
-    await $.command.run({ command: name, args });
+    ran = await $.command.run({ command: name, args });
   } catch (error) {
+    if (compaction === watch) compaction = undefined;
     return rejected('run', messageOf(error));
   }
-  return { op: 'run', outcome: 'started' };
+  if (name === 'compact') {
+    // What /compact itself printed is not relayed: a mod cannot tell it from the summary.
+    const ended = watch && await compacted($, watch);
+    return { op: 'run', outcome: 'started', ...(ended ? { output: COMPACTIONS[ended] } : {}) };
+  }
+  // A command that opens a panel or starts a turn prints nothing, and its answer carries no output.
+  const printed = typeof ran?.text === 'string' && ran.text !== '' ? clip(ran.text, MAX_OUTPUT) : undefined;
+  return { op: 'run', outcome: 'started', ...(printed !== undefined ? { output: printed } : {}) };
+}
+
+function watchCompaction() {
+  const watch = { began: false };
+  watch.ended = new Promise((resolve) => { watch.report = resolve; });
+  compaction = watch;
+  return watch;
+}
+
+// How the watched compaction ended: 'completed', 'skipped' or 'failed'. Undefined when Claude Code
+// began none within COMPACT_BEGIN_MS of the command's return, or the one it began has not ended
+// COMPACT_END_MS after that return.
+function compacted($, watch) {
+  return new Promise((resolve) => {
+    const give = (ended) => {
+      begin.cancel();
+      end.cancel();
+      if (compaction === watch) compaction = undefined;
+      resolve(ended);
+    };
+    const begin = $.clock.after(COMPACT_BEGIN_MS, () => { if (!watch.began) give(undefined); });
+    const end = $.clock.after(COMPACT_END_MS, () => give(undefined));
+    void watch.ended.then(give);
+  });
 }
 
 const isPrompt = (message) => message.role === 'user' && message.text && !message.toolResults?.length;
@@ -399,25 +453,30 @@ async function engine($) {
 
 const POINTS_MAX = 256;
 
-// A short digest of a prompt's text, so a rewind can check that the point it was offered still holds
-// the same prompt. It is a staleness check, not a secret.
+// A short staleness check, not a secret. The session id and native handles stay inside the mod.
 function digest(text) {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
   return h.toString(16).padStart(8, '0');
 }
 
-// The main conversation's rows since its last compaction, with the handles a rewind needs.
+// A rewind also discards everything after the selected prompt. Bind every point to the whole
+// ordered set of native rows, so a later exchange invalidates even a preview of an unchanged prompt.
 async function conversation($) {
-  const read = await $.session.messages({ id: await $.session.id() });
-  if (!Array.isArray(read)) throw new Error(read?.deny ?? 'Claude Code did not return the conversation');
-  return read;
+  const id = await $.session.id();
+  const messages = await $.session.messages({ id });
+  if (!Array.isArray(messages)) throw new Error(messages?.deny ?? 'Claude Code did not return the conversation');
+  const handles = messages.map(m => m.handle);
+  if (handles.some(h => !h)) throw new Error('Claude Code did not identify every conversation row');
+  const snapshot = digest(JSON.stringify([id, handles]));
+  return { id, messages, pointDigest: m => digest(snapshot + m.text) };
 }
 
 // The prompts a rewind can return to: each by its place in the conversation and its digest.
 async function checkpoints($) {
   // Claude Code keeps at least one row on a plugin's rewind, so the first prompt is no point.
-  const points = (await conversation($)).flatMap((m, index) => index > 0 && isPrompt(m) ? [{ index, digest: digest(m.text) }] : []);
+  const { messages, pointDigest } = await conversation($);
+  const points = messages.flatMap((m, index) => index > 0 && isPrompt(m) ? [{ index, digest: pointDigest(m) }] : []);
   return { op: 'checkpoints', points: points.slice(-POINTS_MAX) };
 }
 
@@ -425,11 +484,12 @@ async function checkpoints($) {
 // keeping the permission mode. With `preview` it only says whether that rewind can run now.
 async function rewind($, { index, digest: expected, preview }) {
   if (turnId !== undefined) return { op: 'rewind', outcome: 'refused', reason: 'a turn is running' };
-  const messages = await conversation($);
+  const { id, messages, pointDigest } = await conversation($);
   const point = messages[index];
-  if (index < 1 || !point || !isPrompt(point) || digest(point.text) !== expected) return { op: 'rewind', outcome: 'refused', reason: 'the conversation no longer has that point' };
+  if (index < 1 || !point || !isPrompt(point) || pointDigest(point) !== expected)
+    return { op: 'rewind', outcome: 'refused', reason: 'the conversation changed; refresh the checkpoints and preview again' };
   if (preview) return { op: 'rewind', outcome: 'restorable' };
-  const loaded = await $.session.load({ id: await $.session.id(), messages: messages.slice(0, index) });
+  const loaded = await $.session.load({ id, messages: messages.slice(0, index) });
   if (loaded.skip !== undefined) return { op: 'rewind', outcome: 'refused', reason: loaded.skip || 'a hook kept the conversation' };
   return { op: 'rewind', outcome: 'loaded' };
 }
@@ -481,6 +541,7 @@ async function answerFor($, request) {
 async function serve($, line, node) {
   const request = JSON.parse(line);
   if (request.op === 'stream') return streamTo(request, node);
+  if (request.op === 'unstream') return stopStream(request);
   const answer = await answerFor($, request);
   if (answer.reason !== undefined) answer.reason = clip(answer.reason, MAX_REASON);
   await $.process.run([node, $.plugin.root + '/dist/command-reader.cjs', 'answer', request.route], {
@@ -573,6 +634,23 @@ export function register(on) {
     if (steers.length > 0 && (await handOver($)) > 0) return { block: STEER_AT_END };
     ending = turnId;
     return next(e);
+  });
+  // The person's /compact on the main conversation, for the remote run that waits on it. Every
+  // other compaction passes through untouched, and so does this one's result. The matcher sets this
+  // hook apart from stream.js's, which the same module registers.
+  on('session.compact', { trigger: 'manual' }, async ($, e, next) => {
+    const watch = compaction;
+    if (e.agentId !== undefined || !watch || watch.began) return next(e);
+    watch.began = true;
+    let result;
+    try {
+      result = await next(e);
+    } catch (error) {
+      watch.report('failed');
+      throw error;
+    }
+    watch.report(result?.skip !== undefined ? 'skipped' : 'completed');
+    return result;
   });
   on('turn.complete', { turnId: /./ }, async ($, e, next) => {
     const completed = await next(e);

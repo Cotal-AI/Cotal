@@ -11,7 +11,8 @@ import { listClaudeSavedSessions } from "./saved-sessions.js";
 const exec = promisify(execFile);
 const READ_TIMEOUT_MS = 10_000;
 const MAX_READER_BYTES = 512 * 1024;
-const QUALIFIED_VERSION = /^2\.1\.332 \(Claude Code\)$/;
+/** The Claude Code versions whose local store and session rows this reader was run against. */
+const QUALIFIED_VERSION = /^2\.1\.33[23] \(Claude Code\)$/;
 
 /** Only these values select the local Linux store. Do not give the independent SDK reader shell
  * preload variables, provider credentials, MCP keys or seat credentials. */

@@ -1,5 +1,98 @@
 # @cotal-ai/registry
 
+## 0.213.1
+
+### Patch Changes
+
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/core@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/core@0.213.0
+
+## 0.212.0
+
+### Patch Changes
+
+- 1a9cc3c: Complete the registry's internal `resolve` answers with instance status, reserved endpoint coverage, and reply limits. The registry continues serving revision 1 until endpoint visibility is activated.
+- Updated dependencies [beeea77]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+
+## 0.211.3
+
+### Patch Changes
+
+- 933fd47: Prepare the registry to resolve endpoints according to the caller's visibility and current call rights. The answer engine checks the recorded ceiling first and keeps hidden replies free of cluster digests and command-to-instance mappings. Registry hosts continue to serve revision 1.
+- Updated dependencies [933fd47]
+  - @cotal-ai/core@0.211.3
+
+## 0.211.2
+
+### Patch Changes
+
+- 41a52a1: Prepare registry hosts to honor a recorded discovery Stop in spaces without policy. The read side uses only receipts for the current space birth and refuses listings when the decision cannot be read. The shipped deployment does not yet read or write discovery receipts.
+- Updated dependencies [c6bea2f]
+- Updated dependencies [98a28ff]
+- Updated dependencies [41a52a1]
+- Updated dependencies [0eff7a2]
+- Updated dependencies [3eb96a9]
+- Updated dependencies [d62340c]
+- Updated dependencies [3fc07ff]
+  - @cotal-ai/core@0.211.2
+
+## 0.211.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.211.1
+
+## 0.211.0
+
+### Patch Changes
+
+- Updated dependencies [0a87edb]
+- Updated dependencies [e7f2c9f]
+  - @cotal-ai/core@0.211.0
+
+## 0.210.0
+
+### Patch Changes
+
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b7d4322]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+  - @cotal-ai/core@0.210.0
+
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+
+## 0.208.0
+
+### Patch Changes
+
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+  - @cotal-ai/core@0.208.0
+
 ## 0.207.0
 
 ### Patch Changes

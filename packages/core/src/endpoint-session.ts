@@ -355,9 +355,17 @@ export interface SessionLedgerRow {
   exp: number;
 }
 
-/** The auth-store key (`session.<sessionId>`, §13.12). */
+/** The sessions-store key a session row was written under before the serving instance scoped it
+ *  (`session.<sessionId>`, §13.12). Every manager's session-ledger credential can write it. */
 export function sessionLedgerKey(sessionId: string): string {
   return `session.${assertSessionId(sessionId)}`;
+}
+
+/** The instance-scoped sessions-store key (`session.<instanceId>.<sessionId>`, §13.6): the serving
+ *  instance owns the subtree under its own id, so a credential narrowed to it writes no other
+ *  manager's sessions. Both tokens are dot-free, so the three segments never run together. */
+export function sessionLedgerKeyAt(instanceId: string, sessionId: string): string {
+  return `session.${assertLifecycleToken(instanceId, "serving.instanceId")}.${assertSessionId(sessionId)}`;
 }
 
 /** The monotonic state grammar: `issuing → active`, `issuing → terminal` (the sweep collecting
@@ -384,7 +392,16 @@ export interface SessionLedger {
    *  projection. `undefined` = no row. */
   read(sessionId: string): MaybePromise<SessionLedgerRow | undefined>;
   /** Create-only CAS of the `issuing` row (naming BOTH credential ids). `"exists"` = the
-   *  one-use is already burned. */
+   *  one-use is already burned.
+   *
+   *  `"exists"` is a CLAIM about the row and an implementation answers it for the lost create-only
+   *  CAS and nothing else. The redemption below reads it as the one-use being burned and refuses
+   *  the attach with "already redeemed; only an exact replay of the winning grant re-releases", so
+   *  an implementation that answers `"exists"` for a write it could not perform makes this layer
+   *  assert that a write happened when none did. Every other failure THROWS, and the redemption
+   *  lets it propagate so the attach fails with the real reason: `writeRefusal` in
+   *  `endpoint-records` builds the refusal, `permission-denied` with `not-executed` for a publish
+   *  the grant does not carry and `unavailable` for anything whose outcome is unknown. */
   createIssuing(row: SessionLedgerRow): MaybePromise<"created" | "exists">;
   /** CAS `issuing → active`. `false` = the row moved under us (a close/sweep/barrier raced the
    *  finalize; the redemption LOSES and releases nothing). */

@@ -34,7 +34,7 @@
     {
       "name": "J3 skip the read-ACL bound on join",
       "file": "extensions/connector-core/src/agent-supervision.ts",
-      "find": "      if (!channelInAllow(this.config.allowSubscribe, ch))\n        return { ok: false, error: `join:",
+      "find": "      if (!channelInAllow(this.config.allowSubscribe, ch, route === \"isolated\"))\n        return { ok: false, error: `join:",
       "replace": "      if (false)\n        return { ok: false, error: `join:",
       "expectRed": "a join outside the caller's read ACL is refused before invoke"
     },

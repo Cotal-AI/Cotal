@@ -314,10 +314,13 @@ export class AgentOwner {
         deliveryLease: (shard) => ep().readDeliveryLease(shard),
         deliveryLeaseHolder: (shard) => ep().deliveryLeaseHolder(shard),
         chatFrontier: () => ep().chatFrontier(),
+        channelRoutingMode: () => ep().channelRoutingMode(),
+        channelFrontier: (channel) => ep().channelFrontier(channel),
         recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
         maxPayload: () => ep().maxPayload,
       },
       call: {
+        readPluginMentionHistory: (pointer) => ep().readPluginMentionHistory(pointer),
         joinChannel: (channel) => ep().joinChannel(channel),
         leaveChannel: (channel, legacy) => ep().leaveChannel(channel, legacy),
         invokeService: (endpoint, command, args, opts) => ep().invokeService(endpoint, command, args, opts),
@@ -325,7 +328,7 @@ export class AgentOwner {
         serviceRailCaller: () => ep().serviceRailCaller(),
         tap: (handler, subject) => ep().tap(handler, { subject }),
         listEndpoints: (input) => ep().listEndpoints(input),
-        describeService: (endpoint, opts) => ep().describeService(endpoint, opts),
+        describeService: (endpoint, opts) => ep().discoverService(endpoint, opts),
       },
     };
   }
@@ -342,7 +345,7 @@ const ASYNC_MEMBERS = new Set([
   "presence.setStatus", "presence.setActivity", "presence.setCondition", "presence.setCardModel", "presence.setCardCwd",
   "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes", "presence.republish",
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
-  "read.deliveryLeaseHolder", "read.chatFrontier", "read.recallChannel",
-  "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
+  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel",
+  "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
   "call.listEndpoints", "call.describeService",
 ]);

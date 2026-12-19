@@ -1,5 +1,74 @@
 # @cotal-ai/connector-opencode
 
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Patch Changes
+
+- 4666233: Every `cotal_*` tool the OpenCode connector registers is withheld from Code Mode, on all three
+  registration paths.
+  
+  OpenCode's Code Mode tool, `execute`, runs JavaScript that calls other tools, and whatever it calls
+  becomes part of `execute`'s own payload. The withholding that keeps Cotal tool results out of
+  stored payloads is keyed on the tool's name, so a Cotal tool reached through `execute` is stored
+  under a name the withholding does not match, and its result is kept. `options.codemode: false` is
+  how a tool is kept out of the catalog `execute` can reach.
+  
+  The connector registers these tools in three places. Only the shared plugin set the option. The
+  native plugin, which is the path a managed seat launches, and the personal in-process gateway both
+  omitted it. All three now take one shared constant, so a fourth registration site cannot quietly
+  disagree with the other three.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Minor Changes
+
+- 7b751e3: A viewer can now see when an agent compacts its context inside a running turn. The Claude Code and OpenCode 2.x connectors publish a `cotal.context.compaction` event with an attempt id and a phase of `started`, `completed`, `failed` or `skipped`, and the reason `auto` or `manual` where the app says which. The value is closed: it never carries the summary, the instructions, error text or token counts, and a producer refuses anything else. Claude Code publishes from the plugin's `session.compact` hook for automatic compactions and from the structured seat's compaction status. A compaction between turns publishes nothing. `cotal console` and the dashboard's raw frame text print a plain line for each phase.
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+### Minor Changes
+
+- 10cf0e7: Let a dedicated Linux Manager share one OpenCode 2 server for self-contained assignments that use only direct Cotal tools. Each worker keeps its own mesh identity and native conversation.
+
+## 0.208.0
+
+### Minor Changes
+
+- ba56fe0: Let a dedicated Linux Manager run private OpenCode 2 coding workers without terminal viewers. Ordinary Managers keep their terminal viewers. When an older preserved seat has no session record, recover its original conversation after exit or refuse to start it.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+
 ## 0.207.0
 
 ### Minor Changes

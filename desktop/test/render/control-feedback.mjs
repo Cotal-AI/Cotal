@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
-import { nativeStub, scenarios } from "./fixtures.mjs";
-import { serveDist } from "./serve.mjs";
+import { nativeStub, scenarios, selectCases } from "./fixtures.mjs";
+import { openRenderer } from "./browser.mjs";
 import { sidebarScenarios } from "./sidebar.mjs";
 
 const started = performance.now();
-const cases = [...scenarios, ...sidebarScenarios(scenarios)].filter(({ name }) => !process.env.CASES || process.env.CASES.split(",").includes(name));
+const cases = selectCases([...scenarios, ...sidebarScenarios(scenarios)]);
 const selectors = 'button, a[href], summary, select, input[type="checkbox"], input[type="radio"], [role="button"], [role="tab"]';
 const failures = [];
 let clicked = 0;
-let held = 0;
+let held = 0, verified = 0;
 
 async function openScreen(browser, address, scenario) {
   const page = await browser.newPage({ viewport: { width: 880, height: 660 } });
@@ -52,7 +50,7 @@ function observePress(control) {
     [...document.querySelectorAll('details[open], form:not([hidden]), [aria-selected="true"]')].filter(visible).map(element => element.id),
   ]);
   const before = snapshot();
-  const rowOf = () => control.dataset.space ? document.querySelector(`#connected-spaces li[data-space="${CSS.escape(control.dataset.space)}"]`) : null;
+  const rowOf = () => control.dataset.space ? document.querySelector(`:is(#connected-spaces, #review-spaces) li[data-space="${CSS.escape(control.dataset.space)}"]`) : null;
   const look = row => { const style = row && getComputedStyle(row); return style ? [style.outlineStyle, style.outlineWidth, style.boxShadow, style.backgroundColor].join("|") : ""; };
   const rowLookBefore = look(rowOf());
   const checked = control instanceof HTMLInputElement && control.checked;
@@ -108,18 +106,20 @@ async function auditControl(page, target) {
     const provider = form.locator("#provider:visible");
     if (await provider.count() && !(await provider.inputValue()).trim()) await provider.fill("https://cotal.cloud/api/auth");
   }
+  if (target.required) assert.ok(await control.evaluate((el, selector) => el.matches(selector), target.required.selector), "recreated the required control");
   await control.evaluate(observePress);
   page.on("dialog", dialog => dialog.type() === "confirm" ? void dialog.accept() : void dialog.dismiss());
   if (found.option !== undefined) await control.selectOption({ index: found.option, timeout: 5000 });
   else await control.click({ timeout: 5000 }); // Native activation also submits forms and changes switches.
   const { frame, calls } = await page.evaluate(() => window.__controlFeedback());
   assert.ok(frame, "the control did not receive a click or change event");
+  if (target.required) assert.deepEqual(calls, [target.required.op], 'one expected request from the named control');
   if (calls.length) held++;
   if (target.id === "connection-status") return frame.pane === "connection-view" ? undefined : "sidebar status did not open Home";
   // "Show this space" makes no request and changes no text. Its response is a highlight on the row it names, in the first frame:
   // focus alone is invisible after a pointer click, and a pressed button does not show where to look.
   if (target.id === "open-row") return frame.rowHighlighted ? undefined : "Show this space did not highlight its row in the first frame";
-  const tabPane = { "view-connection": "connection-view", "view-apps": "apps-panel", "view-settings": "settings-panel" }[target.id];
+  const tabPane = { "view-connection": "connection-view", "view-apps": "apps-panel", "view-running": "running-panel", "view-settings": "settings-panel" }[target.id];
   // Opening a pane is the action. Its inventory/portrait reads can still be pending.
   if (tabPane) return frame.pane === tabPane && frame.selected ? undefined : "tab did not open its pane in the first frame";
   if (invalidName) return !calls.includes("name") && /1 to 128/.test(frame.nameError) ? undefined : "invalid name did not show validation before making a request";
@@ -135,17 +135,24 @@ async function auditControl(page, target) {
 }
 
 assert.ok(cases.length, "no control-feedback scenarios match");
-const server = await serveDist(fileURLToPath(new URL("../../dist/", import.meta.url)), {}, {});
-let browser;
+const requiredCount = cases.filter(item => item.feedbackTarget).length;
+if (!process.env.CASES) assert.equal(requiredCount, 21, "16 app checks, 3 restores, a status-only review and a new-space setup");
+const { browser, address, close } = await openRenderer();
 try {
-  browser = await chromium.launch({ args: ["--no-sandbox"] });
-  const address = `http://127.0.0.1:${server.address().port}`;
   for (const scenario of cases) {
     let controls;
     try {
       const screen = await openScreen(browser, address, scenario);
       try {
         controls = await screen.evaluate(availableControls, selectors);
+        if (scenario.feedbackTarget) {
+          const required = screen.locator(scenario.feedbackTarget.selector);
+          assert.equal(await required.count(), 1, `expected one ${scenario.feedbackTarget.selector}`);
+          const index = await required.evaluate((el, selectors) => [...document.querySelectorAll(selectors)].indexOf(el), selectors);
+          const target = controls.find(item => item.index === index);
+          assert.ok(target, `missing enabled control: ${scenario.feedbackTarget.selector}`);
+          target.required = scenario.feedbackTarget;
+        }
         const other = screen.locator("#other-spaces:visible");
         if (await other.count() && !controls.some(control => control.otherSpace)) {
           await other.evaluate(details => { details.open = true; });
@@ -164,15 +171,15 @@ try {
         const failure = await auditControl(page, target);
         clicked++;
         if (failure) failures.push(`${scenario.name}: ${target.name}: ${failure}`);
+        else if (target.required) verified++;
       } catch (error) {
         failures.push(`${scenario.name}: ${target.name}: ${error.message}`);
       } finally { await page?.close(); }
     }
   }
-} finally {
-  await browser?.close();
-  server.close();
-}
+} finally { await close(); }
 console.log(`Activated ${clicked} controls across ${cases.length} screens (${held} with held calls) in ${((performance.now() - started) / 1000).toFixed(1)} s. ${failures.length} failures.`);
 for (const failure of failures) console.error(failure);
+console.log(`Verified ${verified}/${requiredCount} required controls and their exact request types.`);
 assert.equal(failures.length, 0, "control feedback failures listed above");
+assert.equal(verified, requiredCount, "each required control was activated and verified");

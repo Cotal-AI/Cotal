@@ -123,8 +123,9 @@ const UNGATED: Record<string, UngatedExemption> = {
   // TODAY's harness rather than a snapshot, so a new `origin.kind` shows up here as a throw before
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
+  "smoke:agui-compaction-released:live": standing("runs `npm install` of the published 0.198.0 connector-core, core, owner-session, workspace, acp and web from the npm registry into a scratch folder (or reads COTAL_RELEASED_READER_DIR); no CI suite installs from the registry"),
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
-  "smoke:seed-tarball:live": { reason: BROKEN + " run on 2026-12-14 at f17d698501 on a hosted runner: the suite ended on ENOENT for extensions/extensions.json of a connector copy that `ext remove` had replaced, because it reads `ext root` before the remove; it needs a machine with no other Manager visible and does not fit a shard", recheckBy: "2026-12-22" },
+  "smoke:seed-tarball:live": standing("packs and upgrades real npm installs with no other Manager visible; passed in 1139 s on a test machine, more than the remaining budget on its 60-minute CI shard"),
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a
   // missing explicit `tls` and stopped after 14 of its 66 cells, and being ungated is why nobody
   // heard about it. "Too slow for the gate" was 105 seconds.

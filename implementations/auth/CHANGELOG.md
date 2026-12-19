@@ -1,5 +1,172 @@
 # @cotal-ai/auth
 
+## 0.213.1
+
+### Patch Changes
+
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/core@0.213.1
+  - @cotal-ai/workspace@0.213.1
+  - @cotal-ai/lang@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- 19f280f: Access decisions now include the rule IDs and base grants that explain why access was granted or forbidden.
+- 04b545b: A credential-ledger write the broker refuses is reported as refused, not as ambiguous.
+  
+  The endpoint-serve credential ledger answered every failed write that was not a lost CAS with
+  `unavailable` and the words "is ambiguous", which for most failures is true: a timeout or a dropped
+  connection leaves a write that may have landed, and the caller should retry. A publish the
+  connection's grant does not carry is the opposite. The message never reached the stream, so nothing
+  was written, and a retry cannot change it, because a grant does not move under a retrying caller.
+  
+  Measured on a real broker: the session expiry sweep's serving-half revoke was refused with
+  `Permissions Violation for Publish` and reported as "is ambiguous; the barrier retries", so a
+  barrier reading its own error text retries a permanent wall for as long as it runs.
+  
+  Such a write now answers `permission-denied` with the outcome `not-executed`, and says that the
+  grant does not carry the subject and a retry cannot change it. Every other failure keeps the
+  wording it had. This covers the nine ledger write sites in core and the auth gate touch, which
+  share one classifier so the two cannot word the same refusal differently.
+- 8f95890: Add internal discovery decision receipts and registry close acknowledgements for isolated testing.
+  
+  Discovery writes remain off in production. This adds neither production store wiring nor an owner-control route or CLI command.
+- 45a5a0b: Prepare credential mints for registry resolution without changing the grants issued today. The dormant mint path binds `resolve` to an agent's listing generation and keeps class `describe` for the five reserved endpoints.
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/core@0.213.0
+  - @cotal-ai/workspace@0.213.0
+  - @cotal-ai/lang@0.213.0
+
+## 0.212.0
+
+### Minor Changes
+
+- 6fef5ff: The auth package's duplicate session redemption seam is retired. It had no production caller and bound its session rows to the auth store, which holds no session rows. `sessionRedemptionHooks`, `sweepSessions` and `reconcileSessionForTakeover` are gone; `sweepSessionStore` carries the §13.6 backstop, with the properties the old suite pinned ported onto it. A §13.1 barrier now refuses a session-derived credential row in a lifecycle's own family rather than reconciling one, because the retired seam was the only writer of that shape. `closeSession` takes the auth store and the sessions store and builds its ledger for one serving instance itself, instead of accepting a ledger a caller could bond to the wrong bucket. `startAuthService` declares the `log` sink its implementation already read.
+
+### Patch Changes
+
+- 05252ef: A Manager now writes each session's ledger row under its own serving instance, and its session-ledger credential may no longer write another Manager's row. The credential held a one-token `session.*` grant, so any Manager in a space could overwrite any session's row, a peer's included. It is now also pinned to `session.<instanceId>.*` for the instance it was minted for, and the profile refuses to mint without that pin. The pin comes from the registration's own instance rather than from any new request field, and the one-token grant stays beside it while the unscoped key is still in use, so a Manager of an earlier release keeps working against an updated auth service. The session claim the exchange stamps carries the row's own serving instance rather than the caller's, so the callout re-checks the same row the exchange read.
+- Updated dependencies [beeea77]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+  - @cotal-ai/workspace@0.212.0
+  - @cotal-ai/lang@0.212.0
+
+## 0.211.3
+
+### Patch Changes
+
+- Updated dependencies [933fd47]
+  - @cotal-ai/core@0.211.3
+  - @cotal-ai/workspace@0.211.3
+  - @cotal-ai/lang@0.211.3
+
+## 0.211.2
+
+### Patch Changes
+
+- c6bea2f: Keep a credential's history and stream reads inside the channels its read policy allows, when an issuer passes the channel-policy inputs. A pinned history create that overlaps a read forbid is omitted and its name is returned for a trusted reader, the delivery bind follows the reads a credential keeps, and an observer or admin given the new `governedRead` input holds only its own history readers and one create per allowed channel. No caller passes these inputs yet, so minted credentials are unchanged.
+- 98a28ff: Add the presence check needed to confirm that an endpoint visibility change is in force. The check names old serving credentials that still need verified eviction and requires repeated clean roster reads over six seconds. Tests also check that serving credentials have no presence write grants. This does not activate endpoint visibility rules or change existing grants.
+- 41a52a1: Prepare registry hosts to honor a recorded discovery Stop in spaces without policy. The read side uses only receipts for the current space birth and refuses listings when the decision cannot be read. The shipped deployment does not yet read or write discovery receipts.
+- d62340c: The auth service now ends sessions that ran out of time. A session is normally closed by the manager serving it; when that manager crashed, was killed or lost its connection, nothing collected the session and both of its per-session credentials stayed presentable until they expired on their own. Every 30 seconds the service walks the session store, sets an expired row to `expired`, revokes both credentials, and retries a credential whose revoke failed on a later pass. It walks with the leader-served stream read and creates no consumer, re-reads each key before acting on it, pins each write to that revision, and never deletes a row. The idle-work census reads the same store, so a space with live or uncollected sessions is no longer reported as settled. SPEC 13.6, 13.9 and 13.12 named the auth store for these rows and now name the dedicated sessions store, which is where they have been written.
+- 3955078: On a user-auth space, the exchange now verifies a presented session grant against the signing anchors the serving Manager publishes in its service status, and takes the session's holder from the signed grant. A session row rewritten to name another owner no longer issues a bearer for a Manager that publishes anchors. Restart each Manager after updating. A Manager that has not restarted since updating publishes none and is still decided on the row alone. A later minor release removes the row-only path. A Manager now throws instead of signing a grant under a key whose anchor its status does not carry.
+- 3fc07ff: A terminal session's ledger row has a second key under the instance that serves it, `session.<instanceId>.<sessionId>`. The exchange, the callout and the session-connection sweep read that key first where they know the serving instance, and read the older `session.<sessionId>` only where the scoped key has never been written. A deleted scoped row ends the session instead of sending the read to the older key, and a row stored under a scoped key must name that key's instance. The `session-caller` claim gains an optional `instanceId`. Nothing writes the new key yet, so no session is accepted or refused differently after this change.
+- Updated dependencies [c6bea2f]
+- Updated dependencies [98a28ff]
+- Updated dependencies [41a52a1]
+- Updated dependencies [0eff7a2]
+- Updated dependencies [3eb96a9]
+- Updated dependencies [d62340c]
+- Updated dependencies [3fc07ff]
+  - @cotal-ai/core@0.211.2
+  - @cotal-ai/workspace@0.211.2
+  - @cotal-ai/lang@0.211.2
+
+## 0.211.1
+
+### Patch Changes
+
+- 8566bf0: Session redemption now refuses a ledger row that names another session than the key it is stored at. The exchange and the callout read the row at `session.<sessionId>` for the presented session and stamped the `sessionId` the row named, so a row rewritten to name another session gave its holder a `session-caller` bearer for that other session. Both now refuse such a row and stamp the presented `sessionId`. The SPEC states the rule with the `session-caller` view.
+- f88b090: The session-connection sweep now evicts a connection whose session row was rewritten to name another holder or session. It used to drop the connection's receipt and leave the connection open. The eviction targets come from the receipt alone, and the receipt is removed only after the eviction is verified.
+- @cotal-ai/core@0.211.1
+  - @cotal-ai/lang@0.211.1
+  - @cotal-ai/workspace@0.211.1
+
+## 0.211.0
+
+### Patch Changes
+
+- 0a87edb: Add the channel-policy inputs an issuer uses to lower access rules into an agent's channel rows, and the auth compile that produces them. No caller passes them yet, so minted credentials are unchanged. SPEC §15.4 now states that, when access rules are compiled into a principal's rows, an exact `events.<owner>.<actor>` grant confers that actor's payload reads only to a principal with payload authority over it, and that a channel-side tag, a pattern or `same` never does.
+- 7a4c1be: A restarted conversation takes its approval back when the computer's sign-in is older than its saved expiry time. The saved expiry is advisory: once it has passed, the connector asks the provider, and only the provider's refusal ends the sign-in. Before this, such a sign-in made every new approval one that could not be resumed, with no message, so each restart asked the person again. A pending request now says before the person decides when its approval will not survive a restart, and names the sign-in command with the space's provider address. If the sign-in arrives while the request is pending, the next `cotal_connect` replaces the request with one that can be resumed, unless the person has already approved it. The message for a saved approval with no resume proof now names the cause.
+- Updated dependencies [0a87edb]
+- Updated dependencies [7a4c1be]
+- Updated dependencies [e7f2c9f]
+  - @cotal-ai/core@0.211.0
+  - @cotal-ai/workspace@0.211.0
+  - @cotal-ai/lang@0.211.0
+
+## 0.210.0
+
+### Minor Changes
+
+- 773f5f9: A computer's owner can use the dedicated `agent-apps` scope to read installed harness versions from its hosted Manager. The read checks the running service and does not check sign-in or change any applications.
+
+### Patch Changes
+
+- 7b4ee24: The listing release fence now awaits the connect recheck, so a listing whose parent edge breaks before it commits is refused cleanly. readAcceptedRow reads the Direct Get status code: a missing row is refused as permission-denied, and any other failed read or an empty body throws instead of a JSON parse error.
+- 73f6480: Report an incomplete idle-work observation when the ordinary reader cannot rule out pending plugin delivery. Leave disabled plugin history untouched.
+- 3c38fe9: Signed-in endpoints can list their current grants after `CotalEndpoint.reconnect()` even when the bearer has not changed.
+- a2cc2ef: A spawn from an agent whose recorded parent link no longer verifies is refused when it asks for `tags`. That agent is already issued its scope without `tags`, and it could still hand `tags` to a new child. A spawn without `tags` enrolls as before.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b7d4322]
+- Updated dependencies [97eb66a]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+- Updated dependencies [512a84d]
+  - @cotal-ai/core@0.210.0
+  - @cotal-ai/workspace@0.210.0
+  - @cotal-ai/lang@0.210.0
+
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+  - @cotal-ai/workspace@0.209.0
+  - @cotal-ai/lang@0.209.0
+
+## 0.208.0
+
+### Minor Changes
+
+- 1c0b6a9: Agents whose recorded parent link no longer verifies lose the rights that needed the link, today agent label writes, and keep their other access. This holds at the exchange, at a conversation resume check, at the connect gate and at the credential mint, and it applies to agents enrolled before this release, on stock and on Cloud. An agent whose link is broken can still spawn: its child enrolls as an unattested row with no recorded link, as a child of a name-only parent does, and is not refused. The enrollment verify door also reports `attested`, only when a commit could succeed, and takes one optional `commit: { lifecycleUid, narrower? }`, which writes the attested child through the one attested write and answers `final` to provision from. Every refused commit answers `{ error, code, state }`, a `narrower` value of the wrong type is a 400, and the one function that consumes a child handoff serves both enrollments.
+
+### Patch Changes
+
+- 2dfb6eb: A chat session now stays valid when its parent's root credential is rotated by a pure widening, and ends when any other reissue rotates it. The session's parent pin records a digest of the parent head without its root stamp and the id of the parent's root credential. The check accepts a newer head revision only when that digest still matches and the pinned root row is still active, which a pure widening keeps and every other reissue revokes.
+- 6d6298a: A managed agent now records who started it. A launch by a person records that person. A launch by an agent records that agent followed by its own start chain. A launch without a starter records an empty list. If the starting agent lacks a permanent ID or a recorded chain, the new agent’s chain stays unknown. The authority records the chain once. A readiness check flags live managed agents with unknown chains before access rules can be enabled.
+- df67df5: Add private storage for channel and person tags. Each stored change commits the assignments, revision, audit entries and replayable operation result together.
+- 3321862: The auth callout now records every connection it admits in user mode, so a credential's live connections can be found later. Each one gets a create-only `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` row in the auth store with a lifetime no shorter than the connection's JWT, and a failed write refuses the connect. The service endpoint arm records its connection too, under its native root credential. The auth service and the callout replica write the rows from their existing store connections, and the service callout writer writes the service endpoint rows. Those three connections gain create access to the `conn.` family, and binding the lifecycle registry now refuses a broker below NATS 2.12, which the per-row lifetime needs.
+- 2dfb6eb: A same-lifecycle credential reissue in a policy-enabled space can now rotate the lifecycle's root credential, and nothing calls it yet. The head moves its current root id by a revision-pinned compare-and-swap before the replacement is released, and any change other than a pure widening revokes the superseded root rows without dropping a live connection. The core export `headRotateCurrentRootCredential` takes a `headRevision`, the revision of the head read the caller decided on, and refuses with a conflict when the head is at another revision.
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+- Updated dependencies [3f28695]
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/workspace@0.208.0
+  - @cotal-ai/lang@0.208.0
+
 ## 0.207.0
 
 ### Minor Changes

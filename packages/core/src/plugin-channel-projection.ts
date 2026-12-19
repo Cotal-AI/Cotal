@@ -6,6 +6,10 @@ import { publishViolation } from "./endpoint-publish-denial.js";
 
 export const PLUGIN_CHANNEL_PROJECTION_KEY = "=plugin-channel-space";
 
+export function projectionReadSubject(space: string): string {
+  return `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`;
+}
+
 /** The broker refused the read of the channel registry's routing key that an authenticated agent
  *  endpoint makes when it connects. The bind stays closed: nothing downgrades to the legacy route. */
 export class ChannelRegistryReadRefusedError extends Error {
@@ -29,7 +33,7 @@ export async function readPluginChannelRouteProjection(nc: NatsConnection, space
   const jsm = await jetstreamManager(nc, { checkAPI: false });
   const row = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: subject }).catch((error: unknown) => {
     if (isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) return undefined;
-    const readSubject = `$JS.API.STREAM.MSG.GET.KV_${bucket}`;
+    const readSubject = projectionReadSubject(space);
     if (publishViolation(error)?.subject === readSubject) throw new ChannelRegistryReadRefusedError(readSubject, error);
     throw error;
   });

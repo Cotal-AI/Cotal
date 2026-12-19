@@ -8,8 +8,9 @@ import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { resolveOnPath, SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
@@ -34,11 +35,19 @@ function buildOfflineFixtureTarballs(repo: string, root: string, realNpm: string
     };
     for (const [depName, range] of Object.entries({ ...meta.dependencies, ...meta.optionalDependencies })) {
       if (depName.startsWith("@cotal-ai/") || out.has(depName)) continue;
-      const depVer = range.match(/\d+\.\d+\.\d+/)?.[0] ?? "1.0.0";
-      const src = join(tarDir, "src", depName.replace(/[^a-z0-9.-]/gi, "_"));
-      mkdirSync(src, { recursive: true });
-      writeFileSync(join(src, "package.json"), JSON.stringify({ name: depName, version: depVer, type: "module", main: "index.js" }));
-      writeFileSync(join(src, "index.js"), "export default {};\n");
+      let src: string, depVer: string;
+      if (depName === "yaml" || depName === "semver") {
+        // Hermes imports named YAML functions and Jcode checks its Node range at registration.
+        const manifest = createRequire(join(repo, srcDir, "package.json")).resolve(`${depName}/package.json`);
+        src = dirname(manifest);
+        depVer = JSON.parse(readFileSync(manifest, "utf8")).version;
+      } else {
+        depVer = range.match(/\d+\.\d+\.\d+/)?.[0] ?? "1.0.0";
+        src = join(tarDir, "src", depName.replace(/[^a-z0-9.-]/gi, "_"));
+        mkdirSync(src, { recursive: true });
+        writeFileSync(join(src, "package.json"), JSON.stringify({ name: depName, version: depVer, type: "module", main: "index.js" }));
+        writeFileSync(join(src, "index.js"), "export default {};\n");
+      }
       const packed = spawnSync(realNpm, ["pack", "--ignore-scripts", "--offline", "--silent", "--pack-destination", tarDir, src], {
         cwd: tarDir,
         env: { ...baseEnv, npm_config_cache: join(tarDir, "pack-cache"), npm_config_update_notifier: "false" },

@@ -46,13 +46,19 @@ const reason = (error: unknown) => error instanceof Error && error.message ? err
 function commandState(detail: Readonly<Record<string, unknown>>, input: QueueMoveInput): QueueAttempt["commandState"] {
   if (Object.keys(detail).length !== 3 || typeof detail.id !== "string") return undefined;
   if (detail.id !== input.id && (!("before" in input) || detail.id !== input.before)) return undefined;
-  if (!detail.state || typeof detail.state !== "object" || Array.isArray(detail.state)) return undefined;
-  const state = detail.state as Record<string, unknown>;
+  const state = conflictState(detail.state);
+  return state ? { id: detail.id, state } : undefined;
+}
+
+/** A queue move or a late cancellation can report an item that has left the queue. */
+export function conflictState(value: unknown): EndedCommandState | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const state = value as Record<string, unknown>;
   const valid = Object.keys(state).length === 1 && (state.kind === "taken" || state.kind === "started" || state.kind === "cancelled")
     || Object.keys(state).length === 3 && typeof state.message === "string" && [...state.message].length <= AGENT_COMMAND_MESSAGE_MAX
       && (state.kind === "unknown" && state.code === "internal"
         || state.kind === "refused" && ["not-found", "failed-precondition", "unavailable"].some((code) => code === state.code));
-  return valid ? { id: detail.id, state: state as EndedCommandState } : undefined;
+  return valid ? state as EndedCommandState : undefined;
 }
 
 function matchesSent(out: QueueOutput, sent: SentOutput | undefined): boolean {

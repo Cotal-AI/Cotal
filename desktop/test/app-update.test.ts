@@ -56,10 +56,10 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", undefined), "Restarting the background service…");
   assert.match(appliedUpdateSummary(receipt, "0.164.8", ready)!, /has not been confirmed/);
   assert.doesNotMatch(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /Waiting for/);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /^Restarting the background service…/);
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, "Cotal couldn't confirm the new version is running.");
   const workflow = "The new Cotal version is waiting for workflow run run-11111111111111111111111111111111 in space team to finish, which can take days if the run is paused.";
   assert.doesNotMatch(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, /Waiting for/);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, /^Restarting the background service…/);
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, "Cotal couldn't confirm the new version is running.");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
@@ -238,34 +238,34 @@ const stuckAfterUpdate = (agents: unknown) => ({ state: "ready", version: "0.203
 const updatedTo205: AppUpdateReceipt = { schema: 1, from: "0.205.0", target: "0.205.1", phase: "installed", reopen: true };
 const runningAgent = (name: string) => ({ name, application: "codex", cwd: "/Users/test/work", startedAt: "2026-12-12T10:00:00.000Z", state: "running" });
 
-test("after an update, a service on another version with running agents shows that the agents keep running", () => {
+test("running agents do not confirm activation on a different version", () => {
   const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([{ space: "acme-team", state: "read", agents: [runningAgent("writer"), runningAgent("reviewer")] }]));
-  assert.deepEqual(progress, { text: "Restarting the background service…", agentsKeepRunning: true });
+  assert.deepEqual(progress, { text: "Cotal couldn't confirm the new version is running." });
 });
 
-test("after an update, a service on another version with no running agent shows the restart line", () => {
+test("an idle service on another version is not a confirmed restart", () => {
   const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([{ space: "acme-team", state: "read", agents: [] }]));
-  assert.deepEqual(progress, { text: "Restarting the background service…" });
+  assert.deepEqual(progress, { text: "Cotal couldn't confirm the new version is running." });
 });
 
-test("guard, green before the change: after an update, an unknown agent count shows the restart line", () => {
+test("an unknown agent count cannot confirm a new version", () => {
   for (const [label, agents] of [["agents missing", undefined], ["one space unreadable", [{ space: "acme-team", state: "unreadable" }]]] as const) {
-    assert.deepEqual(appliedUpdateProgress(updatedTo205, stuckAfterUpdate(agents)), { text: "Restarting the background service…" }, label);
+    assert.deepEqual(appliedUpdateProgress(updatedTo205, stuckAfterUpdate(agents)), { text: "Cotal couldn't confirm the new version is running." }, label);
   }
 });
 
-test("after an update, running agents the window can read count even when another space's agents cannot be read", () => {
+test("partial inventory with running agents cannot confirm activation", () => {
   const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([
     { space: "acme-team", state: "read", agents: [runningAgent("writer"), runningAgent("reviewer")] },
     { space: "other-team", state: "unreadable" },
   ]));
-  assert.deepEqual(progress, { text: "Restarting the background service…", agentsKeepRunning: true });
+  assert.deepEqual(progress, { text: "Cotal couldn't confirm the new version is running." });
 });
 
-test("guard, green before the change: no running agent read and another space unreadable keeps the restart line", () => {
+test("partial inventory with no running agent read cannot confirm activation", () => {
   const progress = appliedUpdateProgress(updatedTo205, stuckAfterUpdate([
     { space: "acme-team", state: "read", agents: [] },
     { space: "other-team", state: "unreadable" },
   ]));
-  assert.deepEqual(progress, { text: "Restarting the background service…" });
+  assert.deepEqual(progress, { text: "Cotal couldn't confirm the new version is running." });
 });

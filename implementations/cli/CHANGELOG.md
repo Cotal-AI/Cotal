@@ -1,5 +1,162 @@
 # @cotal-ai/cli
 
+## 0.213.1
+
+### Patch Changes
+
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/core@0.213.1
+  - @cotal-ai/owner-session@0.213.1
+  - @cotal-ai/workspace@0.213.1
+  - @cotal-ai/seat@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/core@0.213.0
+  - @cotal-ai/owner-session@0.213.0
+  - @cotal-ai/workspace@0.213.0
+  - @cotal-ai/seat@0.213.0
+
+## 0.212.0
+
+### Patch Changes
+
+- Updated dependencies [beeea77]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+  - @cotal-ai/owner-session@0.212.0
+  - @cotal-ai/workspace@0.212.0
+  - @cotal-ai/seat@0.212.0
+
+## 0.211.3
+
+### Patch Changes
+
+- Updated dependencies [933fd47]
+  - @cotal-ai/core@0.211.3
+  - @cotal-ai/owner-session@0.211.3
+  - @cotal-ai/workspace@0.211.3
+  - @cotal-ai/seat@0.211.3
+
+## 0.211.2
+
+### Patch Changes
+
+- Updated dependencies [c6bea2f]
+- Updated dependencies [98a28ff]
+- Updated dependencies [41a52a1]
+- Updated dependencies [0eff7a2]
+- Updated dependencies [3eb96a9]
+- Updated dependencies [d62340c]
+- Updated dependencies [3fc07ff]
+  - @cotal-ai/core@0.211.2
+  - @cotal-ai/owner-session@0.211.2
+  - @cotal-ai/workspace@0.211.2
+  - @cotal-ai/seat@0.211.2
+
+## 0.211.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.211.1
+  - @cotal-ai/owner-session@0.211.1
+  - @cotal-ai/seat@0.211.1
+  - @cotal-ai/workspace@0.211.1
+
+## 0.211.0
+
+### Patch Changes
+
+- 7a4c1be: A restarted conversation takes its approval back when the computer's sign-in is older than its saved expiry time. The saved expiry is advisory: once it has passed, the connector asks the provider, and only the provider's refusal ends the sign-in. Before this, such a sign-in made every new approval one that could not be resumed, with no message, so each restart asked the person again. A pending request now says before the person decides when its approval will not survive a restart, and names the sign-in command with the space's provider address. If the sign-in arrives while the request is pending, the next `cotal_connect` replaces the request with one that can be resumed, unless the person has already approved it. The message for a saved approval with no resume proof now names the cause.
+- 09374e6: A conversation keeps resuming at the address its approval was made at, even after this computer's registration for that space changes address. One rule now picks where a saved approval resumes: the current registration while its trust fingerprint matches, and otherwise the registration the approval recorded, taken only when those pins hash to the saved trust. A record saved without those pins rebuilds them from the discovery document at its own exchange address, over a pinned fetch, and accepts only the credential path they name. The approved address carries a resume and nothing else: a changed name or selection, and an approval made without a resume proof, are refused there as before, before anything is requested, written or replaced. The resume and the live check that describes a saved approval share the rule, so a restarted conversation and its connection status never disagree. An unconfirmable registration still refuses and keeps the saved identity.
+- Updated dependencies [0a87edb]
+- Updated dependencies [7a4c1be]
+- Updated dependencies [7f2c599]
+- Updated dependencies [e7f2c9f]
+  - @cotal-ai/core@0.211.0
+  - @cotal-ai/workspace@0.211.0
+  - @cotal-ai/owner-session@0.211.0
+  - @cotal-ai/seat@0.211.0
+
+## 0.210.0
+
+### Patch Changes
+
+- f08f3ef: Include retained plugin history and its delivery checkpoint in full backups after switch-off. Registry-only backups still omit messages. Restoring plugin history remains unsupported.
+- 23e1b2d: Label a standalone chat wildcard as `all chat` in the human-readable credential report. JSON values are unchanged.
+- 6966f9e: Name chat history in the offline clear preview. Clearing chat leaves retained plugin posts in place, while the space deletion preview counts them.
+- 029e593: Keep saved entries under `ext` out of chat metadata and suggested channel names unless the connection confirms legacy routing. Leave saved settings unchanged.
+- b7d4322: Refuse a chat purge of an isolated plugin thread before changing history, labels or saved settings. For reserved chat names, verify that the same legacy routing epoch still applies before each cleanup step.
+- 3ced3c3: Read and follow isolated plugin threads with `cotal history` using the connection’s routing mode and the credential’s scoped history reader. Keep chat sequence cursors separate from plugin history.
+- 205cac2: Show explicit plugin channel reads and posts in `cotal whoami --creds`, including alongside an ordinary chat wildcard.
+- 3585401: Tell local operators when plugin history remains after clearing chat. Show that its limits are unavailable while plugin channels are off.
+- 97eb66a: Use the connected space’s channel routing for observer views. Keep unrelated plugin names out of the channel list and receive live posts on the endpoint’s permitted plugin threads.
+- 8723500: Refuse a registry-only restore when inspection of the previous store finds plugin channels enabled.
+- 6b7aa46: Check `cotal join --creds` against the connected space’s channel route. A plugin reader can join a thread without post access, and a chat wildcard does not grant permission to broadcast there.
+- 0b354cb: Use the connected space’s channel route for `cotal send`. Check the plugin stream for isolated threads and omit ordinary chat policy and mint advice for those posts.
+- 512a84d: Share the offline chat and plugin grant report used by `cotal whoami --creds` through the workspace package. Credential renewal and issuance keep their existing inputs.
+- Updated dependencies [7b4ee24]
+- Updated dependencies [8251589]
+- Updated dependencies [773f5f9]
+- Updated dependencies [b32d6a9]
+- Updated dependencies [2265111]
+- Updated dependencies [558e21b]
+- Updated dependencies [b7d4322]
+- Updated dependencies [97eb66a]
+- Updated dependencies [5c12727]
+- Updated dependencies [3c38fe9]
+- Updated dependencies [6f3b144]
+- Updated dependencies [a6f92a0]
+- Updated dependencies [1e4db78]
+- Updated dependencies [82ba090]
+- Updated dependencies [935e7d2]
+- Updated dependencies [512a84d]
+  - @cotal-ai/core@0.210.0
+  - @cotal-ai/owner-session@0.210.0
+  - @cotal-ai/workspace@0.210.0
+  - @cotal-ai/seat@0.210.0
+
+## 0.209.0
+
+### Patch Changes
+
+- Updated dependencies [10cf0e7]
+  - @cotal-ai/core@0.209.0
+  - @cotal-ai/owner-session@0.209.0
+  - @cotal-ai/workspace@0.209.0
+  - @cotal-ai/seat@0.209.0
+
+## 0.208.0
+
+### Patch Changes
+
+- c33422f: Agent apps in the desktop app can set up your own chats in an installed app that offers it, with the same setup `cotal setup` runs. Open the app's detail and choose Set up chats; the app shows the result from the app's own status check.
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 83685e7: Remote persona commands now report why the selected space is unavailable when target resolution fails before connecting to the manager.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+- 418301b: The update message now explains that Cotal refreshes the Pi extension installed by setup and links to the separate instructions for manual copies.
+- d58caa7: When the config folder is a symlink, the first connector install now gives npm the physical paths. This prevents a later update from reinstalling every built-in because the lock points to a retired copy.
+- de14fc6: On Linux, repeated updates no longer reinstall every built-in connector when npm 10 omits the C library requirement for a platform-specific dependency from its lockfile.
+- 3f28695: The npm package and the desktop app ship the Cotal docs data once instead of twice, which makes them about 2.5 MB smaller. The seed checks the bytes of each file against a digest recorded when the package is built, and writes the bytes it checked.
+- a2754cf: `cotal update --self` now updates the Cotal desktop app on macOS and Windows instead of refusing. It starts the same update as the app's Update button, with or without the app window open, and two callers at once join one update. It prints each step and reports success only once the background service runs the new version, and an update that stops early or is not confirmed exits with 3. On Windows it reports that the installer took over, and the next run reports the result setup recorded. On Linux the app packages have no updater, so the command refuses and names the package manager.
+- Updated dependencies [a9168b0]
+- Updated dependencies [ba56fe0]
+- Updated dependencies [9d53c6a]
+- Updated dependencies [3321862]
+- Updated dependencies [2dfb6eb]
+- Updated dependencies [3f28695]
+  - @cotal-ai/core@0.208.0
+  - @cotal-ai/workspace@0.208.0
+  - @cotal-ai/owner-session@0.208.0
+  - @cotal-ai/seat@0.208.0
+
 ## 0.207.0
 
 ### Patch Changes

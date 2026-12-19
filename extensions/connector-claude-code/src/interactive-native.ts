@@ -95,7 +95,7 @@ function rows(kind: NativeKind, policy: Policy, salt: Buffer): NativeRow[] {
 }
 
 /** The rewind points of the last checkpoints read, by row id. A row id is a salted digest of the
- *  point's place and prompt, never the prompt itself. */
+ *  point's index and snapshot-bound digest, never the prompt itself. */
 type Points = Map<string, { index: number; digest: string }>;
 
 async function checkpointPage(f: CommandFeed, salt: Buffer, points: Points, query: Parameters<NativeDispatcher["read"]>[0]): Promise<NativeReadPage> {

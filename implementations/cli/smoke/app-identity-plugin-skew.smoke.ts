@@ -39,14 +39,14 @@ try {
   check("a plugin of this CLI's release, or one that names none, is not refused", pluginSkew(cli, cli) === undefined && pluginSkew(undefined, cli) === undefined);
   const text = pluginSkew("0.0.1", cli);
   check("another release is refused with the restart remedy and its warning",
-    !!text && text.includes("Restart OpenCode to finish the Cotal update") && text.includes("restarts every OpenCode chat you have open"));
+    !!text && text.includes("Finish or pause your chats before restarting the app or gateway") && !text.includes("OpenCode"));
 
   const refused = await run(["provision"], { name: "oc_chat", session: "ses_skew", "plugin-release": "0.0.1" });
   check("provision from a skewed plugin is refused before any work, and not retried", refused.ok === false && refused.retryable === false && refused.code === 1 &&
-    String(refused.error).includes("Restart OpenCode to finish the Cotal update"));
+    refused.error === text);
   for (const verb of ["retire", "retire-session", "saved-approval", "reap"]) {
     const r = await run([verb], { dir: join(home, "none"), session: "ses_skew", "plugin-release": "0.0.1" });
-    check(`${verb} from a skewed plugin is refused the same way`, r.ok === false && r.code === 1 && String(r.error).includes("Restart OpenCode"));
+    check(`${verb} from a skewed plugin is refused the same way`, r.ok === false && r.code === 1 && r.error === text);
   }
   const matched = await run([], { "plugin-release": cli });
   check("a matching plugin reaches the command itself", matched.ok === false && matched.code === 1 && String(matched.error).startsWith("usage:"));

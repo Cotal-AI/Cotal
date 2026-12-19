@@ -11,57 +11,20 @@ import {
   type ToolResult,
 } from "@cotal-ai/connector-core";
 import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
-import { claudeCommands, commandTurns } from "./commands.js";
+import { commandTurns } from "./commands.js";
 import { openCommandFeed, type CommandFeed } from "./command-feed.js";
-import { interactiveNative } from "./interactive-native.js";
 import type { ModDelta } from "./command-frames.js";
 import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
 import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.js";
-import { listClaudeModels } from "./models.js";
-import { CLAUDE_RESOLVED_BIN_ENV, claudeNaming } from "./naming.js";
+import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { claudeLocalStore, claudeRecordTitled } from "./saved-session-record.js";
+import { claudeLocalStore } from "./saved-session-record.js";
+import { claudeSessionCommands } from "./session-commands.js";
 import { createSessionGate } from "./session-gate.js";
 import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle } from "./seat-surface.js";
-import { TURN_IMAGES_ENV } from "./turn-images.js";
 
 export const WORKER_API_VERSION = 1;
 export { connectorVersion };
-
-/** Confirms a rename in the session's own transcript, read from the seat's Claude store. Undefined
- *  where the seat has no readable store, so no rename is offered. */
-function titleCheck(env: NodeJS.ProcessEnv) {
-  const cwd = realpathSync(process.cwd());
-  const store = claudeLocalStore(cwd, env);
-  return store ? (id: string, title: string) => claudeRecordTitled(store, cwd, id, title).catch(() => false) : undefined;
-}
-
-function buildWorkerCommands(opts: {
-  env: NodeJS.ProcessEnv;
-  armed: boolean;
-  warn: (msg: string) => void;
-  feed: () => CommandFeed | undefined;
-  agent: () => MeshAgent;
-  interrupting: () => () => Promise<void>;
-  publishes: () => boolean;
-  openTurn: () => ReturnType<ClaudeEventPlane["openTurn"]>;
-}) {
-  return claudeCommands({
-    feed: opts.feed,
-    interrupting: opts.interrupting,
-    warn: opts.warn,
-    publishes: opts.publishes,
-    steer: { armed: opts.publishes, openTurn: opts.openTurn },
-    ...(opts.armed ? { openTurn: opts.openTurn } : {}),
-    imageDir: opts.env[TURN_IMAGES_ENV] || undefined,
-    native: interactiveNative(opts.feed, titleCheck(opts.env)),
-    onStop: (stop) => opts.agent().once("stopping", stop),
-    models: {
-      catalog: () => listClaudeModels({ resolvedBinaries: { claude: opts.env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),
-      launchEffort: opts.env.COTAL_VARIANT || undefined,
-    },
-  });
-}
 
 function buildWorkerFork(
   env: NodeJS.ProcessEnv,
@@ -108,7 +71,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   });
 
   const armed = eventPlaneArmed(config, env);
-  const dispatcher = buildWorkerCommands({
+  const dispatcher = claudeSessionCommands({
     env,
     armed,
     warn,
@@ -151,7 +114,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   const openCommandSocket = async (): Promise<void> => {
     if (surface.claudePid === undefined) return;
     feed = await openCommandFeed(surface.claudePid, { warn });
-    if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list));
+    if (plane) feed.stream((list: ModDelta[]) => plane.deltas(list), (edge) => plane.compaction(edge), () => plane.feedLost());
   };
 
   return {

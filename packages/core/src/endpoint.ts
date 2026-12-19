@@ -81,7 +81,7 @@ import { EndpointBootMemberships } from "./endpoint-boot-memberships.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { isRecord } from "./endpoint-inbound.js";
 import { isCasLoss } from "./endpoint-records.js";
-import type { EndpointIdentity } from "./endpoint-identity.js";
+import { endpointUserInboxId, type EndpointIdentity } from "./endpoint-identity.js";
 import { processRuntime } from "./process-runtime.js";
 import { newConnectionState, type ConnectionState } from "./endpoint-connection-state.js";
 import { newLifecycleState, type LifecycleState } from "./endpoint-lifecycle-state.js";
@@ -91,9 +91,12 @@ import { newDeliveryState, type DeliveryState } from "./endpoint-delivery-state.
 import type { AnycastStatus } from "./anycast-requests.js";
 import {
   MEMBERSHIP_FEED_KEY,
+  isConcreteChannel,
   spaceWildcard,
 } from "./subjects.js";
+import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 
+import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPermissionDenied } from "./permission-denied.js";
 export { isPermissionDenied };
 import {
@@ -143,6 +146,14 @@ export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
 export type { MulticastOptions } from "./endpoint-messaging.js";
+
+/** A retained position on one concrete plugin channel. It carries no authority. */
+export interface PluginChannelPosition {
+  readonly space: string;
+  readonly channel: string;
+  readonly epoch: number;
+  readonly seq: number;
+}
 
 export class CotalEndpoint extends EventEmitter {
   readonly card: AgentCard;
@@ -366,6 +377,10 @@ export class CotalEndpoint extends EventEmitter {
   /** The rebuild and retry pacing of this endpoint. Every dependency is read when it is used, so a field
    *  assigned after construction is seen. */
   private readonly reconnection = new EndpointReconnect(this.conn, this.lifecycle, {
+    rotateUserInbox: () => {
+      const id = this.identity;
+      if (id.userMode) id.connId = endpointUserInboxId(id.owner, id.actor, id.omitFromLiveMembership);
+    },
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 
@@ -690,14 +705,14 @@ export class CotalEndpoint extends EventEmitter {
     return this.controlPlane.followServiceGoal(endpoint, submit, deadlineMs, opts);
   }
 
-  /** The resolved, digest-verified command surface of `endpoint` as this connection's caller sees
-   *  it. Unpinned calls cache the complete discovery surface, and `refresh` drops both the full
-   *  handle and any command-specific invocation handles. `instanceId` selects one instance without
-   *  reading or populating either class cache, as a pinned invoke does. The caller's existing
-   *  credential must permit that route. */
+  /** Resolve a digest-verified invocation handle. `refresh` clears both class caches.
+   *  An explicit `instanceId` bypasses those caches and requires its pinned grant. */
   async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string } = {}): Promise<ResolvedService> {
     return this.controlPlane.describeService(endpoint, opts);
   }
+
+  /** Read command contracts without binding an invocation. */
+  discoverService = this.controlPlane.discoverService.bind(this.controlPlane);
 
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
    *  other connection reads the listing generation the issuer bound to the credential it presented,
@@ -1848,6 +1863,8 @@ export class CotalEndpoint extends EventEmitter {
     args?: Record<string, unknown>;
     deadlineMs: number;
     contract?: { input: CompiledContract; output: CompiledContract };
+    /** Output digests accepted by the downstream native-controls reader; omission selects legacy. */
+    readerAccepts?: readonly string[];
     signal?: AbortSignal;
   }): Promise<EndpointReply> {
     return this.principalServe.callPrincipal(call);
@@ -1922,6 +1939,48 @@ export class CotalEndpoint extends EventEmitter {
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 
+  /** The route admitted on the current connection, or undefined while it is unknown. */
+  channelRoutingMode(): "legacy" | "isolated" | undefined {
+    return this.connection.channelRoutingMode();
+  }
+
+  /** A saved plugin position must agree with both this bind and the current registry,
+   *  even if a switch finished before this connection was cut. */
+  private async inPluginEpoch<T>(channel: string, epoch: number | undefined, read: (epoch: number) => Promise<T>): Promise<T> {
+    const nc = this.conn.nc;
+    if (!nc || epoch === undefined || this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch ||
+        !isConcreteChannel(channel) || !isRoutedPluginChannel(true, channel))
+      throw new Error("plugin channel position is no longer current");
+    const verify = async () => {
+      const projection = await readPluginChannelRouteProjection(nc, this.identity.space);
+      if (!projection.enabled || projection.epoch !== epoch || this.conn.nc !== nc ||
+          this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch)
+        throw new Error("plugin channel position is no longer current");
+    };
+    await verify();
+    const result = await read(epoch);
+    await verify();
+    return result;
+  }
+
+  /** Save a position for recall on this isolated plugin channel only. */
+  async channelFrontier(channel: string, options: { bindEpoch: true }): Promise<PluginChannelPosition>;
+  /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
+  async channelFrontier(channel: string): Promise<number>;
+  async channelFrontier(channel: string, options?: { bindEpoch: true }): Promise<number | PluginChannelPosition> {
+    if (options?.bindEpoch) return this.inPluginEpoch(channel, this.conn.pluginChannelEpoch, async epoch => ({
+      space: this.identity.space, channel, epoch, seq: await this.history.channelFrontier(channel),
+    }));
+    if (!isRoutedPluginChannel(true, channel)) return this.chatFrontier();
+    const mode = this.channelRoutingMode();
+    if (mode === undefined) throw new Error("channel routing is not ready");
+    const epoch = this.conn.pluginChannelEpoch;
+    const seq = await this.history.channelFrontier(channel);
+    if (this.channelRoutingMode() !== mode || this.conn.pluginChannelEpoch !== epoch)
+      throw new Error("channel routing changed during frontier read");
+    return seq;
+  }
+
   /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
   async chatFrontier(): Promise<number> {
     return this.consumers.chatFrontier();
@@ -1971,9 +2030,13 @@ export class CotalEndpoint extends EventEmitter {
    */
   async recallChannel(
     channel: string,
-    sinceSeq: number,
+    sinceSeq: number | PluginChannelPosition,
   ): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }> {
-    return this.history.recallChannel(channel, sinceSeq);
+    if (typeof sinceSeq === "number") return this.history.recallChannel(channel, sinceSeq);
+    const { space, channel: savedChannel, epoch, seq } = sinceSeq;
+    if (space !== this.identity.space || savedChannel !== channel || !Number.isSafeInteger(seq) || seq < 0 || seq >= Number.MAX_SAFE_INTEGER)
+      throw new Error("invalid plugin channel position");
+    return this.inPluginEpoch(channel, epoch, () => this.history.recallChannel(channel, seq));
   }
 
   /** #1356: the presence bucket has been refusing writes since this time, or `undefined` when the

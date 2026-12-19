@@ -60,10 +60,48 @@ export function questionContent(input: unknown, scope: string | undefined): Prom
   };
 }
 
+/** The longest answer of one's own this module takes. A form offers free text only beside a single
+ *  choice, and {@link checkedAnswers} refuses more than this much of it. */
+export const OTHER_ANSWER_MAX_CHARS = 2000;
+
+/**
+ * The form values that answer `input`'s questions, or undefined when they are not one allowed
+ * answer per question. A linked conversation's hook checks a host's answer with this before it
+ * builds Claude's hook output: a value that is not one of that question's offered labels, free text
+ * beside a multiple choice, a multiple choice given as a single string or the other way round, a
+ * repeated choice, a field for no question, a question answered twice or not at all, and an answer
+ * of one's own over {@link OTHER_ANSWER_MAX_CHARS} all return undefined.
+ */
+export function checkedAnswers(input: unknown, values: unknown): PromptVerdict["values"] | undefined {
+  const questions = questionsOf(input);
+  if (typeof questions === "string") return undefined;
+  if (!values || typeof values !== "object" || Array.isArray(values)) return undefined;
+  const given = values as Record<string, unknown>;
+  const spare = new Set(Object.keys(given));
+  for (const [i, q] of questions.entries()) {
+    const own = spare.delete(`q${i}${OTHER}`);
+    if (spare.delete(`q${i}`) === own) return undefined;
+    if (own) {
+      const text = given[`q${i}${OTHER}`];
+      if (q.multiSelect || typeof text !== "string" || text.trim() === "" || text.length > OTHER_ANSWER_MAX_CHARS) return undefined;
+      continue;
+    }
+    const labels = new Set(q.options.map((o) => o.label));
+    const chosen = given[`q${i}`];
+    if (!q.multiSelect) {
+      if (typeof chosen !== "string" || !labels.has(chosen)) return undefined;
+      continue;
+    }
+    if (!Array.isArray(chosen) || chosen.length === 0 || new Set(chosen).size !== chosen.length) return undefined;
+    if (chosen.some((value) => typeof value !== "string" || !labels.has(value))) return undefined;
+  }
+  return spare.size === 0 ? (given as NonNullable<PromptVerdict["values"]>) : undefined;
+}
+
 /** The input a submitted form allows the call with: the tool's input plus the answers given. */
-export function answeredInput(input: unknown, verdict: PromptVerdict): Record<string, unknown> {
+export function answeredInput(input: unknown, formValues: PromptVerdict["values"]): Record<string, unknown> {
   const questions = questionsOf(input) as Question[];
-  const values = verdict.values ?? {};
+  const values = formValues ?? {};
   const answers: Record<string, string> = {};
   questions.forEach((q, i) => {
     const chosen = values[`q${i}`];

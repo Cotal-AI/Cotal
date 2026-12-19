@@ -72,6 +72,8 @@ accepts("an empty description", command({ description: "" }));
 accepts("a run started answer", started);
 accepts("a run refused answer", refusedRun);
 accepts("a run not-found answer", { id: ID, op: "run", outcome: "not-found", reason: "no command named nope" });
+accepts("a started run with what the command printed", { ...started, output: "Context: 24k of 200k tokens" });
+accepts("a started run whose output is at the bound", { ...started, output: "x".repeat(65536) });
 accepts("a reason of 2000 characters", { ...refusedRun, reason: "r".repeat(2000) });
 accepts("an interrupt answer", { id: ID, op: "interrupt", outcome: "interrupted" });
 accepts("an interrupt answer with a reason", { id: ID, op: "interrupt", outcome: "interrupted", reason: "a tool is still running" });
@@ -138,6 +140,10 @@ refuses("an argument hint of 4097 characters", command({ argumentHint: "a".repea
 refuses("a description that is not a string", command({ description: 7 }));
 refuses("a run started answer with a reason", { ...started, reason: "extra" });
 refuses("a run refused answer with no reason", { id: ID, op: "run", outcome: "refused" });
+refuses("a started run whose output is empty", { ...started, output: "" });
+refuses("a started run whose output is not text", { ...started, output: 7 });
+refuses("a started run whose output is over the bound", { ...started, output: "x".repeat(65537) });
+refuses("a refused run that carries an output", { ...refusedRun, output: "text" });
 refuses("a run answer with an unknown outcome", { ...refusedRun, outcome: "unknown" });
 refuses("an empty reason", { ...refusedRun, reason: "" });
 refuses("a reason of 2001 characters", { ...refusedRun, reason: "r".repeat(2001) });
@@ -190,6 +196,6 @@ refuses("a policy answer with no session", { id: ID, op: "policy", effective: {}
 refuses("a rename started answer whose session is not a session id", { id: ID, op: "rename", outcome: "started", session: "sdk-session" });
 refuses("a rename answer carrying the title back", { id: ID, op: "rename", outcome: "started", session: SESSION, title: "x" });
 
-check("ran 41 accepted and 83 refused frames", accepted === 41 && refused === 83, { accepted, refused });
+check("ran 43 accepted and 87 refused frames", accepted === 43 && refused === 87, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();

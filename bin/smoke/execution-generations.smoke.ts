@@ -207,6 +207,41 @@ try {
     });
     console.log(`execution generations: ${checks} checks passed; retained selection unavailable on this platform`);
   } else {
+  check("Manager replacement verifies the selected generation, even when npm still lists the old version", () => {
+    const installed = join(scratch, "move/lib/node_modules/cotal-ai"), target = join(scratch, "move-target/cotal-ai");
+    packageAt(installed, "0.1.0", "wrong generation");
+    packageAt(target, "0.2.0", "");
+    const probe = pathToFileURL(join(repo, "bin/dist/daemon/manager-move-custodied.js")).href;
+    writeFileSync(join(target, "dist/cotal-program.js"), `
+      import assert from "node:assert/strict";
+      import { unlinkSync, writeFileSync } from "node:fs";
+      import { probeReplacementManagerBoot } from ${JSON.stringify(probe)};
+      const boot = version => probeReplacementManagerBoot(process.env.COTAL_HOME, version, "absent");
+      await assert.rejects(boot("0.2.0"), /require a registered user-auth participant space/);
+      await assert.rejects(boot("0.1.0"), /expected cotal-ai@0.1.0, found cotal-ai@0.2.0/);
+      if (process.argv[2] === "staged") {
+        writeFileSync(new URL("./extra", import.meta.url), "changed after bootstrap");
+        await assert.rejects(boot("0.2.0"), /inventory differs/);
+        unlinkSync(new URL("../../inventory.json", import.meta.url));
+        await assert.rejects(boot("0.2.0"), { code: "ENOENT" });
+      }
+      console.log("checked target");
+    `);
+    const verify = (dir: string) => {
+      const result = spawnSync(process.execPath, [join(dir, "dist/cotal.js"), dir === installed ? "staged" : "direct"], {
+        cwd: scratch,
+        // Strip `COTAL_` before the spread: the child is a real `cotal.js`, and an operator's own
+        // COTAL_ variable would otherwise decide what it reads here.
+        env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))), COTAL_HOME: join(scratch, "move-home") },
+        encoding: "utf8", timeout: 15_000,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), "checked target");
+    };
+    verify(target);
+    writeExecutionDescriptor(installed, describeExecutionGeneration(installed, retainExecutionGeneration(installed, target)));
+    verify(installed);
+  });
   check("retention restores owner write on user-owned installation directories", () => {
     const directories = [root, join(root, "dist"), join(scratch, "prefix/lib/node_modules"), join(scratch, "prefix/lib")];
     for (const path of directories) chmodSync(path, 0o500);

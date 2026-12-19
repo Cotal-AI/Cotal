@@ -6,17 +6,20 @@
  * lists only what may run remotely, and
  * Claude's list does not say which entries are skills, so every entry is a `command`.
  */
-import { CommandRefused, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent, type NativeDispatcher } from "@cotal-ai/connector-core";
+import { CommandRefused, turnImagesPrompt, type AgentTurn, type AgentUsage, type CommandDispatcher, type MeshAgent, type NativeDispatcher, type TurnImageStore } from "@cotal-ai/connector-core";
 import type { CommandEntry, ModelChoice } from "@cotal-ai/core";
 import type { CommandFeed } from "./command-feed.js";
 import type { ModAnswer } from "./command-frames.js";
 import { switchClaudeModel, type ClaudeModelSwitch } from "./model-switch.js";
 import { claudeSteer, type ClaudeSteerHost } from "./steer.js";
 import { promptWithImages } from "./turn-images.js";
+import { usageOutput } from "./usage-output.js";
 
 /** How long Claude Code has to start a command or take a prompt, and the mod to stop a turn. A panel
- *  or dialog open at the seat holds a command's start until someone there closes it. */
-const BOUNDS = { runMs: 30_000, interruptMs: 10_000 };
+ *  or dialog open at the seat holds a command's start until someone there closes it. `/compact` has
+ *  longer: the mod answers it once Claude Code said how the compaction ended, and waits up to 240 s
+ *  after the command returned for that. */
+const BOUNDS = { runMs: 30_000, interruptMs: 10_000, compactMs: 300_000 };
 
 /** How long a started command's turn has to show in presence before the next command goes. The
  *  turn's prompt hook relays from a process of its own, after the mod's answer. */
@@ -35,6 +38,10 @@ interface ClaudeCommandsOptions {
   warn(msg: string): void;
   /** The seat's image folder (turn-images.ts). Without one, a turn takes no images. */
   imageDir?: string;
+  /** Where a turn's images are held for a session with no image folder: the prompt names the
+   *  reference and the conversation reads them with `cotal_turn_images`. Without either, a turn
+   *  takes no images. */
+  imageStore?: TurnImageStore;
   /** What the seat's model switch reads. Without it the seat does not switch its model. */
   models?: ClaudeModelSwitch;
   /** Hands over what stops the feed's calls to `watch`, to run when the agent stops. */
@@ -79,12 +86,22 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
     if (cause !== undefined) throw new CommandRefused("failed-precondition", `the command mod does not serve this session now: ${cause}`);
     return o.feed()!;
   };
+  /** The status line's figures. A field Claude has not reported yet is absent. */
+  const readUsage = async (): Promise<AgentUsage> => {
+    const late = `the command mod did not report usage within ${bounds.interruptMs / 1000} s`;
+    const { window, tokens, usd } = expect(await within(served().request({ op: "usage" }), bounds.interruptMs, late), "usage");
+    return {
+      ...(tokens !== undefined ? { context: { used: tokens, size: window } } : {}),
+      ...(usd !== undefined ? { cost: { amount: usd, currency: "USD" } } : {}),
+    };
+  };
   return {
     targets: new Set(["command"]),
     get publishesTurns(): boolean {
       return o.publishes?.() === true;
     },
     unsupported,
+    commandIssue: () => o.feed()?.versionMismatch ? "claude-mod-version-mismatch" : undefined,
     awaiting: () => o.feed()?.awaiting() ?? false,
     watch(changed) {
       const stop = o.feed()?.watch(changed);
@@ -95,28 +112,42 @@ export function claudeCommands(o: ClaudeCommandsOptions): CommandDispatcher {
       return commands.map((c) => ({ name: c.name, target: "command", description: c.description, inputHint: c.argumentHint }));
     },
     async dispatch({ name, args }) {
-      const late = `Claude Code did not start /${name} within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
-      const answer = expect(await within(served().request({ op: "run", command: name, args }), bounds.runMs, late), "run");
-      if (answer.outcome === "started") return;
+      const compact = name === "compact";
+      const late = compact
+        ? `Claude Code did not say how /compact ended within ${bounds.compactMs / 1000} s. A panel or dialog open at the seat holds a command until someone there closes it, and a long compaction may still run`
+        : `Claude Code did not start /${name} within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
+      const answer = expect(await within(served().request({ op: "run", command: name, args }), compact ? bounds.compactMs : bounds.runMs, late), "run");
+      if (answer.outcome === "started") {
+        if (answer.output !== undefined) return { output: answer.output };
+        // Claude Code draws /context as a panel and hands a mod no text for it. The command ran, so a
+        // failed read of its totals leaves the output empty and does not fail the command.
+        if (name !== "context" || args) return undefined;
+        try { return { output: usageOutput(await readUsage()) }; }
+        catch (e) { o.warn(`/context ran, and its totals could not be read: ${(e as Error).message}`); return undefined; }
+      }
       throw new CommandRefused(answer.outcome === "not-found" ? "not-found" : "failed-precondition", answer.reason);
     },
-    ...(o.imageDir !== undefined ? { images: true } : {}),
+    ...(o.imageDir !== undefined || o.imageStore ? { images: true } : {}),
+    ...(o.imageStore ? { turnImages: o.imageStore } : {}),
     ...(o.native ? { native: o.native } : {}),
     async turn({ text, images }: AgentTurn) {
       const feed = served();
       const late = `Claude Code did not take the prompt within ${bounds.runMs / 1000} s. A panel or dialog open at the seat holds it until someone there closes it, so it may still run`;
-      const prompt = images.length ? promptWithImages(o.imageDir!, text, images) : text;
-      const answer = expect(await within(feed.request({ op: "prompt", text: prompt }), bounds.runMs, late), "prompt");
-      if (answer.outcome === "refused") throw new CommandRefused("failed-precondition", answer.reason);
+      // The folder is the seat's; a session with none holds the images for its own Cotal tool, and
+      // a refusal there leaves nothing held and sends nothing.
+      const held = images.length && o.imageDir === undefined ? o.imageStore!.hold(images) : undefined;
+      const prompt = !images.length ? text
+        : held !== undefined ? turnImagesPrompt(text, images.length, held)
+          : promptWithImages(o.imageDir!, text, images);
+      try {
+        const answer = expect(await within(feed.request({ op: "prompt", text: prompt }), bounds.runMs, late), "prompt");
+        if (answer.outcome === "refused") throw new CommandRefused("failed-precondition", answer.reason);
+      } catch (e) {
+        if (held !== undefined) o.imageStore!.release(held);
+        throw e;
+      }
     },
-    async usage(): Promise<AgentUsage> {
-      const late = `the command mod did not report usage within ${bounds.interruptMs / 1000} s`;
-      const { window, tokens, usd } = expect(await within(served().request({ op: "usage" }), bounds.interruptMs, late), "usage");
-      return {
-        ...(tokens !== undefined ? { context: { used: tokens, size: window } } : {}),
-        ...(usd !== undefined ? { cost: { amount: usd, currency: "USD" } } : {}),
-      };
-    },
+    usage: readUsage,
     ...(o.models ? {
       setModel: (model: string | undefined, variant: string | undefined) => switchClaudeModel(o.models!, model, variant, async (ask) => {
         const late = `the command mod did not take the switch within ${bounds.interruptMs / 1000} s`;

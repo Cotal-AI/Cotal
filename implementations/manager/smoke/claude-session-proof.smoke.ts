@@ -80,6 +80,11 @@ const screenOf = async (name: string): Promise<string> => {
   const row = rows.get(name);
   return row ? String(await row.handle.attach().backlog()) : "";
 };
+/** Wait, bounded, for the Manager to release a seat's name after its recorded processes end. */
+const untilNameReleased = async (name: string): Promise<boolean> => {
+  for (const end = Date.now() + 60_000; Date.now() < end; await wait(250)) if (!rows.has(name)) return true;
+  return false;
+};
 /** Let a held seat start its session, and wait until its screen says it did. */
 const release = async (name: string): Promise<string> => {
   writeFileSync(join(root, `go-${name}`), "");
@@ -108,8 +113,8 @@ try {
   const resumePicker = await manager.startAgent({ name: "picker-resume", agent: "claude", events: false, launchOptions: { resume: "" } });
   const continuePicker = await manager.startAgent({ name: "picker-continue", agent: "claude", events: false, launchOptions: { continue: "" } });
   const armedSpawn = await manager.startAgent({ name: "armed-seat", agent: armed.name, events: false });
-  check("a continuation seat with a state file it never writes is still stopped when it cannot prove its session, as on main",
-    armedSpawn.ok === false && /could not be bound for supervised recovery/.test(armedSpawn.error ?? "") && !rows.has("armed-seat"), armedSpawn);
+  check("a continuation seat with a state file it never writes is refused and stopped when it cannot prove its session",
+    armedSpawn.ok === false && /could not be bound for supervised recovery/.test(armedSpawn.error ?? ""), armedSpawn);
   check("a seat whose SessionStart comes late spawns", late.ok === true, late);
   check("a seat whose SessionStart never comes spawns", never.ok === true, never);
   check("a seat opened at the session picker spawns", resumePicker.ok === true, resumePicker);
@@ -126,6 +131,12 @@ try {
     check(`${name} is refused sleep while its session is unproved, and keeps running`,
       asleep.ok === false && rows.get(name)?.handle.status() === "running", asleep);
   }
+
+  // A Linux terminal seat keeps its name until the processes its stop recorded have ended, so the
+  // refused seat above is reaped when its exit is authoritative, not at the refusal. The four seats
+  // checked above are still in the table, so losing this one name is not an emptied table.
+  check("the refused continuation seat's name is released once its recorded processes have ended",
+    await untilNameReleased("armed-seat"), { stillHeld: rows.has("armed-seat"), others: rows.size });
 
   // The picker seats are still at the picker; the person picks now.
   for (const name of ["picker-resume", "picker-continue"]) {
@@ -148,7 +159,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 17;
+const EXPECTED_CHECKS = 18;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

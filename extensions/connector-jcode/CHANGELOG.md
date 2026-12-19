@@ -1,5 +1,50 @@
 # @cotal-ai/connector-jcode
 
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Patch Changes
+
+- 503ccf6: Jcode keeps your next turn queued while the terminal is working. The seat recognizes the terminal's provider request even when Jcode sends no busy status.
+- 458a347: Jcode now reports a failed terminal turn as a failure even when the session never showed as busy. The connector uses the session's explicit failure signal when closing the run.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+No changes in this release.
+
 ## 0.207.0
 
 ### Minor Changes

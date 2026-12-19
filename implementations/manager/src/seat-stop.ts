@@ -4,6 +4,7 @@ import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { removeInlineSnapshot } from "./launch.js";
 import { recordsItsStop, unendedRecorded } from "./runtime/linux-stop.js";
+import { attachEndForCause } from "./names-capacity.js";
 import { noteModelSet } from "./seat-model.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { FreeSlotCause, Manager } from "./manager.js";
@@ -199,6 +200,12 @@ export class SeatStop {
     // durable terminal begins.
     a.terminalizing = true;
     a.stopCause ??= cause;
+    // Say what the pty exit about to happen MEANS, before causing it. The stop below kills the pty,
+    // and the attach bridge watching it cannot tell that exit from the agent ending by itself: it
+    // reported every one as `process-exit` and beat the free-slot path's `target-despawn` to a
+    // session that had already ended. Recorded here because this is the one place that knows the
+    // cause synchronously, ahead of the kill.
+    this.parts.servePlane.sessionPlane?.expectEnd(a.name, a.lifecycleUid, attachEndForCause(cause));
     try {
       // A delegated seat's close runs only inside its retirement, after the host revoked its grant,
       // so stopping it starts that retirement. Every exit wait on a stop path then settles on that

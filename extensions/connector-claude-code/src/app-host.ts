@@ -3,13 +3,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
-import { createBoundClaudeTranscriptSource } from "./agui-source.js";
 import type { CommandFeed } from "./command-feed.js";
-import { claudeCommands, commandTurns } from "./commands.js";
+import { commandTurns } from "./commands.js";
+import { serveLinkedPrompts, type LinkedPromptServer, type LiveConnection } from "./linked-prompts.js";
+import { claudeSessionCommands } from "./session-commands.js";
 
 const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
 const PLUMBING_MS = 60_000;
@@ -59,6 +60,8 @@ interface Held {
   retireRequested?: boolean;
   session?: string;
   hooks?: ClaudeHooks;
+  /** The control endpoint this conversation's own hook holds a tool permission on. */
+  prompts?: LinkedPromptServer;
   plane?: ReturnType<typeof createClaudeEventPlane>;
   closing?: Promise<boolean>;
   stopped?: boolean;
@@ -111,7 +114,7 @@ interface Watch {
 export const CODE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([...NATIVE_GATEWAY_TOOLS, ...GATEWAY_ENDPOINT_TOOLS]);
 
 /** An endpoint decides each call from the signed-in conversation's own caller grants. */
-function grantedTools(grant: ConversationGrant, signedIn: boolean): ReadonlySet<string> {
+function grantedTools(grant: ConversationGrant, signedIn: boolean): Set<string> {
   return new Set([
     ...GATEWAY_TOOLS,
     ...(signedIn ? GATEWAY_ENDPOINT_TOOLS : []),
@@ -168,40 +171,17 @@ function identityCall(o: AppHostOptions, args: string[]): Promise<Reply> {
   });
 }
 
-export function createAppHost(o: AppHostOptions): AppHost {
-  const held = new Map<string, Held>();
-  const bindings = new Map<string, NativeBinding>();
-  const pending = new Map<string, string>();
-  const watches = new Map<string, Watch>();
-  // A native refusal notice carries no server text. Reading its approval handle returns this
-  // saved explanation without issuing another request or asking for another approval.
-  const refusals = new Map<string, { name: string; id: string; error: string }>();
-  const watch = o.watch ?? WATCH;
-  let opening: Promise<unknown> = Promise.resolve();
-  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = opening.then(fn);
-    opening = next.catch(() => {});
-    return next;
-  };
-  let reaping: Promise<void> | undefined;
-  let reapAgain = false;
-  let reapSpace: string | undefined;
-  const plumbing = (args: string[]) => identityCall(o, args);
-  const retire = async (dir?: string): Promise<void> => {
-    if (!dir) return;
-    const reply = await plumbing(["retire", "--dir", dir]);
-    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
-  };
-  // Retiring other conversations' dead identities runs after a connection and never delays one. A
-  // request made while a run is in flight starts one more run when it ends.
-  const reap = (space?: string): void => {
-    if (reaping) { reapAgain = true; reapSpace = space; return; }
-    reaping = plumbing(["reap", ...(space === undefined ? [] : ["--space", space])]).then(() => {}, () => {}).finally(() => {
-      reaping = undefined;
-      if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
-    });
-  };
+/** A bound session's pending approval request: replay it against the saved record until it is
+ *  decided, expires, or the session ends. `stopWatch` and `startWatch` are this host's own
+ *  interface into it; `tell` and `replay` stay internal to how a watch is driven. */
+function createApprovalWatch(
+  o: AppHostOptions,
+  watches: Map<string, Watch>,
+  refusals: Map<string, { name: string; id: string; error: string }>,
+  serial: <T>(fn: () => Promise<T>) => Promise<T>,
+  plumbing: (args: string[]) => Promise<Reply>,
+  watch: typeof WATCH,
+): { stopWatch: (session: string) => Watch | undefined; startWatch: (session: string, request: Omit<Watch, "stopped">) => void } {
   const stopWatch = (session: string): Watch | undefined => {
     const w = watches.get(session);
     if (!w) return undefined;
@@ -259,6 +239,69 @@ export function createAppHost(o: AppHostOptions): AppHost {
     o.following?.(session, true);
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
+  };
+  return { stopWatch, startWatch };
+}
+
+export function createAppHost(o: AppHostOptions): AppHost {
+  const held = new Map<string, Held>();
+  const bindings = new Map<string, NativeBinding>();
+  const pending = new Map<string, string>();
+  const watches = new Map<string, Watch>();
+  let compactions: { connectionId: string; detach: () => void } | undefined;
+  const detachCompactions = (connectionId: string): void => {
+    if (compactions?.connectionId !== connectionId) return;
+    compactions.detach();
+    compactions = undefined;
+  };
+  // A native refusal notice carries no server text. Reading its approval handle returns this
+  // saved explanation without issuing another request or asking for another approval.
+  const refusals = new Map<string, { name: string; id: string; error: string }>();
+  const watch = o.watch ?? WATCH;
+  let opening: Promise<unknown> = Promise.resolve();
+  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = opening.then(fn);
+    opening = next.catch(() => {});
+    return next;
+  };
+  let reaping: Promise<void> | undefined;
+  let reapAgain = false;
+  let reapSpace: string | undefined;
+  const plumbing = (args: string[]) => identityCall(o, args);
+  const retire = async (dir?: string): Promise<void> => {
+    if (!dir) return;
+    const reply = await plumbing(["retire", "--dir", dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
+  };
+  // Retiring other conversations' dead identities runs after a connection and never delays one. A
+  // request made while a run is in flight starts one more run when it ends.
+  const reap = (space?: string): void => {
+    if (reaping) { reapAgain = true; reapSpace = space; return; }
+    reaping = plumbing(["reap", ...(space === undefined ? [] : ["--space", space])]).then(() => {}, () => {}).finally(() => {
+      reaping = undefined;
+      if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
+    });
+  };
+  const { stopWatch, startWatch } = createApprovalWatch(o, watches, refusals, serial, plumbing, watch);
+  /** Serve this conversation's tool permissions on a control endpoint of its own, which only this
+   *  session's hook can read the key of. The desk is read when a permission opens and again when
+   *  its answer arrives, so a connection stopped, retired or re-bound in between answers nothing. */
+  const offerPrompts = async (id: string, binding: NativeBinding, space: string, label: string, images?: TurnImageStore): Promise<void> => {
+    if (process.platform === "win32") return; // prompts are not served there, and the hook knows it
+    // The id this reads back is the one the conversation's own tool calls carry, so the turn-image
+    // rule compares against the connection the host holds now rather than one captured at startup.
+    const live = (): LiveConnection | undefined => {
+      const h = held.get(id);
+      if (!h || h.stopped || h.closing || h.session !== binding.session) return undefined;
+      if (bindings.get(binding.session)?.path !== binding.path) return undefined;
+      const desk = h.conn.agent.prompts;
+      return desk ? { id: h.conn.id, desk } : undefined;
+    };
+    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}) });
+    const current = held.get(id);
+    if (current && !current.closing) current.prompts = server;
+    else server.close();
   };
   const open = async (name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string, suggest = false): Promise<GatewayConnection> => {
     // The native hook binds this conversation before the connect call. It does not put the session
@@ -323,7 +366,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     let plane: ReturnType<typeof createClaudeEventPlane> | undefined;
     try {
       // Approval can take minutes. Do not publish the conversation's pre-approval transcript later.
-      const source = binding ? await createBoundClaudeTranscriptSource(binding.path, "resume") : undefined;
+      const transcriptBoundary = binding ? await new JsonlFileSource(binding.path).end() : undefined;
       const env = launchEnv(o.env, reply.env);
       const config = configFromEnv(env);
       config.connector = "claude";
@@ -332,23 +375,48 @@ export function createAppHost(o: AppHostOptions): AppHost {
       config.turnRelay = false;
       if (eventPlaneArmed(config, env) && !binding) throw new Error("this mesh requires a bound native event source");
       let hooks: ClaudeHooks | undefined;
+      // This process cannot give Claude Code a file to read, so a turn's images stay here and the
+      // conversation reads them with `cotal_turn_images` on this connection alone.
+      const images = o.commands ? new TurnImageStore() : undefined;
       agent = new MeshAgent(config, env, {
         withholdProcessCwd: true,
-        ...(o.commands ? { commands: claudeCommands({ feed: () => o.commands, interrupting: () => hooks?.interrupting(agent!), warn, onStop: (stop) => agent!.once("stopping", stop), publishes: () => plane?.events !== undefined, steer: { armed: () => plane?.events !== undefined, openTurn: () => plane?.openTurn() }, ...(eventPlaneArmed(config, env) ? { openTurn: () => plane?.openTurn() } : {}) }) } : {}),
+        ...(o.commands ? { commands: claudeSessionCommands({
+          env, armed: eventPlaneArmed(config, env), warn, feed: () => o.commands, agent: () => agent!,
+          interrupting: () => hooks?.interrupting(agent!), publishes: () => plane?.events !== undefined, openTurn: () => plane?.openTurn(),
+          imageStore: images,
+        }) } : {}),
       });
+      if (images) agent.once("stopping", () => images.clear());
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
-      if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env, source);
+      if (eventPlaneArmed(config, env)) plane = createClaudeEventPlane(agent, config, env);
       // Native ingress owns messages. Lifecycle forwarding has no command-hook reply consumer,
       // so it must not acquire a second delivery hold for context that nobody can receive.
-      hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => turns?.idle() }) : undefined;
-      hooks?.adoptTranscript(binding!.path, "resume");
+      // The seat reads idle once the turn that held images ended, and the drop runs before the
+      // queue takes the next turn, so a turn that has not started keeps its own.
+      hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, replyFirst: true, idle: () => { images?.clear(); turns?.idle(); } }) : undefined;
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
-      const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant, !!binding && !!config.userAuth) } : {}) };
+      if (binding) {
+        if (plane && transcriptBoundary !== undefined) await plane.prepareConnectedTranscript(binding.path, transcriptBoundary);
+        hooks?.adoptTranscript(binding.path, "resume");
+      }
+      const tools = reply.grant ? grantedTools(reply.grant, !!binding && !!config.userAuth) : new Set(GATEWAY_TOOLS);
+      if (images) tools.add(TURN_IMAGES_TOOL);
+      const conn: GatewayConnection = { id: randomUUID(), agent, config, tools };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
+      if (binding) await offerPrompts(conn.id, binding, config.space, config.name, images);
       if (binding && hooks) await hooks.handle(agent, binding.event);
+      const current = held.get(conn.id);
+      if (binding && current && !current.closing && !agent.stopping) {
+        // The feed belongs to the Claude process. Only the current binding may receive its edges.
+        compactions?.detach();
+        compactions = plane && o.commands ? {
+          connectionId: conn.id, detach: o.commands.streamCompactions(binding.session, plane.compaction, plane.feedLost),
+        } : undefined;
+        if (compactions) agent.once("stopping", () => detachCompactions(conn.id));
+      }
       if (config.userAuth) reap(config.space);
       return conn;
     } catch (error) {
@@ -365,7 +433,10 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (!release) h.retireRequested = true;
     if (h.closing) return h.closing;
     h.closing = (async () => {
+      h.prompts?.close();
+      h.prompts = undefined;
       if (!h.stopped) {
+        detachCompactions(id);
         await closePlane(h.plane);
         await h.conn.agent.stop();
         h.stopped = true;
@@ -407,6 +478,9 @@ export function createAppHost(o: AppHostOptions): AppHost {
       bindings.set(session, { session, path, event: bound });
       for (const [id, h] of held) {
         if (h.session !== session || h.stopped) continue;
+        // The personal pipe carries metadata only, which is all the evidence rule reads: a turn's
+        // end and the session's end close a permission nobody answered here.
+        h.prompts?.observe(bound);
         // The gateway owns peer inbox consumption. An authorized run turn is the sole lifecycle
         // payload: send the hook's exact context through the bound native reader, then feed the
         // delivery verdict back to the existing two-phase turn correlation.

@@ -10,8 +10,8 @@ import type { KV } from "@nats-io/kv";
 import {
   acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY,
   importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
-  RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, writeAcceptedRow,
-  type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef,
+  RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, SERVICE_SESSION_ANCHORS_FIELD, writeAcceptedRow,
+  type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef, type SignerAnchor,
 } from "@cotal-ai/core";
 import type { ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { startAuthCallout, type AuthCalloutLimits, type CalloutAuth, type CalloutConnection } from "./callout.js";
@@ -43,6 +43,18 @@ interface ManagerGateReads {
   /** Whether `owner` may call this manager instance now: an open gate this owner's manager serves,
    *  at the registered spec revision, with a status at the gate's process epoch. */
   managerGate(owner: string, instanceId: string): Promise<ManagerGateVerdict>;
+  /** The same decision with what it read: the gate's process epoch, and for a candidate the session
+   *  signing anchors its status declares. That status is the one at the gate's process epoch. */
+  managerGateState(owner: string, instanceId: string): Promise<ManagerGateState>;
+}
+
+/** One reading of a manager instance's gate and registration. */
+export interface ManagerGateState {
+  verdict: ManagerGateVerdict;
+  /** The gate's process epoch, when the instance has a gate. */
+  processEpoch?: number;
+  /** Present only on a candidate whose status declares session anchors (SPEC 13.6). */
+  sessionAnchors?: readonly SignerAnchor[];
 }
 
 export function managerGateReads(deps: {
@@ -61,26 +73,31 @@ export function managerGateReads(deps: {
       throw new EpEnvelopeError("permission-denied", `manager instance ${instanceId} belongs to the environment-manager authority family`);
     return gate;
   };
-  const managerGate = async (owner: string, instanceId: string): Promise<ManagerGateVerdict> => {
+  const managerGateState = async (owner: string, instanceId: string): Promise<ManagerGateState> => {
     const localManager = deps.localManager();
     const gate = await observeLegacyManagerGate(instanceId);
-    if (!gate) return "unknown";
-    if (gate.state !== "open") return "not open";
+    if (!gate) return { verdict: "unknown" };
+    const at = (verdict: ManagerGateVerdict): ManagerGateState => ({ verdict, processEpoch: gate.processEpoch });
+    if (gate.state !== "open") return at("not open");
     const remotePrincipal = remoteManagerServePrincipal(owner, instanceId);
     const local = localManager?.instanceId === instanceId && gate.principal === `local.${localManager.serveIdentity.id}`;
     const remote = gate.principal === remotePrincipal;
-    if (!local && !remote) return "not this owner's";
+    if (!local && !remote) return at("not this owner's");
     const rec = await readSvcRecordLeader(recordsJsm, space, recordSpecKey(RECORD_KINDS.svc, ["manager", instanceId]));
-    if (!rec || "deleted" in rec) return "not registered";
+    if (!rec || "deleted" in rec) return at("not registered");
     const spec = parseServiceSpec(rec.value, { endpoint: "manager" });
-    if (spec.owner !== (local ? "local" : owner) || rec.revision !== gate.registrationRevision) return "not registered";
+    if (spec.owner !== (local ? "local" : owner) || rec.revision !== gate.registrationRevision) return at("not registered");
     const statusRec = await readSvcRecordLeader(recordsJsm, space, recordStatusKey(RECORD_KINDS.svc, ["manager", instanceId]));
-    if (!statusRec || "deleted" in statusRec) return "not registered";
+    if (!statusRec || "deleted" in statusRec) return at("not registered");
     const status = parseServiceStatus(statusRec.value);
-    if (status.observedSpecRevision < rec.revision || status.epoch !== gate.processEpoch) return "not registered";
-    return "candidate";
+    if (status.observedSpecRevision < rec.revision || status.epoch !== gate.processEpoch) return at("not registered");
+    // Read from the status just matched to the gate's process epoch, so anchors of an earlier
+    // epoch never count.
+    const anchors = status[SERVICE_SESSION_ANCHORS_FIELD] as readonly SignerAnchor[] | undefined;
+    return { ...at("candidate"), ...(anchors !== undefined ? { sessionAnchors: anchors } : {}) };
   };
-  return { observeManagerGate, observeLegacyManagerGate, managerGate };
+  const managerGate = async (owner: string, instanceId: string): Promise<ManagerGateVerdict> => (await managerGateState(owner, instanceId)).verdict;
+  return { observeManagerGate, observeLegacyManagerGate, managerGate, managerGateState };
 }
 
 /** The callout's hooks, as `startAuthCallout` and `calloutPermissions` take them. */
@@ -109,7 +126,7 @@ export interface CalloutAuthority {
    *  and the serving manager gate; returns the session claim (expiry from the row) or throws. */
   verifySession: (
     principal: { owner: string; actor: string; lifecycleUid?: string },
-    claim: { endpoint: string; sessionId: string; epoch: number; grantSig?: string },
+    claim: { endpoint: string; sessionId: string; epoch: number; grantSig?: string; grant?: unknown },
   ) => Promise<UserTokenSession>;
 }
 
@@ -152,7 +169,8 @@ async function recordAdmission(registry: LifecycleRegistry, space: string, i: Na
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry);
-  const fileArm = ledgerAuthorizeConnect(dir, links);
+  const readRouting = () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space);
+  const fileArm = ledgerAuthorizeConnect(dir, links, readRouting);
   // A chat principal (its alias is in the chat row space) is checked by the chat arm: its active
   // row, its parent pin and its holder index. Every other principal by the grant-file arm.
   const connectArm = async (t: ValidatedUserToken): Promise<void> => {
@@ -169,11 +187,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     if (t.act.view === "session-caller") {
       await verifySessionRedemption({
         jsm: deps.recordsJsm, space,
-        managerGate: async (owner, instanceId) => {
-          const verdict = await gate.managerGate(owner, instanceId);
-          const observed = await gate.observeLegacyManagerGate(instanceId);
-          return { verdict, ...(observed ? { processEpoch: observed.processEpoch } : {}) };
-        },
+        managerGate: (owner, instanceId) => gate.managerGateState(owner, instanceId),
       }, { owner: t.owner, actor: t.act.actor, lifecycleUid: t.act.lifecycleUid }, t.act.session!);
     }
   });
@@ -259,7 +273,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         return perms;
       });
     },
-    issueListing: async ({ t, connId, mint }) => {
+    issueListing: async ({ t, connId, mint, seeActivation }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner);
       const actor = t.act.actor;
@@ -274,12 +288,12 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         if ((await observeGate(registry, uid))?.row.state !== "open")
           throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
         await authorizeNativeCredential(await deps.reader(), { owner, actor, uid, credid }, Date.now, true);
-        fileArm(t);
+        await fileArm(t);
       };
       return issuer.run(async (session) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
         const prepared = await prepareListing(session, {
-          space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp,
+          space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp, seeActivation,
           ...(beforeRelease ? { beforeRelease } : {}),
         }, mint);
         await prepared.commit();
@@ -291,11 +305,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       return verifySessionRedemption({
         jsm: deps.recordsJsm,
         space,
-        managerGate: async (owner, instanceId) => {
-          const verdict = await gate.managerGate(owner, assertLifecycleToken(instanceId, "serving.instanceId"));
-          const observed = await gate.observeLegacyManagerGate(instanceId);
-          return { verdict, ...(observed ? { processEpoch: observed.processEpoch } : {}) };
-        },
+        managerGate: (owner, instanceId) => gate.managerGateState(owner, assertLifecycleToken(instanceId, "serving.instanceId")),
       }, principal, claim);
     },
   };

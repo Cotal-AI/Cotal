@@ -19,7 +19,9 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { cotalToolSpecs, MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
+import { claudeCommands } from "../src/commands.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { MAX_REQUEST_BYTES, type ModAnswer } from "../src/command-frames.js";
 
@@ -63,7 +65,7 @@ function answer(route: string, frame: unknown): Promise<number | null> {
 }
 
 /** Connect as a hand-written reader and send `hello`; resolves with the first line the server writes. */
-function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply: string; closed: Promise<void> }> {
+function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply: string; received(): string; closed: Promise<void> }> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path);
     const closed = new Promise<void>((done) => socket.on("close", () => done()));
@@ -72,7 +74,7 @@ function rawHello(path: string, hello: unknown): Promise<{ socket: Socket; reply
     socket.on("connect", () => socket.write(`${JSON.stringify(hello)}\n`));
     socket.on("data", (d: string) => {
       reply += d;
-      if (reply.includes("\n")) resolve({ socket, reply: reply.slice(0, reply.indexOf("\n")), closed });
+      if (reply.includes("\n")) resolve({ socket, reply: reply.slice(0, reply.indexOf("\n")), received: () => reply, closed });
     });
     socket.on("error", reject);
     socket.on("close", () => reject(new Error("the server closed the connection without a reply")));
@@ -154,7 +156,11 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
   feed.stream((deltas) => got.push(...deltas));
   const ask = await first.next();
   check("a feed that streams asks its reader for the reply text", ask?.op === "stream" && ask.route === path && /^[a-z2-7]{26}$/.test(String(ask.id)), ask);
-  const delta = { key: "stream:4b5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a001:1", text: "one\n" };
+  const session = "4b5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a002";
+  const line = { key: "stream:4b5c1a7e-1f0e-4f4e-9c55-6f0bb2f1a001:1", text: "one\n" };
+  const delta = { ...line, session, transcript: join(scratch, `${session}.jsonl`) };
+  check("the reader refuses reply text without a native binding",
+    (await answer(path, { id: ask?.id, op: "deltas", deltas: [line] })) === 1 && got.length === 0);
   check("reply text under that id reaches the sink, and the helper exits 0",
     (await answer(path, { id: ask?.id, op: "deltas", deltas: [delta] })) === 0 && JSON.stringify(got) === JSON.stringify([delta]), got);
   const second = startReader("2.1.330");
@@ -162,12 +168,49 @@ async function streaming(feed: CommandFeed, path: string): Promise<void> {
   check("a reader that replaces it is asked under a new id", again?.op === "stream" && again.id !== ask?.id, again);
   check("reply text under the replaced reader's id is refused, and the sink gets nothing more",
     (await answer(path, { id: ask?.id, op: "deltas", deltas: [delta] })) === 1 && got.length === 1, got);
+  const edges: unknown[] = [];
+  feed.stream((deltas) => got.push(...deltas), (edge) => edges.push(edge));
+  const third = startReader("2.1.330");
+  const current = await third.next();
+  const edge = { attemptId: "compact-1", phase: "started", reason: "auto" };
+  check("a compaction edge under the current stream id reaches the compaction sink, and the helper exits 0",
+    (await answer(path, { id: current?.id, op: "compaction", ...edge })) === 0 && JSON.stringify(edges) === JSON.stringify([edge]), edges);
+  check("a compaction edge under a replaced reader's id is refused and reaches nothing",
+    (await answer(path, { id: again?.id, op: "compaction", ...edge })) === 1 && edges.length === 1, edges);
+  check("a compaction edge with an unknown phase is refused by the helper and reaches nothing",
+    (await answer(path, { id: current?.id, op: "compaction", ...edge, phase: "interrupted" })) === 1 && edges.length === 1, edges);
+  let lostCalls = 0;
+  feed.stream((deltas) => got.push(...deltas), (e) => edges.push(e), () => { lostCalls += 1; });
+  const fourth = startReader("2.1.330");
+  const live = await fourth.next();
+  // Replacing the third reader told the seat once, as the feed does itself; the notices are counted from here.
+  const before = lostCalls;
+  check("a lost-feed notice under a stream id the seat did not ask for is refused and tells the seat nothing",
+    (await answer(path, { id: again?.id, op: "lost" })) === 1 && lostCalls === before, { before, lostCalls });
+  check("a lost-feed notice under the current stream id reaches the seat once, and the helper exits 0",
+    (await answer(path, { id: live?.id, op: "lost" })) === 0 && lostCalls === before + 1, { before, lostCalls });
   first.child.kill("SIGTERM");
   second.child.kill("SIGTERM");
+  third.child.kill("SIGTERM");
+  fourth.child.kill("SIGTERM");
   await until(() => feed.unsupported() !== undefined);
 }
 
 async function refusals(feed: CommandFeed, path: string): Promise<void> {
+  // Stage just the mesh liveness facts. The command reader and its refusal are real.
+  const config: AgentConfig = {
+    space: "command-status", name: "seat", connector: "claude", kind: "agent", servers: "nats://127.0.0.1:1",
+    tls: false, subscribe: [], allowSubscribe: [], allowPublish: [],
+  };
+  let current: CommandFeed | undefined;
+  const commands = claudeCommands({ feed: () => current, interrupting: () => undefined, warn: (msg) => warnings.push(msg) });
+  const agent = new MeshAgent(config, {}, { commands });
+  Object.assign(agent, { _connected: true, _transportConnected: true });
+  const tool = cotalToolSpecs(config).find((s) => s.name === "cotal_connection_status")!;
+  const status = async () => JSON.parse((await tool.run(agent, config, {})).text);
+  check("no command feed is not version skew", !("commandIssue" in await status()));
+  current = feed;
+  check("a disconnected reader is not version skew", !("commandIssue" in await status()));
   const old = startReader("2.1.329");
   check("an old Claude is refused with its cause", await until(() => feed.unsupported() === "Claude Code 2.1.329 is older than 2.1.330"), feed.unsupported());
   check("the refused reader reports the refusal", await until(() => /refused this reader: Claude Code 2\.1\.329 is older/.test(old.stderr())), old.stderr());
@@ -175,15 +218,25 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   const told = old.stderr().match(/refused this reader/g)?.length;
   check("a refused reader does not say hello again", told === 1, old.stderr());
   old.child.kill("SIGTERM");
+  check("an old Claude is not version skew", !("commandIssue" in await status()));
 
+  const unsubscribe = feed.streamCompactions("connected-session", () => {}, () => {});
   const skew = await rawHello(path, { op: "hello", mod: "0.0.1", claude: "2.1.400" });
   const cause = `the mod is 0.0.1 and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session`;
   check("a reader of another version is refused with its cause", JSON.stringify(JSON.parse(skew.reply)) === JSON.stringify({ op: "refused", reason: cause }), skew.reply);
-  check("the server ends a refused reader's connection", await within(skew.closed));
+  const closed = await within(skew.closed);
+  check("the server ends a refused reader's connection", closed);
+  check("a reader of another version receives no scoped stream request", closed && skew.received() === `${skew.reply}\n`, skew.received());
+  unsubscribe();
+  const skewed = await status();
+  check("a ready mesh reports the command mismatch and local remedy without quoting the reader",
+    skewed.state === "ready" && !("connectionIssue" in skewed) && skewed.commandIssue?.code === "claude-mod-version-mismatch" &&
+    skewed.commandIssue.message.includes("/reload-plugins") && !JSON.stringify(skewed).includes("0.0.1"), skewed);
   check("the skew cause stays until a later hello is accepted", feed.unsupported() === cause, feed.unsupported());
 
   const first = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.400" });
   check("a later hello is accepted", first.reply === '{"op":"ready"}' && feed.unsupported() === undefined, first.reply);
+  check("a matching reader clears the advice on the same agent", !("commandIssue" in await status()));
   const pending = settle(feed.request({ op: "list" }));
   const second = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.400" });
   check("a new hello replaces the earlier reader and rejects its requests", second.reply === '{"op":"ready"}' && (await within(first.closed)) && (await until(() => pending.state() === "rejected")) && /replaced/.test(pending.error()?.message ?? ""), pending.error()?.message);

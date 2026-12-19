@@ -1,7 +1,7 @@
 /** Exercise the installed command-hook process and its native lifecycle socket without classic.*. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,6 +134,18 @@ try {
   assert.equal(events.length, 6);
   assert.equal(readPersonalBinding(a).hook_event_name, "StopFailure");
   console.log("  ✓ an unbound sibling, a subagent and a mismatched transcript cannot drive the connection");
+  const digest = createHash("sha256").update("PRIVATE_ANSWER").digest("hex");
+  await hook({ ...event(a, "Stop"), prompt_id: "prompt-1", last_assistant_message: "  PRIVATE_ANSWER\n" });
+  assert.deepEqual([events.at(-1)?.prompt_id, events.at(-1)?.last_assistant_sha256], ["prompt-1", digest]);
+  assert(!JSON.stringify(events).includes("PRIVATE_"));
+  const kept = readFileSync(join(state, `${a}.json`), "utf8");
+  assert(!kept.includes(digest) && !kept.includes("prompt-1") && !kept.includes("PRIVATE_"));
+  await hook({ ...event(a, "Stop"), prompt_id: "not an id", last_assistant_message: "PRIVATE_ANSWER" });
+  await hook({ ...event(a, "Stop"), prompt_id: "prompt-2", last_assistant_message: "  " });
+  await hook({ ...event(a, "UserPromptSubmit"), prompt_id: "prompt-3", last_assistant_message: "PRIVATE_ANSWER" });
+  assert.equal(events.length, 10);
+  assert(events.slice(-3).every((row) => row.prompt_id === undefined && row.last_assistant_sha256 === undefined));
+  console.log("  ✓ a turn end forwards its prompt id and a digest of its answer, keeps neither, and no other event carries them");
   await hook(event(a, "SessionEnd"));
   assert.equal(events.at(-1)?.hook_event_name, "SessionEnd");
   assert(!existsSync(join(state, `${a}.json`)) && !existsSync(join(state, `${a}.json.host`)));

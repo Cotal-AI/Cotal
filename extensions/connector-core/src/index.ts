@@ -1,5 +1,6 @@
 /** @module index */
 export * from "./config.js";
+export { setupCommandEnv } from "./setup-command-env.js";
 export { controlFromEnv, hasIdentity } from "./session-env.js";
 export * from "./agent.js";
 export type { EventPlanePort } from "./agent-owner-events.js";
@@ -9,6 +10,7 @@ export { closeChannelNames, presenceReadCondition } from "./agent-messaging.js";
 export * from "./runtime.js";
 export * from "./launch.js";
 export * from "./agui.js";
+export * from "./agui-compaction.js";
 export * from "./agui-emitter.js";
 export * from "./durable-source.js";
 export * from "./delta-journal.js";
@@ -43,6 +45,10 @@ export {
   COMMAND_LIST_MS, CommandRefused, ENDED_COMMANDS_KEPT, MAX_QUEUED_COMMANDS,
   type AgentCommand, type AgentTurn, type AgentUsage, type CommandDispatch, type CommandDispatcher, type CommandQueue,
 } from "./agent-commands.js";
+export {
+  TURN_IMAGES_MAX_BYTES, TURN_IMAGES_MAX_MS, TURN_IMAGES_NOT_HELD, TURN_IMAGES_TOOL, TurnImageStore, splitTurnImagesPrompt, turnImagesPrompt,
+  type TurnImageBounds,
+} from "./turn-image-store.js";
 export { firstCommandEnv } from "./first-command.js";
 export { TURN_NOW_DEFAULT_DEADLINE_MS, TURN_NOW_KEY_TAIL_MS, TURN_NOW_MIN_BUDGET_MS, TURN_NOW_RECORDS_MAX, TURN_NOW_STOP_MS } from "./turn-now-keys.js";
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";

@@ -5,9 +5,92 @@ kind: "Reference"
 audience: "integrators"
 ---
 
-The `opencode` connector runs the Cotal bridge as a native plugin inside an OpenCode server.
+The installed `opencode` connector runs a native plugin in a private server for each seat.
 An attached OpenCode TUI uses the session that the plugin drives.
 [Connect OpenCode](connect-opencode.mdx) covers launch procedures.
+
+## Shared headless hosts
+
+The experimental `withSharedOpenCode` entry lets an embedded Linux Manager use one
+OpenCode 2 server for a group of headless seats. The host owns the server, its storage
+and the allowed working directories. Each seat keeps its own mesh connection. Native
+tools and events reach a seat through its working directory and original session ID.
+
+Use a separate store for each workspace, space and owner. A signed-in seat requires
+the Manager's same-owner attestation. The group uses one model and accepts no extra
+capabilities, approval prompts or event publication. It cannot attach a terminal or
+import a private seat.
+
+Shared seats use direct Cotal tools only. They have no Code Mode, native file or
+shell tools. Give them self-contained assignments. Place work that needs a checkout
+on a private Manager. A turn can end without an answer, so check the returned note
+before counting the work as complete.
+
+A slow seat does not delay another seat's events. If a seat loses its event connection,
+its controller exits without marking the conversation as cleanly stopped. If the native
+server exits, all its controllers exit. Check the original session before resuming work.
+
+### Installed Manager
+
+On a dedicated Linux Manager using the built-in PTY runtime, set `managerHost` in
+the [operator config](config-reference.mdx). Use static authentication or a signed-in
+Manager registered to one owner. Use canonical absolute
+paths. Only list working directories you trust to share one native process and its
+OpenCode configuration. Start with an empty Manager. Keep existing Managers running.
+
+```json
+{
+  "connectors": {
+    "opencode": {
+      "managerHost": {
+        "workspace": "/srv/team",
+        "space": "team",
+        "settings": {
+          "headless": true,
+          "admission": "open",
+          "model": "provider/model",
+          "directories": ["/srv/team/one", "/srv/team/two"]
+        }
+      }
+    }
+  }
+}
+```
+
+The Manager reads this setting at startup. It uses its installed connector and the
+OpenCode executable it found on PATH. The workspace and space must both match.
+Launch shared seats with the configured model and events off. Open spaces and pooled
+Managers cannot use either headless mode. A signed-in Manager takes the owner from
+its registration and accepts only that owner's seats.
+
+For unattended coding, replace `admission` in the example with `"mode": "private"`.
+Keep `headless`, `directories` and `model`. Each worker starts its own OpenCode 2
+server with its private store and ordinary tool permissions. It has no terminal
+viewer. Launches that request approval prompts are refused. Leave `managerHost`
+unset on Managers that need interactive terminals.
+
+A remote v1 authority omits the credential expiry required for [sleep](embedding-manager.mdx).
+Headless seats stop with the Manager. An ordinary daemon restart does not preserve them.
+An embedding can save the inventory with `preserveState` and restore it with `resumePreserved`
+after the old Manager and server exit. A running session record alone cannot prove exit.
+Use a separate Manager for new work and keep existing private conversations on their host.
+
+### Changing admission
+
+Set `admission` to `open` to accept new shared seats. Call `stopAdmitting()` to
+start new seats on private servers while the shared seats continue. Restart the
+host with `admission: "drain"` to keep that choice. Stop the shared host only
+after its seats have ended or gone to sleep. A sleeping shared seat needs its
+original store to wake. When you reopen admission, a sleeping private seat
+reopens its original conversation on a private server with its own terminal.
+
+## Restoring an older private seat
+
+If a preserved seat has no recorded session ID or session file, the Manager waits
+for proof that the old process exited before it checks the old OpenCode store.
+Resume on a private Manager. If the Manager cannot identify one conversation,
+it refuses to start the seat. Keep the original store and preservation inventory.
+Starting another seat with the same name creates a new conversation.
 
 ## Native controls [#native-controls]
 
@@ -111,9 +194,7 @@ update does not check the session revision.
 
 ## Version support
 
-OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there
-is no plugin to install; the connector auto-wires at spawn. You only need the `opencode` binary
-on your PATH. (Claude Code, by contrast, installs a plugin because its wake channel needs one.)
+Managed launches load the connector when the agent starts. To [connect a chat you opened](connect-opencode.mdx#personal) in OpenCode 2, select OpenCode in `cotal setup` first.
 
 The connector supports two OpenCode lines: 1.x (`opencode-ai` 1.16 and later) and 2.x
 (`@opencode/cli` 2.0 and later). It detects the line from `opencode --version` at spawn. An
@@ -515,6 +596,14 @@ it touches and, for an edit, a write or a patch, its diff
 ([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `todowrite`, MCP tools and every other tool
 carry none.
 
+On 2.x a compaction that starts while a turn runs is published as `cotal.context.compaction`
+markers inside that turn: `started` when OpenCode reports `session.compaction.started`, then
+`completed` or `failed` with the same attempt id, which is OpenCode's own id for the compaction, and
+the reason `auto` or `manual`. A turn that ends, including one OpenCode interrupts, before OpenCode
+reports a result ends the compaction as `skipped`. A compaction the connector could not record the end
+of gets no end marker. The summary, the native error text and the token
+figures are never published. A compaction between turns publishes nothing, and 1.x publishes none.
+
 A reply also streams. OpenCode 1.x creates a text or reasoning part empty, sends its text as
 `message.part.delta` events and then saves the part whole. OpenCode 2.x sends an element's text as
 `session.text.delta` and `session.reasoning.delta` events and saves it at its step's end. The
@@ -599,6 +688,13 @@ its sidecars unchanged. Standalone list and export can make the source database 
 The native list filters by exact directory, but export reads the session by ID across directories
 in the same store. Export returns the current transcript and does not honor `If-Match` as a revision
 condition. An earlier export can still be forked without including later turns.
+
+A forked seat publishes one inherited exchange on its own event subject, under message and run
+identities of its own rather than the source's. Its later turns are its own. Each turn a forked seat
+answers opens and closes one run and ends each of its messages, the same as an unforked seat, and the
+same identities are served from history after a reload. Measured on OpenCode 2.4.3 with the 0.210.0
+connector: five answers across a source session and a fork of it, each with one completed run and a
+matched message start and end.
 
 A managed OpenCode 2.4.3 or 2.5.1 seat can prepare an export revision over its authenticated local
 control socket. The revision is a SHA-256 digest of the export bytes. A capture returns the bytes

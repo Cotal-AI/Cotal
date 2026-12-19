@@ -67,6 +67,12 @@ try {
   const stop = await setupPersonal(ctx, { env: {}, cotal: () => [process.execPath, cli] });
   const connect = added.find((t) => t.name === "cotal_connect");
   check("the personal tools are registered in process", !!connect && added.some((t) => t.name === "cotal_inbox") && added.some((t) => t.name === "cotal_disconnect"));
+  // A tool OpenCode's `execute` can reach has its result stored inside `execute`'s payload, under a
+  // name the `cotal_*` withholding does not match. `options.codemode: false` keeps it out of that
+  // catalog, and the personal gateway serves the same tools as every other path.
+  // `every` over an empty array is true, so the count is asserted beside it.
+  check("every personal cotal_* tool is withheld from Code Mode",
+    added.length > 0 && added.every((t) => t.name.startsWith("cotal_") && t.options?.codemode === false));
   const before = calls().length;
   const bare = await connect!.execute({ name: "oc_chat", sessionID: A });
   check("a model-supplied session argument is refused and reaches no identity operation", bare.content.startsWith("⚠") && calls().length === before);

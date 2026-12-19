@@ -189,13 +189,17 @@ for (const [label, bad] of [["bare-hex", bareHex], ["upper-hex", upperHex], ["ar
   throws(`parseReceipt resultDigest refuses ${label}`, () => parseReceipt(makeReceipt({ resultDigest: bad }), receiptRef, "p3396"), "resultDigest is not a sha256 digest");
 }
 
+// Four of the seven now restate the grammar as the same JSON Schema literal,
+// `{ type: "string", pattern: "^sha256:[0-9a-f]{64}$" }`: agent-endpoint-schema.ts,
+// artifacts-contract.ts, endpoint-serve.ts and registry-contract.ts. The fifth should export one
+// constant from canonical-json.ts and import it instead of joining the list.
 const srcDir = new URL("../src/", import.meta.url);
 const digestGrammarFiles = readdirSync(srcDir)
   .filter((f) => f.endsWith(".ts"))
   .sort()
   .filter((f) => /sha256:\[0-9a-f\]\{64\}/.test(readFileSync(new URL(f, srcDir), "utf8")));
 ok("core source declares the sha256:[0-9a-f]{64} grammar only in canonical-json.ts plus the store-ref and schema-pattern sites",
-  JSON.stringify(digestGrammarFiles) === JSON.stringify(["agent-endpoint-schema.ts", "artifacts-contract.ts", "canonical-json.ts", "endpoint-invoke.ts", "endpoint-serve.ts", "schema-profile.ts"]),
+  JSON.stringify(digestGrammarFiles) === JSON.stringify(["agent-endpoint-schema.ts", "artifacts-contract.ts", "canonical-json.ts", "endpoint-invoke.ts", "endpoint-serve.ts", "registry-contract.ts", "schema-profile.ts"]),
   digestGrammarFiles);
 
 console.log(`canonical.smoke: ${pass} checks passed`);

@@ -21,12 +21,13 @@ import type {
   MessageMeta,
   MulticastOptions,
   Part,
+  PluginMentionPointer,
   Presence,
   PresenceCondition,
   PresenceStatus,
   RegistryEndpointsInput,
   RegistryEndpointsOutput,
-  ResolvedService,
+  DiscoveredService,
   SubmitAndFollowGoalOptions,
 } from "@cotal-ai/core";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
@@ -115,12 +116,15 @@ export interface LogicPort {
     deliveryLease(shard: number): Promise<DeliveryLeaseInfo | undefined>;
     deliveryLeaseHolder(shard: number): Promise<string | undefined>;
     chatFrontier(): Promise<number>;
+    channelRoutingMode(): "legacy" | "isolated" | undefined;
+    channelFrontier(channel: string): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */
     maxPayload(): number;
   };
 
   readonly call: {
+    readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined>;
     joinChannel(channel: string): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }>;
     leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }>;
     invokeService(
@@ -141,7 +145,7 @@ export interface LogicPort {
     /** The registry's listing as this session's credential sees it. */
     listEndpoints(input: RegistryEndpointsInput): Promise<{ unbound: true } | { unbound?: false; reply: EpAttributedReply; page?: RegistryEndpointsOutput }>;
     /** The resolved command surface of `endpoint`: compiled contracts and the caller, data only. */
-    describeService(endpoint: string, opts?: { refresh?: boolean; instanceId?: string }): Promise<ResolvedService>;
+    describeService(endpoint: string, opts?: { refresh?: boolean; instanceId?: string }): Promise<DiscoveredService>;
   };
 
   /** The event plane's view of the endpoint: exactly the members the event emitter uses, each

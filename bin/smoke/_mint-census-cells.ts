@@ -74,10 +74,6 @@ const PERMISSIONS_FOR_NON_LITERAL: readonly string[] = [
   "implementations/auth/src/callout.ts :: validated",
   // calloutPermissions: the bearer's view, a closed enum (USER_TOKEN_VIEWS, read at run time below).
   "implementations/auth/src/permissions.ts :: t.act.view",
-  // The mint's own `profile` parameter, in mintCreds, prepareStaticListing and mintPublicUserJwt.
-  "packages/core/src/provision-jwt.ts :: profile",
-  "packages/core/src/provision-jwt.ts :: profile",
-  "packages/core/src/provision-jwt.ts :: profile",
 ];
 
 /** Every addLogin call that names restore or backup: all on a broker that startIsolatedBroker started. */
@@ -176,6 +172,54 @@ function sourceCells(cell: CellFn, sources: readonly Parsed[]): { mint: Site[]; 
   const extra = listDiff([...found, "implementations/new/src/x.ts :: kind"], pinned);
   cell("control: one more non-literal mint site, added to what was found, is reported by the same comparison", extra.added.length === 1 && extra.removed.length === 0, extra);
   return { mint, connect };
+}
+
+function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
+  const jwt = "packages/core/src/provision-jwt.ts";
+  const callout = "implementations/auth/src/permissions.ts";
+  const authority = "implementations/auth/src/callout-authority.ts";
+  const sites = (name: string, index: number) => argumentsAt(sources, name, index);
+  // The other signers are authority clients, bootstrap/observer material, the dedicated
+  // native service signer, and renewal of the callout account's own service and sentinel.
+  const signers = listDiff(collectCalls(sources, "encodeUser", 0, 3).map(siteLabel), [
+    "encodeUser @ implementations/auth/src/authority-client.ts :: opts.label",
+    'encodeUser @ implementations/auth/src/callout.ts :: "callout"',
+    'encodeUser @ implementations/auth/src/callout.ts :: "sentinel"',
+    "encodeUser @ implementations/auth/src/callout.ts :: name",
+    'encodeUser @ implementations/auth/src/service-caller-payload-bootstrap.ts :: "service-caller-payload-observer"',
+    "encodeUser @ implementations/auth/src/store.ts :: name",
+    ...["profile", "profile", "identity.name", '"membership-observer"', '"account-census"', '"claims-updater"', '"connection-evictor"']
+      .map(label => `encodeUser @ ${jwt} :: ${label}`),
+  ]);
+  const projections = collectCalls(sources, "mintPermissionsFor", 0, 3);
+  const projected = listDiff(projections.map(siteLabel), [
+    `mintPermissionsFor @ ${jwt} :: profile`, `mintPermissionsFor @ ${jwt} :: profile`, `mintPermissionsFor @ ${jwt} :: profile`,
+    `mintPermissionsFor @ ${callout} :: "agent"`, `mintPermissionsFor @ ${callout} :: "deployer"`,
+  ]);
+  const implicit = projections.filter(s => !s.keys.includes("seeActivation")).map(siteLabel);
+  const activation = constInitializer(sources.find(p => p.file === callout)!, "seeActivation");
+  const calloutListings = sites("issueListing", 0).filter(site => site.startsWith(`${callout} :: `));
+  const dormantInputs = activation?.getText() === '"not-activated"' &&
+    sites("mintPermissionsFor", 3).filter(site => site.startsWith(`${jwt} :: `)).every(site => site.endsWith('seeActivation: "not-activated" }')) &&
+    calloutListings.length === 3 && calloutListings.every(site => /, seeActivation(?:: "not-activated")?, mint:/.test(site));
+  const analytical = listDiff(collectCalls(sources, "permissionsFor", 0, 3)
+    .filter(s => s.literal === "agent" || s.literal === "deployer").map(siteLabel), [
+    'permissionsFor @ packages/core/src/grant-bound.ts :: "agent"',
+    'permissionsFor @ packages/core/src/grant-bound.ts :: "agent"',
+    'permissionsFor @ packages/workspace/src/endpoint-caller.ts :: "agent"',
+  ]);
+  const listing = listDiff(collectCalls(sources, "prepareListing", 0, 1).map(s => `${s.file} :: ${s.keys.join(",")}`), [
+    `${jwt} :: space,owner,actor,uid,connId,horizon,sources,expiresAt,seeActivation`,
+    `${authority} :: space,owner,actor,uid,connId,horizon,sources,expiresAt,seeActivation,...(beforeRelease ? { beforeRelease } : {})`,
+  ]);
+  const productionActivation = sources.filter(({ sf }) => /\bseeActivation(?:\s*:\s*SeeActivation\s*=|\s*:)\s*["']activated["']/.test(sf.text)).map(p => p.file);
+  cell("static and callout mints pass explicit dormant see inputs through to the permission and listing builders",
+    [projected, analytical, listing, signers].every(d => d.added.length + d.removed.length === 0) && implicit.length + productionActivation.length === 0 && dormantInputs,
+    { projected, analytical, listing, signers, implicit, productionActivation, dormantInputs });
+  const probe = parseText("synthetic.ts", 'mintPermissionsFor("agent", space, principal, {});');
+  const forgotten = listDiff(argumentsAt([...sources, probe], "mintPermissionsFor", 3), sites("mintPermissionsFor", 3));
+  cell("control: an agent mint that omits its activation input is an unaccounted-for source site",
+    forgotten.added.join() === "synthetic.ts :: {}" && forgotten.removed.length === 0, forgotten);
 }
 
 /** The JavaScript under bin: the package's install, build and pack scripts. None is excluded; they are read like the TypeScript and listed here so a new one is looked at. */
@@ -387,6 +431,7 @@ export async function mintCensusCells(cell: CellFn, auth: SpaceAuth, labelStream
   const sources = [...old, ...bin, ...scripts];
   binCells(cell, old, [...bin, ...scripts], scripts);
   const { connect } = sourceCells(cell, sources);
+  seeMintCells(cell, sources);
   resolutionCell(cell, sources, connect);
   commandCells(cell);
   await doorCells(cell, auth, labelStream);

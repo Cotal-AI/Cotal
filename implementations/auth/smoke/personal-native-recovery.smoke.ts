@@ -50,11 +50,13 @@ if (process.argv[2] === "child-renewal") {
     (availabilityOnly ? ["availability"] : ["reconnect", "availability", "disconnect", "revoke", "mismatch"]).map((group) => `restart:${host}:${group}`));
   const startupModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD || process.env.NATIVE_RESTART_CLAUDE_PLUGIN
     ? [] : ["startup-conflict"];
-  const modes = process.argv.includes("--startup-conflict") ? ["startup-conflict"]
+  const modes = process.argv.includes("--restart-sign-in") ? ["restart:claude:reconnect", "restart:codex:reconnect", "restart:claude:availability"]
+    : process.argv.includes("--startup-conflict") ? ["startup-conflict"]
     : availabilityOnly ? restartModes
     : process.argv.includes("--restart-matrix") ? [...startupModes, ...restartModes]
     : process.argv.includes("--retry-signout") ? ["retry-signout"]
     : process.argv.includes("--resume-approval") ? ["resume"]
+    : process.argv.includes("--moved-registration") ? ["moved-registration"]
     : process.argv.includes("--cleanup-review") ? ["cleanup"] : ["basic", "resume", ...startupModes, ...restartModes];
   let restartChecks = 0;
   for (const mode of modes) {
@@ -116,7 +118,8 @@ if (process.argv[2] === "child-renewal") {
   const loginSigner = await generateKeyPair("EdDSA");
   let retirementAttemptsAtRevocation = 0;
   const idp = createServer((req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
+    const rejected = req.url === "/auth/token" && !authority.availability.humanSession;
+    res.writeHead(rejected ? 401 : 200, { "content-type": "application/json" });
     if (req.method === "POST" && req.url === "/auth/sign-out") {
       idpSignOuts++;
       retirementAttemptsAtRevocation = counts.retirementAttempts;
@@ -125,7 +128,8 @@ if (process.argv[2] === "child-renewal") {
     }
     else if (mode === "retry-signout" && req.url === "/auth/device/code") res.end(JSON.stringify({ device_code: "test-device", user_code: "TEST", verification_uri: `${idpUrl}/approve`, verification_uri_complete: `${idpUrl}/approve?user_code=TEST`, expires_in: 30, interval: 1 }));
     else if (mode === "retry-signout" && req.url === "/auth/device/token") res.end(JSON.stringify({ access_token: human, expires_in: 900 }));
-    else if (mode === "retry-signout" && req.url === "/auth/token") {
+    else if (rejected) res.end("{}");
+    else if (req.url === "/auth/token") {
       void new SignJWT({ sub: "recovery-fixture-human" }).setProtectedHeader({ alg: "EdDSA" }).setIssuedAt().setExpirationTime("10m").sign(loginSigner.privateKey).then(token => res.end(JSON.stringify({ token })));
     } else res.end(jwks);
   });
@@ -747,6 +751,160 @@ if (process.argv[2] === "child-renewal") {
       continue;
     }
 
+    // The space's registration on this computer moves to a second address of the same authority,
+    // which the approvals made at the first address never saw.
+    if (mode === "moved-registration") {
+      retirement.driverRan = true;
+      const { request: httpsRequest } = await import("node:https");
+      const session = "recovery-session-1", name = "moved_pinned";
+      const rebuilt = "recovery-session-2", rebuiltName = "moved_rebuilt";
+      const identityFile = (id: string) => join(recordDir(id), "identity.json");
+      const connectionOf = (text: string) => /connection_id: (\S+)/.exec(text)?.[1];
+      const read = (id: string) => readFileSync(identityFile(id), "utf8");
+      const probe = (url: string) => new Promise<{ status?: number; space?: unknown }>((resolve, reject) => {
+        const req = httpsRequest(url, { ca: readFileSync(authority.caFile) }, (res) => {
+          let body = "";
+          res.on("data", (part) => { body += String(part); });
+          res.on("end", () => {
+            let space: unknown;
+            try { space = (JSON.parse(body) as { space?: unknown }).space; } catch { space = undefined; }
+            resolve({ status: res.statusCode, space });
+          });
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+      const proofless = "recovery-session-3", prooflessName = "moved_proofless";
+      const first = await gateway([session, rebuilt, proofless]);
+      const opened = await first.connect(name, session);
+      const openedRebuilt = await first.connect(rebuiltName, rebuilt);
+      // A sign-in that names no account gets an approval with no resume proof, as before 0.183.0.
+      const login = loadIdpSession(home, idpUrl)!;
+      saveIdpSession(home, idpUrl, { token: login.token, expiresAt: login.expiresAt });
+      const openedProofless = await first.connect(prooflessName, proofless);
+      saveIdpSession(home, idpUrl, login);
+      assert(opened.id && openedRebuilt.id && openedProofless.id, `${opened.text} ${openedRebuilt.text} ${openedProofless.text}`);
+      const actor = actorOf(session)!, rebuiltActor = actorOf(rebuilt)!, prooflessActor = actorOf(proofless)!;
+      const lifecycle = record(session)!.remote.material!.lifecycleUid;
+      await stopped(first.child, "SIGKILL");
+      assert(!("proof" in (JSON.parse(read(proofless)) as object)), "the account-less sign-in saved an approval without a resume proof");
+      const pinnedUrl = (JSON.parse(read(session)) as { retirementTarget?: { userAuth?: { endpoints?: { url?: string } } } })
+        .retirementTarget?.userAuth?.endpoints?.url;
+      assert(pinnedUrl, "the saved approval stored the registration it was approved under");
+      // An approval saved before original pins were stored names its registration only through the
+      // exchange address its identity was issued at.
+      const older = JSON.parse(read(rebuilt)) as Record<string, unknown>;
+      delete older.retirementTarget;
+      writeFileSync(identityFile(rebuilt), JSON.stringify(older), { mode: 0o600 });
+      const saved = { pinned: read(session), rebuilt: read(rebuilt), proofless: read(proofless) };
+
+      const registered = findMesh(space)!;
+      const movedExchange = `${authority.altBase}/s/${space}`;
+      const moveTo = (url: string, extra: { sentinelCredsPath?: string } = {}) => recordMesh({ ...registered,
+        userAuth: { ...registered.userAuth!, endpoints: { ...registered.userAuth!.endpoints, url }, ...extra } });
+      moveTo(movedExchange);
+      const reachable = await probe(`${movedExchange}/.well-known/cotal-mesh`);
+      check("the moved registration names another address that serves this space from the same authority",
+        reachable.status === 200 && reachable.space === space && movedExchange !== pinnedUrl, reachable);
+
+      const requests = authority.requests.size;
+      const second = await gateway([session]);
+      const posts = counts.posts, issues = counts.issues, probes = counts.resumeProbes, alternate = counts.alternate;
+      const stale = await second.call("cotal_connection_status", { connection_id: opened.id! });
+      const resumed = await second.call("cotal_connect", { name, context: session });
+      const resumedId = connectionOf(resumed.text);
+      check("an approved conversation resumes at the address it was approved under after the registration moves",
+        !resumed.error && resumedId && !pendingOf(resumed.text) && authority.requests.size === requests && counts.posts === posts &&
+        counts.issues === issues && counts.resumeProbes === probes + 1 && counts.alternate === alternate &&
+        actorOf(session) === actor && record(session)?.remote.material?.lifecycleUid === lifecycle, resumed.text);
+      check("the live check agrees with the resume for a record that resumed at its original pins",
+        stale.error && stale.text.includes("CONNECTION_REQUIRED") && stale.text.includes("Saved approval:") &&
+        stale.text.includes(`name ${JSON.stringify(name)}`) && counts.alternate === alternate, stale.text);
+      await stopped(second.child, "SIGKILL");
+
+      const retained = read(session);
+      const third = await gateway([session]);
+      authority.availability.unavailableSpace = space;
+      const down = await third.call("cotal_connect", { name, context: session });
+      check("the approved address no longer serving refuses the resume and keeps the saved identity",
+        down.error && !pendingOf(down.text) && down.text.includes("did not confirm the saved authority") &&
+        down.text.includes("The saved identity was retained") && read(session) === retained &&
+        authority.requests.size === requests && await granted(actor), down.text);
+      delete authority.availability.unavailableSpace;
+      await stopped(third.child, "SIGKILL");
+
+      const fourth = await gateway([rebuilt]);
+      const rebuiltProbes = counts.resumeProbes, rebuiltAlternate = counts.alternate;
+      const rebuiltResume = await fourth.call("cotal_connect", { name: rebuiltName, context: rebuilt });
+      check("an approval saved without original pins rebuilds them from its own exchange address and resumes",
+        !rebuiltResume.error && connectionOf(rebuiltResume.text) && !pendingOf(rebuiltResume.text) &&
+        authority.requests.size === requests && actorOf(rebuilt) === rebuiltActor &&
+        counts.resumeProbes === rebuiltProbes + 1 && counts.alternate === rebuiltAlternate &&
+        !("retirementTarget" in (JSON.parse(read(rebuilt)) as object)), rebuiltResume.text);
+      await stopped(fourth.child, "SIGKILL");
+
+      writeFileSync(identityFile(rebuilt), saved.rebuilt, { mode: 0o600 });
+      const fifth = await gateway([rebuilt]);
+      authority.availability.unavailableSpace = space;
+      const rebuiltDown = await fifth.call("cotal_connect", { name: rebuiltName, context: rebuilt });
+      check("original pins that cannot be read keep the saved identity and ask for a fresh conversation",
+        rebuiltDown.error && !pendingOf(rebuiltDown.text) && read(rebuilt) === saved.rebuilt &&
+        rebuiltDown.text.includes("does not currently offer resume at the saved authority and trust pins") &&
+        authority.requests.size === requests && await granted(rebuiltActor), rebuiltDown.text);
+      delete authority.availability.unavailableSpace;
+      await stopped(fifth.child, "SIGKILL");
+
+      // Retirement searches other credential paths for an older record. Resume takes only the path
+      // the rebuilt pins name, so a space whose credential file moved asks for fresh approval.
+      moveTo(movedExchange, { sentinelCredsPath: join(home, "moved-sentinel.creds") });
+      const sixth = await gateway([rebuilt]);
+      const otherPath = await sixth.call("cotal_connect", { name: rebuiltName, context: rebuilt });
+      check("rebuilt pins that name another credential path are refused rather than searched",
+        otherPath.error && !pendingOf(otherPath.text) && read(rebuilt) === saved.rebuilt &&
+        otherPath.text.includes("does not currently offer resume at the saved authority and trust pins") &&
+        authority.requests.size === requests && await granted(rebuiltActor), otherPath.text);
+      moveTo(movedExchange);
+      await stopped(sixth.child, "SIGKILL");
+
+      const tampered = JSON.parse(saved.pinned) as { retirementTarget: { server: string } };
+      tampered.retirementTarget.server = "nats://127.0.0.1:1";
+      writeFileSync(identityFile(session), JSON.stringify(tampered), { mode: 0o600 });
+      const seventh = await gateway([session]);
+      const unmatched = await seventh.call("cotal_connection_status", { connection_id: opened.id! });
+      const refused = await seventh.call("cotal_connect", { name, context: session });
+      check("stored pins that do not match the saved trust are refused, and the live check agrees",
+        refused.error && !pendingOf(refused.text) && read(session) === JSON.stringify(tampered) &&
+        refused.text.includes("does not currently offer resume at the saved authority and trust pins") &&
+        !unmatched.text.includes("Saved approval:") && authority.requests.size === requests && await granted(actor),
+        `${refused.text} ${unmatched.text}`);
+      await stopped(seventh.child, "SIGKILL");
+
+      // Guards, green on either implementation: the approved registration carries a resume and
+      // nothing else, so a request that is not one asks at the registration this computer records.
+      writeFileSync(identityFile(session), saved.pinned, { mode: 0o600 });
+      const guardPosts = counts.posts, guardAlternate = counts.alternate;
+      const eighth = await gateway([session]);
+      const renamed = await eighth.call("cotal_connect", { name: `${name}_new`, context: session });
+      check("a changed name under a moved registration is refused without a request at either address",
+        renamed.error && !pendingOf(renamed.text) && read(session) === saved.pinned &&
+        renamed.text.includes("does not currently offer resume at the saved authority and trust pins") &&
+        authority.requests.size === requests && counts.posts === guardPosts && counts.alternate === guardAlternate, renamed.text);
+      await stopped(eighth.child, "SIGKILL");
+
+      const ninth = await gateway([proofless]);
+      const withoutProof = await ninth.call("cotal_connect", { name: prooflessName, context: proofless });
+      check("an approval with no resume proof is refused under a moved registration",
+        withoutProof.error && !pendingOf(withoutProof.text) && read(proofless) === saved.proofless &&
+        withoutProof.text.includes("does not currently offer resume at the saved authority and trust pins") &&
+        authority.requests.size === requests && counts.posts === guardPosts && counts.alternate === guardAlternate &&
+        await granted(prooflessActor), withoutProof.text);
+      await stopped(ninth.child, "SIGKILL");
+      recordMesh(registered);
+      console.log(`personal-native-recovery: ${checks} moved-registration checks passed`);
+      continue;
+    }
+
     const g1 = await gateway(["recovery-session-1", "recovery-session-2"]);
     const asked = await g1.call("cotal_connect", { name: "recover_a", context: "recovery-session-1" });
     const pending = pendingOf(asked.text);
@@ -882,8 +1040,10 @@ if (process.argv[2] === "child-renewal") {
         previousAccountConversationsNotice(home, idpUrl, "different-recovery-account") === undefined,
         { switchNotice, cloudDefaultNotice, cloudAltNotice });
       saveIdpSession(home, idpUrl, { ...login, expiresAt: 1 });
+      authority.availability.humanSession = false;
       const expired = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });
-      check("an expired login cannot resume a ready approval", expired.error && expired.text.includes("Sign in again") && actorOf(recoverySession) === oldActor, expired.text);
+      check("a login the provider rejects cannot resume a ready approval", expired.error && expired.text.includes("Sign in again") && actorOf(recoverySession) === oldActor, expired.text);
+      authority.availability.humanSession = true;
       saveIdpSession(home, idpUrl, login);
       authority.availability.resumeReply = { status: 429, retryAfter: "37" };
       const throttled = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });

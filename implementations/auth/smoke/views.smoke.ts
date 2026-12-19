@@ -25,7 +25,7 @@ import { SignJWT, decodeJwt, generateKeyPair } from "jose";
 import type { CryptoKey } from "jose";
 import {
   chatStream,
-  spacePrefix, mintLifecycleUid, mintSessionId } from "@cotal-ai/core";
+  spacePrefix, mintLifecycleUid, mintSessionId, mintGeneration, permissionsFor, type MintOpts, type Profile } from "@cotal-ai/core";
 // One lifecycle for the smoke's minted agent grants (SPEC 13.1: grants are lifecycle-keyed).
 const smokeUid = mintLifecycleUid();
 import {
@@ -91,6 +91,18 @@ await rejects("managerInstanceId refuses to mint without manager-caller",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "admin", scope: ["admin"], lifecycleUid: smokeUid, managerInstanceId: "m".repeat(26) }), "valid only with view");
 await rejects("session-caller refuses to mint without a session claim",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", lifecycleUid: smokeUid }), "come together or not at all");
+{
+  // The serving instance is optional on the claim: a bearer minted before the field existed carries
+  // none, and one that carries it round-trips with the same instance.
+  const scoped = { ...SESSION, sessionId: mintSessionId(), instanceId: "i".repeat(26) };
+  const token = await issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", scope: [], lifecycleUid: smokeUid, session: scoped });
+  const v = await validateUserToken(token, { key: issuer.localKeySet(), issuer: "https://views.test", audience: SPACE });
+  check("a session claim that names the serving instance round-trips mint → validate",
+    v.act.session?.instanceId === scoped.instanceId && v.act.session.sessionId === scoped.sessionId, v.act.session);
+  await rejects("a session claim whose instance is not a lifecycle token refuses to mint",
+    () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "session-caller", scope: [], lifecycleUid: smokeUid, session: { ...SESSION, instanceId: "Not-A-Token" } }),
+    "serving instance");
+}
 await rejects("a session claim refuses to mint with another view",
   () => issuer.issue({ owner: OWNER, space: SPACE, actor: "cli", view: "admin", scope: ["admin"], lifecycleUid: smokeUid, session: SESSION }), "come together or not at all");
 await rejects(
@@ -171,6 +183,28 @@ const forManagerView = calloutPermissions(
   },
 );
 type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
+{
+  const listing = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 600), acceptedToken: "a".repeat(32) };
+  const principal = { owner: OWNER, actor: "cli", connId: CONN, readerId: READER, lifecycleUid: smokeUid };
+  const project = calloutPermissions(
+    () => ({ allowPublish: ["general"], allowSubscribe: ["general"], lifecycleUid: smokeUid, scope: rowScope }),
+    async () => {}, undefined, undefined, undefined,
+    async ({ mint, seeActivation }) => {
+      if (seeActivation !== "not-activated") throw new Error("production callout must be dormant");
+      return mint(listing);
+    },
+  );
+  const cases: Array<[UserTokenView | undefined, string[], Profile, MintOpts]> = [
+    [undefined, ["spawn"], "agent", { allowPublish: ["general"], allowSubscribe: ["general"], capabilities: ["spawn"], listing }],
+    ["deployer", ["spawn"], "deployer", { controlTier: "privileged" }],
+    ["manager-caller", ["spawn"], "manager-caller", { capabilities: ["spawn"], lifecycleUid: smokeUid, managerInstanceId: MANAGER_IID, listing }],
+    ["channel-purger", ["admin"], "channel-purger", { listing }],
+  ];
+  for (const [view, scope, profile, opts] of cases) {
+    const bytes = JSON.stringify(await project(tok(view, scope), CONN, READER));
+    check(`${profile} callout retains the incumbent permission bytes`, bytes === JSON.stringify(permissionsFor(profile, SPACE, principal, opts)));
+  }
+}
 {
   const manager = await forManagerView(tok("manager-caller", ["spawn"]), CONN, READER) as Perms;
   const pub = manager.pub?.allow ?? [];

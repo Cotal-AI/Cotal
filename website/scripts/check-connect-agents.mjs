@@ -46,7 +46,11 @@ for (const slug of guides) {
   }
 }
 // Shipped CLI output links to these sections.
-for (const [slug, id] of [['acp-clients', 'add-to-a-client'], ['connect-pi', 'load-the-extension-into-your-own-host']]) {
+for (const [slug, id] of [
+  ['acp-clients', 'add-to-a-client'],
+  ['connect-pi', 'load-the-extension-into-your-own-host'],
+  ['connect-more-apps', 'load-the-extension-into-your-own-host'],
+]) {
   const nodes = elements(parse(artifact(`docs/${slug}/index.html`)));
   assert.equal(nodes.filter(node => attr(node, 'id') === id).length, 1, `shipped deep link: ${slug}/#${id}`);
 }

@@ -1,17 +1,58 @@
 /**
- * The client half of the registry's `endpoints` question (SPEC 13.15, 13.20): the caller a listing
- * rides on a connection, and one page asked over it. The describe and the question may ride two
+ * The registry client (SPEC 13.15, 13.20): the caller a listing rides on a connection, and one
+ * question asked over it. The describe and the question may ride two
  * connections of one caller triple: a connector describes on the session's own connection and asks
  * over its manager-call connection, whose view holds no registry describe.
  */
 import type { NatsConnection } from "@nats-io/transport-node";
-import { BIND_SPLIT_REISSUES, invokeCommand, type ResolvedService } from "./endpoint-invoke.js";
+import { BIND_SPLIT_REISSUES, invokeCommand, type ResolvedService } from "./endpoint-caller.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
 import { isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
 import type { EpAttributedReply } from "./endpoint-verbs.js";
 import { issuedCallerOfToken, listingAcceptedToken } from "./issued-authority.js";
 import { isPermissionDenied } from "./permission-denied.js";
-import { REGISTRY_CONTRACTS, REGISTRY_ENDPOINTS_COMMAND, type RegistryEndpointsInput, type RegistryEndpointsOutput } from "./registry-contract.js";
+import {
+  REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2, REGISTRY_ENDPOINTS_COMMAND, REGISTRY_RESOLVE_COMMAND,
+  type RegistryEndpointsInput, type RegistryEndpointsOutput, type RegistryResolveInput, type RegistryResolveOutput,
+} from "./registry-contract.js";
+
+type RegistryDescribe = (deadlineMs: number, signal?: AbortSignal) => Promise<ResolvedService>;
+type RegistryCallOptions = { deadlineMs?: number; signal?: AbortSignal };
+
+
+function checkContract(service: ResolvedService, command: string): void {
+  const theirs = service.commands.get(command)?.contract;
+  if ([REGISTRY_CONTRACTS, REGISTRY_CONTRACTS_V2].some((contracts) => {
+    const ours = contracts[command];
+    return ours !== undefined && theirs?.input.closureDigest === ours.input.closureDigest
+      && theirs.output.closureDigest === ours.output.closureDigest;
+  })) return;
+  throw new EpEnvelopeError("contract-mismatch", `the registry serves a version of "${command}" this client does not implement; upgrade the client (SPEC 13.20)`);
+}
+
+async function askRegistry<T extends EpAttributedReply | undefined>(
+  describe: RegistryDescribe,
+  invoke: (service: ResolvedService, deadlineMs: number) => Promise<T>,
+  opts: RegistryCallOptions,
+): Promise<T> {
+  const deadline = performance.now() + (opts.deadlineMs ?? 10_000);
+  const remaining = () => Math.floor(deadline - performance.now());
+  let last: T | undefined;
+  for (let attempt = 0; attempt <= BIND_SPLIT_REISSUES; attempt++) {
+    opts.signal?.throwIfAborted();
+    const describeBudget = remaining();
+    if (describeBudget <= 0) break;
+    const service = await describe(describeBudget, opts.signal);
+    opts.signal?.throwIfAborted();
+    const invokeBudget = remaining();
+    if (invokeBudget <= 0) break;
+    const reply = await invoke(service, invokeBudget);
+    if (reply === undefined || reply.reply.ok !== false || !replyRefusedBeforeEffect(reply.reply.error)) return reply;
+    last = reply;
+  }
+  if (last === undefined) throw new EpEnvelopeError("deadline-exceeded", "the registry was not reached before the deadline", undefined, "not-executed");
+  return last;
+}
 
 /** The caller a listing rides on `nc`. An issued caller lists as itself. Any other reads the
  *  listing generation the issuer bound to the credential the connection presented, under the token
@@ -43,29 +84,52 @@ export async function registryListingCaller(
  *  an issued credential minted before listing issuance does not. */
 export async function listRegistryEndpoints(
   space: string,
-  describe: (deadlineMs: number, signal?: AbortSignal) => Promise<ResolvedService>,
+  describe: RegistryDescribe,
   ask: { nc: NatsConnection; caller?: IssuedCaller },
   input: RegistryEndpointsInput,
-  opts: { deadlineMs?: number; signal?: AbortSignal } = {},
+  opts: RegistryCallOptions = {},
 ): Promise<{ unbound: true } | { unbound?: false; reply: EpAttributedReply; page?: RegistryEndpointsOutput }> {
-  const deadline = Date.now() + (opts.deadlineMs ?? 10_000);
-  const ours = REGISTRY_CONTRACTS[REGISTRY_ENDPOINTS_COMMAND]!;
-  let reply: EpAttributedReply | undefined;
-  for (let attempt = 0; attempt <= BIND_SPLIT_REISSUES && Date.now() < deadline; attempt++) {
-    const service = await describe(deadline - Date.now(), opts.signal);
-    const theirs = service.commands.get(REGISTRY_ENDPOINTS_COMMAND)!.contract;
-    if (theirs.input.closureDigest !== ours.input.closureDigest || theirs.output.closureDigest !== ours.output.closureDigest)
-      throw new EpEnvelopeError("contract-mismatch", `the registry serves a version of "${REGISTRY_ENDPOINTS_COMMAND}" this client does not implement; upgrade the client (SPEC 13.20)`);
+  const reply = await askRegistry(describe, async (service, deadlineMs) => {
+    checkContract(service, REGISTRY_ENDPOINTS_COMMAND);
     try {
-      reply = await invokeCommand(ask.nc, space, service, REGISTRY_ENDPOINTS_COMMAND, { ...input }, {
-        deadlineMs: deadline - Date.now(), signal: opts.signal, ...(ask.caller ? { caller: ask.caller } : {}),
+      return await invokeCommand(ask.nc, space, service, REGISTRY_ENDPOINTS_COMMAND, { ...input }, {
+        deadlineMs, signal: opts.signal, ...(ask.caller ? { caller: ask.caller } : {}),
       });
     } catch (e) {
-      if (ask.caller !== undefined && e instanceof EpEnvelopeError && e.code === "permission-denied" && e.outcome === "not-executed") return { unbound: true };
+      if (ask.caller !== undefined && e instanceof EpEnvelopeError && e.code === "permission-denied" && e.outcome === "not-executed") return undefined;
       throw e;
     }
-    if (reply.reply.ok !== false || !replyRefusedBeforeEffect(reply.reply.error)) break;
-  }
-  if (reply === undefined) throw new EpEnvelopeError("deadline-exceeded", "the registry was not reached before the deadline");
+  }, opts);
+  if (reply === undefined) return { unbound: true };
   return { reply, ...(reply.reply.ok === true ? { page: reply.reply.data as RegistryEndpointsOutput } : {}) };
+}
+
+/** Ask revision 2 `resolve` on the listing generation. A responder refusal stays in `reply`;
+ *  a broker refusal or an absent responder throws. Before invoking a resolved instance, the
+ *  consumer must check that it implements the instance's `protocol.v` (SPEC 13.20). */
+export async function resolveRegistryEndpoint(
+  space: string,
+  describe: RegistryDescribe,
+  ask: { nc: NatsConnection; caller: IssuedCaller },
+  input: RegistryResolveInput,
+  opts: RegistryCallOptions = {},
+): Promise<{ reply: EpAttributedReply; resolution?: RegistryResolveOutput }> {
+  const reply = await askRegistry(describe, (service, deadlineMs) => {
+    if (!service.commands.has(REGISTRY_RESOLVE_COMMAND))
+      throw new EpEnvelopeError("unavailable", "the registry does not advertise resolve", undefined, "not-executed");
+    checkContract(service, REGISTRY_RESOLVE_COMMAND);
+    return invokeCommand(ask.nc, space, service, REGISTRY_RESOLVE_COMMAND, { ...input }, {
+      deadlineMs, signal: opts.signal, caller: ask.caller, noInstanceRepair: true,
+    });
+  }, opts);
+  if (reply.reply.ok !== true) return { reply };
+  const resolution = reply.reply.data as RegistryResolveOutput;
+  const [row] = resolution.rows;
+  if (row.endpoint !== input.endpoint)
+    throw new EpEnvelopeError("internal", "the registry resolved a different endpoint from the one requested (SPEC 13.20)");
+  for (const command of row.commands) {
+    if ("declarations" in command && command.declarations.some((declaration) => declaration.name !== command.name))
+      throw new EpEnvelopeError("internal", "the registry returned a declaration under a different command name (SPEC 13.20)");
+  }
+  return { reply, resolution };
 }

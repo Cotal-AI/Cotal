@@ -20,6 +20,7 @@ import {
 } from "./endpoint-subjects.js";
 import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
 import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND } from "./artifacts-contract.js";
+import { REGISTRY_RESERVED_ENDPOINTS, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 
 /** A minted request capability: one endpoint command a caller may invoke, on the named rails.
  *  `routes` defaults to `["one"]`; `instanceId` additionally pins the instance form to exactly
@@ -251,6 +252,8 @@ export const CHAT_SESSION_COMMANDS = Object.freeze(["chat-session-open", "chat-s
 /** The actor capability that grants one pinned Manager's machine-vitals read. */
 export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
+/** Dedicated scope and command for a single computer's application inventory. */
+export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
 export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
@@ -350,6 +353,12 @@ const MANAGER_ADMIN_SNAP = Object.freeze([...MANAGER_ADMIN_COMMANDS]);
  *  (§13.7), so no authz/target block ever appears in the row. */
 export function epDescribeAllGrantRow(space: string, caller: EpCaller): string {
   return `${spacePrefix(space)}.${plane(caller)}.one.*.describe.${callerBlock(caller)}.*`;
+}
+
+/** The reserved class `describe` forms on the caller's own rail (SPEC 13.7). */
+export function epReservedDescribeGrantRows(space: string, caller: EpCaller): string[] {
+  return REGISTRY_RESERVED_ENDPOINTS.filter(endpoint => endpoint !== "tool-results")
+    .flatMap(endpoint => epRequestGrantRows(space, { endpoint, command: "describe" }, caller));
 }
 
 /** The baseline {@link EpCapability} set every agent holds (Appendix B) beyond the wildcard
@@ -538,18 +547,24 @@ export function instanceOnlyManagerCapabilities(caps: EpCapability[], instanceId
   return caps.map((cap) => ({ ...cap, endpoint: BASELINE_LIFECYCLE_ENDPOINT, routes: [], instanceId: id, instanceOnly: true }));
 }
 
-/** All BASELINE caller rows (Appendix B): the wildcard describe form + the baseline capability
+/** All BASELINE caller rows (Appendix B): the wildcard describe form (or the swap for an activated
+ *  caller whose listing generation is supplied) + the baseline capability
  *  rollup into `pub.allow`, and the caller's reply rail into `sub.allow` — ALWAYS present (the
  *  baseline implies the reply read even when no per-capability rows are minted). The §13.7
  *  contract-store FETCH (the Direct Get API on the EPC stream) rides the baseline too: describe
  *  answers digests, and a caller that may describe may fetch-verify-compile the schemas those
  *  digests name (content-addressed public artifacts — a digest is the read capability; the
  *  per-caller authorization surface is the describe VIEW, never the schema bytes). */
-export function epBaselineGrantRows(space: string, caller: EpCaller): { pub: string[]; sub: string[] } {
+export function epBaselineGrantRows(space: string, caller: EpCaller, listingGeneration?: string): { pub: string[]; sub: string[] } {
   const base = epCallerGrantRows(space, baselineCallerCapabilities(), caller);
+  const listingCaller = { ...caller, generation: listingGeneration };
+  const describe = listingGeneration === undefined ? [epDescribeAllGrantRow(space, caller)] : [
+    ...epReservedDescribeGrantRows(space, caller),
+    ...epRequestGrantRows(space, REGISTRY_RESOLVE_GRANT, listingCaller),
+  ];
   return {
     pub: [
-      epDescribeAllGrantRow(space, caller),
+      ...describe,
       // ONE subject-scoped Direct Get row (the `DIRECT.GET.<stream>.<subject>` form the client's
       // last_by_subj read rides), pinned to the epc subject space — never the bare/stream-wide
       // form. The D32 matrix audit exempts exactly this row shape from the untrusted-profile

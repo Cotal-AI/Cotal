@@ -12,6 +12,7 @@
  *   - presence mirror: Pubby (separate creds) reads Otto's attention + channelModes over the wire;
  *   - reset on restart: a fresh agent seeds from config only.
  * Run: pnpm smoke:channel-attention:auth
+ * Add --idle-five-minutes to leave the plugin reader offline past the catch-up threshold.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -36,6 +37,7 @@ import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
 import type { InboxItem } from "../src/agent.js";
 import { pickFreePort } from "./_free-port.js";
+import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await pickFreePort();
@@ -395,6 +397,24 @@ try {
 
   await agent.stop();
   await pub.stop();
+  // A reserved-looking name is ordinary chat in a space without an enabled routing key.
+  const legacy = "ext.fixture.legacy";
+  const identity = newIdentity();
+  const uid = mintLifecycleUid();
+  const creds = await provisionAgent(mgr, auth, identity, { lifecycleUid: uid, subscribe: [], allowSubscribe: [">"], allowPublish: [">"] });
+  const off = new MeshAgent({ name: "legacy-reader", servers, space, kind: "endpoint", tls: false, id: identity.id,
+    lifecycleUid: uid, creds, subscribe: [], allowSubscribe: [">"], allowPublish: [">"], quiet: [legacy] });
+  off.on("error", () => {});
+  try {
+    await off.start();
+    const tools = cotalToolSpecs(off.config, "smoke");
+    const join = await tools.find((t) => t.name === "cotal_join")!.run(off, off.config, { channel: legacy });
+    const send = await tools.find((t) => t.name === "cotal_send")!.run(off, off.config, { text: "legacy chat" });
+    const modes = (await off.ep.readPresence()).find((p) => p.card.id === off.id)?.channelModes;
+    check("a legacy endpoint still joins and posts to a reserved name through a CHAT wildcard",
+      off.ep.channelRoutingMode() === "legacy" && !join.isError && !send.isError && send.text.startsWith(`Posted to #${legacy}.`));
+    check("a legacy endpoint keeps its ordinary reserved-name presence hint", modes?.[legacy] === "quiet");
+  } finally { await off.stop(); }
   await mgr.stop();
 } finally {
   srv.kill("SIGKILL");
@@ -402,7 +422,244 @@ try {
   rmSync(dir, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
-const EXPECTED_CELLS = 40;
+// Both directions matter: a smaller CHAT position repeats old plugin posts, a larger one skips new posts.
+for (const offset of [0, 9]) {
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel, chatChannel } = fixture;
+  let seat: MeshAgent | undefined;
+  try {
+    const reader = await fixture.mintAgent({ read: [channel] });
+    const writer = await fixture.mintAgent({ post: [channel, chatChannel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { name: "thread-writer", kind: "agent" } });
+    await publisher.start();
+    seat = new MeshAgent({ name: "thread-reader", servers, space, kind: "agent", tls: false, id: reader.actor,
+      creds: reader.creds, lifecycleUid: reader.lifecycleUid, subscribe: [channel], allowSubscribe: [channel], allowPublish: [] });
+    seat.on("error", () => {});
+    await seat.start();
+    const old = await publisher.multicast("before focus", { channel });
+    for (let i = 0; i < 50 && !seat.inboxCount(); i++) await sleep(100);
+    for (let i = 0; i < offset; i++) await publisher.multicast(`chat ${i}`, { channel: chatChannel });
+    check(`CHAT ${offset}: the reader drained the prior thread post at EXT 1`,
+      seat.drainInbox().some((item) => item.id === old.id) && await seat.ep.chatFrontier() === offset &&
+      await seat.ep.channelFrontier(channel) === 1);
+    await seat.setAttention("focus");
+    const first = await publisher.multicast("first in focus", { channel });
+    const second = await publisher.multicast("second in focus", { channel });
+    const recall = await seat.recallAmbient();
+    check(`CHAT ${offset}: focus returns only the two newer posts on the exact plugin thread`,
+      recall.items.length === 2 && recall.items[0]?.id === first.id && recall.items[1]?.id === second.id &&
+      !recall.droppedChannels.includes(channel), { texts: recall.items.map((item) => item.text), dropped: recall.droppedChannels });
+    if (offset === 9) {
+      const config = seat.config;
+      const handoff = JSON.parse(JSON.stringify(await seat.suspendForHandoff()));
+      seat = new MeshAgent(config, undefined, { handoff });
+      seat.on("error", () => {});
+      await seat.start();
+      // Join replay can put older posts in the pull buffer. Check the fresh post in recall itself.
+      const fresh = await publisher.multicast("after handoff", { channel });
+      const resumed = await seat.recallAmbient();
+      check("the fresh post comes from the restored focus position, outside join replay",
+        resumed.items.some((item) => item.id === fresh.id) && !resumed.droppedChannels.includes(channel) &&
+        !seat.peekInbox().some((item) => item.id === fresh.id));
+      const inbox = cotalToolSpecs(config, "smoke").find((t) => t.name === "cotal_inbox")!;
+      const result = await inbox.run(seat, config, { peek: true });
+      check("the replacement worker keeps the exact thread's focus position",
+        seat.attention === "focus" && !result.isError && !result.text.includes("before focus") &&
+        !result.text.includes("could not be recalled completely") &&
+        ["first in focus", "second in focus", "after handoff"].every((text) => result.text.split(text).length === 2),
+        { buffered: seat.peekInbox().map((item) => item.text), inbox: result.text });
+    }
+  } finally {
+    try { await seat?.stop(); } finally { await fixture.close(); }
+  }
+}
+// A mention has two paths for a subscriber and only the daemon notice for a non-subscriber.
+{
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel } = fixture;
+  const seats: MeshAgent[] = [];
+  try {
+    const daemon = await fixture.startDelivery();
+    const writer = await fixture.mintAgent({ post: [channel] });
+    const publisher = fixture.endpoint({ creds: writer.creds, lifecycleUid: writer.lifecycleUid, channels: [],
+      consume: false, registerPresence: false, watchPresence: false, card: { name: "poster", kind: "agent" } });
+    await publisher.start();
+    const names = ["following", "addressed", "muted", "narrowed"];
+    const notices = new Set<string>();
+    const lookups = new Set<string>();
+    let refused = false;
+    for (const name of names) {
+      const grant = await fixture.mintAgent({ read: [channel] });
+      const reader = new MeshAgent({ name, servers, space, kind: "agent", tls: false, id: grant.actor,
+        creds: grant.creds, lifecycleUid: grant.lifecycleUid, subscribe: name === "following" ? [channel] : [],
+        allowSubscribe: [channel], allowPublish: [], muted: name === "muted" ? [channel] : [],
+        quiet: name === "addressed" ? [channel] : [] });
+      seats.push(reader);
+      const lookup = reader.ep.readPluginMentionHistory.bind(reader.ep);
+      reader.ep.readPluginMentionHistory = async (pointer) => {
+        lookups.add(name);
+        // Narrow after delivery but before the daemon rechecks this recipient's live ACL.
+        if (name === "narrowed") await fixture.provisioner.commitAcl(grant.principal, grant.lifecycleUid, []);
+        try { return await lookup(pointer); }
+        catch (error) {
+          if (name === "narrowed" && error instanceof Error && error.message.includes("access or delivery binding could not be verified")) refused = true;
+          throw error;
+        }
+      };
+      reader.on("error", () => {});
+      reader.ep.on("message", (msg, _delivery, meta) => {
+        if (meta?.kind === "dm" && msg.from.id === daemon.card.id && msg.id.startsWith("plugin-mention.")) notices.add(name);
+      });
+      await reader.start();
+    }
+    const lease = await daemon.acquireDeliveryLease(0);
+    await daemon.markDeliveryLeaseReady(0, lease);
+    const present = () => seats.every((seat) => daemon.getRoster().some((p) => p.card.id === seat.id));
+    for (let i = 0; i < 50 && !present(); i++) await sleep(100);
+    if (!present()) throw new Error("mention readers not present");
+    const post = await publisher.multicast("addressed plugin post", { channel, mentions: names });
+    const [following, addressed, muted, narrowed] = seats;
+    const peer = await publisher.unicast(addressed.id, `Read the request in #${channel}`);
+    const ready = () => notices.size === names.length && refused && following.inboxCount() && addressed.inboxCount() === 2;
+    for (let i = 0; i < 50 && !ready(); i++) await sleep(100);
+    check("the daemon sent a directed plugin notice to each named reader", notices.size === names.length);
+    check("a muted notice neither requests the body nor wakes the reader", !lookups.has("muted") && !muted.inboxCount());
+    check("the daemon rechecks narrowed access and returns neither a post nor a raw DM", refused && !narrowed.inboxCount());
+    check("a quiet thread's fresh mention wakes the addressed reader", addressed.peekInbox("automatic").some((item) => item.id === post.id));
+    for (const seat of [following, addressed]) {
+      const inbox = cotalToolSpecs(seat.config, "smoke").find((t) => t.name === "cotal_inbox")!;
+      const buffered = seat.peekInbox();
+      const items = buffered.filter((item) => item.id !== peer.id);
+      const result = await inbox.run(seat, seat.config, {});
+      const next = await inbox.run(seat, seat.config, {});
+      if (seat === addressed) check("a separate peer DM naming the thread is delivered once as text",
+        buffered.some((item) => item.kind === "dm" && item.id === peer.id) &&
+        result.text.split(`Read the request in #${channel}`).length === 2 && !next.text.includes("Read the request"));
+      check(`${seat.config.name} receives one channel mention and no raw notice DM`,
+        items.length === 1 && items[0]?.kind === "channel" && items[0].id === post.id && items[0].mentionsMe &&
+        !result.isError && result.text.split("addressed plugin post").length === 2 && !next.text.includes("addressed plugin post"),
+        { classes: items.map((item) => item.kind) });
+    }
+  } finally {
+    try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
+  }
+}
+// Exercise the public tools with the same grants on both streams and a CHAT-only wildcard.
+{
+  const fixture = await startEnabledPluginSpace();
+  const { servers, space, channel, chatChannel, hiddenChannel } = fixture;
+  const seats: MeshAgent[] = [];
+  const start = async (name: string, read: string[], post: string[], subscribe: string[], kind: AgentConfig["kind"] = "agent") => {
+    const grant = await fixture.mintAgent({ read, post });
+    const seat = new MeshAgent({ name, servers, space, kind, id: grant.actor, creds: grant.creds, tls: false,
+      lifecycleUid: grant.lifecycleUid, allowSubscribe: read, allowPublish: post, subscribe,
+      quiet: kind === "endpoint" ? [channel, chatChannel] : [] });
+    seats.push(seat);
+    seat.on("error", () => {});
+    await seat.start();
+    return seat;
+  };
+  const run = (seat: MeshAgent, name: string, args: Record<string, unknown> = {}) =>
+    cotalToolSpecs(seat.config, "smoke").find((t) => t.name === name)!.run(seat, seat.config, args);
+  try {
+    const daemon = await fixture.startDelivery();
+    const lease = await daemon.acquireDeliveryLease(0);
+    await daemon.markDeliveryLeaseReady(0, lease);
+    const both = await start("both", [channel, chatChannel], [channel, chatChannel], []);
+    const mixed = await start("mixed", [channel, chatChannel], [">"], [channel, chatChannel]);
+    const chat = await start("chat", [">", channel], [">"], [">"]);
+    const limited = await start("limited", [">"], [">"], []);
+    const service = await fixture.mintAgent({ read: [channel, chatChannel] });
+    const unbound = fixture.endpoint({ creds: service.creds, lifecycleUid: service.lifecycleUid, consume: false,
+      card: { name: "no-route", kind: "endpoint" }, channelModes: { [channel]: "quiet", [chatChannel]: "muted" } });
+    await unbound.start();
+    const unrevealed = (await both.ep.readPresence()).find((p) => p.card.id === unbound.card.id)?.channelModes;
+    check("an endpoint without a routing read shares only ordinary attention",
+      unbound.channelRoutingMode() === undefined && unrevealed?.[chatChannel] === "muted" && !Object.hasOwn(unrevealed, channel), unrevealed);
+    const observer = await start("observer", [channel, chatChannel], [], [], "endpoint");
+    const modes = (await both.ep.readPresence()).find((p) => p.card.id === observer.id)?.channelModes;
+    check("endpoint cards read the broker route", observer.ep.channelRoutingMode() === "isolated");
+    check("boot keeps the plugin preference local and publishes the ordinary preference",
+      observer.channelMode(channel) === "quiet" && modes?.[chatChannel] === "quiet" && !Object.hasOwn(modes, channel), modes);
+    await observer.setChannelMode(channel, "muted");
+    await observer.setChannelMode(chatChannel, "muted");
+    const updated = (await both.ep.readPresence()).find((p) => p.card.id === observer.id)?.channelModes;
+    check("updates publish only ordinary preferences without changing local attention",
+      observer.channelMode(channel) === "muted" && updated?.[chatChannel] === "muted" && !Object.hasOwn(updated, channel), updated);
+    const localModes = { [chatChannel]: "quiet", [channel]: "quiet", "bad..name": "muted", "ext": "quiet" } as const;
+    await mixed.ep.setChannelModes(localModes);
+    const shared = (await both.ep.readPresence()).find((p) => p.card.id === mixed.id)?.channelModes;
+    check("the shared mode map excludes invalid keys and the reserved root", shared?.[chatChannel] === "quiet" &&
+      Object.keys(shared).length === 1, shared);
+    const join = await run(both, "cotal_join", { channel });
+    const ordinary = await run(both, "cotal_join", { channel: chatChannel });
+    check("plugin join describes retained history without an offline delivery warning",
+      !join.isError && join.text.includes("retained in channel history") && !join.text.includes("won't be replayed"), join.text);
+    check("ordinary chat still joins and sends", !ordinary.isError &&
+      !(await run(both, "cotal_send", { channel: chatChannel, text: "ordinary" })).isError);
+    const sent = await run(both, "cotal_send", { channel, text: "plugin post" });
+    check("the same send tool reaches a subscribed plugin reader", !sent.isError &&
+      (await mixed.ep.channelHistory(channel, { limit: 1 })).some((m) => m.parts.some((p) => p.kind === "text" && p.text === "plugin post")));
+    const chosen = await run(mixed, "cotal_send", { text: "choose ordinary chat" });
+    check("the default skips a read-only plugin thread despite a CHAT wildcard post grant",
+      !chosen.isError && chosen.text.startsWith(`Posted to #${chatChannel}.`), chosen.text);
+    const denied = await run(limited, "cotal_send", { channel, text: "not authorized" });
+    check("a CHAT wildcard does not offer a plugin send", denied.isError === true && denied.text.includes("outside your post ACL"));
+    const deniedJoin = await run(limited, "cotal_join", { channel });
+    check("a CHAT wildcard does not offer a plugin join", deniedJoin.isError === true && deniedJoin.text.includes("outside your read ACL"));
+    const attention = await run(limited, "cotal_channel_mode", { channel, mode: "quiet" });
+    check("a CHAT wildcard does not admit a plugin attention override", attention.isError === true && limited.channelMode(channel) === undefined);
+    const list = await run(chat, "cotal_channels", { all: true });
+    check("a CHAT wildcard is not a subscription to a separately readable plugin channel",
+      list.text.includes(`○ #${channel}`) && !list.text.includes(hiddenChannel), list.text);
+    const joined = await run(both, "cotal_channels", { filter: channel });
+    check("plugin listings do not report a missing durable backstop",
+      joined.text.includes(`● #${channel}`) && !joined.text.includes("durable backstop"), joined.text);
+    const family = `${channel.slice(0, channel.lastIndexOf("."))}.>`;
+    const follower = await start("family", [family], [], []);
+    const familyJoin = await run(follower, "cotal_join", { channel: family });
+    const familyList = await run(follower, "cotal_channels", { filter: family });
+    check("a plugin family follows history without claiming stored copies",
+      !familyJoin.isError && familyList.text.includes(`● #${family}`) && !familyList.text.includes("stored copies"), familyList.text);
+    const info = await run(both, "cotal_channel_info", { channel });
+    check("plugin info describes the history policy without implying an invented channel",
+      !info.isError && info.text.includes("no shared registry entry") && !info.text.includes("invented"), info.text);
+
+    const away = await start("away", [channel], [], [channel]);
+    const readerId = away.id;
+    await away.stop();
+    const missed = await both.ep.multicast("post while away", { channel });
+    if (process.argv.includes("--idle-five-minutes")) {
+      await sleep(301_000);
+      check("the reader stayed offline for more than five minutes after the post", Date.now() - missed.ts > 300_000);
+    }
+    const back = new MeshAgent(away.config);
+    seats.push(back);
+    back.on("error", () => {});
+    await back.start();
+    const caught = back.peekInbox("pull-only").filter((item) => item.id === missed.id);
+    check("a returning reader gets the missed plugin post once as history without a wake",
+      back.id === readerId && caught.length === 1 && caught[0].historical && caught[0].channel === channel && back.pendingWake() === 0);
+    const history = await run(back, "cotal_inbox");
+    const drained = await run(back, "cotal_inbox");
+    check("the public inbox frames the missed post as history and drains it once",
+      !history.isError && history.text.split("\n").some((line) => line.includes("(history)") && line.includes("post while away")) &&
+      history.text.split("post while away").length === 2 && !drained.isError && !drained.text.includes("post while away"));
+    await back.setChannelMode(channel, "quiet");
+    chat.drainInbox();
+    const ambient = await both.ep.multicast("quiet live post", { channel });
+    const control = await both.ep.multicast("ordinary control", { channel: chatChannel });
+    for (let i = 0; i < 50 && (!back.inboxCount() || !chat.inboxCount()); i++) await sleep(100);
+    check("a quiet live plugin post remains available without a wake",
+      back.peekInbox("pull-only").some((item) => item.id === ambient.id && !item.historical) && back.pendingWake() === 0);
+    check("a CHAT wildcard wakes for ordinary chat alone despite a separate plugin read grant",
+      chat.inboxCount() === 1 && chat.peekInbox("automatic")[0]?.id === control.id && chat.pendingWake() === 1);
+  } finally {
+    try { await Promise.all(seats.map((s) => s.stop())); } finally { await fixture.close(); }
+  }
+}
+const EXPECTED_CELLS = process.argv.includes("--idle-five-minutes") ? 76 : 75;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

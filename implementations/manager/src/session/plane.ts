@@ -30,8 +30,10 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
   EpEnvelopeError,
+  isCasLoss,
   principalKey,
-  sessionLedgerKey,
+  sessionLedgerKeyAt,
+  writeRefusal,
   type AnchorResolver,
   type AttachSession,
   type SessionCredential,
@@ -46,57 +48,75 @@ import type { AttachEndReason } from "./bridge.js";
 
 const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
 
-/** A manager-local {@link SessionLedger} over `session.<id>` rows in the DEDICATED sessions bucket
- *  KV (never the auth bucket — §13.9 subject-blindness confinement). Drives the SAME core row/key
- *  types as implementations/auth's ledger with the manager's own KV CAS: the
- *  one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are revision-pinned
- *  updates (a lost CAS returns false / retries on the next sweep, never a silent overwrite). */
-export function kvManagerSessionLedger(source: KV | (() => KV)): SessionLedger {
+/** A manager-local {@link SessionLedger} over the serving instance's OWN session rows in the
+ *  DEDICATED sessions bucket KV (never the auth bucket — §13.9 subject-blindness confinement).
+ *  Drives the SAME core row/key types as implementations/auth's ledger with the manager's own KV
+ *  CAS: the one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are
+ *  revision-pinned updates (a lost CAS returns false, and the auth service's §13.6 sweep retries it,
+ *  never a silent overwrite).
+ *
+ *  The key is `session.<instanceId>.<sessionId>` (§13.6), under the instance this plane serves.
+ *  Every row this manager writes therefore sits in a subtree of its own, which is what lets its
+ *  session-ledger credential be narrowed to that subtree instead of `session.*`, the whole space's
+ *  session rows. This plane only ever reads and writes sessions it established itself, so it needs
+ *  no key of another instance: a predecessor incarnation's rows belong to the predecessor, and the
+ *  auth service's sweep is what collects them. */
+export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: string): SessionLedger {
   const currentKv = typeof source === "function" ? source : () => source;
+  const keyOf = (sessionId: string): string => sessionLedgerKeyAt(instanceId, sessionId);
   const dec = (v: Uint8Array): SessionLedgerRow => JSON.parse(new TextDecoder().decode(v)) as SessionLedgerRow;
   const enc = (r: SessionLedgerRow): Uint8Array => new TextEncoder().encode(JSON.stringify(r));
   return {
     async read(id) {
-      const e = await currentKv().get(sessionLedgerKey(id));
+      const e = await currentKv().get(keyOf(id));
       return e && e.operation === "PUT" ? dec(e.value) : undefined;
     },
     async createIssuing(row) {
       try {
-        await currentKv().create(sessionLedgerKey(row.sessionId), enc(row));
+        await currentKv().create(keyOf(row.sessionId), enc(row));
         return "created";
-      } catch {
-        return "exists"; // the one-use is burned (create-only CAS lost)
+      } catch (e) {
+        // `exists` is a CLAIM, not a shrug. Core's redemption reads it as "the issuing create-CAS
+        // is the one-use" and refuses the attach with `permission-denied`, saying the session is
+        // already redeemed (endpoint-session.ts). A bare catch here made every storage failure
+        // say that: a publish the grant does not carry, a timeout, a dropped connection, a broker
+        // that is not there. Measured on a mixed-version stack, a first attach failed that way
+        // before any input, and the message gave the operator no way to tell it from a real
+        // replay. So only the ONE condition that means the row is there answers `exists`.
+        if (isCasLoss(e)) return "exists"; // the one-use is burned (create-only CAS lost)
+        throw writeRefusal(e, keyOf(row.sessionId),
+          `the issuing create for session ${row.sessionId} is ambiguous; the attach fails closed (SPEC 13.6)`);
       }
     },
     async finalizeActive(id) {
       const kv = currentKv();
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
       if (row.state !== "issuing") return false;
       assertSessionStateTransition(row.state, "active");
       row.state = "active";
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
+      try { await kv.update(keyOf(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async transitionTerminal(id, to) {
       const kv = currentKv();
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
       if (TERMINAL.has(row.state)) return false;
       assertSessionStateTransition(row.state, to);
       row.state = to;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
+      try { await kv.update(keyOf(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async markRevoked(id, credId) {
       const kv = currentKv();
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await kv.get(keyOf(id));
       if (!e || e.operation !== "PUT") return;
       const row = dec(e.value);
       if (credId === row.credCaller) row.revoked.caller = true;
       else if (credId === row.credServing) row.revoked.serving = true;
       else return;
-      try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); } catch { /* the next sweep retries */ }
+      try { await kv.update(keyOf(id), enc(row), e.revision); } catch { /* the auth service's sweep retries */ }
     },
   };
 }
@@ -143,6 +163,11 @@ export interface ManagerSessionPlaneDeps {
   now?(): number;
 }
 
+/** A target incarnation's key in {@link ManagerSessionPlane.expectEnd}'s map. A name alone would
+ *  carry an expectation across a respawn that reuses it; the lifecycleUid never repeats. NUL cannot
+ *  appear in either part, so the two fields cannot run together into one ambiguous key. */
+const targetKey = (name: string, lifecycleUid: string): string => `${name}\u0000${lifecycleUid}`;
+
 /** One live session's serving side: its bridge, its own connection, and the credential id the
  *  terminal must revoke by name. */
 interface LiveSession {
@@ -155,6 +180,10 @@ export class ManagerSessionPlane {
   readonly #deps: ManagerSessionPlaneDeps;
   readonly #registry = new ManagerSessionRegistry();
   readonly #live = new Map<string, LiveSession>();
+  /** What a target incarnation's pty exit means, when this manager already knows it is causing it.
+   *  Written by {@link expectEnd} before the kill, read by each bridge at its exit, dropped by
+   *  {@link endForTarget} on the free-slot path. */
+  readonly #expectedEnd = new Map<string, AttachEndReason>();
   readonly #ledger: SessionLedger;
   readonly #maxSessions: number;
   /** In-flight establishments that have claimed a slot but are not yet live (see {@link claimSlot}). */
@@ -162,7 +191,7 @@ export class ManagerSessionPlane {
 
   constructor(deps: ManagerSessionPlaneDeps) {
     this.#deps = deps;
-    this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv);
+    this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv, deps.serving.instanceId);
     this.#maxSessions = deps.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
     if (!Number.isSafeInteger(this.#maxSessions) || this.#maxSessions < 1)
       throw new Error(`maxSessions must be a positive integer; got ${JSON.stringify(deps.maxSessions)}`);
@@ -250,7 +279,7 @@ export class ManagerSessionPlane {
     } catch (e) {
       this.#registry.remove(sessionId);
       // A failure anywhere after the one-use was burned leaves a row that must not stay live: mark
-      // it terminal and revoke whatever was staged. Best-effort — the §13.6 expiry sweep is the
+      // it terminal and revoke whatever was staged. Best-effort — the auth service's §13.6 sweep is the
       // durable backstop, and the original refusal is what the caller must see.
       await this.#collect(sessionId, "closed").catch(() => {});
       throw e;
@@ -260,6 +289,9 @@ export class ManagerSessionPlane {
       grant: offer.grant,
       session,
       onEnd: () => { void this.#teardown(sessionId); },
+      // Read at exit, not now: the stop that decides this reason usually happens long after the
+      // session was established.
+      exitReason: () => this.#expectedEnd.get(targetKey(offer.target.name, offer.target.lifecycleUid)) ?? "process-exit",
       ...(this.#deps.now ? { now: this.#deps.now } : {}),
     });
     // Occupancy transfers from the reservation to the live map with no `await` between, so the slot
@@ -273,7 +305,7 @@ export class ManagerSessionPlane {
    * Retire one session's serving side. ORDER IS LOAD-BEARING: the connection closes FIRST and
    * unconditionally, because closing it is the immediate kill and must not be contingent on a
    * durable write succeeding. The ledger transition and the credential revoke follow; if either
-   * fails the rail is already dead, the row keeps its unmarked credential id, and §13.6's sweep
+   * fails the rail is already dead, the row keeps its unmarked credential id, and the auth service's sweep
    * retries exactly that id on every later pass. Idempotent.
    */
   async #teardown(sessionId: string, state: SessionTerminalState = "closed"): Promise<void> {
@@ -287,7 +319,7 @@ export class ManagerSessionPlane {
   }
 
   /** Move the ledger row terminal and revoke the serving credential by name, marking the revoke
-   *  only when it SUCCEEDED (§13.6: an unmarked id is what makes the sweep's retry real). */
+   *  only when it SUCCEEDED (§13.6: an unmarked id is what makes the auth service's retry real). */
   async #collect(sessionId: string, state: SessionTerminalState): Promise<void> {
     let row: SessionLedgerRow | undefined;
     try { row = await this.#ledger.read(sessionId); } catch { /* unreadable: the sweep still collects it */ }
@@ -297,7 +329,7 @@ export class ManagerSessionPlane {
       await this.#deps.servingCredential.revoke(row.credServing);
       await this.#ledger.markRevoked(sessionId, row.credServing);
     } catch {
-      /* the mark stays unset — the §13.6 sweep retries exactly this id */
+      /* the mark stays unset — the auth service's §13.6 sweep retries exactly this id */
     }
   }
 
@@ -307,6 +339,23 @@ export class ManagerSessionPlane {
    *  own `onEnd` drives {@link #teardown}, so the connection and credential go with it. */
   endForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void {
     for (const id of this.#registry.forTarget(name, lifecycleUid)) this.#live.get(id)?.bridge.end(reason);
+    // The slot is freed exactly once per incarnation and this runs on that path, so it is where an
+    // expectation that was recorded but never used is dropped. A lifecycleUid never repeats, so a
+    // leftover entry could not mislead a later seat, but it would keep the incarnation's name alive
+    // in this map for the manager's whole life.
+    this.#expectedEnd.delete(targetKey(name, lifecycleUid));
+  }
+
+  /** Record what the PTY exit of one target incarnation MEANS, before the kill that causes it.
+   *
+   *  A pty exit is the same event whether the agent ended by itself or this manager stopped it, and
+   *  {@link serveSessionBridge} sees only the exit. It used to call every exit `process-exit`, which
+   *  beat the free-slot path's `target-despawn` to an already-ended session: an operator who
+   *  despawned a seat, and a child reaped because its parent left, both told the attached caller the
+   *  agent's own process had exited. The manager knows better synchronously, before it kills, so it
+   *  says so here and the bridge reads it at the exit. */
+  expectEnd(name: string, lifecycleUid: string, reason: AttachEndReason): void {
+    this.#expectedEnd.set(targetKey(name, lifecycleUid), reason);
   }
 
   /** End all live sessions (manager stop / drain). */

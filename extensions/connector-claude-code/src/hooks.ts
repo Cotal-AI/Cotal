@@ -11,8 +11,9 @@
  * binds them to the real MCP server. The behaviour lives here so `smoke/wake-path.smoke.ts`
  * drives the SHIPPED code rather than a copy of it.
  */
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PresenceCondition, PresenceConditionCode, PresenceStatus } from "@cotal-ai/core";
 import {
@@ -35,22 +36,100 @@ import { watchForInterrupt } from "./interrupt-watch.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
 const STOP_TRANSCRIPT_POLL_MS = 25;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** What a `Stop` hook says about the turn's final answer: its transcript, its prompt and a test for
+ *  the answer's text. A hook that runs beside the seat carries the text. The personal hook pipe
+ *  carries a SHA-256 of it instead (`native-binding.ts`). */
+interface StopAnswer {
+  path: string;
+  prompt: string;
+  said: (text: string) => boolean;
+}
+
+function stopAnswer(ev: HookEvent): StopAnswer | undefined {
+  if (ev.hook_event_name !== "Stop" || typeof ev.transcript_path !== "string" || !ev.transcript_path ||
+      typeof ev.prompt_id !== "string" || !ev.prompt_id) return undefined;
+  const base = { path: ev.transcript_path, prompt: ev.prompt_id };
+  if (typeof ev.last_assistant_message === "string" && ev.last_assistant_message.trim()) {
+    const expected = ev.last_assistant_message.trim();
+    return { ...base, said: (text) => text === expected };
+  }
+  const digest = ev.last_assistant_sha256;
+  if (typeof digest !== "string" || !SHA256_HEX.test(digest)) return undefined;
+  return { ...base, said: (text) => createHash("sha256").update(text).digest("hex") === digest };
+}
+
+/** One read of the transcript's tail. `bound` is false when the prompt's own record was not reached.
+ *  `later` says a later prompt's record already follows this prompt's records. */
+interface StopScan { bound: boolean; answered: boolean; later: boolean }
 
 /** Claude provides the text and prompt id, not an assistant entry id. Look for the final text on
  * this prompt's side of the last user or tool-result entry. An identical reply to the preceding
- * prompt is not enough. Only complete lines count, just as in the emitter's transcript source. */
-async function waitForStopText(ev: HookEvent): Promise<void> {
-  if (ev.hook_event_name !== "Stop" || typeof ev.transcript_path !== "string" || !ev.transcript_path ||
-      typeof ev.last_assistant_message !== "string" || !ev.last_assistant_message.trim() ||
-      typeof ev.prompt_id !== "string" || !ev.prompt_id) return;
-  const expected = ev.last_assistant_message.trim();
+ * prompt is not enough. Only complete lines count, just as in the emitter's transcript source.
+ * With `pastLater` the read goes back past the records of one later prompt, for a turn end that is
+ * settled after its hook was answered, when the session may already have written the next prompt. */
+async function scanStop(file: FileHandle, size: number, want: StopAnswer, until: number, pastLater: boolean): Promise<StopScan> {
+  let before = size;
+  let trailing = Buffer.alloc(0);
+  let complete = false;
+  let bound = false;
+  let answered = false;
+  let sawAssistant = false;
+  let later: string | undefined;
+  const inspect = (line: Buffer): boolean => {
+    let entry: (ClaudeEntry & { promptId?: string }) | null;
+    try { entry = JSON.parse(line.toString("utf8")); } catch { return false; }
+    if (!entry || entry.isSidechain) return false;
+    if (entry.type === "user" && entry.promptId) {
+      if (entry.promptId === want.prompt) { bound = true; return true; }
+      if (!pastLater || (later !== undefined && entry.promptId !== later)) return true;
+      // Every assistant entry read so far belongs to the later prompt.
+      later = entry.promptId;
+      sawAssistant = false;
+      answered = false;
+      return false;
+    }
+    if (!sawAssistant && entry.type === "assistant" && Array.isArray(entry.message?.content)) {
+      const content = entry.message.content;
+      if (!content.some((b) => b?.type === "text" || b?.type === "tool_use")) return false;
+      sawAssistant = true;
+      answered = !content.some((b) => b?.type === "tool_use") &&
+        want.said(content.filter((b) => b?.type === "text").map((b) => b.text ?? "").join("\n").trim());
+    }
+    return false;
+  };
+  scan: while (before > 0 && performance.now() < until) {
+    const length = Math.min(before, 64 * 1024);
+    before -= length;
+    const block = Buffer.allocUnsafe(length);
+    const { bytesRead } = await file.read(block, 0, length, before);
+    let data = Buffer.concat([block.subarray(0, bytesRead), trailing]);
+    for (let newline = data.lastIndexOf(10); newline >= 0; newline = data.lastIndexOf(10)) {
+      const line = data.subarray(newline + 1);
+      data = data.subarray(0, newline);
+      if (!complete) { complete = true; continue; }
+      if (inspect(line)) break scan;
+    }
+    if (before === 0 && complete) inspect(data);
+    trailing = data;
+  }
+  return { bound, answered: bound && answered, later: bound && later !== undefined };
+}
+
+const openTranscript = (path: string): Promise<FileHandle> =>
+  open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+
+/** Hold the `Stop` hook until the turn's final text is in the transcript, for at most
+ *  {@link STOP_TRANSCRIPT_WAIT_MS}. */
+async function waitForStopText(want: StopAnswer): Promise<void> {
   const deadline = performance.now() + STOP_TRANSCRIPT_WAIT_MS;
   const signal = AbortSignal.timeout(STOP_TRANSCRIPT_WAIT_MS);
   // Usually the answer is already there or lands within one poll. Do not rescan an unchanged
   // snapshot, or read the full transcript on a long-running seat to look at just its last turn.
   let scannedSize = -1;
   try {
-    const file = await open(ev.transcript_path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    const file = await openTranscript(want.path);
     try {
       while (!signal.aborted) {
         const stat = await file.stat();
@@ -58,45 +137,7 @@ async function waitForStopText(ev: HookEvent): Promise<void> {
         const { size } = stat;
         if (size !== scannedSize) {
           scannedSize = size;
-          let before = size;
-          let trailing = Buffer.alloc(0);
-          let complete = false;
-          let matched = false;
-          let foundPrompt = false;
-          let sawAssistant = false;
-          scan: while (before > 0 && performance.now() < deadline) {
-            const length = Math.min(before, 64 * 1024);
-            before -= length;
-            const block = Buffer.allocUnsafe(length);
-            const { bytesRead } = await file.read(block, 0, length, before);
-            let data = Buffer.concat([block.subarray(0, bytesRead), trailing]);
-            for (let newline = data.lastIndexOf(10); newline >= 0; newline = data.lastIndexOf(10)) {
-              const line = data.subarray(newline + 1);
-              data = data.subarray(0, newline);
-              if (!complete) { complete = true; continue; }
-              if (inspect(line)) break scan;
-            }
-            if (before === 0 && complete) inspect(data);
-            trailing = data;
-          }
-          function inspect(line: Buffer): boolean {
-            let entry: (ClaudeEntry & { promptId?: string }) | null;
-            try { entry = JSON.parse(line.toString("utf8")); } catch { return false; }
-            if (!entry || entry.isSidechain) return false;
-            if (entry.type === "user" && entry.promptId) {
-              foundPrompt = entry.promptId === ev.prompt_id;
-              return true;
-            }
-            if (!sawAssistant && entry.type === "assistant" && Array.isArray(entry.message?.content)) {
-              const content = entry.message.content;
-              if (!content.some((b) => b?.type === "text" || b?.type === "tool_use")) return false;
-              sawAssistant = true;
-              matched = !content.some((b) => b?.type === "tool_use") &&
-                content.filter((b) => b?.type === "text").map((b) => b.text ?? "").join("\n").trim() === expected;
-            }
-            return false;
-          }
-          if (matched && foundPrompt) return;
+          if ((await scanStop(file, size, want, deadline, false)).answered) return;
         }
         await delay(STOP_TRANSCRIPT_POLL_MS, undefined, { signal });
       }
@@ -105,6 +146,53 @@ async function waitForStopText(ev: HookEvent): Promise<void> {
     }
   } catch {
     // The normal flush still owns source errors. This observation is only a bounded grace period.
+  }
+}
+
+/**
+ * Settle a turn end whose hook was already answered. Claude Code writes the final answer after its
+ * `Stop` hooks return, so a hook that is held never sees it. This waits, for at most
+ * {@link STOP_TRANSCRIPT_WAIT_MS}, until the answer is in the transcript, and resolves to the source
+ * position the terminal is reported at. The transcript is read again after the position was, and a
+ * position is reported only when that read still finds no later prompt, so it names this prompt's
+ * turn and no other.
+ *
+ * It resolves to `null` when a later prompt's record is already in the file: no terminal is reported
+ * then, and the source's own finish at that prompt closes the run. When the answer does not arrive in
+ * time the run is closed at the checked position, as a turn end with no answer to wait for is. It
+ * resolves to `undefined` when the transcript or the position cannot be read, and the caller closes
+ * the run as it does with nothing to wait for.
+ */
+async function settleStop(want: StopAnswer, end: () => Promise<string> | undefined): Promise<string | null | undefined> {
+  const deadline = performance.now() + STOP_TRANSCRIPT_WAIT_MS;
+  try {
+    const file = await openTranscript(want.path);
+    try {
+      let size = -1;
+      for (;;) {
+        const stat = await file.stat();
+        if (!stat.isFile()) return undefined;
+        if (stat.size !== size) {
+          size = stat.size;
+          const scan = await scanStop(file, size, want, Math.max(deadline, performance.now() + STOP_TRANSCRIPT_POLL_MS), true);
+          if (scan.later) return null;
+          if (scan.answered) break;
+        }
+        if (performance.now() >= deadline) break;
+        await delay(STOP_TRANSCRIPT_POLL_MS);
+      }
+      const at = await end();
+      if (at === undefined) return undefined;
+      // The position was read after the file was. Whatever the session wrote in between lies before
+      // it, so it is reported only if the file as it is now still holds no later prompt.
+      const now = (await file.stat()).size;
+      if (now !== size && (await scanStop(file, now, want, performance.now() + STOP_TRANSCRIPT_POLL_MS * 4, true)).later) return null;
+      return at;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
   }
 }
 
@@ -198,8 +286,34 @@ function notificationCondition(ev: HookEvent, message: string | undefined): Pres
   };
 }
 
+/** Presence is advisory — never let a failed publish skip the delivery work around it. */
+const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
+  try {
+    await agent.setStatus(status, activity, failure);
+  } catch {
+    /* best-effort */
+  }
+};
+
+const safeCondition = async (agent: MeshAgent, condition: PresenceCondition | null): Promise<void> => {
+  try {
+    await agent.setCondition(condition);
+  } catch {
+    /* best-effort */
+  }
+};
+
+/** Flag deliveries whose confirmation this process could not obtain (keyed by receive key, #624:
+ *  an id-less item's wire id is "", so raw-id keying would label EVERY later id-less message a
+ *  repeat), so a re-surface is labelled a possible repeat. Past the cap the labels go, never the
+ *  messages: an unlabelled repeat is cosmetic, a dropped message is not. */
+const markUnconfirmed = (unconfirmed: Set<string>, ids: readonly string[]): void => {
+  if (unconfirmed.size + ids.length <= REPEAT_LABEL_CAP) for (const id of ids) unconfirmed.add(id);
+  else unconfirmed.clear();
+};
+
 /** What the hooks call on the session's emitter holder, whatever records its source reads. */
-type EventHolder = Pick<AguiEmitterHolder<unknown, unknown>, "adopt" | "flush" | "closeRun">;
+type EventHolder = Pick<AguiEmitterHolder<unknown, unknown>, "adopt" | "flush" | "closeRun"> & Partial<Pick<AguiEmitterHolder<unknown, unknown>, "sourceEnd">>;
 
 interface ClaudeHandleDeps {
   /** Launch environment for a hosted session's carried-fork record. Omitted uses the process env. */
@@ -218,6 +332,9 @@ interface ClaudeHandleDeps {
   orientation?: () => Promise<string | undefined>;
   /** Told each time the main turn ended and the seat reads idle. */
   idle?: () => void;
+  /** Answer a `Stop` hook before the turn's end is settled, for a conversation whose hook cannot
+   *  wait for the final answer (see {@link settleStop}). Every later event waits for that turn end. */
+  replyFirst?: boolean;
   /** Optional handoff state restored during an in-process worker swap. */
   initial?: { turnOpen?: boolean; lastDelivery?: { count: number; event: string } };
 }
@@ -341,7 +458,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   /** Resolves once the holder has taken the transcript's position for the terminal, so the hook
    *  replies, and the harness goes on to the next turn, only after that. */
-  const closeEvents = (timestamp: number, error?: { message: string; code?: string }): Promise<void> => {
+  const closeEvents = (timestamp: number, error?: { message: string; code?: string }, position?: string): Promise<void> => {
     const holder = events();
     if (!holder) return Promise.resolve();
     if (adoptedTranscript === undefined) {
@@ -351,8 +468,10 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       deferredClose ??= { timestamp, ...(error ? { error } : {}) };
       return Promise.resolve();
     }
-    return holder.closeRun(timestamp, error);
+    return holder.closeRun(timestamp, error, position);
   };
+  /** The end of an earlier turn that is still being settled after its hook was answered. */
+  let ending: Promise<void> = Promise.resolve();
   /**
    * Last tool Claude tried to use, captured on PreToolUse. When a permission Notification
    * fires moments later, publish only its name. Tool input can carry commands, paths or
@@ -400,32 +519,6 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  the message), because the label is a courtesy and the message is the product. */
   const unconfirmed = new Set<string>();
   let lastDelivery: { count: number; event: string } | undefined = deps.initial?.lastDelivery ? { ...deps.initial.lastDelivery } : undefined;
-
-  /** Flag deliveries whose confirmation this process could not obtain (keyed by receive key, #624:
-   *  an id-less item's wire id is "", so raw-id keying would label EVERY later id-less message a
-   *  repeat), so a re-surface is labelled a possible repeat. Past the cap the labels go, never the
-   *  messages: an unlabelled repeat is cosmetic, a dropped message is not. */
-  const markUnconfirmed = (ids: readonly string[]): void => {
-    if (unconfirmed.size + ids.length <= REPEAT_LABEL_CAP) for (const id of ids) unconfirmed.add(id);
-    else unconfirmed.clear();
-  };
-
-  /** Presence is advisory — never let a failed publish skip the delivery work around it. */
-  const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
-    try {
-      await agent.setStatus(status, activity, failure);
-    } catch {
-      /* best-effort */
-    }
-  };
-
-  const safeCondition = async (agent: MeshAgent, condition: PresenceCondition | null): Promise<void> => {
-    try {
-      await agent.setCondition(condition);
-    } catch {
-      /* best-effort */
-    }
-  };
 
   /** The interrupt ends the turn as `Stop` would. A user's interrupt leaves a record that closes the
    *  run on the event plane, and a mod's leaves none, so it closes here. The prompt the turn may have
@@ -577,8 +670,73 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     return { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
   };
 
+  /** Settle a `Stop` or `StopFailure` turn end: reset turn state, close the run (with `RUN_ERROR` on
+   *  `StopFailure`, see {@link stopFailure}), reset presence, and wake a held channel if anything is
+   *  still pending. */
+  const settleTurnEnd = async (agent: MeshAgent, ev: HookEvent, event: string): Promise<Record<string, unknown>> => {
+    sealAwaiting();
+    turnOpen = false;
+    unwatchTurn();
+    promptOpen = false;
+    pendingTool = undefined; // turn ended — don't let a stale tool attach to an idle-wait notification
+    const stoppedAt = Date.now();
+    const finish = async (position?: string | null): Promise<void> => {
+      flushEvents(ev.transcript_path);
+      // THE TURN TERMINAL, and it has to be a second call rather than part of the flush. The
+      // records this hook fires after do not say the turn ended: the harness knows, and the
+      // file does not. So the run is closed from HERE, after the flush has consumed every
+      // record the turn produced, or the closing frame would land while a message or a tool
+      // call was still open and the emitter would refuse it. It republishes the source cursor
+      // unchanged, because advancing it would mark records consumed that were never mapped.
+      //
+      // AND ON `StopFailure` IT CLOSES WITH `RUN_ERROR` RATHER THAN `RUN_FINISHED`. Both hooks
+      // land here because both end a turn and both must reset presence; only one of them ends a
+      // turn that FAILED, and publishing them identically told a reader of the plane that a turn
+      // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
+      // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
+      // second terminal to follow it.
+      const failed = stopFailure(ev);
+      if (position !== null) await closeEvents(stoppedAt, failed, position);
+      if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
+      await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
+      // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
+      // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
+      // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
+      // agent declined.) Stop can't inject context itself, so we must NOT surface here — that
+      // would open a batch with no vehicle to the model.
+      // Mode-and-channel-aware (pendingWake): open flushes held normal ambient too; dnd/focus and
+      // per-channel `quiet` wake only for held DIRECTED items (quiet ambient remains pull-only).
+      // This runs after a presence write that can fail; it must NOT be sequenced behind one.
+      if (agent.pendingWake() > 0) agent.requestWake();
+      deps.idle?.();
+    };
+    const answer = events() ? stopAnswer(ev) : undefined;
+    const holder = events();
+    if (answer && deps.replyFirst && adoptedTranscript !== undefined && holder?.sourceEnd) {
+      ending = ending.then(async () => {
+        const position = await settleStop(answer, () => holder.sourceEnd?.());
+        try {
+          await finish(position);
+        } catch {
+          // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
+          // still closed where it was checked, the seat still reads idle and the queue is told.
+          if (position !== null) await closeEvents(stoppedAt, undefined, position);
+          await safeStatus(agent, "idle");
+          deps.idle?.();
+        }
+      }).catch(() => {});
+      return {};
+    }
+    if (answer) await waitForStopText(answer);
+    await finish();
+    return {};
+  };
+
   const handle = async (agent: MeshAgent, ev: HookEvent): Promise<Record<string, unknown>> => {
     const event = ev.hook_event_name ?? "";
+    // The turn before this event ends first: its run is closed and the seat reads idle before the
+    // next prompt, tool or session end is handled.
+    if (deps.replyFirst) await ending;
     try {
       // Only the main session's work dates this seat. Notifications and lifecycle resets are not progress.
       if (ev.agent_id === undefined && (event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolBatch" || event === "Stop"))
@@ -686,45 +844,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
         }
         // StopFailure: the turn died on an API error, so Stop won't fire; it resets here too.
         case "Stop":
-        case "StopFailure": {
-          sealAwaiting();
-          turnOpen = false;
-          unwatchTurn();
-          promptOpen = false;
-          pendingTool = undefined; // turn ended — don't let a stale tool attach to an idle-wait notification
-          const stoppedAt = Date.now();
-          if (events() && event === "Stop" && typeof ev.last_assistant_message === "string" && ev.last_assistant_message.trim())
-            await waitForStopText(ev);
-          flushEvents(ev.transcript_path);
-          // THE TURN TERMINAL, and it has to be a second call rather than part of the flush. The
-          // records this hook fires after do not say the turn ended: the harness knows, and the
-          // file does not. So the run is closed from HERE, after the flush has consumed every
-          // record the turn produced, or the closing frame would land while a message or a tool
-          // call was still open and the emitter would refuse it. It republishes the source cursor
-          // unchanged, because advancing it would mark records consumed that were never mapped.
-          //
-          // AND ON `StopFailure` IT CLOSES WITH `RUN_ERROR` RATHER THAN `RUN_FINISHED`. Both hooks
-          // land here because both end a turn and both must reset presence; only one of them ends a
-          // turn that FAILED, and publishing them identically told a reader of the plane that a turn
-          // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
-          // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
-          // second terminal to follow it.
-          const failed = stopFailure(ev);
-          await closeEvents(stoppedAt, failed);
-          if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
-          await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
-          // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
-          // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
-          // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
-          // agent declined.) Stop can't inject context itself, so we must NOT surface here — that
-          // would open a batch with no vehicle to the model.
-          // Mode-and-channel-aware (pendingWake): open flushes held normal ambient too; dnd/focus and
-          // per-channel `quiet` wake only for held DIRECTED items (quiet ambient remains pull-only).
-          // This runs after a presence write that can fail; it must NOT be sequenced behind one.
-          if (agent.pendingWake() > 0) agent.requestWake();
-          deps.idle?.();
-          return {};
-        }
+        case "StopFailure":
+          return await settleTurnEnd(agent, ev, event);
         case "SessionEnd":
           sealAwaiting();
           turnOpen = false;
@@ -779,18 +900,18 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     if (!ids.length) return; // a turn-only frame holds no inbox batch to release or ack
     agent.releaseInFlight(ids); // verdict is in, either way — ordinary backlog again
     if (!delivered) {
-      markUnconfirmed(ids);
+      markUnconfirmed(unconfirmed, ids);
       return;
     }
     for (const id of ids) unconfirmed.delete(id);
     try {
       const committed = agent.drainInboxDeliveries(ids);
-      if (committed.failedAckKeys?.length) markUnconfirmed(committed.failedAckKeys);
+      if (committed.failedAckKeys?.length) markUnconfirmed(unconfirmed, committed.failedAckKeys);
       if (committed.items.length)
         lastDelivery = { count: committed.items.length, event: ev.hook_event_name ?? "" };
     } catch {
       // If the drain could not report individual outcomes, any replay may have been shown already.
-      markUnconfirmed(ids);
+      markUnconfirmed(unconfirmed, ids);
     }
   };
 
@@ -892,12 +1013,17 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
     // included: `owed` counts those as well, and the notice shows no body.
     const covered = item ? [item] : batch ?? agent.inboxPending("automatic");
     const n = covered.length;
+    // A run turn wakes the session too, and is no inbox item: a batch notice counts it on its own.
+    const tasks = item ? 0 : agent.peekPendingTurns()?.goalIds.length ?? 0;
+    if (!item && n === 0 && tasks === 0) return;
     for (const it of covered) announced.set(it, covered);
     const content = pullHint
       ? `📨 ${pullHint}`
       : item
       ? `📨 New ${fmtKind(item.kind)}${item.mentionsMe ? " — you were mentioned" : ""} from ${fmtFrom(item)} — delivering your Cotal inbox now.`
-      : `📨 ${n} Cotal message${n === 1 ? "" : "s"} waiting — delivering your inbox now.`;
+      : tasks === 0
+      ? `📨 ${n} Cotal message${n === 1 ? "" : "s"} waiting — delivering your inbox now.`
+      : `📨 ${[`${tasks} Cotal task${tasks === 1 ? "" : "s"}`, ...(n > 0 ? [`${n} Cotal message${n === 1 ? "" : "s"}`] : [])].join(" and ")} waiting — delivering ${tasks + n === 1 ? "it" : "them"} now.`;
     void notify({ content, meta: item ? channelMeta(item) : { kind: "batch" } }).then(
       () => {
         // ONLY the mention's own notice discharges it. Waking for a DM tells the session about the

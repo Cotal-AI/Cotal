@@ -64,6 +64,7 @@ const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; console.l
 
 const S = "d32m", EP = "manager", EPJ = "jobsrv", CONN = "ibxconn0123456789";
 const SC_SID = "sessfixture0123456789ab"; // P2 item 6: a fixed session id for the session-caller fixture row
+const SL_IID = "sessledgerinstance00000000"; // P2 item 6: the serving instance the ledger fixture row is pinned to
 const UID = "u".repeat(26);
 const cap: EpCapability = { endpoint: EP, command: "spawn", target: { mode: "owner", tOwner: "u_abc" }, journal: true };
 
@@ -286,6 +287,11 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$KV.cotal_auth_d32m.sessionconn.*",
     "$KV.cotal_auth_d32m.consent.*",
     "$KV.cotal_auth_d32m.conn.>",
+    // The §13.6 expiry sweep: the sessions store's shape probe, its leader-served walk, and the row
+    // write that marks a swept session. Only the mint writer sweeps, so no other principal holds it.
+    "$JS.API.STREAM.INFO.KV_cotal_sessions_d32m",
+    "$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m",
+    "$KV.cotal_sessions_d32m.session.>",
     // Chat admission and sweep: holder index, owner quota, sweep cursor (exact arity, no `.>`).
     "$KV.cotal_auth_d32m.chatholder.*.*",
     "$KV.cotal_auth_d32m.chatowner.*",
@@ -532,8 +538,13 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
   // authority that must survive the serving endpoint; splitting it from the rails on that lifetime
   // boundary is what removes the wildcard. The dedicated bucket makes its bucket-blind
   // STREAM.MSG.GET expose ONLY `session.>` rows (never the auth bucket's creds/gates) — the §13.9
-  // subject-blindness structural fix.
+  // subject-blindness structural fix. The scoped write is pinned to the SERVING INSTANCE's own
+  // subtree, so one manager's ledger credential writes its own session rows and no other manager's.
+  // The one-token `session.*` beside it is the DATED compatibility row for the bare key an earlier
+  // release writes, removed with that key (AGTEC-9287); it matches one token, so it reaches no scoped
+  // key. The read stays bucket-wide: the key rides a STREAM.MSG.GET payload and cannot be limited.
   "session-ledger": { publish: [
+    `$KV.cotal_sessions_d32m.session.sessledgerinstance00000000.*`,
     `$KV.cotal_sessions_d32m.session.*`,
     `$JS.API.STREAM.MSG.GET.KV_cotal_sessions_d32m`,
     `$JS.API.STREAM.INFO.KV_cotal_sessions_d32m`,
@@ -596,7 +607,7 @@ put("drain-canceller", drainCancellerGrants(S, `cotal.${S}.epf.${EPJ}.eff.local.
   put("session-caller", { publish: scPerms.pub.allow, subscribe: scPerms.sub.allow });
   const ssPerms = permissionsFor("session-serving", S, { owner: "u_abc", actor: "cli", connId: CONN }, { sessionServing: { endpoint: EP, sessionId: SC_SID, epoch: 3 } }) as { pub: { allow: string[] }; sub: { allow: string[] } };
   put("session-serving", { publish: ssPerms.pub.allow, subscribe: ssPerms.sub.allow });
-  const slPerms = permissionsFor("session-ledger", S, { owner: "u_abc", actor: "cli", connId: CONN }, {}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const slPerms = permissionsFor("session-ledger", S, { owner: "u_abc", actor: "cli", connId: CONN }, { sessionLedger: { instanceId: SL_IID } }) as { pub: { allow: string[] }; sub: { allow: string[] } };
   put("session-ledger", { publish: slPerms.pub.allow, subscribe: slPerms.sub.allow });
 }
 
@@ -736,6 +747,9 @@ for (const [principal, v] of Object.entries(gen)) for (const row of [...v.publis
     // KV_cotal_records: the dedicated bucket is the §13.9 subject-blindness structural fix. The
     // per-session SERVING credential holds no store read at all, so it is absent from this list.
     "session-ledger:KV_cotal_sessions_d32m",
+    // The mint writer reads the same store for the §13.6 expiry sweep's leader-served walk, which
+    // preserves the KV-Operation markers `keys()` filters out. It is the only sweeping principal.
+    "auth-writer:KV_cotal_sessions_d32m",
   ]);
   c("the STREAM.MSG.GET holder set equals the enumerated trusted list exactly",
     holders.size === expected.size && [...holders].every((h) => expected.has(h)), [...holders].sort());

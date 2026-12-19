@@ -188,7 +188,8 @@ type Deps = {
 
 let deps: Deps | undefined;
 let portrait: ServicePortrait | undefined;
-let review: { op: "restart" | "remove-service"; lines: ServiceLine[] } | undefined;
+let review: { op: "restart" | "remove-service"; lines: ServiceLine[]; generation: number } | undefined;
+let readError: string | undefined;
 let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undefined;
 let stopSentence: string | undefined;
 let loading = false;
@@ -199,9 +200,9 @@ let reloadInventory = false;
 /** The managed lines the last changed question put into the portrait, and how many times that has happened. A full read that started before the latest refresh keeps its own service fields and takes these lines. */
 let refreshedLines: ServiceLine[] | undefined;
 let refreshes = 0;
-/** Restarts that succeeded. A read that started under an earlier count cannot say what the service is after the latest one. */
-let restarts = 0;
-/** True from a successful Restart until a read that started after it answers. Settings holds no summary meanwhile, and offers no new Restart, Remove or Stop. */
+/** A successful Restart or a newly observed service retires pending reads and questions, even if the agents are unchanged. */
+let serviceGeneration = 0;
+let instance: string | undefined;
 let checking = false;
 let settingsShown = false;
 const CHECKING_LINE = "Checking the background service\u2026";
@@ -226,20 +227,25 @@ const node = <T extends HTMLElement>(id: string): T => {
 function offeredFix(): ServiceFix | null {
   if (stopSentence !== undefined) return null;
   if (outcome) return outcome.fix;
+  if (readError !== undefined) return "repair";
   if (review || !portrait || checking) return null;
   return portraitFix(servicePortraitCopy(portrait), agentRechecked);
 }
 
 function paint(): void {
-  const showingOutcome = stopSentence !== undefined || outcome !== undefined;
-  const waiting = checking && !showingOutcome;
-  const copy = waiting ? { line: CHECKING_LINE, agents: null, names: [] as readonly string[], fix: null as ServiceFix | null }
-    : portrait ? servicePortraitCopy(portrait) : { line: loading ? CHECKING_LINE : "", agents: null, names: [] as readonly string[], fix: null as ServiceFix | null };
+  const expired = review !== undefined && review.generation !== serviceGeneration;
+  // New service details can wrap above the question. Respect an intentional scroll away.
+  const focused = document.activeElement;
+  const box = expired && node("service-manage-confirmation").contains(focused) ? focused?.getBoundingClientRect() : undefined;
+  const inView = box && box.height > 0 && box.top >= 0 && box.bottom <= document.documentElement.clientHeight;
+  const showingOutcome = stopSentence !== undefined || outcome !== undefined || (readError !== undefined && !expired);
+  const copy = portrait ? servicePortraitCopy(portrait) : { line: readError ?? (checking || loading ? CHECKING_LINE : ""), agents: null, names: [] };
   const fix = offeredFix();
   const label = stopSentence !== undefined ? "" : outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
-  node("service-portrait").textContent = stopSentence ?? (outcome?.sentence || copy.line);
+  const line = expired ? `${copy.line} The service changed. Cancel and review again.` : copy.line;
+  node("service-portrait").textContent = stopSentence ?? (outcome?.sentence || line);
   const location = node("service-location");
-  location.textContent = portrait?.location && !waiting ? `Runs from ${portrait.location}` : "";
+  location.textContent = portrait?.location ? `Runs from ${portrait.location}` : "";
   location.hidden = !location.textContent;
   node("service-agents").textContent = showingOutcome || review ? "" : copy.agents ?? "";
   node("service-agents").hidden = !node("service-agents").textContent;
@@ -248,13 +254,14 @@ function paint(): void {
   const asking = review !== undefined && !showingOutcome;
   node("service-manage-confirmation").hidden = !asking;
   const held = portrait?.availability === "stopped" ? portrait.heldAgents : undefined;
-  const summaryNote = showingOutcome || review || waiting || !portrait ? "" : heldNote(held, portrait.agents === null ? null : shownLines(portrait));
+  const summaryNote = showingOutcome || review || !portrait ? "" : heldNote(held, portrait.agents === null ? null : shownLines(portrait));
   node("service-held-note").textContent = summaryNote;
   node("service-held-note").hidden = !summaryNote;
-  const reviewNote = review && !showingOutcome ? heldNote(held, review.lines) : "";
-  node("service-manage-held").textContent = reviewNote;
-  node("service-manage-held").hidden = !reviewNote;
-  if (review) {
+  // Never rewrite an open question with the replacement's agents or warnings.
+  if (review && !expired) {
+    const reviewNote = heldNote(held, review.lines);
+    node("service-manage-held").textContent = reviewNote;
+    node("service-manage-held").hidden = !reviewNote;
     const ask = ASK[review.op];
     node("service-manage-title").textContent = ask.title;
     const asked = review.op === "restart" ? restartAsk(review.lines, held) : ask.copy;
@@ -266,23 +273,28 @@ function paint(): void {
     listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
   }
   const busy = deps?.busy() === true;
-  node<HTMLButtonElement>("restart-service").hidden = asking || showingOutcome || waiting || fix !== null;
-  node<HTMLButtonElement>("remove-service").hidden = asking || showingOutcome || waiting || fix !== null;
+  const hideManagement = asking || showingOutcome || checking || fix !== null;
+  node<HTMLButtonElement>("restart-service").hidden = hideManagement;
+  node<HTMLButtonElement>("remove-service").hidden = hideManagement;
   node<HTMLButtonElement>("restart-service").disabled = busy;
   node<HTMLButtonElement>("remove-service").disabled = busy;
   const action = node<HTMLButtonElement>("service-manage-action");
   action.hidden = asking || !label;
   action.textContent = label;
   action.disabled = busy;
-  node<HTMLButtonElement>("service-manage-confirm").disabled = busy;
-  node<HTMLButtonElement>("service-manage-cancel").disabled = busy;
+  const confirm = node<HTMLButtonElement>("service-manage-confirm");
+  const cancel = node<HTMLButtonElement>("service-manage-cancel");
+  cancel.disabled = busy;
+  if (expired && document.activeElement === confirm) cancel.focus();
+  confirm.disabled = busy || expired;
   names.hidden = names.childElementCount === 0;
   syncPowerButtons();
+  if (inView && focused instanceof HTMLElement && document.activeElement === focused) revealInScroller(focused);
 }
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (stopSentence !== undefined || checking) return { stop: false, start: false };
+  if (stopSentence !== undefined || checking || readError !== undefined) return { stop: false, start: false };
   if (!portrait || review || outcome || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
@@ -300,32 +312,36 @@ function syncPowerButtons(): void {
   start.hidden = unknown || retrying || !shown.start;
 }
 
+function serviceChanged(): void {
+  serviceGeneration++;
+  portrait = undefined;
+  readError = undefined;
+  agentRechecked = false;
+  refreshedLines = undefined;
+  shown = false;
+  checking = true;
+}
+
 async function load(background = false): Promise<void> {
   if (!deps || loading) return;
   loading = true;
   paint();
   const started = refreshes;
-  const generation = restarts;
-  let older = false;
+  const generation = serviceGeneration;
   try {
     const read = readPortrait(await deps.request({ op: "service" }, background));
-    if (generation !== restarts) older = true;
-    else {
-      portrait = refreshes !== started && refreshedLines && replaceable(read) ? withLines(read, refreshedLines) : read;
-      if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
-      shown = true;
-      checking = false;
-    }
+    if (generation !== serviceGeneration) return;
+    readError = undefined;
+    portrait = refreshes !== started && refreshedLines && replaceable(read) ? withLines(read, refreshedLines) : read;
+    if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
   } catch (error) {
-    if (generation !== restarts) older = true;
-    else {
-      portrait = undefined;
-      outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
-      checking = false;
-    }
+    if (generation !== serviceGeneration) return;
+    portrait = undefined;
+    readError = serviceSentence(error, "The background service could not be read.");
   } finally {
     loading = false;
-    if (reloadInventory || (older && settingsShown)) { reloadInventory = false; void load(true); }
+    if (generation === serviceGeneration) { shown = settingsShown; checking = false; }
+    if (settingsShown && (reloadInventory || generation !== serviceGeneration)) { reloadInventory = false; void load(true); }
     else paint();
   }
 }
@@ -349,6 +365,7 @@ async function perform(fix: ServiceFix): Promise<void> {
 async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
+  const generation = serviceGeneration;
   let reload = false;
   await deps.action(op === "restart" ? progressCopy.restartService : progressCopy.removeService, async () => {
     const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
@@ -364,7 +381,8 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     }
     const next = acceptedLines(result);
     if (next) {
-      review = { op, lines: next };
+      if (generation !== serviceGeneration) return;
+      review = { op, lines: next, generation };
       if (portrait && replaceable(portrait)) { portrait = withLines(portrait, next); refreshedLines = next; refreshes++; }
       outcome = undefined;
       paint();
@@ -380,7 +398,7 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
       deps!.disconnected();
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
     else outcome = undefined;
-    if (op === "restart" && result?.state === "restarted") { restarts++; checking = true; paint(); }
+    if (op === "restart" && result?.state === "restarted") { serviceChanged(); paint(); }
     shown = false;
     reload = true;
   });
@@ -396,6 +414,12 @@ export function renderServiceManagement(settingsOpen: boolean, status?: Record<s
   if (!document.getElementById("service-portrait")) return;
   stopSentence = settingsOpen ? stopRefusal : undefined;
   settingsShown = settingsOpen;
+  // Observe replacements even while closed: a read from the previous visit can still be in flight.
+  if (status?.state === "ready" && typeof status.version === "string" && typeof status.pid === "number" && typeof status.startedAt === "string") {
+    const next = JSON.stringify([status.version, status.pid, status.startedAt]);
+    if (instance !== undefined && instance !== next) serviceChanged();
+    instance = next;
+  }
   if (!settingsOpen) {
     if (outcome?.fix === null) outcome = undefined;
     shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; refreshedLines = undefined;
@@ -424,24 +448,28 @@ function serviceInventorySnapshot(status: Record<string, unknown> | undefined): 
 
 export function bindServiceManagement(next: Deps): void {
   deps = next;
-  node("restart-service").addEventListener("click", () => {
-    const lines = portrait ? shownLines(portrait) : [];
-    if (portrait?.lines) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); revealInScroller(node("service-manage-confirmation")); return; }
-    void submit("restart");
-  });
-  node("remove-service").addEventListener("click", () => {
-    const lines = portrait ? shownLines(portrait) : [];
+  function ask(op: "restart" | "remove-service"): void {
+    if (checking) return;
+    if (op === "restart" && !portrait?.lines) { void submit(op); return; }
     next.clearStop();
-    review = { op: "remove-service", lines };
+    review = { op, lines: portrait ? shownLines(portrait) : [], generation: serviceGeneration };
     outcome = undefined;
     paint();
     node("service-manage-title").focus();
     revealInScroller(node("service-manage-confirmation"));
+  }
+  node("restart-service").addEventListener("click", () => ask("restart"));
+  node("remove-service").addEventListener("click", () => ask("remove-service"));
+  node("service-manage-confirm").addEventListener("click", () => {
+    if (review?.generation === serviceGeneration) void submit(review.op, review.lines);
   });
-  node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
   node("service-manage-cancel").addEventListener("click", () => {
-    const asked = review?.op === "remove-service" ? "remove-service" : "restart-service";
-    review = undefined; paint(); node(asked).focus();
+    const asked = node(review?.op === "remove-service" ? "remove-service" : "restart-service");
+    review = undefined; paint();
+    const action = node("service-manage-action");
+    const target = !asked.hidden ? asked : !action.hidden ? action : node("service-portrait");
+    if (target.id === "service-portrait") target.tabIndex = -1;
+    target.focus();
   });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();

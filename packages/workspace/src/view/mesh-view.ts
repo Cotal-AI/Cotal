@@ -2,7 +2,9 @@
 
 import { EventEmitter } from "node:events";
 import type { CotalEndpoint, CotalMessage, DeliveryClass, EndpointRef, MembershipChange, MembershipSnapshot, Presence, PresenceStatus, TransportState } from "@cotal-ai/core";
-import { deliveryOf, chatWildcard, isEventChannel, partsToText } from "@cotal-ai/core";
+import { PLUGIN_CHANNEL_ROOT, channelRoute, chatWildcard, deliveryOf, isConcreteChannel, isEventChannel, partsToText, patternCovers } from "@cotal-ai/core";
+
+const reserved = (channel: string) => channel === PLUGIN_CHANNEL_ROOT || channel.startsWith(`${PLUGIN_CHANNEL_ROOT}.`);
 
 // ---- the model the surfaces render -----------------------------------------
 
@@ -283,14 +285,31 @@ export class MeshView extends EventEmitter {
     if (this.stopped) return;
     this.bound = true;
     this.setRoster(this.ep.getRoster());
-    this.ep.tap(
-      (subject, msg) => {
-        if (msg) this.ingest(subject, msg);
-      },
-      this.tapSubject ? { subject: this.tapSubject } : undefined,
-    );
-    void this.prefill();
-    void this.refreshChannels();
+    const isolated = this.chatOnly && this.ep.channelRoutingMode() === "isolated";
+    const subject = isolated ? channelRoute(this.ep.space, "*", "*", ">", "isolated").subject : this.tapSubject;
+    this.ep.tap((wire, msg) => {
+      if (!msg) return;
+      if (msg.channel && reserved(msg.channel) && this.ep.channelRoutingMode() !== "legacy") return;
+      this.ingest(deliveryOf(wire), msg);
+    }, subject ? { subject } : undefined);
+    const initial = isolated ? await this.ep.listChannels() : undefined;
+    if (initial) {
+      // Core lists isolated names only from the current connection's read grants. A family
+      // can also cover a concrete joined thread; one subscription suffices for both.
+      if (this.stopped) return;
+      if (this.ep.channelRoutingMode() !== "isolated") throw new Error("channel routing changed while starting the view");
+      const grants = initial.map(c => c.channel).filter(reserved);
+      const families = grants.filter(channel => !isConcreteChannel(channel));
+      for (const channel of grants) {
+        if (families.some(pattern => pattern !== channel && patternCovers(pattern, channel, true))) continue;
+        const route = channelRoute(this.ep.space, "*", "*", channel, "isolated");
+        this.ep.tap((_, msg) => {
+          if (msg && this.ep.channelRoutingMode() === "isolated") this.ingest("chat", msg);
+        }, { subject: route.subject });
+      }
+    }
+    void this.prefill(initial);
+    void this.refreshChannels(initial);
     void this.startMembership();
     this.timers.push(setInterval(() => this.flush(), TICK_MS));
     this.timers.push(setInterval(() => void this.refreshChannels(), CHANNELS_MS));
@@ -421,8 +440,7 @@ export class MeshView extends EventEmitter {
   /** Live read-only tap. Drops control/presence/trace frames (deliveryOf → null). A payload
  *  from.name is sender-chosen display text, not identity (#1399): the roster is the only writer
  *  of id→name, so a spoofed name can never re-key a thread or a label. */
-  private ingest(subject: string, msg: CotalMessage): void {
-    const kind = deliveryOf(subject);
+  private ingest(kind: ReturnType<typeof deliveryOf>, msg: CotalMessage): void {
     if (!kind) return;
     const now = Date.now();
     this.recentTs.push(now);
@@ -500,7 +518,10 @@ export class MeshView extends EventEmitter {
     // as a tab the moment a frame landed and then vanish at the next `refreshChannels`, which reads
     // as a flickering bug rather than as a filter.
     if (e.delivery === "multicast" && e.channel && !e.events) {
-      if (!this.channelCounts.has(e.channel)) this.channelCounts.set(e.channel, 1);
+      if (!this.channelCounts.has(e.channel)) {
+        const plugin = reserved(e.channel) && this.ep.channelRoutingMode() === "isolated";
+        this.channelCounts.set(e.channel, plugin ? 0 : 1);
+      }
       // Counted on ARRIVAL, not read back from the broker: the retained count is capped per sender
       // and stops climbing under live traffic, so a badge derived from it goes quiet at the cap.
       this.arrivals.set(e.channel, (this.arrivals.get(e.channel) ?? 0) + 1);
@@ -521,11 +542,18 @@ export class MeshView extends EventEmitter {
     if (this.dmLog.length > DM_LOG_CAP) this.dmLog.splice(0, this.dmLog.length - DM_LOG_CAP);
   }
 
+  private visibleChannel(channel: string): boolean {
+    if (isEventChannel(channel)) return false;
+    if (!reserved(channel)) return true;
+    const mode = this.ep.channelRoutingMode();
+    return mode === "legacy" || (mode === "isolated" && isConcreteChannel(channel));
+  }
+
   /** One-shot backlog: prefill chat and, when visible, DMs. */
-  private async prefill(): Promise<void> {
+  private async prefill(initial?: { channel: string }[]): Promise<void> {
     const discarded = this.chatPrefillDiscards = new Set<string | undefined>();
     try {
-      const chans = await this.ep.listChannels().catch(() => undefined);
+      const chans = initial ?? await this.ep.listChannels().catch(() => undefined);
       if (!chans) return;
       await this.prefillChat(chans, discarded);
     } finally {
@@ -545,7 +573,7 @@ export class MeshView extends EventEmitter {
     // fetch would enumerate every one of them, issue a `channelHistory` round trip each, and then
     // throw the results away: unbounded work to display nothing. That is a performance defect
     // rather than a cosmetic one, which is why it is filtered here and not in the loop below.
-    const chat = chans.filter((c) => !isEventChannel(c.channel) && !discarded.has(c.channel));
+    const chat = chans.filter((c) => this.visibleChannel(c.channel) && !discarded.has(c.channel));
     const batches = await Promise.all(
       chat.map((c) =>
         this.ep.channelHistory(c.channel, { limit: HISTORY_LIMIT }).catch(() => [] as CotalMessage[]),
@@ -600,10 +628,10 @@ export class MeshView extends EventEmitter {
     this.dirty = true;
   }
 
-  private async refreshChannels(): Promise<void> {
+  private async refreshChannels(initial?: { channel: string; messages: number }[]): Promise<void> {
     let chans: { channel: string; messages: number }[];
     try {
-      chans = await this.ep.listChannels();
+      chans = initial ?? await this.ep.listChannels();
     } catch {
       return;
     }
@@ -614,9 +642,16 @@ export class MeshView extends EventEmitter {
     // the strip on this poll instead of lingering with its last count.
     const next = new Map<string, number>();
     for (const { channel, messages } of chans)
-      if (!isEventChannel(channel)) next.set(channel, messages);
+      if (this.visibleChannel(channel)) next.set(channel, messages);
+    // A family grant lists the pattern, not the concrete threads observed under it.
+    const families = chans.filter(c => reserved(c.channel) && !isConcreteChannel(c.channel));
+    for (const channel of this.arrivals.keys()) {
+      if (next.has(channel)) continue;
+      if (reserved(channel) && this.ep.channelRoutingMode() === "isolated" && families.some(c => patternCovers(c.channel, channel, true)))
+        next.set(channel, 0);
+      else this.arrivals.delete(channel);
+    }
     this.channelCounts = next;
-    for (const channel of this.arrivals.keys()) if (!next.has(channel)) this.arrivals.delete(channel);
     this.dirty = true;
   }
 

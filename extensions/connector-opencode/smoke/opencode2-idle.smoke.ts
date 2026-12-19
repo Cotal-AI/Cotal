@@ -210,6 +210,61 @@ async function main(): Promise<void> {
     await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
     await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: {} } });
     await observer.start();
+    if (process.argv.includes("--shared-tools")) {
+      result = { passed: 0, failed: 0 };
+      const { readPrivateServe } = await import("../src/private-serve.js");
+      const { readFileSync, existsSync } = await import("node:fs");
+      const { build } = await import("esbuild");
+      const { fileURLToPath } = await import("node:url");
+      const plugin = join(root, "test-plugin");
+      await build({ entryPoints: [fileURLToPath(new URL("./_shared-tools.ts", import.meta.url))], bundle: true,
+        platform: "node", format: "esm", target: "node20", outfile: join(plugin, "index.js") });
+      const file = join(root, "test-pair.json");
+      const received: string[] = [];
+      observer.on("message", (msg, _delivery, meta) => {
+        if (meta.kind !== "dm" || meta.historical) return;
+        for (const part of msg.parts) if (part.kind === "text") received.push(`${msg.from.name}:${part.text}`);
+      });
+      const local = { ...env, PATH: process.env.PATH!, TEST_ROOT_PAIR: file, TEST_LOOPBACK_BROKER: servers,
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({ plugin: [plugin], permission: { "*": "deny", execute: "allow", cotal_dm: "allow" } }) };
+      const pass = (name: string) => { result.passed++; console.log(`PASS ${name}`); };
+      await readPrivateServe({ bin, env: local, cwd, port: String(await freePort()) }, async ({ url, auth }) => {
+        const api = privateOpenCodeApi(url, auth);
+        const { readSettledModels } = await import("../src/settled-models.js");
+        const models = await readSettledModels(url, auth, 7000);
+        console.log("fixture model listed", models.some((m: any) => m.providerID === "smoke" && m.modelID === "echo"));
+        const plugins = await api<{data: {id?: string; state?: string; status?: string}[]}>("/api/plugin");
+        console.log("fixture plugin", plugins.data.length, plugins.data.some(p => p.id === "shared-tools-test"), "setup", existsSync(file + ".ready"));
+        const create = async () => {
+          const response = await api<{data: {id: string}}>("/api/session", { method: "POST", body: "{}" });
+          assert.ok(response.data.id);
+          return response.data.id;
+        };
+        const a = await create(), b = await create(), other = await create();
+        assert.equal(new Set([a,b,other]).size, 3);
+        writeFileSync(file, JSON.stringify([a,b]), { flag: "wx", mode: 0o600 });
+        pass("three native roots, only two registered");
+        await until(() => ["route_a", "route_b"].every(name => observer.getRoster().some(p => p.card.name === name && p.status !== "offline")), "two agents", 4000);
+        pass("both agents joined");
+        const prompt = (id: string, marker: string) => api(`/api/session/${encodeURIComponent(id)}/prompt`, {
+          method: "POST", body: JSON.stringify({ text: `IDLE_PROBE_${marker}` }),
+        });
+        await Promise.all([prompt(a,"ALPHA"), prompt(b,"BETA")]);
+        await until(() => received.length >= 2, "native DMs", 4000);
+        assert.deepEqual([...received].sort(), ["route_a:ack IDLE_PROBE_ALPHA", "route_b:ack IDLE_PROBE_BETA"]);
+        pass("concurrent native tool calls sent from their own identities");
+        await prompt(other,"UNBOUND");
+        const checks = () => existsSync(file + ".checks") ? readFileSync(file + ".checks", "utf8").trim().split("\n") : [];
+        await until(() => checks().includes("unbound"), "unknown root refused", 3000);
+        assert.deepEqual(checks().sort(), ["returned", "returned", "unbound"]);
+        pass("unregistered native root reached and was refused by the router");
+        await prompt(b,"FRESH");
+        await until(() => received.length >= 3, "fresh DM", 3000);
+        assert.deepEqual([...received].sort(), ["route_a:ack IDLE_PROBE_ALPHA", "route_b:ack IDLE_PROBE_BETA", "route_b:ack IDLE_PROBE_FRESH"]);
+        pass("fresh native tool call delivered once, no unbound delivery");
+      });
+      return;
+    }
     // Launch artifacts follow tmpdir(), so pin that before the connector creates any.
     process.env.TMPDIR = root;
     const configPath = join(root, "persona.md");

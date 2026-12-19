@@ -42,7 +42,8 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
-import { AGENT_CLUSTER_URN, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
+import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
+import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
 // ---- the serve table ---------------------------------------------------------------------------
 
@@ -106,6 +107,7 @@ interface ServedCommand<C> {
   previousInput?: CompiledContract;
   validate: { args: ContractValidator; output: ContractValidator };
   handler: (ctx: C) => Promise<unknown> | unknown;
+  projectOutput?: (data: unknown) => unknown;
 }
 
 /** A service-route command. `targeted`/`targetModes` are its REGISTERED §13.2/§13.7 admission
@@ -326,7 +328,7 @@ function encodeReply(reply: EndpointReply): Uint8Array {
 async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D extends ServedCommand<C>>(
   nc: NatsConnection,
   steps: RouteSteps<P, C, D>,
-  pick: (parsed: P) => D | undefined,
+  pick: (parsed: P, env: EndpointRequest) => D | undefined,
   msg: { subject: string; data: Uint8Array },
 ): Promise<void> {
   const receivedAtMonotonicMs = performance.now();
@@ -348,7 +350,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // which can consume a one-use priced proof — the refusal claims nothing ran, so nothing may.
     steps.addressed(env, parsed);
     // A route served by one subscription for every command meets a command it does not serve.
-    const def = pick(parsed);
+    const def = pick(parsed, env);
     if (def === undefined)
       throw new EpEnvelopeError("unimplemented", `command "${parsed.command}" is not served here`);
     assertClassMatches(env, def.class);
@@ -377,8 +379,9 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       await def.handler(ctx);
       return; // cast: the responder MUST NOT reply (§13.5)
     }
-    const data = await def.handler(ctx);
+    let data = await def.handler(ctx);
     returned = true;
+    if (def.projectOutput) data = def.projectOutput(data);
     // §13.7: the reply validates against the output schema BEFORE it is published, under the
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
     // reaches the caller as success.
@@ -806,6 +809,31 @@ interface PrincipalDef extends ServedCommand<EpPrincipalServeContext> {
   authorities: ReadonlySet<string>;
 }
 
+let legacyNativeOutput: CompiledContract | undefined;
+
+/** Old owners still pin the original closed native-controls output. Strip only persistence, and
+ *  only after validating the current shape, so the legacy projection cannot hide a connector fault. */
+function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, cluster: ClusterDocument): PrincipalDef | undefined {
+  if (endpoint !== AGENT_ENDPOINT || cluster.urn !== AGENT_CLUSTER_URN) return undefined;
+  const current = defs.find(def => def.command === AGENT_CMD_NATIVE_CONTROLS);
+  const digests = current?.digests;
+  if (!current || !digests || digests.output !== singleDocumentClosure(AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA).closureDigest) return undefined;
+  const output = legacyNativeOutput ??= compileContract({ root: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA });
+  return {
+    ...current,
+    digests: { input: digests.input, output: output.closureDigest },
+    validate: { args: current.validate.args, output: output.validate },
+    projectOutput(data) {
+      assertOutputValid(current.validate.output, data);
+      const page = data as NativeControlsOutput;
+      return page.kind === "mcp" ? {
+        ...page,
+        items: page.items.map(row => ({ ...row, actions: row.actions.map(({ persistence: _persistence, ...offer }) => offer) })),
+      } : page;
+    },
+  };
+}
+
 function principalPreviousInput(endpoint: string, cluster: ClusterDocument, command: string): CompiledContract | undefined {
   if (endpoint === AGENT_ENDPOINT && cluster.urn === AGENT_CLUSTER_URN && cluster.revision >= 14 && command === AGENT_CMD_TURN_NOW)
     return turnNowTextContract().input;
@@ -830,34 +858,20 @@ export interface EpPrincipalServeHandle {
   stop(): Promise<void>;
 }
 
-/**
- * Serve a principal's own command set on the principal route (SPEC 13.21), on one connection.
- * `Endpoint.servePrincipal` is the entry point an agent uses: it requires a lifecycle UID, re-binds
- * on every replaced connection and owns the presence field.
+/** The table {@link servePrincipalRoute} serves, built and checked against the cluster before the
+ *  route subscribes.
  *
- * The cluster is a core constant, not a registration: construction parses it and refuses a command
- * that declares no `authorities`, one that is not ephemeral, one with a governed trait (this route
- * has no governed gate), and a set of defs that is not exactly the cluster's commands with compiled
- * contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
- * the same answer for every caller, and admits every authority word.
- *
- * The subscription is this process's own head with no queue group. Each request runs the shared
- * pipeline: a head that is not this process is dropped with no reply, the subject's authority word
- * MUST be one the command declares (`permission-denied`), and the reply goes to the subject derived
- * from this process and the parsed caller, never to a transport reply field.
- *
- * Stopping aborts every handler's `signal` and waits for each handler in flight until its request's
- * `deadlineMs` has passed since the request arrived, and no longer: the caller has stopped waiting
- * by then. The route refuses a `deadlineMs` over 30 s, so stop waits at most 30 s. A reply that comes
- * later is dropped.
- */
-export function servePrincipalRoute(
-  nc: NatsConnection,
-  space: string,
+ *  The cluster is a core constant, not a registration: this parses it and refuses a command that
+ *  declares no `authorities`, one that is not ephemeral, one with a governed trait (the route has no
+ *  governed gate), and a set of defs that is not exactly the cluster's commands with compiled
+ *  contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
+ *  the same answer for every caller, and admits every authority word. Every disagreement between the
+ *  declaration and the defs is a construction bug and throws, so the live route below holds a table
+ *  it can trust. */
+function principalServeTable(
   self: EpPrincipal,
   serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
-): EpPrincipalServeHandle {
-  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+): { byCommand: Map<string, PrincipalDef>; legacyNative: PrincipalDef | undefined } {
   const cluster = parseClusterDocument(serve.cluster);
   const declared = new Map(cluster.commands.map((c) => [c.name, c]));
   for (const c of cluster.commands) {
@@ -914,7 +928,17 @@ export function servePrincipalRoute(
     authorities: new Set(EP_PRINCIPAL_AUTHORITIES),
     handler: () => answer,
   });
-  const byCommand = new Map(defs.map((d) => [d.command, d]));
+  return { byCommand: new Map(defs.map((d) => [d.command, d])), legacyNative: legacyNativeControls(defs, serve.endpoint, cluster) };
+}
+
+export function servePrincipalRoute(
+  nc: NatsConnection,
+  space: string,
+  self: EpPrincipal,
+  serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
+): EpPrincipalServeHandle {
+  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+  const { byCommand, legacyNative } = principalServeTable(self, serve);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {
@@ -968,7 +992,10 @@ export function servePrincipalRoute(
           return steps.context(a);
         },
       };
-      const run = runRequest(nc, timed, (parsed) => byCommand.get(parsed.command), msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
+      const run = runRequest(nc, timed, (parsed, env) => {
+        if (legacyNative && parsed.command === legacyNative.command && env.op.outputDigest === legacyNative.digests?.output) return legacyNative;
+        return byCommand.get(parsed.command);
+      }, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.set(run, entry);
       void run.finally(() => pending.delete(run));
     },

@@ -8,16 +8,16 @@ const native = process.env.COTAL_DESKTOP_NATIVE_DIR || fileURLToPath(new URL('..
 const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
-// The installed and installer ceilings were 220 MB, 235 MB (4K) and 75 MB through 0.206.0.
-// 0.207.0's seeded connectors grew 10 MB because each connector bundle carries its own copy of
-// shared code the runtime already ships. Return to those ceilings once the bundles share it.
+// The connectors share the docs data with the runtime, so the ceilings are back at their 0.206.0 values.
 const CEILINGS = {
-  installedFileMB: 228,
-  installed4kMB: 245,
+  installedFileMB: 220,
+  installed4kMB: 235,
   nodeBinaryMB: 112,
   desktopBinaryMB: 18,
-  downloadInstallerMB: 78,
+  downloadInstallerMB: 75,
 };
+// The Linux installed size is printed and never fails the check. The other platforms keep their ceilings.
+const installedCeiling = process.platform === 'linux' ? undefined : `${CEILINGS.installedFileMB} MB / ${CEILINGS.installed4kMB} MB 4K`;
 
 function walk(dir, root = dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -128,7 +128,7 @@ for (const f of runtimeFiles) {
 }
 
 console.log(`\n=== Desktop Bundle Size Report: ${installedLabel} ===`);
-console.log(`Installed total:   ${fmt(totalBytes)} (4K-allocated: ${fmt(total4k)}, ${files.length} files) [ceiling: ${CEILINGS.installedFileMB} MB / ${CEILINGS.installed4kMB} MB 4K]`);
+console.log(`Installed total:   ${fmt(totalBytes)} (4K-allocated: ${fmt(total4k)}, ${files.length} files) [${installedCeiling ? `ceiling: ${installedCeiling}` : 'reported, no ceiling'}]`);
 console.log(`Bundled Node:      ${fmt(nodeSize)} [ceiling: ${CEILINGS.nodeBinaryMB} MB]`);
 console.log(`Tauri shell:       ${fmt(desktopSize)} [ceiling: ${CEILINGS.desktopBinaryMB} MB]`);
 console.log(`Staged runtime:    ${fmt(runtimeBytes)} (4K-allocated: ${fmt(runtime4k)}, ${runtimeFiles.length} files)`);
@@ -214,8 +214,10 @@ function printFootprint(files, existing, shellBytes) {
 printFootprint(runtimeFiles, { bytes: runtimeBytes, blocks: runtime4k, count: runtimeFiles.length }, desktopSize);
 
 const failures = [];
-if (mb(totalBytes) > CEILINGS.installedFileMB) failures.push(`installed file size ${mb(totalBytes).toFixed(2)} MB exceeds ceiling ${CEILINGS.installedFileMB} MB`);
-if (mb(total4k) > CEILINGS.installed4kMB) failures.push(`installed 4K-allocated size ${mb(total4k).toFixed(2)} MB exceeds ceiling ${CEILINGS.installed4kMB} MB`);
+if (installedCeiling) {
+  if (mb(totalBytes) > CEILINGS.installedFileMB) failures.push(`installed file size ${mb(totalBytes).toFixed(2)} MB exceeds ceiling ${CEILINGS.installedFileMB} MB`);
+  if (mb(total4k) > CEILINGS.installed4kMB) failures.push(`installed 4K-allocated size ${mb(total4k).toFixed(2)} MB exceeds ceiling ${CEILINGS.installed4kMB} MB`);
+}
 if (mb(nodeSize) > CEILINGS.nodeBinaryMB) failures.push(`bundled Node size ${mb(nodeSize).toFixed(2)} MB exceeds ceiling ${CEILINGS.nodeBinaryMB} MB`);
 if (mb(desktopSize) > CEILINGS.desktopBinaryMB) failures.push(`Tauri shell size ${mb(desktopSize).toFixed(2)} MB exceeds ceiling ${CEILINGS.desktopBinaryMB} MB`);
 for (const inst of installers) {

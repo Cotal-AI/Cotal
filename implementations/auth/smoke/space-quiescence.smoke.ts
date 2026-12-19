@@ -9,6 +9,8 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { anycastSubject, chatStream, credsFromJwt, eptReqStreamName, fanoutDurableConfig, inboxReaderConfig,
   inboxStream, markLedgerRowRevoked, mintCreds, newIdentity, recordsBucket, setupSpaceStreams,
   standaloneConnectOpts, taskDurable, taskDurableConfig, taskStream, timerWriterConsumerConfig } from "@cotal-ai/core";
+import { canonicalBackupStreamConfig, channelRoute, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginFanoutDurableConfig } from "@cotal-ai/core";
+import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { activateLifecycle, openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { finalizeAgentMint, stageAgentMint } from "../src/credential-ledger.js";
 import { observeSpaceQuiescence } from "../dist/index.js";
@@ -38,7 +40,7 @@ try {
   const recordsAtStart = (await jsm.streams.info(`KV_${recordsBucket(space)}`)).state.messages;
   const empty = await observe();
   check("a complete native observation proves an idle account", empty.state === "quiescent" && empty.complete && empty.reasons.length === 0, empty);
-  check("coverage counts include twelve eager streams, three consumers and no initialization records", empty.counts.streams === 12 && empty.counts.consumers === 3 && empty.counts.authRecords === 0 && recordsAtStart === 0 && empty.counts.records === recordsAtStart, empty.counts);
+  check("coverage counts include thirteen eager streams, three consumers and no initialization records", empty.counts.streams === 13 && empty.counts.consumers === 3 && empty.counts.authRecords === 0 && recordsAtStart === 0 && empty.counts.records === recordsAtStart, empty.counts);
   const mismatch = await observeSpaceQuiescence({ ...opts, accountPublicKey: createAccount().getPublicKey() });
   check("a credential for another account is refused before source reads", mismatch.state === "unknown" && !mismatch.complete && mismatch.counts.streams === 0 && mismatch.reasons[0]?.source === "identity");
   const long = await mintCreds(account.auth, newIdentity(), "space-quiescence-reader", { expiresInSeconds: 600 });
@@ -113,6 +115,40 @@ try {
   const all = [];
   for await (const stream of jsm.streams.list()) all.push(stream);
   check("observations created no additional JetStream consumers", all.reduce((sum, stream) => sum + stream.state.consumer_count, 0) === 4);
+
+  const route = channelRoute(space, "local", "writer", `${PLUGIN_CHANNEL_ROOT}.fixture.issue`, "isolated");
+  await jsm.streams.add(canonicalBackupStreamConfig(space, route.stream));
+  await jsm.consumers.add(route.stream, pluginFanoutDurableConfig(space));
+  const seedState = (enabled: boolean, epoch: number | string) => js.publish(pluginChannelSpaceStateSubject(space),
+    new TextEncoder().encode(JSON.stringify({ version: 1, enabled, epoch })));
+  await seedState(true, 1);
+  await js.publish(route.subject, new TextEncoder().encode("pending plugin post"));
+  const pending = async () => (await jsm.consumers.info(route.stream, PLUGIN_FANOUT_DURABLE)).num_pending;
+  check("the isolated fan-out has work the ordinary observer cannot inspect", await pending() === 1);
+  const enabled = await observe();
+  check("unobserved plugin work cannot yield a complete idle verdict", enabled.state === "unknown" && !enabled.complete &&
+    enabled.reasons.some(r => r.source === "queues"), enabled);
+  await seedState(false, "invalid");
+  const invalid = await observe();
+  check("an invalid routing record prevents an idle verdict", invalid.state === "unknown" && !invalid.complete &&
+    invalid.reasons.some(r => r.source === "queues"), invalid);
+  await seedState(false, 2);
+  const retained = await observe();
+  check("disabled history is dormant and the observation leaves its checkpoint alone",
+    retained.state === "quiescent" && retained.complete && await pending() === 1, retained);
+
+  // Change routing after the leader read, when the observer begins the records census.
+  let switchWrite: Promise<unknown> | undefined;
+  const switching = writer.subscribe(`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, { callback: (_error, msg) => {
+    if (msg.json<{ next_by_subj?: string }>().next_by_subj === `$KV.${recordsBucket(space)}.>`)
+      switchWrite ??= seedState(true, 3);
+  } });
+  await writer.flush();
+  const moved = await observe();
+  switching.unsubscribe();
+  await switchWrite;
+  check("a routing change during enumeration prevents a stable idle verdict", switchWrite !== undefined &&
+    moved.state === "unknown" && !moved.complete && moved.reasons.some(r => r.source === "stability"), moved);
 } catch (error) {
   check(`harness: ${error instanceof Error ? error.message : "unknown failure"}`, false);
 } finally {
@@ -120,7 +156,7 @@ try {
   if (stalled) await new Promise<void>(resolve => stalled!.close(() => resolve()));
   await writer?.close();
   await fx.close();
-  if (passed() + failed() !== 19) check(`cell count: ran ${passed() + failed()}, expected 19`, false);
+  if (passed() + failed() !== 24) check(`cell count: ran ${passed() + failed()}, expected 24`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);

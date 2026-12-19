@@ -24,6 +24,7 @@
 import { createHash } from "node:crypto";
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptInput, type PromptOption } from "@cotal-ai/core";
 import type { Delivery, HookEvent, HookHandle, MeshAgent, PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
+import { permissionDecision } from "./permission-wire.js";
 import { DISMISSED, answeredInput, questionContent, submitted } from "./question-prompt.js";
 
 /** How long a prompt is offered: a prompt left on a Friday can still be answered on Monday. */
@@ -60,12 +61,23 @@ export interface ToolCallKey {
   result?: string;
 }
 
+/** The accepted answer one hook output carries. A transport that rebuilds the output at its far end
+ *  sends this instead of the output, so nothing it sends can widen a permission. */
+export interface HeldAnswer {
+  decision: "allow" | "deny";
+  /** What a refused call is told, for a deny. */
+  message?: string;
+  /** The form values of an answered `AskUserQuestion`, for an allow of that tool alone. */
+  values?: PromptVerdict["values"];
+}
+
 /** The held hook connection of one tool permission. */
 export interface HeldExchange {
   /** Aborts when the hook's connection closes. */
   readonly closed: AbortSignal;
-  /** Write the one hook output. Resolves on the hook's receipt for it and stays pending without one. */
-  write(output: Record<string, unknown>): Promise<void>;
+  /** Write the one hook output, with the accepted answer behind it when there is one. Resolves on
+   *  the hook's receipt for it and stays pending without one. */
+  write(output: Record<string, unknown>, answer?: HeldAnswer): Promise<void>;
 }
 
 /** The module's four inputs. */
@@ -104,15 +116,16 @@ function permissionContent(p: ToolPermission, input: PromptInput, options: Promp
 /** The message Claude gets for a deny, and later gives the refused call as its result. */
 const denyMessage = (verdict: PromptVerdict): string => verdict.note || DENIED;
 
-/** The hook output that hands a decision to Claude. */
-const hookDecision = (decision: Record<string, unknown>): Record<string, unknown> =>
-  ({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } });
-
-/** What one permission asks on the desk, and what each answer hands Claude: the hook output, and the
- *  message of a refusal. */
+/** What one permission asks on the desk, and what each answer hands Claude: the hook output, the
+ *  answer behind it, and the message of a refusal. */
 interface Ask {
   content: PromptContent;
-  answer(verdict: PromptVerdict): { output: Record<string, unknown>; refusal?: string };
+  answer(verdict: PromptVerdict): { output: Record<string, unknown>; answer: HeldAnswer; refusal?: string };
+}
+
+/** One deny, as both transports carry it. */
+function denied(message: string): { output: Record<string, unknown>; answer: HeldAnswer; refusal: string } {
+  return { output: permissionDecision({ behavior: "deny", message }), answer: { decision: "deny", message }, refusal: message };
 }
 
 /** A tool permission: allow or deny, or deny alone for an input over the content limit. */
@@ -123,8 +136,8 @@ function toolAsk(p: ToolPermission, input: string): Ask {
   return {
     content,
     answer: (v) => (v.option === ALLOW.id
-      ? { output: hookDecision({ behavior: "allow" }) }
-      : { output: hookDecision({ behavior: "deny", message: denyMessage(v) }), refusal: denyMessage(v) }),
+      ? { output: permissionDecision({ behavior: "allow" }), answer: { decision: "allow" } }
+      : denied(denyMessage(v))),
   };
 }
 
@@ -136,8 +149,11 @@ function questionAsk(p: ToolPermission): Ask | string {
   return {
     content,
     answer: (v) => {
-      if (!submitted(v)) return { output: hookDecision({ behavior: "deny", message: DISMISSED }), refusal: DISMISSED };
-      return { output: hookDecision({ behavior: "allow", updatedInput: answeredInput(p.input, v) }) };
+      if (!submitted(v)) return denied(DISMISSED);
+      return {
+        output: permissionDecision({ behavior: "allow", updatedInput: answeredInput(p.input, v.values) }),
+        answer: { decision: "allow", values: v.values ?? {} },
+      };
     },
   };
 }
@@ -211,7 +227,7 @@ export function createClaudePrompts(opts: {
             p.answered = true;
             const answer = ask.answer(verdict);
             if (answer.refusal !== undefined) refused(refusalOf(p.scope, p.key, sha256(answer.refusal)));
-            return exchange.write(answer.output).then(() => ({ kind: "delivered" }));
+            return exchange.write(answer.output, answer.answer).then(() => ({ kind: "delivered" }));
           },
           end: ({ attempted }) => {
             live.delete(p);
@@ -240,9 +256,37 @@ export function createClaudePrompts(opts: {
   };
 }
 
-// ---- the launched session's hook transport ----------------------------------------------------
+// ---- what both hook transports read of an event ------------------------------------------------
 
 const scopeOf = (ev: HookEvent): Scope => (typeof ev.agent_id === "string" && ev.agent_id ? ev.agent_id : undefined);
+
+/** The permission one `PermissionRequest` asks for, or undefined when it names no tool. Both hook
+ *  transports read an event through this, so neither reads a field the other does not. */
+export function toolPermissionOf(ev: HookEvent): ToolPermission | undefined {
+  const tool = ev.tool_name;
+  if (typeof tool !== "string" || !tool) return undefined;
+  const server = (ev.mcp_server as { name?: unknown } | null | undefined)?.name;
+  return {
+    scope: scopeOf(ev), tool, input: ev.tool_input,
+    ...(typeof ev.cwd === "string" && ev.cwd ? { cwd: ev.cwd } : {}),
+    ...(typeof server === "string" && server ? { server } : {}),
+  };
+}
+
+/** Report what one event shows about the prompts `prompts` holds: the calls a batch ran, a scope's
+ *  turn end, the session end. Every other event shows nothing. */
+export function reportPromptEvidence(prompts: ClaudePrompts, ev: HookEvent): void {
+  switch (ev.hook_event_name) {
+    case "PostToolBatch":
+      return prompts.batch(scopeOf(ev), toolCalls(ev));
+    case "Stop":
+    case "StopFailure":
+    case "SubagentStop":
+      return prompts.turnEnd(scopeOf(ev));
+    case "SessionEnd":
+      return prompts.sessionEnd();
+  }
+}
 
 /** A `PostToolBatch`'s calls: one per element of `tool_calls` with a string `tool_name` and an input
  *  that is interchangeable JSON, with the digest of a string `tool_response`. */
@@ -255,6 +299,8 @@ function toolCalls(ev: HookEvent): ToolCallKey[] {
     return [{ tool: c.tool_name, digest, ...(typeof c.tool_response === "string" ? { result: sha256(c.tool_response) } : {}) }];
   });
 }
+
+// ---- the launched session's hook transport ----------------------------------------------------
 
 /** The hook consumer the session had before prompts: it sees every event but `PermissionRequest`. */
 export interface HookConsumer {
@@ -282,8 +328,8 @@ export function launchedSessionHooks(
 } {
   const receipts = new WeakMap<HookEvent, () => void>();
   const held = (ev: HookEvent, closed: AbortSignal): Promise<Record<string, unknown>> => new Promise((resolve) => {
-    const tool = ev.tool_name;
-    if (typeof tool !== "string" || !tool || closed.aborted) return resolve({});
+    const permission = toolPermissionOf(ev);
+    if (!permission || closed.aborted) return resolve({});
     let settled = false;
     const finish = (output: Record<string, unknown>): void => {
       if (settled) return;
@@ -295,13 +341,8 @@ export function launchedSessionHooks(
     const bound = opts.bindPermission?.(finish);
     // Nothing written can reach a closed hook, and the server waits on this handler until it returns.
     closed.addEventListener("abort", () => finish({}), { once: true });
-    const server = (ev.mcp_server as { name?: unknown } | null | undefined)?.name;
     try {
-      prompts.hold({
-        scope: scopeOf(ev), tool, input: ev.tool_input,
-        ...(typeof ev.cwd === "string" && ev.cwd ? { cwd: ev.cwd } : {}),
-        ...(typeof server === "string" && server ? { server } : {}),
-      }, {
+      prompts.hold(permission, {
         closed,
         write: (output) => {
           if (bound && !bound.write(output)) return Promise.resolve();
@@ -314,23 +355,11 @@ export function launchedSessionHooks(
       finish({});
     }
   });
-  const observe = (ev: HookEvent): void => {
-    switch (ev.hook_event_name) {
-      case "PostToolBatch":
-        return prompts.batch(scopeOf(ev), toolCalls(ev));
-      case "Stop":
-      case "StopFailure":
-      case "SubagentStop":
-        return prompts.turnEnd(scopeOf(ev));
-      case "SessionEnd":
-        return prompts.sessionEnd();
-    }
-  };
   return {
     handle: (agent, ev, ctx) => {
       if (ev.hook_event_name === "PermissionRequest") return held(ev, ctx.signal);
       try {
-        observe(ev);
+        reportPromptEvidence(prompts, ev);
       } catch (e) {
         warn(`the prompt desk missed a ${ev.hook_event_name} event: ${(e as Error).message}`);
       }

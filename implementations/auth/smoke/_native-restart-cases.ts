@@ -53,6 +53,9 @@ const cases = [
   { label: "exact approved selection instead of original proposal", next: { capabilities: ["run"] }, approvedLess: true, resumes: true },
   { label: "explicit empty selection", next: { channels: [], capabilities: [] } },
   { label: "expired sign-in", expired: true, next: permissions },
+  { label: "cached sign-in expiry passed before the request", staleExpiry: true, next: permissions, resumes: true },
+  { label: "sign-in arrives while the request is pending", lateSignIn: true, next: permissions, resumes: true },
+  { label: "sign-in arrives after the person approved", lateSignIn: true, approvedFirst: true, next: permissions },
   { label: "different native session", fork: true, next: permissions },
   { label: "local mesh when saved space loses resume", unavailable: "resume", open: true, next: {} },
   { label: "local mesh with expired sign-in and corrupt unrelated record", unavailable: "discovery", open: true, expired: true, corrupt: true, next: {} },
@@ -75,7 +78,7 @@ interface RestartCase {
   label: string; signal?: NodeJS.Signals; next: object; expired?: boolean; fork?: boolean;
   rename?: boolean; move?: boolean; approvedLess?: boolean; resumes?: boolean; open?: boolean;
   unavailable?: "resume" | "discovery" | "policy" | "pins" | "exchange"; corrupt?: boolean; newRequest?: boolean; proofless?: boolean;
-  replace?: boolean; revoked?: boolean;
+  replace?: boolean; revoked?: boolean; staleExpiry?: boolean; lateSignIn?: boolean; approvedFirst?: boolean;
 }
 
 function bindFixtureSession(o: Observation, id: string): void {
@@ -266,12 +269,33 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
   for (const id of new Set([session, fork])) bindFixtureSession(o, id);
   const request = { name, space, ...permissions };
   const originalLogin = loadIdpSession(o.home, o.idpUrl)!;
-  if (test.proofless) saveIdpSession(o.home, o.idpUrl, { token: originalLogin.token, expiresAt: originalLogin.expiresAt });
+  if (test.proofless || test.lateSignIn) saveIdpSession(o.home, o.idpUrl, { token: originalLogin.token, expiresAt: originalLogin.expiresAt });
+  if (test.staleExpiry) saveIdpSession(o.home, o.idpUrl, { ...originalLogin, expiresAt: 1 });
   const sweep = release ? observeReleaseSweep(o.home, previousCli[0]!) : undefined;
   const first = await o.gateway([session], o.deviceHome, native, sweep?.argv ?? previousCli);
   const asked = await first.call("cotal_connect", request);
-  const pending = o.pendingOf(asked.text);
+  let pending = o.pendingOf(asked.text);
   assert(pending && !asked.error, asked.text);
+  if (test.lateSignIn && test.approvedFirst) {
+    // The person's decision stands: a request they already approved is never replaced.
+    saveIdpSession(o.home, o.idpUrl, originalLogin);
+    authority.decide(pending.requestId, { approve: authority.requests.get(pending.requestId)!.proposed! });
+    const kept = await first.call("cotal_connect", request);
+    const id = connectionId(kept), saved = o.record(session);
+    assert(id && saved?.requestId === pending.requestId && !saved.proof && !o.pendingOf(kept.text), kept.text);
+    assert(!(await first.call("cotal_disconnect", { connection_id: id })).error);
+    await o.stopped(first.child);
+    return;
+  }
+  if (test.lateSignIn) {
+    assert(asked.text.includes("will not survive a restart") && /Sign in .*on this computer again/.test(asked.text) && !o.record(session)?.proof, asked.text);
+    saveIdpSession(o.home, o.idpUrl, originalLogin);
+    const again = await first.call("cotal_connect", request);
+    const replaced = o.pendingOf(again.text);
+    assert(replaced && replaced.requestId !== pending.requestId && !again.error, again.text);
+    assert(again.text.includes("the pending request was replaced") && !again.text.includes("will not survive a restart") && !!o.record(session)?.proof, again.text);
+    pending = replaced;
+  } else if (!release && !test.proofless) assert(!asked.text.includes("will not survive a restart"), asked.text);
   const proposal = authority.requests.get(pending.requestId)?.proposed;
   assert(proposal);
   authority.decide(pending.requestId, { approve: test.approvedLess ? { ...proposal, channels: [], role: null, capabilities: ["run"] } : proposal });
@@ -288,7 +312,8 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
   const savedAfterExit = o.record(session)?.requestId === before.requestId;
   if (test.proofless) saveIdpSession(o.home, o.idpUrl, originalLogin);
   const login = loadIdpSession(o.home, o.idpUrl)!;
-  if (test.expired) saveIdpSession(o.home, o.idpUrl, { ...login, expiresAt: 1 });
+  // A passed cached expiry only makes the client ask. The provider's refusal is what ends a sign-in.
+  if (test.expired) { saveIdpSession(o.home, o.idpUrl, { ...login, expiresAt: 1 }); authority.availability.humanSession = false; }
   if (test.unavailable === "resume") authority.availability.resume = false;
   if (test.unavailable === "discovery") authority.availability.unavailableSpace = space;
   if (test.unavailable === "policy") authority.availability.withheldSpace = space;
@@ -345,7 +370,9 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     } else {
       const expectedChannels = test.approvedLess ? "none" : "#team.> (read-post)";
       const expectedCapabilities = test.approvedLess ? "run" : "run, spawn";
-      if (test.fork || test.expired || (test.unavailable && test.unavailable !== "exchange")) assert(!previous.text.includes("Saved approval:"), previous.text);
+      // A registration whose pins moved still describes its saved approval: that approval resumes
+      // at the registration it was approved under.
+      if (test.fork || test.expired || (test.unavailable && !["exchange", "pins"].includes(test.unavailable))) assert(!previous.text.includes("Saved approval:"), previous.text);
       else {
         for (const expected of [`name "${name}", space "${space}"`, `Channels: ${expectedChannels}.`,
           `Role: ${test.approvedLess ? "none" : "default"}.`, `Capabilities: ${expectedCapabilities}.`]) assert(previous.text.includes(expected), previous.text);
@@ -389,7 +416,8 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     if (test.rename) await checkChangeAccess(second, name, space, o);
     await o.stopped(second.child);
   } finally {
-    if (test.expired) saveIdpSession(o.home, o.idpUrl, login);
+    if (test.expired || test.staleExpiry) saveIdpSession(o.home, o.idpUrl, originalLogin);
+    if (test.expired) authority.availability.humanSession = true;
     authority.availability.resume = true;
     authority.availability.retirement = true;
     delete authority.availability.resumeReply;
@@ -426,6 +454,7 @@ export async function observeNativeRestarts(o: Observation, host?: string, group
     for (const [index, test] of cases.entries()) {
       if (process.argv.includes("--restart-policy") && test.label !== "changed request on the saved space after policy changed") continue;
       if (process.argv.includes("--restart-exchange") && !("unavailable" in test && test.unavailable === "exchange")) continue;
+      if (process.argv.includes("--restart-sign-in") && !("staleExpiry" in test || "lateSignIn" in test || "expired" in test)) continue;
       if ((group === "availability") !== ("unavailable" in test)) continue;
       await observe(o, host, test, index);
       passed++;

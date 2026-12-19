@@ -7,8 +7,9 @@ import { tracksServiceReplies, withServiceReplyTracking } from "./endpoint-servi
 import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
-import { epCall, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
-import { epRequestSubject, epCallerReplyFilter, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
+import type { RegistryForm } from "./registry-contract.js";
+import { epCall, isNoRespondersMsg, noRespondersReplyTo, replySubjectFor, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
+import { epRequestSubject, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
 export const dec = new TextDecoder(), enc = new TextEncoder();
 const nonce = (): string => base64url(globalThis.crypto.getRandomValues(new Uint8Array(24)));
@@ -50,6 +51,7 @@ export interface ResolvedCommand {
   capability: string;
   /** The action marker from the digest-verified cluster declaration, when present. */
   action?: true;
+  projectedForms?: readonly RegistryForm[];
 }
 
 /** An endpoint's resolved invocation surface: every command the caller may see, with recompiled
@@ -64,10 +66,27 @@ export interface ResolvedService {
   caller: EpCaller;
   responder: { instanceId: string; epoch: number };
   commands: Map<string, ResolvedCommand>;
+  /** The registry projected this invocation surface, which may be empty. */
+  projected?: true;
   /** Set when the service was resolved PINNED to one instance's `inst` route (`--on`):
    *  {@link invokeCommand} then routes commands to that exact instance, never the class `one` queue,
    *  so a multi-manager space can be addressed per-instance. Absent ⇒ class anycast (the default). */
   pinnedInstanceId?: string;
+}
+
+export class BrokerDescribeRefusal extends EpEnvelopeError {}
+export class DescribeNoResponders extends EpEnvelopeError {
+  constructor(readonly endpoint: string) {
+    super("unavailable", `no describe responder for ${endpoint}`, undefined, "not-executed");
+  }
+}
+
+export interface DescribeOptions {
+  deadlineMs?: number;
+  instanceId?: string;
+  classInstanceId?: string;
+  minEpoch?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -88,8 +107,8 @@ export async function describeEndpoint(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; minEpoch?: number; signal?: AbortSignal } = {},
-): Promise<{ answer: DescribeAnswer; responder: { instanceId: string; epoch: number } }> {
+  opts: DescribeOptions & { reportNoResponders?: boolean } = {},
+): Promise<AttributedDescribe> {
   opts.signal?.throwIfAborted();
   if (opts.classInstanceId !== undefined) {
     assertLifecycleToken(opts.classInstanceId, "classInstanceId");
@@ -98,6 +117,7 @@ export async function describeEndpoint(
   }
   const deadlineMs = opts.deadlineMs ?? 10_000;
   const n = nonce();
+  const sentinel = opts.reportNoResponders ? noRespondersReplyTo(space, caller, n) : undefined;
   const requestId = nonce();
   // `--on <instance>`: PIN the describe to one instance's `inst` route so a multi-manager
   // space resolves the exact instance addressed, not whichever wins the class `one` queue. Default =
@@ -130,17 +150,19 @@ export async function describeEndpoint(
     // REGISTER THE PERMISSION WATCH BEFORE THE PUBLISH IT IS WATCHING. See
     // {@link openPublishDenialWatch}: a refused publish is otherwise indistinguishable
     // from an unanswered describe.
-    denialWatch = openPublishDenialWatch(nc, subject, () => new EpEnvelopeError("permission-denied",
+    denialWatch = openPublishDenialWatch(nc, subject, () => new BrokerDescribeRefusal("permission-denied",
       `the describe for ${endpoint} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${subject}"${opts.instanceId !== undefined ? ` (the instance rail for ${opts.instanceId}: an instance-addressed call needs a credential minted with that instance, not a class-rail one)` : ""}. The responder may be perfectly healthy; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"), "describe");
     const got = new Promise<{ body: Record<string, unknown>; responder: { instanceId: string; epoch: number } }>((resolve, reject) => {
-      sub = nc.subscribe(epCallerReplyFilter(space, caller), {
+      // NATS delivers a no-responders frame to one matching subscription on this connection.
+      sub = nc.subscribe(replySubjectFor(space, caller, n), {
         callback: (err, msg) => {
           if (err) { reject(new EpEnvelopeError("unavailable", `describe reply subscription failed: ${err.message}`)); return; }
-          // REQUEST-BIND off the reply SUBJECT first (§13.2): the responder triple + nonce are
-          // broker-pinned by the serve publish grant. A reply for a DIFFERENT endpoint, or on a
-          // nonce that is not the one we published (the rail is shared across our concurrent
-          // requests, and a hostile responder can publish at any nonce), is NOT ours — ignore it
-          // and keep waiting, never fail the honest describe on an injected reply.
+          if (sentinel !== undefined && msg.subject === sentinel) {
+            if (isNoRespondersMsg(msg)) reject(new DescribeNoResponders(endpoint));
+            return;
+          }
+          // The serve grant pins the responder triple. Check the endpoint and request nonce
+          // on the reply subject before reading its body (§13.2).
           const parsed = parseEpSubject(msg.subject);
           if (!parsed || parsed.plane !== "reply" || parsed.endpoint !== endpoint || parsed.nonce !== n) return;
           // Then the body: it must parse as an EndpointReply and ECHO our request id on this
@@ -158,7 +180,8 @@ export async function describeEndpoint(
         },
       });
       const request = enc.encode(JSON.stringify(env));
-      nc.publish(subject, request);
+      const publish = () => sentinel === undefined ? nc.publish(subject, request) : nc.publish(subject, request, { reply: sentinel });
+      publish();
       // The first publish may precede the responder's subscription during startup. Re-publish the
       // SAME read-only describe under the SAME request binding until one answer wins or the original
       // deadline expires; this neither extends the budget nor retries the command being resolved.
@@ -166,7 +189,7 @@ export async function describeEndpoint(
       // and crashes the process, so make transport loss settle this describe instead.
       let gapMs = DESCRIBE_RETRY_MS;
       const republish = () => {
-        try { nc.publish(subject, request); }
+        try { publish(); }
         catch (e) {
           reject(new EpEnvelopeError("unavailable", `the describe retry for ${endpoint} could not publish: ${caughtText(e, "unknown publish failure")}`));
           return;
@@ -197,9 +220,14 @@ export async function describeEndpoint(
 }
 
 /** The describe answer shape a caller reads (a subset — the fields the resolver needs). */
+export interface AttributedDescribe {
+  answer: DescribeAnswer;
+  responder: ResolvedService["responder"];
+}
+
 interface DescribeAnswer {
   public: boolean;
-  descriptor: { endpoint: string; owner: string; clusters: { digest: string; commands: string[]; document?: Record<string, unknown> }[] };
+  descriptor: { endpoint: string; owner: string; protocol?: { v: number }; clusters: { digest: string; commands: string[]; document?: Record<string, unknown> }[] };
 }
 
 /** How many times a call is re-issued after a `not-executed` bind refusal. Every
@@ -319,6 +347,7 @@ export async function invokeCommand(
     signal: opts.signal,
     ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
+    ...(resolved.projectedForms ? { projectedForms: resolved.projectedForms } : {}),
     currentEpoch: opts.currentEpoch ?? describeBound,
     // What the currency hook returns decides how a stale-epoch refusal is worded and marked: the
     // describe-bound default is this handle's own bind (a responder ahead of it is a successor and

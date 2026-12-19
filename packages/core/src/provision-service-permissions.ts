@@ -396,13 +396,14 @@ export function sessionServingPermissions(space: string, pr: MintPrincipal, pin:
 }
 
 /** The manager's SESSION-LEDGER rows: the DEDICATED sessions-bucket rows and nothing
- *  else — no session rail of any shape. Needs no pin: the grant carries no endpoint, epoch, or
- *  session component, because §13.6's durable revocation authority is per-space, not per-session
- *  (it must still be able to resolve and revoke a row after the endpoint that served it is gone).
- *  {@link sessionLedgerGrants} carries the row rationale, the §13.9 subject-blindness confinement,
- *  and the named `session.*` breadth residual. */
-export function sessionLedgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
-  const g = sessionLedgerGrants(space, pr.connId);
+ *  else — no session rail of any shape. The pin is the SERVING INSTANCE, not a session: §13.6's
+ *  durable revocation authority outlives any one session (it must still resolve and revoke a row
+ *  after the endpoint that served it is gone), but it never writes another instance's row, and a
+ *  session row's key carries the instance that serves it. {@link sessionLedgerGrants} carries the
+ *  row rationale, the §13.9 subject-blindness confinement, and the bucket-wide READ residual. */
+export function sessionLedgerPermissions(space: string, pr: MintPrincipal, pin: { instanceId: string } | undefined): Record<string, unknown> {
+  if (!pin) throw new Error('permissionsFor: "session-ledger" requires opts.sessionLedger ({instanceId}) - the serving instance whose session rows this cred may write');
+  const g = sessionLedgerGrants(space, pr.connId, pin.instanceId);
   return { pub: { allow: g.publish }, sub: { allow: g.subscribe } };
 }
 

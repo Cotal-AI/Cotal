@@ -62,6 +62,8 @@ on:
       - 'bin/smoke/daemon-install-*.smoke.*'
       - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
       - 'bin/smoke/daemon-desktop-agent-apps.smoke.ts'
+      - 'bin/smoke/daemon-desktop-agent-app-setup.smoke.ts'
+      - 'bin/smoke/_user-service-fixture.ts'
       - 'bin/smoke/codex-windows-process-census.ts'
       - 'extensions/connector-codex/**'
       - 'implementations/manager/src/harness-resolution.ts'
@@ -104,13 +106,27 @@ concurrency:
   group: desktop-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # The release tag runs both browser suites. Skip them on the generated version PR,
+  # where each refresh cancels the previous head's screenshots and feedback checks.
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+            github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) &&
+          !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference &&
+          !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager &&
+          (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again) }}
     runs-on: ubuntu-24.04
     # The render suite grows with every case. At 1,018 cases it took 35 to 41 minutes on a hosted runner,
     # and the two steps after it take about 5 more. At 45 the job was cancelled in the Rule 0 step with
     # every case so far passing.
-    timeout-minutes: 75
+    #
+    # Measured on the last three tag runs, `pnpm --dir desktop test:render` alone took 59.5, 61.0 and
+    # 65.7 minutes (v0.211.3, v0.212.0, v0.213.0) and the whole job 64.5, 66.7 and 72.0. At 72 of 75 the
+    # next cut would have been cancelled with every case passing, which is the one failure mode this
+    # number exists to avoid, and a version-PR run skips render so nothing would have shown it first.
+    # 110 holds that trend for several more cuts. The growth itself is the thing to fix and is tracked
+    # separately; raising the ceiling is not a fix for it.
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
@@ -138,6 +154,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   control-feedback:
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+            github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -531,6 +550,8 @@ jobs:
         run: bash desktop/scripts/check-presence-macos.sh
       - name: Verify the cotal command from the macOS disk image
         if: runner.os == 'macOS'
+        env:
+          COTAL_CHECK_SERVICE_MACOS: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}
         run: |
           set -euo pipefail
           # The presence check above installed and opened the same app; this check starts from none.
@@ -982,6 +1003,56 @@ jobs:
             ${{ runner.temp }}/desktop-command-line/
           if-no-files-found: warn
           retention-days: 7
+  linux-deb-service:
+    needs: [linux-package]
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      - name: Prepare the disposable Linux user manager
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$USER" = "$(id -un)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Install the Linux deb
+        run: |
+          set -euo pipefail
+          deb=$(realpath "$(find desktop/src-tauri/target/release/bundle/deb -name '*.deb' -print -quit)")
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "$deb"
+      - name: Verify one Cotal and one background service from the Linux deb
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/desktop-service"
+          bash desktop/scripts/check-service-linux.sh | tee "$RUNNER_TEMP/desktop-service/deb.txt"
+      - name: Upload native service evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-service-${{ runner.os }}-${{ runner.arch }}-deb
+          path: ${{ runner.temp }}/desktop-service/
+          if-no-files-found: warn
+          retention-days: 7
   linux-rpm-command:
     needs: [linux-package]
     if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
@@ -1020,7 +1091,7 @@ jobs:
   # The release job attaches the Linux installers when this job has staged them. It runs only when the package job and
   # every proof above passed, so a failed proof leaves no installers to attach.
   linux-stage:
-    needs: [linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit, linux-rpm-files, linux-rpm-command, linux-deb]
+    needs: [linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit, linux-rpm-files, linux-rpm-command, linux-deb, linux-deb-service]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -1299,7 +1370,7 @@ jobs:
 
   promote-release:
     needs: [native-build, release, mac-proofs, mac-stage, linux-package, linux-daemon, linux-systemd-installed, linux-systemd-hosted, linux-desktop-unit,
-            linux-rpm-files, linux-rpm-command, linux-deb, linux-stage]
+            linux-rpm-files, linux-rpm-command, linux-deb, linux-deb-service, linux-stage]
     runs-on: ubuntu-24.04
     concurrency:
       group: desktop-release-latest

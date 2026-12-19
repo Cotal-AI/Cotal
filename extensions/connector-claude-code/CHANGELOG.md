@@ -1,5 +1,77 @@
 # @cotal-ai/connector-claude-code
 
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Minor Changes
+
+- f8873a2: A spawn now refuses a model its application's catalog does not list, before anything launches. Before, only a chosen variant or mode was checked, so a spawn that named a model the application could not run started a seat whose first turn failed. A catalog row may now list aliases: Claude lists the model each alias resolves to, so a spawn takes `claude-opus-5-5` as well as `opus`. A connector may also say which model its application runs for a value the list does not show: Claude asks `claude`, so a spawn takes `best`, `opusplan` and the `[1m]` forms as the listed model each runs. A catalog may also say it is incomplete: Claude does so unless it is signed in with a claude.ai subscription, since an API key or another endpoint can serve models its list does not show. The model is left to the application when it lists no catalog, its catalog is incomplete or reports none, or the catalog or that answer cannot be read.
+
+### Patch Changes
+
+- c4dd14c: A Claude agent woken for a relayed task is no longer told "0 Cotal messages waiting". The wake notice now counts waiting run turns as tasks, for example "1 Cotal task waiting", and a wake with no task and no message waiting sends no notice.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+### Patch Changes
+
+- 58dcf94: Recovery of several Claude Code seats no longer starts part of a batch. A seat whose conversation cannot be continued is now refused while the batch is validated, before any seat starts. A seat that continues a fork Cotal retained for it is again held to that retained copy: a missing or replaced copy refuses with "The retained Claude fork is missing or changed".
+- 9fce3e1: Claude Code now refuses to rewind a conversation that changed after you previewed a checkpoint. Refresh the list and preview the checkpoint again before restoring it.
+
+## 0.211.1
+
+### Patch Changes
+
+- 54de184: Connection status now explains when a Claude Code plugin version mismatch blocks native turns and commands. It tells you to run `/reload-plugins` in Claude Code and clears the notice when the versions match.
+- d68f0fb: Saved sessions are listed on Claude Code 2.1.333 as well as 2.1.332. On 2.1.333 the picker used to refuse with "This Claude Code version is not qualified for saved sessions". Any other version is still refused.
+
+## 0.211.0
+
+### Minor Changes
+
+- 7b751e3: A viewer can now see when an agent compacts its context inside a running turn. The Claude Code and OpenCode 2.x connectors publish a `cotal.context.compaction` event with an attempt id and a phase of `started`, `completed`, `failed` or `skipped`, and the reason `auto` or `manual` where the app says which. The value is closed: it never carries the summary, the instructions, error text or token counts, and a producer refuses anything else. Claude Code publishes from the plugin's `session.compact` hook for automatic compactions and from the structured seat's compaction status. A compaction between turns publishes nothing. `cotal console` and the dashboard's raw frame text print a plain line for each phase.
+
+### Patch Changes
+
+- 3761150: A command run on a Claude Code conversation now returns what it printed. The connector's hooks module took the text Claude Code gave it for a command such as `/context` and dropped it, so the command read `started` and its output stayed empty for the owner. The text is now the command's output, up to 65,536 characters. A command that starts a turn or opens a panel prints nothing and has no output, as before. Claude Code draws `/context` as a panel and hands the module no text for it, so an argument-free `/context` now answers with the session's context and cost totals, in the words a structured session already used.
+- 77b14b4: A `/compact` run on a Claude Code seat from its `agent` endpoint now says how the compaction ended. It read `started` with no output as soon as Claude Code took the command, so a caller could not tell a finished compaction from one that was skipped or failed. The command now reads `started` once Claude Code reported the result, with one line as its output: `Compacted the conversation.`, `Claude Code skipped the compaction. The conversation is unchanged.` or `The compaction failed in Claude Code.` The summary, the instructions, the skip reason, the error text and the token counts are not in it. When Claude Code reports no result in time, the command reads `started` with no output as before, and a `/compact` with no answer within 300 s reads `unknown`.
+- a2ad4f0: A Claude Code conversation that joined with `cotal_connect` now serves the model switch, the model choices and the native controls that a conversation the Manager launched serves. Both build their command set in one place, so the two cannot drift apart again. Before this, a linked conversation took turns and interrupts but refused `set-model` as unimplemented and showed no native controls.
+- dbe4a19: An owner can now send a turn with images to a Claude Code conversation that joined with `cotal_connect`, which used to refuse one because the image folder is named by a managed launch. The connection keeps the images in its own memory, submits the owner's words with a line saying how many came with them and which reference returns them, and the conversation reads them with the new `cotal_turn_images` tool. A reference works only on the connection that holds it and only for that one turn, so another connection's reference, an unknown one, and one whose turn has ended each return no image. The images are dropped when the turn ends, when the connection closes, and 15 minutes after they were taken; one connection holds at most 3 MiB of image text, and a turn over that is refused with nothing submitted. Nothing is written to a file, and no log, message or presence field carries the bytes. A conversation the Manager launched keeps its image folder and is not offered the tool.
+- 573ea32: A Claude Code conversation that joined with `cotal_connect` now offers its tool permissions and its `AskUserQuestion` prompts to its authorized owner, the way a conversation the Manager launched already does, while Claude's own dialog stays open at the keyboard and the first answer of the two wins. While such a conversation holds a connection whose agent endpoint serves a prompt desk, the plugin's server mints a control endpoint for that one session, writes its key in an owner-only file beside the session's lifecycle record, and accepts only a held `PermissionRequest` there; a new session gets a new key, and the file goes away when the connection closes and at `SessionEnd`. The permission goes on the same prompt desk through the same module, so the answer authorization, the content bounds, the retention, the evidence rule and the plan left to the terminal are unchanged. What crosses back is a closed decision shape and the hook builds Claude's hook output itself, so permission rules, settings changes and "always allow" cannot cross, and only an `AskUserQuestion` may change its input, with each answer limited to that question's offered options or a bounded answer of one's own. The connector also answers one read itself, with no prompt: its own `cotal_turn_images` on its own MCP server, for an input of nothing but a reference this connection is holding and that connection's own id, so an image the owner sends an unattended conversation is read with nobody at its keyboard. A connection that stopped, was retired or was re-bound between the prompt and its answer answers nothing, and Windows keeps answering nothing as before.
+- 60c6820: A Claude Code conversation that joined with `cotal_connect` now publishes a turn's final answer before the run finishes. Claude Code writes that answer to the transcript after its `Stop` hooks return, and the linked connection closed the run from inside the hook, so the owner's live view showed the prompt and no answer. The command hook now sends the host the prompt ID and a SHA-256 of the answer, never the text. The host answers the hook, waits up to 750 milliseconds for the matching transcript entry, and then closes the run. Later events of the conversation wait for that turn end, so the next prompt cannot be taken into the run before it.
+- 0ff4704: An owner's turn with images to a Claude Code conversation no longer publishes the text the connector wrote for the model. The prompt on the event plane was the owner's words followed by the connector's own lines: the held reference on a conversation that joined with `cotal_connect`, and a local file path per image on a seat the Manager launched. The plane now publishes the owner's words as they were sent, and the turn's `RUN_STARTED` carries `cotal.images`, the number of images that came with it (1 to 16). A turn of images alone publishes no text message and still carries the count. A prompt typed at the keyboard with images attached carries the count too. What Claude Code receives is unchanged.
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+### Patch Changes
+
+- db12cc3: Keep delayed Claude Code reply lines out of another conversation’s activity log when the same reader stays connected.
+- 0a9b5c7: Keep buffered Claude Code reply text from reaching a replacement reader after a reconnect. The saved reply still supplies those lines.
+- c2a65e1: Discard buffered Claude Code reply lines when a conversation ends, even if the next conversation uses the same reader.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- a9168b0: Desktop can set up chats for apps it finds outside the background service’s search path. The setup check and plugin commands use the same search path as Agent apps.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
 ## 0.207.0
 
 ### Minor Changes

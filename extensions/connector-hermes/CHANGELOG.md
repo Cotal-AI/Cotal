@@ -1,5 +1,62 @@
 # @cotal-ai/connector-hermes
 
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Patch Changes
+
+- ed353a7: Hermes: stop a reply streaming a second time after it was saved
+  
+  A draft holds no id until the stream consumer runs it, so the count of ids taken at the moment a
+  response was saved could not cover a draft still queued: it arrived above that count, the guard
+  passed it, and the text of record streamed a second time under a key the record does not name.
+  
+  The chat is now sealed when its record is written and unsealed when its next model request starts,
+  so the drop is a fact about the chat rather than about an id. Hermes calls that hook once per API
+  request, inside its retry loop, so a turn that breaks for a tool call starts each later stretch
+  through it and the next stretch still streams. Closing the stream and sealing the chat are one
+  critical section, so a draft cannot arrive between them.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Patch Changes
+
+- f5b4174: The six built-in agent connectors take less disk space. They keep their TypeScript declarations and omit maps to source files the packages do not ship.
+
+## 0.210.0
+
+No changes in this release.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+### Patch Changes
+
+- 7505c21: Hermes Gateway chats without a working directory can now request an approval link. Cotal uses the Hermes profile directory to look up the default space for those chats.
+- 9d53c6a: Install and refresh the Pi extension through Cotal setup. Enable personal OpenCode 2 chats without manual edits to OpenCode settings, keeping existing opt-ins and managed launches separate. Refresh installed Hermes plugins without changing which chats are enabled. Mark the status rows that report personal chat readiness. Clarify Claude Desktop setup and show a restart message that applies to the app using the plugin.
+
 ## 0.207.0
 
 ### Minor Changes

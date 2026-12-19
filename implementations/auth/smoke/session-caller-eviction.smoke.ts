@@ -19,7 +19,7 @@ async function main() {
   const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
   const { CotalEndpoint, mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, provisionAgentDurables } = core;
   const { connect } = await import("@nats-io/transport-node");
-  const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, closeSession, openSessionAuthStore, saveIdpSession } = auth;
+  const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, saveIdpSession } = auth;
   const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
   const { startDeliveryService } = await import("../../delivery/src/index.js");
   const { connectionEvictorCredsKey, deliveryCredsKey, homeCotalDir, membershipObserverCredsKey, membershipRwCredsKey, recordMesh, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
@@ -251,11 +251,16 @@ async function main() {
     try { check("E1 a fresh attach admits a replacement after the ended session is refused", await socketWorks(freshNc)); }
     finally { await freshNc.close(); }
     const detachEvents = ["closed", "retired", "expired", "superseded", "elapsed exp", "delete", "purge"] as const;
-    const ledgerWriter = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger"), tls: false }), reconnect: false });
+    const ledgerWriter = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger", { sessionLedger: { instanceId: participant.state.instanceId } }), tls: false }), reconnect: false });
     const sessionKv = await new Kvm(ledgerWriter).open(core.sessionsBucket(a.space));
     try {
-      const sessionAuth = await openSessionAuthStore(attackWriter.nc, a.space);
-      const ledger = kvManagerSessionLedger(sessionKv);
+      // The row is moved terminal by ITS OWN WRITER, the serving manager's ledger. What this suite
+      // measures is the EVICTION the auth service's session-connections pass performs once the row
+      // is terminal, which is why the close seam it used to call here injected a no-op revoker: the
+      // caller socket dies from the terminal row, not from a credential revoke. It cannot call auth's
+      // `closeSession` on this row at all — auth's reader derives credential ids the manager does not
+      // write, so the read refuses before any party check (AGTEC-9302, reproduced).
+      const managerLedger = (instanceId: string) => kvManagerSessionLedger(sessionKv, instanceId);
       const observerKv = await new Kvm(attackWriter.nc).open(core.sessionsBucket(a.space));
       const cliState = userAuthStateDir(root, a.space);
       mkdirSync(cliState, { recursive: true });
@@ -280,17 +285,16 @@ async function main() {
         } finally { await killAndAwaitExit(cli, "SIGKILL"); }
       };
       const beforeCliKeys = new Set<string>();
-      for await (const key of await observerKv.keys("session.*")) beforeCliKeys.add(key);
+      for await (const key of await observerKv.keys("session.>")) beforeCliKeys.add(key);
       const oneShot = await cliAttach("one-shot-terminal-fixture", async () => {
         const active: string[] = [];
-        for await (const key of await observerKv.keys("session.*")) {
+        for await (const key of await observerKv.keys("session.>")) {
           if (beforeCliKeys.has(key)) continue;
           const entry = await sessionKv.get(key);
           if (entry?.operation === "PUT" && entry.json<core.SessionLedgerRow>().state === "active") active.push(entry.json<core.SessionLedgerRow>().sessionId);
         }
         assert.equal(active.length, 1);
-        const end = await closeSession(sessionAuth, { ledger, revokeCredential: async () => {} }, { sessionId: active[0]!, closer: { kind: "operator" } });
-        assert.equal(end.transitioned, true);
+        assert.equal(await managerLedger(participant!.state.instanceId).transitionTerminal(active[0]!, "closed"), true);
       });
       console.log(`OBSERVED CLI one-shot eviction exit ${oneShot.code}: ${JSON.stringify(oneShot.output)}`);
       measurement("one-shot attach reports the terminal connection ended without swallowing the broker failure",
@@ -307,15 +311,14 @@ async function main() {
         const eventNc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ bearer: eventExchange.body.token, sentinelCreds: a.sentinelCreds, tls: false }), reconnect: false });
         try {
           await eventNc.flush(); check(`E1 ${event} control socket works`, !eventNc.isClosed());
-          const key = core.sessionLedgerKey(eventGrant.sessionId);
+          const key = core.sessionLedgerKeyAt(eventGrant.serving.instanceId, eventGrant.sessionId);
           if (event === "delete") await sessionKv.delete(key);
           else if (event === "purge") await sessionKv.purge(key);
           else if (event === "elapsed exp") {
             const entry = (await sessionKv.get(key))!;
             await sessionKv.update(key, JSON.stringify({ ...entry.json(), exp: Date.now() - 1 }), entry.revision);
           } else {
-            const result = await closeSession(sessionAuth, { ledger, revokeCredential: async () => {} }, { sessionId: eventGrant.sessionId, closer: { kind: "operator" }, to: event });
-            assert.equal(result.transitioned, true);
+            assert.equal(await managerLedger(eventGrant.serving.instanceId).transitionTerminal(eventGrant.sessionId, event), true);
           }
           check(`E1 ${event} evicts only the ended session`, await closedWithin(eventNc));
           await caller.flush(); check(`E1 ${event} leaves actor control connected`, !caller.isClosed());

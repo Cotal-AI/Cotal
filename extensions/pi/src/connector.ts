@@ -129,6 +129,7 @@ export const piConnector: Connector = {
   kind: "connector",
   name: "pi",
   requires: ["pi"],
+  setup: { kind: "connector-setup", name: "pi" },
   // pi runs on Node; its installer installs Node itself only after asking in a terminal.
   install: {
     title: "pi",

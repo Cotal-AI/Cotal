@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ApplicationPathRead } from "./connector-inventory.js";
-import { drainAndClose } from "@cotal-ai/core";
+import { SERVICE_SESSION_ANCHORS_FIELD, drainAndClose } from "@cotal-ai/core";
 import { existsSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { Kvm } from "@nats-io/kv";
@@ -60,6 +60,7 @@ import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/wo
 import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
 import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
+import { ManagerSessionSigner } from "./session-signer.js";
 
 type Values = Record<string, string | undefined>;
 
@@ -382,6 +383,7 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl): vo
 }
 
 export interface MachineManagerControl {
+  readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
   readonly localWithdrawal?: () => boolean;
@@ -485,12 +487,17 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         const response = await provider.maintainRemoteManager!({ ...providerCall, request: maintenanceRequest });
         return remoteManagerMaintenanceResult(response, maintenanceRequest, material.owner);
       };
+      // The session signing key exists before registration, so the first status a verifier can
+      // read at this epoch already names its anchor.
+      const sessionSigner = new ManagerSessionSigner(state.identities.sessionLedger.id);
+      const firstAnchors = sessionSigner.anchors();
       const registered = await registerRemoteManagerAuthority({
         space,
         server,
         owner: material.owner,
         instanceId: state.instanceId,
         serveActor: actors.serve,
+        status: { [SERVICE_SESSION_ANCHORS_FIELD]: firstAnchors },
         prepareCreds: materialCredential(material, "executor", state.identities.executor),
         refreshPrepareCreds: async () => {
           const refreshed = await provider.managerServiceAuthority!({
@@ -507,6 +514,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         evict: async (principals) => (await maintain("evict-family-principal", state.instanceId, [...principals])).evictions!.map((e) => e.verifiedGone),
         reconcileForeignRegistration: async (instanceId) => { await maintain("reconcile-registration", instanceId); },
       });
+      sessionSigner.notePublished(firstAnchors);
       const artifacts = managerClusterArtifacts();
       // Registration already published every command-schema artifact through the scoped executor.
       // Activation carries only the canonical cluster document and its closure manifest: these are
@@ -553,6 +561,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         serveCreds: materialCredential(activate, "serve", state.identities.serve),
         goalWriterCreds: materialCredential(activate, "goalWriter", state.identities.goalWriter),
         sessionLedgerCreds: materialCredential(activate, "sessionLedger", state.identities.sessionLedger),
+        sessionSigner,
         runHosting: remoteRunHosting({
           state, owner: material.owner, registrationProof: retainedRegistrationProof,
           accountPublicKey: standing.accountPublicKey, processEpoch: registered.processEpoch,
@@ -815,6 +824,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
       ...(readApplicationPath ? { readApplicationPath } : {}),
+      ...(control?.readAgentApps ? { readAgentApps: control.readAgentApps } : {}),
       ...(control ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],

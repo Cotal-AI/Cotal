@@ -83,8 +83,8 @@ export const appIdentityFlags = [
  *  so the two never run as a mismatched pair. */
 export function pluginSkew(pluginRelease: string | undefined, cli: string): string | undefined {
   if (pluginRelease === undefined || pluginRelease === cli) return undefined;
-  return `This chat's Cotal plugin is ${pluginRelease} and the Cotal CLI is now ${cli}. Restart OpenCode to finish the Cotal update. ` +
-    "Restarting OpenCode restarts every OpenCode chat you have open, so finish or pause them first. Nothing was changed.";
+  return `This chat's Cotal plugin is ${pluginRelease} and the Cotal CLI is now ${cli}. ` +
+    "Finish or pause your chats before restarting the app or gateway to load the updated plugin. If the versions still differ, run Cotal setup again. Nothing was changed.";
 }
 
 /** What the record in a credential directory says. `owner` is the process that ran provision and

@@ -39,6 +39,7 @@ import type { IssuedCaller } from "./endpoint-subjects.js";
 import { readStream } from "./stream-read.js";
 import { subjectMatches, token } from "./subjects.js";
 import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
+import type { SeeActivation } from "./provision-permissions.js";
 export { acceptedBucket, acceptedKey, assertIssuedSpace, issuedCallerOfToken, readAcceptedRow } from "./issued-accepted.js";
 export type { IssuedAuthorityRef } from "./issued-accepted.js";
 
@@ -753,18 +754,24 @@ export interface PreparedListing {
  * Decide one credential's listing generation (SPEC 13.15, "Listing issuance"). With no accepted row
  * under the token, a fresh generation binds and `commit` persists it. A row naming this space and
  * triple is reused only when its generation is still live and the recorded ceiling equals the
- * complete permission set being minted; any other row leaves the credential without the listing
- * rows. That is the one refusal a listing issuance absorbs: no row is ever replaced, and the
- * connection is not refused for it. A failed read still throws.
+ * complete permission set being minted. An activated agent requires the binding. Other callers
+ * can mint without listing rows if the binding cannot be reused. No accepted row is replaced.
  */
 export async function prepareListing(
   seam: ListingSeam,
-  args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number; beforeRelease?: () => Promise<void> },
+  args: { space: string; owner: string; actor: string; uid: string; connId: string; horizon: number; sources: readonly IssuedSourceRef[]; expiresAt?: number; beforeRelease?: () => Promise<void>; seeActivation: SeeActivation },
   mint: (listing?: ListingBinding) => Record<string, unknown>,
 ): Promise<PreparedListing> {
-  const { space, owner, actor, uid, horizon } = args;
+  const { space, owner, actor, uid, horizon, seeActivation } = args;
+  if (seeActivation !== "activated" && seeActivation !== "not-activated")
+    throw new Error("listing issuance: explicit seeActivation is required");
+  const bindingRequired = seeActivation === "activated";
   const acceptedToken = listingAcceptedToken(args.connId, horizon);
-  const unbound = (): PreparedListing => ({ permissions: mint(), commit: async () => {} });
+  const unbound = (cause?: EpEnvelopeError): PreparedListing => {
+    if (bindingRequired)
+      throw new EpEnvelopeError("permission-denied", `listing issuance: cannot reuse a live listing generation; reconnect under a fresh connection name${cause ? ` (${cause.message})` : ""}`);
+    return { permissions: mint(), commit: async () => {} };
+  };
   const existing = await seam.nc.request(acceptedReadGrant(space, acceptedToken), new Uint8Array(0), { timeout: 3000 });
   const code = existing.headers?.code ?? 0;
   const status = existing.headers?.get("Status") ?? "";
@@ -772,6 +779,7 @@ export async function prepareListing(
   if (!missing && (code >= 400 || status !== "")) throw new Error(`listing issuance: the accepted-row read failed (${code || status})`);
   if (missing) {
     const binding = { generation: mintGeneration(horizon), acceptedToken };
+    if (bindingRequired) liveHorizon(binding.generation, nowSec());
     const permissions = mint(binding);
     const ref: IssuedAuthorityRef = { space, owner, actor, uid, generation: binding.generation };
     return {
@@ -790,15 +798,22 @@ export async function prepareListing(
   if (row.version !== 1) throw new Error("listing issuance: unsupported accepted-row version");
   const ref = refSnapshot(row.ref as IssuedAuthorityRef);
   if (ref.space !== space || ref.owner !== owner || ref.actor !== actor || ref.uid !== uid) return unbound();
+  if (bindingRequired && issuedHorizon(ref.generation) <= nowSec()) return unbound();
   const permissions = mint({ generation: ref.generation, acceptedToken });
   try {
     await seam.store.confirm(ref, importNativeSubjectPermissions(permissions), args.sources);
   } catch (e) {
     // A different ceiling, or a generation that no longer authorizes: retired, past its horizon, or its rows gone.
-    if (e instanceof EpEnvelopeError && (e.code === "failed-precondition" || e.code === "permission-denied")) return unbound();
+    if (e instanceof EpEnvelopeError && (e.code === "failed-precondition" || e.code === "permission-denied")) return unbound(e);
     throw e;
   }
-  return { permissions, commit: args.beforeRelease ?? (async () => {}) };
+  return {
+    permissions,
+    commit: bindingRequired ? async () => {
+      await args.beforeRelease?.();
+      await seam.store.confirm(ref, importNativeSubjectPermissions(permissions), args.sources);
+    } : args.beforeRelease ?? (async () => {}),
+  };
 }
 
 /** Written by the issuer at release, create-only: a token is redeemed once. The row lives as long

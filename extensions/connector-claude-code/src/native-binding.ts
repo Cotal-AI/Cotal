@@ -1,20 +1,33 @@
 /** Personal lifecycle capture uses ordinary command hooks. The native security guard intentionally
  * keeps classic.* out of user modules; it still permits these unchanged command-hook events. */
-import { lstatSync, readFileSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { CONTROL_PROTOCOL_VERSION } from "@cotal-ai/core/control-exchange";
+import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { nativeSocketPath, WAKE_ID, wakeSockets } from "./wake-feed.js";
 
-function stateFile(session: string): string {
+/** The file this session's prompt control material is named by, beside its lifecycle record. */
+const PROMPT_MATERIAL = "prompts.json";
+/** A control key as the exchange spells one: 32 random bytes, base64url without padding. */
+const CONTROL_KEY = /^[A-Za-z0-9_-]{43}$/;
+
+/** This user's folder of personal session state. Naming a path in it makes nothing. */
+function statePath(session: string, kind: string): string {
   if (!WAKE_ID.test(session)) throw new Error("invalid native session identity");
-  const root = join(tmpdir(), `cotal-claude-native-${process.getuid?.() ?? "local"}`);
+  return join(tmpdir(), `cotal-claude-native-${process.getuid?.() ?? "local"}`, `${session}.${kind}`);
+}
+
+function stateFile(session: string, kind = "json"): string {
+  const path = statePath(session, kind);
+  const root = dirname(path);
   const st = lstatSync(root, { throwIfNoEntry: false });
   if (st && (!st.isDirectory() || (process.getuid && st.uid !== process.getuid())))
     throw new Error("native session state is not this user's private directory");
   mkSecretDir(root);
-  return join(root, `${session}.json`);
+  return path;
 }
 
 function readRecord(file: string): Record<string, unknown> | undefined {
@@ -36,6 +49,50 @@ export function readPersonalBinding(session: string): Record<string, unknown> {
   if (!event || event.session_id !== session || !transcriptMatches(session, event.transcript_path))
     throw new Error("no native command-hook transcript binding for this session");
   return event;
+}
+
+/**
+ * Where one linked conversation's hook holds a tool permission, and the key both ends of that
+ * exchange prove they hold. The host writes it while the session's connection serves a prompt desk,
+ * and drops it when the connection closes or the session ends. A record is bound to the exact
+ * session and transcript it was written for, so a file an earlier session left matches nothing.
+ */
+export interface PromptMaterial {
+  session: string;
+  transcript: string;
+  socket: string;
+  key: string;
+  version: number;
+}
+
+/** Write `material` for its session, replacing whatever a host that did not close left behind. The
+ *  key file is created exclusively at mode 0600 inside the folder above, which only this user may
+ *  enter, and a name that is a symlink or another user's file is refused rather than written through. */
+export function writePromptMaterial(material: PromptMaterial): void {
+  const file = stateFile(material.session, PROMPT_MATERIAL);
+  rmSync(file, { force: true });
+  writeSecretFileCreateOnly(file, JSON.stringify(material));
+}
+
+/** Drop a session's prompt control material. A key no file carries matches nothing. It names the
+ *  path without making the folder, so a close never has to create what it is clearing. */
+export function removePromptMaterial(session: string): void {
+  rmSync(statePath(session, PROMPT_MATERIAL), { force: true });
+}
+
+/** This session's prompt control material, checked against the event about to be relayed on it.
+ *  Throws when the session has no command-hook binding, when it has no material, and when either
+ *  names another session or another transcript. */
+export function readPromptMaterial(session: string, transcript: string): PromptMaterial {
+  const binding = readPersonalBinding(session);
+  if (binding.transcript_path !== transcript) throw new Error("the native binding names another transcript");
+  const record = readRecord(stateFile(session, PROMPT_MATERIAL));
+  if (!record) throw new Error("no prompt control material for this session");
+  const { socket, key, version } = record as Partial<PromptMaterial>;
+  if (record.session !== session || record.transcript !== transcript || typeof socket !== "string" || !isAbsolute(socket) ||
+      typeof key !== "string" || !CONTROL_KEY.test(key) || typeof version !== "number" || version !== CONTROL_PROTOCOL_VERSION)
+    throw new Error("the prompt control material does not name this session");
+  return { session, transcript, socket, key, version };
 }
 
 async function forward(event: Record<string, unknown>, hostPid: number): Promise<void> {
@@ -69,6 +126,16 @@ export async function bindPersonalSession(event: Record<string, unknown>, hostPi
   await forward(event, hostPid);
 }
 
+/** What a turn's end tells the host about its final answer: the prompt's id and a SHA-256 of the
+ *  trimmed answer. The host reads the transcript and uses them to tell when that answer is in it.
+ *  The answer does not cross, and neither value is kept in the state file. */
+function turnEnd(event: Record<string, unknown>): Record<string, string> {
+  if (event.hook_event_name !== "Stop" || typeof event.prompt_id !== "string" || !WAKE_ID.test(event.prompt_id)) return {};
+  const said = typeof event.last_assistant_message === "string" ? event.last_assistant_message.trim() : "";
+  if (!said) return {};
+  return { prompt_id: event.prompt_id, last_assistant_sha256: createHash("sha256").update(said).digest("hex") };
+}
+
 /** Only bounded metadata crosses this pipe. Prompts, arguments, results and error details do not. */
 export async function observePersonalHook(value: unknown): Promise<void> {
   if (!value || typeof value !== "object") return;
@@ -88,10 +155,11 @@ export async function observePersonalHook(value: unknown): Promise<void> {
   const target = readRecord(`${file}.host`);
   if (target) {
     if (!Number.isInteger(target.hostPid) || (target.hostPid as number) <= 0) throw new Error("invalid native lifecycle host");
-    await forward(safe, target.hostPid as number);
+    await forward({ ...safe, ...turnEnd(event) }, target.hostPid as number);
   }
   if (event.hook_event_name === "SessionEnd") {
     unlinkSync(file);
     if (target) unlinkSync(`${file}.host`);
+    removePromptMaterial(event.session_id);
   }
 }

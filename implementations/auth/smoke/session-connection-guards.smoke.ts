@@ -288,16 +288,23 @@ try {
   delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
   await sweep(); await wait(100);
   check("G14 supported delivery retry evicts the ended legacy-held connection", legacy.nc.isClosed());
-  const mismatch = await session();
+  const mismatch = await session(), bystander = await session();
   await recordSessionConnection(kv, mismatch.issuance, authority);
-  await sessions.put(sessionLedgerKey(mismatch.row.sessionId), JSON.stringify({ ...mismatch.row, holder: victim.row.holder }));
+  await sessions.put(sessionLedgerKey(mismatch.row.sessionId), JSON.stringify({ ...mismatch.row, holder: bystander.row.holder }));
   const following = await session();
   await recordSessionConnection(kv, following.issuance, authority); await following.end();
   let mismatchThrew = false;
+  // An eviction that has not verified the socket gone keeps the receipt.
+  try {
+    await sweep({ evict: async (principal, connections) => principal === mismatch.row.holder.principal
+      ? { principal, connections, kicked: 0, remaining: 1, verifiedGone: false, scanComplete: false } : evict(principal, connections) });
+  } catch { mismatchThrew = true; }
+  const keptWhileLive = (await kv.get(mismatch.key))?.operation === "PUT" && !mismatch.nc.isClosed();
   try { await sweep(); } catch { mismatchThrew = true; }
   await wait(100);
-  check("G17 holder mismatch is quarantined and the following honest session still evicts", !mismatchThrew && following.nc.isClosed() && !mismatch.nc.isClosed());
-  await kv.purge(mismatch.key);
+  check("G17 a holder mismatch evicts the recorded connection and keeps its receipt until the eviction is verified",
+    !mismatchThrew && keptWhileLive && mismatch.nc.isClosed() && (await kv.get(mismatch.key))?.operation === "PURGE");
+  check("G17 the holder the rewritten row names keeps its connection and the following honest session still evicts", !bystander.nc.isClosed() && following.nc.isClosed());
   const invalidKey = `sessionconn.${newIdentity().id}`;
   const invalidRow = { ...signed.row, sessionId: "invalid.id" };
   const invalidMac = createHmac("sha256", authority.secret).update(JSON.stringify(["cotal-session-connection-v1", a.space, invalidKey, invalidRow])).digest("base64url");

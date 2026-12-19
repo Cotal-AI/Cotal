@@ -424,8 +424,8 @@
     {
       "name": "SB48 the boot counts every message the bootstrap read as an arrival, so each reconnect reports a burst that never happened",
       "file": "implementations/web/client/src/state/boot.ts",
-      "find": "    void controller.refresh().catch(",
-      "replace": "    void controller.refresh().then(() => store.get().activity.forEach(() => deps.onArrival?.())).catch(",
+      "find": "    void controller.refresh(reason).catch(",
+      "replace": "    void controller.refresh(reason).then(() => store.get().activity.forEach(() => deps.onArrival?.())).catch(",
       "expectRed": "8.4 the bootstrap's activity page, the DM read and a channel's history are not arrivals: the rate counts only live messages",
       "cell": "8.4 the bootstrap's activity page, the DM read and a channel's history are not arrivals: the rate counts only live messages"
     },

@@ -199,7 +199,11 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           );
           const credentials: import("@cotal-ai/core").RemoteManagerAuthorityMaterial["credentials"] = {};
           const siblingOn = (gate: ReturnType<typeof serveIssuanceGateKv>, observed: EpGateState) => async (key: "goalWriter" | "sessionLedger", profile: "goal-writer" | "session-ledger", actor: string) => {
-            const issued = await credential(key, profile, actor, profile === "goal-writer" ? { goalWriter: { endpoint: "manager" }, expiresInSeconds: standingTtl } : { expiresInSeconds: standingTtl });
+            const issued = await credential(key, profile, actor, profile === "goal-writer"
+              ? { goalWriter: { endpoint: "manager" }, expiresInSeconds: standingTtl }
+              // The ledger credential writes this instance's own session rows and no other's; the
+              // instance is the registration's, never anything the requester chose for itself.
+              : { sessionLedger: { instanceId: r.instanceId }, expiresInSeconds: standingTtl });
             return ledgerManagerSibling(gate, observed, r.instanceId, issued, r.identities[key].id, owner, actor);
           };
           if (r.operation === "keepPresence") {

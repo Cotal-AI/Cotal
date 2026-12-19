@@ -1,5 +1,51 @@
 # @cotal-ai/web
 
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+No changes in this release.
+
+## 0.212.0
+
+No changes in this release.
+
+## 0.211.3
+
+No changes in this release.
+
+## 0.211.2
+
+No changes in this release.
+
+## 0.211.1
+
+No changes in this release.
+
+## 0.211.0
+
+### Minor Changes
+
+- 7b751e3: A viewer can now see when an agent compacts its context inside a running turn. The Claude Code and OpenCode 2.x connectors publish a `cotal.context.compaction` event with an attempt id and a phase of `started`, `completed`, `failed` or `skipped`, and the reason `auto` or `manual` where the app says which. The value is closed: it never carries the summary, the instructions, error text or token counts, and a producer refuses anything else. Claude Code publishes from the plugin's `session.compact` hook for automatic compactions and from the structured seat's compaction status. A compaction between turns publishes nothing. `cotal console` and the dashboard's raw frame text print a plain line for each phase.
+
+## 0.210.0
+
+### Patch Changes
+
+- 0c1eb12: Show a reconnecting dashboard when its observer loses the broker connection. Read recent activity and the open channel again when live updates resume.
+- 8e051fb: Refresh recent messages after a dashboard reconnect even if a history request from before the interruption is still in flight.
+- 4e4e361: Keep isolated plugin channels out of shared dashboard history, channel lists, roster preferences, membership and live feeds. Preserve ordinary chat under the same names in legacy spaces.
+
+## 0.209.0
+
+No changes in this release.
+
+## 0.208.0
+
+No changes in this release.
+
 ## 0.207.0
 
 ### Minor Changes

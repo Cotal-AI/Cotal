@@ -1,5 +1,56 @@
 # Upgrading a running deployment
 
+## Registry discovery credentials
+
+This update prepares the credential mint for a future `see` cutover. Upgrades and renewals keep
+the existing permission rows and require no credential reissue.
+
+## Registry discovery decision readers
+
+Upgrade the auth and registry hosts before enabling any owner control that records discovery
+decisions. This release adds read-side support; it does not add an owner control or turn on
+`see`. The shipped deployment has no receipt source wired in this release. Upgrading does not
+record an On or a Stop.
+
+## Endpoint presence checks
+
+This update adds the authority's read-only endpoint presence check. Updating a space does not
+activate `see`, alter credentials, or change which endpoints are listed.
+
+## Registry client compatibility
+
+Core clients can list endpoints from either registry revision 1 or revision 2. Hosts continue
+to serve revision 1, so existing clients still work and credentials need no reissue. The internal
+`resolve` engine now checks instance status, reserved-name coverage and reply size. It does not open
+a new registry subscription. Update callers before any future cutover to revision 2. Earlier
+clients refuse its listing contract with `contract-mismatch`.
+
+Agent clients can use registry `resolve` when the broker refuses a class `describe` and the
+client can verify the listing generation's resolve permission from its own credential.
+`cotal_describe` can display the registry's command contracts without a pinned describe.
+`cotal_invoke` still requires a supported instance that answers a pinned `describe`.
+Explicit instance routes and reserved endpoints keep their direct discovery paths.
+
+## Terminal sessions verified against the manager's signing key
+
+On a user-auth space, `cotal attach` opens a session by presenting a grant the serving manager
+signed. The auth service now verifies that grant against the signing anchors the manager publishes
+in its service status, and takes the session's holder from the signed grant.
+
+Update the auth service and the managers together. One machine with `cotal up` moves both. A manager
+publishes its anchors when it starts, so restart each manager after updating it. Until a manager has
+restarted on 0.211.2 or later, the auth service decides its sessions on the stored session row
+alone, as earlier releases did. A later minor release removes the row-only path. Until then a
+manager that has not restarted since updating is decided on the row alone.
+
+An auth service older than 0.211.2 ignores the published anchors and keeps deciding on the row.
+
+## Spawns from an agent whose parent link is broken
+
+An agent whose recorded parent link no longer verifies is issued its scope without `tags`. It can no
+longer hand `tags` to a new child either: a spawn that asks for `tags` from it is refused and writes no row.
+A spawn without `tags` still enrolls as before. Children enrolled earlier keep their rows.
+
 ## Display labels for channels
 
 Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.
@@ -889,6 +940,19 @@ refusal also covers a persona's endpoint commands ([above](#personas-read-endpoi
   door now gets `parent` in the answer, and the door refuses a helper wider than that parent. Record
   `parent` on the grant you write, and fill a list the request leaves out from the parent's grant at
   most, never from the owner's wider row.
+- Agents that were enrolled before this release with a recorded parent link lose the rights that depend
+  on that link as soon as the parent's grant is replaced. Today that is agent label writes: the exchange
+  no longer issues the `tags` capability to such an agent, and a later grant to the same parent does not
+  restore it. The agent keeps its read and post access and its role. A conversation resume check, the
+  connect gate and the credential mint follow the same rule as the exchange, so a bearer minted before
+  the break no longer carries `tags` either. This applies on stock and on Cloud. An agent with no
+  recorded link keeps its rights.
+- An agent whose recorded link is broken can still spawn. Its child is enrolled as an unattested row with
+  no recorded link, as the child of a name-only parent is, instead of being refused. A spawn that asks for
+  `tags` from such an agent is refused, because the agent is no longer issued `tags` itself.
+- The `verify-enrollment` door answers `attested` and takes an optional `commit`. See
+  [embedding-manager](embedding-manager.mdx) for the shapes. An older auth host answers `commit` with a
+  400 for an unknown field; upgrade the host before switching a caller to `commit`.
 
 ## Channel posts keep no age limit after 0.134.0
 

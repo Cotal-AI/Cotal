@@ -117,6 +117,14 @@ def draft(chat, draft_id, content):
 
 
 @guarded
+def request(chat, platform="cotal"):
+    """``pre_api_request`` for a model request in ``chat``: Hermes calls it once per request, inside
+    its retry loop, so each stretch of a turn that breaks for a tool call starts with one."""
+    CHAT["id"] = chat
+    hooks.pre_api_request(platform=platform)
+
+
+@guarded
 def respond(chat, content, platform="cotal"):
     """``post_api_request`` for a response in ``chat``, with the stub context naming the chat."""
     CHAT["id"] = chat
@@ -136,43 +144,67 @@ out["first"] = respond("operator", "before any stream")
 out["buttons"] = guarded(lambda: adapter.supports_draft_streaming(chat_id="operator", chat_type="dm", metadata=None))()
 out["limit"] = guarded(lambda: adapter.streaming_overflow_limit())()
 
+request("operator")
 out["d1"] = draft("operator", 7, "Hel")
 out["d2"] = draft("operator", 7, "Hello wor")
 out["same"] = draft("operator", 7, "Hello wor")
+request("dm:peer", platform="telegram")
 out["other_chat"] = draft("dm:peer", 7, "Elsewhere")
 respond("dm:peer", "Elsewhere, saved.", platform="telegram")
 respond("operator", "Hello world.")
 out["late"] = draft("operator", 7, "Hello world")
 
+request("operator")
 out["n1"] = draft("operator", 9, "First stretch")
 out["n2"] = draft("operator", 10, "Second")
 out["broken1"] = draft("operator", 10, "Sec")
 out["broken2"] = draft("operator", 10, "Second, longer")
 respond("operator", "Second, longer and saved.")
 
+request("operator")
 out["ws1"] = draft("operator", 13, "\n\nOutput:")
 out["ws2"] = draft("operator", 13, "\n\nOutput: ok \n")
 out["ws3"] = draft("operator", 13, "\n\nOutput: ok \nDone")
 respond("operator", "Output: ok \nDone.")
 
+request("operator")
 out["cut"] = draft("operator", 14, "Interrupted rep")
 out["done"] = done("operator")
 out["after_done"] = draft("operator", 14, "Interrupted reply")
 
 # A short reply saved before Hermes sent a draft of it, with draft ids taken up to 20.
 _consumer.GatewayStreamConsumer._draft_id_counter = 20
+request("operator")
 respond("operator", "Quick reply.")
 out["early_late"] = draft("operator", 20, "Quick reply.")
+request("operator")
 out["early_next"] = draft("operator", 21, "Next stretch")
 respond("operator", "Next stretch, saved.")
+# AGTEC-9321. The draft id is assigned when the stream consumer RUNS, not when the draft is
+# queued, so a draft queued before the consumer started has no id while the response is being
+# saved: the counter still stands at the last id Hermes took, and the draft then arrives with a
+# HIGHER id than the save recorded. `early_late` above models an id already allocated at save
+# time, which the count already covered; this is the one it cannot, and the seal is what drops it.
+_consumer.GatewayStreamConsumer._draft_id_counter = 25
+request("operator")
+respond("operator", "Unallocated reply.")
+out["unallocated_late"] = draft("operator", 26, "Unallocated reply.")
+# The next stretch of the same turn starts with its own request, so it streams: the seal is per
+# request and not per turn, which a seal cleared at the turn's one `pre_llm_call` would not be.
+request("operator")
+out["unallocated_next"] = draft("operator", 27, "Stretch after the seal")
+respond("operator", "Stretch after the seal, saved.")
+
 out["peer_done"] = done("dm:peer")
 
 before = len(client.frames)
 asyncio.run(adapter.send("dm:peer", "\n\nOutput: ok\n\n"))
 out["reply"] = client.frames[before:]
 
+# Unsealed, and above every id taken, so the only reason this streams nothing is the unarmed seat.
+request("operator")
 del os.environ["COTAL_HERMES_EVENTS"]
-out["unarmed"] = draft("operator", 15, "Not streamed")
+out["unarmed"] = draft("operator", 30, "Not streamed")
 
 print("RESULT " + json.dumps(out))
 os.remove(_material)

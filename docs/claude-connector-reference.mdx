@@ -283,7 +283,9 @@ the person decides. Native activity sharing includes the messages the person typ
 replies, and each tool call's name with its start and end, after activation. It is not only presence
 or status. Tool arguments and tool results are withheld from the event channel, as on every connector
 ([Event plane](#event-plane)). While a tool waits for permission, presence shares only its tool name,
-never its command or arguments, with every roster reader. Reasoning is not shared by default,
+never its command or arguments, with every roster reader. The tool's input does reach the
+conversation's own prompt desk, which only its authorized owner reads, so that owner can answer the
+permission ([a linked conversation's permissions](#linked-permissions)). Reasoning is not shared by default,
 and earlier or pre-approval history is not shared. The space's activity read permissions determine
 who can read the event channel. Decline the connection if you do not want this sharing.
 A request without a selection proposes nothing beyond these rights: no role,
@@ -312,7 +314,8 @@ or `cotal_invoke`.
 
 A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_persona`,
 `cotal_personas` and `cotal_despawn` with `spawn`, and `cotal_run`,
-`cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect`.
+`cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect` and
+`cotal_turn_images`, which returns the images of a turn its owner sent this conversation.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
 managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
@@ -333,6 +336,10 @@ uses that binding without intercepting `classic.*` events, which Claude's built-
 withholds from user plugins. The guard stays enabled. If an organization disables command hooks or
 native modules, its administrator must permit them before this connection path can work. Command
 hooks still report lifecycle status and activity; the native module owns incoming message delivery.
+That lifecycle pipe carries bounded metadata and nothing else. One command hook carries more: a
+tool permission sends that one tool name and its input to the conversation's prompt desk, where the
+same person who already answers a launched seat's permissions reads it
+([a linked conversation's permissions](#linked-permissions)).
 
 A signed-in identity keeps its request and secret in private local recovery state. A lost create
 response retries the same request without rotating its secret or allocating another identity.
@@ -368,13 +375,25 @@ original proposal and an exact restatement of the approved selection also work. 
 empty selection is refused. A different name, selection or signed-in space needs its own approval.
 The saved grant stays in force while the person decides. A name that is still in use is refused.
 If the resume exchange is temporarily unavailable, retry the same request when it returns.
+If this computer's registration for the space changes address, the conversation keeps resuming at
+the address it was approved under, with a sign-in the provider accepts there. It stops when that
+address stops serving, and a new conversation then asks for its own approval at the new address.
+While the registration differs, a changed name or selection, and an approval made without a resume
+proof, also need a new conversation.
 A saved approval does not block a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
 the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
-The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in
-for the account that requested the approval. The authority checks that the approval is still valid
-each time the conversation resumes. An approval made before 0.183.0, or when the space did not
-offer resume, has no resume proof. A restarted conversation cannot take it back without approval.
+The connector keeps an owner-private proof on this computer and requires a sign-in on this computer
+for the account that requested the approval. The saved expiry time of a sign-in is advisory. Once it
+has passed, the connector asks the provider, and the provider's answer decides. If the provider
+cannot be reached, the connection waits and the saved identity is kept. The authority checks that
+the approval is still valid each time the conversation resumes. An approval made before 0.183.0,
+when the space did not offer resume, or when this computer had no sign-in the provider accepted,
+has no resume proof. A restarted conversation cannot take it back without approval.
+A pending request says so before the person decides, and names the sign-in command. If the sign-in
+arrives while the request is pending, the next `cotal_connect` replaces the request with one that
+carries a proof, and the earlier approval link stops working. A request the person has already
+approved is kept as it is.
 If the earlier conversation is gone for good, revoke its identity at the space to free its name.
 The connector does not carry approval to a fork with a new native session ID or use a copied proof
 on another computer. With the default layout, a copy of the Cotal home
@@ -750,7 +769,9 @@ A seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
 them from another session. No Manager has to run, and nothing is stored on the broker. A managed seat
 launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
-`--opt permission-mode=default` or another mode that asks.
+`--opt permission-mode=default` or another mode that asks. A conversation that joined with
+`cotal_connect` serves them the same way while its connection runs; see
+[a linked conversation's permissions](#linked-permissions).
 
 The plugin registers `PermissionRequest` with a timeout of 2147483 seconds, the longest Claude
 accepts. The hook relay keeps its 2-second deadline for the dial and the connector's proof, and then
@@ -802,6 +823,46 @@ it reads the control endpoint, the connector warns once at start, and the connec
 `prompts` to the Manager. The agent endpoint itself is still served for the agent's commands, so the
 seat's presence still carries `prompts`, with `open` at 0.
 
+### A linked conversation's permissions [#linked-permissions]
+
+A conversation you started yourself and joined with `cotal_connect` offers its tool permissions and
+its `AskUserQuestion` prompts the same way, on the `agent` endpoint of the identity that
+conversation holds. Its own dialog stays open at the keyboard, so whoever is there still answers
+first; the first answer of the two wins.
+
+Its hook carries no launch material, so while the connection runs and its agent endpoint serves a
+prompt desk, the plugin's server mints a control endpoint for that one session and writes the key in
+a file only you can read, inside the folder that already holds the session's lifecycle record. A new
+session gets a new key, and the file is removed when the connection closes and at `SessionEnd`. The
+hook reads it for its own session and transcript only. Missing, unreadable or mismatched material
+means the hook answers nothing and Claude's dialog decides.
+
+A permission sends that one tool name and its input to the prompt desk. The person who may answer it
+already sees both on a seat Cotal launched, so this adds no reader: the same owner, the same desk,
+the same seven-day offer. The input reaches the desk and nothing else. It is not logged, and it goes
+on no event channel and no chat channel.
+
+The endpoint carries back a decision in a closed shape: the hold's id, the digest of the tool name
+and input the hook sent, `allow` or `deny` with the deny's message, and for an `AskUserQuestion` the
+answer values. The hook checks all of it and builds Claude's hook output itself.
+A field it does not know, an id or digest that is not the one it sent, or a reply it already used
+answers nothing. Permission rules, settings changes and "always allow" have no spelling at all here,
+and only an `AskUserQuestion` may change its input: each answer must be one of that question's
+offered options, free text only where the question offers an answer of your own and at most 2000
+characters of it, one answer per question, and a multiple choice answered as a list. Anything else
+answers nothing.
+
+One tool is answered by the connector itself, with no prompt: this plugin's own `cotal_turn_images`,
+on this plugin's own MCP server, whose whole input is the reference of a turn this connection is
+holding for you and that connection's own id. The same short name on another MCP server, any other
+key in the input, a missing one, another connection's id, and a reference from another turn or
+another connection all go to the desk instead. So an image you send an unattended conversation is
+read without anyone at its keyboard.
+
+The host reads the connection when the prompt opens and again when its answer arrives. A connection
+that stopped, was retired, or was re-bound in between answers nothing. Windows serves none of this,
+as above.
+
 ## Agent commands [#agent-commands]
 
 A seat and a plain Claude Code session run
@@ -832,9 +893,28 @@ panel or a settings write: `/context`, `/compact`, `/init`, `/security-review`, 
 
 The connector starts a queued command only while the seat runs no turn and waits on no dialog, as its
 presence shows. A command reads `started` once Claude started it: a prompt command or a skill once
-its turn started, and a command that prints text once it printed. One that Claude has not started
+its turn started, and a command that prints text once it printed. What it printed is the command's
+output, up to 65,536 characters; a command that starts a turn or opens a panel has none.
+Claude Code draws `/context` as a panel, so with no arguments its output is the session's context and
+cost totals, such as `Context: 24000 of 200000 tokens`. One that Claude has not started
 within 30 s, such as one a panel or dialog at the seat holds, reads `unknown`, and it may still run
-once the panel closes. After the person at the seat stops a turn with Escape or Stop, Claude refuses
+once the panel closes.
+
+`/compact` reads `started` once Claude Code said how its compaction ended, and its output is one
+line the connector writes:
+
+- `Compacted the conversation.`
+- `Claude Code skipped the compaction. The conversation is unchanged.`
+- `The compaction failed in Claude Code.`
+
+The summary, the instructions, the skip reason, the error text, the token counts and anything
+`/compact` itself printed are not in it. The plugin's `session.compact` hook reports the compaction
+the command started in the main conversation. When Claude Code begins none within 10 s of the
+command's return, or the one it began has not ended 240 s after that return, the command reads
+`started` with no output, as a command whose result is not known. A `/compact` with no answer within
+300 s reads `unknown`. While one `/compact` waits, a second one runs and reads `started` with no
+output. A `/compact` typed at the seat in the moment a remote one starts reads the same to the
+plugin, so the line then describes whichever compaction Claude Code ran first. After the person at the seat stops a turn with Escape or Stop, Claude refuses
 commands from a mod until that person sends input, so a command then ends `refused` with
 `failed-precondition` and `waiting for local input`. A command Claude dropped from its queue at such a
 stop ends the same way with `dropped by a local Stop`. An organization's mod cannot run a command a
@@ -859,8 +939,29 @@ A plugin's prompt carries text only, and Claude expands no `@file` mention in it
 turn is written to its own owner-only file in a folder the launch made for the seat, and the prompt
 names it on a line of its own, `[Image 1: <path>]`. The model reads the file with its Read tool. The
 launch lets it read that folder without a permission prompt, and removes the folder once the seat
-ends. A plain Claude Code session that Cotal did not launch has no such folder, so it
-takes no images.
+ends.
+
+A conversation that joined with `cotal_connect` has no such folder, and the process serving it can
+write no file that conversation would be allowed to read. Its images stay in that connection's own
+memory. The prompt carries the owner's words and then one line saying how many images came with
+them and which reference returns them, and the conversation reads them with `cotal_turn_images` on
+its own connection. The connector answers that read's permission itself for a reference it is
+holding, so the images reach the model with nobody at the conversation's keyboard
+([a linked conversation's permissions](#linked-permissions)).
+A reference works on the connection that holds it and for that one turn.
+Another connection's reference, one no connection ever held, and one whose turn has ended each
+return no image and say so. The images are dropped when the turn ends, when the conversation
+disconnects, and 15 minutes after they were taken whatever else happened. One connection holds at
+most 3 MiB of image text at a time, and a turn that would take it past that is refused with nothing
+submitted. Nothing is written to a file, and no log, message, note or presence field carries the
+bytes.
+
+The lines the connector writes under the owner's words are for the model. The event plane publishes
+the owner's words as they were sent, with no path and no reference, and the turn's `RUN_STARTED`
+carries `cotal.images`, the number of images that came with it, from 1 to 16. A turn of images alone
+publishes no text message, so that count is what a viewer has to show for it. A prompt typed at the
+keyboard with images attached carries the same count, and reports 16 for more than that. The same
+lines typed at the keyboard are the person's own text and are published as typed.
 
 `steer` hands the owner's words to the turn Claude Code is running, on a seat that publishes its
 activity. The run a steer names is the one the event plane shows open, and the connector resolves it
@@ -935,8 +1036,10 @@ While no mod serves the session, `commands` and `usage` answer `supported: false
   there yet.
 - Mods are off: `--bare`, `--safe-mode`, `disableAllHooks`, or an organization's
   `allowManagedModsOnly` or `allowManagedHooksOnly`.
-- The plugin's mod comes from another connector version than its MCP server. Reload the plugin or
-  restart the session.
+- The plugin's mod and its MCP server run different connector versions. When the server refuses
+  the mod for this reason, `cotal_connection_status` reports `commandIssue` with the code
+  `claude-mod-version-mismatch`. The mesh can still be `ready`. Run `/reload-plugins` in Claude
+  Code. The notice clears when a matching mod connects.
 - A host serving several sessions in one process ([below](#host-sessions-in-one-process)) names no
   Claude Code process for a session.
 
@@ -974,7 +1077,8 @@ A personal connection makes manager calls only with its own selected grant.
 
 A seat Cotal launched streams its reply text while its command mod runs. The mod reads the lines
 Claude Code shows as a reply streams, its `MessageDisplay` event, and relays them to the seat at
-most once every 250 ms. The seat writes them to the thread's delta journal, and a client sees the
+most once every 250 ms. The seat writes a line to the thread's delta journal only when its native
+session ID and transcript path match the conversation the seat is recording. A client sees the
 reply grow in whole lines. Claude Code's transcript records neither the id a streamed message
 carries nor its turn, only the prompt it belongs to. So the tie is order: the mod numbers a prompt's
 messages in the order they stream, and the connector numbers that prompt's saved text blocks the
@@ -982,7 +1086,9 @@ same way. The saved text is always the text of record. Lines that arrive after t
 saved publish nothing. A saved text that does not begin with what streamed under its number ends
 the streamed message, and the saved text is then published as a message of its own. A turn's end
 also ends a stream no saved text closed. A subagent's reply does not stream, and neither does a
-reply while no mod serves the session.
+reply while no mod serves the session. The mod discards unsent lines when the command reader
+reconnects or the conversation ends. This also applies when `/clear` or `/resume` keeps the same
+reader. The saved reply supplies that text in the original conversation.
 
 An assistant text that Claude Code's terminal shows nothing for publishes nothing. These are
 "No response requested.", which Claude Code writes when it closes a turn itself, as on a resume
@@ -1051,6 +1157,15 @@ transcript entry before reporting `RUN_FINISHED`. If the entry does not arrive i
 closes with the records already available. `StopFailure` and stops without assistant text do not
 wait.
 
+A conversation that joined with `cotal_connect` cannot hold its hook for that entry, because Claude
+Code writes the last assistant message after its `Stop` hooks return. The command hook sends the
+host the prompt ID and a SHA-256 of the trimmed text, and the host answers the hook at once. The
+host then waits up to 750 milliseconds for the entry whose text has that digest, publishes it and
+reports `RUN_FINISHED`. Each later event of that conversation, the next prompt included, waits for
+that turn end. If the next prompt's record is already behind the answer, that prompt closes the run.
+If no entry matches in time, the run closes with the records already available. The text does not
+leave the hook process, and the digest is not kept in the session's state file, logged or published.
+
 A transcript line that is not a record does not stop the plane. Claude writes the transcript, and a
 write cut short by a full disk leaves part of one record glued to the next on a single line, which
 never becomes readable. The connector steps over that line, keeps the records after it, and writes
@@ -1091,6 +1206,24 @@ still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTO
 A connector whose harness record does not say whether a call failed leaves `isError` out. A
 `cotal_run` call that started a run also gets `cotal.runStarted` with `{ toolCallId, runId }`, and
 nothing else of its result ([SPEC 13.19](../SPEC.md#1319-private-tool-results)).
+
+A compaction that Claude Code starts by itself inside a turn is published as `cotal.context.compaction`
+markers in that turn: `started`, then `completed`, `failed` or `skipped` with the same attempt id.
+`skipped` means the compaction ended and the conversation is unchanged, as when a hook vetoes it or
+the turn ends before Claude Code reports a result. Two paths see a compaction: the plugin's
+`session.compact` hook, which publishes only the `auto` trigger because the other triggers cannot
+happen inside a turn and carries the reason `auto`, and the structured seat's `compacting` status
+with its `compact_result`, which names no trigger and so carries no reason. Neither publishes the
+summary, the instructions, the error text or the token counts. A compaction between turns publishes
+nothing. When the command mod's reader reconnects while a compaction is open, when the mod's helper cannot
+deliver an edge, or when the connector cannot record how a compaction ended, the connector does not make up an
+end for that compaction, because `skipped` would claim the conversation is unchanged, and it logs the loss
+once. An end that Claude Code does report for it afterwards is published as reported. Sessions need the
+updated plugin for the hook path.
+
+A connected conversation with event recording asks the command mod to relay compaction markers
+for that conversation only. The subscription ends when the connection closes or another binding
+takes its place. Reply text in connected conversations still comes from the transcript.
 
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
@@ -1291,7 +1424,7 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 (`--resume <id> --fork-session`), so the meshed agent gets its own session and the
 original is untouched.
 
-The local saved-session picker on Linux with Claude Code 2.1.332 lists sessions with transcripts
+The local saved-session picker on Linux with Claude Code 2.1.332 or 2.1.333 lists sessions with transcripts
 up to 4 MiB from a project store writable only by the host user. The connector checks the
 approved directory, store and revision, then creates the
 new native fork before any model turn. If the source changed before copying, list it again.

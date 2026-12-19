@@ -100,6 +100,10 @@ export interface UserTokenSession {
   sessionId: string;
   epoch: number;
   exp: number;
+  /** The serving instance the session's row is stored under (`session.<instanceId>.<sessionId>`,
+   *  §13.6). Optional: a bearer minted before the exchange stamped it carries none, and such a
+   *  bearer's row is read under the bare key alone. */
+  instanceId?: string;
 }
 
 /** Exact service registration carried by a serve-only access bearer. */
@@ -173,12 +177,15 @@ export function assertCredentialIdClaim(v: unknown): asserts v is string {
     throw new Error(`user token: act.credentialId ${JSON.stringify(v)} is not a bounded dotted KV-safe credential id`);
 }
 
-/** Assert a `session` claim is the closed `{endpoint, sessionId, epoch, exp}` shape. Shared by the
- *  issuer (mint side) and the validator so the inverse holds. THROWS. */
+/** Assert a `session` claim is the closed `{endpoint, sessionId, epoch, exp}` shape, with the
+ *  serving `instanceId` optional. Shared by the issuer (mint side) and the validator so the inverse
+ *  holds. THROWS. */
 export function assertSessionClaim(v: unknown): asserts v is UserTokenSession {
   const o = v as Record<string, unknown>;
   if (!o || typeof o !== "object" || Array.isArray(o)) throw new Error("user token: act.session must be an object");
-  for (const k of Object.keys(o)) if (!["endpoint", "sessionId", "epoch", "exp"].includes(k)) throw new Error(`user token: act.session carries the unknown field "${k}"`);
+  for (const k of Object.keys(o)) if (!["endpoint", "sessionId", "epoch", "exp", "instanceId"].includes(k)) throw new Error(`user token: act.session carries the unknown field "${k}"`);
+  if (o.instanceId !== undefined && (typeof o.instanceId !== "string" || !/^[a-z0-9]{26,32}$/.test(o.instanceId)))
+    throw new Error("user token: act.session.instanceId is not the serving instance's lifecycle token");
   if (typeof o.endpoint !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(o.endpoint)) throw new Error("user token: act.session.endpoint is not an endpoint token");
   if (typeof o.sessionId !== "string" || !/^[A-Za-z0-9_-]{22,128}$/.test(o.sessionId)) throw new Error("user token: act.session.sessionId is not a session id");
   for (const k of ["epoch", "exp"] as const)

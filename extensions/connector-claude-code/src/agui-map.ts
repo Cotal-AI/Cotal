@@ -99,12 +99,16 @@ import {
   toolCallEnd,
   toolCallResult,
   toolResultMarker,
+  CompactionAttempts,
   reasoningMessageStart,
   reasoningMessageContent,
   reasoningMessageEnd,
+  splitTurnImagesPrompt,
 } from "@cotal-ai/connector-core";
+import { AGENT_TURN_IMAGES_MAX } from "@cotal-ai/core";
 import { hiddenText, mapStreamLine, savedText, type ClaudeStreamState } from "./claude-stream.js";
 import { claudeToolView } from "./tool-views.js";
+import { splitPromptWithImages } from "./turn-images.js";
 
 /** `cotal` carrying a tool call's view, or nothing when it has none. */
 const viewMeta = (view: ReturnType<typeof claudeToolView>) => (view ? { cotal: { view } } : {});
@@ -380,6 +384,8 @@ interface ClaudeMapperOptions {
   /** Streamed reply text: the numbering that ties a saved text block to what streamed under it, and
    *  the parts open on the wire. Without it, every text block maps whole from its saved entry. */
   stream?: ClaudeStreamState;
+  /** Whether the connector lost this compaction attempt's end, so how it ended is not known. */
+  lostCompactionEnd?: (attemptId: string) => boolean;
   /**
    * Told each time a prompt carries a provenance neither table lists, with the value and the table
    * it belongs in. The run still opens, as `turnSource: "unknown"` with its text withheld, so the
@@ -410,6 +416,9 @@ export interface ClaudeMapper {
    * send. A run that is not the one named is left exactly as it is.
    */
   forgetOpenRun: (runId: string) => void;
+  /** The `skipped` markers for the compactions still open in the run the holder is about to close out of
+   *  band. Leaves the state as it is; {@link forgetOpenRun} lets go once the close went through. */
+  pendingEnds: (runId: string, timestamp: number) => AguiEvent[];
   /**
    * The run open now with the id of the prompt whose record opened it: what `steer` checks a named
    * run against, and the guard it hands the command mod (`steer.ts`). Undefined with no run open,
@@ -463,6 +472,65 @@ function mapWork(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[]
 export const steerMessageId = (uuid: string): string => `${uuid}#0`;
 
 /**
+ * A user interrupt ends the open run as an interrupt, and ends a compaction still open in it as
+ * `skipped` first. No hook reports an interrupt, so no later terminal closes this run, and a record
+ * with no run open begins nothing.
+ */
+function interruptedRun(
+  state: RunState, attempts: CompactionAttempts, interrupt: string,
+  at: { uuid: string; ts: number; arrivalMeta: { tsSource: "arrival" } | undefined; threadId: string },
+): { runId: string; events: AguiEvent[] } | null {
+  if (state.open === null) return null;
+  const runId = state.open;
+  state.open = null;
+  return {
+    runId,
+    events: [
+      ...attempts.skipOpen(at.ts),
+      runFinished({
+        threadId: at.threadId,
+        runId,
+        timestamp: at.ts,
+        outcome: { type: "interrupt", interrupts: [{ id: at.uuid || runId, reason: interrupt.slice(1, -1) }] },
+        ...(at.arrivalMeta ? { cotal: at.arrivalMeta } : {}),
+      }),
+    ],
+  };
+}
+
+/**
+ * The discriminator is the presence of a `tool_result` block, not the array-ness: each one maps to
+ * a `TOOL_CALL_RESULT` carrying the call's full content, followed by a `cotal.toolResult` marker for
+ * the same call at the same timestamp (see the call site for why an array may hold other blocks).
+ */
+function toolResultEvents(content: ClaudeBlock[], uuid: string, ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): AguiEvent[] {
+  const events: AguiEvent[] = [];
+  content.forEach((b, i) => {
+    if (b.type !== "tool_result" || !b.tool_use_id) return;
+    events.push(
+      toolCallResult({
+        messageId: `${uuid}#${i}`,
+        toolCallId: b.tool_use_id,
+        content: resultContent(b.content),
+        timestamp: ts,
+        ...(b.is_error || arrivalMeta
+          ? { cotal: { ...(b.is_error ? { isError: true } : {}), ...arrivalMeta } }
+          : {}),
+      }),
+    );
+    events.push(
+      toolResultMarker({
+        toolCallId: b.tool_use_id,
+        isError: b.is_error === true,
+        timestamp: ts,
+        ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
+      }),
+    );
+  });
+  return events;
+}
+
+/**
  * The owner's words for the running turn (`steer`, SPEC 13.22), which the command mod appends as
  * this plugin's row `cotal.steer` (hooks/commands.js), as a user message; no event for any other
  * entry. MEASURED on 2.1.333: the row is saved as an `attachment` entry of type `plugin_note` with
@@ -487,6 +555,7 @@ function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: {
 export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const now = opts.now ?? (() => Date.now());
   const state: RunState = { open: opts.resumeRunId ?? null, notified: false };
+  const attempts = new CompactionAttempts(opts.lostCompactionEnd);
   let opener: { runId: string; promptId: string } | undefined; // the prompt whose record opened `state.open`
   const unmeasured = opts.onUnmeasured ?? (() => undefined);
 
@@ -503,23 +572,8 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       // closes this run, and a record with no run open begins nothing.
       const interrupt = userInterrupt(entry);
       if (interrupt !== undefined) {
-        if (state.open === null) return null;
-        const runId = state.open;
-        state.open = null;
         opener = undefined;
-        const reason = interrupt.slice(1, -1);
-        return {
-          runId,
-          events: [
-            runFinished({
-              threadId: opts.threadId,
-              runId,
-              timestamp: ts,
-              outcome: { type: "interrupt", interrupts: [{ id: uuid || runId, reason }] },
-              ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
-            }),
-          ],
-        };
+        return interruptedRun(state, attempts, interrupt, { uuid, ts, arrivalMeta, threadId: opts.threadId });
       }
 
       const content = entry.message?.content;
@@ -536,31 +590,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       //
       // The discriminator is the presence of a `tool_result` block, not the array-ness.
       const toolResults = Array.isArray(content) ? content.filter((b) => b.type === "tool_result" && b.tool_use_id) : [];
-      if (toolResults.length > 0) {
-        (content as ClaudeBlock[]).forEach((b, i) => {
-          if (b.type !== "tool_result" || !b.tool_use_id) return;
-          events.push(
-            toolCallResult({
-              messageId: `${uuid}#${i}`,
-              toolCallId: b.tool_use_id,
-              content: resultContent(b.content),
-              timestamp: ts,
-              ...(b.is_error || arrivalMeta
-                ? { cotal: { ...(b.is_error ? { isError: true } : {}), ...arrivalMeta } }
-                : {}),
-            }),
-          );
-          events.push(
-            toolResultMarker({
-              toolCallId: b.tool_use_id,
-              isError: b.is_error === true,
-              timestamp: ts,
-              ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
-            }),
-          );
-        });
-        return mapWork(opts, state, events, ts, arrivalMeta);
-      }
+      if (toolResults.length > 0) return mapWork(opts, state, toolResultEvents(content as ClaudeBlock[], uuid, ts, arrivalMeta), ts, arrivalMeta);
 
       // The prompt body. A string entry is its own body; an array entry with no tool results is a
       // prompt with attachments, whose body is the text a person actually typed. Non-text blocks
@@ -636,10 +666,23 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
        * not define, and a placeholder string is one edit away from being a real delta again.
        */
       const selfAuthored = opening.body;
+      // An owner's turn with images reaches Claude Code as the owner's words followed by text this
+      // connector wrote: a line naming a held reference, or a line per image file. That text is
+      // the connector's and names a reference or a local path, so the plane carries the words
+      // alone. Only the plugin's own submission as the user is read this way: the same text typed
+      // at the keyboard is the person's.
+      const handed = selfAuthored && entry.origin?.kind === "plugin" && entry.origin.name === "cotal" && entry.origin.asUser === true
+        ? splitTurnImagesPrompt(promptText) ?? splitPromptWithImages(promptText)
+        : undefined;
+      const words = handed ? handed.text : promptText;
+      // How many images came with the prompt: the connector's own count, or the image blocks of a
+      // prompt typed with images attached. A count and nothing else, bounded as a turn's is.
+      const attached = Array.isArray(content) ? content.filter((b) => b.type === "image").length : 0;
+      const images = selfAuthored ? Math.min(handed ? handed.count : attached, AGENT_TURN_IMAGES_MAX) : 0;
       // An attachment-only prompt has no text to carry. The run still opens, because a turn still
       // began, but an empty `TEXT_MESSAGE_CONTENT` would assert the person said nothing rather than
       // that they sent something this plane does not carry.
-      const carriesBody = selfAuthored && promptText.length > 0;
+      const carriesBody = selfAuthored && words.length > 0;
       // The previous run's close rides the SAME unit as this run's open. They are one observation
       // of the source and must not be split across frames: a frame names ONE run (`packUnits`), so
       // returning them together lets the packer flush at the boundary, while returning them
@@ -649,17 +692,17 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       return {
         runId,
         events: [
-          ...(prior === null ? [] : [runFinished({ threadId: opts.threadId, runId: prior, timestamp: ts })]),
+          ...(prior === null ? [] : [...attempts.skipOpen(ts), runFinished({ threadId: opts.threadId, runId: prior, timestamp: ts })]),
           runStarted({
             threadId: opts.threadId,
             runId,
             timestamp: ts,
-            cotal: { runIdSource: "connector", turnSource, ...arrivalMeta },
+            cotal: { runIdSource: "connector", turnSource, ...(images > 0 ? { images } : {}), ...arrivalMeta },
           }),
           ...(carriesBody
             ? [
                 textMessageStart({ messageId, timestamp: ts, role: "user", ...(arrivalMeta ? { cotal: arrivalMeta } : {}) }),
-                textMessageContent({ messageId, delta: promptText, timestamp: ts }),
+                textMessageContent({ messageId, delta: words, timestamp: ts }),
                 textMessageEnd({ messageId, timestamp: ts }),
               ]
             : []),
@@ -716,15 +759,19 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   };
 
   const forgetOpenRun = (runId: string): void => {
-    if (state.open === runId) state.open = null;
+    if (state.open !== runId) return;
+    state.open = null;
+    attempts.reset();
   };
   const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
   const mapMerged: RecordMapper<Merged<ClaudeEntry>> = (record) => {
-    if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record) : null;
+    if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record, attempts) : null;
     opts.stream?.order.observe(record.harness);
     return map(record.harness);
   };
 
-  return { map, mapMerged, forgetOpenRun, openTurn };
+  const pendingEnds = (runId: string, timestamp: number): AguiEvent[] => (state.open === runId ? attempts.pendingEnds(timestamp) : []);
+
+  return { map, mapMerged, forgetOpenRun, openTurn, pendingEnds };
 }

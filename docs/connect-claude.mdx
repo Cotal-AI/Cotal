@@ -248,7 +248,7 @@ Retained-history clearing remains an [operator action](cli-startup.mdx#cotal-res
 
 ### Choose a model
 
-Pass a Claude alias or full model ID that your Claude installation can serve:
+Pass a Claude alias or full model ID that your Claude login lists:
 
 ```bash
 cotal spawn --harness claude --model sonnet
@@ -260,6 +260,12 @@ The connector asks your own `claude` without sending a prompt.
 The list marks the model Claude runs when a launch names none.
 With a logged-out `claude`, the read fails with `claude is not logged in; run claude to log in`.
 An alias such as `opus` is listed with the model it currently resolves to, for example `Opus 5.5 (claude-opus-5-5)`.
+A spawn takes the alias or that model ID.
+For a value the list does not show, the connector asks `claude` which model it runs, again without a prompt.
+A spawn takes a value Claude runs as a listed model, such as `best`, `opusplan` or `opus[1m]`, and a listed model with `[1m]`, such as `claude-opus-4-6[1m]`.
+It refuses any other value before anything launches, including another context tag such as `[5m]`.
+Whether your login can use a model's 1M context window shows only at its first turn.
+That check applies to a claude.ai subscription login. With an API key, a token from the environment or another provider, Claude can reach models the list does not show, so a spawn leaves the model to Claude.
 The Claude connector rejects `provider/model` names used by other connectors, except Bedrock inference-profile ARNs.
 This applies to both `--model` and `--opt model=<id>`.
 Choose the corresponding connector for another provider's model.
@@ -359,10 +365,10 @@ install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the
 does not offer those changes to a plugin.
 
 On Claude Code 2.1.333 or later the interactive seat also lists conversation points: each prompt after
-the first that the conversation can return to. The owner can preview a point to check it still holds
-the same prompt, then restore it. Restore rewinds the conversation to just before that prompt, the way
-Claude Code's own rewind does, and keeps the permission mode. It runs only between turns and does not
-restore files. The catalog is empty while the command mod is not running, for example under `--bare` or
+the first that the conversation can return to. The owner can preview a point, then restore it.
+If the conversation changes, refresh the list and preview the point again. Restore rewinds the
+conversation to just before that prompt and keeps the permission mode. It runs only between turns
+and does not restore files. The catalog is empty while the command mod is not running, for example under `--bare` or
 `disableAllHooks`.
 
 Use **Refresh** in **MCP servers** after a native registration change. Claude Code 2.1.332 can return
