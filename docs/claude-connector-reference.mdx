@@ -1414,7 +1414,7 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 (`--resume <id> --fork-session`), so the meshed agent gets its own session and the
 original is untouched.
 
-The local saved-session picker on Linux with Claude Code 2.1.332 lists sessions with transcripts
+The local saved-session picker on Linux with Claude Code 2.1.332 or 2.1.333 lists sessions with transcripts
 up to 4 MiB from a project store writable only by the host user. The connector checks the
 approved directory, store and revision, then creates the
 new native fork before any model turn. If the source changed before copying, list it again.
