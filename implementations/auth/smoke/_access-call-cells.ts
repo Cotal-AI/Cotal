@@ -242,14 +242,30 @@ function forbidOver(rows: readonly string[]): NonNullable<MintOpts["callForbids"
 
 type Lowered = { readonly carried: boolean; readonly problems: readonly string[] };
 
+type PubRows = { readonly allow: readonly string[]; readonly deny: readonly string[] };
+
+function strings(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((item): item is string => typeof item === "string")) throw new Error("expected a list of strings");
+  return value;
+}
+
+/** The publish side of a mint. A profile with no publish object holds no request row, so it reads as empty. */
+function pubOf(permissions: Record<string, unknown>): PubRows {
+  const pub = permissions.pub;
+  if (pub === undefined) return { allow: [], deny: [] };
+  if (typeof pub !== "object" || pub === null) throw new Error("permissions carry a pub that is no object");
+  return { allow: strings(Reflect.get(pub, "allow")), deny: strings(Reflect.get(pub, "deny")) };
+}
+
 /** Mint a profile with and without a forbid built from its own rows. A profile with a request row must take it, drop what the new denies cover and keep every other row. */
 function lowerOne(env: RowCellsEnv, profile: string, mint: (extra: MintOpts) => Record<string, unknown>): Lowered {
-  const before = env.rowsOf(mint({})).pub;
+  const before = pubOf(mint({}));
   const forbid = forbidOver(before.allow);
   if (forbid === undefined) return { carried: false, problems: [] };
   const message = throws(() => mint({ callForbids: [forbid] }));
   if (message !== null) return { carried: true, problems: [`${profile}: ${message.split("\n")[0]}`] };
-  const after = env.rowsOf(mint({ callForbids: [forbid] })).pub;
+  const after = pubOf(mint({ callForbids: [forbid] }));
   const added = after.deny.filter(pattern => !before.deny.includes(pattern));
   const dropped = before.allow.filter(row => added.some(pattern => subjectPatternCovers(pattern, row)));
   const problems = [
