@@ -4,7 +4,7 @@
  * commands, so this module is the one owner of that serve.
  */
 import { setImmediate as yieldToLoop } from "node:timers/promises";
-import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type SetModelOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type McpConsent, type SetModelOutput } from "@cotal-ai/core";
 import { createCommandLane, FIRST_COMMAND_READY_MS, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
@@ -99,7 +99,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; brokerProtected?: boolean },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; brokerProtected?: boolean; mcpConsent?: McpConsent },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   await (contractsReady ??= prepareContracts());
@@ -141,7 +141,7 @@ export async function openAgentEndpoint(
   let onNative = (): void => {};
   const native = nativeLaneFor(ep.runtimeId, { warn });
   // MCP changes carry definitions in clear, so they are served only over a protected connection too.
-  const mcp = mcpLaneFor(ep.runtimeId, native, { warn });
+  const mcp = mcpLaneFor(ep.runtimeId, native, { warn, consent: opts.mcpConsent ?? "off" });
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
     served: () => steer?.served() ?? false,

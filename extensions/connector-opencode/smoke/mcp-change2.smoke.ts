@@ -116,9 +116,9 @@ console.log("\nopencode");
 }
 {
   const { f, d } = seat();
-  const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("shared-account"); })));
+  const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("consent"); })));
   check("the fence runs after the location read and before the write: a refusing fence sends no PUT",
-    shut === "shared-account" && f.calls.length === 1 && f.calls[0]!.method === "GET", { shut, calls: f.calls });
+    shut === "consent" && f.calls.length === 1 && f.calls[0]!.method === "GET", { shut, calls: f.calls });
 }
 {
   const { f, d } = seat();

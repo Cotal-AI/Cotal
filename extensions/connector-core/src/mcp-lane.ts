@@ -15,12 +15,12 @@
 import { createHmac, randomBytes } from "node:crypto";
 import {
   AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, canonicalJson, mcpDefinitionDefect,
-  type EpErrorCode, type HostAccount, type McpAvailability, type McpChangeCell, type McpChangeInput, type McpChangeOp,
+  type EpErrorCode, type McpAvailability, type McpConsent, type McpChangeCell, type McpChangeInput, type McpChangeOp,
   type McpChangeOutput, type McpChangeReason, type McpChangeState, type McpDefinition, type McpEvidence, type McpPersistence,
   type McpPersistenceOffer, type McpTemplate, type McpTemplatesOutput, type NativeRuntime,
 } from "@cotal-ai/core";
 import { Confidential } from "./confidential.js";
-import { MCP_CONSENT_OFF, mayRun } from "./host-account.js";
+import { MCP_CONSENT_OFF } from "./mcp-consent.js";
 import { NATIVE_HARNESS_MS, NATIVE_REPLY_RESERVE_MS, type NativeBudget, type NativeCaller } from "./native-lane.js";
 
 /** One change as the connector carries it out. `resourceId` names a row of the latest
@@ -32,7 +32,7 @@ export interface McpApplyRequest {
   readonly definition?: Confidential<McpDefinition>;
   readonly resourceId?: string;
   readonly replace?: string;
-  /** Call immediately before the native write, after the adapter's own reads. It reads the account
+  /** Call immediately before the native write, after the adapter's own reads. It reads the consent
    *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails.
    *  `runs` says this write runs a server even when the op does not (a set that restarts others). */
   readonly fence: (o?: { runs?: boolean }) => void;
@@ -41,14 +41,14 @@ export interface McpApplyRequest {
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
 export class McpRefused extends Error {
   override readonly name = "McpRefused";
-  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked" | "shared-account" | "stopping" | "busy" | "full">) {
+  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked" | "consent" | "stopping" | "busy" | "full">) {
     super(`refused (${reason})`);
   }
 }
 
 /** What a connector provides to serve the three MCP commands. */
 export interface McpDispatcher {
-  /** The cells this placement offers, before the account rule. A locked reason is fixed text. */
+  /** The cells this placement offers, before the consent. A locked reason is fixed text. */
   cells(): { templates: McpTemplate[]; changes: McpChangeCell[] };
   /** Carry out one change and report what it proved. Throw {@link McpRefused} before writing; any
    *  other throw leaves the outcome unknown. */
@@ -73,7 +73,6 @@ export interface McpRowView {
 
 const fail = (code: EpErrorCode, reason: McpChangeReason, outcome: McpFailure["outcome"] = "not-executed"): McpFailure => ({ ok: false, code, outcome, reason });
 const RUN_OPS = new Set<string>(["create", "enable"]);
-const SHARED = MCP_CONSENT_OFF;
 const STUCK = "An earlier change did not return; restart the agent to change servers again";
 
 /** Whether `evidence` proves a change of this persistence and effect. */
@@ -83,7 +82,8 @@ export function proves(evidence: McpEvidence, persistence: McpPersistence): bool
 }
 
 export interface McpLaneOptions {
-  readonly account?: () => HostAccount;
+  /** Whether the computer's user allows MCP servers from Cloud for this launch. Absent: off. */
+  readonly consent?: () => McpConsent;
   readonly now?: () => number;
   readonly warn?: (message: string) => void;
 }
@@ -91,7 +91,7 @@ export interface McpLaneOptions {
 export class McpLane {
   private readonly salt = randomBytes(32);
   private readonly records = new Map<string, McpRecord>();
-  private readonly account: () => HostAccount;
+  private readonly consent: () => McpConsent;
   private readonly now: () => number;
   private dispatcher: McpDispatcher | undefined;
   private sealed = false;
@@ -101,7 +101,7 @@ export class McpLane {
   private runtime: NativeRuntime | undefined;
 
   constructor(private readonly rows: McpRowView, private readonly opts: McpLaneOptions = {}) {
-    this.account = opts.account ?? (() => "unknown");
+    this.consent = opts.consent ?? (() => "off");
     this.now = opts.now ?? (() => performance.now());
   }
 
@@ -138,16 +138,16 @@ export class McpLane {
     return { runtime: this.runtime ?? { id: "unbound", startedAt: 0 }, key, state: r.state, ...(r.evidence ? { evidence: r.evidence } : {}) };
   }
 
-  /** The cells as offered now, with the account rule and a stuck lock applied, and their revision. */
-  private view(): { account: HostAccount; templates: McpTemplate[]; changes: McpChangeCell[]; revision: string } {
-    const account = this.account();
+  /** The cells as offered now, with the consent and a stuck lock applied, and their revision. */
+  private view(): { consent: McpConsent; templates: McpTemplate[]; changes: McpChangeCell[]; revision: string } {
+    const consent = this.consent();
     const cells = this.dispatcher!.cells();
     const lock = (a: McpAvailability, runs: boolean): McpAvailability =>
-      this.stuck ? { locked: STUCK } : runs && !mayRun(account) ? { locked: SHARED } : a;
+      this.stuck ? { locked: STUCK } : runs && consent !== "allowed" ? { locked: MCP_CONSENT_OFF } : a;
     const templates = cells.templates.map((t) => ({ ...t, availability: lock(t.availability, true) }));
     const changes = cells.changes.map((c) => ({ ...c, availability: lock(c.availability, c.op === "enable") }));
-    const revision = createHmac("sha256", this.salt).update(canonicalJson({ account, templates, changes })).digest("base64url").slice(0, 32);
-    return { account, templates, changes, revision };
+    const revision = createHmac("sha256", this.salt).update(canonicalJson({ consent, templates, changes })).digest("base64url").slice(0, 32);
+    return { consent, templates, changes, revision };
   }
 
   /** `mcp-templates`. */
@@ -155,7 +155,7 @@ export class McpLane {
     const early = this.gate(c, input.runtimeId);
     if (early) return early;
     const v = this.view();
-    return { ok: true, data: { runtime: this.runtime ?? { id: c.runtimeId, startedAt: 0 }, revision: v.revision, hostAccount: v.account, templates: v.templates, changes: v.changes } };
+    return { ok: true, data: { runtime: this.runtime ?? { id: c.runtimeId, startedAt: 0 }, revision: v.revision, consent: v.consent, templates: v.templates, changes: v.changes } };
   }
 
   /** `mcp-change-state`. Answers only records of `mcp-change`. */
@@ -195,7 +195,7 @@ export class McpLane {
       if (this.rows.mcpRow(input.replace.revision, input.replace.resourceId) !== "ok") return fail("failed-precondition", "stale-replace");
     }
     if (this.stuck) return fail("unavailable", "busy");
-    if (RUN_OPS.has(input.op) && !mayRun(v.account)) return fail("failed-precondition", "shared-account");
+    if (RUN_OPS.has(input.op) && v.consent !== "allowed") return fail("failed-precondition", "consent");
     const cell = this.cellFor(input, v);
     if (!cell) return fail("failed-precondition", "locked");
     if (input.op === "create") {
@@ -234,7 +234,7 @@ export class McpLane {
     }, AGENT_MCP_STUCK_MS);
     stuck.unref?.();
     const fence = (o?: { runs?: boolean }): void => {
-      if ((RUN_OPS.has(input.op) || o?.runs === true) && !mayRun(this.account())) throw new McpRefused("shared-account");
+      if ((RUN_OPS.has(input.op) || o?.runs === true) && this.consent() !== "allowed") throw new McpRefused("consent");
       if (this.attached === 0) throw new McpRefused("stopping");
       if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
     };

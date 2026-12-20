@@ -7906,7 +7906,7 @@ runtime whether that runtime offers it.
 | `turn-now` | `agent.turn.now` | `{ text, images?, key }` or `{ id, key }` | `{ id, stopped, where, ahead?, as }` |
 | `queue` | `agent.sent.read` | `{}` | `{ runtime, seq, order: QueueEntry[], held? }` |
 | `queue-move` | `agent.commands.run` | `{ id, before, key }` or `{ id, to, key }` | `{ id, runtime, seq, order: QueueEntry[], held? }` |
-| `mcp-templates` | `agent.native.read` | `{ runtimeId }` | `{ runtime, revision, hostAccount, templates, changes }` |
+| `mcp-templates` | `agent.native.read` | `{ runtimeId }` | `{ runtime, revision, consent, templates, changes }` |
 | `mcp-change` | `agent.native.write` | `{ runtimeId, key, templates, op, persistence, definition?, replace?, revision?, resourceId? }` | `{ runtime, key, state: McpChangeState, evidence? }` |
 | `mcp-change-state` | `agent.native.read` | `{ runtimeId, key }` | `{ runtime, key, state: McpChangeState, evidence? }` |
 
@@ -8796,9 +8796,11 @@ server returns. An `http` URL must name this computer, because its headers and q
 network in clear text; elsewhere use `https`.
 
 `mcp-change` travels only over protected hops. The agent checks its live broker connection on each
-request, and the caller checks its own before it builds or sends the body: the server the connection
-uses now requires TLS, or it is a loopback address. The configured server list does not decide this,
-because a connection can reconnect to an address the broker's cluster advertises. This protects each
+request, and the caller checks its own before it builds or sends the body: the connection's own
+transport reports an encrypted socket (TLS, or a WebSocket opened with `wss`), or the server it uses
+now is a loopback address. Nothing else counts: not the server's INFO, not the configured server
+list, which a connection leaves when it reconnects to an address the broker's cluster advertises, and
+not a transport whose state cannot be read. This protects each
 hop to the broker; the broker itself sees the body. Where a connection is not protected, the agent
 answers `unimplemented`, `not-executed`, and the caller sends nothing. The whole request is at most
 24 KiB, which the caller measures before it sends and the agent before it parses; a body that is not
@@ -8810,15 +8812,17 @@ and also when the body never parses, has the message `refused (<reason>)` and on
 Cloud. The setting is off until they run `cotal host mcp allow` on that computer, and
 `cotal host mcp deny` turns it off. The Manager reads it when it launches an agent and gives it to
 the agent's launch in a `COTAL_` variable that a persona's `spawn.env` cannot set, so a change applies
-to agents launched after it. An agent with no Manager, or launched while the setting was off, has no
-consent. `hostAccount` is `single-owner` when the launch carries the consent and `unknown` otherwise.
-Without it, a create and an enable are refused `failed-precondition`, reason `shared-account`, before
-anything reaches the harness, and the locked reason names `cotal host mcp allow`. The agent reads the
-consent again immediately before the native write. The consent says that the computer's user lets
-Cloud run MCP servers there: a server runs as that computer account, with what the account can reach,
-like the agent's own tools. Cotal gives no isolation within the account. The existing `native-action`
-MCP actions act only on servers the computer's user configured, and do not need the consent. No
-action, old or new, changes a server named `cotal` or `cotal-…`.
+to agents launched after it. A launch with no Manager sets that variable off. Only an agent Cotal
+launched reads it, from its own launch; a person's own or linked connection is always off, whatever
+its environment holds. `consent` in `mcp-templates` is `allowed` or `off`. While it is off, a create
+and an enable are refused `failed-precondition`, reason `consent`, before anything reaches the
+harness, and the locked reason names `cotal host mcp allow`. The agent reads the consent again
+immediately before the native write. The consent says that the computer's user lets Cloud run MCP
+servers there: a server runs as that computer account, with what the account can reach, like the
+agent's own tools. Cotal gives no isolation within the account, and any process of the account can
+change the setting. The existing `native-action` MCP actions act only on servers the computer's user
+configured, and do not need the consent. No action, old or new, changes a server named `cotal` or
+`cotal-…`.
 
 **Change states.** `McpChangeState` is `pending`, `applying`, `applied`,
 `{ status: "refused", reason, executed }` or `{ status: "unknown", final }`. `evidence` says what the
@@ -8844,10 +8848,10 @@ whose last change ended without a readable answer refuses further session change
 the same key with another body is `bad-request`. The refusals, in order: the agent itself (`self`),
 another runtime (`runtime`), nothing served (`transport`), stopping (`stopping`), 64 records
 (`records`), a stale `templates` or row revision (`stale`), a gone row (`not-found`), a gone `replace`
-row (`stale-replace`), the account (`shared-account`), a locked cell, persistence or reserved name
+row (`stale-replace`), no consent (`consent`), a locked cell, persistence or reserved name
 (`locked`), a bad definition (`definition`), a field the cell does not carry (`field-unsupported`), a
 saved store the change would take past its size cap (`full`), and another change with the harness
-(`busy`). The account, the stop and the time left are read again immediately before the native write.
+(`busy`). The consent, the stop and the time left are read again immediately before the native write.
 
 **What the agent serves now.** The agent's presence `agentEndpoint` field (§6) says which of
 `interrupt`, `turn`, images with a turn, `usage`, `set-model` and `sent` it serves at the moment, and

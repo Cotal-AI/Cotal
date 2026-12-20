@@ -1,5 +1,5 @@
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
+import { Confidential, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { opencodeNative2 } from "../src/native2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,7 +11,7 @@ const signal = new AbortController().signal;
 let title = "Initial title";
 let status = "connected";
 let writeFailure: unknown;
-const writes: { path: string; method: string | undefined; body: RequestInit["body"] }[] = [];
+const writes: { path: string; method: string | undefined; body: RequestInit["body"]; signal?: AbortSignal | null }[] = [];
 
 const { dispatcher } = opencodeNative2({
   version: "2.5.1", signal, profileOwned: false,
@@ -23,7 +23,7 @@ const { dispatcher } = opencodeNative2({
       if (url.pathname === "/api/mcp") return { location, data: status === "removed" ? [] : [{ name: "fixture-peer", status: { status } }] } as T;
       throw new Error("Unexpected native read");
     }
-    writes.push({ path, method: init.method, body: init.body });
+    writes.push({ path, method: init.method, body: init.body, signal: init.signal });
     if (writeFailure) throw writeFailure;
     if (init.method === "PATCH") title = JSON.parse(String(init.body)).title;
     if (url.pathname.endsWith("/disconnect")) status = "disabled";
@@ -54,6 +54,8 @@ check("MCP disable uses the verified launch location and changes the next offer"
   (await act({ ...toggle, action: "mcp-disable" }, settle)).status === "applied" &&
   (await mcp()).items[0]?.actions.some(offer => offer.action === "mcp-enable") &&
   new URL(writes[1]!.path, "http://fixture").searchParams.get("location[directory]") === location.directory);
+check("a legacy MCP write runs under the shared MCP writer with no timer, so it holds the writer until OpenCode answers (control: a rename carries its timer)",
+  writes[1]?.signal === signal && writes[0]?.signal !== signal && writes[0]?.signal instanceof AbortSignal);
 check("disabled MCP rows reject the stale disable offer",
   await act({ ...toggle, action: "mcp-disable" }, settle).then(() => false, (err: unknown) => err instanceof NativeRefused) && writes.length === 2);
 for (const action of ["mcp-enable", "mcp-reconnect", "mcp-remove"] as const)
@@ -64,6 +66,41 @@ check("a native denial is typed", await act(rename, settle).then(() => false, (e
 writeFailure = new Error("lost native reply");
 check("a lost native reply leaves the action unknown and is not retried",
   await act(rename, settle).then(() => false, (err: unknown) => err === writeFailure) && applied === 5 && writes.length === 7);
+
+{
+  // A legacy MCP write whose request has not settled holds the shared writer, so an mcp-change waits.
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  let mcpPuts = 0;
+  const life = new AbortController();
+  const native = opencodeNative2({
+    version: "2.5.1", signal: life.signal, profileOwned: false,
+    session: () => sessionID, sessionReady: async () => sessionID, localDirectory: () => location.directory, running: () => false,
+    api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      const url = new URL(path, "http://fixture");
+      if (init?.method === "GET" || init?.method === undefined) {
+        if (url.pathname === `/api/session/${sessionID}`) return { data: { id: sessionID, title, location, time: {} } } as T;
+        if (url.pathname === "/api/mcp") return { location, data: [{ name: "slow-peer", status: { status: "connected" } }, ...(mcpPuts ? [{ name: "fresh", status: { status: "connected" } }] : [])] } as T;
+        throw new Error("Unexpected native read");
+      }
+      if (url.pathname.endsWith("/disconnect")) { await held; return undefined as T; }
+      if (init.method === "PUT") { mcpPuts++; return undefined as T; }
+      return undefined as T;
+    },
+  });
+  const row = (await native.dispatcher.read({ kind: "mcp", limit: 5 })).items.find((r) => r.title === "slow-peer")!;
+  const legacy = native.dispatcher.act!({ action: "mcp-disable", kind: "mcp", resourceId: row.id, key: "slow", args: {} }, () => {});
+  await delay(30);
+  const change = native.mcp!.apply({ key: "k".repeat(16), op: "create", persistence: "session", fence: () => {},
+    definition: new Confidential({ name: "fresh", server: { transport: "http", url: "https://mcp.example.test/x" } }) as never });
+  await delay(30);
+  const waited = mcpPuts === 0;
+  release();
+  await Promise.all([legacy, change]);
+  check("a legacy MCP write whose request has not settled keeps an mcp-change waiting (control: once it settles, the change writes)",
+    waited && mcpPuts === 1, { waited, mcpPuts });
+  life.abort();
+}
 
 const integration = "mcp_0123456789abcdef";
 const oauthPath = `/api/integration/${integration}/connect/oauth`;

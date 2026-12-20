@@ -282,7 +282,9 @@ async function ownedSession(deps: Deps, get: Get, route: string) {
 async function actOnRoot(deps: Deps, header: Header, request: NativeActRequest, credentialsOwned: boolean, settle: (result: NativeSettlement) => void): Promise<NativeActResult | undefined> {
   const id = deps.session(), directory = deps.localDirectory?.();
   if (!id || !directory || deps.signal.aborted) throw new NativeRefused("The session is not ready.");
-  const call = callNativeWrite(deps.api, deps.signal);
+  // An MCP write runs under the shared MCP writer, so it is never aborted on a timer: the writer is
+  // held until OpenCode answers. A session rename keeps the timer.
+  const call = callNativeWrite(deps.api, deps.signal, { settle: request.kind === "mcp" });
   const path = `/api/session/${encodeURIComponent(id)}`;
   let write: { path: string; init: RequestInit } | undefined;
   let oauth: string | undefined;

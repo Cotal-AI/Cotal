@@ -10,6 +10,13 @@ import { isIP } from "node:net";
 
 const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "::1"]);
 
+/** Whether `host`, with or without a port or IPv6 brackets, is a loopback address. */
+function loopbackHost(host: string): boolean {
+  const name = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (LOOPBACK_NAMES.has(name)) return true;
+  return isIP(name) === 4 && name.startsWith("127.");
+}
+
 /** Whether a broker connection protects what it carries: it requires TLS, or every server it may dial
  *  is a loopback address, so the traffic never leaves this computer. A `wss://` or `tls://` server is TLS.
  *  Plaintext to any other address is not protected. A server list that does not parse is not protected. */
@@ -25,25 +32,39 @@ export function protectedBroker(servers: string, tls: boolean): boolean {
       return false;
     }
     if (url.protocol === "wss:" || url.protocol === "tls:") return true;
-    const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (LOOPBACK_NAMES.has(host)) return true;
-    return isIP(host) === 4 && host.startsWith("127.");
+    return loopbackHost(url.hostname);
   });
 }
 
-/** What a live connection says about itself: the server it is connected to now, and that server's
- *  INFO. The NATS transport refuses a plaintext socket to a server that requires TLS. */
+/** What a live connection says about itself: the server it uses now (`host:port`, no scheme), and its
+ *  protocol handler, whose transport reports whether the socket it holds is encrypted. */
 export interface LiveConnection {
   getServer(): string;
-  readonly info?: { readonly tls_required?: boolean } | undefined;
 }
 
-/** Whether the live connection protects what it carries now: the server it uses requires TLS, or it
- *  is a loopback address. Anything that cannot be read is not protected. */
+/** The live transport's own report: true on a Node `TLSSocket` or an opened `wss` WebSocket. Undefined
+ *  when it cannot be read. */
+function encrypted(nc: LiveConnection): boolean | undefined {
+  try {
+    const transport = (nc as { protocol?: { transport?: { isEncrypted?: () => unknown } } }).protocol?.transport;
+    if (typeof transport?.isEncrypted !== "function") return undefined;
+    const value = transport.isEncrypted();
+    return typeof value === "boolean" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the live connection protects what it carries now: its transport reports an encrypted
+ *  socket, or the server it uses is a loopback address. INFO and the configured list do not count, and
+ *  anything that cannot be read is not protected. */
 export function protectedConnection(nc: LiveConnection | undefined): boolean {
   if (!nc) return false;
-  if (nc.info?.tls_required === true) return true;
+  if (encrypted(nc) === true) return true;
   let server: string;
   try { server = nc.getServer(); } catch { return false; }
-  return typeof server === "string" && server !== "" && protectedBroker(server, false) && !/^(?:wss|tls):/i.test(server);
+  if (typeof server !== "string" || server === "" || server.includes("/")) return false;
+  let url: URL;
+  try { url = new URL(`nats://${server}`); } catch { return false; }
+  return loopbackHost(url.hostname);
 }

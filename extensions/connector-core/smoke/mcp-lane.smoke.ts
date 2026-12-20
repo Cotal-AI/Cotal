@@ -1,6 +1,6 @@
 /**
- * The MCP change lane (SPEC 13.22, revision 17) against a fake connector, the account rule over a
- * temporary Cotal home, and the redacting wrapper, with no broker. Every case runs with its control in
+ * The MCP change lane (SPEC 13.22, revision 17) against a fake connector, the consent a seat reads
+ * from its launch, and the redacting wrapper, with no broker. Every case runs with its control in
  * the same run. Secret-shaped values are canaries, and no reply, record or log line may carry one.
  *
  * Run: pnpm smoke:mcp-lane
@@ -8,12 +8,14 @@
 import { inspect } from "node:util";
 import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type HostAccount, type McpChangeInput, type McpEvidence } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type McpChangeInput, type McpConsent, type McpEvidence } from "@cotal-ai/core";
 import { Confidential } from "../src/confidential.js";
 import { protectedBroker } from "@cotal-ai/core";
-import { MCP_CONSENT_ENV, hostAccount } from "../src/host-account.js";
+import { MCP_CONSENT_ENV, launchConsent } from "../src/mcp-consent.js";
 import { launchEnv } from "../src/launch.js";
 import { McpLane, McpRefused, type McpApplyRequest, type McpDispatcher } from "../src/mcp-lane.js";
+import { mcpLaneFor } from "../src/agent-native.js";
+import { NativeLane } from "../src/native-lane.js";
 
 const { check, finish } = createSuite();
 const RID = "r".repeat(36);
@@ -42,12 +44,35 @@ const leaks = (v: unknown) => JSON.stringify(v ?? null).includes(CANARY) || logs
 // ── the consent (the computer's user lets Cloud run MCP servers here) ──
 console.log("\nconsent");
 {
-  check("a launch the Manager pinned with consent on reads single-owner; consent off, no Manager (no key) and any other value read unknown",
-    hostAccount({ [MCP_CONSENT_ENV]: "1" }) === "single-owner" && hostAccount({ [MCP_CONSENT_ENV]: "0" }) === "unknown"
-    && hostAccount({}) === "unknown" && hostAccount({ [MCP_CONSENT_ENV]: "yes" }) === "unknown");
+  check("a launch the Manager pinned with consent on reads allowed; consent off, no key and any other value read off",
+    launchConsent({ [MCP_CONSENT_ENV]: "1" }) === "allowed" && launchConsent({ [MCP_CONSENT_ENV]: "0" }) === "off"
+    && launchConsent({}) === "off" && launchConsent({ [MCP_CONSENT_ENV]: "yes" }) === "off");
   check("the seat key is a COTAL_ name, which spawn.env cannot list: a persona cannot set it",
     MCP_CONSENT_ENV.startsWith("COTAL_")
     && (() => { try { launchEnv({ envAllow: [MCP_CONSENT_ENV] }, { [MCP_CONSENT_ENV]: "1" }); return false; } catch { return true; } })());
+}
+
+{
+  // The lane reads no env: a process whose env carries the key, as a seat's shell passes it on, still
+  // gets only what its connector hands over. A personal or linked connect hands over nothing (off).
+  const prior = process.env[MCP_CONSENT_ENV];
+  process.env[MCP_CONSENT_ENV] = "1";
+  const native = new NativeLane({ warn: () => {} });
+  const personal = mcpLaneFor("p".repeat(36), native, { warn: () => {}, consent: "off" });
+  const launched = mcpLaneFor("q".repeat(36), native, { warn: () => {}, consent: launchConsent({ [MCP_CONSENT_ENV]: "1" }) });
+  const cellsOf = (lane: McpLane, id: string) => {
+    lane.bindRuntime({ id, startedAt: 1 });
+    lane.attach(fake(), true);
+    const a = lane.templates({ runtimeId: id }, caller({ runtimeId: id }));
+    if (!a.ok) throw new Error(a.reason);
+    return a.data;
+  };
+  const p = cellsOf(personal, "p".repeat(36));
+  const m = cellsOf(launched, "q".repeat(36));
+  if (prior === undefined) delete process.env[MCP_CONSENT_ENV]; else process.env[MCP_CONSENT_ENV] = prior;
+  check("a personal connect whose env carries COTAL_MCP_FROM_CLOUD=1 offers no create (control: a launched seat whose launch carries the consent serves one)",
+    p.consent === "off" && p.templates.every((t) => typeof t.availability === "object")
+    && m.consent === "allowed" && m.templates.some((t) => t.availability === "enabled"), { p: p.consent, m: m.consent });
 }
 
 // ── the broker connection ──
@@ -90,15 +115,15 @@ function fake(): Fake {
   };
   return f;
 }
-function open(o: { account?: HostAccount; sealed?: boolean; d?: Fake } = {}) {
-  let account: HostAccount = o.account ?? "single-owner";
+function open(o: { consent?: McpConsent; sealed?: boolean; d?: Fake } = {}) {
+  let consent: McpConsent = o.consent ?? "allowed";
   const rows = { mcpRow: (revision: string, id: string) => (revision !== "v".repeat(16) ? "stale" as const : id === ROW ? "ok" as const : "not-found" as const) };
   const d = o.d ?? fake();
-  const l = new McpLane(rows, { account: () => account, warn: (m) => logs.push(m) });
+  const l = new McpLane(rows, { consent: () => consent, warn: (m) => logs.push(m) });
   l.bindRuntime(RT);
   const detach = l.attach(d, o.sealed ?? true);
   const tpl = () => { const a = l.templates({ runtimeId: RID }, caller()); if (!a.ok) throw new Error(a.reason); return a.data; };
-  return { l, d, detach, tpl, setAccount: (a: HostAccount) => { account = a; } };
+  return { l, d, detach, tpl, setConsent: (a: McpConsent) => { consent = a; } };
 }
 const create = (templates: string, k: number, over: Partial<McpChangeInput> & Record<string, unknown> = {}) =>
   ({ runtimeId: RID, key: key(k), templates, op: "create", persistence: "session", definition: defn(), ...over }) as McpChangeInput;
@@ -113,7 +138,7 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
     verdict(plain.l.templates({ runtimeId: RID }, caller()) as never) === "unimplemented/transport" && open().tpl().templates.length === 2);
   const { l, d, tpl } = open();
   const t = tpl();
-  check("templates carry no definition and validate", AGENT_CONTRACTS["mcp-templates"].output.validate(t) && t.hostAccount === "single-owner");
+  check("templates carry no definition and validate", AGENT_CONTRACTS["mcp-templates"].output.validate(t) && t.consent === "allowed");
   const a = await l.change(create(t.revision, 1), budget(), caller());
   check("a session http create with a header value is applied with live proof", verdict(a as never) === "applied" && a.ok && a.data.evidence?.live === "proved", a);
   check("the connector got the definition wrapped, and the reply, the record and the logs hold no canary",
@@ -155,23 +180,23 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   check("mcp-change-state answers only MCP records: an unknown key is not-found", verdict(l.state({ runtimeId: RID, key: key(99) }, caller()) as never) === "not-found/not-found");
 }
 {
-  const { l, d, tpl, setAccount } = open({ account: "shared" });
+  const { l, d, tpl, setConsent } = open({ consent: "off" });
   const t = tpl();
-  check("on a shared account create and enable are locked in the templates, disable and remove are not",
-    t.hostAccount === "shared" && t.templates.every((x) => typeof x.availability === "object")
+  check("with the consent off create and enable are locked in the templates, disable and remove are not",
+    t.consent === "off" && t.templates.every((x) => typeof x.availability === "object")
     && t.changes.map((c) => `${c.op}:${typeof c.availability === "object" ? "locked" : "on"}`).join() === "enable:locked,disable:on,remove:on");
-  check("a shared account refuses create and enable with shared-account, and still runs disable",
-    verdict(await l.change(create(t.revision, 1), budget(), caller()) as never) === "failed-precondition/shared-account"
-    && verdict(await l.change(change(t.revision, 2, "enable"), budget(), caller()) as never) === "failed-precondition/shared-account"
+  check("with the consent off create and enable are refused consent, and disable still runs",
+    verdict(await l.change(create(t.revision, 1), budget(), caller()) as never) === "failed-precondition/consent"
+    && verdict(await l.change(change(t.revision, 2, "enable"), budget(), caller()) as never) === "failed-precondition/consent"
     && verdict(await l.change(change(t.revision, 3, "disable"), budget(), caller()) as never) === "applied" && d.calls.length === 1);
-  setAccount("unknown");
+  setConsent("off");
   const u = tpl();
   const before = d.calls.length;
   const unknown = verdict(await l.change(create(u.revision, 4), budget(), caller()) as never);
   const offDispatched = d.calls.length !== before;
-  setAccount("single-owner");
+  setConsent("allowed");
   check("consent off (or no Manager) refuses a create before dispatch, naming `cotal host mcp allow`; consent on, the same create runs",
-    unknown === "failed-precondition/shared-account" && !offDispatched
+    unknown === "failed-precondition/consent" && !offDispatched
     && u.templates.every((x) => typeof x.availability === "object" && /cotal host mcp allow/.test(x.availability.locked))
     && verdict(await l.change(create(tpl().revision, 5), budget(), caller()) as never) === "applied");
 }
@@ -209,15 +234,15 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   mock.timers.reset();
 }
 {
-  const { l, d, tpl, setAccount } = open();
+  const { l, d, tpl, setConsent } = open();
   const t = tpl();
-  d.next = async (r) => { setAccount("shared"); r.fence(); return { durable: "not-applicable", live: "proved" }; };
+  d.next = async (r) => { setConsent("off"); r.fence(); return { durable: "not-applicable", live: "proved" }; };
   const late = await l.change(create(t.revision, 1), budget(), caller());
-  check("an account that becomes shared after admission is caught by the fence before the write: refused shared-account, not executed",
-    JSON.stringify(late).includes('"reason":"shared-account","executed":false'), late);
-  setAccount("single-owner");
+  check("a consent turned off after admission is caught by the fence before the write: refused consent, not executed",
+    JSON.stringify(late).includes('"reason":"consent","executed":false'), late);
+  setConsent("allowed");
   d.next = undefined;
-  check("(control) on a single-owner account the fence passes and the change applies", verdict(await l.change(create(tpl().revision, 2), budget(), caller()) as never) === "applied");
+  check("(control) with the consent allowed the fence passes and the change applies", verdict(await l.change(create(tpl().revision, 2), budget(), caller()) as never) === "applied");
 }
 {
   const { l, tpl } = open();
