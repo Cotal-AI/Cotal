@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
-import { SessionSteerRefused, type SessionSteerSignal } from "@cotal-ai/connector-core";
+import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { jcodeDaemonCheck, type DaemonPeerProbe } from "../src/daemon-peer.js";
 import { captureProcessIdentity, launchIdentityEnv } from "../src/private-lifecycle.js";
@@ -141,7 +141,7 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   r.setDaemon("x");
   const b = send(r);
   await flush();
-  check("control: a send while unserved is refused before any write", b.answer() instanceof SessionSteerRefused && r.client.requests.length === 1);
+  check("control: a send while unserved is SessionSteerUnserved before any write", b.answer() instanceof SessionSteerUnserved && r.client.requests.length === 1);
 }
 
 // ── the full window past an SDK timeout, and a closed connection (D3) ──
@@ -181,6 +181,46 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   o.client.emit("close");
   await flush();
   check("control: after the bridge's ok, a close leaves the hand-over to the lane", b.handed() && b.answer() === undefined && o.client.listenerCount("event") === 0);
+}
+
+// ── the request holds the seat busy until the bridge answers it (E2), and steerAs (R2) ──
+{
+  const r = rig();
+  check("the dispatcher says the words show as the owner's own message", r.s.dispatcher.as?.() === "user");
+  let ack!: (v: unknown) => void;
+  r.client.reply = () => new Promise((res) => { ack = res; });
+  const a = send(r);
+  await flush();
+  a.ctrl.abort();
+  await flush();
+  check("the lane's abort detaches the listener, and the request still holds the seat", r.client.listenerCount("event") === 0 && r.s.inFlight() === 1);
+  let settled: boolean | undefined;
+  void r.s.settled(5_000).then((v) => (settled = v));
+  await flush();
+  check("settled waits while a request is unanswered", settled === undefined);
+  ack({ v: 1, ev: "ok" });
+  await flush();
+  check("control: the bridge's answer releases it", r.s.inFlight() === 0 && settled === true);
+}
+{
+  const r = rig();
+  r.client.reply = () => Promise.reject(new HarnessError("timeout", "no reply to soft_interrupt within 2000ms"));
+  send(r);
+  await flush();
+  check("an SDK timeout keeps the request holding the seat", r.s.inFlight() === 1);
+  r.s.idle();
+  check("control: Jcode reporting the session idle releases it", r.s.inFlight() === 0);
+  const o = rig();
+  o.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  send(o);
+  await flush();
+  o.client.emit("close");
+  check("a closed connection releases it too", o.s.inFlight() === 0);
+  const n = rig();
+  n.client.reply = () => new Promise(() => {});
+  send(n);
+  await flush();
+  check("settled gives up at its bound when the bridge never answers", (await n.s.settled(30)) === false && n.s.inFlight() === 1);
 }
 
 // ── a stopping seat (D4) ──
