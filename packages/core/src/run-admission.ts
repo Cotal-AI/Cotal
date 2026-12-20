@@ -19,6 +19,7 @@
  */
 import type { JetStreamManager, StreamConfig } from "@nats-io/jetstream";
 import type { KV, Kvm } from "@nats-io/kv";
+import { parseAgentUid } from "./agent-identity.js";
 import { canonicalJson } from "./canonical.js";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { assertIdToken, endpointToken, type EpCaller } from "./endpoint-subjects.js";
@@ -34,7 +35,7 @@ import {
   type IssuedAuthorityRef,
   type IssuedSubjectPermissions,
 } from "./issued-authority.js";
-import { chatSubject, token } from "./subjects.js";
+import { chatSubject, isDerivedOwner, token } from "./subjects.js";
 import { readStream } from "./stream-read.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { spaceResourceCreationConfig } from "./space-resource-creation.js";
@@ -66,6 +67,12 @@ export interface RunDelegation {
   readonly allowPublish: readonly string[];
 }
 
+/** The entity (SPEC 15.1) the start chains of a run's spawns begin with: an agent by permanent ID,
+ *  or a person by person key (SPEC 14.8). */
+export type RunStarter =
+  | { readonly kind: "agent"; readonly id: string }
+  | { readonly kind: "person"; readonly id: string };
+
 export interface RunAdmission {
   readonly version: 1;
   readonly space: string;
@@ -89,6 +96,10 @@ export interface RunAdmission {
    *  it together with the starter's current ledger row, so a grant the starter gains later is never
    *  handed on. The issuing host writes it; a static admission carries none. */
   readonly delegation?: RunDelegation;
+  /** The entity the run's start chains begin with (SPEC 14.8). This release reads the field and
+   *  writes nothing into it; an admission without it has no starter. A present value that is not a
+   *  well-formed agent or person makes the whole admission unreadable. */
+  readonly starter?: RunStarter;
 }
 
 export interface RunRevocation {
@@ -142,9 +153,25 @@ function delegationSnapshot(value: unknown): RunDelegation {
   return Object.freeze({ scope: list(raw.scope), allowSubscribe: list(raw.allowSubscribe), allowPublish: list(raw.allowPublish) });
 }
 
+function isStarterId(kind: "agent" | "person", id: unknown): id is string {
+  if (typeof id !== "string") return false;
+  if (kind === "person") return isDerivedOwner(id);
+  try { parseAgentUid(id); return true; } catch { return false; }
+}
+
+function starterSnapshot(value: unknown): RunStarter {
+  const raw = closed(value, ["kind", "id"], "admission starter");
+  const kind = raw.kind;
+  if (kind !== "agent" && kind !== "person") throw new Error("admission starter kind must be agent or person");
+  const id = raw.id;
+  if (!isStarterId(kind, id)) throw new Error(`admission starter ${kind} id is malformed`);
+  const starter: RunStarter = kind === "agent" ? { kind: "agent", id } : { kind: "person", id };
+  return Object.freeze(starter);
+}
+
 /** Validate a record at the consuming boundary: closed schema, version, coordinates. */
 export function admissionSnapshot(value: unknown): RunAdmission {
-  const raw = closed(value, ["version", "space", "endpoint", "runId", "instanceId", "caller", "ceiling", "provenance", "admittedAt", "spawnExempt", "delegation"], "run admission");
+  const raw = closed(value, ["version", "space", "endpoint", "runId", "instanceId", "caller", "ceiling", "provenance", "admittedAt", "spawnExempt", "delegation", "starter"], "run admission");
   if (raw.version !== 1) throw new Error(`unsupported run admission version ${String(raw.version)}`);
   if (typeof raw.space !== "string" || typeof raw.endpoint !== "string" || typeof raw.runId !== "string" || typeof raw.instanceId !== "string"
     || typeof raw.admittedAt !== "number" || !Number.isSafeInteger(raw.admittedAt) || raw.admittedAt <= 0
@@ -165,6 +192,7 @@ export function admissionSnapshot(value: unknown): RunAdmission {
     caller, ceiling: readIssuedSubjectPermissions(raw.ceiling), provenance, admittedAt: raw.admittedAt,
     ...(raw.spawnExempt === true ? { spawnExempt: true as const } : {}),
     ...(raw.delegation !== undefined ? { delegation: delegationSnapshot(raw.delegation) } : {}),
+    ...(Object.hasOwn(raw, "starter") ? { starter: starterSnapshot(raw.starter) } : {}),
   });
 }
 
