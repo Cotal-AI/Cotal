@@ -98,9 +98,10 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
 
 /** Add the seat's own MCP file to the plan's arguments and answer the env that names it. */
 function seatFileEnv(plan: StructuredLaunchPlan, opts: LaunchOpts): Record<string, string> {
-  const seatFile = prepareSeatMcp(opts.workspaceRoot, opts.lifecycleUid, opts.envAllow);
+  // An exclusive seat runs only the servers its launch names, so it gets no seat file.
+  const seatFile = prepareSeatMcp(opts.workspaceRoot, opts.lifecycleUid, opts.envAllow, opts.mcpServersExclusive === true);
   if (!seatFile) return {};
-  plan.args.push("--mcp-config", seatFile.path);
+  if (seatFile.path) plan.args.push("--mcp-config", seatFile.path);
   return seatFile.env;
 }
 

@@ -19,6 +19,8 @@ import { seatStoreDir } from "@cotal-ai/core/seat-store";
 
 /** The env name that carries the seat file's path into the seat. */
 export const SEAT_MCP_FILE_ENV = "COTAL_CLAUDE_SEAT_MCP";
+/** Set to `1` when the seat was launched with exclusive MCP and therefore has no seat file. */
+export const SEAT_MCP_EXCLUSIVE_ENV = "COTAL_CLAUDE_SEAT_MCP_EXCLUSIVE";
 /** The env name that carries the seat's approved `spawn.env` names, as a JSON array. */
 export const SEAT_MCP_REFS_ENV = "COTAL_CLAUDE_SEAT_MCP_REFS";
 /** The seat file is at most this many bytes. */
@@ -106,17 +108,27 @@ export function writeSeatMcp(path: string, name: string, entry: Record<string, u
 const REF_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 /** What a launch adds for the seat file: the file, created empty when it is missing, the env that
- *  names it and the references it may hold to the seat, and the `--mcp-config` value. Undefined for a
- *  launch with no lifecycle or workspace, which keeps no seat file. The references are the approved
- *  `spawn.env` names; nothing is read from the file. */
-export function prepareSeatMcp(workspaceRoot: string | undefined, lifecycleUid: string | undefined, envAllow: readonly string[] = []):
-  { path: string; env: Record<string, string> } | undefined {
+ *  names it and the references it may hold to the seat, and the `--mcp-config` value. A launch with no
+ *  lifecycle or workspace keeps no seat file. An exclusive launch (only the servers the launch names)
+ *  passes none either, and its env says so, so the seat names that reason. The references are the
+ *  approved `spawn.env` names; nothing is read from the file. */
+export function prepareSeatMcp(workspaceRoot: string | undefined, lifecycleUid: string | undefined, envAllow: readonly string[] = [], exclusive = false):
+  { path?: string; env: Record<string, string> } | undefined {
+  if (exclusive) return { env: { [SEAT_MCP_EXCLUSIVE_ENV]: "1" } };
   const path = seatMcpPath(workspaceRoot, lifecycleUid);
   if (!path) return undefined;
   mkSecretDir(join(path, ".."));
   if (readSeatMcp(path).digest === "absent") writeSecretFile(path, `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`);
   const refs = [...new Set(envAllow.filter((n) => REF_NAME.test(n) && !n.toUpperCase().startsWith("COTAL_")))];
   return { path, env: { [SEAT_MCP_FILE_ENV]: path, [SEAT_MCP_REFS_ENV]: JSON.stringify(refs) } };
+}
+
+/** Why a seat with this env has no seat file, as fixed text for a locked cell, or undefined. */
+export function seatMcpAbsence(env: NodeJS.ProcessEnv): string | undefined {
+  if (env[SEAT_MCP_FILE_ENV]?.trim()) return undefined;
+  return env[SEAT_MCP_EXCLUSIVE_ENV] === "1"
+    ? "This seat runs only the MCP servers its launch names (exclusive MCP), so saved servers are not offered"
+    : "This Claude Code was not launched by Cotal, so it has no seat file for saved servers";
 }
 
 /** The seat file and its allowed references as the seat reads them from its env, or undefined. */

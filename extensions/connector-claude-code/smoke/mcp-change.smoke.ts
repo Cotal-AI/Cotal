@@ -12,7 +12,9 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { Confidential, McpRefused } from "@cotal-ai/connector-core";
 import { claudeMcp, claudeServerConfig, setServersVerdict, type LiveServer } from "../src/mcp-change.js";
 import { mcpInventory } from "../src/structured-native.js";
-import { SEAT_MCP_FILE_ENV, SEAT_MCP_FILE_MAX_BYTES, prepareSeatMcp, readSeatMcp, seatMcpFromEnv, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
+import { SEAT_MCP_EXCLUSIVE_ENV, SEAT_MCP_FILE_ENV, SEAT_MCP_FILE_MAX_BYTES, prepareSeatMcp, readSeatMcp, seatMcpAbsence, seatMcpFromEnv, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
+import { claudeConnector } from "../src/extension.js";
+import { discardLaunchArtifacts } from "@cotal-ai/core";
 
 const { check, finish } = createSuite();
 const CANARY = "canary-7f3c1e9a-not-a-secret";
@@ -155,7 +157,7 @@ function fileSeat(loaded: LiveServer[] = [], envAllow: string[] = ["MY_TOKEN"], 
   const live = [...loaded];
   const f = fakeClaude(loaded);
   const d = claudeMcp({ row: (id) => rows.get(id), live: async () => live, saved, ...(session ? { ask: (r) => f.ask(r) } : {}) });
-  return { root, path: prepared.path, saved, rows, live, d, f };
+  return { root, path: prepared.path!, saved, rows, live, d, f };
 }
 const savedCreate = (name = "docs", replace?: string, fence = open, server?: unknown) =>
   ({ key: key(3), op: "create" as const, persistence: "saved" as const, definition: new Confidential({ ...defn(name), ...(server ? { server } : {}) } as never), fence, ...(replace ? { replace } : {}) });
@@ -264,7 +266,7 @@ const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "r
     && "savedonly" in readSeatMcp(path).servers && !f.dynamic.has("savedonly"), both);
 }
 {
-  const noFile = claudeMcp({ row: () => undefined, live: async () => [] });
+  const noFile = claudeMcp({ row: () => undefined, live: async () => [], noSaved: seatMcpAbsence({})! });
   check("a Claude with no seat file (a person's own connected Claude) offers nothing, and names why",
     noFile.cells().templates.every((t) => typeof t.availability === "object" && /not launched by Cotal/.test(t.availability.locked)));
   check("a launch with no lifecycle or workspace has no seat file, and the seat reads none from an empty env",
@@ -273,5 +275,47 @@ const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "r
   check("the seat file's name never feeds the launch's environment selection: a reference in it is not an operator declaration",
     !readFileSync(new URL("../src/user-mcp.ts", import.meta.url), "utf8").includes("seat-mcp-file")
     && !readFileSync(new URL("../src/setup.ts", import.meta.url), "utf8").includes("seat-mcp-file"));
+}
+console.log("\nclaude exclusive launch");
+{
+  const root = mkdtempSync(join(tmpdir(), "cotal-claude-excl-"));
+  const exclusive = prepareSeatMcp(root, UID, ["MY_TOKEN"], true)!;
+  const ordinary = prepareSeatMcp(root, UID, ["MY_TOKEN"], false)!;
+  check("an exclusive launch gets no seat file and its env says so; control: a non-exclusive launch gets the file and its env",
+    exclusive.path === undefined && exclusive.env[SEAT_MCP_EXCLUSIVE_ENV] === "1" && exclusive.env[SEAT_MCP_FILE_ENV] === undefined
+    && ordinary.path === seatMcpPath(root, UID) && ordinary.env[SEAT_MCP_FILE_ENV] === ordinary.path, { exclusive, ordinary });
+  const exclusiveCells = claudeMcp({ row: () => undefined, live: async () => [], noSaved: seatMcpAbsence(exclusive.env)! }).cells();
+  const ordinaryCells = claudeMcp({ row: () => undefined, live: async () => [], saved: seatMcpFromEnv(ordinary.env)! }).cells();
+  check("saved is not offered on an exclusive seat and the reason names exclusive MCP; control: a non-exclusive seat offers saved",
+    exclusiveCells.templates.every((t) => typeof t.availability === "object" && /exclusive MCP/.test(t.availability.locked) && t.persistence.length === 0)
+    && ordinaryCells.templates.every((t) => t.availability === "enabled" && t.persistence.some((p) => p.value === "saved")));
+}
+{
+  // The real interactive launch, with and without exclusive MCP, in a workspace with a lifecycle.
+  const root = mkdtempSync(join(tmpdir(), "cotal-claude-excl-launch-"));
+  const cwd = join(root, "repo");
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["x.cjs"] } } }));
+  const saved = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, COTAL_HOME: process.env.COTAL_HOME };
+  process.env.CLAUDE_CONFIG_DIR = join(root, "profile");
+  process.env.COTAL_HOME = join(root, "home");
+  mkdirSync(process.env.CLAUDE_CONFIG_DIR);
+  const launch = (mcpServersExclusive: boolean) => claudeConnector.buildLaunch({
+    space: "excl_smoke", name: "seat", events: false, cwd, workspaceRoot: root, lifecycleUid: UID, mcpServersExclusive,
+  }) as { args: string[]; env?: Record<string, string>; artifacts?: string[] };
+  const built: { artifacts?: string[] }[] = [];
+  try {
+    const excl = launch(true);
+    const plain = launch(false);
+    built.push(excl, plain);
+    const seatPath = seatMcpPath(root, UID)!;
+    const configs = (args: string[]) => args.flatMap((a, i) => (a === "--mcp-config" ? [args[i + 1]!] : []));
+    check("an exclusive interactive launch passes no seat-file --mcp-config and no seat-file env; control: a non-exclusive launch passes both",
+      !configs(excl.args).includes(seatPath) && excl.env?.[SEAT_MCP_FILE_ENV] === undefined && excl.env?.[SEAT_MCP_EXCLUSIVE_ENV] === "1"
+      && configs(plain.args).includes(seatPath) && plain.env?.[SEAT_MCP_FILE_ENV] === seatPath, { excl: configs(excl.args), plain: configs(plain.args) });
+  } finally {
+    for (const spec of built) discardLaunchArtifacts(spec.artifacts ?? []);
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
 }
 finish();

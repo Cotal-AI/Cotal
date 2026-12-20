@@ -361,8 +361,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
       // The seat's own MCP file, where saved changes from Cloud live. It is passed as a config file
       // only: never read as operator declarations and never a source of environment names.
-      const seatFile = prepareSeatMcp(opts.workspaceRoot, opts.lifecycleUid, opts.envAllow);
-      if (seatFile) { args.push("--mcp-config", seatFile.path); Object.assign(env, seatFile.env); }
+      // An exclusive seat runs only the servers its launch names, so it gets no seat file.
+      const seatFile = prepareSeatMcp(opts.workspaceRoot, opts.lifecycleUid, opts.envAllow, exclusive);
+      if (seatFile?.path) args.push("--mcp-config", seatFile.path);
+      if (seatFile) Object.assign(env, seatFile.env);
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;
       if (def?.persona) {

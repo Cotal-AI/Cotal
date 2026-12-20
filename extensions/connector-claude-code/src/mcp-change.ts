@@ -25,7 +25,6 @@ import { seatMcpPrivate, writeSeatMcp } from "./seat-mcp-file.js";
 const SESSION = { value: "session", effect: "now" } as const;
 const SAVED = { value: "saved", effect: "next-start" } as const;
 const NO_TOGGLE = "Claude Code keeps enable and disable per project, so they are not offered here";
-const NO_SEAT_FILE = "This Claude Code was not launched by Cotal, so it has no seat file for saved servers";
 const RESERVED = /^cotal(?:-|$)/;
 /** Scopes Claude Code reports for servers that come from somewhere other than a `--mcp-config` file. */
 const NOT_A_SEAT_FILE = new Set(["user", "project", "local", "plugin", "managed", "enterprise", "claudeai", "sdk", "agent"]);
@@ -77,13 +76,15 @@ export interface ClaudeMcpOptions {
   readonly live: () => Promise<readonly LiveServer[] | undefined>;
   /** The seat's own MCP file and the variables a reference in it may name. Absent: no saved changes. */
   readonly saved?: { readonly path: string; readonly refs: ReadonlySet<string> };
+  /** Why the seat has no seat file, shown on a cell that offers nothing. */
+  readonly noSaved?: string;
 }
 
 /** The MCP dispatcher of a Claude Code seat. */
 export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): ReadonlySet<string> } {
   const owned = new Map<string, Record<string, unknown>>();
   const offers: McpPersistenceOffer[] = [...(o.ask ? [SESSION] : []), ...(o.saved ? [SAVED] : [])];
-  const availability = offers.length ? "enabled" as const : { locked: NO_SEAT_FILE };
+  const availability = offers.length ? "enabled" as const : { locked: o.noSaved ?? "This Claude Code has no seat file for saved servers" };
   const template = (transport: McpTemplate["transport"]): McpTemplate => ({ transport, persistence: offers,
     fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: (o.saved?.refs.size ?? 0) > 0 }, availability });
   const toggle = (op: "enable" | "disable"): McpChangeCell => ({ op, persistence: [], availability: { locked: NO_TOGGLE } });

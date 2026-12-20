@@ -12,7 +12,7 @@ import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
 import { mcpInventory, structuredNative } from "./structured-native.js";
 import { claudeMcp } from "./mcp-change.js";
-import { seatMcpFromEnv } from "./seat-mcp-file.js";
+import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-file.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
@@ -94,7 +94,7 @@ async function runStructuredHost(): Promise<void> {
   };
   const seatFile = seatMcpFromEnv(process.env);
   const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
-    ...(seatFile ? { saved: seatFile } : {}) });
+    ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(process.env)! }) });
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native, {
     cells: mcp.cells,
     apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } },

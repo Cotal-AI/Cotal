@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { claudeMcp } from "./mcp-change.js";
-import { seatMcpFromEnv } from "./seat-mcp-file.js";
+import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-file.js";
 import type { MeshAgent, TurnImageStore } from "@cotal-ai/connector-core";
 import type { ClaudeEventPlane } from "./claude-events.js";
 import { claudeCommands } from "./commands.js";
@@ -41,7 +41,8 @@ export function claudeSessionCommands(opts: {
   // An interactive seat has no live MCP write, so it offers saved changes only, and only when Cotal
   // launched it with a seat file.
   const seatFile = seatMcpFromEnv(opts.env);
-  const mcp = seatFile ? claudeMcp({ row: native.mcpRow, live: native.mcpLive, saved: seatFile }) : undefined;
+  // A seat with no file still answers mcp-templates, with every cell locked and the reason named.
+  const mcp = claudeMcp({ row: native.mcpRow, live: native.mcpLive, ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(opts.env)! }) });
   return claudeCommands({
     feed: opts.feed,
     interrupting: opts.interrupting,
@@ -52,7 +53,7 @@ export function claudeSessionCommands(opts: {
     imageDir,
     ...(imageDir === undefined && opts.imageStore ? { imageStore: opts.imageStore } : {}),
     native,
-    ...(mcp ? { mcp: { cells: mcp.cells, apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } } } } : {}),
+    mcp: { cells: mcp.cells, apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } } },
     onStop: (stop) => opts.agent().once("stopping", stop),
     models: {
       catalog: () => listClaudeModels({ resolvedBinaries: { claude: opts.env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),
