@@ -405,6 +405,7 @@ The runtime checks the account rule, the revisions, the cell and the definition 
 It locks create and enable unless exactly one account is signed in to Cotal on this computer account and it owns the agent's space. It reads the sign-ins from the directory the Manager names in `COTAL_SESSION_DIRECTORY`, else from the Cotal home.
 MCP changes have their own slot and their own 64 records, so they never wait behind `native-action`.
 A call that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts.
+A Claude Code seat Cotal launches keeps saved servers in its own MCP file under its private store, passed with `--mcp-config`; only Cotal writes it, under a lock, and refuses a write when the file changed since it was read.
 No definition field reaches a Cotal reply, record or log. The harness may still log parts of one on its own computer. Every refusal carries the detail `ai.cotal.agent.mcp-change` and a fixed reason.
 
 

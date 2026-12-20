@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { prepareSeatMcp } from "./seat-mcp-file.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
@@ -358,6 +359,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
       Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
       pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
+      // The seat's own MCP file, where saved changes from Cloud live. It is passed as a config file
+      // only: never read as operator declarations and never a source of environment names.
+      const seatFile = prepareSeatMcp(opts.workspaceRoot, opts.lifecycleUid, opts.envAllow);
+      if (seatFile) { args.push("--mcp-config", seatFile.path); Object.assign(env, seatFile.env); }
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;
       if (def?.persona) {

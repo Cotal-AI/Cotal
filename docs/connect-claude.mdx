@@ -364,12 +364,20 @@ panel leaves it unlabeled. These rows are read-only. To enable, disable or recon
 install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the seat: the mods API
 does not offer those changes to a plugin.
 
-From Cotal Cloud the owner can add an MCP server to a structured seat's running session with
-`mcp-change`, and remove one Cotal added. Claude Code reports whether it added or removed the server,
-and Cotal reports that. A server whose name Claude Code already runs in any scope is not replaced.
-Claude Code keeps enable and disable per project, so Cotal does not offer them. Values are sent as
-typed: a value containing `${` is refused, because Claude Code would expand it, and a reference to a
-variable is not offered. Saved changes and changes on an interactive seat are not offered yet.
+From Cotal Cloud the owner can add an MCP server to a Claude Code seat that Cotal launched, and
+remove one Cotal added there.
+
+- A saved server goes into the seat's own MCP file, in the seat's private folder, which the launch
+  passes with `--mcp-config`. It takes effect when Claude Code next starts. Both seat modes offer it.
+  The file is removed with the seat, and Cotal never writes the person's own Claude config.
+- A structured seat can also add or remove a server for the running session. Claude Code reports
+  whether it added or removed the server, and Cotal reports that.
+
+A server whose name Claude Code already runs in another scope is not replaced. Claude Code keeps
+enable and disable per project, so Cotal does not offer them. A value containing `${` is refused,
+because Claude Code would expand it. A saved server may name a variable from the seat's approved
+`spawn.env`; any other variable is refused. A Claude you connected yourself has no seat file, so it
+offers no saved servers.
 
 On Claude Code 2.1.333 or later the interactive seat also lists conversation points: each prompt after
 the first that the conversation can return to. The owner can preview a point, then restore it.

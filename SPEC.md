@@ -8761,8 +8761,9 @@ connector that serves no kind, all three answer `unimplemented`, `not-executed`.
 
 **MCP servers.** The owner adds an MCP server to the agent's harness with `mcp-change`, and
 enables, disables or removes one. A server is a local command (`stdio`) or a URL (`http`, `sse`). A
-change lasts for the running session (`session`) or is saved in the harness's own settings for this
-agent on this computer (`saved`). Saved changes never go into a project's files.
+change lasts for the running session (`session`) or is saved for this agent on this computer
+(`saved`). A saved change goes into a file the agent alone owns, or into the harness's own settings
+for this agent; never into a project's files or the person's own settings.
 
 `mcp-templates` says what this runtime offers now: for each transport, which persistence it takes,
 whether it applies `now` or at `next-start`, which fields it carries (`cwd`, `env`, `headers`, `ref`),
