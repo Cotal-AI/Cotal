@@ -404,7 +404,7 @@ A connector opts in with an `mcp` dispatcher on its `commands` option:
 The runtime checks the consent, the revisions, the cell and the definition before it calls `apply`.
 It locks create and enable unless the connector passes the consent: set `mcpConsent` on `MeshAgent`'s options to `launchConsent(env)` from the launch env of a seat Cotal launched, proven by its own launch material and never a link or a hand configuration, which carries `COTAL_MCP_FROM_CLOUD` as the Manager pinned it from `cotal host mcp allow`. A personal or linked connect passes nothing, which is off. The runtime reads no environment for it, and a persona's `spawn.env` cannot set the variable.
 MCP changes have their own slot and their own 64 records in the runtime. A connector may share one native writer between them and its `native-action` MCP actions, as OpenCode does, so one waits for the other there.
-A call that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts.
+The 60 seconds count from the first `fence()` that passes. A call past its fence that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts. A call that has not reached its fence after 60 seconds, because it is still waiting for the connector's writer, is refused `busy`, not executed, and locks nothing; its later `fence()` refuses.
 No definition field reaches a Cotal reply, record or log. A connector may keep what it must resend in memory, as Claude Code's does. The harness may still log parts of a definition on its own computer. Every refusal carries the detail `ai.cotal.agent.mcp-change` and a fixed reason.
 
 

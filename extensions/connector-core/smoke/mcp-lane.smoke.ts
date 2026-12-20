@@ -251,7 +251,8 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   mock.timers.enable({ apis: ["setTimeout"] });
   const { l, d, tpl } = open();
   const t = tpl();
-  d.next = () => new Promise(() => {});
+  // The change passes its fence, then its own write never returns.
+  d.next = (r) => { r.fence(); return new Promise(() => {}); };
   const first = l.change(create(t.revision, 1), budget(), caller());
   mock.timers.tick(10_000); await flush();
   const a = await first;
@@ -262,8 +263,35 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   mock.timers.tick(AGENT_MCP_STUCK_MS); await flush();
   check("after 60 s every cell is locked with the restart reason", tpl().templates.every((x) => typeof x.availability === "object" && /restart/.test(x.availability.locked)));
   const after = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
-  check("the watchdog ends a hung change as a final unknown (control: it read applying before the watchdog)",
+  check("the watchdog ends a hung change past its fence as a final unknown (control: it read applying before the watchdog)",
     before.includes('"applying"') && after.includes('"status":"unknown","final":true'), { before, after });
+  mock.timers.reset();
+}
+{
+  // A change still waiting for the writer (a sign-in OpenCode answers after 70 s) is refused busy at
+  // 60 s, not executed, and locks nothing; the fence it reaches later refuses, so it never writes.
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const { l, d, tpl } = open();
+  const t = tpl();
+  let release!: () => void;
+  const writer = new Promise<void>((r) => { release = r; });
+  let wrote = 0, lateFence: string | undefined;
+  d.next = async (r) => {
+    await writer;
+    try { r.fence(); } catch (e) { lateFence = e instanceof McpRefused ? e.reason : "other"; throw e; }
+    wrote++;
+    return { durable: "not-applicable", live: "proved" };
+  };
+  const queued = l.change(create(t.revision, 1), budget(600_000), caller());
+  mock.timers.tick(AGENT_MCP_STUCK_MS); await flush();
+  const at60 = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
+  mock.timers.tick(10_000); release(); await flush(); await queued;
+  const settled = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
+  const unlocked = tpl().templates.every((x) => x.availability === "enabled");
+  const next = verdict(await l.change(create(tpl().revision, 2, { definition: defn({ name: "after" }) }), budget(), caller()) as never);
+  check("a change still waiting for the writer after 60 s is refused busy, executed false, writes nothing and locks nothing; a change sent after the writer answers is admitted",
+    at60.includes('"status":"refused","reason":"busy","executed":false') && settled.includes('"reason":"busy"') && lateFence === "busy" && wrote === 1
+    && unlocked && next === "applied", { at60, settled, lateFence, wrote, next });
   mock.timers.reset();
 }
 {

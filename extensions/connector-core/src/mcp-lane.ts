@@ -226,17 +226,36 @@ export class McpLane {
     this.busy = true;
     record.state = { status: "applying" };
     // The watchdog is armed before the dispatch, so a dispatcher that never returns still ends its
-    // record as a final unknown. `busy` stays held until the call itself settles.
-    const stuck = setTimeout(() => {
-      this.stuck = true;
-      if (record.state.status === "applying" || record.state.status === "pending") record.state = { status: "unknown", final: true };
-      this.warn("mcp-change: a native call did not return; MCP changes are locked until restart");
-    }, AGENT_MCP_STUCK_MS);
-    stuck.unref?.();
+    // record. Until the change passes its fence it is only waiting for the connector's writer: then
+    // the watchdog refuses it `busy`, not executed, and locks nothing, and the fence it reaches later
+    // refuses. Once past the fence the change's own write is timed from there, and one that does not
+    // return settles a final unknown and locks every cell. `busy` stays held until the call settles.
+    let written = false, abandoned = false;
+    const arm = (): ReturnType<typeof setTimeout> => {
+      const t = setTimeout(() => {
+        if (!written) {
+          abandoned = true;
+          if (record.state.status === "applying" || record.state.status === "pending") record.state = { status: "refused", reason: "busy", executed: false };
+          return;
+        }
+        this.stuck = true;
+        if (record.state.status === "applying" || record.state.status === "pending") record.state = { status: "unknown", final: true };
+        this.warn("mcp-change: a native call did not return; MCP changes are locked until restart");
+      }, AGENT_MCP_STUCK_MS);
+      t.unref?.();
+      return t;
+    };
+    let stuck = arm();
     const fence = (o?: { runs?: boolean }): void => {
+      if (abandoned) throw new McpRefused("busy");
       if ((RUN_OPS.has(input.op) || o?.runs === true) && this.consent() !== "allowed") throw new McpRefused("consent");
       if (this.attached === 0) throw new McpRefused("stopping");
       if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
+      if (!written) {
+        written = true;
+        clearTimeout(stuck);
+        stuck = arm();
+      }
     };
     const call = this.call(input, fence);
     const ended = call.then((evidence) => this.ended(record, input.persistence, evidence), (e: unknown) => this.ended(record, input.persistence, e))
@@ -265,7 +284,7 @@ export class McpLane {
 
   private ended(r: McpRecord, persistence: McpPersistence, result: unknown): void {
     // The watchdog already ended this record: a late answer changes nothing.
-    if (r.state.status === "unknown") return;
+    if (r.state.status === "unknown" || r.state.status === "refused") return;
     if (result instanceof McpRefused) {
       r.state = { status: "refused", reason: result.reason, executed: false };
       return;
