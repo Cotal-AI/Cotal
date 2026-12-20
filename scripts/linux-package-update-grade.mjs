@@ -128,7 +128,8 @@ const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
 export const seatFrameFiles = {
   core: new Set([
     'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
-    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agui-kind.js',
+    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js',
+    'agent-session-steer-schema.js', 'agui-kind.js',
     'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-store.js', 'artifact.js',
     'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
     'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-floor.js', 'broker-identity.js',
