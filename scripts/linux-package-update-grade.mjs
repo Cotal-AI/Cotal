@@ -328,11 +328,25 @@ export function seatStatusCounter(counts, types, order) {
 const statusTypeWords = ['ping', 'staleConnection', 'ldm', 'update', 'slowConsumer', 'forceReconnect', 'close', 'other'];
 const statusOrderWords = new Set(['disconnect', 'reconnect', 'reconnecting', 'error', ...statusTypeWords]);
 
-/** Where the seat's card role came from, as a closed word: its spawn's granted role, none, or unread. Never the role itself. */
-export function seatCardRoleWord(raw) {
+const cardRoleWords = new Set(['card role matches the spawn\'s', 'no role (bind skipped)', 'mismatch']);
+const startWords = new Set(['started', 'start refused']);
+const closedField = (raw, field, words) => {
   let record;
   try { record = JSON.parse(raw); } catch { return 'unread'; }
-  return record?.cardRole === 'from the spawn' || record?.cardRole === 'none' ? record.cardRole : 'unread';
+  return words.has(record?.[field]) ? record[field] : 'unread';
+};
+
+/**
+ * The seat's role case, read from its endpoint's own card against the role its spawn handed it: matching, no role (so
+ * startConsumers skips the TASK bind, endpoint-consumers.ts :154), a mismatch, or unread. Never the role itself.
+ */
+export function seatCardRoleWord(raw) {
+  return closedField(raw, 'cardRole', cardRoleWords);
+}
+
+/** Whether the seat's ep.start() completed: started, start refused, or unread (not yet settled, or an older record). */
+export function seatStartWord(raw) {
+  return closedField(raw, 'start', startWords);
 }
 
 /** The seat's per-type counts of its non-named status events: the eight fields exactly, each a count, or "unread". */
@@ -491,7 +505,7 @@ export function seatFaults(raw) {
   try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
   if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
   return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash), connection: seatConnectionWord(raw),
-    connectionTypes: seatConnectionTypesWord(raw), connectionOrder: seatConnectionOrderWord(raw), cardRole: seatCardRoleWord(raw) };
+    connectionTypes: seatConnectionTypesWord(raw), connectionOrder: seatConnectionOrderWord(raw), cardRole: seatCardRoleWord(raw), start: seatStartWord(raw) };
 }
 
 function crashWord(crash) {
@@ -758,6 +772,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   if (faults?.connectionTypes) lines.push(`seat connection types (not graded): ${faults.connectionTypes}`);
   if (faults?.connectionOrder) lines.push(`seat connection order (not graded): ${faults.connectionOrder}`);
   if (faults?.cardRole) lines.push(`seat card role: ${faults.cardRole}`);
+  if (faults?.start) lines.push(`seat start: ${faults.start}`);
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;
@@ -777,5 +792,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   const verdict = kept.failed ? `FAIL (${kept.failed})` : kept.unproven ? `NOT PROVEN (${kept.unproven})`
     : switched === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
   lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${verdict}`);
+  if (verdict === 'PASS' && faults?.cardRole === 'no role (bind skipped)')
+    lines.push('(c) note: the role bind was not exercised (no role on the card, so the seat skipped the TASK bind); this PASS does not cover it');
   return lines;
 }

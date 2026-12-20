@@ -780,7 +780,8 @@ test('the seat announces the role from its spawn, or none, and records the role 
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
   assert.ok(proof.includes("card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,...(e.COTAL_ROLE?{role:e.COTAL_ROLE}:{}),kind:'agent'}"));
-  assert.ok(proof.includes("record.cardRole=e.COTAL_ROLE?(ep.card.role===e.COTAL_ROLE?'card role matches the spawn\\'s':'mismatch'):(ep.card.role?'mismatch':'no role (bind skipped)');save();"));
+  assert.ok(proof.includes(`record.cardRole=e.COTAL_ROLE?(ep.card.role===e.COTAL_ROLE?"card role matches the spawn's":'mismatch'):(ep.card.role?'mismatch':'no role (bind skipped)');save();`),
+    'double quotes: inside the seat\'s template literal a \\\' would lose its backslash and the seat would not parse');
   assert.ok(!proof.includes("'from the spawn'"));
 });
 
@@ -804,7 +805,7 @@ test('the receipt prints the role case and the start as closed words, never a ro
   const lines = gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'card role matches the spawn\'s', start: 'started' })) }));
   assert.ok(lines.includes('seat card role: card role matches the spawn\'s'));
   assert.ok(lines.includes('seat start: started'));
-  assert.ok(!lines.some(l => l.includes('not exercised')));
+  assert.ok(!lines.some(l => l.startsWith('(c) note: the role bind')), 'a matching role carries no note');
   assert.match(line(lines, 'c'), /: PASS$/);
   assert.ok(gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'u_secret' })) })).includes('seat card role: unread'));
 });
