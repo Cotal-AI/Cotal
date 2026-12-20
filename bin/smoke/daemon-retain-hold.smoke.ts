@@ -329,45 +329,88 @@ if (process.platform === "linux") {
 }
 
 type Reply = { ok: boolean; error?: { code: string; message: string } };
+type SeatCallbacks = { holdHandoffSeats?: () => Promise<void>; releaseHandoffSeats?: () => Promise<void> };
+
+/** A live service over a recording worker with the given seat callbacks; `drive` asks it over one connection. */
+async function retainHarness(label: string, seats: (calls: string[]) => SeatCallbacks,
+  drive: (ask: (frame: Record<string, unknown>) => Promise<Reply>, close: () => void, calls: string[]) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), `retain-hold-${label}-`));
+  for (const dir of ["home", "cotal"]) mkdirSync(join(root, dir), { mode: 0o700 });
+  const paths = daemonPathsFor(join(root, "cotal"), { XDG_RUNTIME_DIR: mkdtempSync("/tmp/retain-hold-rt-") });
+  const calls: string[] = [];
+  const status = (): DaemonStatus => ({ state: "ready", protocol: 1, pid: process.pid, version: "0.0.0-hold", startedAt: "2026-12-20T00:00:00.000Z", uptimeMs: 0 });
+  const unexpected = () => { throw new Error("unexpected call to the recording worker"); };
+  const worker: DaemonRequestWorker & { verifyHeldHandoff(): Promise<boolean> } = {
+    status, snapshotStatus: async () => status(), start() {}, settled: async () => {},
+    async close(retain) { calls.push(`close:${retain()}`); },
+    cancelLogin: unexpected, holdServiceAdmission: unexpected, generationSeats: unexpected,
+    generationPending: () => {}, prepareGenerationRestart: unexpected, abortGenerationRestart: unexpected,
+    async prepareHostedHandoff() { calls.push("prepare"); return true; },
+    abortHostedHandoff() { calls.push("abort"); },
+    async verifyHeldHandoff() { calls.push("verify"); return true; },
+    ...seats(calls),
+    handle: unexpected,
+  };
+  const daemon = await serveDaemon(Object.assign({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-hold", worker: async () => worker,
+    stopAllowed: async () => ({ state: "owned" as const }) }, { retainPlatform: "win32" }));
+  const socket = await openVerified({ paths });
+  const ask = async (frame: Record<string, unknown>): Promise<Reply> => {
+    socket.write(`${JSON.stringify({ v: 1, ...frame })}\n`);
+    return JSON.parse(await readLine(socket, 10_000)) as Reply;
+  };
+  try { await drive(ask, () => socket.destroy(), calls); }
+  finally { socket.destroy(); await daemon.close().catch(() => {}); }
+  return calls;
+}
+const settle = () => new Promise(resolve => setTimeout(resolve, 150));
+const recording = (hold: () => Promise<void> = async () => {}) => (calls: string[]): SeatCallbacks => ({
+  async holdHandoffSeats() { calls.push("hold-seats"); await hold(); },
+  async releaseHandoffSeats() { calls.push("release-seats"); },
+});
+
 if (process.platform === "linux") {
-  for (const [label, seats] of [["placed", async () => {}], ["refused", async () => { throw new Error("a hosted Manager in beta could not hold its seats: effect-in-flight"); }]] as const) {
-    const root = mkdtempSync(join(tmpdir(), `retain-hold-${label}-`));
-    for (const dir of ["home", "cotal"]) mkdirSync(join(root, dir), { mode: 0o700 });
-    const paths = daemonPathsFor(join(root, "cotal"), { XDG_RUNTIME_DIR: mkdtempSync("/tmp/retain-hold-rt-") });
-    const calls: string[] = [];
-    const status = (): DaemonStatus => ({ state: "ready", protocol: 1, pid: process.pid, version: "0.0.0-hold", startedAt: "2026-12-20T00:00:00.000Z", uptimeMs: 0 });
-    const unexpected = () => { throw new Error("unexpected call to the recording worker"); };
-    const worker: DaemonRequestWorker & { verifyHeldHandoff(): Promise<boolean>; holdHandoffSeats(): Promise<void> } = {
-      status, snapshotStatus: async () => status(), start() {}, settled: async () => {},
-      async close(retain) { calls.push(`close:${retain()}`); },
-      cancelLogin: unexpected, holdServiceAdmission: unexpected, generationSeats: unexpected,
-      generationPending: () => {}, prepareGenerationRestart: unexpected, abortGenerationRestart: unexpected,
-      async prepareHostedHandoff() { calls.push("prepare"); return true; },
-      abortHostedHandoff() { calls.push("abort"); },
-      async verifyHeldHandoff() { calls.push("verify"); return true; },
-      async holdHandoffSeats() { calls.push("hold-seats"); await seats(); },
-      handle: unexpected,
-    };
-    const daemon = await serveDaemon(Object.assign({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-hold", worker: async () => worker,
-      stopAllowed: async () => ({ state: "owned" as const }) }, { retainPlatform: "win32" }));
-    const socket = await openVerified({ paths });
-    const ask = async (frame: Record<string, unknown>): Promise<Reply> => {
-      socket.write(`${JSON.stringify({ v: 1, ...frame })}\n`);
-      return JSON.parse(await readLine(socket, 10_000)) as Reply;
-    };
-    try {
-      const probe = await ask({ id: "probe", op: "daemon-retain-stop" });
-      if (label === "placed") {
-        const commit = await ask({ id: "commit", op: "daemon-retain-stop", commit: true });
-        await new Promise(resolve => setTimeout(resolve, 150));
-        check("m4: the probe holds the seats after the handoff, and a verified commit keeps that hold: no abort, a retaining close",
-          probe.ok && commit.ok && calls.indexOf("prepare") < calls.indexOf("hold-seats") && !calls.includes("abort") && calls.includes("close:true"), calls);
-      } else {
-        check("m3s: a seat hold the probe cannot place is refused HANDOFF_UNAVAILABLE and gives the handoff back",
-          probe.ok === false && probe.error?.code === "HANDOFF_UNAVAILABLE" && calls.includes("hold-seats") && calls.includes("abort"), { probe, calls });
-      }
-    } finally { socket.destroy(); await daemon.close().catch(() => {}); }
+  // m15: a service that cannot both hold and release its Managers' new seats refuses the probe before any check.
+  const outcomes: Record<string, { probe?: Reply; calls: string[] }> = {};
+  for (const [label, seats] of [
+    ["both", recording()],
+    ["hold-only", (calls: string[]): SeatCallbacks => ({ async holdHandoffSeats() { calls.push("hold-seats"); } })],
+    ["neither", (): SeatCallbacks => ({})],
+  ] as const) {
+    let probe: Reply | undefined;
+    const calls = await retainHarness(`m15-${label}`, seats, async ask => { probe = await ask({ id: "probe", op: "daemon-retain-stop" }); });
+    outcomes[label] = { probe, calls };
   }
+  const refusedBeforeCheck = (label: string) => outcomes[label]?.probe?.ok === false && outcomes[label]?.probe?.error?.code === "HANDOFF_UNAVAILABLE"
+    && !outcomes[label]!.calls.includes("prepare");
+  check("m15: a service with only the seat hold, or with neither seat callback, refuses the probe HANDOFF_UNAVAILABLE before any check",
+    refusedBeforeCheck("hold-only") && refusedBeforeCheck("neither"), outcomes);
+  check("m15 control: a service with both seat callbacks holds the handoff and the seats",
+    outcomes.both?.probe?.ok === true && outcomes.both.calls.includes("prepare") && outcomes.both.calls.includes("hold-seats"), outcomes.both);
+
+  // m4: a verified commit keeps the seat holds. Its control, on the same harness, is a probe whose connection closes
+  // with no commit: that gives the seats back once.
+  const givenBack = await retainHarness("m4-closed", recording(), async (ask, close) => {
+    await ask({ id: "probe", op: "daemon-retain-stop" });
+    close();
+    await settle();
+  });
+  let probe: Reply | undefined, commit: Reply | undefined;
+  const committed = await retainHarness("m4-placed", recording(), async ask => {
+    probe = await ask({ id: "probe", op: "daemon-retain-stop" });
+    commit = await ask({ id: "commit", op: "daemon-retain-stop", commit: true });
+    await settle();
+  });
+  check("m4: the probe holds the seats after the handoff, and a verified commit keeps that hold: no release, no abort, a retaining close",
+    probe?.ok === true && commit?.ok === true && committed.indexOf("prepare") < committed.indexOf("hold-seats")
+      && !committed.includes("release-seats") && !committed.includes("abort") && committed.includes("close:true"), committed);
+  check("m4 control: a probe whose connection closes with no commit gives the seats back once",
+    givenBack.filter(call => call === "release-seats").length === 1 && givenBack.filter(call => call === "abort").length === 1, givenBack);
+
+  let refused: Reply | undefined;
+  const refusedCalls = await retainHarness("m3s", recording(async () => { throw new Error("a hosted Manager in beta could not hold its seats: effect-in-flight"); }),
+    async ask => { refused = await ask({ id: "probe", op: "daemon-retain-stop" }); await settle(); });
+  check("m3s: a seat hold the probe cannot place is refused HANDOFF_UNAVAILABLE and gives the handoff back",
+    refused?.ok === false && refused.error?.code === "HANDOFF_UNAVAILABLE" && refusedCalls.includes("hold-seats") && refusedCalls.includes("abort"), { refused, refusedCalls });
 }
 
 finish();

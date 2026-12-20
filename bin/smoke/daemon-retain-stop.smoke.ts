@@ -54,6 +54,9 @@ async function harness(label: string, handoffAnswer: () => Promise<boolean>, rev
     async prepareHostedHandoff() { calls.push("prepare"); return handoffAnswer(); },
     abortHostedHandoff() { calls.push("abort"); },
     async verifyHeldHandoff() { calls.push("verify"); return reverify ? reverify() : true; },
+    // The op refuses a worker that cannot hold and release its Managers' new seats; these only record.
+    async holdHandoffSeats() { calls.push("hold-seats"); },
+    async releaseHandoffSeats() { calls.push("release-seats"); },
     handle(request, connection) {
       calls.push(`handed:${request.op}`);
       connection.replyTask(connection.write({ v: 1, id: request.id, ok: true, result: status() }));

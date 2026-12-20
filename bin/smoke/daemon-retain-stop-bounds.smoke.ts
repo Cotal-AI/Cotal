@@ -32,6 +32,9 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
     verify: async () => { calls.push("verify"); return opts.verify ? opts.verify() : true; },
     abort: () => { calls.push("abort"); },
     close: async () => { calls.push("close"); },
+    // The op refuses without seat callbacks; these only record.
+    holdSeats: async () => { calls.push("hold-seats"); },
+    releaseSeats: async () => { calls.push("release-seats"); },
     status, refused: () => {}, log: () => {},
     // The op runs only on Windows; this suite drives it on any host through the injected platform.
     platform: "win32",
