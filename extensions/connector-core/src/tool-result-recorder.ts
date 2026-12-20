@@ -103,11 +103,15 @@ function coordinatesIn(args: string, operation: boolean): Omit<ToolResultEnvelop
  * is what splits a character, and cutting by UTF-16 code units is what leaves a lone surrogate.
  * Each candidate is measured as the serialized document rather than estimated, because JSON
  * escaping makes a character's encoded width depend on the character.
+ *
+ * `max` is REQUIRED and has no default. A default here would be a second statement of a bound only
+ * the journal enforces, and the two numbers would have to agree forever for the document the journal
+ * stores to parse.
  */
 export function toolResultEnvelope(
   coordinates: Omit<ToolResultEnvelope, "result" | "resultBytes" | "resultTruncated">,
   result: string,
-  max: number = TOOL_RESULT_MAX_CONTENT_BYTES,
+  max: number,
 ): string | undefined {
   const resultBytes = byteLength(result);
   const serialize = (kept: string, resultTruncated: boolean): string =>
@@ -143,13 +147,18 @@ export class ToolResultRecorder {
   /** The cursors of the records applied since the last consumed read, so a re-read changes nothing.
    *  Bounded by one batch: {@link consumed} empties it when no record of it can be read again. */
   readonly #applied = new Set<string>();
-  readonly #maxContentBytes: number;
   readonly #maxArgBytes: number;
 
-  constructor(o: { threadId: string; journal?: ToolResultJournal; maxContentBytes?: number; maxArgBytes?: number }) {
+  /**
+   * **The content bound comes from the journal and from nowhere else.** The recorder shortens the
+   * `result` inside its document so the whole document fits, and the journal cuts content at a byte
+   * bound of its own. Two numbers for that one limit is a document cut mid-string and stored as
+   * truncated text that does not parse, so there is one number and the thing that enforces it owns
+   * it. `maxArgBytes` is a different limit: it bounds a buffer this type holds and never stores.
+   */
+  constructor(o: { threadId: string; journal?: ToolResultJournal; maxArgBytes?: number }) {
     this.#threadId = o.threadId;
     this.#journal = o.journal ?? new ToolResultJournal();
-    this.#maxContentBytes = o.maxContentBytes ?? TOOL_RESULT_MAX_CONTENT_BYTES;
     this.#maxArgBytes = o.maxArgBytes ?? TOOL_RESULT_ARGS_MAX_BYTES;
   }
 
@@ -221,7 +230,9 @@ export class ToolResultRecorder {
     this.#pending.delete(event.toolCallId);
     const coordinates = coordinatesIn(call.args, call.operation);
     if (!coordinates) return;
-    const content = toolResultEnvelope(coordinates, event.content, this.#maxContentBytes);
+    // Shortened to the journal's own bound, so `capture` stores the document whole and reports it
+    // untruncated: the answer's truncated flag belongs to the document, which is never cut.
+    const content = toolResultEnvelope(coordinates, event.content, this.#journal.maxContentBytes);
     if (content === undefined) return;
     this.#journal.capture({
       threadId: this.#threadId,

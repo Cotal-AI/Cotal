@@ -100,6 +100,19 @@ export class ToolResultJournal {
     this.#retentionMs = options.retentionMs ?? TOOL_RESULT_MAX_RETENTION_MS;
   }
 
+  /**
+   * The byte bound {@link capture} cuts content at.
+   *
+   * Readable so a writer can shorten its own content to fit rather than have it cut here. A writer
+   * whose content is a structured document needs this number: a byte-exact cut through such a
+   * document leaves one that does not parse, and this type cannot know the difference. One bound,
+   * read from the thing that enforces it, is what keeps a writer's idea of the limit from differing
+   * from the limit.
+   */
+  get maxContentBytes(): number {
+    return this.#maxContentBytes;
+  }
+
   /** Entries currently held, after dropping anything past retention. Bounded by `maxEntries`. */
   size(): number {
     this.#purge();

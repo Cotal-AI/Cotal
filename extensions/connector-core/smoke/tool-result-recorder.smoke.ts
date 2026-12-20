@@ -43,7 +43,8 @@ import {
   type AguiEvent,
 } from "../src/agui.js";
 import { AguiEmitter } from "../src/agui-emitter.js";
-import { TOOL_RESULT_ARGS_MAX_BYTES } from "../src/tool-result-recorder.js";
+import { ToolResultRecorder, TOOL_RESULT_ARGS_MAX_BYTES } from "../src/tool-result-recorder.js";
+import { ToolResultJournal } from "../src/tool-result-journal.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
 import { createClaudeMapper, type ClaudeEntry } from "../../connector-claude-code/src/agui-map.js";
@@ -644,6 +645,77 @@ try {
     c("2.5 CONTROL and the recorded entry still carries no argument text", !JSON.stringify(small).includes("xxxx"));
   });
 
+  // ── 3 THE CONTENT BOUND COMES FROM THE JOURNAL, AND FROM NOWHERE ELSE ──────────────────────────
+  // For a recorded call the answer's own truncated flag must be false: the recorder shortens the
+  // `result` inside its document so the whole document fits, and the journal never cuts the
+  // document. Two independent bounds would break that — a journal bounded smaller than the writer
+  // believes cuts the JSON mid-string and stores it as truncated text that does not parse. So the
+  // recorder reads the bound off the journal it writes to, and these cells drive the same recorder
+  // code over two journals with different bounds.
+  {
+    const coordinates = { endpoint: "com.example.orders", command: "list" };
+    // 4 bytes per character, so it is far past any bound here and a byte cut lands inside one.
+    const wide = "😀".repeat(TOOL_RESULT_MAX_CONTENT_BYTES);
+    const record = (journal: ToolResultJournal, id: string, result: string) => {
+      const recorder = new ToolResultRecorder({ threadId: THREAD, journal });
+      recorder.observe(
+        [
+          toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 }),
+          toolCallArgs({ toolCallId: id, delta: JSON.stringify(coordinates), timestamp: 3 }),
+          toolCallEnd({ toolCallId: id, timestamp: 4 }),
+          toolCallResult({ messageId: `${id}#m`, toolCallId: id, content: result, timestamp: 5 }),
+        ],
+        `cursor-${id}`,
+        () => [CONSENT],
+      );
+      return recorder.read({ threadId: THREAD, toolCallId: id, consentIds: [CONSENT] });
+    };
+
+    const TIGHT = 400;
+    const tightJournal = new ToolResultJournal({ maxContentBytes: TIGHT });
+    c("3 the journal reports the bound it cuts at", tightJournal.maxContentBytes === TIGHT, tightJournal.maxContentBytes);
+    c("3 a default journal reports core's bound", new ToolResultJournal().maxContentBytes === TOOL_RESULT_MAX_CONTENT_BYTES);
+
+    const tight = record(tightJournal, "t-31", wide);
+    const tightEnvelope = envelopeOf(tight);
+    c("3 a recorder over a tightly bounded journal still records", tight.state === "available", tight.state);
+    c("3 the journal did NOT cut the document", tight.state === "available" && tight.truncated === false);
+    c(
+      "3 the whole document fits that journal's own bound",
+      tight.state === "available" && bytes(tight.content) <= TIGHT,
+      tight.state === "available" ? bytes(tight.content) : undefined,
+    );
+    c("3 and it parses through core's parser", tightEnvelope !== undefined);
+    c("3 the shortening is reported inside the document", tightEnvelope?.resultTruncated === true);
+    c("3 with the full result size", tightEnvelope?.resultBytes === bytes(wide), tightEnvelope?.resultBytes);
+    c("3 the stored result is a prefix of the original with no split character", tightEnvelope !== undefined && wide.startsWith(tightEnvelope.result) && !tightEnvelope.result.includes("�"));
+
+    // CONTROL: the same recorder code over a DEFAULT journal writes a far bigger document, so the
+    // bound it used came from the journal rather than from a number of its own.
+    const wideDefault = record(new ToolResultJournal(), "t-32", wide);
+    const defaultEnvelope = envelopeOf(wideDefault);
+    c("3 CONTROL over a default journal the document is bounded by core's limit", wideDefault.state === "available" && bytes(wideDefault.content) <= TOOL_RESULT_MAX_CONTENT_BYTES);
+    c(
+      "3 CONTROL and it is far larger than the tight journal's document, so the bound is the journal's",
+      wideDefault.state === "available" && bytes(wideDefault.content) > TIGHT,
+      wideDefault.state === "available" ? bytes(wideDefault.content) : undefined,
+    );
+    c("3 CONTROL the default journal did not cut it either", wideDefault.state === "available" && wideDefault.truncated === false);
+    c("3 CONTROL its shortening is also reported inside the document", defaultEnvelope?.resultTruncated === true);
+
+    // CONTROL: a result that fits the tight journal whole is stored whole and says so.
+    const inside = record(tightJournal, "t-33", "ok");
+    const insideEnvelope = envelopeOf(inside);
+    c("3 CONTROL a result inside the tight bound is stored whole", insideEnvelope?.result === "ok" && insideEnvelope?.resultTruncated === false, insideEnvelope?.result);
+    c("3 CONTROL and the journal did not cut that document either", inside.state === "available" && inside.truncated === false);
+
+    // The recorder declares no content bound of its own, so the mismatch cannot be reintroduced by
+    // handing it one. Source-read: a removed constructor option has no runtime surface to probe.
+    const source = readFileSync(join(ROOT, "extensions/connector-core/src/tool-result-recorder.ts"), "utf8");
+    const constructorLine = source.split("\n").find((line) => line.includes("constructor(o: {")) ?? "";
+    c("3 (source-read, not exercised) the recorder's constructor takes no content bound of its own", constructorLine.length > 0 && !constructorLine.includes("maxContentBytes"), constructorLine.trim());
+  }
+
   // ── THE HOST SWITCH: OFF BY DEFAULT ────────────────────────────────────────────────────────────
   await block("host-switch", async () => {
     // `fresh` passes the option explicitly, so build this one by hand: the DEFAULT is what is under
@@ -765,7 +837,7 @@ try {
 
   // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
   // tally either way, and "0 failed" from a run that executed nothing is the false green here.
-  const FLOOR = 106;
+  const FLOOR = 120;
   c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
 
   console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);
