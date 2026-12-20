@@ -642,7 +642,7 @@ async function submittedSeat() {
     unsurfaceTurns: (ids: readonly string[]) => { for (const id of ids) { const t = b.turns.get(id); if (t) t.surfaced = false; } },
   };
   let drives = 0;
-  const abandon = (match?: { session: unknown; inboxId: unknown }) => execution === "submitted" &&
+  const abandon = (match?: { session: unknown; inboxId: unknown }) => execution !== "submitted" ? undefined :
     submitted.abandon(agent, () => { execution = undefined; return b.gate.submissionAbandoned(); }, match);
   const seat = {
     agent: {} as never, safeStatus: async () => {}, completeTurn: async () => {}, ack: () => {}, abandon: () => {},
