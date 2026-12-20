@@ -603,6 +603,7 @@ interrupted. Ctrl-C ends it at once with exit 130, as it ends the commands above
 | Observe | [`invoke`](cli-endpoints-reference.mdx#endpoint-control) | Legacy, hidden from `cotal help`: invoke one native command; `endpoint invoke` replaces it |
 | Observe | [`watch`](cli-observation.mdx#watch) | Follow authorized activity without starting, stopping or attaching agents |
 | Observe | [`console`](cli-observation.mdx#console) | Legacy, hidden from `cotal help`: the protocol TUI; `watch` replaces it |
+| Manager | [`host`](cli-agents-reference.mdx#host-mcp) | Check or change whether this computer allows MCP servers from Cloud for new agents |
 | Manager | [`runtimes`](cli-agents-reference.mdx#runtimes) | List the agent runtimes the manager can spawn through and whether each is reachable |
 | Manager | [`reconcile-gate`](cli-maintenance.mdx#reconcile-gate) | Hidden from `cotal help`, which lists `manager reconcile`: unfreeze an issuance gate left frozen by a crashed restart when the successor cannot boot-heal it (holder gone, complete CONNZ sweep) |
 | Manager | [`deregister-instance`](cli-endpoints-reference.mdx#endpoint-deregister) | Hidden from `cotal help`: the old spelling of `endpoint deregister`, which refuses and names it |
