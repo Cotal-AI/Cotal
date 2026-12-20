@@ -773,24 +773,52 @@ test('the fixture connector passes the spawn\'s granted role as COTAL_ROLE, the 
   assert.ok(!/COTAL_ROLE: '/.test(launch), 'never a constant');
 });
 
-test('the seat announces the role from its spawn, or none, and records which as a closed word', async () => {
+// The role case is read from the endpoint's own card after construction, against the role the spawn handed the seat. With no
+// role, startConsumers skips the TASK bind (endpoint-consumers.ts :154 guards on card.role), so (c) could pass with the bind
+// never run: the receipt says so. Whether ep.start() completed is recorded too, with the start's own outcome unchanged.
+test('the seat announces the role from its spawn, or none, and records the role case from the endpoint\'s own card', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
   assert.ok(proof.includes("card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,...(e.COTAL_ROLE?{role:e.COTAL_ROLE}:{}),kind:'agent'}"));
-  assert.ok(proof.includes("cardRole:e.COTAL_ROLE?'from the spawn':'none'"));
+  assert.ok(proof.includes("record.cardRole=e.COTAL_ROLE?(ep.card.role===e.COTAL_ROLE?'card role matches the spawn\\'s':'mismatch'):(ep.card.role?'mismatch':'no role (bind skipped)');save();"));
+  assert.ok(!proof.includes("'from the spawn'"));
 });
 
-test('the receipt prints the seat card role as from the spawn, none or unread, never the role itself', async () => {
-  const { seatFaults, seatCardRoleWord } = await grade();
-  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'from the spawn' })), 'from the spawn');
-  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'none' })), 'none');
+test('the seat records whether ep.start() completed, and a refused start still rejects as before', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes("await ep.start().then(()=>{record.start='started';save();},error=>{record.start='start refused';try{save();}catch{}throw error;});"));
+  assert.ok(!proof.includes(';await ep.start();'), 'the bare start is replaced, not doubled');
+});
+
+test('the receipt prints the role case and the start as closed words, never a role name', async () => {
+  const { seatFaults, seatCardRoleWord, seatStartWord } = await grade();
+  for (const w of ['card role matches the spawn\'s', 'no role (bind skipped)', 'mismatch']) assert.equal(seatCardRoleWord(seatRecord({ cardRole: w })), w);
   assert.equal(seatCardRoleWord(seatRecord({})), 'unread', 'an older record');
-  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'worker' })), 'unread', 'a role name is never printed');
+  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'default' })), 'unread', 'a role name is never printed');
+  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'from the spawn' })), 'unread');
   assert.equal(seatCardRoleWord('{'), 'unread');
-  const lines = gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'from the spawn' })) }));
-  assert.ok(lines.includes('seat card role: from the spawn'));
-  assert.ok(gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'u_secret' })) })).includes('seat card role: unread'));
+  for (const w of ['started', 'start refused']) assert.equal(seatStartWord(seatRecord({ start: w })), w);
+  assert.equal(seatStartWord(seatRecord({})), 'unread', 'not started yet, or an older record');
+  assert.equal(seatStartWord(seatRecord({ start: 'u_secret' })), 'unread');
+  const lines = gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'card role matches the spawn\'s', start: 'started' })) }));
+  assert.ok(lines.includes('seat card role: card role matches the spawn\'s'));
+  assert.ok(lines.includes('seat start: started'));
+  assert.ok(!lines.some(l => l.includes('not exercised')));
   assert.match(line(lines, 'c'), /: PASS$/);
+  assert.ok(gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'u_secret' })) })).includes('seat card role: unread'));
+});
+
+test('a (c) pass with no role on the card says the role bind was not exercised', async () => {
+  const { seatFaults } = await grade();
+  const note = '(c) note: the role bind was not exercised (no role on the card, so the seat skipped the TASK bind); this PASS does not cover it';
+  const skipped = gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'no role (bind skipped)', start: 'started' })) }));
+  assert.match(line(skipped, 'c'), /: PASS$/, '(c) is graded as before');
+  assert.ok(skipped.includes(note));
+  assert.ok(skipped.indexOf(note) > skipped.findIndex(l => l.startsWith('(c) same seat')), 'printed with the verdict');
+  const failed = gradeReceipt(timer({ rows: [], seatFaults: seatFaults(seatRecord({ cardRole: 'no role (bind skipped)' })) }));
+  assert.doesNotMatch(line(failed, 'c'), /: PASS$/);
+  assert.ok(!failed.includes(note), 'only a pass carries the note');
 });
 
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
