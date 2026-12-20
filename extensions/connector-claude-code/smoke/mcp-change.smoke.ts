@@ -181,8 +181,9 @@ console.log("\nclaude cells");
   check("a value with ${ and a reference are refused field-unsupported; a literal value maps",
     refused instanceof McpRefused && refused.reason === "field-unsupported" && refRefused instanceof McpRefused
     && (claudeServerConfig({ name: "a", server: { transport: "stdio", command: "s", env: { T: { value: "v" } } } }) as { env: Record<string, string> }).env.T === "v");
-  check("setServersVerdict: errors win, then added, then removed; a reply without lists is silent",
-    setServersVerdict({ added: ["a"], removed: [], errors: { a: "x" } }, "a") === "error" && setServersVerdict({ added: ["a"], removed: [] }, "a") === "added"
+  check("setServersVerdict: errors without the lists is error, added plus errors is added-failed, then added, then removed; a reply without lists is silent",
+    setServersVerdict({ errors: { a: "x" } }, "a") === "error" && setServersVerdict({ added: [], removed: [], errors: { a: "x" } }, "a") === "error"
+    && setServersVerdict({ added: ["a"], removed: [], errors: { a: "x" } }, "a") === "added-failed" && setServersVerdict({ added: ["a"], removed: [] }, "a") === "added"
     && setServersVerdict({ added: [], removed: ["a"] }, "a") === "removed" && setServersVerdict({}, "a") === "silent");
 }
 {
