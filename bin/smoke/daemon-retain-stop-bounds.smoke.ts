@@ -25,7 +25,7 @@ function deferred<T>() {
 }
 
 /** One service-side op with recording deps. `limits` are the injected bounds the fix adds. */
-function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise<boolean>; observe?: () => Promise<{ state: "owned" }>; limits: Record<string, number> }) {
+function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise<boolean>; observe?: () => Promise<{ state: "owned" }>; limits: Record<string, unknown> }) {
   const calls: string[] = [];
   const deps = {
     prepare: async () => { calls.push("prepare"); return opts.prepare(); },
@@ -33,6 +33,8 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
     abort: () => { calls.push("abort"); },
     close: async () => { calls.push("close"); },
     status, refused: () => {}, log: () => {},
+    // The op runs only on Windows; this suite drives it on any host through the injected platform.
+    platform: "win32",
     ...opts.limits,
   } as Deps;
   const op = createRetainStop(deps);
@@ -160,6 +162,16 @@ const reply = (frames: Frame[], id: string) => frames.find(frame => frame.id ===
   await pause(200);
   check("o3: a provenance read that finishes after the probe was answered never starts the check of the Managers",
     reply(a.frames, "p")?.ok === false && s.count("prepare") === 0 && s.count("abort") === 0, { frames: a.frames, calls: s.calls });
+}
+
+{
+  const s = service({ prepare: async () => true, limits: { platform: "linux" } });
+  const a = s.open();
+  a.probe("p");
+  await pause(50);
+  const answer = reply(a.frames, "p");
+  check("P1: on any platform but Windows the probe is refused HANDOFF_UNAVAILABLE by name, before any check of the Managers",
+    answer?.ok === false && answer.error?.code === "HANDOFF_UNAVAILABLE" && /only on Windows/.test(answer.error.message) && s.count("prepare") === 0, { answer, calls: s.calls });
 }
 
 finish();

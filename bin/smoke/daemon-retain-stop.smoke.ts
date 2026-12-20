@@ -59,8 +59,9 @@ async function harness(label: string, handoffAnswer: () => Promise<boolean>, rev
       connection.replyTask(connection.write({ v: 1, id: request.id, ok: true, result: status() }));
     },
   };
-  const daemon = await serveDaemon({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-retain", worker: async () => worker,
-    stopAllowed: async () => ({ state: "owned" }) });
+  // The op runs only on Windows; this suite drives it from Linux through the injected platform.
+  const daemon = await serveDaemon(Object.assign({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-retain", worker: async () => worker,
+    stopAllowed: async () => ({ state: "owned" as const }) }, { retainPlatform: "win32" }));
   const connect = async () => {
     const socket = await openVerified({ paths });
     const ask = async (frame: Record<string, unknown>): Promise<Reply> => {

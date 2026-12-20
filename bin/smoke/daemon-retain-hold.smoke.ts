@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as admission from "../daemon/manager-admission.js";
 import { GenerationRefusalError, parseGenerationRefusalReason } from "../daemon/manager-children.js";
+import { decodeExternalFrame } from "../daemon/manager-supervisor.js";
 import { createHostedManagers, type Live } from "../daemon/manager.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
@@ -20,7 +21,9 @@ const { check, finish } = createSuite();
 
 type Child = { readonly name: string };
 type Call = (child: Child, attemptId: string, op: string) => Promise<unknown>;
-type SeatHold = (live: Map<string, Live>, attempts: Map<Child, string>, call: Call) => Promise<void>;
+/** The retry loop a failed abort is handed to (generationRetries' keep and settle). */
+type Retries = { keep(child: Child, attemptId: string, error?: unknown): void; settle(child: Child, attemptId: string): void };
+type SeatHold = (live: Map<string, Live>, attempts: Map<Child, string>, call: Call, retries?: Retries) => Promise<void>;
 // Looked up by name, so each cell fails by itself while the hold does not exist yet.
 const lookup = admission as unknown as Record<string, unknown>;
 const holdRetainedSeats = lookup.holdRetainedSeats as SeatHold | undefined;
@@ -125,9 +128,9 @@ function managerStandIn() {
     const result = frame as { kind?: string; ok?: boolean; reason?: string };
     if (result.kind === "machine-generation-result") reply = result;
   });
-  const call = async (attemptId: string, op: string) => {
+  const call = async (attemptId: string, op: string, reason?: string) => {
     reply = {};
-    await handle({ kind: "machine-generation", attemptId, op });
+    await handle({ kind: "machine-generation", attemptId, op, ...(reason ? { reason } : {}) });
     if (reply.ok === true) return undefined;
     if (op === "hold-service") throw new GenerationRefusalError("hold-service", parseGenerationRefusalReason(reply.reason));
     throw new Error(`${op} refused`);
@@ -168,6 +171,103 @@ function managerStandIn() {
     placed === undefined && during.ok === false && after.ok === true, { placed, during, after });
 }
 
+{
+  // Three Managers that each answer slowly: held one after another this takes three answers, held together one.
+  const { live } = hosted("alpha", "beta", "gamma");
+  const { sent, call } = channel(async (_child, op) => { if (op === "hold-service") await new Promise(resolve => setTimeout(resolve, 300)); });
+  const attempts = new Map<Child, string>();
+  const began = performance.now();
+  const failed = holdRetainedSeats ? await attempt("m10", () => holdRetainedSeats(live, attempts, call)) : "absent";
+  const elapsed = performance.now() - began;
+  check("m10: Managers that answer slowly are held together, so the hold takes about one answer, not one per Manager",
+    failed === undefined && sent.filter(frame => frame.op === "hold-service").length === 3 && attempts.size === 3 && elapsed < 600, { failed, elapsed, sent });
+}
+
+{
+  const { live, children } = hosted("alpha", "beta");
+  const { sent, call } = channel(async (child, op) => {
+    if (child === children[1] && op === "hold-service") throw new GenerationRefusalError("hold-service", parseGenerationRefusalReason("effect-in-flight"));
+    if (child === children[0] && op === "abort") throw new Error("hosted Manager did not confirm the generation request; retrying without stopping it");
+  });
+  const attempts = new Map<Child, string>();
+  const kept: { space: string; attemptId: string }[] = [];
+  const retries: Retries = { keep: (child, attemptId) => { kept.push({ space: child.name, attemptId }); }, settle: () => {} };
+  const failed = holdRetainedSeats ? await attempt("m11", () => holdRetainedSeats(live, attempts, call, retries)) : "absent";
+  const alphaHold = sent.find(frame => frame.space === "alpha" && frame.op === "hold-service");
+  check("m11: an abort that fails while a refused hold is given back goes to the retry loop under its own attempt, and stays recorded",
+    failed !== undefined && failed !== "absent" && failed.includes("beta")
+      && kept.length === 1 && kept[0]?.space === "alpha" && kept[0].attemptId === alphaHold?.attemptId && attempts.get(children[0]!) === alphaHold?.attemptId, { failed, kept, sent });
+}
+
+{
+  // A rollback restores the previous service, of the same version. The Manager tells supervisors apart by process,
+  // not by version, so the restored service's first frame releases the hold as a new one's would.
+  const { live } = hosted("alpha");
+  const m = managerStandIn();
+  const attempts = new Map<Child, string>();
+  const placed = holdRetainedSeats ? await attempt("m12", () => holdRetainedSeats(live, attempts, (_child, attemptId, op) => m.call(attemptId, op))) : "absent";
+  const during = await m.startSeat();
+  await m.adoptedByNextService();
+  const after = await m.startSeat();
+  check("m12: after a rollback restores the previous service, its adoption releases the hold and the Manager admits a new seat",
+    placed === undefined && during.ok === false && after.ok === true, { placed, during, after });
+}
+
+{
+  const frame = { kind: "machine-generation", attemptId: "d1", op: "hold-service" };
+  const withWord = decodeExternalFrame({ ...frame, reason: "update" });
+  const without = decodeExternalFrame(frame);
+  const unknown = decodeExternalFrame({ ...frame, reason: "later" });
+  check("d1: the unit passes a hold-service reason word it knows on to the Manager", withWord?.reason === "update", { withWord });
+  check("d2: guard: a hold-service with no reason word is accepted as it is today", JSON.stringify(without) === JSON.stringify(frame), { without });
+  check("d3: a hold-service with an unknown reason word is still accepted, without the word", unknown !== undefined && !("reason" in unknown) && unknown.op === "hold-service", { unknown });
+}
+
+const UNFINISHED = "A Cotal update didn't finish. Run the Cotal installer again; new agents can start once it finishes.";
+{
+  const m = managerStandIn();
+  await m.call("r1", "hold-service", "update");
+  const during = await m.startSeat();
+  check("r1: a Manager held for an update refuses a new seat saying the update didn't finish and how to end it",
+    during.ok === false && String(during.error) === UNFINISHED, { during });
+}
+
+{
+  // An older unit rebuilds the frame from the fields it knows, so the word never reaches the Manager.
+  const m = managerStandIn();
+  await m.call("r2", "hold-service");
+  const during = await m.startSeat();
+  check("r2: guard: a hold with no reason word, as an older unit delivers it, keeps today's refusal",
+    during.ok === false && /background service controls are in progress/.test(String(during.error)), { during });
+}
+
+if (process.platform === "linux") {
+  const root = mkdtempSync(join(tmpdir(), "retain-hold-l1-"));
+  for (const dir of ["home", "cotal"]) mkdirSync(join(root, dir), { mode: 0o700 });
+  const paths = daemonPathsFor(join(root, "cotal"), { XDG_RUNTIME_DIR: mkdtempSync("/tmp/retain-hold-rt-") });
+  const calls: string[] = [];
+  const status = (): DaemonStatus => ({ state: "ready", protocol: 1, pid: process.pid, version: "0.0.0-hold", startedAt: "2026-12-20T00:00:00.000Z", uptimeMs: 0 });
+  const unexpected = () => { throw new Error("unexpected call to the recording worker"); };
+  // A worker with no re-check of a held handoff, as the Linux owner of a split worker is.
+  const worker: DaemonRequestWorker = {
+    status, snapshotStatus: async () => status(), start() {}, settled: async () => {}, close: async () => {},
+    cancelLogin: unexpected, holdServiceAdmission: unexpected, generationSeats: unexpected,
+    generationPending: () => {}, prepareGenerationRestart: unexpected, abortGenerationRestart: unexpected,
+    async prepareHostedHandoff() { calls.push("prepare"); return true; },
+    abortHostedHandoff() { calls.push("abort"); },
+    handle: unexpected,
+  };
+  const daemon = await serveDaemon(Object.assign({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-hold", worker: async () => worker,
+    stopAllowed: async () => ({ state: "owned" as const }) }, { retainPlatform: "win32" }));
+  const socket = await openVerified({ paths });
+  try {
+    socket.write(`${JSON.stringify({ v: 1, id: "l1", op: "daemon-retain-stop" })}\n`);
+    const answer = JSON.parse(await readLine(socket, 10_000)) as { ok: boolean; error?: { code: string } };
+    check("L1: guard: a service whose worker cannot re-check a held handoff refuses the probe HANDOFF_UNAVAILABLE before any hold",
+      answer.ok === false && answer.error?.code === "HANDOFF_UNAVAILABLE" && calls.length === 0, { answer, calls });
+  } finally { socket.destroy(); await daemon.close().catch(() => {}); }
+}
+
 type Reply = { ok: boolean; error?: { code: string; message: string } };
 if (process.platform === "linux") {
   for (const [label, seats] of [["placed", async () => {}], ["refused", async () => { throw new Error("a hosted Manager in beta could not hold its seats: effect-in-flight"); }]] as const) {
@@ -188,7 +288,8 @@ if (process.platform === "linux") {
       async holdHandoffSeats() { calls.push("hold-seats"); await seats(); },
       handle: unexpected,
     };
-    const daemon = await serveDaemon({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-hold", worker: async () => worker, stopAllowed: async () => ({ state: "owned" }) });
+    const daemon = await serveDaemon(Object.assign({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-hold", worker: async () => worker,
+      stopAllowed: async () => ({ state: "owned" as const }) }, { retainPlatform: "win32" }));
     const socket = await openVerified({ paths });
     const ask = async (frame: Record<string, unknown>): Promise<Reply> => {
       socket.write(`${JSON.stringify({ v: 1, ...frame })}\n`);
