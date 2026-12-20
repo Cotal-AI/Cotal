@@ -40,6 +40,16 @@ export const SELECTION_MAX_ITEMS = 32;
 
 const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
+/** Freeze a value and everything it holds, keeping its declared type. An exported collection that is
+ *  not deep-frozen is a shared singleton any consumer can mutate for every other consumer in the
+ *  process; `pnpm smoke:frozen-exports` refuses one. `agent-endpoint-schema.ts` keeps its own copy for
+ *  the generated schemas. */
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value))
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  return Object.freeze(value);
+}
+
 function fail(message: string): never {
   throw new Error(`conversation selection: ${message}`);
 }
@@ -115,7 +125,7 @@ export function conversationSelection(input: {
  *  no channels and no role. It is not a selection: {@link checkConversationSelection} refuses it. The
  *  CLI opens a baseline request with it on a signed-in mesh and refuses it on every other, so an empty
  *  list never becomes a local default persona's full grant. */
-export const CONVERSATION_BASELINE: ConversationSelection = { v: 1, channels: [], role: null, capabilities: [], endpoints: [] };
+export const CONVERSATION_BASELINE: ConversationSelection = deepFreeze({ v: 1, channels: [], role: null, capabilities: [], endpoints: [] });
 
 export const isConversationBaseline = (value: unknown): boolean => JSON.stringify(value) === JSON.stringify(CONVERSATION_BASELINE);
 
@@ -124,7 +134,7 @@ export const isConversationBaseline = (value: unknown): boolean => JSON.stringif
 export type ConversationSuggested = readonly ("run" | "spawn")[];
 
 /** The one list stock sends: both items, ascending. */
-export const CONVERSATION_SUGGESTED: ConversationSuggested = ["run", "spawn"];
+export const CONVERSATION_SUGGESTED: ConversationSuggested = deepFreeze(["run", "spawn"]);
 
 /** Accept only a non-empty, strictly ascending list of `run` and `spawn`, so the wire grammar is one
  *  rule: `["run"]`, `["spawn"]` or `["run","spawn"]`. An authority answers anything else with 400. */
