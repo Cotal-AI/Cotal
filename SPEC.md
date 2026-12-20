@@ -956,55 +956,108 @@ is still retained, so nothing of this channel's was lost there. `unknown` means 
 establish that. It is not a claim that something was lost.
 
 **The forward read.** A continuity claim needs a lower bound, and the newest-page read has none, so a
-`readHistory` that claims one takes a `position` and reads **forward** from it, oldest first. The position
-is the plugin channel position of a post the caller already received: it names the channel, the route
-epoch and the sequence, because a bare number does not say which route it came from and a position from a
-superseded epoch must be refused rather than compared. A request whose position names a different epoch is
-refused like any other changed-route read.
+`readHistory` that claims one takes a `position` and reads **forward** from it, oldest first.
+
+**A position is opaque.** It is a value the daemon sealed, which the caller stores and returns. It is
+never a number the caller reads or builds. The stream position it stands for is held inside the seal, and
+the seal is bound to the space, the channel, the route epoch and the caller principal, its owner and
+actor. Seal and bindings are checked on every use under §9 item 6. A forged position, one minted for
+another channel or space, one from a superseded epoch, and one presented by a different principal are all
+refused.
+
+A sequence number cannot serve as the position, even one the caller was given. Every plugin channel in a
+space shares `EXT_<space>`, so the distance between two of this channel's sequences counts the posts every
+other plugin channel wrote in between, including channels the caller is not a member of and cannot read.
+Handing the caller a number with each post would publish that count on every page. A mediated reader sees
+a stream sequence today only at a mention point, and this section does not widen that. Serving raw numbers
+is possible and is the **owner's decision**, not this document's default.
+
+**Every eligible post the reply returns carries its own position.** One per post, not one per page: a
+caller that handled part of a page and not the rest resumes at the post it reached, and a page-level value
+cannot say which that was. A page returning A2 and A4, where A2 is sent and A4 is rate limited, resumes at
+A2's position. The positions are minted inside the same snapshot that produced the page, and both trims
+below keep the position on every post the page still carries. The snapshot's own last stream position is
+never minted and never returned, as a position or as a field: on an empty page, or after trailing traffic
+on sibling channels, it would report how much those siblings have written.
 
 A request with **no** `position` is the newest-page browse, unchanged: it returns the newest posts that
-fit and carries no continuity field. That is a different request from a position whose sequence is zero,
-which is a resume from the beginning and does claim continuity. A client distinguishes the two by whether
+fit and carries no continuity field. That is a different request from the start position below, which is a
+resume from the channel's beginning and does claim continuity. A client distinguishes the two by whether
 the field is present, never by its value.
 
-**The position is validated against the caller's own posts.** A continuity-claiming `position` names
-either zero or a sequence the snapshot still holds as a post on the requested channel's subject. Any
-other sequence is **refused**, with no page and no continuity field.
+**Validation runs after the access check.** The read's access test runs first and its refusals are
+unchanged. Only then is the position opened. A position the daemon accepts must name a post of the
+requested channel in this snapshot, or stand for that channel's start under the rule below. Anything else
+is **refused**, with no page and no continuity field.
 
-Without that rule the field is an oracle rather than one bit. A caller that may name any sequence can
-place its position inside a gap between two of its own posts and read the answer, repeat with a
-different sequence, and narrow down which sibling position was removed and when. The validated form
-leaks nothing, because a caller already knows which sequences are its own channel's posts: it was given
-them. A refusal tells it only something it could derive from the pages it already holds.
+**A position refusal is separate from an access refusal.** The two tell the caller different things: an
+access refusal says this caller may not read this channel, and a position refusal says it may read the
+channel but cannot continue from the point it named, which calls for re-activation rather than a grant. A
+client must not collapse them. A position refusal carries no part of the position, and an access refusal
+says nothing about whether the position would have been valid.
 
-A caller whose anchor has since been evicted is refused by the same rule, which is correct rather than a
-wedge: it can no longer prove continuity from that point, and its recovery is the one already described
-below, to browse with no position and anchor again on the next post it receives.
+**A position is not an authorization.** The principal in the seal says which caller minted it, so another
+caller cannot replay it. It does not stand in for the access check, which runs against the caller's
+current lifecycle on every use. A caller whose access was withdrawn after its position was minted is
+refused by the access test, before the position is opened.
 
-**The interval is the page, not the stream.** The interval a reply proves runs from the position's
-sequence plus one to the sequence of the **last post the reply returns**.
+Sealing the position also keeps the continuity field from becoming an oracle. A caller that could name any
+position could place one inside a gap between two of its own posts, read the answer, repeat, and narrow
+down which sibling position was removed and when. A caller can only present positions the daemon gave it,
+for posts it legitimately holds, so the bit can be observed over those intervals and not aimed at a chosen
+one.
+
+**An evicted anchor.** A caller whose position names a post the snapshot no longer holds is refused like
+any other invalid position, and that refusal ends the claim: continuity cannot be established from that
+point, and nothing the caller can do on its own restores it. The caller holds and reports that. It must
+not browse and adopt the next post it sees. Adopting that post would step over every post between the
+evicted anchor and the new one, which is the loss this section exists to make visible, and it would arrive
+labelled `intact`. Resuming is an explicit re-activation, which records new start evidence and states in
+the open that the interval before it is not covered.
+
+**The interval is the page, not the stream.** The interval a reply proves runs from one past the stream
+sequence the request's position stands for, to the sequence of the **last post the reply returns**. Both
+bounds are the daemon's own reading of sealed values; neither appears in the reply as a number.
 
 A caller advances its position through the posts it has **successfully handled**, in order, and never to
 the end of a page it has not finished. A page proves its interval; it does not license a jump over a post
 the caller could not process, and a caller that advanced on delivery rather than on handling would lose
-that post exactly as an eviction would. On an empty page it keeps the position it sent. Where the page reaches the
+that post the way an eviction would.
+
+**A post the caller itself wrote is handled by recognizing it.** `readHistory` returns the caller's own
+valid sends, which `recallChannel` does not, and the forward page keeps that. A caller that wrote A2
+through the bridge and reads forward over A1, A2, A3 handles A2 by matching it to its own send, advances
+over it with no outward action, and then handles A3 once. A takeover whose predecessor had handled only
+its own echoes still holds a real position, at the last echo, and resumes at A3 without re-sending A2 and
+without skipping A3.
+
+On an empty page the caller keeps the position it sent. Where the page reaches the
 end of the snapshot, the daemon walks internally to the snapshot's last sequence, and still returns only
 `intact` or `unknown`. The snapshot's last sequence is never returned, as a cursor or as a field: on an
 empty page, or after trailing traffic on sibling channels, it would report how much those siblings have
 written.
 
-**A truncated page cannot certify a suffix.** The read trims to fit twice, by count and by bytes, and both
-trims must take from the newest end of a forward page rather than the oldest. Where a trim has removed
-posts of this channel that the walk reached and the page does not carry, the reply carries `unknown`:
-the posts it returns are a suffix of the window, and a suffix proves nothing about the part dropped
-below it. This is about the channel's own posts that the walk saw and the page omits, not about the
-first returned sequence sitting above the position's: a sibling occupying that position is the ordinary
-case and does not by itself make the window incomplete. The ordered prefix the daemon walked and the
-payload it returns are the same posts of this channel, or the reply does not claim `intact`.
+**What a trim removes.** The read trims to fit twice, by count and by bytes, and both trims take from the
+**newest** end of a forward page. What the page returns is therefore an ordered prefix of what the walk
+reached, beginning at the position, and the interval the reply proves ends at the last post the page
+carries. A walk that reached A2, A3 and A4 and trims A4 proves A2 and A3 and answers `intact`; the caller
+advances to A3's position and asks again.
+
+An earlier form of this rule answered `unknown` whenever a trim dropped a post the walk had reached, and
+it was wrong twice over. It described the returned posts as a suffix, which a newest-end trim never
+produces, and it made every full page `unknown`, so a caller whose backlog was larger than one page could
+never drain it: each read would deny the continuity it was reading forward to establish.
+
+`unknown` belongs to a page that is not a prefix of the walk. The newest-end rule forbids that shape and
+an implementation must not produce it. It is not about the first returned post sitting above the
+position: a sibling occupying the next stream position is the ordinary case and says nothing about this
+channel. The ordered prefix the daemon walked and the payload it returns are the same posts of this
+channel, or the reply does not claim `intact`.
 
 **Both eviction shapes count.** A sequence evicted by a per-subject limit leaves a gap inside the retained
 span; messages evicted from the front of the stream leave no gap at all, because they move the retained
-floor instead. So `intact` requires the retained floor to be at or below the position's sequence plus one
+floor instead. So `intact` requires the retained floor to be at or below one past the sequence the
+position stands for
 **and** every sequence in the interval to be present. A rule that counts gaps alone answers `intact` over
 an evicted prefix.
 
@@ -1019,25 +1072,52 @@ first read, a replacement browsing one page sees only the newest of them, and an
 earlier one entirely. Anchoring on what arrived would silently adopt a start above the real one and
 advance over the gap.
 
-Start evidence is one of two things, both decided from the **same snapshot** that decides whether the
-channel is empty and where the start boundary falls:
+**Activation is a request, and it is the only thing that mints a start.** A caller with no position on a
+channel sends `readHistory` for that channel with `start` set and no `position`. The daemon runs the
+channel's access test, and only then takes **one** snapshot and decides from it both whether the channel
+is empty and where this caller's start falls. The reply carries a `position` and nothing else about the
+stream:
 
-- the channel's own last post at activation, its join frontier, which is a position in the ordinary sense
-  and valid under the rule above; or
-- on a channel with no post at activation, a **start token** the daemon seals, bound to the space, the
-  channel, the route epoch and the caller principal, its owner and actor. The snapshot position it stands
-  for is held inside the seal and is never a number the caller reads. Seal and bindings are checked on
-  every use under §9 item 6. A forged token, one from another channel or space, one from a superseded
-  epoch, and one presented by a different principal are all refused the way an invalid position is, and
-  no new start is minted for the presenting caller.
+- on a channel that has a post at activation, the position of that last post, the caller's join frontier;
+- on a channel with no post at activation, a **start position** standing for the empty channel's
+  boundary, sealed and bound like any other position.
 
-The token binds the principal rather than a lifecycle, so an ordinary restart does not strand a reader.
-A takeover or restart that happens **before** the first delivery inherits whichever of the two the
-predecessor held. A takeover or restart with a **saved position** resumes from it and never re-anchors:
-re-anchoring would skip a post published before the new subscription took effect.
+Both are ordinary positions from the caller's side. It cannot tell which it holds, and it has no reason
+to: the two differ only in what the seal contains.
 
-A browse with no position is not start evidence and never becomes it. A position of zero keeps its
-meaning, a resume from the beginning, and is never upgraded into a start.
+An activation the daemon refuses carries nothing. No position, no continuity field, and no statement of
+whether the channel was empty. The access refusal and the activation refusal stay separate, as above.
+
+**An activation whose reply is lost recovers the same start.** A caller repeats an activation when it
+could not store the reply, and the channel may have gained posts in between. A second activation must not
+hand back a boundary above the first, or the caller starts after posts the first activation already
+covered, with nothing saying so.
+
+Activation is therefore resolved by **binding**: a stable identifier the caller persists before it
+activates and declares in the request. A repeated activation for a binding the daemon has already
+resolved returns the **same** start it returned before, re-sealed for the presenting principal, for as
+long as that start is still a position the snapshot holds. Where it is no longer held, the activation is
+refused rather than replaced, and the caller is told that continuity from its original start is no longer
+available. A later non-empty frontier is never substituted for a lost empty start.
+
+The binding identifies and nothing more. It never authorizes and it never proves a boundary. The access
+test runs on every activation against the caller's current lifecycle, and a binding presented by a
+principal that may not read the channel is refused by that test before anything is resolved. What the
+binding settles is only which of two activations is a retry of one.
+
+**Reselection is a new binding.** A caller that deliberately starts again, rather than recovering a lost
+reply, declares a new binding and receives a new start at the current boundary. The two cases are told
+apart by the identifier the caller presents, and by nothing the daemon infers: a repeat of the old binding
+is a retry, a new binding is a reselection, and there is no timeout or heuristic between them. Reselection
+states in the open that the interval before the new start is not covered.
+
+A position binds the principal rather than a lifecycle, so an ordinary restart does not strand a reader.
+A takeover or restart **before** the first delivery repeats the predecessor's activation under the same
+binding and receives the same start. A takeover or restart with a **saved position** resumes from it and
+never re-activates: re-activating would skip a post published before the new subscription took effect.
+
+A browse with no position is not start evidence and never becomes it. The start position keeps its
+meaning, a resume from the channel's beginning, and a browse is never upgraded into one.
 
 **The budget is positions, not time.** The daemon examines at most `continuityWalkPositions` stream
 positions for one reply, default `10000`, settable by the operator with a floor of `1000`. Exceeding it
