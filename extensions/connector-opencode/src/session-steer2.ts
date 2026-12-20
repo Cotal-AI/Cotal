@@ -12,7 +12,7 @@
  * launch started, and only once the owned session is attached.
  */
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
-import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
+import { OpenCodeBodyError, OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { ownerMessageId } from "./sent-runs.js";
 
@@ -102,9 +102,11 @@ export class IdleGate {
     private readonly publish: () => Promise<void>,
     private readonly publishWorking: () => Promise<void>,
   ) {}
-  /** A send was written: the seat shows `working` from that moment. */
-  acquired(): void {
-    void this.publishWorking();
+  /** A send was written. Its last release shows `idle` again unless a turn runs then. Only an idle
+   *  seat shows `working` for it: a running turn publishes its own status, `waiting` included. */
+  acquired(running: boolean): void {
+    this.held = true;
+    if (!running) void this.publishWorking();
   }
   /** A turn ended. */
   async turnEnded(): Promise<void> {
@@ -131,7 +133,7 @@ const IDLE_PROBE_MS = 2_000;
 export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
   const release = sessionSteerRelease(deps.version);
   const waiting: Waiting = new Map();
-  const held = new Set<{ release(): void }>();
+  const held = new Set<{ session: string; release(): void }>();
   const settledWaiters = new Set<() => void>();
   let notify = (): void => {};
   let deleted: string | undefined;
@@ -155,6 +157,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     deps.passThrough.add(messageId);
     let probe: ReturnType<typeof setTimeout> | undefined;
     const entry = {
+      session,
       release: () => {
         if (!held.delete(entry)) return;
         clearTimeout(probe);
@@ -165,6 +168,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     };
     held.add(entry);
     const ask = (): void => {
+      if (!held.has(entry)) return;
       probe = setTimeout(() => void deps.idle(session).then((idle) => (idle ? entry.release() : ask()), ask), IDLE_PROBE_MS);
       probe.unref?.();
     };
@@ -176,7 +180,12 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     event(ev) {
       if (ev.type === "session.deleted") {
         const id = (ev.data as { sessionID?: unknown } | undefined)?.sessionID;
-        if (typeof id === "string" && id === deps.session()) { deleted = id; notify(); }
+        if (typeof id === "string" && id === deps.session()) {
+          deleted = id;
+          // A deleted session ends its holds: the probe, the pass-through id and the hook count.
+          for (const h of [...held]) if (h.session === id) h.release();
+          notify();
+        }
         return;
       }
       if (ev.type !== "session.inbox.enqueued") return;
@@ -237,9 +246,12 @@ function sessionSteerDispatcher(
           if (reply?.data?.id === messageId) admitted(messageId, reply.data.sessionID, reply.data);
         },
         (e: unknown) => {
-          // Only OpenCode's own HTTP answer releases the seat. Any other failure, a time limit or a
-          // socket closed after the body went, leaves the outcome open until OpenCode reports idle.
-          if (e instanceof OpenCodeHttpError) busy.release();
+          // A received status is OpenCode's answer and releases the seat. A 2xx whose body was lost
+          // is not a failure: the admission event decides, as for a body that names no matching item.
+          if (e instanceof OpenCodeBodyError && e.status >= 200 && e.status < 300) return busy.release();
+          // Any other failure, a time limit or a socket closed after the body went, leaves the
+          // outcome open until OpenCode reports idle or deletes the session.
+          if (e instanceof OpenCodeHttpError || e instanceof OpenCodeBodyError) busy.release();
           else busy.unanswered();
           if (!waiting.has(messageId)) return;
           detach();
