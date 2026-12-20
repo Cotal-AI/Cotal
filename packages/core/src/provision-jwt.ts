@@ -4,6 +4,7 @@ import { decode, encodeOperator, encodeAccount, encodeUser, fmtCreds, type Accou
 import { createOperator, createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { token, principalKey, principalTags, assertInboxConnId, DEV_OWNER, presenceKeySubject, type DeprovisionTarget, connzRequestSubject, accountCensusInboxPrefix } from "./subjects.js";
 import { type EpCapability } from "./endpoint-grants.js";
+import type { CallForbid } from "./call-forbid.js";
 import { assertServeGrantMintable, finalizeServeIssuance, type EpServeGrant, type EpIssuanceGate } from "./endpoint-service.js";
 import { parseServiceConnectionBinding, type ServiceConnectionBinding } from "./service-gate.js";
 import { SERVICE_ACCESS_TTL_SECONDS } from "./service-authority-limits.js";
@@ -462,6 +463,10 @@ export interface MintOpts {
   denySubscribe?: string[];
   /** Channels and patterns a post forbid denies on publish (SPEC 15.4). */
   denyPublish?: string[];
+  /** The `call` forbids stored against the principal: each names one endpoint instance and its commands. The
+   *  mint denies every request form that can reach them and drops the grants those denies cover (SPEC 15.4). Only
+   *  the profiles that carry caller rails accept it. Omitted or empty leaves the credential as built. */
+  callForbids?: readonly CallForbid[];
   /** The actors of the principal's own owner whose event channels its read forbids leave open. A
    *  read deny that overlaps a wide payload or event row replaces that row with one per actor. */
   eventActors?: string[];
