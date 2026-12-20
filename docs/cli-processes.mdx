@@ -1820,9 +1820,10 @@ ends when the connection closes.
 A Windows setup that finds live seats can stop the service and keep its hosted Managers running for
 the new service to adopt. It sends `daemon-retain-stop` on one connection. That request checks that
 every hosted Manager is a separate unit the next service can adopt, and holds that handoff on the
-connection for up to 120 seconds. If that check takes more than 60 seconds, the request is refused
-with `HANDOFF_UNAVAILABLE` saying the check did not finish, and a later request is refused until the
-check ends. `daemon-retain-stop` with `commit: true` on the same connection checks the handoff again
+connection for up to 120 seconds. The service first confirms that the native service launched it.
+If that confirmation and the check together take more than 60 seconds, the request is refused saying
+which one did not finish: `DEPENDENCY_UNAVAILABLE` for the confirmation, `HANDOFF_UNAVAILABLE` for the
+check. A later request is refused until an unfinished check ends. `daemon-retain-stop` with `commit: true` on the same connection checks the handoff again
 and closes the service with the Managers left running. If the second check takes more than 20 seconds,
 the commit is refused with `HANDOFF_CHANGED` saying the check did not finish, the hold is released and
 the service keeps running. A refusal leaves the

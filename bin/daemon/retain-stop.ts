@@ -21,12 +21,14 @@ export const RETAIN_HOLD_MS = 120_000;
  *  commit's reply, so the refusal reaches it while it still waits; the re-check only reads, so abandoning it is safe. */
 export const RETAIN_COMMIT_BOUND_MS = 20_000;
 
-/** How long the probe's check may run before its requester is answered. Setup waits 70 s for the probe's reply. The
- *  check itself is never abandoned: it holds the handoff fence until it settles, and only then is the fence given back. */
+/** How long the probe may run before its requester is answered: the launch provenance read and the check of the
+ *  Managers together. Setup waits 70 s for the probe's reply. The check itself is never abandoned: it holds the handoff
+ *  fence until it settles, and only then is the fence given back. */
 export const RETAIN_PROBE_BOUND_MS = 60_000;
 
 type Observation = boolean | { state: "owned" | "not-owned" | "unknown" } | undefined;
 type Code = "DEPENDENCY_UNAVAILABLE" | "HANDOFF_UNAVAILABLE" | "HANDOFF_NOT_HELD" | "HANDOFF_CHANGED";
+type Refusal = [code: Code, message: string];
 
 interface Deps {
   /** The real handoff check; it releases its own fence when it answers false or throws. */
@@ -80,42 +82,50 @@ export function createRetainStop(deps: Deps) {
         deps.refused();
         return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
       };
+      // One bound covers the launch provenance read and the check of the Managers. The requester is answered at the
+      // bound or when the work settles, whichever comes first; the check itself keeps its fence until it settles.
       const probe = async (id: string) => {
-        const observation = await observe();
-        if (!(typeof observation === "object" ? observation.state === "owned" : observation === true))
-          return refuse(id, "DEPENDENCY_UNAVAILABLE", typeof observation === "object" && observation.state === "unknown"
-            ? "the daemon native launch provenance is still unknown; it was not stopped"
-            : "the daemon has no verified native launch provenance; it was not stopped");
-        if (!deps.verify) return refuse(id, "HANDOFF_UNAVAILABLE", "this service cannot re-verify a held handoff; it was not stopped");
-        if (probing) return refuse(id, "HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped");
-        if (committed || holder) return refuse(id, "HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped");
-        probing = true;
-        // The check keeps the fence until it settles, whoever stopped waiting for it; `answered` is the requester's side.
         let answered = false;
-        const checked = deps.prepare().then(held => {
+        let stage: "provenance" | "check" = "provenance";
+        const work = async (): Promise<Refusal | "held" | undefined> => {
+          const observation = await observe();
+          // Answered at the bound while the read ran: the check never starts.
+          if (answered) return undefined;
+          if (!(typeof observation === "object" ? observation.state === "owned" : observation === true))
+            return ["DEPENDENCY_UNAVAILABLE", typeof observation === "object" && observation.state === "unknown"
+              ? "the daemon native launch provenance is still unknown; it was not stopped"
+              : "the daemon has no verified native launch provenance; it was not stopped"];
+          if (!deps.verify) return ["HANDOFF_UNAVAILABLE", "this service cannot re-verify a held handoff; it was not stopped"];
+          if (probing) return ["HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped"];
+          if (committed || holder) return ["HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped"];
+          probing = true;
+          stage = "check";
+          let held: boolean;
+          try { held = await deps.prepare(); }
+          catch (error) {
+            probing = false;
+            return answered ? undefined : ["HANDOFF_UNAVAILABLE", `${error instanceof Error ? error.message : String(error)}; it was not stopped`];
+          }
           probing = false;
           // A late or orphaned `true` is given back here, once, by the check that took the fence.
           if (held && (answered || gone())) { deps.abort(); return undefined; }
-          return held;
-        }, (error: unknown) => {
-          probing = false;
-          if (answered) return undefined;
-          return error instanceof Error ? error : new Error(String(error));
-        });
-        // The requester is answered at the bound or when the check settles, whichever comes first.
-        const held = await new Promise<Awaited<typeof checked> | typeof TIMED_OUT>(resolve => {
-          const timer = setTimeout(() => { answered = true; resolve(TIMED_OUT); }, probeBoundMs);
-          void checked.then(value => {
+          return held ? "held" : ["HANDOFF_UNAVAILABLE", "this service cannot keep all of its hosted Managers running; it was not stopped"];
+        };
+        const outcome = await new Promise<Refusal | "held" | undefined | typeof TIMED_OUT>(resolve => {
+          const settle = (value: Refusal | "held" | undefined | typeof TIMED_OUT) => {
             if (answered) return;
-            clearTimeout(timer);
             answered = true;
+            clearTimeout(timer);
             resolve(value);
-          });
+          };
+          const timer = setTimeout(() => settle(TIMED_OUT), probeBoundMs);
+          void work().then(settle, (error: unknown) => settle(["HANDOFF_UNAVAILABLE", `${error instanceof Error ? error.message : String(error)}; it was not stopped`]));
         });
-        if (held === TIMED_OUT) return refuse(id, "HANDOFF_UNAVAILABLE", `the check of the hosted Managers did not finish in ${seconds(probeBoundMs)}; it was not stopped`);
-        if (held === undefined) return;
-        if (held instanceof Error) return refuse(id, "HANDOFF_UNAVAILABLE", `${held.message}; it was not stopped`);
-        if (!held) return refuse(id, "HANDOFF_UNAVAILABLE", "this service cannot keep all of its hosted Managers running; it was not stopped");
+        if (outcome === TIMED_OUT) return stage === "provenance"
+          ? refuse(id, "DEPENDENCY_UNAVAILABLE", `the check of this service's launch provenance did not finish in ${seconds(probeBoundMs)}; it was not stopped`)
+          : refuse(id, "HANDOFF_UNAVAILABLE", `the check of the hosted Managers did not finish in ${seconds(probeBoundMs)}; it was not stopped`);
+        if (outcome === undefined) return;
+        if (outcome !== "held") return refuse(id, ...outcome);
         holder = key;
         expiry = setTimeout(release, holdMs);
         expiry.unref();
