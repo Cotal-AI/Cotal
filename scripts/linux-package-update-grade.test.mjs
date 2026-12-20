@@ -501,7 +501,7 @@ test('the seat counts its connections through the endpoint\'s own onConnection o
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
   assert.ok(proof.includes('onConnection:nc=>{record.connection.connections++;save();'));
-  assert.ok(proof.includes('void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}'));
+  assert.ok(proof.includes('void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection,record.connectionTypes,record.connectionOrder);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}'));
 });
 
 // After a reconnect the grant is re-minted for the new connection, whose history-reader names differ from the old one's. A refused
@@ -700,6 +700,65 @@ test('the seat passes taskStream, taskDurable and its own role \'worker\', and t
   assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream,taskStream},e.COTAL_SPACE)'));
   assert.ok(proof.includes('{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:\'worker\'})'));
   assert.ok(proof.includes("role:'worker',kind:'agent'"), 'the role passed is the one the stand-in announces');
+});
+
+// The run counted "error 1, other 1". The "other" events are now named by nats-core 3.4.0's own status types (heartbeats.js :53,
+// nats.js :111, protocol.js :428-762, :954), and every event is placed relative to the refusal: the first status error carrying a
+// PermissionViolationError, which is how the broker's -ERR reaches the client (protocol.js :675-692). No names, subjects or times.
+const STATUS = s => ({ type: s });
+test('each status event that is not a named count is counted by its nats-core type, the rest as other', async () => {
+  const { seatStatusCounter } = await grade();
+  const counts = { connections: 0, disconnect: 0, reconnect: 0, reconnecting: 0, error: 0, other: 0 };
+  const types = {}, order = { before: {}, refusal: {}, after: {} };
+  const count = seatStatusCounter(counts, types, order);
+  for (const s of ['ping', 'ping', 'staleConnection', 'ldm', 'update', 'slowConsumer', 'forceReconnect', 'close', 'u_secret', 'disconnect']) count(STATUS(s));
+  count({});
+  assert.deepEqual(counts, { connections: 0, disconnect: 1, reconnect: 0, reconnecting: 0, error: 0, other: 10 }, 'the six counts are unchanged');
+  assert.deepEqual(types, { ping: 2, staleConnection: 1, ldm: 1, update: 1, slowConsumer: 1, forceReconnect: 1, close: 1, other: 2 });
+});
+
+test('each status event is placed before, at or after the refusal', async () => {
+  const { seatStatusCounter } = await grade();
+  const counts = { connections: 0, disconnect: 0, reconnect: 0, reconnecting: 0, error: 0, other: 0 };
+  const types = {}, order = { before: {}, refusal: {}, after: {} };
+  const count = seatStatusCounter(counts, types, order);
+  const refusal = { type: 'error', error: Object.assign(new Error('Permissions Violation for Publish to "u_secret"'), { name: 'PermissionViolationError' }) };
+  count(STATUS('ping')); count({ type: 'error', error: Object.assign(new Error('x'), { name: 'ProtocolError' }) }); count(refusal);
+  count(STATUS('update')); count(refusal);
+  assert.deepEqual(order, { before: { ping: 1, error: 1 }, refusal: { error: 1 }, after: { update: 1, error: 1 } });
+  assert.ok(!JSON.stringify(order).includes('secret'));
+});
+
+test('the order and types read as closed words, and an older or malformed record reads unread', async () => {
+  const { seatConnectionTypesWord, seatConnectionOrderWord } = await grade();
+  const raw = extra => seatRecord(extra);
+  const types = { ping: 3, staleConnection: 0, ldm: 0, update: 1, slowConsumer: 0, forceReconnect: 0, close: 0, other: 0 };
+  assert.equal(seatConnectionTypesWord(raw({ connectionTypes: types })), 'ping 3, staleConnection 0, ldm 0, update 1, slowConsumer 0, forceReconnect 0, close 0, other 0');
+  assert.equal(seatConnectionTypesWord(raw({})), 'unread', 'an older record');
+  assert.equal(seatConnectionTypesWord(raw({ connectionTypes: { ...types, server: 1 } })), 'unread', 'an extra field');
+  assert.equal(seatConnectionTypesWord(raw({ connectionTypes: { ...types, ping: -1 } })), 'unread');
+  const order = { before: { ping: 2, error: 1 }, refusal: { error: 1 }, after: {} };
+  assert.equal(seatConnectionOrderWord(raw({ connectionOrder: order })), 'before the refusal: error 1, ping 2; at the refusal: error 1; after the refusal: none');
+  assert.equal(seatConnectionOrderWord(raw({ connectionOrder: { before: { ping: 1 }, refusal: {}, after: {} } })),
+    'before the refusal: ping 1; at the refusal: none; after the refusal: none');
+  assert.equal(seatConnectionOrderWord(raw({})), 'unread');
+  assert.equal(seatConnectionOrderWord(raw({ connectionOrder: { before: { 'u_secret': 1 }, refusal: {}, after: {} } })), 'unread', 'a type outside the set');
+  assert.equal(seatConnectionOrderWord(raw({ connectionOrder: { before: {}, refusal: {} } })), 'unread', 'a missing phase');
+});
+
+test('the receipt prints the types and the order without grading them, and the seat keeps them', async () => {
+  const { seatFaults } = await grade();
+  const faults = seatFaults(seatRecord({ connection: { connections: 1, disconnect: 0, reconnect: 0, reconnecting: 0, error: 1, other: 1 },
+    connectionTypes: { ping: 1, staleConnection: 0, ldm: 0, update: 0, slowConsumer: 0, forceReconnect: 0, close: 0, other: 0 },
+    connectionOrder: { before: { ping: 1 }, refusal: { error: 1 }, after: {} } }));
+  const lines = gradeReceipt(timer({ seatFaults: faults }));
+  assert.ok(lines.includes('seat connection types (not graded): ping 1, staleConnection 0, ldm 0, update 0, slowConsumer 0, forceReconnect 0, close 0, other 0'));
+  assert.ok(lines.includes('seat connection order (not graded): before the refusal: ping 1; at the refusal: error 1; after the refusal: none'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('const count=(${seatStatusCounter.toString()})(record.connection,record.connectionTypes,record.connectionOrder);'));
+  assert.ok(proof.includes('connectionTypes:{ping:0,staleConnection:0,ldm:0,update:0,slowConsumer:0,forceReconnect:0,close:0,other:0},connectionOrder:{before:{},refusal:{},after:{}}'));
 });
 
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
