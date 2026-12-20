@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { Confidential, McpRefused } from "@cotal-ai/connector-core";
 import { claudeMcp, claudeServerConfig, setServersVerdict, type LiveServer } from "../src/mcp-change.js";
-import { mcpInventory } from "../src/structured-native.js";
+import { mcpInventory, structuredNative } from "../src/structured-native.js";
 import { SEAT_MCP_FILE_MAX_BYTES, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
 import { SEAT_MCP_EXCLUSIVE_ENV, SEAT_MCP_FILE_ENV, seatMcpAbsence, seatMcpFromEnv, seatMcpLaunch } from "../src/seat-mcp-launch.js";
 import { savedMcpRows, type SavedServer } from "../src/seat-mcp-rows.js";
@@ -20,7 +20,7 @@ import { storedEntryVerdict } from "../src/claude-mcp-config.js";
 import { interactiveNative } from "../src/interactive-native.js";
 import { interactiveSeatConsent } from "../src/seat-consent.js";
 import { claudeConnector } from "../src/extension.js";
-import { LAUNCH_MATERIAL_ENV, discardLaunchArtifacts } from "@cotal-ai/core";
+import { CONTROL_PROTOCOL_VERSION, LAUNCH_MATERIAL_ENV, discardLaunchArtifacts, discardLaunchMaterial, writeLaunchMaterial } from "@cotal-ai/core";
 
 const { check, finish } = createSuite();
 const CANARY = "canary-7f3c1e9a-not-a-secret";
@@ -220,7 +220,7 @@ function fileSeat(o: { loaded?: LiveServer[]; envAllow?: string[]; session?: boo
   const view = () => { ids = new Map(); return savedMcpRows(saved, live, salt, ids); };
   const rowOf = (name: string) => view().find((x) => x.title === name)?.id;
   const d = claudeMcp({ row: (id) => f.rows.get(id), savedRow: (id) => ids.get(id), live: async () => live, saved,
-    ...(o.complete === false ? { complete: () => false } : {}), ...(o.session ? { ask: (r) => f.ask(r) } : {}) });
+    complete: () => o.complete !== false, ...(o.session ? { ask: (r) => f.ask(r) } : {}) });
   return { root, path: saved.path, saved, live, d, f, rowOf, launch, launched, artifacts };
 }
 const savedCreate = (name = "docs", replace?: string, fence: (o?: { runs?: boolean }) => void = open, server?: unknown) =>
@@ -484,7 +484,7 @@ console.log("\nclaude stored entries, scopes and views");
     const live: LiveServer[] = [{ name: "mine", scope, status: "connected" }];
     const ids = new Map<string, SavedServer>();
     const rows = savedMcpRows(saved, live, salt, ids);
-    const d = claudeMcp({ row: () => undefined, savedRow: (id) => ids.get(id), live: async () => live, saved });
+    const d = claudeMcp({ row: () => undefined, savedRow: (id) => ids.get(id), live: async () => live, complete: () => true, saved });
     const id = rows.find((r) => r.title === "mine")!.id;
     return { r: await refusal(d.apply(savedCreate("mine", id, open, { transport: "stdio", command: `v-${scope}` }))), text: rows.find((r) => r.title === "mine")!.description };
   };
@@ -556,13 +556,93 @@ console.log("\nclaude stored entries, scopes and views");
   void notified;
 }
 {
-  // Z1 for the interactive worker: only a Cotal launch reads the consent.
-  const launched = { [LAUNCH_MATERIAL_ENV]: "/tmp/m.json", COTAL_CONTROL_SOCKET: "/tmp/c.sock" };
-  check("a link and a hand-configured interactive seat with COTAL_MCP_FROM_CLOUD=1 are off (control: a launched seat with 1 is allowed, with 0 off)",
+  // P6: no mod, and a policy read that fails, still show the saved rows and remove one.
+  const s = fileSeat();
+  await s.d.apply(savedCreate("a1"));
+  await s.d.apply(savedCreate("a2"));
+  const failing = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {}, request: async () => { throw new Error("policy failed"); } };
+  for (const [label, feedOf] of [["no mod", () => undefined], ["a failed policy read", () => failing]] as const) {
+    const native = interactiveNative(feedOf as never, undefined, s.saved);
+    native.watchNative?.(() => {});
+    await new Promise((r) => setTimeout(r, 20));
+    const name = label === "no mod" ? "a1" : "a2";
+    const row = (await native.read({ kind: "mcp", limit: 20 })).items.find((r) => r.title === name);
+    const d = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete, saved: s.saved });
+    const removed = row ? await d.apply(savedRemove(row.id)) : undefined;
+    check(`with ${label}, the seat offers mcp, its saved rows show and a saved remove works, and saved create is not offered`,
+      native.kinds.has("mcp") && native.unsupported?.() === undefined && removed?.durable === "proved" && !(name in held(s.path))
+      && d.cells().templates.every((t) => t.persistence.length === 0), { kinds: [...native.kinds], removed });
+  }
+  const bare = interactiveNative(() => undefined);
+  check("(control) with no seat file and no mod, nothing is offered", !bare.kinds.has("mcp") && bare.unsupported?.() !== undefined);
+}
+{
+  // P9: the structured seat's saved create follows its last mcp_status read.
+  const s = fileSeat();
+  let inventory = false;
+  const native = structuredNative(async () => (inventory ? { mcpServers: [] } : {}), () => "default", undefined, undefined, undefined, s.saved);
+  const d = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete, saved: s.saved });
+  await native.read({ kind: "mcp", limit: 20 });
+  const without = d.cells().templates.every((t) => t.persistence.length === 0);
+  inventory = true;
+  await native.read({ kind: "mcp", limit: 20 });
+  const withList = d.cells().templates.some((t) => t.persistence.some((p) => p.value === "saved"));
+  const noCallback = claudeMcp({ row: () => undefined, live: async () => [], saved: s.saved }).cells().templates.every((t) => t.persistence.length === 0);
+  check("a status reply with no inventory renders the saved page and offers no saved create; after one with an inventory, it is offered; no callback means incomplete",
+    without && withList && noCallback, { without, withList, noCallback });
+}
+{
+  // P7 and P8: 256 entries per file, compact writes, and a worst-case report that the seat still reads.
+  const s = fileSeat();
+  const entries: Record<string, unknown> = {};
+  for (let i = 0; i < 256; i++) entries[`s${i}`] = { type: "stdio", command: "c", args: [] };
+  writeFileSync(s.path, JSON.stringify({ mcpServers: entries }));
+  const r257 = await refusal(s.d.apply(savedCreate("one-more", undefined, open, { transport: "stdio", command: "c" })));
+  check("a saved create that would add a 257th entry refuses full (control: the file of 256 reads)", r257 === "full" && Object.keys(readSeatMcp(s.path).servers).length === 256, r257);
+  entries.s256 = { type: "stdio", command: "c", args: [] };
+  writeFileSync(s.path, JSON.stringify({ mcpServers: entries }));
+  let over = "read";
+  try { readSeatMcp(s.path); } catch { over = "refused"; }
+  const overLaunch = s.launched();
+  check("a file of 257 entries is refused whole and the launch passes no copy", over === "refused" && overLaunch.args.length === 0, over);
+  // Worst case under both bounds: 256 malformed entries with the longest names a full file allows.
+  const worst: Record<string, unknown> = {};
+  const nameLen = Math.floor((SEAT_MCP_FILE_MAX_BYTES - 64) / 256) - 8;
+  for (let i = 0; i < 256; i++) worst[`${String(i).padStart(3, "0")}${"n".repeat(nameLen - 3)}`] = 0;
+  const text = JSON.stringify({ mcpServers: worst });
+  writeFileSync(s.path, text);
+  const artifacts: string[] = [];
+  const launch = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: [], childEnv: {}, exclusive: false, consent: true, operator: ["cotal"] }, artifacts)!;
+  const report = seatMcpFromEnv({ ...launch.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report;
+  check("a full file of 256 malformed entries gives a report the seat reads back, with all 256 rows",
+    text.length <= SEAT_MCP_FILE_MAX_BYTES && report !== undefined && Object.keys(report.entries).length === 256, { size: text.length });
+  discardLaunchArtifacts(artifacts);
+  // P8: a compact file near the cap with a malformed sibling; removing the sibling succeeds.
+  const near: Record<string, unknown> = { broken: 1 };
+  const big = "x".repeat(4000);
+  for (let i = 0; Buffer.byteLength(JSON.stringify({ mcpServers: near })) < SEAT_MCP_FILE_MAX_BYTES - 5000; i++) near[`f${i}`] = { type: "stdio", command: big, args: [] };
+  writeFileSync(s.path, JSON.stringify({ mcpServers: near }));
+  const ids = new Map<string, SavedServer>();
+  const rows = savedMcpRows({ path: s.path }, [], Buffer.alloc(32, 9), ids);
+  const brokenRow = rows.find((r) => [...ids.entries()].some(([id, v]) => id === r.id && v.name === "broken"))!;
+  const d = claudeMcp({ row: () => undefined, savedRow: (id) => ids.get(id), live: async () => [], complete: () => true, saved: { path: s.path, refs: new Set(), report: { operator: [], entries: {} } } });
+  const removed = await d.apply(savedRemove(brokenRow.id));
+  const pastCap = await refusal(d.apply(savedCreate("toobig", undefined, open, { transport: "stdio", command: big, args: [big, big] })));
+  check("writes are compact: removing a malformed sibling from a compact file near the cap succeeds (control: a create past the cap refuses full)",
+    removed.durable === "proved" && !readFileSync(s.path, "utf8").includes("\n") && pastCap === "full", { removed, pastCap });
+}
+{
+  // Z1 and Z4 for the interactive worker: only launch material it parsed, carrying the control key,
+  // reads the consent.
+  const material = writeLaunchMaterial({ servers: "nats://127.0.0.1:4222", controlKey: "k".repeat(43), controlVersion: CONTROL_PROTOCOL_VERSION });
+  const launched = { [LAUNCH_MATERIAL_ENV]: material, COTAL_CONTROL_SOCKET: "/tmp/c.sock" };
+  check("a link, a hand-configured seat and a whitespace pointer with a direct key, each with COTAL_MCP_FROM_CLOUD=1, are off (control: a launched seat with 1 is allowed, with 0 off)",
     interactiveSeatConsent({ COTAL_LINK: "cotal://t@127.0.0.1:4222/s", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
     && interactiveSeatConsent({ COTAL_NAME: "hand", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
+    && interactiveSeatConsent({ [LAUNCH_MATERIAL_ENV]: "  ", COTAL_CONTROL_SOCKET: "/tmp/c.sock", COTAL_CONTROL_KEY: "k".repeat(43), COTAL_CONTROL_VERSION: "1", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
     && interactiveSeatConsent({ ...launched, COTAL_LINK: "cotal://t@127.0.0.1:4222/s", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
     && interactiveSeatConsent({ ...launched, COTAL_MCP_FROM_CLOUD: "1" }) === "allowed" && interactiveSeatConsent({ ...launched, COTAL_MCP_FROM_CLOUD: "0" }) === "off");
+  discardLaunchMaterial(material);
 }
 
 console.log("\nclaude exclusive launch");
