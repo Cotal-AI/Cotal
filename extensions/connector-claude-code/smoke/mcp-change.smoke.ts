@@ -149,9 +149,9 @@ console.log("\nclaude session");
 
 {
   const { f, d } = seat();
-  const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("shared-account"); })));
+  const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("consent"); })));
   check("the fence runs after the inventory read and before mcp_set_servers: a refusing fence sends nothing",
-    shut === "shared-account" && f.sent.length === 0 && !d.owned().has("late"), shut);
+    shut === "consent" && f.sent.length === 0 && !d.owned().has("late"), shut);
 }
 
 {

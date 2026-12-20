@@ -19,7 +19,8 @@ cotal host mcp [allow | deny] [--json | --plain]
 Reads or changes this computer's consent to MCP servers from Cloud. It is off until you allow it.
 `allow` lets the owner of an agent on this computer add MCP servers to it from Cloud. `deny` turns
 that off. The Manager reads the setting when it starts an agent, so a change applies to agents
-started after it. A server added this way runs as this computer account, with what the account can
+started after it. An agent you start yourself with `cotal spawn`, and a chat you connect yourself,
+never carry it. A server added this way runs as this computer account, with what the account can
 reach, like the agent's own tools. Cotal gives no isolation within the account.
 
 ## runtimes [#runtimes]

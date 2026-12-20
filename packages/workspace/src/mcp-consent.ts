@@ -43,3 +43,9 @@ export function setMcpConsent(allow: boolean, home: string = homeCotalDir()): vo
 export function mcpConsentEnv(home: string = homeCotalDir()): Record<string, string> {
   return { [MCP_CONSENT_ENV]: mcpConsent(home) ? "1" : "0" };
 }
+
+/** A launch with no Manager: the seat env with the consent set off, so a value inherited from the
+ *  launching shell never reaches the seat. */
+export function withoutMcpConsent(env: Record<string, string> | undefined): Record<string, string> {
+  return { ...env, [MCP_CONSENT_ENV]: "0" };
+}

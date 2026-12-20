@@ -9,7 +9,7 @@ import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { MCP_CONSENT_ENV, mcpConsent, mcpConsentEnv, mcpConsentPath, setMcpConsent } from "../src/mcp-consent.js";
+import { MCP_CONSENT_ENV, mcpConsent, mcpConsentEnv, mcpConsentPath, setMcpConsent, withoutMcpConsent } from "../src/mcp-consent.js";
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-mcp-consent-"));
@@ -26,4 +26,8 @@ check("a malformed file reads off", mcpConsent(home) === false);
 writeFileSync(mcpConsentPath(home), JSON.stringify({ v: 1, allow: "true" }));
 check("only the boolean true allows (control: v 1 with allow true did)", mcpConsent(home) === false);
 check("the seat key is a COTAL_ name", MCP_CONSENT_ENV === "COTAL_MCP_FROM_CLOUD");
+setMcpConsent(true, home);
+check("a foreground launch from an env carrying 1 pins 0, with the setting on (control: a Manager launch with the setting on pins 1)",
+  withoutMcpConsent({ [MCP_CONSENT_ENV]: "1", KEEP: "x" })[MCP_CONSENT_ENV] === "0" && withoutMcpConsent({ KEEP: "x" }).KEEP === "x"
+  && withoutMcpConsent(undefined)[MCP_CONSENT_ENV] === "0" && mcpConsentEnv(home)[MCP_CONSENT_ENV] === "1");
 finish();

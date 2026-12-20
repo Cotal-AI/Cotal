@@ -394,7 +394,7 @@ Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector
 ## MCP changes [#mcp-changes]
 
 The owner adds, enables, disables and removes an MCP server with `mcp-change`, reads what the runtime offers with `mcp-templates`, and reads how far a change got with `mcp-change-state`.
-They are served only on a connection that authenticates the owner, and each request is checked against the live broker connection: the server it uses now requires TLS or is a loopback address. A caller checks its own connection the same way before it sends.
+They are served only on a connection that authenticates the owner, and each request is checked against the live broker connection: its transport reports an encrypted socket (TLS, or a WebSocket opened with `wss`), or the server it uses now is a loopback address. The server's INFO and the configured server list do not count. A caller checks its own connection the same way before it sends.
 
 A connector opts in with an `mcp` dispatcher on its `commands` option:
 
@@ -402,7 +402,7 @@ A connector opts in with an `mcp` dispatcher on its `commands` option:
 - `apply(request)` carries out one change and returns `{ durable, live, connection? }`, what it proved. `connection` is the server's native state when the harness reports it. The definition arrives as a `Confidential`, which prints as `[redacted]`; call `reveal()` only to hand it to the native writer. Call `request.fence()` immediately before the native write, after your own reads: it reads the consent, the stop and the deadline again, and throws `McpRefused` when one fails. Pass `{ runs: true }` when the write starts a server even though the operation does not. Throw `McpRefused` with a fixed reason when nothing was written. Any other throw settles the change as a final `unknown`.
 
 The runtime checks the consent, the revisions, the cell and the definition before it calls `apply`.
-It locks create and enable unless the agent's launch carries this computer's consent, which the Manager pins as `COTAL_MCP_FROM_CLOUD` from `cotal host mcp allow`. A persona's `spawn.env` cannot set it.
+It locks create and enable unless the connector passes the consent: set `mcpConsent` on `MeshAgent`'s options to `launchConsent(env)` from the launch env of a seat Cotal launched, which carries `COTAL_MCP_FROM_CLOUD` as the Manager pinned it from `cotal host mcp allow`. A personal or linked connect passes nothing, which is off. The runtime reads no environment for it, and a persona's `spawn.env` cannot set the variable.
 MCP changes have their own slot and their own 64 records in the runtime. A connector may share one native writer between them and its `native-action` MCP actions, as OpenCode does, so one waits for the other there.
 A call that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts.
 No definition field reaches a Cotal reply, record or log. A connector may keep what it must resend in memory, as Claude Code's does. The harness may still log parts of a definition on its own computer. Every refusal carries the detail `ai.cotal.agent.mcp-change` and a fixed reason.

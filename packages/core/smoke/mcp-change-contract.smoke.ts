@@ -52,10 +52,14 @@ console.log("\ncontract");
     header("caf\u00e9 \u2603") !== undefined && header("a\u0001b") !== undefined && header("a\tb caf\u00e9") === undefined);
   check("names follow one rule: a letter or digit first, then _ and -; a leading _ or - is refused",
     inOk({ ...base, definition: defn({ name: "a_b-c" }) }) && !inOk({ ...base, definition: defn({ name: "_ab" }) }) && !inOk({ ...base, definition: defn({ name: "-ab" }) }));
-  const tpl = (ref: unknown) => AGENT_CONTRACTS["mcp-templates"].output.validate({ runtime: RT, revision: "r".repeat(16), hostAccount: "single-owner",
+  const tpl = (ref: unknown) => AGENT_CONTRACTS["mcp-templates"].output.validate({ runtime: RT, revision: "r".repeat(16), consent: "allowed",
     templates: [{ transport: "http", persistence: [{ value: "saved", effect: "next-start" }], fields: { cwd: false, env: false, headers: true, ref }, availability: "enabled" }], changes: [] });
   check("fields.ref is a list of persistence values: [], [saved] and [session, saved] validate; a boolean and an unknown value do not",
     tpl([]) && tpl(["saved"]) && tpl(["session", "saved"]) && !tpl(true) && !tpl(["forever"]) && !tpl(["saved", "saved"]));
+  const consentTpl = (o: Record<string, unknown>) => AGENT_CONTRACTS["mcp-templates"].output.validate({ runtime: RT, revision: "r".repeat(16), templates: [], changes: [], ...o });
+  check("mcp-templates says consent allowed or off; the account field and its values are gone (control: consent off validates)",
+    consentTpl({ consent: "allowed" }) && consentTpl({ consent: "off" }) && !consentTpl({ consent: "single-owner" }) && !consentTpl({ hostAccount: "single-owner" })
+    && AGENT_MCP_CHANGE_REASONS.includes("consent") && !(AGENT_MCP_CHANGE_REASONS as readonly string[]).includes("shared-account"));
   check("the refusal reason full is in the closed list and validates in a refused state; an unlisted reason does not",
     AGENT_MCP_CHANGE_REASONS.includes("full")
     && AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "refused", reason: "full", executed: false } })

@@ -17,7 +17,7 @@ export const AGENT_CMD_MCP_CHANGE_STATE = "mcp-change-state";
 /** The detail kind every `mcp-change` refusal carries, with one of {@link AGENT_MCP_CHANGE_REASONS}. */
 export const AGENT_MCP_CHANGE_DETAIL = "ai.cotal.agent.mcp-change";
 export const AGENT_MCP_CHANGE_REASONS = Object.freeze([
-  "envelope", "schema", "definition", "internal", "transport", "shared-account", "locked", "field-unsupported",
+  "envelope", "schema", "definition", "internal", "transport", "consent", "locked", "field-unsupported",
   "exists", "stale-replace", "stale", "busy", "records", "not-found", "runtime", "stopping", "self", "full",
 ] as const);
 export type McpChangeReason = (typeof AGENT_MCP_CHANGE_REASONS)[number];
@@ -46,7 +46,8 @@ export const AGENT_MCP_VALUE_MAX_BYTES = 4096;
 export type McpTransport = "stdio" | "http" | "sse";
 export type McpPersistence = "session" | "saved";
 export type McpChangeOp = "enable" | "disable" | "remove";
-export type HostAccount = "single-owner" | "isolated" | "shared" | "unknown";
+/** Whether the computer's user allows MCP servers from Cloud for this launch (`cotal host mcp allow`). */
+export type McpConsent = "allowed" | "off";
 export interface McpPersistenceOffer { value: McpPersistence; effect: "now" | "next-start" }
 export type McpAvailability = "enabled" | { locked: string };
 export interface McpTemplate {
@@ -58,7 +59,7 @@ export interface McpTemplate {
 }
 export interface McpChangeCell { op: McpChangeOp; persistence: McpPersistenceOffer[]; availability: McpAvailability }
 export interface McpTemplatesInput { runtimeId: string }
-export interface McpTemplatesOutput { runtime: NativeRuntime; revision: string; hostAccount: HostAccount; templates: McpTemplate[]; changes: McpChangeCell[] }
+export interface McpTemplatesOutput { runtime: NativeRuntime; revision: string; consent: McpConsent; templates: McpTemplate[]; changes: McpChangeCell[] }
 
 export type McpSlot = { value: string } | { ref: string };
 export type McpServerDefinition =
@@ -129,8 +130,8 @@ const ROW = closed(["revision", "resourceId"], { revision: REVISION, resourceId:
 const HEAD = { runtimeId: RUNTIME_ID, key: KEY, templates: REVISION, persistence: PERSISTENCE };
 
 export const AGENT_MCP_TEMPLATES_INPUT_SCHEMA = freeze(closed(["runtimeId"], { runtimeId: RUNTIME_ID }));
-export const AGENT_MCP_TEMPLATES_OUTPUT_SCHEMA = freeze(closed(["runtime", "revision", "hostAccount", "templates", "changes"], {
-  runtime: RUNTIME, revision: REVISION, hostAccount: { enum: ["single-owner", "isolated", "shared", "unknown"] },
+export const AGENT_MCP_TEMPLATES_OUTPUT_SCHEMA = freeze(closed(["runtime", "revision", "consent", "templates", "changes"], {
+  runtime: RUNTIME, revision: REVISION, consent: { enum: ["allowed", "off"] },
   templates: { type: "array", maxItems: 3, items: closed(["transport", "persistence", "fields", "availability"], {
     transport: { enum: ["stdio", "http", "sse"] }, persistence: OFFERS,
     fields: closed(["cwd", "env", "headers", "ref"], { cwd: BOOL, env: BOOL, headers: BOOL, ref: { type: "array", maxItems: 2, uniqueItems: true, items: PERSISTENCE } }), availability: AVAILABILITY,

@@ -641,6 +641,7 @@ export class MeshAgent extends EventEmitter {
         policed: this.config.modelPolicy,
         authed: isAuthed(this.config),
         brokerProtected: protectedBroker(this.config.servers, this.config.tls),
+        mcpConsent: this.options.mcpConsent ?? "off",
         dispatcher: this.options.commands,
         onQueued: () => {
           if (!this.quiesced) this.emit("command");

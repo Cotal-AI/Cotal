@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  MeshAgent, briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
+  MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
   type AgentCommand, type AgentTurn, type CommandDispatcher, type McpDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
@@ -97,7 +97,8 @@ async function runStructuredHost(): Promise<void> {
     cells: mcp.cells,
     apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } },
   });
-  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
+  // A structured seat is always one Cotal launched, so its own launch env carries the consent.
+  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true, mcpConsent: launchConsent(process.env) });
   let events: StructuredEvents | undefined;
   let tools: Awaited<ReturnType<typeof startStructuredTools>> | undefined;
   let controlServer: ReturnType<typeof startControlServer> | undefined;
