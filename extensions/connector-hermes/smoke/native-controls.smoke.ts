@@ -304,4 +304,109 @@ store.checkpointRead.rows.push({ key: "9" });
 const duplicatePoint = await readPoints();
 check("duplicate native points are unavailable", !duplicatePoint.ok && duplicatePoint.code === "unavailable");
 
+{
+  // P31 through Hermes's own reader: two overlapping first sessions reads, the newer returning the held
+  // inventory and finishing first, the older seeing another inventory and finishing last. The lane
+  // refuses the older, Hermes's lookup keeps the newer view, and a history read for a session of that
+  // view is answered. Control: the newer read is admitted and its history read reaches the bridge.
+  const keyA = "20261201_090000_cccccc", keyB = "20261130_080000_dddddd", keyC = "20261129_070000_eeeeee";
+  const row = (key: string, current = false) => ({ key, title: null, archived: false, current, updatedAt: 1_764_579_600 });
+  let inventory = [row(keyA, true), row(keyB)];
+  const gates: (() => void)[] = [];
+  let gated = false;
+  const historyAsked: string[] = [];
+  const raced = {
+    async ask(request: string, args: Record<string, unknown> = {}) {
+      if (request !== "native") throw new Error(`unexpected ${request}`);
+      if (args.kind === "sessions") {
+        const rows = inventory.map((x) => ({ ...x }));
+        if (gated) await new Promise<void>((res) => gates.push(res));
+        return { rows };
+      }
+      if (args.kind === "history") {
+        historyAsked.push(args.key as string);
+        return { total: 1, version: "1:1", rows: [{ key: "1", role: "user", text: "canary line", at: 1_764_579_600 }] };
+      }
+      throw new Error(`unexpected ${JSON.stringify(args)}`);
+    },
+  } as unknown as BridgeServer;
+  const lane = new NativeLane({ warn: () => {} });
+  lane.bindRuntime({ id: RID, startedAt: 1 });
+  lane.attach(hermesNative(() => raced, { managedProfile: true }), true);
+  const held = await read(lane, "sessions");
+  gated = true;
+  inventory = [row(keyA, true), row(keyC)];
+  const olderRead = lane.read({ runtimeId: RID, kind: "sessions" } as never, budget(), caller());
+  await new Promise((r) => setImmediate(r));
+  inventory = [row(keyA, true), row(keyB)];
+  const newerRead = lane.read({ runtimeId: RID, kind: "sessions" } as never, budget(), caller());
+  await new Promise((r) => setImmediate(r));
+  gates[1]!();
+  const newer = await newerRead;
+  gates[0]!();
+  const older = await olderRead;
+  gated = false;
+  const newerRows = newer.ok ? (newer.data as { revision: string; items: { id: string }[] }) : undefined;
+  const target = newerRows?.items[1]?.id;
+  const history = target ? await lane.read({ runtimeId: RID, kind: "history", resourceId: target } as never, budget(), caller()) : undefined;
+  check("Hermes: of two overlapping sessions reads, the refused older one leaves the lookup on the newer view, and a history read for a session of that view is answered (control: the newer read is admitted at the held revision)",
+    gates.length === 2 && newer.ok && newerRows?.revision === held.revision && !older.ok && older.code === "failed-precondition"
+    && history?.ok === true && historyAsked.join() === keyB,
+    { newer: newer.ok, older: older.ok ? "ok" : older.code, history: history?.ok ? "ok" : history && (history as { code: string }).code, historyAsked });
+}
+
+{
+  // P33 through Hermes's MCP reader: two overlapping first MCP reads, the newer returning the held
+  // inventory and finishing first, the older missing one server and finishing last. The lane refuses
+  // the older, so its page never replaces Hermes's MCP lookup, and a disable of the server the older
+  // page dropped, sent against the admitted view, is applied. Control: the newer read is admitted at
+  // the held revision and offers the disable.
+  const server = (key: string, disabled = false) => ({ key, transport: "stdio", status: disabled ? "disabled" : "connected", disabled, tools: 1 });
+  let servers = [server("canary-a"), server("canary-b")];
+  const gates: (() => void)[] = [];
+  let gated = false;
+  const acted: string[] = [];
+  const raced = {
+    idle: () => true,
+    nativeMcpWrites: true,
+    async ask(request: string, args: Record<string, unknown> = {}) {
+      if (request === "native_act") {
+        acted.push(`${args.action}:${args.key}`);
+        servers = servers.map((x) => (x.key === args.key ? server(x.key, true) : x));
+        return { enabled: false };
+      }
+      if (args.kind !== "mcp") throw new Error(`unexpected ${JSON.stringify(args)}`);
+      const rows = servers.map((x) => ({ ...x }));
+      if (gated) await new Promise<void>((res) => gates.push(res));
+      return { client: true, rows };
+    },
+  } as unknown as BridgeServer;
+  const lane = new NativeLane({ warn: () => {} });
+  lane.bindRuntime({ id: RID, startedAt: 1 });
+  lane.attach(hermesNative(() => raced, { managedProfile: true }), true);
+  const held = await read(lane, "mcp");
+  gated = true;
+  const both = servers;
+  servers = [server("canary-a")];
+  const olderRead = lane.read({ runtimeId: RID, kind: "mcp" } as never, budget(), caller());
+  await new Promise((r) => setImmediate(r));
+  servers = both;
+  const newerRead = lane.read({ runtimeId: RID, kind: "mcp" } as never, budget(), caller());
+  await new Promise((r) => setImmediate(r));
+  gates[1]!();
+  const newer = await newerRead;
+  gates[0]!();
+  const older = await olderRead;
+  gated = false;
+  const view = newer.ok ? (newer.data as { revision: string; items: { id: string; title: string; actions: { action: string }[] }[] }) : undefined;
+  const target = view?.items.find((r) => r.title === "canary-b");
+  const offered = target?.actions.some((a) => a.action === "mcp-disable") === true;
+  const disabled = view && target ? await act(lane, { action: "mcp-disable", revision: view.revision, resourceId: target.id, args: {} }) : undefined;
+  const state = disabled?.ok ? (disabled.data as { state: { status: string } }).state.status : disabled && (disabled as { code: string }).code;
+  check("Hermes MCP: a refused older read that dropped a server leaves Hermes's lookup on the admitted view, and a disable of that server is applied (control: the newer read is admitted at the held revision and offers it)",
+    gates.length === 2 && newer.ok && view?.revision === held.revision && offered && !older.ok && older.code === "failed-precondition"
+    && state === "applied" && acted.join() === "mcp-disable:canary-b",
+    { newer: newer.ok, older: older.ok ? "ok" : older.code, offered, state, acted });
+}
+
 finish();

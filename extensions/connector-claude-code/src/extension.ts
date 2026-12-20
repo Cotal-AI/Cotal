@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
@@ -357,6 +358,12 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       args.push(...images.args);
       Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
       Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
+      // The checked copy of the seat's saved servers goes first, so on any overlap the launch cannot
+      // see, a later operator config wins. An exclusive seat, a strict passthrough included, gets none.
+      const saved = seatMcpLaunch({ workspaceRoot: opts.workspaceRoot, lifecycleUid: opts.lifecycleUid, envAllow: opts.envAllow, childEnv: env,
+        exclusive: exclusive || passthrough.some(([k]) => k === "strict-mcp-config"), consent: opts.mcpFromCloud === true,
+        operator: Object.keys(mcpServers) }, artifacts);
+      if (saved) { args.push(...saved.args); Object.assign(env, saved.env); }
       pushMcpConfigArgs(args, artifacts, shared, mcpServers, exclusive);
 
       if (agentFile) env.COTAL_AGENT_FILE = agentFile;

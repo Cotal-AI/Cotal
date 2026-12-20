@@ -71,15 +71,19 @@ export function mcpSignIn(host: () => McpSignInHost) {
 
   return {
     act,
-    /** Record what one MCP read listed: `listed` is Codex's own server list, `rows` what it read as. */
-    listed(listed: readonly unknown[], rows: NativeMcpRow[], idOf: (name: string) => string): void {
+    /** What one MCP read listed: `listed` is Codex's own server list, `rows` what it read as. The rows'
+     *  offers change now; the server lookup changes only through the returned commit, which runs once
+     *  the lane admits the page. */
+    listed(listed: readonly unknown[], rows: NativeMcpRow[], idOf: (name: string) => string): () => void {
       // A seat that could not clear another lifecycle's sign-ins offers none.
       if (host().mcpSignIn !== true) for (const r of rows) r.actions = r.actions.filter((a) => a.action !== "mcp-sign-in");
+      const next = new Map<string, { name: string; signIn: boolean }>();
       for (const s of listed as ({ name?: unknown } | null)[]) {
         if (typeof s?.name !== "string") continue;
         const id = idOf(s.name);
-        servers.set(id, { name: s.name, signIn: rows.some((r) => r.id === id && r.actions.some((a) => a.action === "mcp-sign-in")) });
+        next.set(id, { name: s.name, signIn: rows.some((r) => r.id === id && r.actions.some((a) => a.action === "mcp-sign-in")) });
       }
+      return () => { for (const [id, server] of next) servers.set(id, server); };
     },
     /** `mcpServer/oauthLogin/completed` for a login this seat started settles it. */
     observe(method: string, params?: Record<string, unknown>): void {

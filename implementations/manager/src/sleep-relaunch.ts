@@ -35,7 +35,7 @@ import {
   loadTrustCheckedPersona,
   manifestPersonaLaunchOptionsRefusal,
   userAuthStateDir,
-  mcpConsentEnv,
+  decideLaunchConsent,
 } from "@cotal-ai/workspace";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
@@ -545,8 +545,10 @@ async function resolveWakeLaunchSpec(
     // The host fields come last, so nothing a request, persona or record carries can stand in for them.
     ...deps.m["hostLaunchFields"](config, wakeEntry.launch.connector, wakeEntry.launch.shareTools, harness),
   };
-  const spec = await connector.buildLaunch(launchOpts);
-  return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession, config };
+  // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
+  const consent = decideLaunchConsent(launchOpts);
+  const spec = await connector.buildLaunch(consent.opts);
+  return { ok: true as const, connector, runtime, launchOpts: consent.opts, consentEnv: consent.env, spec, retainedSession, config };
 }
 
 async function prepareWakeStart(
@@ -563,7 +565,7 @@ async function prepareWakeStart(
     const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, origSource, persistedSession);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, built.error);
     spec = built.spec;
-    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...mcpConsentEnv() };
+    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...built.consentEnv };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
     const joinedAfter = deps.m["ep"].getRoster()
       .filter((p) => p.card.id === principal && p.lifecycleUid === wakeEntry.identity.lifecycleUid)
