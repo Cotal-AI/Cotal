@@ -76,6 +76,17 @@ export interface CommandDispatcher {
    *  is about to change for a final one. Call `changed` when it turns false. Without it, never.
    *  Not part of the connector authoring contract; a connector outside this repository must not rely on it yet. */
   awaiting?(): boolean;
+  /** Called once when the lane opens, with a function that closes it for good while the agent stays
+   *  connected, for a harness that will run nothing more: every queued command and turn ends
+   *  refused `unavailable` with `reason`. After that, each later `command`, `turn`, `interrupt` and
+   *  `queue-move` that reaches the closed-lane row in SPEC 13.22's order is refused `unavailable`
+   *  with the reason: the rows above that row still answer first, and the rows below it are not
+   *  reached. So a `queue-move` repeat that still matches its binding gets its first answer, and a
+   *  `command`, `turn` or `interrupt` while {@link unsupported} names a cause stays
+   *  `unimplemented`. A taken command stays taken. Without it, the lane closes only when the agent
+   *  stops. A dispatcher with {@link running} cannot have it: the lane throws. A connector does not
+   *  call `close` from inside {@link unsupported}. */
+  closer?(close: (reason: string) => void): void;
   /** Every command and skill the harness runs now, each named as {@link dispatch} names it. A
    *  rejection is the caller's error reply. */
   list(): Promise<CommandEntry[]>;
@@ -178,6 +189,11 @@ export interface CommandLane extends CommandQueue {
   /** Refuse every queued command as `unavailable`, and refuse every later `command`. A taken command
    *  stays taken, and its dispatch still ends it. */
   close(): void;
+  /** Why the lane refuses work, cut to the message bound, or undefined while it is open. */
+  closed(): string | undefined;
+  /** Call `changed` when the connector closes the lane while the agent stays connected, so presence
+   *  stops offering what it refuses. A close before this call is read from {@link closed}. */
+  onClosed(changed: () => void): void;
 }
 
 export interface Entry {
@@ -266,11 +282,12 @@ function within<T>(work: () => Promise<T>, ms: number): Promise<T> {
 
 /** The `agent` endpoint commands a dispatcher serves now, as presence shows them (SPEC §6). It never
  *  claims more than the handlers serve: `interrupt`, `turn`, `usage` and `setModel` only while {@link
- *  CommandDispatcher.unsupported} names no cause, and `images` only with `turn`. */
-export function servedCommands(dispatcher: CommandDispatcher | undefined): PresenceAgentEndpoint {
+ *  CommandDispatcher.unsupported} names no cause, and `images` only with `turn`. A `closed` lane
+ *  serves no `interrupt`, `turn`, `images` or `turnNow`. */
+export function servedCommands(dispatcher: CommandDispatcher | undefined, closed = false): PresenceAgentEndpoint {
   const now = dispatcher !== undefined && dispatcher.unsupported?.() === undefined;
-  const turn = now && typeof dispatcher.turn === "function";
-  const interrupt = now && typeof dispatcher.interrupt === "function";
+  const turn = now && !closed && typeof dispatcher.turn === "function";
+  const interrupt = now && !closed && typeof dispatcher.interrupt === "function";
   return {
     interrupt,
     turn,
@@ -335,7 +352,7 @@ function remove(entries: Entry[], entry: Entry): void {
   if (index >= 0) entries.splice(index, 1);
 }
 
-function turnNow(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, closed: boolean, step: TurnNowStep): Promise<TurnNowOutput> {
+function turnNow(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, closed: string | undefined, step: TurnNowStep): Promise<TurnNowOutput> {
   notSelf(ctx, "gives itself a turn");
   const args = ctx.request.args!;
   const cause = dispatcher?.unsupported?.();
@@ -348,7 +365,7 @@ function turnNow(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | u
     if (hasImages && !dispatcher!.images) throw refused("unimplemented", "this agent's harness takes no images");
     if (args.text === "" && !hasImages) throw refused("bad-request", "a turn needs text or an image");
   }
-  if (closed) throw refused("unavailable", "this agent is stopping");
+  if (closed !== undefined) throw refused("unavailable", closed);
   return step.take({ envelopeId: ctx.request.id, input: args as unknown as TurnNowInput, deadlineMs: ctx.request.deadlineMs, receivedAt: ctx.receivedAtMonotonicMs });
 }
 
@@ -374,12 +391,12 @@ function queueTurn(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher |
   return enqueue({ turn: { text: input.text, images } });
 }
 
-async function interrupt(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, closed: boolean): Promise<InterruptOutput> {
+async function interrupt(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, closed: string | undefined): Promise<InterruptOutput> {
   notSelf(ctx, "interrupts its own turn");
   if (!dispatcher?.interrupt) throw refused("unimplemented", "this agent's connector cannot interrupt a turn");
   const cause = dispatcher.unsupported?.();
   if (cause !== undefined) throw refused("unimplemented", `this agent's connector cannot interrupt a turn now: ${cause}`);
-  if (closed) throw refused("unavailable", "this agent is stopping");
+  if (closed !== undefined) throw refused("unavailable", closed);
   try {
     return { state: await dispatcher.interrupt() };
   } catch (e) {
@@ -401,7 +418,8 @@ function waitForFirstCommand(dispatcher: CommandDispatcher, entry: Entry, releas
 /** The lane's command table. It lives beside the lane rather than inside it because it is a mapping
  *  from command name to an already-built operation, and nothing in it decides lane state. `isClosed`
  *  is a getter rather than a value: `turn-now` and `interrupt` are answered against whether the lane
- *  is closed at the moment of the call, not at the moment the table was built. */
+ *  is closed at the moment of the call, not at the moment the table was built. It gives the reason a
+ *  closed lane refuses with, undefined while it is open. */
 function laneHandlers(deps: {
   dispatcher: CommandDispatcher | undefined;
   enqueue: (job: Entry["job"], now?: boolean) => CommandOutput;
@@ -410,7 +428,7 @@ function laneHandlers(deps: {
   step: TurnNowStep;
   order: Parameters<typeof readQueue>[1];
   moveKeys: KeyTable<QueueMoveOutput>;
-  isClosed: () => boolean;
+  isClosed: () => string | undefined;
 }): EpPrincipalCommandDef[] {
   const { dispatcher, enqueue, cancel, known, step, order, moveKeys, isClosed } = deps;
   return [
@@ -433,9 +451,12 @@ function laneHandlers(deps: {
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
  *  id its spawn named, and waits until the harness runs commands. */
 export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
+  if (dispatcher?.closer && dispatcher.running) throw new TypeError("a connector that serves turn-now cannot close its command lane");
   const entries = new Map<string, Entry>();
   const ended: string[] = [];
-  let closed = false;
+  // Why the lane refuses work, undefined while it is open, and who hears that it closed.
+  let closed: string | undefined;
+  let onClosed: (() => void) | undefined;
   const order = {
     observer: queueObserver(observer), line: [] as Entry[], priority: [] as Entry[],
     launch: undefined as Entry | undefined, held: undefined as Entry | undefined,
@@ -499,7 +520,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   if (first) seed(first);
 
   function enqueue(job: Entry["job"], now = false): CommandOutput {
-    if (closed) throw refused("unavailable", "this agent is stopping");
+    if (closed !== undefined) throw refused("unavailable", closed);
     if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
     let id: string;
     do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (entries.has(id));
@@ -554,6 +575,14 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
         [{ kind: AGENT_COMMAND_STATE_DETAIL, state: e.state }], "not-executed");
     return { state: e.state };
   }
+  function shut(reason: string, endQueued: (e: Entry) => string): void {
+    closed = cut(reason, AGENT_COMMAND_MESSAGE_MAX);
+    for (const e of entries.values())
+      if (e.state.kind === "queued") end(e, { kind: "refused", code: "unavailable", message: endQueued(e) });
+    closing();
+  }
+  // Every refusal after the close gives the reason as `shut` cut it.
+  dispatcher?.closer?.((reason) => { if (closed === undefined) { shut(reason, () => closed!); onClosed?.(); } });
 
   return {
     handlers: laneHandlers({ dispatcher, enqueue, cancel, known, step, order, moveKeys, isClosed: () => closed }),
@@ -564,11 +593,8 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
       return order.priority.length > 0;
     },
     dispatchNext: gate,
-    close() {
-      closed = true;
-      for (const e of entries.values())
-        if (e.state.kind === "queued") end(e, { kind: "refused", code: "unavailable", message: `the agent stopped before ${what(e)} started` });
-      closing();
-    },
+    closed: () => closed,
+    onClosed: (changed) => { onClosed = changed; },
+    close: () => shut("this agent is stopping", (e) => `the agent stopped before ${what(e)} started`),
   };
 }

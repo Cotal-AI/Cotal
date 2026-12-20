@@ -79,9 +79,9 @@ export interface SessionSteer2Deps {
   hook(): () => void;
   /** Whether OpenCode reports `session` idle now. */
   idle(session: string): Promise<boolean>;
-  /** The attached session was deleted: its holds end without restoring presence. A turn end it
-   *  deferred is published before the deletion's `offline`. */
-  deleted?(): Promise<void>;
+  /** The attached session was deleted, or its status could not be verified (`why`): its holds end
+   *  without restoring presence. A turn end it deferred is published before the deletion's `offline`. */
+  deleted?(why: SessionGone): Promise<void>;
 }
 
 export interface SessionSteer2 {
@@ -131,10 +131,11 @@ export class IdleGate {
     this.raised = true;
     void this.show("working");
   }
-  /** A turn ended. */
+  /** A turn ended. With no send in flight its end is written now, through the same path as a
+   *  deferred one, so {@link holdsEnd} and {@link released} cover it until it is written. */
   async turnEnded(): Promise<void> {
     if (this.inFlight() > 0) this.deferred = true;
-    else await this.turnEnd();
+    else await this.end();
   }
   /** A send settled. */
   settled(execution: ExecutionState): void {
@@ -150,8 +151,10 @@ export class IdleGate {
       void this.end();
     } else if (raised) void this.show("idle");
   }
-  /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped. */
+  /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped, and
+   *  so are the prompts waiting for it, since that execution's end drives what waits. */
   executionStarted(): void {
+    if (this.deferred) this.waiters.clear();
     this.deferred = false;
   }
   /** A submitted prompt was abandoned before it started, its turns already released: a deferred end
@@ -173,25 +176,33 @@ export class IdleGate {
     this.waiters.add(onClear);
     return true;
   }
+  /** Whether the session is gone. It stays gone: nothing more is taken for it or posted into it. */
+  get sessionClosed(): boolean {
+    return this.gone;
+  }
   private ending: Promise<void> = Promise.resolve();
   private writing = false;
   private readonly waiters = new Set<() => void>();
   private end(): Promise<void> {
     this.writing = true;
-    this.ending = this.turnEnd().finally(() => {
+    const ending: Promise<void> = this.turnEnd().finally(() => {
+      if (this.ending !== ending) return; // a later end is being written, and its own write clears it
       this.writing = false;
       if (this.deferred) return;
       const waiting = [...this.waiters];
       this.waiters.clear();
-      for (const w of waiting) w();
+      if (!this.gone) for (const w of waiting) w();
     });
-    return this.ending;
+    this.ending = ending;
+    return ending;
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
-   *  before the seat's `offline`, which stays last. */
+   *  before the seat's `offline`, which stays last. The prompts waiting for it are dropped unrun, and
+   *  {@link sessionClosed} stays true, so the seat takes and posts nothing more into the session. */
   sessionGone(): Promise<void> {
     this.gone = true;
+    this.waiters.clear();
     const deferred = this.deferred;
     this.deferred = this.raised = false;
     return deferred ? this.end() : Promise.resolve();
@@ -201,6 +212,8 @@ export class IdleGate {
 /** What managed adoption learns about the root it adopts: deleted before adoption, not provably
  *  alive because the record overflowed, or nothing known against it. */
 export type RootStatus = "deleted" | "unverified" | "alive";
+/** Why the seat's session ends its holds: it was deleted, or its status could not be verified. */
+export type SessionGone = Exclude<RootStatus, "alive">;
 
 /** Every session deletion seen before the seat's managed adoption, whatever the provisional binding
  *  holds, so the root it then adopts is known to be gone. Bounded: once an id is dropped the record is
@@ -331,8 +344,8 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     return undefined;
   };
   /** The session is gone or unverifiable: its holds end without restoring presence. */
-  const endHolds = (id: string): void => {
-    void deps.deleted?.();
+  const endHolds = (id: string, why: SessionGone): void => {
+    void deps.deleted?.(why);
     for (const h of [...held]) if (h.session === id) h.release();
     notify();
   };
@@ -376,7 +389,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
           deleted = id;
           // A deleted session ends its holds: the probe, the pass-through id and the hook count. Its
           // `offline` decides presence, so the release restores nothing.
-          endHolds(id);
+          endHolds(id, "deleted");
         }
         return;
       }
@@ -389,7 +402,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
       const id = deps.session();
       if (!id) return;
       unverified = id;
-      endHolds(id);
+      endHolds(id, "unverified");
     },
     inFlight: () => held.size,
     settled: (ms) => {

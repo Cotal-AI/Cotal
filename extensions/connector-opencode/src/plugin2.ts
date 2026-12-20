@@ -243,6 +243,28 @@ function serverAddress(): { serverUrl: string; serverAuth: string } {
   return { serverUrl, serverAuth: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
 }
 
+/** A session's message list read a page at a time, and the AG-UI source over it. */
+function sessionReaders(opencodeApi: OpenCodeApi): {
+  sessionPage: (id: string) => (next: string | undefined) => Promise<OpenCode2MessagePage>;
+  sessionSource: (id: string) => OpenCode2SessionSource;
+} {
+  /** One page of a session's message list, newest first, 200 messages a page (measured: the server
+   *  refuses more). A later page is named by its cursor alone, which carries the order. */
+  const sessionPage = (id: string) => (next: string | undefined) =>
+    opencodeApi<OpenCode2MessagePage>(
+      `/api/session/${encodeURIComponent(id)}/message?limit=200&${next === undefined ? "order=desc" : `cursor=${encodeURIComponent(next)}`}`,
+      undefined,
+      30_000,
+    );
+  const sessionSource = (id: string): OpenCode2SessionSource =>
+    new OpenCode2SessionSource({
+      page: sessionPage(id),
+      onVanished: (cursor) => log(`AG-UI: the resume cursor was removed from the session (revert): ${cursor}`),
+      onStuck: (cursor) => log(stuckPositionLine(cursor)),
+    });
+  return { sessionPage, sessionSource };
+}
+
 /** Close the open run at a turn end the session's list does not record. The flush goes first, so the
  *  turn's last records land in the run before it closes. The promise resolves once the source
  *  position the terminal is placed at has been read; a next turn admitted before that would take
@@ -408,7 +430,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     hook: () => steerHold(() => execution, idleGate, (d) => { activeNativeHooks += d; }),
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
     // A prompt only submitted never runs: abandoned first, an earlier deferred end cannot yield it.
-    deleted: () => (abandonSubmitted(), idleGate.sessionGone()),
+    deleted: (why) => (abandonSubmitted(), commands.sessionGone(why), idleGate.sessionGone()),
   });
   const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
@@ -437,20 +459,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
 
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
 
-  /** One page of a session's message list, newest first, 200 messages a page (measured: the server
-   *  refuses more). A later page is named by its cursor alone, which carries the order. */
-  const sessionPage = (id: string) => (next: string | undefined) =>
-    opencodeApi<OpenCode2MessagePage>(
-      `/api/session/${encodeURIComponent(id)}/message?limit=200&${next === undefined ? "order=desc" : `cursor=${encodeURIComponent(next)}`}`,
-      undefined,
-      30_000,
-    );
-  const sessionSource = (id: string): OpenCode2SessionSource =>
-    new OpenCode2SessionSource({
-      page: sessionPage(id),
-      onVanished: (cursor) => log(`AG-UI: the resume cursor was removed from the session (revert): ${cursor}`),
-      onStuck: (cursor) => log(stuckPositionLine(cursor)),
-    });
+  const { sessionPage, sessionSource } = sessionReaders(opencodeApi);
 
   /** This principal's event WAL lock, held from the emitter's first start until teardown. */
   let eventLock: PrincipalLock | undefined;
@@ -487,7 +496,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   let unorderedEnds = 0; // ends of this session with no log position, which no submission can order itself against
   // A focus @mention wake that `drive` could not submit (a turn was running). Its body was acked at
   // ingest, so this is all that carries it until a turn end delivers it (#3859).
-  let pendingMention = false;
+  // Held as the number of the newest mention, 0 for none, so a nudge clears only the mention it carried.
+  let pendingMention = 0;
+  let mentions = 0;
   let submitting: Promise<void> | undefined; // the prompt POST in flight; what it carries settles when it answers
   const submitted = new SubmittedPrompt(); // our prompt until it starts: deleted or cancelled, it is abandoned
   const abandonSubmitted = (match?: { session: unknown; inboxId: unknown }): Promise<void> | undefined => execution !== "submitted" ? undefined :
@@ -531,10 +542,15 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     await turnEnd;
     await idleGate.released(); // the boundary an abandoned prompt let out is written before a next one is posted
     if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
+    // Asked before any take or command: a take recorded here would close its sender's cancellation
+    // window while the prompt waits for the deferred end. A held drive takes nothing and runs again once
+    // it is written. A deleted session takes nothing and gets no post, whenever the drive was woken.
+    if (idleGate.sessionClosed || idleGate.holdsEnd(() => void drive())) return;
     // The floor: while boot text exists and its gate is closed, nothing else goes out (the 1.x
     // boot floor in `drive` without the `pendingWake` slot, which 2.x does not have).
     const boot = bootPending() ? bootPrompt : undefined;
-    const override = pendingMention ? MENTION_NUDGE : undefined;
+    const mention = pendingMention;
+    const override = mention ? MENTION_NUDGE : undefined;
     if (bootPrompt !== undefined && boot === undefined) return;
     // A command takes an idle turn of its own. Right after a command turn, waiting messages go first,
     // so a stream of commands cannot hold the inbox back; when they have nothing to send, it runs.
@@ -562,7 +578,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       // its hook (an unreadable attachment, an unknown skill) never runs and nothing else closes it.
       const openBefore = batch.open;
       const items = await agent.takeChosen("automatic", (preview) => preview);
-      if (execution || submitting || (!openBefore && batch.open) || controller.signal.aborted) return;
+      if (execution || submitting || (!openBefore && batch.open) || controller.signal.aborted || idleGate.sessionClosed) return;
       if (items.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
       if (items.length > 0) {
         carried = items;
@@ -575,7 +591,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     if (brief) parts.unshift(brief);
     if (parts.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
     // The last gate, with no await from here to the send: a turn end still deferred or being written
-    // holds the prompt, before anything is surfaced or claimed, and drives it once written.
+    // holds the prompt, before anything is surfaced or claimed, and drives it once written. It holds
+    // here only if a whole execution started and ended during the take while a steer was in flight.
+    // A take cannot be handed back, so the items taken stay queued and are posted once the end is written.
     if (idleGate.holdsEnd(() => void drive())) return;
     if (!batch.surface(ids)) return; // at the in-flight ceiling: the batch stays queued for a later turn
     // The turns' permit, after the last gate and right before the send with no await between: a
@@ -605,7 +623,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       if (turnIds.length && unorderedEnds !== unorderedAtSend) agent.releaseTurns(turnIds);
       if (turnIds.length) agent.commitSurfacedTurns(turnIds);
       if (boot !== undefined) bootPrompt = undefined;
-      else if (override !== undefined) pendingMention = false;
+      else if (override !== undefined && pendingMention === mention) pendingMention = 0;
     });
     if (boot !== undefined) launch.bootSent = true;
     // The turn can end before this POST answers: the event stream is a separate transport. The boot
@@ -622,7 +640,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         // its cancellation asked for declined while this POST was in flight.
         if (mine.state === "abandoned") return void (cancelledInFlight = true);
         if (boot !== undefined) bootPrompt = undefined;
-        else if (override !== undefined) pendingMention = false;
+        else if (override !== undefined && pendingMention === mention) pendingMention = 0;
       } catch (e) {
         if (mine.state === "abandoned") return void (cancelledInFlight = true);
         // Delivered, so it runs: its turns are committed and its execution's end settles it.
@@ -650,6 +668,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
    *  drives at once. So does a command OpenCode took whose turn has not started
    *  {@link COMMAND_TURN_START_MS} after the answer. */
   async function driveCommand(): Promise<void> {
+    // An owner `turn` posts a prompt too: a deferred end is written first, and the command stays queued
+    // until then. Into a deleted session it is never posted.
+    if (idleGate.sessionClosed || idleGate.holdsEnd(() => void drive())) return;
     if (!batch.surface([])) return;
     submitted.clear();
     execution = "submitted";
@@ -733,7 +754,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     if (automatic && (directed || agent.attention === "open")) void drive();
   });
   agent.on("mention-wake", () => {
-    pendingMention = true;
+    pendingMention = ++mentions;
     void drive();
   });
   agent.on("wake", () => {
@@ -756,10 +777,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
       activeNativeHooks++;
       try {
-        await turnEnd;
-        if (!batch.open) await agent.takeChosen("automatic", (preview) => preview);
-        const prefix = batch.inject();
-        if (prefix !== undefined) e.prompt.text = `${prefix}\n\n${e.prompt.text}`;
+        await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent, idleGate, drive }, e.prompt);
       } finally {
         activeNativeHooks--;
       }
@@ -1124,6 +1142,27 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       break;
     }
   }
+}
+
+/** What a native prompt carries: once the last out-of-band close is read, the held role requests it
+ *  takes and the inbox batch, ahead of the owner's text. OpenCode awaits this hook before it admits
+ *  the prompt, so no execution has started yet. While a turn end is deferred or being written the
+ *  owner's text goes in as typed, and what waits is driven once the end is written. A take recorded
+ *  before a hold is seen stays queued for that drive. A deleted session takes nothing. */
+async function carryIntoNativePrompt(seat: {
+  turnEnd(): Promise<void> | undefined;
+  batch: Pick<SurfacedBatch, "open" | "inject">;
+  agent: Pick<MeshAgent, "takeChosen">;
+  idleGate: Pick<IdleGate, "holdsEnd" | "sessionClosed">;
+  drive(): Promise<void>;
+}, prompt: { text: string }): Promise<void> {
+  const held = () => seat.idleGate.sessionClosed || seat.idleGate.holdsEnd(() => void seat.drive());
+  await seat.turnEnd();
+  if (held()) return;
+  if (!seat.batch.open) await seat.agent.takeChosen("automatic", (preview) => preview);
+  if (held()) return;
+  const prefix = seat.batch.inject();
+  if (prefix !== undefined) prompt.text = `${prefix}\n\n${prompt.text}`;
 }
 
 /** One session steer's hold on the seat: a native hook counted and the idle gate told, from the

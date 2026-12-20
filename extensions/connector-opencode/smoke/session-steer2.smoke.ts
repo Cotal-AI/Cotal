@@ -15,6 +15,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { OpenCodeBodyError, OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "../src/opencode2-http.js";
 import { AgentPresence } from "../../connector-core/src/agent-presence.js";
+import { createCommandLane } from "../../connector-core/dist/agent-commands.js";
+import { opencode2Commands } from "../src/commands2.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { dispatchOpencode2Event } from "../src/plugin2.js";
 import type { OpenCode2Event } from "../src/opencode2-types.js";
@@ -839,6 +841,75 @@ function deliverySeat() {
   check("control: no deferred end, no write: the gate holds no prompt", !gate.holdsEnd(() => {}));
 }
 
+// ── a prompt waiting for a deferred end is dropped when that end is not one to post after ──
+{
+  // A once task waits for A's deferred end, then the session is deleted: A's end is written before
+  // offline, and the waiting drive never runs, so nothing is claimed or posted into the deleted session.
+  const d = deletionSeat();
+  await d.presence.setStatus("working");
+  d.setInFlight(1);
+  d.gate.acquired("running");
+  await d.gate.turnEnded();
+  const posted: string[] = [];
+  check("the once task's drive meets the deferred end and waits", d.gate.holdsEnd(() => { posted.push("once-B"); }));
+  await d.event({ type: "session.deleted", data: { sessionID: "ses_1" } }, { sessionID: "ses_1" });
+  check("the session's deletion writes A's end before offline and runs no waiting drive",
+    JSON.stringify(d.published) === '["working","idle","offline"]' && JSON.stringify(d.yielded) === '["goal-1:done"]' && posted.length === 0,
+    { published: d.published, yielded: d.yielded, posted });
+}
+{
+  // A deferred end dropped by a start: its waiter is dropped too, and a later end does not run it.
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => {}, async () => {});
+  await gate.turnEnded();
+  let ran = 0;
+  gate.holdsEnd(() => { ran++; });
+  gate.executionStarted();
+  check("a start drops the deferred end, and the gate holds nothing after it", !gate.holdsEnd(() => {}));
+  await gate.turnEnded();
+  inFlight = 0;
+  gate.settled(undefined);
+  await settleAll();
+  check("the waiter of the dropped end does not run at a later end's write", ran === 0, ran);
+}
+{
+  // Control: an end written normally runs its waiters once.
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => {}, async () => {});
+  await gate.turnEnded();
+  let ran = 0;
+  gate.holdsEnd(() => { ran++; });
+  inFlight = 0;
+  gate.settled(undefined);
+  await settleAll();
+  gate.settled(undefined);
+  await settleAll();
+  check("control: an end written normally runs its waiter once", ran === 1, ran);
+}
+{
+  // An ordinary turn end, with no send in flight, is held while its `idle` write is pending, as a
+  // deferred one is: a native prompt or a drive asking meanwhile waits for the write.
+  let write!: () => void;
+  let writes = 0;
+  // The first `idle` write is held until the cell resolves it; later ones resolve at once.
+  const gate = new IdleGate(() => 0, () => (writes++ === 0 ? new Promise<void>((resolve) => { write = resolve; }) : Promise.resolve()), async () => {});
+  let ended = false;
+  void gate.turnEnded().then(() => { ended = true; });
+  let releasedNow = false;
+  void gate.released().then(() => { releasedNow = true; });
+  let ran = 0;
+  const held = gate.holdsEnd(() => { ran++; });
+  await settleAll();
+  check("an ordinary end's pending write holds the gate, and released() waits for it", held && !ended && !releasedNow && ran === 0, { held, ended, releasedNow, ran });
+  write();
+  await settleAll();
+  check("once the write resolves, the waiter runs once, released() resolves, and the gate holds nothing",
+    ended && releasedNow && ran === 1 && !gate.holdsEnd(() => {}), { ended, releasedNow, ran });
+  await gate.turnEnded();
+  await settleAll();
+  check("control: a later end's write does not run that waiter again", ran === 1, ran);
+}
+
 // ── a delivered prompt is sent, whatever its POST answer (Z3) ──
 {
   // As plugin2's commit: the delivery clears the boot text or the mention flag of the prompt it sent.
@@ -961,6 +1032,40 @@ function adoptedSteer(root: RootStatus) {
   const b = adoptionSeat();
   for (let i = 0; i < 16; i++) await b.ev("session.deleted", `ses_f${i}`);
   check("control: 16 foreign deletions and no deletion of the root: alive", b.record.adopted("ses_R") === "alive");
+}
+/** The owner's lane on a seat whose adoption learned `root`, wired as plugin2 wires it: the steer's
+ *  `deleted` closes the lane through the commands' `sessionGone`. One owner turn is queued first. */
+async function laneAfterAdoption(root: RootStatus) {
+  const commands = opencode2Commands({
+    api: (async () => undefined) as unknown as OpenCodeApi, ensureSession: async () => "ses_R", session: () => "ses_R",
+    compactSession: () => "ses_R", signal: new AbortController().signal,
+  });
+  const lane = createCommandLane(commands.dispatcher, () => {});
+  const owner = { request: { id: "E".repeat(64), deadlineMs: 30_000 }, principal: { owner: "u_a", actor: "ody" }, caller: { owner: "u_a", actor: "web", uid: "u1" } };
+  const call = async (command: string, args: Record<string, unknown>): Promise<unknown> =>
+    lane.handlers.find((h) => h.command === command)!.handler({ ...owner, request: { ...owner.request, args } } as never);
+  const queued = (await call("turn", { text: "queued before adoption" })) as { id: string };
+  const s2 = opencodeSessionSteer({
+    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_R",
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false,
+    deleted: async (why) => commands.sessionGone(why),
+  });
+  applyRootStatus(root, "ses_R", s2, () => {}, () => {});
+  const state = ((await call("command-state", { id: queued.id })) as { state: { kind: string; code?: string; message?: string } }).state;
+  let later: { code?: string; message?: string } | undefined;
+  try { await call("turn", { text: "sent after adoption" }); } catch (e) { later = e as { code?: string; message?: string }; }
+  return { state, later };
+}
+{
+  const unverified = "this agent's OpenCode session's status could not be verified";
+  const u = await laneAfterAdoption("unverified");
+  check("an overflowed record before adoption ends the queued owner turn refused unavailable with the unverified reason",
+    u.state.kind === "refused" && u.state.code === "unavailable" && u.state.message === unverified, u.state);
+  check("and a later owner turn is refused unavailable with the same reason", u.later?.code === "unavailable" && u.later.message === unverified, u.later);
+  const deleted = "this agent's OpenCode session was deleted";
+  const d = await laneAfterAdoption("deleted");
+  check("control: a deletion of the root ends the queued owner turn and refuses a later one with the deletion reason",
+    d.state.kind === "refused" && d.state.message === deleted && d.later?.code === "unavailable" && d.later.message === deleted, d);
 }
 
 // ── a submitted prompt doesn't hide the steer's working (U3) ──

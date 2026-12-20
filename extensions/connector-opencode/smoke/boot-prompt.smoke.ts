@@ -473,6 +473,10 @@ try {
   let firstPromptFailed = false;
   // The next prompt is delivered, then its POST answered 500, as a reply lost after OpenCode took it.
   let deliveredThenFails = false;
+  // While set, a mention nudge's POST is held unanswered and undelivered, for the cell to release.
+  const NUDGE = "You were mentioned — read it with cotal_inbox.";
+  let holdNudges = false;
+  let heldNudge: { body: unknown; res: import("node:http").ServerResponse } | undefined;
 
   // What the fake knows about models. CATALOG is what it lists; `unlisted` takes a model out of the list (a
   // gateway that lost its candidate); `agentPin` is the model the launch's config puts on the `cotal` agent;
@@ -596,6 +600,10 @@ try {
         if (firstPromptFails && !firstPromptFailed) {
           firstPromptFailed = true;
           res.writeHead(500).end();
+          return;
+        }
+        if (holdNudges && body.text?.includes(NUDGE) === true) {
+          heldNudge = { body, res };
           return;
         }
         if (deliveredThenFails) {
@@ -849,13 +857,76 @@ try {
       reminder,
     );
 
+    // CELL 9b: a nudge clears only the mention it carried. In focus a mention's body is acked at
+    // ingest, so the pending mention is all that carries it. A second mention that arrives after the
+    // nudge was sent survives that nudge's delivery and its 2xx answer, and is driven once.
+    await dispose2?.();
+    dispose2 = undefined;
+    const nudges = (from: number) => prompts2.slice(from).filter((p) => p.text.includes(NUDGE)).length;
+    const focusSeat = async (name: string) => {
+      const seat = await bootSeat(name);
+      dispose2 = seat.dispose;
+      const status = seat.ctx.addedTools.find((t) => t.name === "cotal_status")!;
+      for (let i = 0; i < 50; i++) {
+        if (/focus/i.test((await status.execute({ attention: "focus" })).content)) return { ...seat, focused: true };
+        await sleep(100);
+      }
+      return { ...seat, focused: false };
+    };
+    const mention = (name: string, text: string) => watcher2!.multicast(`@${name} ${text}`, { channel: "general", mentions: [name] });
+    const releaseNudge = async () => {
+      for (let i = 0; i < 50 && !heldNudge; i++) await sleep(100);
+      const held = heldNudge;
+      heldNudge = undefined;
+      if (!held) return false;
+      deliverPrompt(SID2, held.body);
+      await sleep(300);
+      held.res.writeHead(204).end();
+      await sleep(300);
+      return true;
+    };
+    {
+      holdNudges = true;
+      const seat = await focusSeat("Nudge2");
+      const before = prompts2.length;
+      await mention("Nudge2", "first mention");
+      const released = (async () => {
+        for (let i = 0; i < 50 && !heldNudge; i++) await sleep(100);
+        await mention("Nudge2", "second mention, after the nudge went out");
+        await sleep(1000);
+        holdNudges = false;
+        return releaseNudge();
+      })();
+      check("9b: the seat is in focus and its first nudge was delivered and answered 2xx after a second mention", seat.focused && await released, { focused: seat.focused });
+      seat.turn("succeeded");
+      await sleep(QUIET_MS);
+      check("9b: the second mention survives the first nudge's delivery and answer, and is driven once", nudges(before) === 2, prompts2.slice(before).map((p) => p.text.slice(0, 60)));
+      // focusSeat's assignment to dispose2 is out of the flow analysis' sight, so the seat's own handle is used.
+      await seat.dispose?.();
+      dispose2 = undefined;
+    }
+    {
+      holdNudges = true;
+      const seat = await focusSeat("Nudge3");
+      const before = prompts2.length;
+      await mention("Nudge3", "the only mention");
+      // The broker's ack covers the multicast's write, not the seat's POST: wait until the POST is held.
+      for (let i = 0; i < 50 && !heldNudge; i++) await sleep(100);
+      holdNudges = false;
+      const released = await releaseNudge();
+      seat.turn("succeeded");
+      await sleep(QUIET_MS);
+      check("9b control: with no second mention, the nudge clears its mention once and nothing is driven again",
+        seat.focused && released && nudges(before) === 1, prompts2.slice(before).map((p) => p.text.slice(0, 60)));
+      await seat.dispose?.();
+      dispose2 = undefined;
+    }
+
     // CELLS 10-25: what a seat pinned to a model does about that pin. The fake lists prov/m, prov/m2 and
     // opencode/free-m, stores the model a session is created with or switched to, and runs each prompt as
     // OpenCode 2.4.3's `select` would (runner/model.ts:96-106): a stored model that is not listed fails the
     // turn with `provider.no-route`; with none stored, the agent's model when listed, else the free one. The
     // fake emits the turn's end itself, in `endTurn`, from what it ran.
-    await dispose2?.();
-    dispose2 = undefined;
     type Seat = Awaited<ReturnType<typeof bootSeat>>;
     let pinSeq = 100;
     const conditionOf = (name: string) => watcher2!.getRoster().find((p) => p.card.name === name)?.condition;
