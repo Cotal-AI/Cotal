@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, bearerFailures, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, managerReapCauses, seatEvents, seatExitWord, seatFaults, seatPinWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, bearerFailures, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, managerReapCauses, receiptFails, seatEvents, seatExitWord, seatFaults, seatPinWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -497,7 +497,7 @@ async function prove(context) {
     say('branch 2 (activation blocked): not observable from the log');
     const graded = gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults } : {}), ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
     for (const text of graded) say(text);
-    if (graded.some(text => /: FAIL/.test(text))) process.exitCode = 1;
+    if (receiptFails(graded)) process.exitCode = 1;
   } finally {
     sent?.listener.stop();
     participant.server?.kill();

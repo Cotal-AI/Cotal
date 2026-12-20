@@ -349,6 +349,14 @@ function journalLine(journal) {
   return `log evidence (not graded): ${Object.entries(journal).map(([name, total]) => `${name} ${total}${total === 0 ? ' (absent)' : ''}`).join(', ')}`;
 }
 
+/**
+ * Whether the receipt fails its job: a graded claim, one of (a) to (c) or a numbered claim such as (a2), whose verdict is FAIL or
+ * NOT PROVEN. NOT CLAIMED, NOT GRADED and "(not graded)" evidence lines never fail it.
+ */
+export function receiptFails(lines) {
+  return lines.some(text => /^\([a-z]\d*\) .*: (?:FAIL|NOT PROVEN)(?: \(.*\))?$/.test(text));
+}
+
 /** The receipt's lines, in order: (a) and its scope, (b) with its Manager and connector lines, then (c). */
 export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog, seatFaults: faults, reapCauses }) {
   const lines = [];
