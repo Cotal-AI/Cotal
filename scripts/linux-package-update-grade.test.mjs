@@ -306,6 +306,80 @@ test('each counted Manager line is still the text the Manager writes', async () 
   }
 });
 
+// The stand-in records, in its own count file, what ended it and which errors its endpoint emitted. Only words from closed sets
+// reach the receipt: an error class or code outside them is "other", and no message is ever read.
+const seatRecord = extra => JSON.stringify({ received: { queued: 1, later: 0 }, replied: { queued: 1, later: 0 }, publishing: { queued: 0, later: 0 }, publishFailed: 0, ...extra });
+
+test('what crashed the seat reads as closed words from its record', async () => {
+  const { seatFaults } = await grade();
+  for (const [label, raw, crash] of [
+    ['no crash', seatRecord({}), 'none'],
+    ['a thrown TypeError', seatRecord({ crash: { origin: 'uncaughtException', name: 'TypeError', code: null, bearer: null } }), 'uncaughtException TypeError / code none'],
+    ['a rejected connection reset', seatRecord({ crash: { origin: 'unhandledRejection', name: 'Error', code: 'ECONNRESET', bearer: null } }), 'unhandledRejection Error / code ECONNRESET'],
+    ['an expired authorization', seatRecord({ crash: { origin: 'unhandledRejection', name: 'UserAuthenticationExpiredError', code: null, bearer: null } }), 'unhandledRejection UserAuthenticationExpiredError / code none'],
+    ['a bearer command that timed out', seatRecord({ crash: { origin: 'unhandledRejection', name: 'Error', code: null, bearer: 'timeout' } }), 'unhandledRejection Error / code none / bearer timeout'],
+    ['a class outside the set', seatRecord({ crash: { origin: 'uncaughtException', name: 'Secret_u_abc', code: 'E/path', bearer: 'leak' } }), 'uncaughtException other / code other / bearer other'],
+    ['an origin outside the set', seatRecord({ crash: { origin: 'whatever', name: 'TypeError', code: null, bearer: null } }), 'unread'],
+    ['a missing record', undefined, 'unread'],
+    ['a partial record', '{"received":', 'unread'],
+  ]) assert.equal(seatFaults(raw).crash, crash, label);
+});
+
+test('the errors the seat endpoint emitted are counted by closed class, the rest as other', async () => {
+  const { seatFaults } = await grade();
+  assert.equal(seatFaults(seatRecord({})).emitted, 'none');
+  assert.equal(seatFaults(seatRecord({ emitted: {} })).emitted, 'none');
+  assert.equal(seatFaults(seatRecord({ emitted: { TimeoutError: 2, AuthorizationError: 1, 'u_secret.name': 3, Error: 1 } })).emitted,
+    'AuthorizationError 1, Error 1, TimeoutError 2, other 3');
+  assert.equal(seatFaults(seatRecord({ emitted: { TimeoutError: -1 } })).emitted, 'unread');
+  assert.equal(seatFaults(undefined).emitted, 'unread');
+});
+
+const reaped = cause => `2026-12-20T00:00:00.000Z seat reaped: deb_proof_worker (u_x.y, uid l1, pid 7) - ${cause}`;
+test('each seat reaped line names its cause by its closed key and the exit the Manager saw', async () => {
+  const { managerReapCauses } = await grade();
+  const log = [
+    reaped('its own process exited and this manager did not stop it; exit code 1'),
+    reaped('this manager stopped it on manager shutdown; exit code 0, signal SIGTERM'),
+    reaped("this manager stopped it at u_owner.alice's request; exit code 0"),
+    reaped('this manager stopped it because its parent u_p.q left (recursive reap); exit detail unavailable from runtime "pty"'),
+    reaped('a sentence no Manager writes; exit code 1'),
+  ].join('\n');
+  assert.equal(managerReapCauses({ current: log, rotated: null }),
+    'process-exit (exit code 1) 1, stopped-shutdown (exit code 0, signal SIGTERM) 1, stopped-requested (exit code 0) 1, stopped-reap (exit unread) 1, other (exit code 1) 1');
+  assert.equal(managerReapCauses({ current: '', rotated: null }), 'none');
+  assert.equal(managerReapCauses({ current: undefined, rotated: null }), 'unread');
+});
+
+test('the receipt prints the crash, the emitted errors and the reap causes without grading them', async () => {
+  const { seatFaults } = await grade();
+  const faults = seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'TimeoutError', code: null, bearer: null }, emitted: { TimeoutError: 1 } }));
+  const lines = gradeReceipt(timer({ seatFaults: faults, reapCauses: 'process-exit (exit code 1) 1' }));
+  assert.ok(lines.includes('seat crash (not graded): unhandledRejection TimeoutError / code none'));
+  assert.ok(lines.includes('seat emitted errors (not graded): TimeoutError 1'));
+  assert.ok(lines.includes('seat reaped causes (not graded): process-exit (exit code 1) 1'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+// Each cause key is matched by the sentence the Manager writes for it, so a changed sentence fails here, not as a silent "other".
+test('each seat reaped cause is still the sentence the Manager writes', async () => {
+  const { reapCauseSentences } = await grade();
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../implementations/manager/src/seat-stop.ts', import.meta.url), 'utf8');
+  const keys = [...source.slice(source.indexOf('const FREE_SLOT_CAUSE_TEXT'), source.indexOf('};', source.indexOf('const FREE_SLOT_CAUSE_TEXT'))).matchAll(/^\s+"([a-z-]+)":/gm)].map(m => m[1]);
+  const stops = [...source.matchAll(/case "(stopped-[a-z]+)": return `/g)].map(m => m[1]);
+  assert.deepEqual(reapCauseSentences.map(([key]) => key).sort(), [...keys, ...new Set(stops)].sort(), 'every cause the Manager names has a key here');
+  for (const [key, text] of reapCauseSentences) assert.equal(source.split(text).length - 1, 1, `${key}: seat-stop.ts writes "${text}" exactly once`);
+});
+
+// The fixture's own additions only observe: the crash stays a crash with Node's own exit status.
+test('the stand-in seat observes a crash without handling it', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes("process.on('uncaughtExceptionMonitor',"), 'the seat records its crash');
+  assert.ok(!/process\.on\('(uncaughtException|unhandledRejection)',/.test(proof), 'the seat installs no handler that would recover');
+});
+
 test('the daemon log lines are printed as evidence and never decide a grade', () => {
   const journal = { 'generation changed': 1, 'activated worker': 0 };
   const lines = gradeReceipt(timer({ journal }));
