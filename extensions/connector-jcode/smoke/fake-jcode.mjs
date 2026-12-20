@@ -468,10 +468,14 @@ const server = createServer((socket) => {
   liveSockets.add(socket);
   socket.on("close", () => liveSockets.delete(socket));
   let buffered = "";
+  // Jcode reads one request per connection, acks it and handles it before it reads the next, so
+  // while a held steer's reply is pending, later requests on this connection wait in arrival order.
+  let holding = false;
   socket.setEncoding("utf8");
-  socket.on("data", (chunk) => {
+  const drain = (chunk) => {
     buffered += chunk;
     for (;;) {
+      if (holding) return;
       const newline = buffered.indexOf("\n");
       if (newline < 0) return;
       const line = buffered.slice(0, newline);
@@ -652,6 +656,7 @@ const server = createServer((socket) => {
           const idleFile = process.env.FAKE_JCODE_STEER_IDLE_FILE;
           if (!heldSteer && releaseFile && idleFile) {
             heldSteer = true;
+            holding = true;
             log({ ev: "steer_held", session_id: frame.session_id });
             const release = setInterval(() => {
               if (!existsSync(releaseFile)) return;
@@ -668,6 +673,8 @@ const server = createServer((socket) => {
                 event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
               }, 10);
               idle.unref();
+              holding = false;
+              drain("");
             }, 10);
             release.unref();
           } else {
@@ -945,7 +952,8 @@ const server = createServer((socket) => {
           reply({ ev: "ok" });
       }
     }
-  });
+  };
+  socket.on("data", drain);
 });
 server.listen(socketPath, () => log({ ev: "listening", socketPath, pid: process.pid }));
 process.on("SIGTERM", () => server.close(() => process.exit(0)));
