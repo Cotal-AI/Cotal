@@ -1708,10 +1708,12 @@ console.log("a cancel's answer is matched to the cancel it answers (AN3)");
 console.log("a same-daemon recovery watches before it attaches (AG4)");
 /** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
  *  answers every cancel not_queued. `sameRead` writes its frames with the `attached` reply, in one write;
- *  `beforeReply` writes its frames ahead of the reply in that same write. `status` is the attach's snapshot. */
+ *  `beforeReply` writes its frames ahead of the reply in that same write. `status` is the attach's snapshot.
+ *  `sent` lists the content of each `send_message` it reads, which it never answers. */
 async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, unknown>[], beforeReply?: Record<string, unknown> | Record<string, unknown>[], status = "busy") {
   const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
   const path = join(dir, "api.sock");
+  const sent: string[] = [];
   let conn: Socket | undefined;
   const send = (...frames: Record<string, unknown>[]) => conn?.write(frames.map((f) => `${JSON.stringify({ v: 1, ...f })}\n`).join(""));
   const server = createServer((socket) => {
@@ -1720,9 +1722,10 @@ async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, un
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       for (let at = buffer.indexOf("\n"); at !== -1; at = buffer.indexOf("\n")) {
-        const frame = JSON.parse(buffer.slice(0, at)) as { id: number; req: string; client_ids?: string[] };
+        const frame = JSON.parse(buffer.slice(0, at)) as { id: number; req: string; client_ids?: string[]; content?: string };
         buffer = buffer.slice(at + 1);
-        if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
+        if (frame.req === "send_message") sent.push(frame.content ?? "");
+        else if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
         else if (frame.req === "attach_session")
           send(...[beforeReply ?? []].flat(), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status } }, ...[sameRead ?? []].flat());
         else if (frame.req === "cancel_soft_interrupts") send({ reply_to: frame.id, ev: "soft_interrupts_cancelled", cancelled: [], not_queued: frame.client_ids ?? [] });
@@ -1730,7 +1733,7 @@ async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, un
     });
   });
   await new Promise<void>((resolve) => server.listen(path, resolve));
-  return { path, send, close: () => { conn?.destroy(); server.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { path, send, sent, close: () => { conn?.destroy(); server.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 for (const sameRead of [true, false]) {
   const s = await handedSeat();
@@ -1874,9 +1877,13 @@ console.log("the attach snapshot does not override newer activity (AN1)");
     await tick(150);
     const replacement = s.hostState.client as unknown as JcodeClient;
     // The recovery's redrive runs once reconnecting clears: a busy seat defers Q, an idle one drives it.
-    const state = { reconnecting: s.hostState.reconnecting, turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn, driving: s.hostState.driving };
-    check(c.name, replacement !== (s.client as unknown) && !state.reconnecting && state.turnActive === c.busy && (state.nativeTurn === true) === c.busy, state);
-    check(c.busy ? `${c.name}: the queued host work waits` : `${c.name}: the queued host work is driven`, state.driving === !c.busy, state);
+    // An idle row is judged by the native state and the sent work, since the host's own run sets turnActive.
+    const state = { reconnecting: s.hostState.reconnecting, turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn, driving: s.hostState.driving,
+      sentQ: bridge.sent.some((content) => content.includes("Q")) };
+    check(c.name, replacement !== (s.client as unknown) && !state.reconnecting &&
+      (c.busy ? state.nativeTurn === true && state.turnActive === true : state.nativeTurn !== true), state);
+    check(c.busy ? `${c.name}: the queued host work waits` : `${c.name}: the queued host work is driven`,
+      c.busy ? !state.driving && !state.sentQ : state.driving && state.sentQ, state);
     s.stop();
     await replacement.close();
     bridge.close();
