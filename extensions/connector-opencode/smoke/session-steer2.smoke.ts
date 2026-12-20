@@ -16,6 +16,8 @@ import type { AddressInfo } from "node:net";
 import { OpenCodeBodyError, OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "../src/opencode2-http.js";
 import { AgentPresence } from "../../connector-core/src/agent-presence.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
+import { dispatchOpencode2Event } from "../src/plugin2.js";
+import type { OpenCode2Event } from "../src/opencode2-types.js";
 import { admittedChanged, IdleGate, opencodeSessionSteer, SESSION_STEER_STOP_MS, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
@@ -474,30 +476,105 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   check("control: that turn end yields done when it is published", JSON.stringify(yielded) === '["goal-1:done"]', yielded);
 }
 
-// ── a deleted session publishes nothing more (U2) ──
-{
+// ── a deleted session: the steer's indicator goes, a deferred turn end stays, offline is last (U2, U5, U7) ──
+/** A seat over the shipped presence code and the shipped event dispatch: the steer's handler runs
+ *  first, then `dispatchOpencode2Event`, as the plugin's event loop runs them. */
+function deletionSeat() {
   const published: string[] = [];
-  let inFlight = 1;
-  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
-  gate.acquired(false);
-  gate.sessionGone();
-  published.push("offline");
-  inFlight = 0;
-  gate.settled(false);
-  await flush();
-  check("a deletion during a steer's hold leaves offline last, and no idle", JSON.stringify(published) === '["working","offline"]', published);
+  const yielded: string[] = [];
+  const turns = new Map([["goal-1", { goalId: "goal-1", surfaced: true }]]);
+  let status: string | undefined = "idle";
+  const presence = new AgentPresence({
+    _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
+    activeTurns: () => turns as never, config: () => ({}) as never,
+    presence: () => ({ setStatus: async (st: string) => { published.push(st); }, setCondition: async () => {} }) as never,
+    log: () => {}, requireConnected: async () => {},
+    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); return { ok: true }; }) as never,
+  });
+  let inFlight = 0;
+  const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
+  const steer = opencodeSessionSteer({
+    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_1",
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false, deleted: () => gate.sessionGone(),
+  });
+  const seat = { agent: {} as never, safeStatus: (st: string) => presence.setStatus(st as never), completeTurn: async () => {}, ack: () => {}, abandon: () => {} };
+  const event = async (ev: OpenCode2Event, state: { sessionID?: string }) => {
+    steer.event(ev);
+    await dispatchOpencode2Event(ev, ev.data as Record<string, unknown>, seat as never, state as never);
+    for (let i = 0; i < 5; i++) await flush();
+  };
+  return { published, yielded, presence, gate, event, setInFlight: (n: number) => { inFlight = n; } };
+}
+{
+  // U5: a real turn ends during a steer POST, then the session is deleted.
+  const d = deletionSeat();
+  await d.presence.setStatus("working");
+  d.setInFlight(1);
+  d.gate.acquired(true);
+  await d.gate.turnEnded();
+  await d.event({ type: "session.deleted", data: { sessionID: "ses_1" } }, { sessionID: "ses_1" });
+  check("a turn end deferred during a steer POST yields done once when the session is deleted", JSON.stringify(d.yielded) === '["goal-1:done"]', d.yielded);
+  check("and presence ends offline, after that turn end's idle", JSON.stringify(d.published) === '["working","idle","offline"]', d.published);
+}
+{
+  // Control: a deletion with only the steer's indicator leaves offline last and yields nothing.
+  const d = deletionSeat();
+  d.setInFlight(1);
+  d.gate.acquired(false);
+  for (let i = 0; i < 5; i++) await flush();
+  await d.event({ type: "session.deleted", data: { sessionID: "ses_1" } }, { sessionID: "ses_1" });
+  d.setInFlight(0);
+  d.gate.settled(false);
+  for (let i = 0; i < 5; i++) await flush();
+  check("control: a deletion with only the steer's indicator leaves offline last and yields nothing",
+    JSON.stringify(d.published) === '["working","offline"]' && d.yielded.length === 0, { published: d.published, yielded: d.yielded });
+}
+{
+  // U7: a deletion with no session bound is another session's.
+  const d = deletionSeat();
+  await d.event({ type: "session.deleted", data: { sessionID: "ses_other" } }, {});
+  check("a foreign deletion before root adoption publishes nothing", d.published.length === 0, d.published);
+  await d.event({ type: "session.deleted", data: { sessionID: "ses_1" } }, { sessionID: "ses_1" });
+  check("control: the bound session's deletion publishes offline", JSON.stringify(d.published) === '["offline"]', d.published);
 }
 {
   // Through the real dispatcher: another session's deletion changes nothing; the bound one tells the gate.
   let gone = 0;
   const s2 = opencodeSessionSteer({
     api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_1",
-    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false, deleted: () => { gone++; },
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false, deleted: async () => { gone++; },
   });
   s2.event({ type: "session.deleted", data: { sessionID: "ses_other" } });
   check("control: another session's deletion changes nothing", gone === 0 && s2.dispatcher.unsupported() === undefined);
   s2.event({ type: "session.deleted", data: { sessionID: "ses_1" } });
   check("the bound session's deletion tells the gate it is gone", gone === 1);
+}
+
+// ── release uses the same owner rule as acquire (U6) ──
+{
+  // A steer acquired while a prompt is submitted is answered; the submission then fails before it
+  // starts. plugin2 passes `execution === "running"` at both ends.
+  const published: string[] = [];
+  let inFlight = 1;
+  let execution: "submitted" | "running" | undefined = "submitted";
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
+  gate.acquired(execution === "running");
+  inFlight = 0;
+  gate.settled(execution === "running");
+  execution = undefined;
+  await flush();
+  check("a steer answered while a prompt is submitted, then the submission fails: presence returns to idle", JSON.stringify(published) === '["working","idle"]', published);
+  const shown: string[] = [];
+  let busy = 1;
+  const g2 = new IdleGate(() => busy, async () => { shown.push("idle!"); }, async (st) => { shown.push(st); });
+  execution = "submitted";
+  g2.acquired(execution === "running");
+  execution = "running";
+  busy = 0;
+  g2.settled(execution === "running");
+  await flush();
+  check("control: a submission that starts running before the steer settles gets no idle from the gate", JSON.stringify(shown) === '["working"]', shown);
+  void execution;
 }
 
 // ── a submitted prompt doesn't hide the steer's working (U3) ──
