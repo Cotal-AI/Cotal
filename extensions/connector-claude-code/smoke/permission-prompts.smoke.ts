@@ -588,6 +588,14 @@ console.log("\nthe keep-planning evidence predicate");
     ["any post-answer non-plan mode fails, even beside a plan Stop", [rec(12, "Stop", "plan"), rec(13, "PreToolUse", "acceptEdits")], false],
     ["a pre-answer non-plan mode does not count against a post-answer plan Stop", [rec(9, "Notification", "default"), rec(12, "Stop", "plan")], true],
   ];
+  // The cutoff is the plan hook's end. A plan Notification logged after the answer was dispatched but
+  // before the hook ended (the dialog still up) is before the cutoff, so with a mode-less Stop it fails.
+  const dispatched = 7, hookEnded = 10;
+  const inFlight = [rec(8, "Notification", "plan"), rec(12, "Stop")];
+  check("planKept: a plan Notification between the answer's dispatch and the hook's end, then a Stop with no mode, fails at the hook's end",
+    !planKept(inFlight, hookEnded).ok, planKept(inFlight, hookEnded));
+  check("planKept: control: the same records judged from the dispatch would pass, which is why the cutoff is the hook's end",
+    planKept(inFlight, dispatched).ok, planKept(inFlight, dispatched));
   for (const [label, records, ok] of cases) {
     const got = planKept(records, answered);
     check(`planKept: ${label}`, got.ok === ok, got);

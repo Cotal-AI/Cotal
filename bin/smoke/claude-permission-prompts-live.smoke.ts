@@ -237,8 +237,9 @@ interface HookRun {
   env: Record<string, string>;
   pid: number;
   action: string;
-  /** Set when the process ended: what it printed, and its exit code (undefined when a signal killed it). */
-  ended?: { out: string; code?: number };
+  /** Set when the process ended: what it printed, its exit code (undefined when a signal killed it),
+   *  and the last hook sequence number taken by then, so later evidence can be counted from it. */
+  ended?: { out: string; code?: number; atSeq: number };
   done: Promise<void>;
   /** A run the suite started itself, to relay a deferred event late. */
   replayOf?: number;
@@ -265,7 +266,7 @@ const runLabel = new Map<string, string>(); // actor -> case name, for the log
 function finishRun(run: HookRun, outFile: string, exitFile: string): void {
   const out = existsSync(outFile) ? readFileSync(outFile, "utf8").trim() : "";
   const code = existsSync(exitFile) ? Number(readFileSync(exitFile, "utf8")) : undefined;
-  run.ended = { out, code };
+  run.ended = { out, code, atSeq: runSeq };
   log(runLabel.get(run.actor) ?? "hub", `hook #${run.seq} ${run.event.hook_event_name} ended: ${code === undefined ? "killed" : `exit ${code}`}, printed ${out ? out.slice(0, 200) : "nothing"}`);
 }
 const hub = createServer((c: Socket) => {
@@ -330,7 +331,7 @@ function replay(of: HookRun): Promise<HookRun> {
   runs.push(run);
   log(runLabel.get(run.actor) ?? "hub", `hook #${run.seq} relays #${of.seq} (${of.event.hook_event_name}) late`);
   run.done = new Promise<void>((res) => child.on("close", (code) => {
-    run.ended = { out: out.trim(), code: code ?? undefined };
+    run.ended = { out: out.trim(), code: code ?? undefined, atSeq: runSeq };
     log(runLabel.get(run.actor) ?? "hub", `hook #${run.seq} ended: exit ${code}, printed ${out.trim() || "nothing"}`);
     res();
   }));
@@ -971,11 +972,12 @@ const cases: Case[] = [
       } else {
         const refused = await answer(s, opened.p, "keep-planning");
         check(`${name}: keep planning with no note is refused and the card stays open`, !refused.ok && refused.error.code === "bad-request" && isOpen(await stateOf(s, opened.p.id)), refused);
-        // Only hook inputs that arrive after this answer is sent count as evidence of the mode.
-        const answeredAt = runSeq;
         const r = await answer(s, opened.p, "keep-planning", "Add a step that checks the file exists. Do not run anything yet.");
         check(`${name}: keep planning with a note is sent, delivered`, isSent(replyState(r), "keep-planning", "delivered"), r);
         await until(() => hook?.ended, 10_000);
+        // Only hook inputs after the plan hook itself ended count as evidence of the mode: Claude has its
+        // answer by then. One logged while the dialog was up and the answer in flight proves nothing.
+        const answeredAt = hook?.ended?.atSeq ?? Infinity;
         check(`${name}: the hook denies with the note as Claude's message`,
           decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
         check(`${name}: the turn ends`, (await idle(s, 60_000)) === true, s.screen());
