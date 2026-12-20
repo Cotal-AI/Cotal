@@ -1202,15 +1202,23 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
   try {
     process.env.COTAL_HOME = live.cotalHome;
     process.env.XDG_CONFIG_HOME = sharedXdgHome;
+    // A daemon whose predecessor's shard-0 lease has not expired is running with its responder
+    // unbound, which `ensureDelivery` reports and does not wait out, so "bound" is the row with
+    // neither of the two unbound texts in it.
+    const responderBound = (text: string) =>
+      text.includes("Delivery responder") && !text.includes("NOT BOUND") && !text.includes("holds no lease");
+    const statusText = async () => {
+      const r = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
+        cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
+      });
+      return `${r.stdout}\n${r.stderr}`;
+    };
     // THE CONTROL, inside the cell: the responder is observed answering BEFORE the cut, so
     // "answers after" cannot pass on a daemon that was never the one under test.
-    const statusBefore = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
-      cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
-    });
-    const boundBefore = `${statusBefore.stdout}\n${statusBefore.stderr}`.includes("Delivery responder") &&
-      !`${statusBefore.stdout}\n${statusBefore.stderr}`.includes("NOT BOUND");
+    const beforeText = await statusText();
+    const boundBefore = responderBound(beforeText);
     if (!boundBefore) {
-      noteNotReached(name, `delivery-responder-not-bound-before-the-cut:${`${statusBefore.stdout}${statusBefore.stderr}`.replace(/\s+/g, " ").slice(-180)}`);
+      noteNotReached(name, `delivery-responder-not-bound-before-the-cut:${beforeText.replace(/\s+/g, " ").slice(-180)}`);
       return;
     }
 
@@ -1230,11 +1238,17 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     const deliveryReplaced = afterPid !== undefined && afterPid !== beforePid;
     const noStayLine = !output.includes("stays on");
     const noOldManagerRefusal = !output.includes("an old Plane-3-hosting manager is still live");
-    const statusAfter = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
-      cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
-    });
-    const afterText = `${statusAfter.stdout}\n${statusAfter.stderr}`;
-    const boundAfter = afterText.includes("Delivery responder") && !afterText.includes("NOT BOUND");
+    // The replacement daemon takes the shard-0 lease over from the one the fence stopped, and that
+    // handover waits out the stopped holder's lease, which the product reports and leaves to
+    // reconcile. So this waits for it, bounded at three lease lifetimes. Waiting cannot pass the
+    // defect: with no daemon process there is nothing to take the lease at all.
+    let afterText = "";
+    let boundAfter = false;
+    for (let i = 0; i < 18 && !boundAfter; i++) {
+      afterText = await statusText();
+      boundAfter = responderBound(afterText);
+      if (!boundAfter) await new Promise((done) => setTimeout(done, 5_000));
+    }
     // The defect's exact signature in the replacement Manager's own log. Its absence is the
     // ordering claim on real processes: the daemon answered when the Manager registered. Both
     // writers are read, because a stack whose manager is not a controller instance logs to the
@@ -1267,7 +1281,7 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     record(
       name,
       ok,
-      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} logs=${logFiles.length} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}`,
+      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} logs=${logFiles.length} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}${boundAfter ? "" : ` responderRow=${(afterText.match(/Delivery responder[^\n]*/)?.[0] ?? "absent").replace(/\s+/g, " ").slice(0, 160)}`}`,
     );
   } finally {
     process.chdir(prevCwd);
