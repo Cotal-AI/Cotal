@@ -59,7 +59,13 @@ function standIn(name: string, script: string, vars: Record<string, string>): { 
   const old = await list(claude.bin);
   check("claude: a Claude Code older than the command mod's floor lists supported: false, naming its version", !old.supported && /2\.1\.300.*older than 2\.1\.330/.test(old.reason), old);
   // The version's first word is read with the one exact parser the command feed and the plan card use.
-  for (const [version, supported] of [["2.1.330 (Claude Code)", true], ["2.1.330-rc.1 (Claude Code)", false], ["2.1.330.1 (Claude Code)", false]] as const) {
+  for (const [version, supported] of [
+    ["2.1.330 (Claude Code)", true],
+    ["2.1.330-rc.1 (Claude Code)", false],
+    ["2.1.330+vendor (Claude Code)", false],
+    ["2.1.330.1 (Claude Code)", false],
+    ["2.01.330 (Claude Code)", false],
+  ] as const) {
     writeFileSync(reply, JSON.stringify({ ...recorded, response: { ...recorded.response, response: { ...recorded.response.response, claude_code_version: version } } }));
     const got = await list(claude.bin);
     if (supported) check(`claude: control: ${version} is an exact release at the floor, so its commands are listed`, got.supported, got);
