@@ -577,6 +577,71 @@ console.log("\nclaude stored entries, scopes and views");
   check("(control) with no seat file and no mod, nothing is offered", !bare.kinds.has("mcp") && bare.unsupported?.() !== undefined);
 }
 {
+  // X3: with no mod, a seat with a seat file offers mcp alone; with the mod served, the base kinds too.
+  const s = fileSeat();
+  const alone = interactiveNative(() => undefined, undefined, s.saved);
+  alone.watchNative?.(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  const readable = (await alone.read({ kind: "mcp", limit: 5 })).items.length >= 0;
+  const served = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
+    request: async (a: { op: string; id?: string }) => ({ id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s", servers: [] }) };
+  const withMod = interactiveNative(() => served as never, undefined, s.saved);
+  withMod.watchNative?.(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  check("with no mod and a seat file the catalog is mcp alone and its saved rows read (control: with the mod served, the base kinds are offered too)",
+    [...alone.kinds].join() === "mcp" && readable && ["mcp", "sessions", "rules", "hooks", "settings"].every((k) => withMod.kinds.has(k as never)), { alone: [...alone.kinds], withMod: [...withMod.kinds] });
+}
+{
+  // P10: a failed read clears completeness, and a create that cannot read the list writes nothing.
+  const s = fileSeat();
+  let fail = false;
+  const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
+    request: async (a: { op: string; id?: string }) => {
+      if (fail) throw new Error("policy failed");
+      return { id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s", servers: [], serversComplete: true };
+    } };
+  const native = interactiveNative(() => feed as never, undefined, s.saved);
+  native.watchNative?.(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  const d = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete, saved: s.saved });
+  await native.read({ kind: "mcp", limit: 5 });
+  const offeredFirst = d.cells().templates.some((t) => t.persistence.some((p) => p.value === "saved"));
+  fail = true;
+  await native.read({ kind: "sessions", limit: 5 }).catch(() => undefined);
+  const offeredAfterFail = d.cells().templates.some((t) => t.persistence.some((p) => p.value === "saved"));
+  const before = readSeatMcp(s.path).digest;
+  // The offer said yes a moment ago; the create's own read now fails.
+  const raced = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: () => true, saved: s.saved });
+  const refused = await refusal(raced.apply(savedCreate("blind")));
+  fail = false;
+  await native.read({ kind: "mcp", limit: 5 });
+  const offeredAgain = d.cells().templates.some((t) => t.persistence.some((p) => p.value === "saved"));
+  check("a complete read, then a failed one: saved create is no longer offered, and a create whose list read fails refuses locked with the file unchanged (control: a complete read offers it again)",
+    offeredFirst && !offeredAfterFail && refused === "locked" && readSeatMcp(s.path).digest === before && offeredAgain, { offeredFirst, offeredAfterFail, refused, offeredAgain });
+}
+{
+  // P11: the byte cap counts the compact form a write produces.
+  const s = fileSeat();
+  const bloat: Record<string, unknown> = {};
+  // Each 1e20 is 4 bytes in the file and 21 in the compact form a write produces.
+  for (let i = 0; i < 200; i++) bloat[`b${i}`] = { type: "stdio", command: "c", args: [], n: Array(240).fill(0) };
+  const rawText = JSON.stringify({ mcpServers: bloat }).replace(/\b0\b/g, "1e20");
+  writeFileSync(s.path, rawText);
+  const encoded = Buffer.byteLength(JSON.stringify(JSON.parse(rawText)));
+  let swollen = "read";
+  try { readSeatMcp(s.path); } catch { swollen = "refused"; }
+  const swollenLaunch = s.launched();
+  const ok = fileSeat();
+  writeSeatMcp(ok.path, "one", { type: "stdio", command: "c", args: [] }, hooksFor());
+  writeSeatMcp(ok.path, "two", { type: "stdio", command: "c", args: [] }, hooksFor());
+  const ids = new Map<string, SavedServer>();
+  const rows = savedMcpRows({ path: ok.path }, [], Buffer.alloc(32, 5), ids);
+  const removed = await ok.d.apply(savedRemove(rows.find((r) => r.title === "one")!.id));
+  check("a file under the cap whose compact form is over it is refused at read with no copy (control: a file under the cap in both forms passes, and removing an entry succeeds)",
+    rawText.length <= SEAT_MCP_FILE_MAX_BYTES && encoded > SEAT_MCP_FILE_MAX_BYTES && swollen === "refused" && swollenLaunch.args.length === 0
+    && removed.durable === "proved", { raw: rawText.length, encoded, swollen });
+}
+{
   // P9: the structured seat's saved create follows its last mcp_status read.
   const s = fileSeat();
   let inventory = false;
