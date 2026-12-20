@@ -40,6 +40,24 @@ export interface LocalLegacyCutoverSeat {
   readonly unresolvedLaunchOptions?: boolean;
 }
 
+/** What releasing the delivery fence actually achieved. `running` is the daemon PROCESS;
+ *  `responderBound` is the `ctl.delivery` responder. They are separate questions, and the candidate
+ *  Manager's registration barrier needs the daemon reachable on `ctl.delivery-admin`, so a release
+ *  that reports `running: false` is a failure the cut must see rather than a step it may assume. */
+export interface DeliveryRestore {
+  readonly running: boolean;
+  readonly responderBound?: boolean;
+}
+
+/** What the updater's own recovery achieved after a cut that had already stopped the agent host.
+ *  `detail` carries the reason when a step did not succeed, so a recovery that ran is reported
+ *  rather than folded into a bare false. */
+export interface HostRecovery {
+  readonly delivery: boolean;
+  readonly managerServing: boolean;
+  readonly detail?: string;
+}
+
 /** Collaborators driving broker holds, Manager preservation, stop/start, and resume. */
 export interface LocalLegacyCutoverDeps {
   readonly openHoldLoop?: (opts: {
@@ -59,8 +77,11 @@ export interface LocalLegacyCutoverDeps {
   readonly preparePreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
   readonly abortPreservation: (attemptId: string) => Promise<void>;
   readonly commitPreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
-  readonly fenceDelivery: () => Promise<() => Promise<void>>;
+  readonly fenceDelivery: () => Promise<() => Promise<DeliveryRestore>>;
   readonly stopSourceManager: (attemptId: string) => Promise<void>;
+  /** Bring the agent host back after a cut that stopped it, in the order `cotal up` uses: the
+   *  delivery daemon first, then a Manager at the installed version, then confirm one is serving. */
+  readonly recoverHost: () => Promise<HostRecovery>;
   readonly startCandidateManager: (attempt: ServiceAdapterAttempt | { resumeAttempt: string }) => Promise<void>;
   readonly resumeCandidate: (attemptId: string) => Promise<{ resumedLifecycleUids: readonly string[]; resumedSessions: readonly string[] }>;
   readonly commitResume: (attemptId: string) => Promise<void>;
@@ -91,11 +112,19 @@ export interface LocalLegacyCutoverOptions {
   readonly deps: LocalLegacyCutoverDeps;
 }
 
-/** Closed outcome of a local CLI legacy-Manager boundary-hold cutover attempt. */
+/** Closed outcome of a local CLI legacy-Manager boundary-hold cutover attempt.
+ *
+ *  `interrupted` is the kind for a failure AFTER {@link LocalLegacyCutoverDeps.stopSourceManager}
+ *  succeeded. The source Manager is gone by then, so the attempt neither moved nor stayed, and
+ *  reporting it as a stay is the thing this kind exists to make impossible: {@link legacyStayLine}
+ *  is unreachable from there. {@link LocalLegacyCutoverOutcome.hostRecovery} says what the
+ *  updater's own recovery achieved, and `hostRecovery.managerServing` is the fact a caller turns
+ *  into an exit code. */
 export interface LocalLegacyCutoverOutcome {
-  readonly kind: "moved" | "stayed" | "skipped";
-  readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody";
+  readonly kind: "moved" | "stayed" | "skipped" | "interrupted";
+  readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody" | "post-stop-failure";
   readonly detail?: string;
+  readonly hostRecovery?: HostRecovery;
   readonly userLine?: string;
   readonly attemptId?: string;
   readonly newVersion?: string;
@@ -111,9 +140,24 @@ export interface LocalLegacyCutoverOutcome {
   readonly logs: readonly string[];
 }
 
-/** Exact user-facing CLI line emitted when a legacy Manager stays on its earlier version. */
+/** Exact user-facing CLI line emitted when a legacy Manager stays on its earlier version. Only a
+ *  cut that stopped nothing may print it. */
 export function legacyStayLine(space: string, oldVersion: string): string {
   return `The agent host for ${space} stays on ${oldVersion}.`;
+}
+
+/** Exact user-facing CLI line for a cut that stopped the agent host, could not finish, and then
+ *  restarted the host itself. It says what did not happen (no agent was resumed) rather than
+ *  implying the move completed. */
+export function hostRestartedLine(space: string, targetVersion: string): string {
+  return `The agent host for ${space} was stopped to move it, did not finish, and was restarted on ${targetVersion}. No agent it held was resumed.`;
+}
+
+/** Exact user-facing CLI line for a cut that stopped the agent host and could not bring it back.
+ *  It names the one command that works from that state: `cotal down --with-agents` refuses here,
+ *  because that option needs the live Manager this cut already stopped. */
+export function hostStoppedLine(space: string, root: string): string {
+  return `The agent host for ${space} is stopped: the update stopped it to move it and could not start it again. Start it with \`cd ${root} && cotal up --space ${space}\`.`;
 }
 
 /** Mint one ephemeral in-memory `boundary-pauser` creds block capped at `min(600 s, remainingMs)`. */
@@ -265,59 +309,112 @@ async function holdAllSeatsWithinCap(
   return { converged: true, holdsPlaced: held.size };
 }
 
+/** The cut stopped the agent host and then failed. Bring the host back the way `cotal up` does and
+ *  report both the original failure and what the recovery achieved. */
+async function interruptedCut(
+  opts: LocalLegacyCutoverOptions,
+  attemptId: string,
+  holdsPlaced: number,
+  prepareCalls: number,
+  detail: string,
+  deliveryRestarted: boolean,
+  finishLift: () => Promise<BoundaryHoldReleaseResult>,
+  logs: readonly string[],
+): Promise<LocalLegacyCutoverOutcome> {
+  const hostRecovery = await opts.deps.recoverHost();
+  return {
+    kind: "interrupted",
+    reason: "post-stop-failure",
+    detail,
+    hostRecovery,
+    userLine: hostRecovery.managerServing
+      ? hostRestartedLine(opts.space, opts.targetVersion)
+      : hostStoppedLine(opts.space, opts.root),
+    attemptId,
+    holdsPlaced,
+    stops: 1,
+    prepareCalls,
+    abortCalls: 0,
+    deliveryRestarted: deliveryRestarted || hostRecovery.delivery,
+    lift: await finishLift(),
+    logs,
+  };
+}
+
 async function executeCommittedCut(
   opts: LocalLegacyCutoverOptions,
   attemptId: string,
   holdsPlaced: number,
   prepareCalls: number,
   finishLift: () => Promise<BoundaryHoldReleaseResult>,
-  releaseDelivery: () => Promise<void>,
+  releaseDelivery: () => Promise<DeliveryRestore>,
   logs: readonly string[],
 ): Promise<LocalLegacyCutoverOutcome> {
+  // Both refusals below happen while the source Manager is still running, so they are real stays.
+  // They still release the fence: the cut stopped the delivery daemon before preparing, and a stay
+  // that leaves Plane 3 without its daemon is the half-moved host this path must not produce.
+  const stayed = async (detail: string): Promise<LocalLegacyCutoverOutcome> => {
+    const restored = await releaseDelivery();
+    return {
+      kind: "stayed",
+      reason: "refused",
+      detail: restored.running ? detail : `${detail}; the delivery daemon did not start again`,
+      userLine: legacyStayLine(opts.space, opts.oldVersion),
+      attemptId,
+      holdsPlaced,
+      stops: 0,
+      prepareCalls,
+      abortCalls: 0,
+      deliveryRestarted: restored.running,
+      lift: await finishLift(),
+      logs,
+    };
+  };
   const committed = await opts.deps.commitPreservation(attemptId);
   if (!committed.ok) {
     const rawReason = committed.reason ?? "commit-preservation-failed";
-    return {
-      kind: "stayed",
-      reason: "refused",
-      detail: rawReason.includes(attemptId) ? "commit-preservation-refused" : rawReason,
-      userLine: legacyStayLine(opts.space, opts.oldVersion),
-      attemptId,
-      holdsPlaced,
-      stops: 0,
-      prepareCalls,
-      abortCalls: 0,
-      deliveryRestarted: false,
-      lift: await finishLift(),
-      logs,
-    };
+    return await stayed(rawReason.includes(attemptId) ? "commit-preservation-refused" : rawReason);
   }
   const preLaunchErr = checkCandidateInstallGate(opts);
-  if (preLaunchErr) {
-    return {
-      kind: "stayed",
-      reason: "refused",
-      detail: preLaunchErr,
-      userLine: legacyStayLine(opts.space, opts.oldVersion),
-      attemptId,
-      holdsPlaced,
-      stops: 0,
-      prepareCalls,
-      abortCalls: 0,
-      deliveryRestarted: false,
-      lift: await finishLift(),
-      logs,
-    };
-  }
+  if (preLaunchErr) return await stayed(preLaunchErr);
   await opts.deps.stopSourceManager(attemptId);
+  // THE AGENT HOST IS STOPPED FROM HERE. No later failure may report a stay.
+  //
+  // The delivery daemon comes back BEFORE the candidate Manager, which is the order `cotal up`
+  // uses and the order the daemon's own bootstrap requires: the registration barrier the candidate
+  // runs verify-evicts the superseded serve family over `ctl.delivery-admin`, and only the daemon
+  // answers that rail. Starting the Manager first left it waiting out that rail while this waited
+  // out the Manager, and the daemon could not start beside the half-booted Manager it was waiting
+  // for. The source Manager is already gone here, so the daemon's old-Manager preflight has no live
+  // record to refuse.
+  const restored = await releaseDelivery();
+  if (!restored.running) {
+    return await interruptedCut(
+      opts, attemptId, holdsPlaced, prepareCalls,
+      "the delivery daemon did not start again, so the replacement Manager would have no eviction oracle to register against",
+      false, finishLift, logs,
+    );
+  }
   const startAttempt: ServiceAdapterAttempt | { resumeAttempt: string } = opts.stackKind === "controller"
     ? { kind: "maintenance-resume", attemptId }
     : { resumeAttempt: attemptId };
-  await opts.deps.startCandidateManager(startAttempt);
-  const resumed = await opts.deps.resumeCandidate(attemptId);
-  await opts.deps.commitResume(attemptId);
-  await opts.deps.finalizeResume(attemptId);
-  await releaseDelivery();
+  let resumed: { resumedLifecycleUids: readonly string[]; resumedSessions: readonly string[] };
+  try {
+    await opts.deps.startCandidateManager(startAttempt);
+    resumed = await opts.deps.resumeCandidate(attemptId);
+    await opts.deps.commitResume(attemptId);
+    await opts.deps.finalizeResume(attemptId);
+  } catch (error) {
+    // Caught HERE, not by the caller's catch, because only this scope knows the source Manager has
+    // already been stopped. The caller's catch still reports a stay, and from here that would be
+    // the lie this kind exists to prevent.
+    const raw = error instanceof Error ? error.message : String(error);
+    return await interruptedCut(
+      opts, attemptId, holdsPlaced, prepareCalls,
+      raw.includes(attemptId) ? "cutover-step-refused" : raw,
+      true, finishLift, logs,
+    );
+  }
   const finalLift = await finishLift();
   return {
     kind: "moved",
@@ -330,7 +427,7 @@ async function executeCommittedCut(
     stops: 1,
     prepareCalls,
     abortCalls: 0,
-    deliveryRestarted: true,
+    deliveryRestarted: restored.running,
     lift: finalLift,
     logs,
   };
@@ -391,7 +488,8 @@ export async function runLocalLegacyBoundaryCutover(
   let prepareCalls = 0;
   let abortCalls = 0;
   let deliveryRestarted = false;
-  let releaseDelivery: (() => Promise<void>) | undefined;
+  let releaseDelivery: (() => Promise<DeliveryRestore>) | undefined;
+  let lastRestore: DeliveryRestore | undefined;
   let cutLock: MaintenanceLock | undefined;
   let lift: BoundaryHoldReleaseResult | undefined;
   let currentAttemptId: string | undefined;
@@ -441,31 +539,47 @@ export async function runLocalLegacyBoundaryCutover(
     if (!prepared.ok || !(await allSeatsStillIdle(opts))) {
       abortCalls = 1;
       await opts.deps.abortPreservation(attemptId);
-      await releaseDelivery();
+      const restored = await releaseDelivery();
       releaseDelivery = undefined;
-      deliveryRestarted = true;
+      deliveryRestarted = restored.running;
       const abandonLift = await holdLoop.abandon();
       await holdLoop.close();
       const rawReason = prepared.reason ?? "post-prepare-turn-opened";
-      const detail = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
+      const base = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
+      const detail = restored.running ? base : `${base}; the delivery daemon did not start again`;
       return stayed("aborted-post-prepare", abandonLift, { detail, attemptId });
     }
 
-    const releaseOnce = async (): Promise<void> => {
-      if (!releaseDelivery) return;
+    // Idempotent, and it reports what the restart ACHIEVED. A release that cannot be observed is a
+    // release the cut may assume succeeded, which is how a stopped daemon was reported restarted.
+    const releaseOnce = async (): Promise<DeliveryRestore> => {
+      if (!releaseDelivery) return lastRestore ?? { running: false };
       const fn = releaseDelivery;
       releaseDelivery = undefined;
-      deliveryRestarted = true;
-      await fn();
+      lastRestore = await fn();
+      deliveryRestarted = lastRestore.running;
+      return lastRestore;
     };
     return await executeCommittedCut(opts, attemptId, holdsPlaced, prepareCalls, finishLift, releaseOnce, logs);
   } catch (error) {
-    if (releaseDelivery) {
-      await releaseDelivery().catch(() => {});
-      deliveryRestarted = true;
-    }
+    // Only a failure BEFORE the source Manager was stopped reaches here: `executeCommittedCut`
+    // catches everything after its own stop. So this is a real stay, and the fence still has to
+    // come back - with its result read, not assumed.
     const rawDetail = error instanceof Error ? error.message : String(error);
-    const detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
+    let detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
+    if (releaseDelivery) {
+      const fn = releaseDelivery;
+      releaseDelivery = undefined;
+      let restored: DeliveryRestore;
+      try {
+        restored = await fn();
+      } catch (releaseError) {
+        restored = { running: false };
+        detail = `${detail}; releasing the delivery fence threw: ${releaseError instanceof Error ? releaseError.message : String(releaseError)}`;
+      }
+      deliveryRestarted = restored.running;
+      if (!restored.running) detail = `${detail}; the delivery daemon did not start again`;
+    }
     return stayed("refused", await finishLift(), { detail });
   } finally {
     if (cutLock) {

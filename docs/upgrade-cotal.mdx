@@ -77,6 +77,21 @@ If the shell selects the old binary, open a new terminal or use the target insta
 
 After a staged update, `cotal --version` reports the release in use even if npm still lists the earlier package. Use `cotal status --verbose` to compare them. A running Manager can still hold its older code and connector files. See [Manager continuity](cli-installation.mdx#manager-continuity) for what keeps running and when activation needs consent. Keep retained files and recovery records while any process may still use them.
 
+### Moving a running local Manager
+
+On a local space whose Manager runs an earlier release, `cotal update` moves that Manager to the
+installed release. It holds each seat at a turn boundary, stops the Manager, restarts the delivery
+daemon at the installed release, starts the replacement Manager, and resumes the seats. The
+delivery daemon comes back before the Manager because the Manager's registration checks the
+superseded credentials through that daemon.
+
+A move that cannot start is reported and the Manager keeps running on its earlier release. A move
+that stops the Manager and then cannot finish is a different outcome: `cotal update` starts the
+delivery daemon and a Manager again itself, says that no seat was resumed, and exits 0 once a
+Manager answers. If it cannot start one, it names the stopped space, prints the `cotal up` command
+for the recorded folder, and exits non-zero. Run that command; `cotal down --with-agents` refuses
+there, because that option needs the live Manager the update already stopped.
+
 ## Update a standalone stack
 
 If `cotal update --self` cannot preserve a standalone Manager's seats and can prove the original startup settings, it prints a cold-update sequence. Save work and run the printed stop, update, and start commands in order. The listed seats end and do not restart. If the updater cannot prove ownership or launch settings, identify the Manager's original host and use it to stop the Manager before the update and start it afterward. `--stop-agents` supplies consent for daemon-hosted Managers only. See [CLI upgrade](cli-installation.mdx#cli-upgrade) before using it.
