@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 66 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 67 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -18,8 +18,8 @@ import * as auth from "../../auth/dist/index.js";
 //  - a fresh handle forks: the connector receives the native id, the seat joins, and the source
 //    session's bytes are unchanged;
 //  - a seat mode the connector does not offer, or one the seat's runtime cannot run, is refused;
-//  - revision 58's commands keep their digests except for the revision 60 slot-limit status and
-//    preservation input, and a plain `resume` still reaches the connector as
+//  - revision 58's commands keep their digests except the ones a later revision changed, which the
+//    cell names one by one, and a plain `resume` still reaches the connector as
 //    the value it names.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
 const { createServer } = await import("node:http");
@@ -261,8 +261,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 66 under manager.sessions.read",
-    managerClusterDocument().revision === 66 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 67 under manager.sessions.read",
+    managerClusterDocument().revision === 67 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -520,11 +520,12 @@ try {
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
     // `run-status` gained an optional `outline` request field and the reply fields it asks for.
+    // `run-ps` and `run-status` both gained the optional `startedBy` reply field.
     return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation" || name === "run-status")
-      || (c.outputDigest !== d.output) !== (name === "status" || name === "run-status" || name === "show-persona") || c.capability !== d.capability;
+      || (c.outputDigest !== d.output) !== (name === "status" || name === "run-status" || name === "run-ps" || name === "show-persona") || c.capability !== d.capability;
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
-  cell("old clients: only the preservation and run-status inputs and the status, run-status and show-persona outputs change, and new commands are additive",
+  cell("old clients: only the preservation and run-status inputs and the status, run-status, run-ps and show-persona outputs change, and new commands are additive",
     drifted.length === 0 && added.join(",") === "agent-apps,harness-sessions,set-limits", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
