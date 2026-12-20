@@ -347,6 +347,13 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
       throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
+    // A sealed command is never a cast: a refusal of one must reach its caller, so a cast is refused
+    // and answered here. The log line names the command only.
+    if (seal && !env.replyExpected) {
+      console.error(`! a cast to the sealed command ${parsed.endpoint}.${parsed.command} was refused`);
+      env = { ...env, replyExpected: true };
+      throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
+    }
     checkRequestSubjectAgreement(env, parsed);
     // §13.2 FIRST among the semantic gates, and deliberately ahead of the command's own class,
     // contract, and args: whether this instance is the addressee at all is settled before
@@ -426,7 +433,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   } catch (err) {
     // A non-serializable payload or refusal detail (cycle, BigInt) must not silently drop the reply.
     const fallback: EndpointReply = { v: 1, id: reply.id, ok: false, error: { code: "internal", message: `the reply does not serialize: ${(err as Error).message}`, ...(outcome !== undefined ? { outcome } : {}) } };
-    bytes = enc.encode(JSON.stringify(fallback));
+    bytes = enc.encode(JSON.stringify(seal ? sealReply(seal, fallback) : fallback));
   }
   if (steps.mayReply?.() === false) return;
   const replySubject = steps.replySubject(parsed);
@@ -450,7 +457,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
         ? `the broker's payload limit is too small: the serialized reply is ${bytes.length} bytes and the broker's max_payload is ${limit}; a reply that cannot be published is refused loudly, never dropped`
         : `the serialized reply is ${bytes.length} bytes and the broker refused it (${(err as Error)?.message ?? String(err)}); a reply that cannot be published is refused loudly, never dropped`, ...(outcome !== undefined ? { outcome } : {}) },
     };
-    nc.publish(replySubject, enc.encode(JSON.stringify(refused)));
+    nc.publish(replySubject, enc.encode(JSON.stringify(seal ? sealReply(seal, refused) : refused)));
   }
 }
 

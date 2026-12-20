@@ -16,6 +16,7 @@ export * from "./endpoint-grants.js";
 export * from "./endpoint-coverage.js";
 export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
+export { protectedBroker } from "./broker-protected.js";
 export * from "./agent-command-list.js";
 export * from "./registry-client.js";
 export * from "./display-label-client.js";

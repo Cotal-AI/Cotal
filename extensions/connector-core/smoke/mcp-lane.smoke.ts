@@ -13,7 +13,8 @@ import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type HostAccount, type McpChangeInput, type McpEvidence } from "@cotal-ai/core";
 import { Confidential } from "../src/confidential.js";
-import { SESSION_DIRECTORY_ENV, accountKey, hostAccount, protectedBroker, signInDirectory, spaceOwnerKey } from "../src/host-account.js";
+import { protectedBroker } from "@cotal-ai/core";
+import { SESSION_DIRECTORY_ENV, accountKey, hostAccount, signInDirectory, spaceOwnerKey } from "../src/host-account.js";
 import { McpLane, McpRefused, type McpApplyRequest, type McpDispatcher } from "../src/mcp-lane.js";
 
 const { check, finish } = createSuite();

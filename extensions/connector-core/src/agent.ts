@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
-import { protectedBroker } from "./host-account.js";
 import {
+  protectedBroker,
   AGENT_LABEL_META_KEY,
   AGENT_NAMING_META_KEY,
   resolvePeer as resolvePeerInRoster,
