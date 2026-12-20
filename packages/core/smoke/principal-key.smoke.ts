@@ -203,8 +203,10 @@ for (const [o, a] of pairs) {
   console.log("✓ permanent agent ID grammar, closed records and link decisions");
 }
 
-// The chain record: a closed, create-only v1 record keyed by permanent ID. Each case below is
-// repeated in the auth link cells against the chain check a managed row is held to.
+// The chain record: a closed, create-only v1 record keyed by permanent ID. The cases whose input
+// JSON can carry are repeated in the auth link cells against the chain check a managed row is held
+// to, which reads JSON-decoded input. The cases only a live object can express (a hole, an accessor,
+// a prototype, an extra property) are tested here alone.
 {
   const uid = `ag_${"a".repeat(26)}`, other = `ag_${"b".repeat(26)}`, third = `ag_${"c".repeat(26)}`;
   const person = `u_${"d".repeat(26)}`, otherPerson = `u_${"e".repeat(26)}`;
@@ -215,7 +217,8 @@ for (const [o, a] of pairs) {
     ["a person alone", [human(person)], true],
     ["a person before the last entry", [human(person), agent(other)], false],
     ["a repeated agent", [agent(other), agent(other)], false],
-    ["a repeated person", [human(person), human(person)], false],
+    ["two persons, the first not last", [human(person), human(person)], false],
+    ["a repeated agent before a last person, which reaches the duplicate check", [agent(other), agent(other), human(person)], false],
     ["the record's own agent", [agent(other), agent(uid)], false],
     ["an entry with an extra field", [{ ...agent(other), note: "x" }], false],
     ["an entry with no id", [{ kind: "agent" }], false],
@@ -241,6 +244,40 @@ for (const [o, a] of pairs) {
   check("chain record: an entry with a plain prototype is accepted", !throws(() => parseAgentChainRecord(key, { ...record, startChain: [entry(Object.prototype)] })));
   check("chain record: an entry that is not a plain object is refused", throws(() => parseAgentChainRecord(key, { ...record, startChain: [entry({})] })));
   check("chain record: the key is agentchain.<uid>, and a malformed ID has none", key === `agentchain.${uid}` && throws(() => agentChainKey(`${uid}.next`)));
+
+  // Strict reading. Each refusal below sits beside the dense plain equivalent, which is accepted.
+  const dense = () => [agent(other), human(person)];
+  const sparse = (...slots: [number, unknown][]) => { const list: unknown[] = []; for (const [i, v] of slots) list[i] = v; return list; };
+  const accessor = (): unknown[] => Object.defineProperty([agent(other)], 0, { get: () => agent(other), enumerable: true });
+  const hidden = (): unknown[] => Object.defineProperty([agent(other)], 0, { value: agent(other), enumerable: false });
+  class Listed extends Array<unknown> {}
+  const subclass = (): unknown[] => Listed.from(dense());
+  const reprototyped = (): unknown[] => Object.setPrototypeOf(dense(), null);
+  const extra = (): unknown[] => Object.assign(dense(), { note: "x" });
+  const marked = (): unknown[] => Object.assign(dense(), { [Symbol("x")]: 1 });
+  const longer = (): unknown[] => { const list: unknown[] = [agent(other)]; list.length = 2; return list; };
+  const input = dense();
+  const read = parseAgentStartChain(input, uid);
+  check("strict chain: a dense plain list is accepted unchanged in content", JSON.stringify(read) === JSON.stringify(dense()));
+  check("strict chain: the result is a fresh copy of the list and of each entry", read !== input && read.every((entry, i) => entry !== input[i]));
+  check("strict chain: a frozen dense plain list is accepted", !throws(() => parseAgentStartChain(Object.freeze(dense()), uid)));
+  for (const [name, bad] of [
+    ["a list with a hole at its only index", new Array(1)], ["a list with a hole before a later entry", sparse([1, human(person)])],
+    ["a list whose length runs past its entries", longer()], ["a list whose entry is an accessor", accessor()],
+    ["a list whose entry is not enumerable", hidden()], ["a subclassed list", subclass()],
+    ["a list with another prototype", reprototyped()], ["a list with an extra string property", extra()],
+    ["a list with a symbol property", marked()],
+  ] satisfies [string, unknown][]) {
+    check(`strict chain: ${name} is refused`, throws(() => parseAgentStartChain(bad, uid)));
+    check(`strict chain record: ${name} is refused`, throws(() => parseAgentChainRecord(key, { ...record, startChain: bad })));
+  }
+  for (const [name, bad] of [["an actor alias", "alice"], ["a person key", person], ["an agent ID with a suffix", `${uid}.next`]]) {
+    check(`strict chain: ${name} as the agent ID is refused`, throws(() => parseAgentStartChain(dense(), bad)));
+  }
+  check("strict chain: the agent ID check keeps a valid ID accepted", !throws(() => parseAgentStartChain(dense(), uid)));
+  check("strict chain record: the dense plain record is accepted as a fresh copy",
+    parseAgentChainRecord(key, record).startChain !== record.startChain && JSON.stringify(parseAgentChainRecord(key, record)) === JSON.stringify(record));
+  check("strict chain record: a record naming a malformed agent ID is refused", throws(() => parseAgentChainRecord(key, { ...record, agentUid: "alice" })));
 }
 
 if (failures) {
