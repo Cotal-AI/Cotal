@@ -14,7 +14,7 @@
  * Run: pnpm smoke:who-roster
  */
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -100,9 +100,15 @@ const redactUrlMarkers = (text: string): string => [urlUser, urlPassword, urlTok
   .reduce((value, marker) => value.replaceAll(marker, "<redacted-synthetic-marker>"), text)
   .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
+// Every scratch root below holds a creds file, and a creds path that crosses a symlink is refused:
+// another local writer could repoint the link. On macOS `tmpdir()` is under `/var/folders` and
+// `/var` is a symlink to `/private/var`, so the suite resolves the physical root once, which is the
+// remedy the refusal itself names. No effect where `tmpdir()` is already physical.
+const tmpRoot = realpathSync(tmpdir());
+
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
-const storeDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const storeDir = mkdtempSync(join(tmpRoot, SMOKE_BROKER_TOKEN));
 writeFileSync(join(storeDir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(storeDir, "js") }));
 const broker = spawn("nats-server", ["-c", join(storeDir, "server.conf")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker, storeDir);
@@ -111,12 +117,12 @@ const releaseBroker = teardownOnSignal(broker, storeDir);
 // Sharing the roster broker instead exercises the resolver's valid address-conflict refusal.
 const recoveryPort = await pickFreePort();
 const recoveryServers = `nats://127.0.0.1:${recoveryPort}`;
-const recoveryStoreDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const recoveryStoreDir = mkdtempSync(join(tmpRoot, SMOKE_BROKER_TOKEN));
 writeFileSync(join(recoveryStoreDir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: recoveryPort, storeDir: join(recoveryStoreDir, "js") }));
 const recoveryBroker = spawn("nats-server", ["-c", join(recoveryStoreDir, "server.conf")], { stdio: "ignore" });
 const releaseRecoveryBroker = teardownOnSignal(recoveryBroker, recoveryStoreDir);
 
-const home = mkdtempSync(join(tmpdir(), "cotal-who-home-"));
+const home = mkdtempSync(join(tmpRoot, "cotal-who-home-"));
 const releaseHome = teardownPathOnSignal(home);
 mkdirSync(join(home, ".cotal"), { recursive: true });
 const xdg = join(home, "xdg");
@@ -671,7 +677,7 @@ try {
 
 // ── whoami for each user-auth grant state, through a stub provider ────────────────────────────────
 {
-  const userHome = mkdtempSync(join(tmpdir(), "cotal-whoami-user-"));
+  const userHome = mkdtempSync(join(tmpRoot, "cotal-whoami-user-"));
   const release = teardownPathOnSignal(userHome);
   mkdirSync(join(userHome, ".cotal"), { recursive: true });
   process.env.COTAL_HOME = join(userHome, ".cotal");
@@ -712,7 +718,7 @@ try {
 
 // ── a remote registration through the real provider and binary, not a provider-shaped stub ────────
 {
-  const remoteHome = mkdtempSync(join(tmpdir(), "cotal-whoami-remote-"));
+  const remoteHome = mkdtempSync(join(tmpRoot, "cotal-whoami-remote-"));
   const release = teardownPathOnSignal(remoteHome);
   const remoteRoot = join(remoteHome, "mesh");
   mkdirSync(join(remoteRoot, ".cotal"), { recursive: true });
@@ -754,7 +760,7 @@ try {
 
 // Malformed local registry data is known input failure, not an unknown or failed roster read.
 {
-  const brokenHome = mkdtempSync(join(tmpdir(), "cotal-who-bad-registry-"));
+  const brokenHome = mkdtempSync(join(tmpRoot, "cotal-who-bad-registry-"));
   const release = teardownPathOnSignal(brokenHome);
   const brokenSpace = "broken-registry";
   mkdirSync(join(brokenHome, ".cotal"), { recursive: true });

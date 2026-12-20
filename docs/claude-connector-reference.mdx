@@ -818,7 +818,7 @@ Claude's dialog also answers a permission that arrives before the endpoint is se
 prompts are open or sent.
 
 A `PostToolBatch` entry carries the call's `tool_use_id`, but a `PermissionRequest` carries none, so
-no later batch can be matched to one prompt exactly; a tool name and input can belong to another
+no later batch can be matched to a single prompt; a tool name and input can belong to another
 request. The seat settles no prompt from a batch. It reports only this:
 
 | Prompt | What the seat sees | Outcome |
