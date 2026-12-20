@@ -391,6 +391,28 @@ console.log("\nlifecycle");
   check("the same runtime id gives the same lane", nativeLaneFor("q".repeat(36), { warn: () => {} }) === otherRuntime && nativeLaneFor("p".repeat(36), { warn: () => {} }) !== otherRuntime);
 }
 
+// ── reserved MCP names on the legacy actions ──
+console.log("\nreserved MCP names");
+{
+  const offers: NativeRow["actions"] = [{ action: "mcp-reconnect", availability: "enabled" }, { action: "mcp-disable", availability: "enabled" }, { action: "mcp-remove", availability: "enabled" }];
+  const f = fake(["mcp"], ["mcp-reconnect", "mcp-disable", "mcp-remove"]);
+  f.rows.set("mcp", [
+    { ...mcpRow("c", offers), title: "cotal" } as NativeRow,
+    { ...mcpRow("x", offers), title: "cotal-extra" } as NativeRow,
+    { ...mcpRow("p", offers), title: "docs" } as NativeRow,
+  ]);
+  const { l } = open(f);
+  const view = await firstPage(l, "mcp");
+  const outcomes: string[] = [];
+  let n = 80;
+  for (const [row, act] of [["mcpc", "mcp-disable"], ["mcpc", "mcp-remove"], ["mcpc", "mcp-reconnect"], ["mcpx", "mcp-remove"]] as const)
+    outcomes.push(status(await l.act(action(view.revision, act, id(row), key(n++)), budget(), caller())));
+  check("disable, remove and reconnect of cotal and cotal-* are refused before dispatch",
+    outcomes.every((o) => o === "failed-precondition/not-executed") && f.acted.length === 0, outcomes);
+  const plain = await l.act(action(view.revision, "mcp-disable", id("mcpp"), key(n++)), budget(), caller());
+  check("(control) the same action on a plain name is handed over", status(plain) === "applied" && f.acted.length === 1, status(plain));
+}
+
 // ── 8. sign-in and preview ──
 console.log("\nsign-in and preview");
 {
