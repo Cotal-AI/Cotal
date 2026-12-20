@@ -574,6 +574,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     const brief = briefed ? undefined : agent.channelBriefing();
     if (brief) parts.unshift(brief);
     if (parts.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
+    // The last gate, with no await from here to the send: a turn end still deferred or being written
+    // holds the prompt, before anything is surfaced or claimed, and drives it once written.
+    if (idleGate.holdsEnd(() => void drive())) return;
     if (!batch.surface(ids)) return; // at the in-flight ceiling: the batch stays queued for a later turn
     // The turns' permit, after the last gate and right before the send with no await between: a
     // once task another dispatch already took is left out, and a submission left with nothing to
@@ -593,14 +596,16 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     submission++;
     lastTurnWasCommand = false;
     briefed = true;
-    const endAtSend = ended;
     const unorderedAtSend = unorderedEnds;
-    // Committed when OpenCode delivers the prompt, whether before or after the POST answers. An end
-    // recorded since the send, or one with no log position, may be the once task's own turn, so the
-    // task is sealed and reported rather than confirmed.
+    // Committed when OpenCode delivers the prompt, whether before or after the POST answers; the
+    // delivery is the send. OpenCode publishes an item's delivery before the terminal event of the
+    // execution that runs it, so a positioned end since the send is an earlier execution's. Only an
+    // end with no log position may be the once task's own turn, and then the task is sealed.
     const mine = submitted.posted(id, inboxId, turnIds, () => check?.restore(), () => {
-      if (turnIds.length && (ended !== endAtSend || unorderedEnds !== unorderedAtSend)) agent.releaseTurns(turnIds);
+      if (turnIds.length && unorderedEnds !== unorderedAtSend) agent.releaseTurns(turnIds);
       if (turnIds.length) agent.commitSurfacedTurns(turnIds);
+      if (boot !== undefined) bootPrompt = undefined;
+      else if (override !== undefined) pendingMention = false;
     });
     if (boot !== undefined) launch.bootSent = true;
     // The turn can end before this POST answers: the event stream is a separate transport. The boot

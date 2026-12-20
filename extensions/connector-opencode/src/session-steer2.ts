@@ -166,9 +166,25 @@ export class IdleGate {
   released(): Promise<void> {
     return this.ending;
   }
+  /** Whether a turn end is deferred or still being written: no prompt may be posted until it is,
+   *  or the end's boundary would take that prompt's goals. `onClear` runs once it is written. */
+  holdsEnd(onClear: () => void): boolean {
+    if (!this.deferred && !this.writing) return false;
+    this.waiters.add(onClear);
+    return true;
+  }
   private ending: Promise<void> = Promise.resolve();
+  private writing = false;
+  private readonly waiters = new Set<() => void>();
   private end(): Promise<void> {
-    this.ending = this.turnEnd();
+    this.writing = true;
+    this.ending = this.turnEnd().finally(() => {
+      this.writing = false;
+      if (this.deferred) return;
+      const waiting = [...this.waiters];
+      this.waiters.clear();
+      for (const w of waiting) w();
+    });
     return this.ending;
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
