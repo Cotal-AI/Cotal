@@ -199,6 +199,7 @@ export class McpLane {
     const cell = this.cellFor(input, v);
     if (!cell) return fail("failed-precondition", "locked");
     if (input.op === "create") {
+      if (/^cotal(?:-|$)/.test(input.definition.name)) return fail("failed-precondition", "locked");
       if (mcpDefinitionDefect(input.definition)) return fail("bad-request", "definition");
       if (!fieldsFit(input.definition, (cell as McpTemplate).fields)) return fail("failed-precondition", "field-unsupported");
     }

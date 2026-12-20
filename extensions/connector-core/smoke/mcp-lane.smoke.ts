@@ -140,6 +140,10 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   const r2 = await l.change(create(t.revision, 11), budget(), same);
   const other = await l.change(create(t.revision, 11, { definition: defn({ name: "other" }) }), budget(), caller());
   check("a replay answers the record; the same key with another body is bad-request", verdict(r1 as never) === "applied" && verdict(r2 as never) === "applied" && d.calls.length === 4 && verdict(other as never) === "bad-request/schema");
+  check("a create named cotal or cotal-x is refused locked, not definition; control: docs is created",
+    verdict(await l.change(create(t.revision, 40, { definition: defn({ name: "cotal" }) }), budget(), caller()) as never) === "failed-precondition/locked"
+    && verdict(await l.change(create(t.revision, 41, { definition: defn({ name: "cotal-x" }) }), budget(), caller()) as never) === "failed-precondition/locked"
+    && verdict(await l.change(create(t.revision, 42, { definition: defn({ name: "docs2" }) }), budget(), caller()) as never) === "applied");
   check("the agent itself and another runtime are refused",
     verdict(await l.change(create(t.revision, 12), budget(), caller({ self: true })) as never) === "permission-denied/self"
     && verdict(await l.change(create(t.revision, 13), budget(), caller({ runtimeId: "z" })) as never) === "failed-precondition/runtime");
@@ -157,10 +161,14 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
     && verdict(await l.change(change(t.revision, 3, "disable"), budget(), caller()) as never) === "applied" && d.calls.length === 1);
   setAccount("unknown");
   const u = tpl();
+  const before = d.calls.length;
   const unknown = verdict(await l.change(create(u.revision, 4), budget(), caller()) as never);
+  const offDispatched = d.calls.length !== before;
   setAccount("single-owner");
-  check("an unknown account refuses create; the same create on a single-owner account applies",
-    unknown === "failed-precondition/shared-account" && verdict(await l.change(create(tpl().revision, 5), budget(), caller()) as never) === "applied");
+  check("consent off (or no Manager) refuses a create before dispatch, naming `cotal host mcp allow`; consent on, the same create runs",
+    unknown === "failed-precondition/shared-account" && !offDispatched
+    && u.templates.every((x) => typeof x.availability === "object" && /cotal host mcp allow/.test(x.availability.locked))
+    && verdict(await l.change(create(tpl().revision, 5), budget(), caller()) as never) === "applied");
 }
 {
   const { l, d, tpl } = open();
