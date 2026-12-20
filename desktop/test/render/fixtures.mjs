@@ -105,6 +105,12 @@ export function nativeStub(scenario) {
       if (command === "app_update_service_record") { state.serviceRecordReads = (state.serviceRecordReads ?? 0) + 1; return state.serviceRecord ?? null; }
       if (command === "app_platform") return state.platform ?? "darwin";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
+      // The resolve command takes no arguments: the system updater's administrator install, and nothing else.
+      if (command === "app_update_resolve") {
+        assert.equal(args === undefined || Object.keys(args).length === 0, true, "app_update_resolve takes no arguments");
+        state.appResolves = (state.appResolves ?? 0) + 1;
+        return state.appUpdate ?? { phase: "unconfirmed" };
+      }
       if (command === "app_update_apply") {
         state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit, ...(state.recordApplyVersion ? { version: state.appUpdate?.version } : {}) }];
         // A cell can hold the apply open, as the real one is while it downloads and installs.

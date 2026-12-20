@@ -95,3 +95,22 @@ fn control_a_proven_install_is_not_unresolved() {
     assert_ne!(view.phase, "unconfirmed");
     assert_eq!(unresolved(&view), None);
 }
+
+/// The window's way out of the pause asks the system updater for one thing only: the administrator install, which always
+/// asks for an administrator. The command is compiled only into the Linux desktop build, which tests do not build, so its
+/// declaration is read from the source: it takes nothing from the window but the app handle, and names no mode but
+/// admin-install, so no other mode can be reached through it.
+#[test]
+fn the_resolve_command_asks_only_for_the_administrator_install_and_takes_no_arguments() {
+    let source = include_str!("updater.rs");
+    let start = source.find("pub async fn app_update_resolve(").expect("updater.rs declares app_update_resolve");
+    let body = &source[start..start + source[start..].find("\n}\n").expect("the command's body ends")];
+    let signature = &body[..body.find('{').unwrap()];
+    assert_eq!(signature.matches(':').count(), 2, "only the app handle (app: tauri::AppHandle): {signature}");
+    assert!(signature.contains("app: tauri::AppHandle"), "{signature}");
+    assert!(body.contains("request(\"admin-install\")"), "it asks for the administrator install");
+    for other in ["\"install\"", "\"scheduled\"", "\"check\"", "\"enable\"", "\"disable\"", "apply_request"] {
+        assert!(!body.contains(other), "it names nothing else: {other}");
+    }
+    assert!(crate::linux_update_decide::prompts("admin-install"), "the administrator install always asks for an administrator");
+}

@@ -50,10 +50,40 @@ const counters = page => page.evaluate(() => ({
   releaseChecks: window.__renderState.releaseChecks ?? 0,
   policyReads: window.__renderState.policyReads ?? 0,
   policyWrites: window.__renderState.policyWrites ?? 0,
+  resolves: window.__renderState.appResolves ?? 0,
   manualChecks: (window.__renderState.appChecks ?? []).filter(check => check.manual).length,
 }));
 
 export const linuxUpdateScenarios = [
+  // An earlier install whose result is unresolved pauses installs. With automatic updates on, Settings says so and offers
+  // the one way out: Install as administrator, which asks the system updater for the administrator install through its own
+  // command, never through the Update button's apply.
+  {
+    name: "linux-unresolved-paused",
+    state: linuxManaged({ appUpdate: { phase: "unconfirmed", unresolved: true, policy: "on" } }),
+    act: openSettings,
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      assert.equal(await summary.textContent(), "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.");
+      const button = page.locator("#resolve-update");
+      assert.equal(await button.isVisible(), true, "Install as administrator is offered");
+      assert.equal(await button.textContent(), "Install as administrator");
+      await button.click();
+      await page.waitForFunction(() => (window.__renderState.appResolves ?? 0) > 0);
+      const got = await counters(page);
+      assert.equal(got.resolves, 1, "the button asks for the administrator install once");
+      assert.deepEqual(got.applies, [], "it never goes through the Update button's apply");
+    },
+  },
+  {
+    name: "linux-unconfirmed-not-unresolved",
+    state: linuxManaged({ appUpdate: { phase: "unconfirmed", policy: "on" } }),
+    act: openSettings,
+    expect: async page => {
+      assert.equal(await page.locator("#resolve-update").isVisible(), false, "no administrator install without unresolved");
+      assert.equal((await counters(page)).resolves, 0);
+    },
+  },
   {
     name: "linux-unconfirmed-run",
     state: linuxManaged({ appUpdate: { phase: "unconfirmed", policy: "on" }, appUpdateAfterCheck: { phase: "current", policy: "on" } }),
