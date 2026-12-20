@@ -51,6 +51,7 @@ import {
   legacyStayLine,
   MAX_PAUSE_SLICE_MS,
   runLocalLegacyBoundaryCutover,
+  type HostRecovery,
   type LocalLegacyCutoverDeps,
   type LocalLegacyCutoverSeat,
 } from "./update-legacy-cutover.js";
@@ -335,6 +336,53 @@ async function waitForCandidateManagerReady(
   }
 }
 
+/** Bring a stopped agent host back in `cotal up`'s order, for the reason `cotal up` has it: the
+ *  daemon binds Plane 3 and the `ctl.delivery-admin` rail first, and only then can a Manager's
+ *  registration barrier reach its eviction oracle. A candidate still inside its own boot wait
+ *  finishes on its own once the daemon answers, so ask before starting anything over it. Every
+ *  failure is carried in `detail` rather than thrown, so the cut reports both the move's failure
+ *  and the recovery's. */
+async function recoverStoppedHost(
+  manager: OwnUpdateManager,
+  stackKind: "controller" | "pidfile",
+  spaceAuth: SpaceAuth | undefined,
+  stoppedInstanceName: string | undefined,
+): Promise<HostRecovery> {
+  let delivery = false;
+  let detail: string | undefined;
+  try {
+    const state = await ensureDelivery({ space: manager.space, server: manager.server, open: !spaceAuth });
+    delivery = state.running;
+    if (!delivery) detail = "the delivery daemon did not start again";
+  } catch (e) {
+    detail = `starting the delivery daemon failed: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (await waitForAnyManagerServing(manager, RECOVERY_SETTLE_MS)) {
+    return { delivery, managerServing: true, ...(detail ? { detail } : {}) };
+  }
+  try {
+    if (stackKind === "controller") {
+      const def = serviceDefinitionStore(manager.space).read(STACK_DEFINITION.manager);
+      if (!def) throw new Error("controller manager definition missing");
+      await startProcessService(def, { ...(stoppedInstanceName ? { instance: stoppedInstanceName } : {}) });
+    } else {
+      const prevCwd = process.cwd();
+      try {
+        if (prevCwd !== manager.root) process.chdir(manager.root);
+        startManagerDetached({ space: manager.space, server: manager.server, runtime: "pty" });
+      } finally {
+        if (process.cwd() !== prevCwd) process.chdir(prevCwd);
+      }
+    }
+  } catch (e) {
+    const why = `restarting the Manager failed: ${e instanceof Error ? e.message : String(e)}`;
+    return { delivery, managerServing: false, detail: detail ? `${detail}; ${why}` : why };
+  }
+  const managerServing = await waitForAnyManagerServing(manager, RECOVERY_MANAGER_READY_MS);
+  const why = managerServing ? detail : detail ? `${detail}; the restarted Manager did not answer` : "the restarted Manager did not answer";
+  return { delivery, managerServing, ...(why ? { detail: why } : {}) };
+}
+
 /** Build live cutover collaborators for one local legacy Manager instance. */
 export function buildLiveCutoverDeps(
   manager: OwnUpdateManager,
@@ -394,45 +442,7 @@ export function buildLiveCutoverDeps(
         return { running: state.running, ...(state.responderBound === undefined ? {} : { responderBound: state.responderBound }) };
       };
     },
-    recoverHost: async () => {
-      // `cotal up`'s order, for the reason `cotal up` has it: the daemon binds Plane 3 and the
-      // `ctl.delivery-admin` rail first, and only then can a Manager's registration barrier reach
-      // its eviction oracle. A candidate still inside its own boot wait finishes on its own once
-      // the daemon answers, so ask before starting anything over it.
-      let delivery = false;
-      let detail: string | undefined;
-      try {
-        const state = await ensureDelivery({ space: manager.space, server: manager.server, open: !spaceAuth });
-        delivery = state.running;
-        if (!delivery) detail = "the delivery daemon did not start again";
-      } catch (e) {
-        detail = `starting the delivery daemon failed: ${e instanceof Error ? e.message : String(e)}`;
-      }
-      if (await waitForAnyManagerServing(manager, RECOVERY_SETTLE_MS)) {
-        return { delivery, managerServing: true, ...(detail ? { detail } : {}) };
-      }
-      try {
-        if (stackKind === "controller") {
-          const def = serviceDefinitionStore(manager.space).read(STACK_DEFINITION.manager);
-          if (!def) throw new Error("controller manager definition missing");
-          await startProcessService(def, { ...(stoppedInstanceName ? { instance: stoppedInstanceName } : {}) });
-        } else {
-          const prevCwd = process.cwd();
-          try {
-            if (prevCwd !== manager.root) process.chdir(manager.root);
-            startManagerDetached({ space: manager.space, server: manager.server, runtime: "pty" });
-          } finally {
-            if (process.cwd() !== prevCwd) process.chdir(prevCwd);
-          }
-        }
-      } catch (e) {
-        const why = `restarting the Manager failed: ${e instanceof Error ? e.message : String(e)}`;
-        return { delivery, managerServing: false, detail: detail ? `${detail}; ${why}` : why };
-      }
-      const managerServing = await waitForAnyManagerServing(manager, RECOVERY_MANAGER_READY_MS);
-      const why = managerServing ? detail : detail ? `${detail}; the restarted Manager did not answer` : "the restarted Manager did not answer";
-      return { delivery, managerServing, ...(why ? { detail: why } : {}) };
-    },
+    recoverHost: async () => await recoverStoppedHost(manager, stackKind, spaceAuth, stoppedInstanceName),
     preparePreservation: async (attemptId) => {
       const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "preparePreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin);
       if (!res.ok) return { ok: false, reason: "prepare-preservation-refused" };
