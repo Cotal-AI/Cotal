@@ -437,10 +437,17 @@ jobs:
           "$HOME\nats-bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build
         run: pnpm build
+      # --keep-going runs every suite in the list and exits 20 if any failed, instead of stopping
+      # at the first. This job's partition is one shard of eight suites on three operating
+      # systems, and a red here costs a whole CI round per suite without it: on 2026-12-20 both
+      # Windows and macOS stopped at the second suite and reported "NEVER RAN — 6 of 8", so two
+      # fixes bought one more suite of visibility per platform and left six still unmeasured. The
+      # job is red either way; the flag only decides whether one round names one failure or all of
+      # them.
       - name: Platform suites
         env:
           COTAL_CI_SUITES: bin/smoke/platform-suites.txt
-        run: node bin/smoke/shard.mjs 0 1
+        run: node bin/smoke/shard.mjs 0 1 --keep-going
 
   # Native linux-x64 and linux-arm64 SO_PEERCRED helpers, then one pack on x64
   # that assembles BOTH into the tarball the ARM load job consumes unchanged.

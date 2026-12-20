@@ -54,7 +54,7 @@ const shard = Number(positional[0]);
 const count = Number(positional[1]);
 if (!Number.isInteger(shard) || !Number.isInteger(count) || count < 1 || shard < 0 || shard >= count) {
   console.error(
-    `usage: node bin/smoke/shard.mjs <shardIndex 0..N-1> <shardCount N> [--offline]  (got: ${positional.join(" ")})`,
+    `usage: node bin/smoke/shard.mjs <shardIndex 0..N-1> <shardCount N> [--offline] [--keep-going]  (got: ${positional.join(" ")})`,
   );
   process.exit(2);
 }
