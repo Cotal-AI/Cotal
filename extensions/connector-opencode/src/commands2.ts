@@ -57,7 +57,13 @@ export interface Commands2 {
   event(type: string): void;
   /** OpenCode's `model.request` hook named the model a primary request runs on. */
   modelRan(model: string): void;
+  /** The seat's own session was deleted: the owner's commands and turns, queued or later, are
+   *  refused, since nothing more runs in it. */
+  sessionDeleted(): void;
 }
+
+/** Why the lane refuses the owner's work once the seat's own session is deleted. */
+const SESSION_DELETED_REFUSAL = "this agent's OpenCode session was deleted";
 
 export function opencode2Commands(deps: Commands2Deps): Commands2 {
   // Each model's context window. A window does not change while the server runs.
@@ -121,6 +127,9 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   let markListsLoaded!: () => void;
   const listsLoaded = new Promise<void>((resolve) => { markListsLoaded = resolve; });
   let listsWait: Promise<void> | undefined;
+  // A deletion seen before the lane opened closes it as it opens.
+  let deleted = false;
+  let closeLane: ((reason: string) => void) | undefined;
   const dispatcher: CommandDispatcher = {
     targets: new Set(Object.keys(COMMAND_ROUTES) as CommandTarget[]),
     async list() {
@@ -172,11 +181,19 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
     images: true,
     usage,
     setModel: models.setModel,
+    closer(close) {
+      closeLane = close;
+      if (deleted) close(SESSION_DELETED_REFUSAL);
+    },
   };
   return {
     dispatcher,
     ...(deps.owned ? { owned: deps.owned } : {}),
     modelRan: models.ran,
+    sessionDeleted() {
+      deleted = true;
+      closeLane?.(SESSION_DELETED_REFUSAL);
+    },
     event(type) {
       if (listsLoading.delete(type) && listsLoading.size === 0) markListsLoaded();
     },

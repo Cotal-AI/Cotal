@@ -8,7 +8,8 @@
  * the next arrival from being driven. While a turn end waits for a session steer's answer, the
  * plugin's own drive takes no role request and posts no owner's turn; both go out once the end is
  * written, and with nothing waiting they go out at once. The native prompt hook takes and carries
- * nothing while the end waits. Once the seat's own session is deleted, nothing is taken or posted.
+ * nothing while the end waits. Once the seat's own session is deleted, nothing is taken or posted,
+ * and the owner's turns, queued before the deletion or sent after it, are refused.
  *
  * Run: pnpm smoke:opencode-native-prompt-take:auth   (needs `nats-server` on PATH; local-only)
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-opencode/smoke/mutations/native-prompt-take-auth.json
@@ -23,6 +24,7 @@ import { join } from "node:path";
 import {
   AGENT_ENDPOINT,
   CotalEndpoint,
+  EpEnvelopeError,
   createSpaceAuth,
   isReachable,
   mintCreds,
@@ -32,6 +34,7 @@ import {
   provisionAgent,
   serverConfig,
   setupSpaceStreams,
+  type EndpointReply,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { bootPlugin, bootPlugin2, deliverPrompt, disposeInProcess, fakeOpenCode2Context, type FakeOpenCode2Context } from "./_boot-plugin.js";
@@ -374,6 +377,10 @@ try {
   const text12 = "role request held behind a deferred end when the session is deleted";
   const deferred12 = await deferEnd();
   const sent12 = await sender.anycastAttributed("steerer", text12);
+  // An owner's turn queued behind the same deferred end, before the deletion.
+  const text14 = "the owner's turn queued behind a deferred end when the session is deleted";
+  const queued14 = await callOwner("turn", { text: text14 }) as EndpointReply;
+  const id14 = queued14.ok ? (queued14.data as { id?: string }).id : undefined;
   await sleep(1500);
   ctx3.feed({ type: "session.deleted", data: { sessionID: SID2 } });
   const offline12 = await until(() => seatRow()?.status === "offline", 8000);
@@ -393,6 +400,21 @@ try {
   check("4l a request sent after the deletion is not taken, the native hook carries nothing, and nothing is posted",
     held13.state === "waiting" && native13.prompt.text === "a prompt into the deleted session" && order.filter((o) => o.startsWith("post:")).length === postsBefore13,
     { held13, text: native13.prompt.text.slice(0, 300), order });
+
+  // The owner's lane after the deletion: the turn queued before it ends refused, and a new one is
+  // refused at once, both `unavailable` with the deletion as the reason. 4e and 4f are the control: before
+  // the deletion, an owner's turn is accepted and posted.
+  const state14 = await callOwner("command-state", { id: id14 }) as EndpointReply;
+  const ended14 = state14.ok ? (state14.data as { state?: { kind?: string; code?: string; message?: string } }).state : undefined;
+  check("4m an owner's turn queued before the deletion was accepted, ends refused unavailable for the deletion, and is never posted",
+    id14 !== undefined && ended14?.kind === "refused" && ended14.code === "unavailable" && ended14.message?.includes("session was deleted") === true && posts(text14) === 0,
+    { queued14, ended14, order });
+  const text15 = "the owner's turn sent after the session was deleted";
+  const refused15 = await callOwner("turn", { text: text15 }) as EndpointReply | EpEnvelopeError;
+  const error15 = refused15 instanceof EpEnvelopeError ? refused15 : !refused15.ok ? refused15.error : undefined;
+  await sleep(500);
+  check("4n a new owner's turn after the deletion is refused unavailable for the deletion, and nothing is posted",
+    error15?.code === "unavailable" && error15.message.includes("session was deleted") && posts(text15) === 0, { refused15, order });
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {
