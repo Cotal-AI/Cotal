@@ -331,6 +331,23 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   gate.acquired();
   await flush();
   check("an idle seat that writes a steer publishes working", JSON.stringify(published) === '["working"]', published);
+  // OpenCode answers 409 and no turn starts: the last release shows idle again (Q4).
+  inFlight = 0;
+  gate.settled(false);
+  await flush();
+  check("an idle seat's steer answered 409, with no turn, publishes working, then idle", JSON.stringify(published) === '["working","idle"]', published);
+}
+{
+  const published: string[] = [];
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
+  gate.acquired();
+  inFlight = 0;
+  gate.settled(true);
+  await flush();
+  check("control: a steer whose turn starts publishes no idle when it settles", JSON.stringify(published) === '["working"]', published);
+  await gate.turnEnded();
+  check("control: that turn's end publishes idle", JSON.stringify(published) === '["working","idle"]', published);
 }
 
 // ── no idle publish while a POST is in flight (E2) ──

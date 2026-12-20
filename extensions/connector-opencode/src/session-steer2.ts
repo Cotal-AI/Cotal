@@ -102,8 +102,10 @@ export class IdleGate {
     private readonly publish: () => Promise<void>,
     private readonly publishWorking: () => Promise<void>,
   ) {}
-  /** A send was written: the seat shows `working` from that moment. */
+  /** A send was written: the seat shows `working` from that moment, and its last release shows
+   *  `idle` again unless a turn runs then. */
   acquired(): void {
+    this.held = true;
     void this.publishWorking();
   }
   /** A turn ended. */
