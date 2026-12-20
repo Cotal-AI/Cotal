@@ -106,6 +106,104 @@ export function seatExitWord(raw) {
   return `code ${code} / signal ${signal}`;
 }
 
+// The error classes the stand-in's endpoint can raise: Node's own, @nats-io/nats-core and jetstream 3.4.0's, and core's named
+// errors. Anything else is "other"; no message is read.
+const seatErrorNames = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'AggregateError', 'AbortError',
+  'AuthorizationError', 'UserAuthenticationExpiredError', 'PermissionViolationError', 'ClosedConnectionError', 'DrainingConnectionError',
+  'ConnectionError', 'ProtocolError', 'RequestError', 'TimeoutError', 'NoResponders', 'InvalidSubjectError', 'InvalidArgumentError',
+  'InvalidOperationError', 'JetStreamError', 'JetStreamApiError', 'JetStreamStatusError', 'JetStreamNotEnabled', 'ConsumerNotFoundError',
+  'StreamNotFoundError', 'ServiceAccessNotYetValidError', 'ServiceAuthorityTransportError', 'PresenceWriteStuckError', 'DmBindRefusedError',
+  'DmDurableMissingError', 'EpEnvelopeError', 'TlsMaterialError', 'RegistryDiscoveryError', 'ReconnectBusyError',
+]);
+const seatErrorCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOENT', 'EACCES', 'EPERM', 'ENOTFOUND', 'EAI_AGAIN', 'ERR_UNHANDLED_ERROR',
+  'ERR_UNHANDLED_REJECTION', 'ERR_ASSERTION', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_STATE']);
+const seatCrashOrigins = new Set(['uncaughtException', 'unhandledRejection']);
+// The bearer command's own failures, by the fixed text core writes for them (packages/core/src/auth-provider.ts bearerCommandFailure).
+export const bearerFailures = [['timeout', 'the bearer command timed out after '], ['killed', 'the bearer command was killed by '], ['exit', 'the bearer command exited with code ']];
+const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
+
+/** What crashed the stand-in and which errors its endpoint emitted, as closed words from its own record. */
+export function seatFaults(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
+  if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
+  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted) };
+}
+
+function crashWord(crash) {
+  if (crash === undefined || crash === null) return 'none';
+  if (typeof crash !== 'object' || !seatCrashOrigins.has(crash.origin)) return 'unread';
+  const name = seatErrorNames.has(crash.name) ? crash.name : 'other';
+  const code = crash.code === null || crash.code === undefined ? 'none' : seatErrorCodes.has(crash.code) ? crash.code : 'other';
+  const bearer = crash.bearer === null || crash.bearer === undefined ? '' : ` / bearer ${seatBearerWords.has(crash.bearer) ? crash.bearer : 'other'}`;
+  return `${crash.origin} ${name} / code ${code}${bearer}`;
+}
+
+function emittedWord(emitted) {
+  if (emitted === undefined) return 'none';
+  if (!emitted || typeof emitted !== 'object' || !Object.values(emitted).every(count)) return 'unread';
+  const totals = new Map();
+  for (const [name, total] of Object.entries(emitted)) {
+    const word = seatErrorNames.has(name) ? name : 'other';
+    totals.set(word, (totals.get(word) ?? 0) + total);
+  }
+  const named = [...totals].filter(([word, total]) => word !== 'other' && total > 0).sort(([a], [b]) => a.localeCompare(b));
+  const other = totals.get('other') ?? 0;
+  const parts = [...named.map(([word, total]) => `${word} ${total}`), ...(other > 0 ? [`other ${other}`] : [])];
+  return parts.length ? parts.join(', ') : 'none';
+}
+
+/**
+ * The cause sentences a "seat reaped" line can carry, by their key (implementations/manager/src/seat-stop.ts FREE_SLOT_CAUSE_TEXT and
+ * stopCauseText). A sentence with a requester, parent or reason is matched by its fixed text before that part.
+ */
+export const reapCauseSentences = [
+  ['process-exit', 'its own process exited and this manager did not stop it'],
+  ['pi-crash-loop', 'this manager retired it after a Pi crash loop'],
+  ['pi-recovery-failed', 'this manager retired it after Pi session recovery failed'],
+  ['supervise-crash-loop', 'this manager retired it after its supervise restart budget was spent'],
+  ['supervise-recovery-failed', 'this manager retired it after a supervised restart failed'],
+  ['session-bind-failed', 'this manager stopped it: its host session could not be bound at launch'],
+  ['resume-session-rebind-failed', 'this manager stopped it: its host session could not be rebound on resume'],
+  ['carried-fork-refused', 'this manager stopped it: it recorded no fork of the carried transcript'],
+  ['resume-custody-unrecorded', 'this manager stopped it: its custody reference could not be recorded on resume'],
+  ['supervise-record-failed', 'this manager stopped it: its supervise policy could not be recorded for a manager restart'],
+  ['inline-snapshot-changed', 'this manager retired it instead of restarting it: its inline persona snapshot changed after launch'],
+  ['stopped-requested', 'this manager stopped it at ${cause.requester}'],
+  ['stopped-self', 'it stopped itself (self-stop)'],
+  ['stopped-reap', 'this manager stopped it because its parent ${cause.parent}'],
+  ['stopped-shutdown', 'this manager stopped it on manager shutdown'],
+  ['stopped-once', 'this manager stopped it: its once task ended ('],
+];
+const causeMatchers = reapCauseSentences.map(([key, text]) => [key, text.split('${')[0]]).sort(([, a], [, b]) => b.length - a.length);
+
+/**
+ * The exit the Manager saw (seat-stop.ts logSeatReaped), as fixed words: "exit code N[, signal S]" or "exit unread". Its signal is a
+ * name or a number, and 0 means none. The diagnostic after it is never read.
+ */
+function reapExitWord(tail) {
+  const match = /; exit code (\d{1,3}|unknown)(?:, signal (SIG[A-Z0-9]{1,10}|\d{1,2}))?(?:;|$)/.exec(tail);
+  if (!match) return 'exit unread';
+  const signal = match[2] === undefined || match[2] === '0' ? '' : `, signal ${match[2]}`;
+  return `exit code ${match[1]}${signal}`;
+}
+
+/** The causes of every "seat reaped" line in the Manager's current and rotated logs, counted by key and exit. */
+export function managerReapCauses({ current, rotated }) {
+  if (typeof current !== 'string' || rotated === undefined) return 'unread';
+  const totals = new Map();
+  for (const row of [...(rotated ?? '').split('\n'), ...current.split('\n')]) {
+    if (!managerLogPatterns['seat reaped'].test(row)) continue;
+    const at = row.indexOf(') - ');
+    const tail = at < 0 ? '' : row.slice(at + 4);
+    const key = causeMatchers.find(([, prefix]) => tail.startsWith(prefix))?.[0] ?? 'other';
+    const word = `${key} (${reapExitWord(tail)})`;
+    totals.set(word, (totals.get(word) ?? 0) + 1);
+  }
+  return totals.size ? [...totals].map(([word, total]) => `${word} ${total}`).join(', ') : 'none';
+}
+
 /** Where the later turn stopped: by the replies the participant saw, then by the seat's own record. */
 export function laterTurnWord(record, seen) {
   if (seen === 1) return 'answered';
@@ -226,7 +324,7 @@ function journalLine(journal) {
 }
 
 /** The receipt's lines, in order: (a) and its scope, (b) with its Manager and connector lines, then (c). */
-export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog }) {
+export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog, seatFaults: faults, reapCauses }) {
   const lines = [];
   if (route === 'timer') {
     lines.push('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised');
@@ -239,6 +337,8 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   lines.push(`connector: NOT CLAIMED (${liveMoveReason})`);
   if (journal) lines.push(journalLine(journal));
   if (managerLog) lines.push(managerLogLine(managerLog));
+  if (reapCauses) lines.push(`seat reaped causes (not graded): ${reapCauses}`);
+  if (faults) lines.push(`seat crash (not graded): ${faults.crash}`, `seat emitted errors (not graded): ${faults.emitted}`);
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;

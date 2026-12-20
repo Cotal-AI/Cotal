@@ -344,9 +344,11 @@ test('each seat reaped line names its cause by its closed key and the exit the M
     reaped("this manager stopped it at u_owner.alice's request; exit code 0"),
     reaped('this manager stopped it because its parent u_p.q left (recursive reap); exit detail unavailable from runtime "pty"'),
     reaped('a sentence no Manager writes; exit code 1'),
+    reaped('its own process exited and this manager did not stop it; exit code 1, signal 0; diagnostic: [cotal-session] ses_secret u_x.y /home/p'),
+    reaped('its own process exited and this manager did not stop it; exit code 143, signal 15; diagnostic: x'),
   ].join('\n');
   assert.equal(managerReapCauses({ current: log, rotated: null }),
-    'process-exit (exit code 1) 1, stopped-shutdown (exit code 0, signal SIGTERM) 1, stopped-requested (exit code 0) 1, stopped-reap (exit unread) 1, other (exit code 1) 1');
+    'process-exit (exit code 1) 2, stopped-shutdown (exit code 0, signal SIGTERM) 1, stopped-requested (exit code 0) 1, stopped-reap (exit unread) 1, other (exit code 1) 1, process-exit (exit code 143, signal 15) 1');
   assert.equal(managerReapCauses({ current: '', rotated: null }), 'none');
   assert.equal(managerReapCauses({ current: undefined, rotated: null }), 'unread');
 });
