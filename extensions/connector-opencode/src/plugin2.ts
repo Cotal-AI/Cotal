@@ -619,7 +619,10 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     // delivery is the send. OpenCode publishes an item's delivery before the terminal event of the
     // execution that runs it, so a positioned end since the send is an earlier execution's. Only an
     // end with no log position may be the once task's own turn, and then the task is sealed.
-    const mine = submitted.posted(id, inboxId, turnIds, () => check?.restore(), () => {
+    const mine = submitted.posted(id, inboxId, turnIds, () => {
+      replyCheck.abandon();
+      check?.restore();
+    }, () => {
       if (turnIds.length && unorderedEnds !== unorderedAtSend) agent.releaseTurns(turnIds);
       if (turnIds.length) agent.commitSurfacedTurns(turnIds);
       if (boot !== undefined) bootPrompt = undefined;
@@ -653,7 +656,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         if (execution === "submitted") execution = undefined;
         batch.abandon();
         idleGate.submissionAbandoned();
-        check?.restore();
+        mine.restore();
         log(`drive failed: ${(e as Error).message}`);
       } finally {
         submitting = undefined;
