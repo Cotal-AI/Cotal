@@ -396,7 +396,8 @@ function createChain(kv: KV, agentUid: string, startChain: AgentChainEntry[]): P
 async function fenceFirstLink(kv: KV, target: LinkTarget, row: LinkJournal): Promise<void> {
   const identityKey = agentIdentityKey(row.agentUid);
   const [reserved, identity, chain] = await Promise.all([
-    entry(kv, `agentlinkreserve.${row.agentUid}`), entry(kv, identityKey), entry(kv, agentChainKey(row.agentUid)),
+    entry(kv, `agentlinkreserve.${row.agentUid}`), entry(kv, identityKey),
+    row.startChain === undefined ? entry(kv, agentChainKey(row.agentUid)) : undefined,
   ]);
   if (!reserved || canonicalJson(readJson(reserved.value)) !== canonicalJson({ v: 1, ...target })) {
     return refuseLink("is not the link this permanent ID reserved");
@@ -406,7 +407,7 @@ async function fenceFirstLink(kv: KV, target: LinkTarget, row: LinkJournal): Pro
     try { stored = parseAgentIdentityRecord(identityKey, readJson(identity.value)); } catch { return refuseLink("finds an unreadable identity record"); }
     if (canonicalJson(stored) !== canonicalJson(firstIdentity(row, stored.createdAt))) return refuseLink("finds another identity record for this permanent ID");
   }
-  if (row.startChain === undefined && chain) return refuseLink("records no chain where this permanent ID holds a chain record");
+  if (chain) return refuseLink("records no chain where this permanent ID holds a chain record");
 }
 
 /**
