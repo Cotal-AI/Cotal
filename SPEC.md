@@ -10056,7 +10056,8 @@ answers it only when the requesting reader's own broker-authenticated owner equa
 never from the request body. For every other reader the field is absent, with no placeholder, null
 or partial value. It is also absent for a run with no admission record and for a record whose
 caller the host cannot read. Its absence therefore states nothing about a run or about who started
-it.
+it. `generation` is present only when the admission recorded one. A reader that compares
+generations MUST NOT treat an absent `generation` as equal to, or newer than, a present one.
 
 An open checkpoint's journal step row MAY carry `schema`, the uninterpreted value recorded with
 its question. A status reader MUST preserve a recorded schema, including an empty record or

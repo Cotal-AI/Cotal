@@ -335,7 +335,9 @@ its `owner`, `actor`, `uid` and, for a credential issued on the versioned rail, 
 A Manager answers it only to a reader whose own authenticated owner is that owner, so a reader of
 another owner gets a row without the key. A run with no admission record, and one whose record the
 Manager cannot read, carry none either, so an absent `startedBy` says nothing about who started a
-run. Nothing else the admission holds, such as the run's channel ceiling, rides with it.
+run. Nothing else the admission holds, such as the run's channel ceiling, rides with it. A
+`generation` is present only when the admission recorded one, so a reader comparing generations
+treats an absent one as neither equal to nor newer than a present one.
 
 Inventory record reads use batched Direct Get requests. The list-only operator credential permits
 that read on the records stream; single-run reads and checkpoint answers keep their existing
