@@ -23,6 +23,7 @@ import { createHostTurns, type HostTurnDeps, type HostTurnState } from "../src/h
 import { beginStop, retireOnLostReply, steerGate } from "../src/session-steer-host.js";
 import { acceptedKey, promoteAccepted } from "../src/turn-ledgers.js";
 import { SoftHandovers } from "../src/soft-handover.js";
+import { registerSteerReplies } from "../src/steer-replies.js";
 import { JcodeDeltaStream } from "../src/stream-deltas.js";
 
 let passed = 0;
@@ -73,11 +74,22 @@ class FakeClient extends EventEmitter {
   infoModel = "claude-haiku-5-5";
   infoBusy = false;
   readonly infoAsked: string[] = [];
-  async requestOk(req: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.request(req);
+  /** The request-id observer `registerSteerReplies` keeps for this client, as `connectSteerClient`'s
+   *  transport fills it: each written request reports its id here. */
+  readonly replies: { capture?: (id: number) => void; late: Map<number, (reply: unknown) => void> } = { late: new Map() };
+  private nextId = 1;
+  /** The bridge never answers the next soft interrupts: the SDK's waiter times out, and the words
+   *  are not queued. `lateReply` answers the last such request now, correlated by its id. */
+  steerTimesOut = false;
+  lastSteerId = 0;
+  lateReply(reply: Record<string, unknown>): void {
+    this.emit("event", { v: 1, reply_to: this.lastSteerId, ...reply });
   }
   async request(req: { req?: string; session_id?: string; command?: string; content?: string; client_id?: string; client_ids?: string[] }): Promise<Record<string, unknown>> {
     if (req.req === "soft_interrupt") {
+      this.lastSteerId = this.nextId++;
+      this.replies.capture?.(this.lastSteerId);
+      if (this.steerTimesOut) throw new HarnessError("timeout", "no reply to soft_interrupt");
       this.queuedSteers.set(req.client_id!, req.content ?? "");
       return { v: 1, ev: "ok" };
     }
@@ -188,6 +200,8 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || jobs.length > 0 || inbox.length > 0;
   const sessionBusy = (): boolean => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
   const handovers = new SoftHandovers(hostState, agent);
+  // Registered as the shipped client is, so a timed-out soft interrupt's late reply reaches the host.
+  registerSteerReplies(client as unknown as JcodeClient, client.replies as Parameters<typeof registerSteerReplies>[1]);
   const deps = {
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
@@ -235,7 +249,9 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const accept = (key: string) => { const id = `cell-${key}`; handovers.add(id, [key], () => agent.releaseInFlight([key].filter((k) => !acceptedKey(hostState, k)))); handovers.injected([id]); };
   /** The host hands the waiting inbox to the running turn, as the steer path does. */
   const steer = () => turns.steerPending();
-  return { client, outcomes, closes, activity, acked, releasedKeys, accept, steer, refuseClaims, onceTask, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame };
+  /** Positive control: the handover of `key` was consumed, so the frame that named it reached the host. */
+  const named = (key: string) => !handovers.heldKeys().has(key);
+  return { client, outcomes, closes, activity, acked, releasedKeys, accept, steer, refuseClaims, onceTask, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame, named };
 }
 
 console.log("Jcode owner's turn");
@@ -1204,6 +1220,7 @@ async function handedSeat() {
   s.frame("turn_done", { success: true });
   s.frame("session_status", { status: "busy" });
   s.client.inject("turn_start", [id]);
+  check("control: the turn_start injection naming P was consumed", s.named("P"));
   s.frame("error", { code: "internal", message: "B failed" });
   s.frame("turn_done");
   await tick();
@@ -1228,6 +1245,7 @@ async function handedSeat() {
   r.frame("turn_done");
   r.frame("session_status", { status: "busy" });
   r.client.inject("turn_start", [rid]);
+  check("control: B's turn_start injection naming P was consumed", r.named("P"));
   r.frame("turn_done", { success: true });
   await tick();
   check("H1 inverse: A fails, B takes P and ends clean: P is acked once", r.acked.filter((k) => k === "P").length === 1 && !r.client.cancels.some((c) => c.includes(rid)), { acked: r.acked, cancels: r.client.cancels });
@@ -1238,6 +1256,7 @@ async function handedSeat() {
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0]!;
   s.client.inject("D", [id]);
+  check("control: the D injection naming P was consumed", s.named("P"));
   s.frame("turn_done", { success: true });
   await tick();
   check("M: P injected into B, B's clean end acks P once", s.acked.filter((k) => k === "P").length === 1, s.acked);
@@ -1259,6 +1278,7 @@ async function handedSeat() {
   await o.steer();
   const oid = [...o.client.queuedSteers.keys()][0]!;
   o.client.inject("D", [oid]);
+  check("control: the owner turn's D injection naming P was consumed", o.named("P"));
   o.client.sent[0]?.finish();
   await tick(20);
   check("an owner turn that Jcode reports took P acks P once at its clean end", o.acked.filter((k) => k === "P").length === 1, o.acked);
@@ -1368,12 +1388,105 @@ async function hostRunHandedSeat() {
   s.frame("turn_done", { success: true });
   s.frame("session_status", { status: "busy" });
   s.client.inject("turn_start", [id]);
+  check("control: the turn_start injection after the host run's turn_done was consumed", s.named("P"));
   s.frame("error", { code: "internal", message: "native turn failed" });
   s.frame("turn_done");
   s.client.sent[0]?.end();
   await tick();
   check("P injected at turn_start after the host run's turn_done goes to the native turn: released, not acked by the host run",
     s.releasedKeys.includes("P") && !s.acked.includes("P") && s.acked.includes("run-q"), { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+}
+
+console.log("a host run's outcome is fixed at its own turn_done (AB1)");
+{
+  // One synchronous chunk: A takes P at D, A ends clean, B starts and fails, all before run() settles.
+  const { s, id } = await hostRunHandedSeat();
+  s.client.inject("D", [id]);
+  check("control: the D injection into the host run was consumed", s.named("P"));
+  s.frame("turn_done", { success: true });
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_stopped", { reason: "failure" });
+  s.frame("error", { code: "internal", message: "B failed" });
+  s.frame("turn_done", { success: false, stop_reason: "failure" });
+  s.client.sent[0]?.end();
+  await tick();
+  check("A injects P, A ends clean, B fails: P is acked once, by A", s.acked.filter((k) => k === "P").length === 1, { acked: s.acked, released: s.releasedKeys });
+  check("and is never sent again", !s.client.sent.slice(1).some((x) => x.content.includes("P")), s.client.sent.map((x) => x.content));
+  s.stop();
+}
+{
+  // Control: a host run that took P and was itself stopped releases P.
+  const { s, id } = await hostRunHandedSeat();
+  s.client.inject("D", [id]);
+  s.frame("turn_stopped", { reason: "interrupted" });
+  s.frame("turn_done", { success: false, stop_reason: "interrupted" });
+  s.client.sent[0]?.end();
+  await tick();
+  check("control: a stopped host run that took P releases it unacked", s.releasedKeys.includes("P") && !s.acked.includes("P"), { acked: s.acked });
+  s.stop();
+}
+
+console.log("not_queued holds an id to the next terminal frame (AB2)");
+{
+  // Jcode drained P into a turn, then answers the cancel not_queued before the injection naming P.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.queuedSteers.clear();
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("control: the cancel was asked and answered not_queued", s.client.cancels.some((c) => c.includes(id)) && !s.named("P"));
+  s.frame("session_status", { status: "busy" });
+  s.client.inject("turn_start", [id]);
+  check("control: the injection naming P after not_queued was consumed", s.named("P"));
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("not_queued before the injection that names P, then that turn ends clean: P acked once, never resent",
+    s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.some((x) => x.content.includes("P")), { acked: s.acked, sent: s.client.sent.map((x) => x.content) });
+  s.stop();
+}
+{
+  // cancelled releases P at once, before any later terminal frame.
+  const s = await handedSeat();
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("cancelled: P is released at the cancel's answer, and the drive sends it once",
+    s.named("P") && s.releasedKeys.includes("P") && s.client.sent.filter((x) => x.content.includes("P")).length === 1, { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+console.log("a late correlated refusal releases a timed-out handover (AB3)");
+{
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("P");
+  s.frame("session_status", { status: "busy" });
+  s.client.steerTimesOut = true;
+  await s.steer();
+  await tick();
+  check("a soft interrupt that timed out keeps P held, unsent", !s.named("P") && !s.releasedKeys.includes("P") && s.hostState.softInterruptFailed, { released: s.releasedKeys });
+  s.client.lateReply({ ev: "error", code: "invalid_request", message: "late refusal" });
+  check("a late correlated refusal releases P", s.named("P") && s.releasedKeys.includes("P"), s.releasedKeys);
+  s.frame("turn_done", { success: true });
+  await tick(20);
+  check("and P is sent once, after the turn", s.client.sent.filter((x) => x.content.includes("P")).length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Control: a late ok changes nothing, since only an injection assigns a turn.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("P");
+  s.frame("session_status", { status: "busy" });
+  s.client.steerTimesOut = true;
+  await s.steer();
+  await tick();
+  s.client.lateReply({ ev: "ok" });
+  check("control: a late ok keeps P held, neither acked nor released", !s.named("P") && !s.releasedKeys.includes("P") && !s.acked.includes("P"), { released: s.releasedKeys });
   s.stop();
 }
 

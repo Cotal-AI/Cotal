@@ -175,6 +175,14 @@ const injectQueuedSteers = (event, sessionId, point) => {
   log({ ev: "steer_injected", point, client_ids: ids });
   event({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: ids, point });
 };
+/** FAKE_JCODE_BUSY_TURN_DONE=1 ends a busy window the fixture opened as the daemon ends a turn: it
+ *  names the soft interrupts the turn took, then sends `turn_done`. Without it the window ends with
+ *  an idle status alone, as the suites written before it expect. */
+const endBusyTurn = (event, sessionId) => {
+  if (process.env.FAKE_JCODE_BUSY_TURN_DONE !== "1") return;
+  injectQueuedSteers(event, sessionId, "D");
+  event({ ev: "turn_done", session_id: sessionId });
+};
 const emitMcpReady = (event, sessionId) => {
   if (!bridgeCapabilities.includes("mcp_ready") || process.env.FAKE_JCODE_WITHHOLD_MCP_READY === "1") return;
   const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -594,7 +602,10 @@ const server = createServer((socket) => {
               socket.write(JSON.stringify({ v: 1, ev: "ok", reply_to: frame.id + 100000 }) + "\n");
               if (process.env.FAKE_JCODE_STEER_LATE_ERROR === "1")
                 reply({ ev: "error", code: "invalid_request", message: "owned late refusal" });
-              else reply({ ev: "ok" });
+              else {
+                reply({ ev: "ok" });
+                recordSteer(frame, event);
+              }
               log({ ev: "late_steer_reply", id: frame.id });
             }, 10);
             timer.unref();
@@ -616,6 +627,7 @@ const server = createServer((socket) => {
           if (process.env.FAKE_JCODE_ACCEPT_BEFORE_RECOVERY && [process.env.FAKE_JCODE_ACCEPT_BEFORE_RECOVERY, "SECOND_POST_LATCH_WAKE"].some((marker) => String(frame.content).includes(marker))) {
             log({ ev: "accepted_native_copy", session_id: frame.session_id });
             reply({ ev: "ok" });
+            recordSteer(frame, event);
             break;
           }
           if (process.env.FAKE_JCODE_STEER_BLACKHOLE === "1") {
@@ -633,9 +645,11 @@ const server = createServer((socket) => {
               turnBusy = true;
               event({ ev: "session_status", session_id: frame.session_id, status: "working" });
               reply({ ev: "ok" });
+              recordSteer(frame, event);
               const idle = setInterval(() => {
                 if (!existsSync(idleFile)) return;
                 clearInterval(idle);
+                endBusyTurn(event, frame.session_id);
                 turnBusy = false;
                 event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
               }, 10);
@@ -743,12 +757,13 @@ const server = createServer((socket) => {
                 const finishBusy = () => {
                   turnBusy = false;
                   log({ ev: "busy_after_readiness_status", status: "idle", session_id: frame.session_id });
-                  if (process.env.FAKE_JCODE_REATTACH_BUSY === "1") {
-                    // The native session outlives the original API socket. Its boundary is visible
-                    // to a reattached observer as well, as in the real preserved-session replay.
-                    for (const observer of liveSockets)
-                      observer.write(JSON.stringify({ v: 1, ev: "session_status", session_id: frame.session_id, status: "idle" }) + "\n");
-                  } else event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
+                  // The native session outlives the original API socket. Its boundary is visible
+                  // to a reattached observer as well, as in the real preserved-session replay.
+                  const boundary = process.env.FAKE_JCODE_REATTACH_BUSY === "1"
+                    ? (body) => { for (const observer of liveSockets) observer.write(JSON.stringify({ v: 1, ...body }) + "\n"); }
+                    : event;
+                  endBusyTurn(boundary, frame.session_id);
+                  boundary({ ev: "session_status", session_id: frame.session_id, status: "idle" });
                   const afterBusy = queuedTurns.shift();
                   if (afterBusy) afterBusy();
                 };

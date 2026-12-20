@@ -52,7 +52,7 @@ try {
     const cell = join(root, mode);
     mkdirSync(cell, { mode: 0o700 }); // the control socket below needs a directory private to this user
     const log = join(cell, "fake.jsonl");
-    const entries = (): Array<{ ev: string; pid?: number; mode?: string; content?: string; frame?: { req?: string; content?: string } }> =>
+    const entries = (): Array<{ ev: string; pid?: number; mode?: string; content?: string; cancelled?: string[]; frame?: { req?: string; content?: string } }> =>
       existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
     const space = `jcodebusy${mode}`;
     await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
@@ -79,7 +79,7 @@ try {
           FAKE_JCODE_STEER_REFUSE_EXCEPT: "UNANSWERED_AFTER_PRESERVE",
           FAKE_JCODE_RECONNECT_HELLO: mode, FAKE_JCODE_REATTACH_BUSY: "1",
           FAKE_JCODE_ACCEPT_BEFORE_RECOVERY: mode === "success" ? "ACCEPTED_NATIVE_COPY" : "",
-          FAKE_JCODE_BUSY_RELEASE_FILE: join(cell, "busy-release"),
+          FAKE_JCODE_BUSY_RELEASE_FILE: join(cell, "busy-release"), FAKE_JCODE_BUSY_TURN_DONE: "1",
           COTAL_SPACE: space, COTAL_SERVERS: servers, COTAL_ID: "busyseat", COTAL_NAME: "busyseat",
           COTAL_SUBSCRIBE: "team", COTAL_ALLOW_SUBSCRIBE: "team", COTAL_ALLOW_PUBLISH: "team",
           COTAL_JCODE_HOME: cell, COTAL_JCODE_TUI: "1", COTAL_JCODE_PROMPT: "Owned kickoff after busy window",
@@ -106,7 +106,12 @@ try {
         check("the unacknowledged batch remains explicitly owed", stderr.includes("automatic message(s) stay queued and UN-ACKED for redelivery"));
         check("a repeated timeout does not terminate the private daemon", alive(daemon));
         const acceptedRequests = () => entries().filter((entry) => ["send_message", "soft_interrupt"].includes(entry.frame?.req ?? "") && entry.frame?.content?.includes("ACCEPTED_NATIVE_COPY"));
-        check("accepted native queued copy is not redriven by client-only recovery", acceptedRequests().length === 1);
+        // The daemon is kept, so its queue is too: the copy is cancelled by id on the new connection,
+        // and only a cancel that removed it lets the host send it again, so one copy stays live.
+        const cancelledCopies = () => entries().filter((entry) => entry.ev === "steer_cancel" && (entry.cancelled ?? []).length > 0).length;
+        await waitFor("the kept daemon's queued copy is cancelled on the new connection", () => cancelledCopies() > 0);
+        check("an accepted native queued copy on a kept daemon is cancelled by id on the new connection before any resend",
+          acceptedRequests().length <= 1 + cancelledCopies());
         const unanswered = "UNANSWERED_AFTER_PRESERVE";
         const countUnanswered = () => entries().filter((entry) => entry.frame?.req === "soft_interrupt" && entry.frame.content?.includes(unanswered)).length;
         await operator.unicast(peer!, unanswered);
