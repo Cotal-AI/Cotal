@@ -457,6 +457,52 @@ test('the crash line carries the refusal words, and the seat computes them itsel
   assert.ok(proof.includes('refusal:(${refusalWords.toString()})(error?.cause,${cotalRouteFamiliesSource})'));
 });
 
+// A broker grant changes only when a connection re-authenticates, so the seat counts its connections' status events. Counts
+// only: no server address and no error text.
+test('the seat\'s connection events read as counts by closed type', async () => {
+  const { seatConnectionWord } = await grade();
+  const conn = connection => seatRecord(connection === undefined ? {} : { connection });
+  assert.equal(seatConnectionWord(conn({ connections: 1, disconnect: 1, reconnect: 1, reconnecting: 0, error: 2, other: 0 })),
+    'connections 1, disconnect 1, reconnect 1, reconnecting 0, error 2, other 0');
+  assert.equal(seatConnectionWord(conn({ connections: 3, disconnect: 0, reconnect: 0, reconnecting: 0, error: 0, other: 5 })),
+    'connections 3, disconnect 0, reconnect 0, reconnecting 0, error 0, other 5');
+  assert.equal(seatConnectionWord(conn({ connections: 1, disconnect: -1, reconnect: 0, reconnecting: 0, error: 0, other: 0 })), 'unread');
+  assert.equal(seatConnectionWord(conn({ connections: 1, disconnect: 0, reconnect: 0, reconnecting: 0, error: 0, other: 0, server: 'nats://x' })), 'unread', 'no extra field');
+});
+
+test('an older seat record without connection counts reads unread, never zero', async () => {
+  const { seatConnectionWord } = await grade();
+  assert.equal(seatConnectionWord(seatRecord({})), 'unread');
+  assert.equal(seatConnectionWord(undefined), 'unread');
+  assert.equal(seatConnectionWord('{"received":'), 'unread');
+});
+
+test('an unknown status type counts as other, and the seat keeps no server or error text', async () => {
+  const { seatStatusCounter } = await grade();
+  const counts = { connections: 0, disconnect: 0, reconnect: 0, reconnecting: 0, error: 0, other: 0 };
+  const count = seatStatusCounter(counts);
+  for (const s of [{ type: 'disconnect', server: 'nats://10.0.0.1:4222' }, { type: 'reconnect', server: 'x' }, { type: 'reconnecting' },
+    { type: 'error', error: new Error('Permissions Violation for Publish to "u_secret"') }, { type: 'ping' }, { type: 'staleConnection' },
+    { type: 'ldm' }, { type: 'u_secret' }, {}, null]) count(s);
+  assert.deepEqual(counts, { connections: 0, disconnect: 1, reconnect: 1, reconnecting: 1, error: 1, other: 6 });
+  assert.ok(!JSON.stringify(counts).includes('nats://') && !JSON.stringify(counts).includes('secret'));
+});
+
+test('the receipt prints the connection counts without grading them', async () => {
+  const { seatFaults } = await grade();
+  const faults = seatFaults(seatRecord({ connection: { connections: 2, disconnect: 1, reconnect: 1, reconnecting: 0, error: 1, other: 3 } }));
+  const lines = gradeReceipt(timer({ seatFaults: faults }));
+  assert.ok(lines.includes('seat connection (not graded): connections 2, disconnect 1, reconnect 1, reconnecting 0, error 1, other 3'));
+  assert.ok(gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({})) })).includes('seat connection (not graded): unread'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+test('the seat counts its connections through the endpoint\'s own onConnection option, running the grade module\'s counter', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('onConnection:nc=>{record.connection.connections++;save();void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}'));
+});
+
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
