@@ -65,6 +65,18 @@ function cardHold(dispatcher: CommandDispatcher | undefined, show: () => void): 
   };
 }
 
+/** The steer attachment the serve's handler reads, bound once the serve is accepted. Before that it
+ *  serves nothing. */
+function lateSteer(current: () => SteerAttachment | undefined): SteerAttachment {
+  return {
+    served: () => current()?.served() ?? false,
+    reach: () => current()?.reach(),
+    as: () => current()?.as(),
+    steer: (req, budget, signal) => current()!.steer(req, budget, signal),
+    detach: () => current()?.detach(),
+  };
+}
+
 // Each getter compiles and caches one command's validators. Share the cold pass so concurrent
 // opens leave room for I/O between commands and none can register a partial table.
 let contractsReady: Promise<void> | undefined;
@@ -148,13 +160,7 @@ export async function openAgentEndpoint(
   // MCP changes carry definitions in clear, so they are served only over a protected connection too.
   const mcp = mcpLaneFor(ep.runtimeId, native, { warn, consent: opts.mcpConsent ?? "off" });
   let steer: SteerAttachment | undefined;
-  const steerFor: SteerAttachment = {
-    served: () => steer?.served() ?? false,
-    reach: () => steer?.reach(),
-    as: () => steer?.as(),
-    steer: (req, budget, signal) => steer!.steer(req, budget, signal),
-    detach: () => steer?.detach(),
-  };
+  const steerFor = lateSteer(() => steer);
   // The session-steer lane is the runtime's too, with its own keys and slot, and serves only where the
   // connection authenticates the owner.
   const sessionSteerLane = sessionSteerLaneFor(ep.runtimeId, warn);
