@@ -128,11 +128,14 @@ OpenCode's [MCP API](https://opencode.ai/docs/build/api#tag-mcp) can add a runti
 complete local or remote configuration. It does not expose an install catalog, so Cotal does not
 offer the catalog-only `mcp-add` action for OpenCode.
 The owner adds a server with `mcp-change` instead, as a local command or a streamable HTTP URL, for
-the running session at the seat's location. It connects at once. A server of the same name is
-replaced only after the owner confirms that row. Enable, disable and remove act for the session too.
-A server added this way wins over one of the same name in a config file until OpenCode restarts.
-Values are sent as typed: OpenCode does not substitute variables on this route, so a reference to a
-variable is not offered. Saved changes are not offered yet.
+the running session at the seat's location. OpenCode registers it and tries to connect; the result
+says whether it connected, needs sign-in or failed. A server of the same name is replaced only after
+the owner confirms that row. Enable, disable and remove act for the session too, and wait for any
+other MCP change on the seat. A server added this way wins over one of the same name in a config
+file until OpenCode restarts. Values are sent as typed: OpenCode does not substitute variables on
+this route, so a reference to a variable is not offered. OpenCode logs a remote server's address
+when a request to it fails, logs a local server's error output, and keeps the tools a server returns
+in its own store. Saved changes are not offered yet.
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 

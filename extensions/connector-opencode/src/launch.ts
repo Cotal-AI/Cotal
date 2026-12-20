@@ -28,7 +28,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, withoutCredentialEnv } from "./seat-own-env.js";
-import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
+import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
@@ -284,7 +284,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   if (!custody && lifecycleUid && credentialStorePresent(agentHome))
     throw new Error(`OpenCode cannot reopen the private credential store: ${refusalText ?? "this launch has no proven owner and lifecycle"}. Restore custody to retain the session, or remove the store at ${agentHome} to start fresh (this discards its local session history).`);
   mkdirSync(agentHome, { recursive: true });
-  mkdirSync(bootDir, { recursive: true });
+  // The boot log can hold the server's own output, so its folder is private like the log itself.
+  mkSecretDir(bootDir);
   reserveForkDatabase(versionRaw, dbPath);
   const privateData = custody ? await claimCredentialStore(agentHome, dbPath, lifecycleUid, uid) : undefined;
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that

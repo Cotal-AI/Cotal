@@ -6,7 +6,7 @@
  * Run: pnpm smoke:mcp-change-contract
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL } from "../src/agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL, mcpDefinitionDefect } from "../src/agent-endpoint.js";
 import { jsonRepeatsKey, sealReply, sealedBodyFault, sealedCommand } from "../src/endpoint-sealed.js";
 
 const { check, finish } = createSuite();
@@ -36,8 +36,21 @@ console.log("\ncontract");
   check("a ref names a variable; a ref with a space is refused",
     inOk({ ...base, definition: defn({ server: { transport: "stdio", command: "srv", env: { TOKEN: { ref: "MY_TOKEN" } } } }) })
     && !inOk({ ...base, definition: defn({ server: { transport: "stdio", command: "srv", env: { TOKEN: { ref: "MY TOKEN" } } } }) }));
-  check("a URL with user info is refused; a plain one validates",
-    !inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://u:p@a.test" } }) }) && inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://a.test" } }) }));
+  const urlDefect = (url: string) => mcpDefinitionDefect({ name: "docs", server: { transport: "http", url } });
+  check("a URL with user info is a definition defect; an @ in a path or query without user info is accepted by schema and rules",
+    urlDefect("https://u:p@a.test/x") !== undefined
+    && inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://a.test/u@b?q=a@b" } }) }) && urlDefect("https://a.test/u@b?q=a@b") === undefined);
+  check("a blank command is a defect; a real one is not",
+    mcpDefinitionDefect({ name: "fs", server: { transport: "stdio", command: "   " } }) === "the command is blank"
+    && mcpDefinitionDefect({ name: "fs", server: { transport: "stdio", command: "srv" } }) === undefined);
+  const header = (v: string) => mcpDefinitionDefect({ name: "docs", server: { transport: "http", url: "https://a.test", headers: { X: { value: v } } } });
+  check("a header value HTTP cannot carry (a non-Latin-1 character, a control character) is a defect; a tab and Latin-1 are not",
+    header("caf\u00e9 \u2603") !== undefined && header("a\u0001b") !== undefined && header("a\tb caf\u00e9") === undefined);
+  check("names follow one rule: a letter or digit first, then _ and -; a leading _ or - is refused",
+    inOk({ ...base, definition: defn({ name: "a_b-c" }) }) && !inOk({ ...base, definition: defn({ name: "_ab" }) }) && !inOk({ ...base, definition: defn({ name: "-ab" }) }));
+  check("evidence may carry the native connection; another value is refused",
+    AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "applied" }, evidence: { durable: "not-applicable", live: "proved", connection: "needs-auth" } })
+    && !AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "applied" }, evidence: { durable: "not-applicable", live: "proved", connection: "maybe" } }));
   const outOk = (v: unknown) => AGENT_CONTRACTS["mcp-change"].output.validate(v);
   check("no output field can carry a definition: an echoed URL is refused, the closed reply validates",
     outOk({ runtime: RT, key: key(1), state: { status: "unknown", final: true }, evidence: { durable: "not-applicable", live: "proved" } })

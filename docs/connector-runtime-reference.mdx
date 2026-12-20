@@ -399,13 +399,13 @@ They are served only on a connection that authenticates the owner and either req
 A connector opts in with an `mcp` dispatcher on its `commands` option:
 
 - `cells()` returns the templates and changes it offers, each with its persistence (`session` or `saved`), its effect (`now` or `next-start`) and the fields it carries. A locked cell carries a fixed reason.
-- `apply(request)` carries out one change and returns `{ durable, live }`, what it proved. The definition arrives as a `Confidential`, which prints as `[redacted]`; call `reveal()` only to hand it to the native writer. Throw `McpRefused` with a fixed reason when nothing was written. Any other throw settles the change as a final `unknown`.
+- `apply(request)` carries out one change and returns `{ durable, live, connection? }`, what it proved. `connection` is the server's native state when the harness reports it. The definition arrives as a `Confidential`, which prints as `[redacted]`; call `reveal()` only to hand it to the native writer. Call `request.fence()` immediately before the native write, after your own reads: it reads the account rule, the stop and the deadline again, and throws `McpRefused` when one fails. Throw `McpRefused` with a fixed reason when nothing was written. Any other throw settles the change as a final `unknown`.
 
 The runtime checks the account rule, the revisions, the cell and the definition before it calls `apply`.
-It locks create and enable when Cotal's records show more than one owner on the computer account, or when it cannot read them.
+It locks create and enable unless exactly one account is signed in to Cotal on this computer account and it owns the agent's space. It reads the sign-ins from the directory the Manager names in `COTAL_SESSION_DIRECTORY`, else from the Cotal home.
 MCP changes have their own slot and their own 64 records, so they never wait behind `native-action`.
-A call that has not returned after 60 seconds locks MCP changes until the runtime restarts.
-No definition field reaches a reply, a record or the log. Every refusal carries the detail `ai.cotal.agent.mcp-change` and a fixed reason.
+A call that has not returned after 60 seconds settles as a final `unknown` and locks MCP changes until the runtime restarts.
+No definition field reaches a Cotal reply, record or log. The harness may still log parts of one on its own computer. Every refusal carries the detail `ai.cotal.agent.mcp-change` and a fixed reason.
 
 
 ## Commands before launch [#commands-before-launch]

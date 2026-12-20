@@ -119,7 +119,7 @@ const SERVER = { oneOf: [
     env: slots(AGENT_MCP_ENV_NAME_PATTERN),
   }),
   closed(["transport", "url"], {
-    transport: { enum: ["http", "sse"] }, url: { type: "string", maxLength: 2048, pattern: "^https?://[^\\s#@]+$" },
+    transport: { enum: ["http", "sse"] }, url: { type: "string", maxLength: 2048, pattern: "^https?://[^\\s#]+$" },
     headers: slots(AGENT_MCP_HEADER_NAME_PATTERN),
   }),
 ] };
@@ -163,6 +163,7 @@ export const AGENT_MCP_CHANGE_STATE_OUTPUT_SCHEMA = AGENT_MCP_CHANGE_OUTPUT_SCHE
  *  the answer names the rule only. */
 export function mcpDefinitionDefect(definition: McpDefinition): string | undefined {
   if (definition.name === "cotal" || definition.name.startsWith("cotal-")) return "the name is reserved";
+  if (definition.server.transport === "stdio" && definition.server.command.trim() === "") return "the command is blank";
   const bytes = (s: string): number => new TextEncoder().encode(s).length;
   const s = definition.server;
   const values: string[] = [];
@@ -181,7 +182,12 @@ export function mcpDefinitionDefect(definition: McpDefinition): string | undefin
     const lower = names.map((n) => n.toLowerCase());
     if (new Set(lower).size !== names.length) return "two header names differ only by case";
     if (lower.some((n) => AGENT_MCP_FORBIDDEN_HEADERS.includes(n))) return "a header name is not allowed";
-    for (const slot of Object.values(s.headers ?? {})) if ("value" in slot) values.push(slot.value);
+    for (const slot of Object.values(s.headers ?? {})) {
+      if (!("value" in slot)) continue;
+      // What an HTTP header can carry: Latin-1, no control character but tab.
+      if (/[\u0000-\u0008\u000a-\u001f\u007f]|[^\u0000-\u00ff]/.test(slot.value)) return "a header value is not one HTTP can carry";
+      values.push(slot.value);
+    }
   }
   if (values.some((v) => bytes(v) > AGENT_MCP_VALUE_MAX_BYTES)) return `a value is over ${AGENT_MCP_VALUE_MAX_BYTES} bytes`;
   return undefined;

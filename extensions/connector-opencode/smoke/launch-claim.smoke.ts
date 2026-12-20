@@ -112,6 +112,7 @@ try {
     const log = readFileSync(join(bootDir, logs[0]), "utf8");
     expect(log.includes("first-run dependency preparation") && log.includes("dependency install refused"), { log });
     expect((statSync(join(bootDir, logs[0])).mode & 0o777) === 0o600, { mode: statSync(join(bootDir, logs[0])).mode });
+    expect((statSync(bootDir).mode & 0o077) === 0, { dirMode: statSync(bootDir).mode });
     expect(failedBoot.out().includes(`boot log: ${join(bootDir, logs[0])}`) && !failedBoot.out().includes("dependency install refused")
       && !failedBoot.out().includes("first-run dependency preparation"), { out: failedBoot.out() });
   });
