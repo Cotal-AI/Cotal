@@ -85,12 +85,18 @@ daemon at the installed release, starts the replacement Manager, and resumes the
 delivery daemon comes back before the Manager because the Manager's registration checks the
 superseded credentials through that daemon.
 
-A move that cannot start is reported and the Manager keeps running on its earlier release. A move
-that stops the Manager and then cannot finish is a different outcome: `cotal update` starts the
-delivery daemon and a Manager again itself, says that no seat was resumed, and exits 0 once a
-Manager answers. If it cannot start one, it names the stopped space, prints the `cotal up` command
-for the recorded folder, and exits non-zero. Run that command; `cotal down --with-agents` refuses
-there, because that option needs the live Manager the update already stopped.
+A move that cannot start is reported and the Manager keeps running on its earlier release. If that
+report also says the delivery daemon did not start again, the update exits non-zero: the Manager is
+still serving, but Plane 3 lost the daemon that spawn, retirement and the boot joins wait for.
+
+A move that stops the Manager and then cannot finish is a different outcome. `cotal update` starts
+the delivery daemon and a Manager again itself and then reports what it found. It exits 0 only when
+a Manager answers at the installed release and at a generation past the one it stopped, and no seat
+had resumed yet. If a Manager answers at another version, the update names that version instead. If
+seats had already resumed, it says how many and that their resume was not committed. If no Manager
+answers, it names the stopped space and prints the `cotal up` command for the recorded folder. Each
+of those exits non-zero. Run the printed command; `cotal down --with-agents` refuses there, because
+that option needs the live Manager the update already stopped.
 
 ## Update a standalone stack
 

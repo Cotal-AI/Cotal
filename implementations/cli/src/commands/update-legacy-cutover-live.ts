@@ -38,6 +38,7 @@ import {
 import { askManager, type ManagerReply } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
+import { shellWord } from "../lib/endpoint-errors.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
 import { serviceDefinitionStore } from "../lib/service-definitions.js";
@@ -278,10 +279,19 @@ function verifyAttemptReply(
   }
 }
 
-/** Poll `managerStatus` until SOME Manager answers for this instance, with no epoch floor. The
- *  recovery asks whether a Manager is serving again, not whether the interrupted attempt's
- *  successor is: a predecessor that survived and a successor that finished both answer yes. */
-async function waitForAnyManagerServing(manager: OwnUpdateManager, timeoutMs: number): Promise<boolean> {
+/** Poll `managerStatus` until SOME Manager answers for this instance, with no epoch floor, and
+ *  report WHAT answered: its reported version and the epoch it answered at.
+ *
+ *  The poll deliberately has no floor, because the recovery asks whether a Manager is serving again
+ *  and a predecessor that survived its own stop answers that honestly. The version and epoch are
+ *  returned rather than graded here so one rule decides what they mean: an operator or a supervisor
+ *  can start a retained OLDER CLI for this root and instance while recovery is running, and that
+ *  Manager answers this probe too. Reporting it as the installed release would be a claim this
+ *  function has no evidence for. */
+async function waitForAnyManagerServing(
+  manager: OwnUpdateManager,
+  timeoutMs: number,
+): Promise<{ serving: boolean; version?: string; epoch?: number }> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
@@ -292,9 +302,16 @@ async function waitForAnyManagerServing(manager: OwnUpdateManager, timeoutMs: nu
         { onRefusal: "throw", readOnly: true },
       );
       const ready = await askManager(cliControl, target.space, target.server, "managerStatus", undefined, target.auth, "owner", 2_000, { instanceId: manager.instanceId });
-      if (ready.ok) return true;
+      if (ready.ok) {
+        const version = (ready.data as { version?: unknown } | undefined)?.version;
+        return {
+          serving: true,
+          ...(typeof version === "string" && version.length > 0 ? { version } : {}),
+          ...(typeof ready.managerEpoch === "number" ? { epoch: ready.managerEpoch } : {}),
+        };
+      }
     } catch { /* keep polling until the deadline; the caller reports the verdict, not each miss */ }
-    if (Date.now() >= deadline) return false;
+    if (Date.now() >= deadline) return { serving: false };
     await new Promise((done) => setTimeout(done, 250));
   }
 }
@@ -357,8 +374,15 @@ async function recoverStoppedHost(
   } catch (e) {
     detail = `starting the delivery daemon failed: ${e instanceof Error ? e.message : String(e)}`;
   }
-  if (await waitForAnyManagerServing(manager, RECOVERY_SETTLE_MS)) {
-    return { delivery, managerServing: true, ...(detail ? { detail } : {}) };
+  const settled = await waitForAnyManagerServing(manager, RECOVERY_SETTLE_MS);
+  if (settled.serving) {
+    return {
+      delivery,
+      managerServing: true,
+      ...(settled.version === undefined ? {} : { managerVersion: settled.version }),
+      ...(settled.epoch === undefined ? {} : { managerEpoch: settled.epoch }),
+      ...(detail ? { detail } : {}),
+    };
   }
   try {
     if (stackKind === "controller") {
@@ -378,9 +402,15 @@ async function recoverStoppedHost(
     const why = `restarting the Manager failed: ${e instanceof Error ? e.message : String(e)}`;
     return { delivery, managerServing: false, detail: detail ? `${detail}; ${why}` : why };
   }
-  const managerServing = await waitForAnyManagerServing(manager, RECOVERY_MANAGER_READY_MS);
-  const why = managerServing ? detail : detail ? `${detail}; the restarted Manager did not answer` : "the restarted Manager did not answer";
-  return { delivery, managerServing, ...(why ? { detail: why } : {}) };
+  const answered = await waitForAnyManagerServing(manager, RECOVERY_MANAGER_READY_MS);
+  const why = answered.serving ? detail : detail ? `${detail}; the restarted Manager did not answer` : "the restarted Manager did not answer";
+  return {
+    delivery,
+    managerServing: answered.serving,
+    ...(answered.version === undefined ? {} : { managerVersion: answered.version }),
+    ...(answered.epoch === undefined ? {} : { managerEpoch: answered.epoch }),
+    ...(why ? { detail: why } : {}),
+  };
 }
 
 /** Build live cutover collaborators for one local legacy Manager instance. */
@@ -577,14 +607,27 @@ export async function cutoverLocalLegacyManagers(
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
+    // A stay that released the fence and did not get the daemon back is not a successful update:
+    // the host still runs its old Manager but Plane 3 lost its durable backstop, so spawn,
+    // retirement and the boot joins wait. It is said out loud and it fails, on every path that read
+    // `running: false` - the two pre-stop refusals, the post-prepare abort, and the outer catch.
+    if (outcome.deliveryDown) {
+      userLines.push(`  The delivery daemon for ${manager.space} did not start again. Start it with \`cd ${shellWord(manager.root)} && cotal up --space ${shellWord(manager.space)}\`.`);
+      ok = false;
+    }
     if (outcome.kind === "interrupted") {
       // A cut that stopped the agent host and could not bring it back is a failed update, and the
-      // exit code has to say so. A recovery that DID bring it back is reported (the user line says
-      // no agent was resumed) and leaves the update successful, because the host is serving again.
+      // exit code has to say so. So is one whose recovery was answered by something other than this
+      // cut's own replacement generation, and one whose seats had already resumed when a later step
+      // refused: that resume was never committed, so the move did not finish whatever is serving now.
       const recovery = outcome.hostRecovery;
       if (outcome.detail) userLines.push(`  The move stopped at: ${outcome.detail}`);
       if (recovery?.detail) userLines.push(`  Recovery: ${recovery.detail}`);
-      if (!recovery?.managerServing) ok = false;
+      const onTarget = recovery?.managerServing === true &&
+        recovery.managerVersion === targetVersion &&
+        typeof recovery.managerEpoch === "number" &&
+        recovery.managerEpoch > sourceEpoch;
+      if (!onTarget || (outcome.resumedLifecycleUids?.length ?? 0) > 0) ok = false;
     }
   }
   return { ok, userLines };

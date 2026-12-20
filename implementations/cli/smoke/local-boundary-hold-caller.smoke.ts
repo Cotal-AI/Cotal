@@ -9,7 +9,7 @@
  *
  * Usage: tsx implementations/cli/smoke/local-boundary-hold-caller.smoke.ts
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -88,7 +88,9 @@ import { entryScript } from "../src/seed/paths.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   MAX_PAUSE_SLICE_MS,
+  hostRecoveredOtherVersionLine,
   hostRestartedLine,
+  hostRestartedWithResumedLine,
   hostStoppedLine,
   legacyStayLine,
   mintBoundedBoundaryPauserCreds,
@@ -895,6 +897,14 @@ async function runScriptedCut(
     readonly restore: () => Promise<DeliveryRestore>;
     readonly recovery: HostRecovery;
     readonly candidateThrows?: string;
+    /** `stopSourceManager` kills the process and then throws, which a caller outside it cannot tell
+     *  from a stop that never happened. */
+    readonly stopThrows?: string;
+    readonly resumeReturns?: { resumedLifecycleUids: readonly string[]; resumedSessions: readonly string[] };
+    readonly commitResumeThrows?: string;
+    readonly finalizeThrows?: string;
+    readonly sourceEpoch?: number;
+    readonly rootOverride?: string;
   },
 ): Promise<{ out: Awaited<ReturnType<typeof runLocalLegacyBoundaryCutover>>; order: string[]; ws: string }> {
   const { ws, seat } = makeWorkspace(root, label);
@@ -902,7 +912,10 @@ async function runScriptedCut(
   const tracker = makeHoldLoopTracker();
   const order: string[] = [];
   const base = makeBaseDeps(tracker, [seat], {
-    stopSourceManager: async () => { order.push("stop-source"); },
+    stopSourceManager: async () => {
+      order.push("stop-source");
+      if (script.stopThrows) throw new Error(script.stopThrows);
+    },
     fenceDelivery: async () => {
       order.push("fence");
       return async () => { order.push("release"); return await script.restore(); };
@@ -911,11 +924,20 @@ async function runScriptedCut(
       order.push("start-candidate");
       if (script.candidateThrows) throw new Error(script.candidateThrows);
     },
+    ...(script.resumeReturns
+      ? { resumeCandidate: async () => { order.push("resume"); return script.resumeReturns!; } }
+      : {}),
+    ...(script.commitResumeThrows
+      ? { commitResume: async () => { order.push("commit-resume"); throw new Error(script.commitResumeThrows!); } }
+      : {}),
+    ...(script.finalizeThrows
+      ? { finalizeResume: async () => { order.push("finalize"); throw new Error(script.finalizeThrows!); } }
+      : {}),
     recoverHost: async () => { order.push("recover"); return script.recovery; },
   });
   const out = await runLocalLegacyBoundaryCutover({
     space,
-    root: ws,
+    root: script.rootOverride ?? ws,
     servers: "nats://127.0.0.1:4222",
     mode: "auth",
     auth,
@@ -924,6 +946,7 @@ async function runScriptedCut(
     capMs: 5_000,
     stackKind: "controller",
     seats: [seat],
+    sourceEpoch: script.sourceEpoch ?? 0,
     deps: base.deps,
   });
   return { out, order, ws };
@@ -935,7 +958,7 @@ async function runScriptedCut(
 async function runCell21(root: string): Promise<void> {
   const good = await runScriptedCut(root, "cell21-release-ok", "cut_rel_ok", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true },
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
   });
   const goodOrder = good.order.join(">");
   const goodOk = good.out.kind === "moved" && good.out.deliveryRestarted &&
@@ -963,7 +986,7 @@ async function runCell21(root: string): Promise<void> {
 async function runCell22(root: string): Promise<void> {
   const moved = await runScriptedCut(root, "cell22-moved", "cut_honest_ok", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true },
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
   });
   const movedOk = moved.out.kind === "moved" && moved.out.userLine === undefined;
 
@@ -1008,7 +1031,7 @@ async function runCell22(root: string): Promise<void> {
 async function runCell23(root: string): Promise<void> {
   const back = await runScriptedCut(root, "cell23-recovered", "cut_rec_ok", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, detail: "the restarted Manager answered" },
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1, detail: "the restarted Manager answered" },
     candidateThrows: "replacement manager did not answer within readiness deadline",
   });
   const backOk = back.out.kind === "interrupted" && back.order.includes("recover") &&
@@ -1031,6 +1054,285 @@ async function runCell23(root: string): Promise<void> {
     "caller-recovers-the-host-and-its-line-follows-whether-a-manager-serves",
     backOk && downOk,
     `recovered=${back.out.hostRecovery?.managerServing} line=${back.out.userLine ?? "none"} | down=${down.out.hostRecovery?.managerServing} line=${down.out.userLine ?? "none"}`,
+  );
+}
+
+/** Blocker 1, with its control in the cell: a refusal AFTER seats have resumed reports the seats
+ *  that resumed and does not print the zero-resume line; the same cut that resumed nothing still
+ *  does print it. */
+async function runCell25(root: string): Promise<void> {
+  const resumedTwo = { resumedLifecycleUids: ["uid_a", "uid_b"], resumedSessions: ["s_a", "s_b"] };
+  const after = await runScriptedCut(root, "cell25-after-resume", "cut_resumed", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    resumeReturns: resumedTwo,
+    commitResumeThrows: "commit-resume refused by candidate manager",
+  });
+  const zeroLine = hostRestartedLine("cut_resumed", "0.206.0");
+  const afterOk = after.out.kind === "interrupted" &&
+    after.order.join(">").includes("resume>commit-resume>recover") &&
+    (after.out.resumedLifecycleUids ?? []).join(",") === "uid_a,uid_b" &&
+    (after.out.resumedSessions ?? []).join(",") === "s_a,s_b" &&
+    after.out.userLine === hostRestartedWithResumedLine("cut_resumed", "0.206.0", 2) &&
+    after.out.userLine !== zeroLine &&
+    !(after.out.userLine ?? "").includes("No agent it held was resumed");
+
+  // THE CONTROL, same cut, same failure point, zero seats resumed: the zero-resume line is the
+  // right one there, so the assertion above cannot be passing by never printing it.
+  const none = await runScriptedCut(root, "cell25-no-resume", "cut_resumed_none", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    resumeReturns: { resumedLifecycleUids: [], resumedSessions: [] },
+    commitResumeThrows: "commit-resume refused by candidate manager",
+  });
+  const noneOk = none.out.kind === "interrupted" &&
+    (none.out.resumedLifecycleUids ?? []).length === 0 &&
+    none.out.userLine === hostRestartedLine("cut_resumed_none", "0.206.0");
+
+  record(
+    "caller-reports-the-seats-that-resumed-before-a-post-resume-refusal",
+    afterOk && noneOk,
+    `after=${after.out.kind} uids=${(after.out.resumedLifecycleUids ?? []).join("|") || "none"} order=${after.order.join(">")} line=${after.out.userLine ?? "none"} | none=${none.out.kind} uids=${(none.out.resumedLifecycleUids ?? []).length} line=${none.out.userLine ?? "none"}`,
+  );
+}
+
+/** Blocker 2, with its control in the cell: a stop that threw and a release that threw are both
+ *  post-stop failures, because the Manager may already be dead; a throw from the step BEFORE the
+ *  stop is still a stay. */
+async function runCell26(root: string): Promise<void> {
+  const stopThrew = await runScriptedCut(root, "cell26-stop-threw", "cut_stop_threw", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    stopThrows: "clearing the manager artifacts failed after the process was killed",
+  });
+  const stopLine = legacyStayLine("cut_stop_threw", "0.205.1");
+  const stopOk = stopThrew.out.kind === "interrupted" && stopThrew.out.reason === "post-stop-failure" &&
+    stopThrew.out.stops === 1 && stopThrew.out.userLine !== stopLine &&
+    stopThrew.order.includes("stop-source") && stopThrew.order.includes("recover") &&
+    !stopThrew.order.includes("release") && !stopThrew.order.includes("start-candidate");
+
+  const releaseThrew = await runScriptedCut(root, "cell26-release-threw", "cut_rel_threw", {
+    restore: async () => { throw new Error("ensureDelivery threw while restarting the daemon"); },
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+  });
+  const releaseOk = releaseThrew.out.kind === "interrupted" && releaseThrew.out.reason === "post-stop-failure" &&
+    releaseThrew.out.userLine !== legacyStayLine("cut_rel_threw", "0.205.1") &&
+    releaseThrew.order.join(">").includes("stop-source>release>recover") &&
+    !releaseThrew.order.includes("start-candidate");
+
+  // THE CONTROL: a throw from the install gate, which runs BEFORE the stop, still stays.
+  const { ws, seat } = makeWorkspace(root, "cell26-pre-stop");
+  const order: string[] = [];
+  const pre = await runLocalLegacyBoundaryCutover({
+    space: "cut_pre_throw",
+    root: ws,
+    servers: "nats://127.0.0.1:4222",
+    mode: "auth",
+    auth: await createSpaceAuth("cut_pre_throw"),
+    oldVersion: "0.205.1",
+    targetVersion: "0.206.0",
+    capMs: 5_000,
+    stackKind: "controller",
+    seats: [seat],
+    sourceEpoch: 0,
+    deps: makeBaseDeps(makeHoldLoopTracker(), [seat], {
+      stopSourceManager: async () => { order.push("stop-source"); },
+      commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
+      fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
+    }).deps,
+  });
+  const preOk = pre.kind === "stayed" && pre.stops === 0 && !order.includes("stop-source") &&
+    pre.userLine === legacyStayLine("cut_pre_throw", "0.205.1");
+
+  record(
+    "caller-treats-a-thrown-stop-or-thrown-release-as-post-stop-not-a-stay",
+    stopOk && releaseOk && preOk,
+    `stopThrew=${stopThrew.out.kind}:${stopThrew.out.reason ?? "none"} order=${stopThrew.order.join(">")} | releaseThrew=${releaseThrew.out.kind}:${releaseThrew.out.reason ?? "none"} order=${releaseThrew.order.join(">")} | preStop=${pre.kind} stops=${pre.stops} line=${pre.userLine === legacyStayLine("cut_pre_throw", "0.205.1")}`,
+  );
+}
+
+/** Blocker 3, with its control in the cell: a Manager answering recovery at another version, or at
+ *  an epoch that is not past the source, is named for what it is and never reported as the
+ *  installed release; the real replacement generation still gets the target line. */
+async function runCell27(root: string): Promise<void> {
+  const old = await runScriptedCut(root, "cell27-old-version", "cut_old_ver", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.205.1", managerEpoch: 7 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const oldOk = old.out.kind === "interrupted" &&
+    old.out.userLine === hostRecoveredOtherVersionLine("cut_old_ver", "0.205.1") &&
+    (old.out.userLine ?? "").includes("0.205.1") &&
+    old.out.userLine !== hostRestartedLine("cut_old_ver", "0.206.0");
+
+  const staleEpoch = await runScriptedCut(root, "cell27-stale-epoch", "cut_old_epoch", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 3 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const staleOk = staleEpoch.out.kind === "interrupted" &&
+    staleEpoch.out.userLine === hostRecoveredOtherVersionLine("cut_old_epoch", "0.206.0") &&
+    staleEpoch.out.userLine !== hostRestartedLine("cut_old_epoch", "0.206.0");
+
+  const noVersion = await runScriptedCut(root, "cell27-no-version", "cut_no_ver", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerEpoch: 9 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const noVersionOk = noVersion.out.kind === "interrupted" &&
+    noVersion.out.userLine === hostRecoveredOtherVersionLine("cut_no_ver", "no version");
+
+  // THE CONTROL: the real replacement generation, target version at a newer epoch, does get the
+  // target line, so the three assertions above are not passing by refusing every recovery.
+  const good = await runScriptedCut(root, "cell27-on-target", "cut_on_target", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const goodOk = good.out.kind === "interrupted" &&
+    good.out.userLine === hostRestartedLine("cut_on_target", "0.206.0");
+
+  record(
+    "caller-names-the-version-that-answered-recovery-and-claims-the-target-only-for-it",
+    oldOk && staleOk && noVersionOk && goodOk,
+    `old=${old.out.userLine ?? "none"} | staleEpoch=${staleEpoch.out.userLine ?? "none"} | noVersion=${noVersion.out.userLine ?? "none"} | onTarget=${good.out.userLine ?? "none"}`,
+  );
+}
+
+/** Blocker 4, with its control in the cell: a stay whose fence release reported the daemon down
+ *  carries `deliveryDown`, on every path that reads it; the same stay with the daemon back does
+ *  not. */
+async function runCell28(root: string): Promise<void> {
+  // Path A, the commit refusal inside the committed cut, which is the first stay that happens with
+  // the fence already taken.
+  const refusal = await runScriptedCutDown(root, "cell28-commit", "cut_down_commit", false, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  const refusalOk = refusal.kind === "stayed" && refusal.deliveryDown === true &&
+    (refusal.detail ?? "").includes("the delivery daemon did not start again");
+
+  // Path A2, the SECOND install gate. The same gate runs before the holds and again after the
+  // fence, and only the later one can see the fence taken, so the seed goes stale between them.
+  let seedCalls = 0;
+  const lateGate = await runScriptedCutDown(root, "cell28-gate", "cut_down_gate", false, {
+    isSeedCurrent: () => { seedCalls++; return seedCalls === 1; },
+  });
+  const lateGateOk = lateGate.kind === "stayed" && lateGate.deliveryDown === true &&
+    (lateGate.detail ?? "").includes("seed-not-current");
+
+  // Path B, the post-prepare abort.
+  const aborted = await runScriptedCutDown(root, "cell28-abort", "cut_down_abort", false, {
+    preparePreservation: async () => ({ ok: false, reason: "prepare refused" }),
+  });
+  const abortedOk = aborted.kind === "stayed" && aborted.reason === "aborted-post-prepare" &&
+    aborted.deliveryDown === true;
+
+  // Path C, the outer catch.
+  const threw = await runScriptedCutDown(root, "cell28-threw", "cut_down_threw", false, {
+    commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
+  });
+  const threwOk = threw.kind === "stayed" && threw.deliveryDown === true;
+
+  // THE CONTROL, the same four paths with the daemon back: none may claim the daemon is down, so
+  // the assertions above cannot be passing by marking every stay.
+  const okCommit = await runScriptedCutDown(root, "cell28-commit-ok", "cut_up_commit", true, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  let okSeedCalls = 0;
+  const okGate = await runScriptedCutDown(root, "cell28-gate-ok", "cut_up_gate", true, {
+    isSeedCurrent: () => { okSeedCalls++; return okSeedCalls === 1; },
+  });
+  const okAbort = await runScriptedCutDown(root, "cell28-abort-ok", "cut_up_abort", true, {
+    preparePreservation: async () => ({ ok: false, reason: "prepare refused" }),
+  });
+  const okThrew = await runScriptedCutDown(root, "cell28-threw-ok", "cut_up_threw", true, {
+    commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
+  });
+  const controls = [okCommit, okGate, okAbort, okThrew];
+  const controlOk = controls.every((out) =>
+    out.kind === "stayed" && out.deliveryDown === undefined && out.deliveryRestarted === true &&
+    !(out.detail ?? "").includes("did not start again"));
+
+  record(
+    "caller-marks-a-stay-whose-delivery-daemon-did-not-come-back",
+    refusalOk && lateGateOk && abortedOk && threwOk && controlOk,
+    `commit=${refusal.kind}:${String(refusal.deliveryDown)} lateGate=${lateGate.kind}:${String(lateGate.deliveryDown)} abort=${aborted.kind}:${String(aborted.deliveryDown)} threw=${threw.kind}:${String(threw.deliveryDown)} | controls=${controls.map((o) => `${o.kind}:${String(o.deliveryDown)}:${o.deliveryRestarted}`).join(",")}`,
+  );
+}
+
+/** One stay whose fence release reports `running: deliveryBack`, with one dep overridden to pick
+ *  which refusal path the cut takes. */
+async function runScriptedCutDown(
+  root: string,
+  label: string,
+  space: string,
+  deliveryBack: boolean,
+  overrides: Partial<LocalLegacyCutoverDeps>,
+): Promise<Awaited<ReturnType<typeof runLocalLegacyBoundaryCutover>>> {
+  const { ws, seat } = makeWorkspace(root, label);
+  const base = makeBaseDeps(makeHoldLoopTracker(), [seat], {
+    fenceDelivery: async () => async () => ({ running: deliveryBack, ...(deliveryBack ? { responderBound: true } : {}) }),
+    ...overrides,
+  });
+  return await runLocalLegacyBoundaryCutover({
+    space,
+    root: ws,
+    servers: "nats://127.0.0.1:4222",
+    mode: "auth",
+    auth: await createSpaceAuth(space),
+    oldVersion: "0.205.1",
+    targetVersion: "0.206.0",
+    capMs: 5_000,
+    stackKind: "controller",
+    seats: [seat],
+    sourceEpoch: 0,
+    deps: base.deps,
+  });
+}
+
+/** Blocker 5, with its control in the cell: the printed recovery command is a runnable command for
+ *  a recorded folder that holds a space or a quote, and an ordinary folder is still printed bare. */
+async function runCell29(root: string): Promise<void> {
+  const spaced = "/home/me/My Project";
+  const quoted = "/srv/it's mine";
+  const plain = "/srv/project";
+  const spacedLine = hostStoppedLine("cut_q", spaced);
+  const quotedLine = hostStoppedLine("cut_q", quoted);
+  const plainLine = hostStoppedLine("cut_q", plain);
+
+  // The assertion is that the command a shell would run enters the recorded folder. `sh -c` is the
+  // reader: a line that only LOOKS quoted still fails here.
+  const cdOf = (line: string): string => line.slice(line.indexOf("`cd ") + 1, line.lastIndexOf("`"));
+  const entersFolder = (line: string, want: string): boolean => {
+    const command = `${cdOf(line).split(" && ")[0]} && pwd`;
+    const res = spawnSync("sh", ["-c", command], { encoding: "utf8" });
+    return res.status === 0 && res.stdout.trim() === want;
+  };
+  mkdirSync(join(root, "qcell", "My Project"), { recursive: true });
+  mkdirSync(join(root, "qcell", "it's mine"), { recursive: true });
+  mkdirSync(join(root, "qcell", "project"), { recursive: true });
+  const spacedReal = join(root, "qcell", "My Project");
+  const quotedReal = join(root, "qcell", "it's mine");
+  const plainReal = join(root, "qcell", "project");
+  const spacedWorks = entersFolder(hostStoppedLine("cut_q", spacedReal), spacedReal);
+  const quotedWorks = entersFolder(hostStoppedLine("cut_q", quotedReal), quotedReal);
+  const plainWorks = entersFolder(hostStoppedLine("cut_q", plainReal), plainReal);
+
+  // THE CONTROL: an ordinary path is NOT quoted, so the assertion is not passing by quoting
+  // everything into an unreadable command, and the space argument is quoted when it needs it.
+  const plainBare = plainLine.includes(`cd ${plain} &&`);
+  const spacedQuoted = spacedLine.includes(`cd '${spaced}'`);
+  const quotedEscaped = quotedLine.includes(`'/srv/it'\\''s mine'`);
+  const oddSpaceQuoted = hostStoppedLine("my space", plain).includes(`--space 'my space'`);
+
+  record(
+    "caller-prints-a-runnable-recovery-command-for-any-recorded-folder",
+    spacedWorks && quotedWorks && plainWorks && plainBare && spacedQuoted && quotedEscaped && oddSpaceQuoted,
+    `spacedRuns=${spacedWorks} quotedRuns=${quotedWorks} plainRuns=${plainWorks} plainBare=${plainBare} spacedQuoted=${spacedQuoted} quotedEscaped=${quotedEscaped} spaceArgQuoted=${oddSpaceQuoted}`,
   );
 }
 
@@ -2266,6 +2568,11 @@ try {
   await runCell("caller-restores-delivery-before-the-candidate-and-reads-the-result", () => runCell21(scratchRoot));
   await runCell("caller-never-reports-a-stay-after-the-source-manager-was-stopped", () => runCell22(scratchRoot));
   await runCell("caller-recovers-the-host-and-its-line-follows-whether-a-manager-serves", () => runCell23(scratchRoot));
+  await runCell("caller-reports-the-seats-that-resumed-before-a-post-resume-refusal", () => runCell25(scratchRoot));
+  await runCell("caller-treats-a-thrown-stop-or-thrown-release-as-post-stop-not-a-stay", () => runCell26(scratchRoot));
+  await runCell("caller-names-the-version-that-answered-recovery-and-claims-the-target-only-for-it", () => runCell27(scratchRoot));
+  await runCell("caller-marks-a-stay-whose-delivery-daemon-did-not-come-back", () => runCell28(scratchRoot));
+  await runCell("caller-prints-a-runnable-recovery-command-for-any-recorded-folder", () => runCell29(scratchRoot));
   await runCell("caller-live-cut-keeps-delivery-and-the-manager-serving", () => runCell24(scratchRoot, sharedXdgHome));
   await runCell("caller-held-maintenance-lock-stays-with-exact-line", () => runCell16(scratchRoot));
   await runCell("caller-releases-maintenance-lock-on-every-exit", () => runCell17(scratchRoot));
