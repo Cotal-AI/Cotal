@@ -1,4 +1,4 @@
-import { assertLifecycleToken, assertValidChannel, classifyChannel, endpointToken, isConcreteChannel, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
+import { assertLifecycleToken, assertValidChannel, classifyChannel, endpointToken, EpEnvelopeError, isConcreteChannel, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
 import { isCall, sameEndpoint, type AccessCall } from "./access-call.js";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInstance, AccessObject, AccessPerson, AccessPrincipal, AccessQuery, AccessRule,
@@ -146,7 +146,7 @@ export function parseRule(raw: unknown): AccessRule {
   if (!targetFits(action, which)) throw new Error(`which: a ${which.kind} selector does not fit the ${actionName(action)} action`);
   if (effect === "may" && (action === "tags" || action === "access")) throw new Error(`a may rule cannot carry the ${action} action`);
   if (isCall(action) && "id" in which && (typeof which.id === "string" || !sameEndpoint(which.id, action.endpoint))) throw new Error("which: a call rule names the endpoint it calls");
-  if (isCall(action) && o.spaceOwnerTags) throw new Error("a call rule carries no space owner tags");
+  if (isCall(action) && effect === "may" && o.spaceOwnerTags) throw new Error("a call grant carries no space owner tags");
   if (o.spaceOwnerTags && (reach !== "space" || author.kind === "agent")) throw new Error("spaceOwnerTags needs a space-reach person author");
   if (author.kind === "agent" && reach === "space") throw new Error("an agent author has owner reach only");
   return { v: 1, id: o.id, who, action, which, ...same, effect, author, authorOwner, reach, spaceOwnerTags: o.spaceOwnerTags, createdAt: positive(o.createdAt, "createdAt") };
@@ -173,6 +173,7 @@ function parseGrant(raw: unknown): AccessBaseGrant {
   const which = selector(o.which, "which");
   if ("tags" in which) throw new Error("which: a grant names no tags");
   if (!targetFits(action, which)) throw new Error(`which: a ${which.kind} selector does not fit the ${actionName(action)} action`);
+  if (isCall(action) && "id" in which && (typeof which.id === "string" || !sameEndpoint(which.id, action.endpoint))) throw new Error("which: a call grant names the endpoint it calls");
   return { source, principal: who, action, which };
 }
 
@@ -182,6 +183,16 @@ function parseInstance(raw: unknown): AccessInstance {
   try { assertLifecycleToken(o.instanceId, "instanceId"); }
   catch (cause) { throw new Error("invalid instance ID", { cause }); }
   return { endpoint: endpointId(o.endpoint), instanceId: o.instanceId, commands: strings(o.commands, 0, 256, COMMAND, "commands") };
+}
+
+/** One registered contract for each `(endpoint, instanceId)`: two rows would be merged into a union of commands that no contract lists. */
+function checkInstances(instances: readonly AccessInstance[]): void {
+  const seen = new Set<string>();
+  for (const item of instances) {
+    const key = JSON.stringify([item.endpoint, item.instanceId]);
+    if (seen.has(key)) throw new EpEnvelopeError("failed-precondition", `unreadable-instance: the instance ${item.instanceId} of ${item.endpoint[0]} is registered twice`);
+    seen.add(key);
+  }
 }
 
 function parseEntry(raw: unknown): AccessEntry {
@@ -395,6 +406,7 @@ export function readRecords(input: InputSnapshot): Records {
   const grants = readAll("grant", input.grants, parseGrant);
   const { pluginChannelsEnabled } = input;
   const instances = readAll("instance", input.instances, parseInstance);
+  checkInstances(instances);
   const rules = readAll("rule", input.rules, parseRule);
   const assignments = readAll("assignment", input.assignments, parseAssignment);
   checkRules({ people, agents, pluginChannelsEnabled }, rules);
@@ -415,6 +427,7 @@ function readQuery(records: Records, raw: unknown): AccessQuery {
     const subject = principal(q.subject);
     mustBeRecorded(records, subject, "subject");
     const action = parseAction(q.action);
+    if (isCall(action) && action.call.length !== 1) throw new Error("a call query names one command");
     const object = parseObject(q.object);
     if (!targetFits(action, { kind: object.kind })) throw new Error(`a ${object.kind} object does not fit the ${actionName(action)} action`);
     if (isCall(action) && !(object.kind === "endpoint" && sameEndpoint(object.id, action.endpoint))) throw new Error("a call query names the endpoint it calls");

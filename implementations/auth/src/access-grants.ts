@@ -41,9 +41,21 @@ export function supplyingGrants(records: Records, holds: Holds, who: AccessPrinc
     && (grant.source === "standing" || (ownerIsMember(records, who) && spawnerHolds(records, holds, who))));
 }
 
-/** A `call` grant on the author's own service: proved ownership of the instance stands for holding the call access, and the person the subject acts for needs none (SPEC 15.3). */
-function ownsService(rule: AccessRule): boolean {
-  return isCall(rule.action) && rule.action.endpoint[1] === rule.authorOwner;
+/**
+ * Does `person` prove ownership of the service instance a `call` rule grants? SPEC 15.3: "For a `call`
+ * grant on the author's own service, proved ownership of the service instance counts as holding the
+ * concrete call access, so the author needs no separate caller grant, and the requirement on the
+ * person the subject acts for does not apply." Only the person whose key is the endpoint owner proves
+ * it, and only while that person is a live member and no forbid stops them calling this command.
+ */
+function provesOwnership(records: Records, rule: AccessRule, person: AccessPrincipal, action: AccessAction): boolean {
+  if (!isCall(rule.action) || !isCall(action) || person.kind !== "person" || person.id !== rule.action.endpoint[1]) return false;
+  return isLive(records, person) && !forbids(records, person, action, { kind: "endpoint", id: action.endpoint });
+}
+
+/** SPEC 15.2: "A `call` grant needs the writer to act as the proved owner of the targeted service instance". A writer acting for anyone else supplies none, whatever access they hold. */
+function writtenForOwner(rule: AccessRule): boolean {
+  return !isCall(rule.action) || rule.authorOwner === rule.action.endpoint[1];
 }
 
 /** The rules that give `who` the action wherever their `which` and `same` reach: the author, the owner and each tag writer must hold it, and the author must not be forbidden `access` over `who`. */
@@ -51,12 +63,11 @@ export function supplyingRules(records: Records, holds: Holds, who: AccessPrinci
   if (!isLive(records, who)) return [];
   const ownerHeld = who.kind === "person" || holds({ kind: "person", id: ownerOf(records, who) });
   return records.rules.flatMap((rule): Supplier[] => {
-    if (rule.effect !== "may" || !actionCovers(rule.action, action)) return [];
-    const own = ownsService(rule);
-    if (!own && !(ownerHeld && holds(rule.author))) return [];
+    if (rule.effect !== "may" || !actionCovers(rule.action, action) || !writtenForOwner(rule)) return [];
+    if (!provesOwnership(records, rule, rule.author, action) && !(ownerHeld && holds(rule.author))) return [];
     if (forbids(records, rule.author, "access", principalObject(who))) return [];
     const readable = readableBy(records, rule);
-    const eligible: Eligible = assignment => readable(assignment) && tagHolds(assignment.addedBy);
+    const eligible: Eligible = assignment => readable(assignment) && (provesOwnership(records, rule, assignment.addedBy, action) || tagHolds(assignment.addedBy));
     return whoMatches(records, rule, who, eligible) ? [{ rule, eligible }] : [];
   });
 }
