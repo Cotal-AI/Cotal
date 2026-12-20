@@ -10,7 +10,7 @@ import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { Confidential, McpRefused } from "@cotal-ai/connector-core";
+import { Confidential, McpRefused, NativeLane } from "@cotal-ai/connector-core";
 import { claudeMcp, claudeServerConfig, setServersVerdict, type LiveServer } from "../src/mcp-change.js";
 import { mcpInventory, structuredNative } from "../src/structured-native.js";
 import { SEAT_MCP_FILE_MAX_BYTES, SeatMcpUnsafe, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
@@ -649,37 +649,60 @@ console.log("\nclaude stored entries, scopes and views");
   const ok = fileSeat();
   writeSeatMcp(ok.path, "one", { type: "stdio", command: "c", args: [] }, hooksFor());
   writeSeatMcp(ok.path, "two", { type: "stdio", command: "c", args: [] }, hooksFor());
-  const ids = new Map<string, SavedServer>();
-  const rows = savedMcpRows({ path: ok.path }, [], Buffer.alloc(32, 5), ids);
-  const removed = await ok.d.apply(savedRemove(rows.find((r) => r.title === "one")!.id));
+  const removed = await ok.d.apply(savedRemove(ok.rowOf("one")!));
   check("a file under the cap whose compact form is over it is refused at read with no copy (control: a file under the cap in both forms passes, and removing an entry succeeds)",
     rawText.length <= SEAT_MCP_FILE_MAX_BYTES && encoded > SEAT_MCP_FILE_MAX_BYTES && swollen === "refused" && swollenLaunch.args.length === 0
     && removed.durable === "proved", { raw: rawText.length, encoded, swollen });
 }
 {
-  // P12: every successful policy read updates the catalog, not only the first probe.
+  // P16: only a probe changes the catalog, probes run one at a time, and a read never fences itself.
   const s = fileSeat();
-  const viaPage = async (through: "page" | "live") => {
+  const RT = "rt-p16";
+  const reader = { self: false, caller: "alice.web.1", envelopeId: "e1", runtimeId: RT };
+  const budget = () => ({ deadlineMs: 30_000, receivedAt: performance.now() });
+  const policyOf = (a: { id?: string }, extra: Record<string, unknown> = {}) =>
+    ({ id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s", servers: [], serversComplete: true, ...extra });
+  {
+    // The first probe fails, then an MCP page read succeeds through the real native lane.
     let fail = true;
     const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
-      request: async (a: { op: string; id?: string }) => {
-        if (fail) throw new Error("first probe failed");
-        return { id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s", servers: [], serversComplete: true };
-      } };
+      request: async (a: { op: string; id?: string }) => { if (fail) throw new Error("first probe failed"); return policyOf(a); } };
     const native = interactiveNative(() => feed as never, undefined, s.saved);
-    native.watchNative?.(() => {});
+    const lane = new NativeLane({ warn: () => {} });
+    lane.bindRuntime({ id: RT, startedAt: 1 });
+    lane.attach(native, true);
     await new Promise((r) => setTimeout(r, 20));
     const before = [...native.kinds].join();
     fail = false;
-    if (through === "page") await native.read({ kind: "mcp", limit: 5 });
-    else await native.mcpLive();
-    return { before, after: native.kinds, complete: native.mcpComplete() };
-  };
-  const page = await viaPage("page"), live = await viaPage("live");
-  const base = ["sessions", "rules", "hooks", "settings"];
-  check("after a failed first probe, a successful MCP page read, and a successful mcpLive(), offer the base kinds again with completeness from the same reply",
-    page.before === "mcp" && base.every((k) => page.after.has(k as never)) && page.complete
-    && live.before === "mcp" && base.every((k) => live.after.has(k as never)) && live.complete, { page: [...page.after], live: [...live.after] });
+    const page = await lane.read({ runtimeId: RT, kind: "mcp" } as never, budget(), reader);
+    await new Promise((r) => setTimeout(r, 20));
+    const base = ["sessions", "rules", "hooks", "settings"];
+    check("after a failed first probe, a successful MCP page read is returned, not fenced, and the probe it asks for restores the base kinds",
+      before === "mcp" && page.ok && base.every((k) => native.kinds.has(k as never)) && native.mcpComplete(), { before, page: page.ok ? "ok" : page, after: [...native.kinds] });
+    const quiet = await lane.read({ runtimeId: RT, kind: "mcp" } as never, budget(), reader);
+    check("(control) a read whose capabilities match the catalog asks for no probe and fences nothing", quiet.ok, quiet);
+  }
+  {
+    // A probe asked for while one runs: the replies differ, and the catalog ends at the later probe's.
+    const replies: { resolve: (v: unknown) => void; extra: Record<string, unknown>; id?: string }[] = [];
+    let n = 0;
+    let watcher: (() => void) | undefined;
+    const feed = { unsupported: () => undefined, awaiting: () => false, watch: (l: () => void) => { watcher = l; return () => {}; }, stream: () => {},
+      request: (a: { op: string; id?: string }) => new Promise((resolve) => {
+        replies.push({ resolve, extra: n++ === 0 ? { rewind: true } : {}, id: a.id });
+      }) };
+    const native = interactiveNative(() => feed as never, undefined, s.saved);
+    native.watchNative?.(() => {});
+    watcher?.();
+    await new Promise((r) => setTimeout(r, 10));
+    const inFlight = replies.length;
+    replies[0]!.resolve(policyOf(replies[0]!, replies[0]!.extra));
+    await new Promise((r) => setTimeout(r, 10));
+    replies[1]?.resolve(policyOf(replies[1]!, replies[1]!.extra));
+    await new Promise((r) => setTimeout(r, 10));
+    check("a probe asked for while another runs waits for it, and the catalog ends at the later probe's reply",
+      inFlight === 1 && replies.length === 2 && !native.kinds.has("checkpoints") && native.kinds.has("sessions"), { inFlight, probes: replies.length, kinds: [...native.kinds] });
+  }
 }
 {
   // P13: a file whose compact form Cotal cannot produce is refused whole.
