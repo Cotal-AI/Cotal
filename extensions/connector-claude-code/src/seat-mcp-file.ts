@@ -196,7 +196,7 @@ export interface SeatMcpWriteHooks {
 /**
  * Change one entry of the seat file: set `name` to `entry`, or remove it when `entry` is undefined.
  * The new file is measured against the cap before anything is written, then written to an exclusive
- * temporary file and flushed. The write is refused `busy` when the file is no longer the one read
+ * temporary file and flushed. The write is refused `busy` once the file is not the one read
  * (device, inode, size and digest). Once the rename is done the new bytes are published, so nothing
  * after it throws: a failed read back answers no snapshot, and a failed cleanup is ignored.
  */

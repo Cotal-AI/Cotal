@@ -2,7 +2,7 @@
  * The saved rows of a Claude Code seat's MCP view (SPEC 13.22): one row per entry of the seat MCP
  * file, loaded or not, with a fixed status. A saved replace or remove targets these rows only; a live
  * row is never a saved target. Each row id binds the file's digest, so a row read before the file
- * changed no longer names an entry.
+ * changed does not name an entry.
  */
 import { AGENT_MCP_NAME_PATTERN, type NativeMcpConnection, type NativeMcpTransport, type NativeRow } from "@cotal-ai/core";
 import { createHmac } from "node:crypto";
