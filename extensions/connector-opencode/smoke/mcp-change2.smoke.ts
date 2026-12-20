@@ -40,9 +40,9 @@ function fakeOpenCode() {
   };
   return f;
 }
-function seat(mutex = writeMutex()) {
+function seat(mutex = writeMutex(), sharedHost = false) {
   const f = fakeOpenCode();
-  const d = openCodeMcp({ call: (p, i) => f.call(p, i), directory: () => DIR, rowId: (k) => rowOf(k), changed: () => {}, mutex });
+  const d = openCodeMcp({ call: (p, i) => f.call(p, i), directory: () => DIR, rowId: (k) => rowOf(k), changed: () => {}, mutex, sharedHost });
   return { f, d, mutex };
 }
 
@@ -124,5 +124,15 @@ console.log("\nopencode");
   const { d } = seat();
   check("the SSE cell is locked and saved is not offered",
     d.cells().templates.every((x) => (x.transport === "sse") === (typeof x.availability === "object") && x.persistence.every((p) => p.value === "session")));
+}
+{
+  const shared = seat(writeMutex(), true);
+  const r = await refusal(shared.d.apply(create("docs")));
+  const own = seat();
+  const ok = await own.d.apply(create("docs"));
+  check("a root of a shared OpenCode host refuses mcp-change before any call, and every cell is locked with the shared-host reason; control: a private seat creates",
+    r === "locked" && shared.f.calls.length === 0
+    && [...shared.d.cells().templates, ...shared.d.cells().changes].every((c) => typeof c.availability === "object" && /shares its OpenCode server/.test(c.availability.locked))
+    && ok.live === "proved", { r, calls: shared.f.calls.length });
 }
 finish();

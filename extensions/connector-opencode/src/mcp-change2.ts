@@ -29,6 +29,7 @@ import { mcpRecords, openCodeLocation } from "./native-writes2.js";
 const SESSION = { value: "session", effect: "now" } as const;
 const NO_SSE = "OpenCode connects remote servers over streamable HTTP only";
 const RESERVED = /^cotal(?:-|$)/;
+const SHARED_HOST = "This agent shares its OpenCode server with other agents, so a server added here would reach them too";
 
 /** One write at a time per seat, across `mcp-change` and the legacy native MCP actions. */
 export interface WriteMutex { run<T>(write: () => Promise<T>): Promise<T> }
@@ -54,6 +55,8 @@ export interface OpenCodeMcpDeps {
   changed(): void;
   /** The seat's MCP write mutex. */
   mutex: WriteMutex;
+  /** The seat is one root of a shared OpenCode host. */
+  sharedHost?: boolean;
 }
 
 /** OpenCode's runtime config for one definition. */
@@ -101,10 +104,13 @@ export function openCodeProof(after: readonly Row[], name: string, want: "presen
 }
 
 export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
-  const cell = (transport: McpTemplate["transport"]): McpTemplate => transport === "sse"
+  const shared = (op: McpChangeCell["op"]): McpChangeCell => ({ op, persistence: [], availability: { locked: SHARED_HOST } });
+  const cell = (transport: McpTemplate["transport"]): McpTemplate => deps.sharedHost
+    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: SHARED_HOST } }
+    : transport === "sse"
     ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: NO_SSE } }
     : { transport, persistence: [SESSION], fields: { cwd: transport === "stdio", env: transport === "stdio", headers: transport === "http", ref: false }, availability: "enabled" };
-  const change = (op: McpChangeCell["op"]): McpChangeCell => ({ op, persistence: [SESSION], availability: "enabled" });
+  const change = (op: McpChangeCell["op"]): McpChangeCell => deps.sharedHost ? shared(op) : ({ op, persistence: [SESSION], availability: "enabled" });
   const route = (directory: string, name: string, suffix = "") =>
     openCodeLocation(`/api/experimental/mcp/${encodeURIComponent(name)}${suffix}`, directory);
   const snapshot = async (directory: string) => located(await deps.call(openCodeLocation("/api/mcp", directory)), directory, deps.rowId);
@@ -131,6 +137,7 @@ export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
   return {
     cells: () => ({ templates: [cell("stdio"), cell("http"), cell("sse")], changes: [change("enable"), change("disable"), change("remove")] }),
     apply: (r: McpApplyRequest): Promise<McpEvidence> => deps.mutex.run(async () => {
+      if (deps.sharedHost) throw new McpRefused("locked");
       const directory = deps.directory();
       if (!directory) throw new McpRefused("locked");
       const step = plan(r, await snapshot(directory), directory);

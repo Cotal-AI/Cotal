@@ -26,6 +26,8 @@ interface Deps {
   session(): string | undefined;
   sessionReady(): Promise<string | undefined>;
   running(): boolean;
+  /** The seat is one root of a shared OpenCode host: MCP changes are refused there. */
+  sharedHost?: boolean;
 }
 
 /** Read routes for qualified managed seats. */
@@ -98,6 +100,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; mcp
     rowId: (key) => header("mcp", key, "MCP server", "profile").id,
     changed: invalidate,
     mutex,
+    ...(deps.sharedHost ? { sharedHost: true } : {}),
   }) : undefined;
   return {
     ...(mcp && { mcp }),
