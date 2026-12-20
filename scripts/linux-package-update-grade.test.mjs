@@ -143,6 +143,27 @@ test('a job that did not change, a trigger that went back or stayed, or a unit s
   ]) assert.equal(timerFired(before, after), false, label);
 });
 
+// `systemctl show --property=LastTriggerUSecMonotonic` prints the trigger as a timespan, not as microseconds: the name holds
+// "USec" and is not a timestamp, so it goes through FORMAT_TIMESPAN(u, 0) (bus-print-properties.c v255 :107-113). Zero prints
+// "0" (time-util.c v255 :554-557). The values below are what that prints; the first pair is this host's apt-daily.timer,
+// whose D-Bus value was t 2669298541361.
+test('the timer fired as systemctl prints a finished run: the trigger as a timespan', async () => {
+  const { timerFired } = await grade();
+  assert.equal(timerFired(unitRead('', '0'), unitRead(idB, '6min 3.123456s')), true, 'a first run on a runner up for minutes');
+  assert.equal(timerFired(unitRead(idA, '1month 10h 58min 18.541361s'), unitRead(idB, '1month 10h 58min 20s')), true, 'a later run');
+  assert.equal(timerFired(unitRead(idA, '1month 10h 58min 20s'), unitRead(idB, '1month 10h 58min 18.541361s')), false, 'a trigger that went back');
+  assert.equal(timerFired(unitRead(idA, '0'), unitRead(idB, 'infinity')), false, 'no finite trigger');
+});
+
+test('a systemd timespan reads back to the exact microseconds', async () => {
+  const { systemdMicroseconds } = await grade();
+  for (const [text, usec] of [
+    ['0', 0n], ['1month 10h 58min 18.541361s', 2669298541361n], ['6min 3.123456s', 363123456n], ['3s', 3000000n],
+    ['123.456ms', 123456n], ['7us', 7n], ['1y 2w 3d', 31557600000000n + 14n * 86400000000n + 3n * 86400000000n], ['2669298541361', 2669298541361n],
+  ]) assert.equal(systemdMicroseconds(text), usec, text);
+  for (const text of [undefined, '', 'infinity', 'n/a', '1.5min', '3 s', '-3s', '1.1234567s']) assert.equal(systemdMicroseconds(text), undefined, String(text));
+});
+
 test('the first hop line names its scope: the proof package, not the released bootstrap', () => {
   assert.ok(gradeReceipt(timer()).includes('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised'));
 });
