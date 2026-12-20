@@ -483,7 +483,7 @@ async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): P
   // copy another holder still holds, which a claim finds out at once and a wake would not.
   if (onDemand && await claimForWake(agent, { wanted: () => !signal.aborted })) return true;
   return new Promise((resolve) => {
-    let over = false;
+    let ended: boolean | undefined;
     let claiming: Promise<void> | undefined;
     const check = () => {
       if (localWake(agent) > 0) finish(true);
@@ -493,17 +493,18 @@ async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): P
     const abort = () => finish(false);
     const timer = setTimeout(() => finish(false), ms);
     const claim = (waiting: number): void => {
-      if (claiming || over || waiting === 0) return;
-      claiming = claimForWake(agent, { wanted: () => !over }, waiting)
+      if (claiming || ended !== undefined || waiting === 0) return;
+      claiming = claimForWake(agent, { wanted: () => ended !== false }, waiting)
         .then((claimed) => { if (claimed) finish(true); })
         .finally(() => { claiming = undefined; });
     };
     const looking = onDemand ? watchQueue(agent, () => agent.mayAskTakes(), claim) : undefined;
-    // The wait ends only once a claim it started has ended, and that claim returns what it got when the wait
-    // is not ending with it, so no copy outlives the wait that was its only reader.
+    // The wait ends only once a claim it started has ended. A wait that ran out of time, was aborted or
+    // stopped returns what the claim got, so no copy outlives the wait that was its only reader. A wait that
+    // something woke keeps it for the read that follows.
     function finish(woke: boolean) {
-      if (over) return;
-      over = true;
+      if (ended !== undefined) return;
+      ended = woke;
       clearTimeout(timer);
       looking?.();
       agent.off("incoming", check);
@@ -684,7 +685,7 @@ export function registerCotalGatewayTools(
     // Counted before `fire` runs, so a focus @mention is in the count `fire` reads.
     mentionsOf(c.agent);
     const fire = () => {
-      if (c.agent.stopping || signalled.has(c.agent) || localWake(c.agent) === 0) return;
+      if (c.agent.stopping || signalled.has(c.agent) || wakeCount(c.agent) === 0) return;
       // A held connection is checked again when the last hold ends (see holdFor).
       if ((holding.get(c.agent) ?? 0) > 0) {
         missed.add(c.agent);
@@ -693,12 +694,10 @@ export function registerCotalGatewayTools(
       const snapshot = c.agent.inboxSnapshot();
       if (wake.signal(c, renderInboxPreview({ ...snapshot, unread: snapshot.unread + queuedRole(c.agent) }))) signalled.add(c.agent);
     };
-    // A role holder claims nothing until its reader can read, so the queue itself is what wakes it: looked
-    // at while a reader is attached and no read or wait holds the connection, and a request the look finds
-    // is claimed before the reader is woken, as a wait does. A claim that finds nothing wakes nobody.
+    // A role holder claims nothing until its reader reads, so the queue itself is what wakes it: looked
+    // at while a reader is attached and no read or wait holds the connection, and never claimed here.
     const looking = c.config.role === undefined ? undefined : watchQueue(c.agent,
-      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false && c.agent.mayAskTakes(),
-      (waiting) => claimForWake(c.agent, undefined, waiting));
+      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false && c.agent.mayAskTakes(), fire);
     const replay = (fireNow = true) => {
       // A previous reader may have exited, or an inline handoff has settled.
       signalled.delete(c.agent);

@@ -79,7 +79,7 @@ export function refreshQueued(agent: MeshAgent, poll = false): Promise<number> {
 /** Look at the role queue again and again until the returned function is called: `enabled` says whether
  *  this look is wanted now (no look is made when it is not), and `then` gets what each look found. The
  *  wait between looks backs off while nothing waits ({@link refreshQueued}). */
-export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (waiting: number) => unknown): () => void {
+export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (waiting: number) => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let done = false;
   const next = (): void => {
@@ -93,12 +93,10 @@ export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (wait
   return () => { done = true; clearTimeout(timer); };
 }
 
-/** Claim one waiting request. The request stops counting as waiting before its copy can arrive, so a wake the
- *  arrival causes counts it once. An empty answer means the queue's count belonged to another holder, so the
+/** Claim one waiting request. An empty answer means the queue's count belonged to another holder, so the
  *  count is forgotten until the next look. Returns how many copies arrived. */
 async function claimOne(agent: MeshAgent): Promise<number> {
   resetDelay(agent);
-  queued.set(agent, Math.max(0, queuedRole(agent) - 1));
   const pulled = await logicPortOf(agent).call.pullRole(1);
   if (pulled === 0) queued.set(agent, 0);
   return pulled;
@@ -144,12 +142,12 @@ export async function abandonRoleRead(agent: MeshAgent): Promise<void> {
   await refreshQueued(agent);
 }
 
-/** For a wait or a background wake: claim one waiting request so what follows has a request to show, not a
- *  count that another holder's copy may still be behind. Claims nothing while a take may not be asked, or when
- *  `waiting`, the count a look just found, is none. A copy that arrives after `caller` no longer wants it is
- *  returned. Resolves true when a request is held for the caller. */
-export async function claimForWake(agent: MeshAgent, caller?: { wanted(): boolean }, waiting?: number): Promise<boolean> {
-  const wanted = (): boolean => !agent.stopping && (caller?.wanted() ?? true);
+/** For a wait: claim one waiting request so the wait ends with a request to show, not with a count that
+ *  another holder's copy may still be behind. Claims nothing while a take may not be asked, or when
+ *  `waiting`, the count a look just found, is none. A copy that arrives once the wait has ended without it
+ *  goes back to the queue. Resolves true when a request is held for the wait. */
+export async function claimForWake(agent: MeshAgent, caller: { wanted(): boolean }, waiting?: number): Promise<boolean> {
+  const wanted = (): boolean => !agent.stopping && caller.wanted();
   if (!wanted() || !agent.mayAskTakes()) return false;
   if ((waiting ?? await refreshQueued(agent)) === 0) return false;
   if (await claimOne(agent).catch(() => 0) === 0) return false;

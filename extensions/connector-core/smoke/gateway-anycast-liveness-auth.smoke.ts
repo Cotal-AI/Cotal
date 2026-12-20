@@ -9,7 +9,7 @@
  * GAL3  a conversation that disconnects holding a copy returns it at once, not after the ack wait.
  * GAL4  a role request in a conversation is an anycast with its sender, unverified like a peer DM, and
  *       its sender gets the delivery daemon's take notice.
- * GAL5  a conversation that is woken by the queue claims one request first, as a wait does, and holds no more.
+ * GAL5  a conversation that is woken by the queue is woken from the queue itself, holding nothing.
  * GAL6  fifty claim and release cycles by an idle conversation leave the request deliverable to a worker.
  * GAL7  a copy that was taken is never returned: not when a clearing read exits, not when the conversation stops.
  * GAL8  stopping returns copies only for an on-demand conversation: a continuous worker keeps them unless
@@ -41,10 +41,15 @@
  * GAL23 a claim refused as a mismatch leaves nothing counted as held, and a reconnect keeps what is still held.
  * GAL24 a wake behind a cancelled head keeps waiting for the rest of its seconds.
  * GAL25 a peek looks at the queue once.
- * GAL26 the background wake claims before it wakes, and a copy its holder renews is not read as waiting work.
+ * GAL26 an idle reader claims nothing for another holder's copy, and a copy its holder renews is not read as
+ *       waiting work.
  * GAL27 a handoff stop of an on-demand conversation returns its untaken role copy, a direct message and a
  *       channel post, and keeps the role copy it took.
  * GAL28 a read that throws after claiming returns the copy it claimed and keeps the copy an earlier read took.
+ * GAL29 a wake signal that fails, by returning false or by failing later and rearming, claims and holds no copy.
+ * GAL30 repeated takes of one delivery, the first ambiguous and the next provably not executed, keep the copy.
+ * GAL31 a request that arrives during cotal_wait is read in that wait, as its first delivery, with no -NAK.
+ * GAL32 a release whose -NAK cannot be sent while the connection is down keeps the copy, and a later release returns it.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -261,12 +266,12 @@ try {
   await worker.agent.stop();
 
   // ── GAL5: woken from the queue itself, holding nothing ──────────────────────────────────────
-  console.log("[GAL5] with no worker, the conversation's reader is woken from the queue, after one request is claimed for it");
+  console.log("[GAL5] with no worker, the queue wakes the conversation's reader and still nothing is held");
   const sent5 = await send("nobody else is here");
   await until(() => idleSignals.length > 0, 6_000);
   const q5 = await queue();
   check("GAL5a the reader is woken once, from the queue", idleSignals.length === 1, idleSignals);
-  check("GAL5b the wake claimed the request first: one copy is held for the reader, unacked at the broker", q5.pending === 0 && q5.ackPending === 1 && idle.agent.overviewInbox().heldRoles === 1, { q5, held: idle.agent.overviewInbox().heldRoles });
+  check("GAL5b the request is still waiting on the queue and no copy is held", q5.pending === 1 && q5.ackPending === 0 && idle.agent.overviewInbox().heldRoles === 0, { q5, held: idle.agent.overviewInbox().heldRoles });
   const read5 = await idle.call("cotal_inbox");
   check("GAL5c the woken read claims and shows it", read5.includes("nobody else is here"), read5);
   const st5 = await sender.tool("cotal_anycast").run(sender.agent, sender.config, { seq: sent5.ack.seq });
@@ -923,6 +928,108 @@ try {
   await worker28.agent.stop();
   await thrower.agent.stop();
 
+  // ── GAL29: a wake signal that fails claims and holds nothing ─────────────────────────────────
+  console.log("[GAL29] a wake signal that returns false, and one that fails later and rearms, leave every request on the queue");
+  const R29a = "gal_signal_false";
+  const falseSignals: number[] = [];
+  const falser = await mkConversation("gal_falser", { signals: falseSignals, ready: () => true, signal: (_c, preview) => { falseSignals.push(preview.unread); return false; } }, R29a);
+  const falseWire = wire(falser.agent);
+  for (let n = 0; n < 3; n++) await send(`unsignalled ${n}`, R29a);
+  await until(async () => (await queue(R29a)).pending === 3 || undefined);
+  await sleep(4_500);
+  const q29a = await queue(R29a);
+  check("GAL29a a wake signal that returns false was tried again and again, and no copy was claimed: no pull was sent, the three requests still wait, nothing is unacked or held",
+    falseSignals.length >= 2 && falseWire.nexts === 0 && falseWire.naks === 0 && q29a.pending === 3 && q29a.ackPending === 0 && falser.agent.overviewInbox().heldRoles === 0 && falser.agent.inboxCount() === 0,
+    { signals: falseSignals.length, nexts: falseWire.nexts, naks: falseWire.naks, q29a, held: falser.agent.overviewInbox().heldRoles });
+  const R29b = "gal_signal_rearmed";
+  let rearm29: ((c?: GatewayConnection, fireNow?: boolean) => void) | undefined;
+  const rearmSignals: number[] = [];
+  const rearmer = await mkConversation("gal_rearmer", { signals: rearmSignals, ready: () => true, attach: (r) => { rearm29 = r; }, signal: (c, preview) => { rearmSignals.push(preview.unread); setTimeout(() => rearm29?.(c, false), 100); return true; } }, R29b);
+  const rearmWire = wire(rearmer.agent);
+  for (let n = 0; n < 3; n++) await send(`rearmed ${n}`, R29b);
+  await until(async () => (await queue(R29b)).pending === 3 || undefined);
+  await sleep(4_500);
+  const q29b = await queue(R29b);
+  check("GAL29b a wake signal that failed later and rearmed the connection was tried again and again, and no copy was claimed: no pull was sent, the three requests still wait, nothing is unacked or held",
+    rearmSignals.length >= 2 && rearmWire.nexts === 0 && rearmWire.naks === 0 && q29b.pending === 3 && q29b.ackPending === 0 && rearmer.agent.overviewInbox().heldRoles === 0 && rearmer.agent.inboxCount() === 0,
+    { signals: rearmSignals.length, nexts: rearmWire.nexts, naks: rearmWire.naks, q29b, held: rearmer.agent.overviewInbox().heldRoles });
+  await falser.agent.stop();
+  await rearmer.agent.stop();
+
+  // ── GAL30: repeated takes of one delivery ────────────────────────────────────────────────────
+  console.log("[GAL30] a take that may have run, then a take that did not, then a release: the copy is kept");
+  const R30 = "gal_repeated_takes";
+  const repeater = await mkConversation("gal_repeater", undefined, R30);
+  const repeatWire = wire(repeater.agent);
+  const repeatRail = railOf(repeater.agent);
+  const repeatTake = repeatRail.takeAnycast.bind(repeatRail);
+  let repeatAnswers = 0;
+  repeatRail.takeAnycast = async (...a: unknown[]) => {
+    const n = repeatAnswers++;
+    if (n === 0) return { taken: false, drop: false, reason: "daemon-down", detail: "the answer was lost" };
+    if (n === 1) return { taken: false, drop: false, reason: "daemon-down", detail: "no daemon answered", notExecuted: true };
+    return repeatTake(...a);
+  };
+  await send("asked twice, then released", R30);
+  await until(async () => (await queue(R30)).pending === 1 || undefined);
+  const first30 = await repeater.call("cotal_inbox");
+  await sleep(10_500);
+  const second30 = await repeater.call("cotal_inbox");
+  const q30 = await queue(R30);
+  check("GAL30a the first take was ambiguous and the second provably did not run, and the release that ended the second read sent no -NAK: the copy is still held, counted and unacked",
+    first30.includes("held and not shown") && second30.includes("held and not shown") && repeatAnswers === 2 && repeatWire.naks === 0 && repeater.agent.heldTakes().count === 1 && ownUnacked(repeater.agent) === 1 && q30.ackPending === 1 && q30.pending === 0 && q30.redelivered === 0,
+    { first30: first30.slice(0, 100), second30: second30.slice(0, 100), answers: repeatAnswers, naks: repeatWire.naks, held: repeater.agent.heldTakes().count, own: ownUnacked(repeater.agent), q30 });
+  await sleep(10_500);
+  const third30 = await repeater.call("cotal_inbox");
+  check("GAL30b a third read asks again and shows it as the same delivery", third30.includes("asked twice, then released") && repeatAnswers === 3 && repeatWire.naks === 0, { third30: third30.slice(0, 120), answers: repeatAnswers, naks: repeatWire.naks });
+  await repeater.agent.stop();
+
+  // ── GAL31: a request that arrives during cotal_wait is read in that wait ─────────────────────
+  console.log("[GAL31] a request that arrives during cotal_wait is claimed, read in the same wait, and never returned");
+  const R31 = "gal_wait_claim";
+  const arriver = await mkConversation("gal_arriver", undefined, R31);
+  const arriveWire = wire(arriver.agent);
+  await sleep(200);
+  const begun31 = Date.now();
+  const waiting31 = arriver.call("cotal_wait", { seconds: 8 });
+  await sleep(300);
+  await send("arrives while waiting", R31);
+  const read31 = await waiting31;
+  const ms31 = Date.now() - begun31;
+  const counts31 = arriver.incoming.filter((i) => i.text === "arrives while waiting").map((i) => i.deliveryCount);
+  check("GAL31a the wait that the arrival woke read it in that same wait: the request came as a first delivery, once, and no -NAK was sent",
+    read31.includes("arrives while waiting") && counts31.length === 1 && counts31[0] === 1 && arriveWire.naks === 0 && ms31 < 4_000, { read31: read31.slice(0, 120), counts31, naks: arriveWire.naks, ms31 });
+  await arriver.agent.stop();
+
+  // ── GAL32: a release that cannot be sent keeps the copy ──────────────────────────────────────
+  console.log("[GAL32] a release that meets a reconnect keeps the copy it could not return, and the next release returns it");
+  const R32 = "gal_blip";
+  const blipper = await mkConversation("gal_blipper", undefined, R32);
+  await send("claimed across a blip", R32);
+  await until(async () => (await queue(R32)).pending === 1 || undefined);
+  await blipper.agent.ep.roleQueue.pullRole(1);
+  const before32 = { held: blipper.agent.heldTakes().count, own: ownUnacked(blipper.agent), q: await queue(R32) };
+  const wire32 = wire(blipper.agent);
+  const conn32 = (blipper.agent.ep as unknown as { conn: { nc?: unknown } }).conn;
+  const reconnecting32 = blipper.agent.reconnect();
+  const unbound32 = await until(() => conn32.nc === undefined || undefined, 5_000);
+  if (unbound32) blipper.agent.releaseHeldRoles();
+  const during32 = { held: blipper.agent.heldTakes().count, naks: wire32.naks };
+  await reconnecting32;
+  await until(() => blipper.agent.connected || undefined, 10_000);
+  const after32 = { held: blipper.agent.heldTakes().count, own: ownUnacked(blipper.agent), q: await queue(R32) };
+  check("GAL32a the release met the reconnect with the connection down: nothing was sent, the copy is still held and counted, and still unacked at the broker",
+    before32.held === 1 && before32.own === 1 && before32.q.ackPending === 1 && unbound32 === true && during32.held === 1 && during32.naks === 0 && after32.held === 1 && after32.own === 1 && after32.q.ackPending === 1 && after32.q.pending === 0,
+    { before32, unbound32, during32, after32 });
+  const wire32b = wire(blipper.agent);
+  blipper.agent.releaseHeldRoles();
+  taken.length = 0;
+  const worker32 = await mkWorker("gal_worker32", R32);
+  const got32 = await until(() => taken.find((t) => t.text === "claimed across a blip"), 8_000);
+  check("GAL32b the next release, with the connection up, sent one -NAK and a worker took the request within the bound", wire32b.naks === 1 && got32 !== undefined && blipper.agent.heldTakes().count === 0, { naks: wire32b.naks, got: got32 !== undefined, held: blipper.agent.heldTakes().count });
+  await worker32.agent.stop();
+  await blipper.agent.stop();
+
   // ── GAL22: a request taken before the queue was recreated does not pin another at the same sequence ─
   console.log("[GAL22] the queue is recreated: a request at a sequence an earlier one was taken at is still returned when unseen");
   const R22 = "gal_recreated";
@@ -1007,8 +1114,8 @@ try {
   check("GAL25a a peek of an empty queue and a peek of a waiting request each make one INFO call, and the second says one waits", empty25 === 1 && infoCalls.length === 1 && peeked25.includes("1 request for @gal_peek_looks wait"), { empty25, calls: infoCalls.length, peeked25: peeked25.slice(0, 120) });
   await peeker.agent.stop();
 
-  // ── GAL26: the background wake claims first, and a copy its holder renews stays its own ──────
-  console.log("[GAL26] an idle reader is not woken for another holder's copy, whether it is unacked or renewed by its holder");
+  // ── GAL26: the background wake claims nothing, and a copy its holder renews stays its own ────────
+  console.log("[GAL26] an idle reader claims nothing for another holder's copy, whether the copy is unacked or renewed by its holder");
   const R26 = "gal_background";
   const holder26 = await mkConversation("gal_holder26", undefined, R26);
   const signals26: number[] = [];
@@ -1027,9 +1134,9 @@ try {
   const q26 = await queue(R26);
   const ownPending26 = await holder26.agent.ep.roleQueue.taskPending();
   check("GAL26b the holder's own copy, renewed for three ack waits, is still not counted as waiting work by the holder", ownPending26 === 0, { ownPending26, own: ownUnacked(holder26.agent) });
-  check("GAL26a another holder keeps a part-read copy and renews it for six seconds, three of its ack waits: the idle reader is never woken, its claims found nothing and returned nothing, and the queue holds it unacked once",
-    part26.includes("held in parts") && ownUnacked(holder26.agent) === 1 && signals26.length === 0 && watchWire.naks === 0 && watchWire.nexts <= 2 && q26.ackPending === 1 && q26.redelivered === 0,
-    { signals: signals26, nexts: watchWire.nexts, naks: watchWire.naks, own: ownUnacked(holder26.agent), q26 });
+  check("GAL26a another holder keeps a part-read copy and renews it for six seconds, three of its ack waits: the idle reader is woken at most once, as a request returned to the queue would wake it, and pulls nothing, returns nothing and holds nothing, and the queue holds the copy unacked once",
+    part26.includes("held in parts") && ownUnacked(holder26.agent) === 1 && signals26.length <= 1 && watchWire.naks === 0 && watchWire.nexts === 0 && ownUnacked(watcher.agent) === 0 && watcher.agent.overviewInbox().heldRoles === 0 && q26.ackPending === 1 && q26.redelivered === 0,
+    { signals: signals26, nexts: watchWire.nexts, naks: watchWire.naks, own: ownUnacked(holder26.agent), watcherOwn: ownUnacked(watcher.agent), q26 });
   await watcher.agent.stop();
   await holder26.agent.stop();
 

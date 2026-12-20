@@ -204,22 +204,26 @@ Append your own delivery instructions for a client with automatic delivery, or u
 ### Holding a role [#holding-a-role]
 
 A conversation that holds a role claims a request from the role's queue only when it reads, or when
-`cotal_wait` or the reader's wake is about to return it, so an idle conversation, or one with no reader,
-holds no copy that a worker of the same role could take. A read claims one request at a time and only while the reply has room
+`cotal_wait` is about to return it, so an idle conversation, or one with no reader, holds no copy that a
+worker of the same role could take. A read claims one request at a time and only while the reply has room
 to show it, and a claimed request the reply did not show goes back to the queue. Set
 `taskConsume: "on-demand"` in the `AgentConfig` of every connection your `GatewayHost` opens with a
 role. The gateway also sets it on a connection it finds through `find`, so a replica that rebuilds a
 connection from storage keeps the mode, but a connection built without it holds a standing pull until
 its first tool call. A conversation that disconnects returns the requests it claimed and did not ask to
 take. A request it asked to take stays with it, whether the delivery daemon answered busy or its answer was
-lost, because the daemon may have recorded the take. A later read asks again, until the copy's ack wait runs
-out. A `cotal_wait` that ends while its claim is still running waits for the claim and returns what it got.
-A wake that finds its request cancelled keeps waiting for the rest of the time.
+lost, because the daemon may have recorded the take, and however its later asks ended. A later read asks
+again, until the copy's ack wait runs out. A request whose return could not be sent, as while the
+connection is down, stays with it too. A `cotal_wait` that ends while its claim is still running waits for
+the claim: a request that woke the wait is read by it, and a copy that arrives after the wait ran out of
+time or was aborted goes back to the queue. A wake that finds its request cancelled keeps waiting for the
+rest of the time.
 
 While the conversation is not reading, the gateway looks at the role queue to wake the reader. The look
-runs once a second after a read, a wait or a request, and backs off while nothing waits, doubling each
-time up to 10 seconds, and never overlaps itself. A request that arrives while the look is backed off is
-seen within 10 seconds, or at once by the next `cotal_wait` or `cotal_inbox`.
+claims nothing, so a reader that cannot be woken holds no copy. It runs once a second after a read, a
+wait or a request, and backs off while nothing waits, doubling each time up to 10 seconds, and never
+overlaps itself. A request that arrives while the look is backed off is seen within 10 seconds, or at once
+by the next `cotal_wait` or `cotal_inbox`.
 
 ## Private tool results [#private-tool-results]
 

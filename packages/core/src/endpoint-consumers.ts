@@ -334,13 +334,13 @@ export class EndpointConsumers {
 
   /** Track one role copy of an on-demand holder. Until its take is asked for, the copy can be returned to the
    *  queue by the host or by a stop. From the moment the take is asked for it never is, here or on any later
-   *  delivery of the request, because the daemon may have recorded the take and the request shown. A take that
-   *  provably never ran, or that the daemon refused, makes the copy returnable again, unless an earlier
-   *  delivery of it was already taken. A copy this holder keeps is answered `kept` to a return. Returns the
-   *  take to hand the host. */
+   *  delivery of the request, because the daemon may have recorded the take and the request shown. Only the
+   *  first take ever asked for the request, when it provably never ran or the daemon refused it, makes the
+   *  copy returnable again: a later take of a request whose earlier take was asked for leaves it kept
+   *  whatever it answers. A copy this holder keeps is answered `kept` to a return. Returns the take to hand
+   *  the host. */
   private guardRoleCopy(m: JsMsg, ackWaitMs: number, delivery: Delivery, ask: (nak: () => void) => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
     const key = roleCopyKey(m);
-    const prior = this.unreleasable.has(key);
     const nak = delivery.nak;
     const ack = delivery.ack;
     const working = delivery.redelivery?.working;
@@ -361,35 +361,38 @@ export class EndpointConsumers {
     delivery.nak = () => this.returnRoleCopy(copy) ? undefined : "kept";
     delivery.ack = () => { settle(); ack(); };
     if (delivery.redelivery && working) delivery.redelivery = { ...delivery.redelivery, working: () => { working(); hold(); } };
-    const refused = (): void => {
-      if (!prior) this.unreleasable.delete(key);
-      this.returnRoleCopy(copy);
-    };
     return async () => {
+      const first = !this.unreleasable.has(key);
       this.unreleasable.add(key);
       if (this.unreleasable.size > UNRELEASABLE_MAX) this.unreleasable.delete(this.unreleasable.values().next().value!);
-      const outcome = await ask(refused);
+      const outcome = await ask(() => {
+        if (first) this.unreleasable.delete(key);
+        this.returnRoleCopy(copy);
+      });
       if (outcome.taken) return outcome;
       if (outcome.drop) copy.dropped = true;
-      if (!prior && (outcome.drop || outcome.notExecuted)) this.unreleasable.delete(key);
+      if (first && (outcome.drop || outcome.notExecuted)) this.unreleasable.delete(key);
       return outcome;
     };
   }
 
   /** The one way a role copy of an on-demand holder goes back to the queue: a stop, a host's release, the
    *  take's own refusal and a claim that arrives after a stop all come here. A copy whose take was asked for,
-   *  and one whose take was refused, stays where it is. Returns whether the copy was returned. */
+   *  one whose take was refused, and one whose return could not be sent, as while the link is down, stays
+   *  where it is. Returns whether the copy was returned. */
   private returnRoleCopy(copy: RoleCopy): boolean {
     if (copy.dropped || this.unreleasable.has(copy.key)) return false;
-    copy.release();
+    try {
+      copy.release();
+    } catch {
+      return false;
+    }
     return true;
   }
 
   /** Return every role copy this holder claimed and did not ask to take. */
   releaseUntakenRoles(): void {
-    for (const copy of [...this.ownUnacked.values()]) {
-      try { this.returnRoleCopy(copy); } catch { /* closing */ }
-    }
+    for (const copy of [...this.ownUnacked.values()]) this.returnRoleCopy(copy);
   }
 
   /** Bind the role consumer and open no pull: {@link pullRole} claims a request when the reader is ready. */
@@ -466,7 +469,7 @@ export class EndpointConsumers {
         if (raw.headers?.hasError) break;
         const m = pulledMsg(raw);
         if (this.lifecycle.stopped || this.conn.nc !== t.nc) {
-          try { this.returnRoleCopy({ key: roleCopyKey(m), release: () => m.nak() }); } catch { /* closing */ }
+          this.returnRoleCopy({ key: roleCopyKey(m), release: () => m.nak() });
         } else {
           arrived++;
           this.deliverCopy(m, t.ackWaitMs, t.bound, t.nc, this.authed ? t.role : undefined, true);
