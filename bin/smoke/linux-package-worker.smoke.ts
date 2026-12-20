@@ -133,7 +133,7 @@
  *      nothing: each waits for the lock or refuses, and ends `refused unresolved` at check, with no pointer naming it;
  *  W85-W88 RED: W77 for each state other than inactive and failed that systemd can report for U's unit: active, activating,
  *      deactivating and reloading. The administrator unit refuses `refused unresolved` in each and changes no record;
- *  W89 RED: a local non-root user (a real account made in the container, the worker's files left as the worker made them) can
+ *  W89 control: a local non-root user (a real account made in the container, the worker's files left as the worker made them) can
  *      write, create or replace none of last-install.json, last-installed.json and the run files: each attempt is refused by the
  *      kernel, the bytes are unchanged afterwards, and the state folder and runs folder are root-owned with no group or other
  *      write bit, read from stat.
@@ -1151,11 +1151,15 @@ try {
     const s = runId();
     const stopped = `{"kind":"cotal-linux-package-update-run","schema":1,"run":"${s}","mode":"scheduled","started":${pStarted + 1},"state":"running","stage":"download","outcome":null,"code":null,"changed":"no","installedBefore":"0.207.0","candidate":"0.208.0","installedAfter":null,"resolvedBy":null,"ended":null}`;
     if (shell(box, `printf '%s\\n' '${stopped}' > ${STATE}/runs/${s}.json`).status !== 0) return "the stopped run could not be seeded";
+    // The events file is per box, and provenP already installed once in this one: count this run's events only.
+    const e0 = eventsNow(box);
     const id = runId();
     const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.208.0" });
-    line("stopped_before_install_not_gated", r);
     if (r.status === null) return "the worker run did not end";
-    return installedOnce(box, id, r);
+    const e1 = eventsNow(box);
+    const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+    console.log(`  COUNT stopped_before_install_not_gated exit=${r.status} downloads=${downloads} installs=${installs}`);
+    return r.status === 0 && installs === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {
