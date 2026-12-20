@@ -141,8 +141,9 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
     holdInFlight: () => true,
     drainInboxDeliveries: (keys: string[]) => { acked.push(...keys); inbox = inbox.filter((item) => !keys.includes(item.recvKey)); },
     releaseInFlight: (keys: string[]) => { releasedKeys.push(...keys); },
-    // As the agent's: a once task its manager settled is refused, and no longer offered.
-    claimTurns: () => { if (!claims) pendingTurn = undefined; return claims; },
+    // As the agent's: a once task its manager settled is refused and not offered again; a send
+    // that carries no turns needs no permit.
+    claimTurns: (ids: string[]) => { if (!claims) pendingTurn = undefined; return claims || ids.length === 0; },
     releaseTurns: () => {},
     commitSurfacedTurns: () => {},
     unsurfaceTurns: () => {},
