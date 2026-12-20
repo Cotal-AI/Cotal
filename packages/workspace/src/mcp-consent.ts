@@ -39,11 +39,6 @@ export function setMcpConsent(allow: boolean, home: string = homeCotalDir()): vo
   writeSecretFileAtomic(mcpConsentPath(home), `${JSON.stringify({ v: 1, allow })}\n`);
 }
 
-/** The seat env the Manager adds at launch: the consent as it reads now. */
-export function mcpConsentEnv(home: string = homeCotalDir()): Record<string, string> {
-  return consentPin(mcpConsent(home));
-}
-
 /** The seat env for one consent value. */
 export function consentPin(allowed: boolean): Record<string, string> {
   return { [MCP_CONSENT_ENV]: allowed ? "1" : "0" };
