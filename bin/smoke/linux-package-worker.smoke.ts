@@ -961,8 +961,11 @@ try {
     work(box, "install", u, { STANDIN_KILL_WORKER: "1", STANDIN_CANDIDATE: "0.208.0" });
     const file = runFile(box, u);
     const stopped = file?.state === "running" && file.stage === "install" && file.changed === "maybe";
-    return stopped && pointerNames(json(box, `${STATE}/last-install.json`), u) && pointerNames(json(box, `${STATE}/last-installed.json`), p)
-      ? { p, u } : undefined;
+    if (!stopped || !pointerNames(json(box, `${STATE}/last-install.json`), u) || !pointerNames(json(box, `${STATE}/last-installed.json`), p)) return undefined;
+    // docker exec leaves the stand-in install command alive for 5 s after the worker is killed, holding the lock's descriptor;
+    // systemd would end the unit's control group. Wait for the lock, as U's run would leave it under systemd.
+    const freed = shell(box, `for i in $(seq 1 100); do flock -n ${STATE}/lock true && exit 0; sleep 0.1; done; exit 1`).status === 0;
+    return freed ? { p, u } : undefined;
   };
   const NO_U = "the unresolved earlier install U could not be set up";
   const AFTER_U = { STANDIN_CANDIDATE: "0.209.0" };
