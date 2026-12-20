@@ -22,10 +22,15 @@ The host implements `GatewayHost`:
 
 - `account(auth)` returns the account the request authenticated as, read from the SDK's `AuthInfo`.
   It throws when the request has none, and the tool then runs nothing.
-- `open(account, name, context?, selection?, approvalId?, space?)` starts a connection only after the person
+- `open(account, name, context?, selection?, approvalId?, space?, suggest?)` starts a connection only after the person
   approves its permissions. `selection` is a proposal. Throw `ApprovalRequired` with the request ID,
   approval page, expiry and proposal while they decide. The tool returns a structured pending result
-  and a readable link, with no connection handle. `approvalId` resumes one unchanged request when
+  and a readable link, with no connection handle. `suggest` is true only when `options.suggest` is on
+  and the call left `capabilities` out. It is advice for the approval page, never part of `selection`
+  and never a grant. With `suggest` on, an explicit empty `capabilities` list with no channels and no
+  role arrives as the empty baseline selection, `CONVERSATION_BASELINE`, with `suggest` false. A host
+  that opted in passes it on, and the CLI opens it only on a signed-in mesh and only for a conversation
+  with no saved approval. `approvalId` resumes one unchanged request, suggestion included, when
   `options.approvalResume` is enabled. It conveys no authority. Bind it to the authenticated account,
   space, name and request generation. An issued approval cannot grant a replacement connection.
   Throw `NameTaken` only for an authoritative name collision. A new request tries `name_2` and later
@@ -123,6 +128,7 @@ serves one HTTP request to the endpoint with the package's own MCP server, so th
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
 as `body`. `selection` turns on the permission request described above for a hosted endpoint.
+The HTTP adapter does not suggest: it has no `suggest` option, and every `open` it makes passes none.
 Set `space: true` to offer the optional `space` argument on `cotal_connect`. Otherwise the tool
 does not accept it. The argument selects a target for this connection without changing the default.
 The endpoint is stateless: each POST gets a fresh server and a JSON response, and every other method

@@ -111,6 +111,34 @@ export function conversationSelection(input: {
   });
 }
 
+/** What a host passes to `app-identity provision --selection` for an explicit `capabilities: []` with
+ *  no channels and no role. It is not a selection: {@link checkConversationSelection} refuses it. The
+ *  CLI opens a baseline request with it on a signed-in mesh and refuses it on every other, so an empty
+ *  list never becomes a local default persona's full grant. */
+export const CONVERSATION_BASELINE: ConversationSelection = { v: 1, channels: [], role: null, capabilities: [], endpoints: [] };
+
+export const isConversationBaseline = (value: unknown): boolean => JSON.stringify(value) === JSON.stringify(CONVERSATION_BASELINE);
+
+/** The capabilities a plain connect may suggest to the approval page. A suggestion is advisory: it is
+ *  never part of a {@link ConversationSelection}, never a grant, and never refused for lack of access. */
+export type ConversationSuggested = readonly ("run" | "spawn")[];
+
+/** The one list stock sends: both items, ascending. */
+export const CONVERSATION_SUGGESTED: ConversationSuggested = ["run", "spawn"];
+
+/** Accept only a non-empty, strictly ascending list of `run` and `spawn`, so the wire grammar is one
+ *  rule: `["run"]`, `["spawn"]` or `["run","spawn"]`. An authority answers anything else with 400. */
+export function checkConversationSuggested(value: unknown): ConversationSuggested {
+  if (!Array.isArray(value) || !value.length) fail("suggested must be a non-empty list");
+  const items = value.map((item) => {
+    if (item !== "run" && item !== "spawn") fail(`suggested ${JSON.stringify(item)} is not run or spawn`);
+    return item as "run" | "spawn";
+  });
+  for (let i = 1; i < items.length; i++)
+    if (order(items[i - 1]!, items[i]!) >= 0) fail("suggested must be unique and in ascending order");
+  return items;
+}
+
 /** The exact grant an identity created with `selection` holds, or the own-event-only baseline
  *  without one. The own event channel is always the first post entry and is never selectable. */
 export function conversationGrant(principal: { owner: string; actor: string }, selection?: ConversationSelection): ConversationGrant {

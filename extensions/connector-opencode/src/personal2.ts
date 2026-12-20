@@ -153,7 +153,7 @@ export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.Process
   const pluginRelease = deps.pluginRelease ?? releaseBeside(here);
   const host = createOpenCodePersonalHost({ ...deps, session: ctx.session, cotal: deps.cotal ?? cliCommand(here), ...(pluginRelease === undefined ? {} : { pluginRelease }) });
   const tools = inProcessGatewayTools(host, "opencode-local", {
-    space: true, selection: true, approvalResume: true, tools: TOOLS, wake: wakeOf(host, ctx.session),
+    space: true, selection: true, suggest: true, approvalResume: true, tools: TOOLS, wake: wakeOf(host, ctx.session),
   });
   return {
     register: (next: OpenCode2Context) => next.tool.transform((ed) => {
