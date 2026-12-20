@@ -595,7 +595,10 @@ does not show `idle`; a seat already in a turn keeps that turn's status, `waitin
 `working`, and the `idle` after it, are presence only and end no workflow turn; a turn that ended
 meanwhile ends as a turn once the post is answered, or at once if the session is deleted first. If a
 later prompt is only submitted by then, that end waits: the prompt starting makes its own end the
-boundary, and the prompt being abandoned lets the waiting end go out. Deleting the seat's own session
+boundary, and the prompt being abandoned lets the waiting end go out. The seat sends each prompt
+under its own id. If OpenCode cancels that inbox item (`session.inbox.cancelled`) or the session is
+deleted before the prompt starts, the prompt is abandoned as a failed post: its workflow turns are
+released and never end `done`, and the waiting end goes out. Deleting the seat's own session
 takes it `offline`, last, and never back to `idle`, also when the deletion arrives before the seat has
 adopted that session; a deletion of any other session changes nothing. The seat keeps at most 16
 deletions from before adoption; if more arrive, it can't show the adopted session is alive, so it goes
