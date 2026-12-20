@@ -550,7 +550,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         const id = `cotal-${randomUUID()}`;
         handovers.add(id, keys, releaseReservation);
         const request = { req: "soft_interrupt", session_id: hostState.sessionId, content: injection, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0];
-        await sendHandover(handovers, current, id, request);
+        const sent = sendHandover(handovers, current, id, request);
+        hostState.steerSettled = sent.catch(() => {});
+        await sent;
         // The live session took it. Whatever made a previous handoff fail is over, so the fallback
         // tier stands down and the next batch uses the cheap mid-turn path again.
         hostState.softInterruptFailed = false;
