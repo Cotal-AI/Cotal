@@ -195,16 +195,18 @@ function settingsPage(query: NativeReadQuery, host: PiNativeHost, sessionId: str
   return page(query, id("settings", sessionId, JSON.stringify(rows)), rows);
 }
 
+/** The saved sessions of the active session's directory, and the records their rows name. The caller
+ *  replaces its lookup with `records` only once the lane admits the page. */
 async function listConnectedSavedSessions(
-  session: Session, active: ActiveSession, id: Id, savedFiles: Map<string, SavedRecord>,
-): Promise<NativeRows["sessions"][]> {
+  session: Session, active: ActiveSession, id: Id,
+): Promise<{ rows: NativeRows["sessions"][]; records: Map<string, SavedRecord> }> {
   const sessionDir = typeof session.getSessionDir === "function" ? session.getSessionDir() : "";
-  if (!sessionDir || !isAbsolute(sessionDir) || !existsSync(sessionDir)) return [];
+  const records = new Map<string, SavedRecord>();
+  if (!sessionDir || !isAbsolute(sessionDir) || !existsSync(sessionDir)) return { rows: [], records };
   const { SessionManager } = await import("@earendil-works/pi-coding-agent");
   const listed = await SessionManager.list(active.cwd, sessionDir);
   const home = homedir();
   const rows: NativeRows["sessions"][] = [];
-  savedFiles.clear();
   for (const entry of listed) {
     if (rows.length >= MAX_SAVED_SESSIONS) break;
     if (!entry.id || entry.id === active.nativeId || entry.path === active.file || entry.cwd !== active.cwd) continue;
@@ -212,7 +214,7 @@ async function listConnectedSavedSessions(
     const journal = journalState(entry.path, MAX_SAVED_BYTES);
     if (!journal.valid) continue;
     const rowId = id("session", entry.id);
-    savedFiles.set(rowId, { path: entry.path, nativeId: entry.id, cwd: active.cwd, sessionDir, stamp: journal.stamp });
+    records.set(rowId, { path: entry.path, nativeId: entry.id, cwd: active.cwd, sessionDir, stamp: journal.stamp });
     rows.push({
       id: rowId,
       title: safeTitle(entry.name, [entry.id, active.cwd, sessionDir, home]),
@@ -222,7 +224,7 @@ async function listConnectedSavedSessions(
       updatedAt: entry.modified.toISOString(),
     });
   }
-  return rows;
+  return { rows, records };
 }
 
 async function readSavedHistory(query: NativeReadQuery, record: SavedRecord, id: Id): Promise<NativeReadPage> {
@@ -302,13 +304,14 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
         case "sessions": {
           const journal = journalState(active.file);
           const current = sessionRow(session, active.rowId, journal.valid);
-          const saved = custody ? [] : await listConnectedSavedSessions(session, active, id, savedFiles);
+          const saved = custody ? { rows: [], records: new Map<string, SavedRecord>() } : await listConnectedSavedSessions(session, active, id);
           if (hooks.context() !== ctx || ctx.sessionManager.getSessionId() !== active.nativeId)
             throw new Error("the pi session changed during the read");
           const stamp = id("active-session", active.nativeId, leaf, session.getSessionName() ?? "", journal.stamp);
           observedSession = { rowId: active.rowId, stamp };
-          const rows = [current, ...saved];
-          return page(query, id("sessions", stamp, JSON.stringify(rows)), rows);
+          const rows = [current, ...saved.rows];
+          const commit = (): void => { savedFiles.clear(); for (const [k, v] of saved.records) savedFiles.set(k, v); };
+          return { ...page(query, id("sessions", stamp, JSON.stringify(rows)), rows), commit };
         }
         case "history": {
           if (query.resourceId === active.rowId)

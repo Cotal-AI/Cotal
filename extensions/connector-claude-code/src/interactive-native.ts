@@ -259,9 +259,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       } catch { cat.complete = false; }
     } else cat.complete = false;
     const items = [...live, ...savedMcpRows(savedFile!, [...next.values()], salt, nextSaved)].sort(byId);
-    mcpIds = next;
-    savedIds = nextSaved;
-    return nativePage(query, items);
+    // The id maps change only once the lane admits this page.
+    return { ...nativePage(query, items), commit: () => { mcpIds = next; savedIds = nextSaved; } };
   };
   return {
     changed: () => cat.notify(),

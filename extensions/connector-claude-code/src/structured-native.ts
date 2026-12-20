@@ -178,10 +178,11 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
     },
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
+    let commit: (() => void) | undefined;
     switch (query.kind) {
       case "mcp": {
-        // The id map is built from this read and swapped in whole after it, so a read in flight
-        // never leaves the map empty or half-filled for a change that looks a row up.
+        // The id maps are built from this read and swapped in whole once the lane admits its page, so
+        // a read in flight or refused never leaves them empty, half-filled or older than the view.
         const next = new Map<string, LiveServer>();
         const nextSaved = new Map<string, SavedServer>();
         // Saved rows come from the file even when Claude Code gives no live list now.
@@ -197,8 +198,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         }
         items = live;
         if (savedFile) items = [...items, ...savedMcpRows(savedFile, [...next.values()], salt, nextSaved)].sort(byId);
-        mcpIds = next;
-        savedIds = nextSaved;
+        commit = () => { mcpIds = next; savedIds = nextSaved; };
         break;
       }
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
@@ -218,6 +218,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         throw new Error("Claude Code does not serve that native read.");
       default: throw new Error("Claude Code does not serve that native read.");
     }
-    return nativePage(query, items);
+    const out = nativePage(query, items);
+    return commit ? { ...out, commit } : out;
   } };
 }

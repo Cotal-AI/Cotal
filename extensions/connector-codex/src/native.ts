@@ -317,6 +317,8 @@ async function readSessions(live: NativeHost, q: NativeReadQuery, s: SessionBook
   const current = live.thread;
   if (!current) throw new Error("the Codex thread has not started");
   const { threads, archivedRows, idOf } = s;
+  // The lookups change only once the lane admits this page; until then the page's own rows are held here.
+  const seen = new Map<string, { nativeId: string; archived: boolean }>();
   let phase = q.position === undefined ? "a" : q.position[0];
   let cursor = q.position === undefined ? undefined : q.position.slice(1) || undefined;
   if (phase !== "a" && phase !== "b") throw new Error("the page position is not one this connector issued");
@@ -325,9 +327,9 @@ async function readSessions(live: NativeHost, q: NativeReadQuery, s: SessionBook
     const nativeId = (t as { id?: unknown } | null)?.id;
     if (typeof nativeId !== "string" || (!own && nativeId === current)) return;
     const id = idOf("sessions", nativeId);
-    threads.set(id, nativeId);
-    archivedRows.set(id, archived);
-    const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (threads.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
+    seen.set(id, { nativeId, archived });
+    const listed = (p: string): boolean => threads.has(p) || seen.has(p);
+    const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (listed(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
     if (!row) return;
     row.actions = sessionOffers(row, own);
     items.push(row);
@@ -348,7 +350,10 @@ async function readSessions(live: NativeHost, q: NativeReadQuery, s: SessionBook
     if (phase === "b") ended = true;
     else phase = "b";
   }
-  return { snapshot: s.snapshot, items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
+  const commit = (): void => {
+    for (const [id, r] of seen) { threads.set(id, r.nativeId); archivedRows.set(id, r.archived); }
+  };
+  return { snapshot: s.snapshot, items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }), commit };
 }
 
 /** What a session row offers: a rename of the seat's own, an unarchive of an archived one, and an
