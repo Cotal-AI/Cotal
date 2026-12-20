@@ -447,9 +447,13 @@ console.log("\nclaude launch copy");
   const offArtifacts: string[] = [];
   const off = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: ["MY_TOKEN"], childEnv: { MY_TOKEN: "x" }, exclusive: false,
     consent: false, operator: ["cotal"] }, offArtifacts)!;
-  check("with the consent off no copy is passed and each saved row says why (control: with it on, the copy is passed)",
-    off.args.length === 0 && launch.args.length === 2
-    && Object.values(seatMcpFromEnv({ ...off.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report!.entries).every((e) => "left" in e && e.left === "consent" || (e as { left?: string }).left === "operator"));
+  // The off launch names only cotal as its own, so no fixture entry is operator-named there. An entry
+  // the rules refuse shows rules whatever the consent; every other one shows consent.
+  const offEntries = seatMcpFromEnv({ ...off.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report!.entries;
+  const why = (name: string) => (offEntries[name] as { left?: string } | undefined)?.left;
+  check("with the consent off no copy is passed and each saved row says why: remote is rules, the rest consent (control: with it on, the copy is passed)",
+    off.args.length === 0 && launch.args.length === 2 && why("remote") === "rules"
+    && ["approved", "revoked", "shared", "plain"].every((n) => why(n) === "consent"), offEntries);
   discardLaunchArtifacts([...artifacts, ...offArtifacts]);
 }
 {
@@ -664,9 +668,9 @@ console.log("\nclaude stored entries, scopes and views");
     ({ id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s", servers: [], serversComplete: true, ...extra });
   {
     // The first probe fails, then an MCP page read succeeds through the real native lane.
-    let fail = true;
+    let fail = true, requests = 0;
     const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
-      request: async (a: { op: string; id?: string }) => { if (fail) throw new Error("first probe failed"); return policyOf(a); } };
+      request: async (a: { op: string; id?: string }) => { requests++; if (fail) throw new Error("first probe failed"); return policyOf(a); } };
     const native = interactiveNative(() => feed as never, undefined, s.saved);
     const lane = new NativeLane({ warn: () => {} });
     lane.bindRuntime({ id: RT, startedAt: 1 });
@@ -679,8 +683,11 @@ console.log("\nclaude stored entries, scopes and views");
     const base = ["sessions", "rules", "hooks", "settings"];
     check("after a failed first probe, a successful MCP page read is returned, not fenced, and the probe it asks for restores the base kinds",
       before === "mcp" && page.ok && base.every((k) => native.kinds.has(k as never)) && native.mcpComplete(), { before, page: page.ok ? "ok" : page, after: [...native.kinds] });
+    const sent = requests;
     const quiet = await lane.read({ runtimeId: RT, kind: "mcp" } as never, budget(), reader);
-    check("(control) a read whose capabilities match the catalog asks for no probe and fences nothing", quiet.ok, quiet);
+    await new Promise((r) => setTimeout(r, 20));
+    check("(control) a read whose capabilities match the catalog sends one request for itself, asks for no probe and fences nothing",
+      quiet.ok && requests - sent === 1, { quiet: quiet.ok ? "ok" : quiet, requests: requests - sent });
   }
   {
     // A probe asked for while one runs: the replies differ, and the catalog ends at the later probe's.
@@ -702,6 +709,55 @@ console.log("\nclaude stored entries, scopes and views");
     await new Promise((r) => setTimeout(r, 10));
     check("a probe asked for while another runs waits for it, and the catalog ends at the later probe's reply",
       inFlight === 1 && replies.length === 2 && !native.kinds.has("checkpoints") && native.kinds.has("sessions"), { inFlight, probes: replies.length, kinds: [...native.kinds] });
+  }
+  {
+    // P21: a row offers only actions in the dispatcher's current set.
+    let renamable = false;
+    const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
+      request: async (a: { op: string; id?: string }) => policyOf(a, renamable ? { renamable: true } : {}) };
+    const native = interactiveNative(() => feed as never, async () => true, s.saved);
+    const lane = new NativeLane({ warn: () => {} });
+    lane.bindRuntime({ id: "rt-p21", startedAt: 1 });
+    lane.attach(native, true);
+    await new Promise((r) => setTimeout(r, 20));
+    const who = { ...reader, runtimeId: "rt-p21" };
+    renamable = true;
+    const first = await lane.read({ runtimeId: "rt-p21", kind: "sessions" } as never, budget(), who);
+    await new Promise((r) => setTimeout(r, 20));
+    const second = await lane.read({ runtimeId: "rt-p21", kind: "sessions" } as never, budget(), who);
+    const offers = (pg: typeof first) => (pg.ok && "items" in pg.data ? (pg.data.items as { actions: { action: string }[] }[])[0]?.actions.map((x) => x.action).join() : "page refused");
+    check("a sessions read whose reply says renamable before the probe published it is returned with no rename offer; after the probe, a read offers it (control: the lane rejects neither page)",
+      first.ok && offers(first) === "" && second.ok && offers(second) === "session-rename", { first: offers(first), second: offers(second) });
+  }
+  {
+    // P22: a reader that disconnects during a running probe ends at mcp alone, and the lane hears it.
+    let connected = true;
+    let watcher: (() => void) | undefined;
+    let pending: { reject: (e: Error) => void } | undefined;
+    const feed = { unsupported: () => (connected ? undefined : "the reader left"), awaiting: () => false,
+      watch: (l: () => void) => { watcher = l; return () => {}; }, stream: () => {},
+      request: (a: { op: string; id?: string }) => (pending ? new Promise((_, reject) => { pending = { reject }; }) : Promise.resolve(policyOf(a, { rewind: true, renamable: true }))) };
+    const native = interactiveNative(() => feed as never, async () => true, s.saved);
+    let notifies = 0;
+    native.watchNative?.(() => { notifies++; });
+    await new Promise((r) => setTimeout(r, 20));
+    const served = [...native.kinds].join(), servedActions = native.actions.size;
+    // A probe is running when the reader leaves: the watcher queues another, then the request fails.
+    pending = { reject: () => {} };
+    watcher?.();
+    await new Promise((r) => setTimeout(r, 5));
+    // The feed runs its watchers first: they queue a probe behind the running one and notify with the
+    // old catalog. Only then is the pending request rejected and the queued probe resets the view.
+    connected = false;
+    watcher?.();
+    const afterWatch = notifies;
+    const kindsAtWatch = [...native.kinds].join();
+    pending.reject(new Error("reader gone"));
+    await new Promise((r) => setTimeout(r, 20));
+    check("a saved-file seat whose reader disconnects during a running probe ends at mcp alone with no actions, and the reset itself notifies (control: the served catalog had the base kinds and actions, and the watcher's own notify still saw them)",
+      served.includes("sessions") && servedActions > 0 && kindsAtWatch.includes("sessions")
+      && [...native.kinds].join() === "mcp" && native.actions.size === 0 && notifies > afterWatch,
+      { served, kindsAtWatch, kinds: [...native.kinds], actions: [...native.actions], resetNotifies: notifies - afterWatch });
   }
 }
 {
