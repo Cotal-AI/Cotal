@@ -36,12 +36,13 @@ export function watchTurnEvents(
     else busy();
   });
   // The terminal can start a provider request without a session_status. Use the phases
-  // Jcode's bridge counts as active so an owner's run cannot take the terminal's turn_done. Only the
-  // host's own dispatched run is skipped: a host prompt still waiting at the gate has sent nothing,
-  // so a phase then is a native turn's. `busy` is idempotent within a known native turn.
+  // Jcode's bridge counts as active so an owner's run cannot take the terminal's turn_done. The
+  // host's own dispatched run is skipped, and so is a native turn already known, whose later phases
+  // change nothing. A host prompt still waiting at the gate has sent nothing, so a phase then is a
+  // native turn's.
   connected.on("connection_phase", (event: AnyApiEvent) => {
     if (event.ev !== "connection_phase" || !hostState.sessionId || event.session_id !== hostState.sessionId ||
-        connected !== hostState.client || hostState.hostRun) return;
+        connected !== hostState.client || hostState.hostRun || hostState.nativeTurn === true) return;
     const phase = event.phase;
     if (phase === "authenticating" || phase === "connecting" || phase === "sending request" ||
         phase === "waiting for response" || phase === "streaming" ||

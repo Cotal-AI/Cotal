@@ -209,7 +209,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (hostState.pendingKickoff !== undefined && hostState.steering)
       writeJcodeDiagnostic("[cotal-jcode] startup kickoff waiting for in-flight steering\n");
     await hostState.steerSettled;
-    if (await steers.yieldDrive()) return;
+    const yielded = steers.yieldDrive();
+    if (yielded !== false) return void (await yielded);
     // Queued agent-endpoint commands are session operations that start no turn. Each runs to its
     // answer here, while `driving` keeps a turn out, before the inbox turn. A queued owner's turn
     // starts a turn of its own instead, whose end releases `driving` and drives again.

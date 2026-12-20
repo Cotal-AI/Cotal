@@ -71,9 +71,11 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
      *  of these `drive` also refuses at its head, so the redrive that follows waits for its own wake.
      *  A suspect client is not one: a host run keeps its `attributable` handling for that. */
     blocked: (client: unknown): boolean => held() || host.reconnecting || host.client !== client || host.nativeTurn === true,
-    /** Called by `drive` once it holds `driving`: true when it must stop here. A hold ends the drive;
-     *  an owner turn a hold gave back unsent runs now, as it was selected, and the drive waits for it. */
-    async yieldDrive(): Promise<boolean> {
+    /** Called by `drive` once it holds `driving`: false when it goes on, at once. A hold ends the
+     *  drive (true); an owner turn a hold gave back unsent runs now, as it was selected, and the drive
+     *  waits for that run. The usual answer is synchronous, so a drive with nothing parked takes no
+     *  extra turn of the event loop. */
+    yieldDrive(): boolean | Promise<void> {
       if (held()) {
         host.driving = false;
         return true;
@@ -81,8 +83,7 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
       const parked = host.parkedPrompt;
       if (!parked) return false;
       host.parkedPrompt = undefined;
-      await run()(parked);
-      return true;
+      return run()(parked);
     },
     held,
     /** The seat's first turn opens with its channel briefing. Says whether this prompt carries it,
