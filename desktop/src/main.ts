@@ -446,6 +446,7 @@ async function retryAppUpdate(): Promise<void> {
 /** Ask the system updater for the administrator install that ends a paused update. The system asks for an administrator. */
 async function resolvePausedUpdate(): Promise<void> {
   if (appApplyRunning || !appUpdate || !linuxResolveAction(appUpdate)) return;
+  const endProgress = hasPressedControl() ? beginActionProgress(progressCopy.resolveUpdate) : undefined;
   appApplyRunning = true;
   text("settings-message", "");
   renderSettings();
@@ -456,6 +457,7 @@ async function resolvePausedUpdate(): Promise<void> {
     linuxRequestUnconfirmed = true;
     text("settings-message", linuxRequestMessage(error, "install"));
   } finally {
+    endProgress?.();
     appApplyRunning = false;
     renderSettings();
   }
