@@ -549,7 +549,7 @@ test('the receipt prints the reader-name word on the crash line, and the seat ke
   assert.doesNotMatch(crash({ operation: 'publish', family: 'jetstream api' }), /reader name/, 'an older record reads as before');
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream},e.COTAL_SPACE),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID})'));
+  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream},e.COTAL_SPACE),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID})'));
 });
 
 // The consumer name sits at a different token for each JetStream consumer op, so the op is read first, as a closed word, and the
@@ -622,6 +622,21 @@ test('each consumer API layout yields the consumer name, never the stream', asyn
 });
 
 // The refused subject's stream reads as a closed word, compared only with the stream core's exported builder names for this space.
+// Core exports a builder for each stream a seat's own consumers live on: DM (dmStream), Plane-3 delivery (dlvStream) and the chat
+// stream its chat-history reader reads (chatStream; provision-permissions.ts :466, :494). The presence bucket's stream has none.
+test('the refused stream also reads as the seat\'s delivery or chat-history stream, each by core\'s exported builder', async () => {
+  const { consumerStreamWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const word = (stream, builders = c) => consumerStreamWord(`$JS.API.CONSUMER.MSG.NEXT.${stream}.x`, builders, 'proof_space');
+  assert.equal(word(c.dlvStream('proof_space')), 'the seat\'s delivery stream');
+  assert.equal(word(c.chatStream('proof_space')), 'the seat\'s chat-history stream');
+  assert.equal(word(c.dlvStream('other_space')), 'other');
+  assert.equal(word(c.taskStream('proof_space')), 'other', 'a stream with no word reads other');
+  assert.equal(word(`KV_${c.presenceBucket('proof_space')}`), 'other', 'no builder for the presence bucket\'s stream, so no word');
+  assert.equal(word(c.dlvStream('proof_space'), { ...c, dlvStream: () => 'renamed' }), 'other');
+  assert.equal(word(c.chatStream('proof_space'), { ...c, chatStream: () => 'renamed' }), 'other');
+});
+
 test('the refused consumer stream is the seat\'s DM stream or other, by core\'s own builder', async () => {
   const { consumerStreamWord } = await grade();
   const c = await import('../packages/core/dist/index.js');
@@ -644,7 +659,7 @@ test('the crash line carries the stream word, and the seat computes it with its 
   assert.match(crash({ operation: 'publish', family: 'jetstream api', op: 'INFO', stream: 'KV_x', reader: 'other' }), / \/ stream other \/ reader name other$/);
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream},e.COTAL_SPACE)'));
+  assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream},e.COTAL_SPACE)'));
 });
 
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
