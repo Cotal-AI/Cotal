@@ -345,6 +345,27 @@ test('the crash names its cause class and its first frame in core or @nats-io, f
   assert.equal(crash({}), 'unhandledRejection RequestError / code none', 'an older record without these fields reads as before');
 });
 
+// A second frame names who called: the first frame in core's dist or in the stand-in's own seat.mjs, by the same rule. Core
+// connects with noAsyncTraces, so a request it makes rejects with nats-core's own stack only, and this word is then "none":
+// that says the stack holds no caller, not that the caller was the seat.
+test('the crash also names its first caller frame in core or the seat script', async () => {
+  const { seatFaults, seatCallerFrame } = await grade();
+  const crash = extra => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'NoResponders', frame: null, ...extra } })).crash;
+  assert.equal(crash({ caller: { pkg: 'seat', file: 'seat.mjs', line: 1 } }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller seat seat.mjs:1');
+  assert.equal(crash({ caller: { pkg: 'core', file: 'endpoint-control-plane.js', line: 209 } }),
+    'unhandledRejection RequestError / code none / cause NoResponders / at none / caller core endpoint-control-plane.js:209');
+  assert.equal(crash({ caller: null }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller none');
+  assert.equal(crash({ caller: { pkg: 'seat', file: 'other.mjs', line: 1 } }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller other');
+  assert.equal(crash({ caller: { pkg: 'nats-core', file: 'request.js', line: 1 } }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller other', 'a library frame is not a caller');
+  const core = '/home/runner/work/Cotal/Cotal/packages/core/dist/';
+  const nats = '/home/runner/work/Cotal/Cotal/node_modules/.pnpm/@nats-io+nats-core@3.4.0/node_modules/@nats-io/nats-core/lib/';
+  const stack = ['RequestError: secret', `    at RequestOne.resolver (${nats}request.js:115:27)`, `    at async x (file://${core}endpoint-control-plane.js:209:7)`,
+    '    at file:///tmp/cotal-update-proof-x/connector/seat.mjs:1:2300'].join('\n');
+  assert.deepEqual(seatCallerFrame(stack), { pkg: 'core', file: 'endpoint-control-plane.js', line: 209 });
+  assert.deepEqual(seatCallerFrame(['E', `    at y (${nats}request.js:1:1)`, '    at file:///tmp/p/connector/seat.mjs:1:2300'].join('\n')), { pkg: 'seat', file: 'seat.mjs', line: 1 });
+  assert.equal(seatCallerFrame(['E', `    at y (${nats}muxsubscription.js:79:17)`, '    at process.processTimers (node:internal/timers:541:7)'].join('\n')), null);
+});
+
 test('the frame allowlist is built from the files the packages ship', async () => {
   const { seatFrameFiles } = await grade();
   const { readdirSync } = await import('node:fs');
@@ -352,6 +373,12 @@ test('the frame allowlist is built from the files the packages ship', async () =
   assert.deepEqual([...seatFrameFiles.core].sort(), shipped('../packages/core/dist/'));
   for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node'])
     assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/lib/`), pkg);
+});
+
+test('the seat records its caller frame by running the grade module\'s own reader', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('caller:(${seatCrashFrame.toString()})(error?.stack,${callerPlacesSource})'));
 });
 
 test('the seat records the frame from its own stack, without the path or the message', async () => {
