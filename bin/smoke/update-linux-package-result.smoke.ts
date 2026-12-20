@@ -111,11 +111,12 @@ const fileOf = (fixture: Fixture, caseName: string): Record<string, unknown> =>
   fixture.cases.find(c => c.name === caseName)!.input.file as Record<string, unknown>;
 
 /** R4's rows: a reading, the file it names (from the shared cases), and the outcome, code and exit it must give. */
-function resultRows(fixture: Fixture): readonly { readonly label: string; readonly reading: Reading; readonly file?: Record<string, unknown>; readonly outcome: Outcome; readonly code?: ErrorCode; readonly exit: number }[] {
+function resultRows(fixture: Fixture): readonly { readonly label: string; readonly reading: Reading; readonly file?: Record<string, unknown>; readonly pointers?: { readonly lastInstalled: string }; readonly outcome: Outcome; readonly code?: ErrorCode; readonly exit: number }[] {
   const run = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const own = (caseName: string) => ({ reading: { reading: "latest-run-of-mode", run }, file: fileOf(fixture, caseName) });
   return [
-    { label: "installed", ...own("parse: installed"), outcome: "ok", exit: 0 },
+    // Only a pointer proves an install: the installed row carries the last-installed pointer that names its run (R12).
+    { label: "installed", ...own("parse: installed"), pointers: { lastInstalled: run }, outcome: "ok", exit: 0 },
     { label: "up_to_date", ...own("parse: up to date"), outcome: "no-op", exit: 0 },
     { label: "newer_available_on_check", ...own("parse: newer available"), outcome: "ok", exit: 0 },
     { label: "refused_opted_out", ...own("parse: refused opted-out"), outcome: "refused", code: "LIFECYCLE_BLOCKED", exit: 2 },
@@ -166,7 +167,7 @@ try {
     const rows = resultRows(fixture);
     const wrongRows = rows.filter(row => {
       try {
-        const got = reading!.resultOf(row.reading, row.file);
+        const got = reading!.resultOf(row.reading, row.file, row.pointers);
         return got.outcome !== row.outcome || got.code !== row.code || exitCode(got.outcome, got.code) !== row.exit;
       } catch { return true; }
     });
