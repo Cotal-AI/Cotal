@@ -366,6 +366,43 @@ test('the crash also names its first caller frame in core or the seat script', a
   assert.equal(seatCallerFrame(['E', `    at y (${nats}muxsubscription.js:79:17)`, '    at process.processTimers (node:internal/timers:541:7)'].join('\n')), null);
 });
 
+// A RequestError's message tells its maker apart when the stack cannot. nats-core 3.4.0 writes three fixed texts; its other makers
+// copy the cause's message, which can name a subject, so the seat compares and never copies.
+test('the crash names its RequestError message by a closed word, never the text', async () => {
+  const { seatFaults, requestMessageWord } = await grade();
+  const word = (message, cause) => requestMessageWord(Object.assign(new Error(message), { name: 'RequestError' }, cause === undefined ? {} : { cause }));
+  assert.equal(word('connection closed', new Error('connection closed')), 'connection closed');
+  assert.equal(word('connection disconnected'), 'connection disconnected');
+  assert.equal(word('cancelled'), 'cancelled');
+  assert.equal(word("no responders: 'ctl.delivery.u_x.y'", Object.assign(new Error("no responders: 'ctl.delivery.u_x.y'"), { name: 'NoResponders' })), 'from cause');
+  assert.equal(word(''), 'empty');
+  assert.equal(word('connection closed ', undefined), 'other', 'exact match only');
+  assert.equal(word('u_secret.name'), 'other');
+  assert.equal(requestMessageWord(new TypeError('connection closed')), 'not a request error');
+  assert.equal(requestMessageWord(undefined), 'not a request error');
+  const crash = extra => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: null, frame: null, caller: null, ...extra } })).crash;
+  assert.equal(crash({ message: 'connection disconnected' }), 'unhandledRejection RequestError / code none / cause none / at none / caller none / message connection disconnected');
+  assert.equal(crash({ message: 'u_secret' }), 'unhandledRejection RequestError / code none / cause none / at none / caller none / message other');
+});
+
+// Which makers leave no stack, so that "at none" is itself evidence: resetOutbound clears its error's stack on purpose.
+test('the receipt names the nats-core maker a word set points to', async () => {
+  const { requestMaker } = await grade();
+  assert.equal(requestMaker({ message: 'connection disconnected', cause: 'none', at: 'none' }), 'a flush or ping pending when the socket dropped (protocol.js resetOutbound)');
+  assert.equal(requestMaker({ message: 'connection disconnected', cause: 'none', at: 'nats-core nats.js:463' }), 'a ping while disconnected (nats.js rtt)');
+  assert.equal(requestMaker({ message: 'connection closed', cause: 'RequestError', at: 'nats-core request.js:115' }), 'a request open when the connection closed (muxsubscription.js close)');
+  assert.equal(requestMaker({ message: 'from cause', cause: 'NoResponders', at: 'nats-core request.js:115' }), 'a request with no responder on its subject');
+  assert.equal(requestMaker({ message: 'from cause', cause: 'PermissionViolationError', at: 'nats-core request.js:115' }), 'a request whose publish the broker refused');
+  assert.equal(requestMaker({ message: 'cancelled', cause: 'none', at: 'nats-core request.js:130' }), 'a request cancelled (request.js cancel)');
+  assert.equal(requestMaker({ message: 'other', cause: 'none', at: 'none' }), 'unknown');
+});
+
+test('the seat records the message word by running the grade module\'s own matcher', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('message:(${requestMessageWord.toString()})(error)'));
+});
+
 test('the frame allowlist is built from the files the packages ship', async () => {
   const { seatFrameFiles } = await grade();
   const { readdirSync } = await import('node:fs');
