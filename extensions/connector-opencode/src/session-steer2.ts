@@ -96,10 +96,19 @@ export interface SessionSteer2 {
   settled(ms: number): Promise<boolean>;
 }
 
+/** Where the seat's execution stands: submitted and not started yet, running, or none. */
+export type ExecutionState = "submitted" | "running" | undefined;
+
+/** Whether an execution owns the seat's presence. Only a running one does: a submitted prompt has
+ *  published nothing yet. The steer's indicator is raised and restored by this one rule. */
+export const ownsPresence = (execution: ExecutionState): boolean => execution === "running";
+
 /** The seat's presence while session steers may be in flight. A steer's own indicator is presence
- *  only (`working` on an idle seat, and `idle` again after it), and never a turn boundary, so it ends
- *  no workflow turn. A turn end that came while a send was in flight is still a turn end: it goes out,
- *  as one, when the last send settles. */
+ *  only (`working` on a seat no execution owns, and `idle` again after it), and never a turn
+ *  boundary, so it ends no workflow turn. A turn end that came while a send was in flight is still a
+ *  turn end. It goes out once the last send settles with no execution. While a later prompt is only
+ *  submitted it waits: that prompt starting drops it, since its own end is then the boundary, and
+ *  the submission being abandoned publishes it. */
 export class IdleGate {
   /** This gate raised `working` for a send, and owes the seat its `idle` back. */
   private raised = false;
@@ -114,9 +123,9 @@ export class IdleGate {
     /** A presence-only write, which is no turn boundary. */
     private readonly show: (status: "working" | "idle") => Promise<void>,
   ) {}
-  /** A send was written. `running` says a turn runs and owns presence, `waiting` included. */
-  acquired(running: boolean): void {
-    if (running || this.gone || this.raised) return;
+  /** A send was written. */
+  acquired(execution: ExecutionState): void {
+    if (ownsPresence(execution) || this.gone || this.raised) return;
     this.raised = true;
     void this.show("working");
   }
@@ -125,14 +134,30 @@ export class IdleGate {
     if (this.inFlight() > 0) this.deferred = true;
     else await this.turnEnd();
   }
-  /** A send settled. `running` says a turn runs, which publishes its own end. */
-  settled(running: boolean): void {
+  /** A send settled. */
+  settled(execution: ExecutionState): void {
     if (this.inFlight() > 0 || this.gone) return;
-    const { deferred, raised } = this;
-    this.deferred = this.raised = false;
-    if (running) return;
-    if (deferred) void this.turnEnd();
-    else if (raised) void this.show("idle");
+    const raised = this.raised;
+    this.raised = false;
+    if (ownsPresence(execution)) {
+      this.deferred = false;
+      return;
+    }
+    if (this.deferred && execution === undefined) {
+      this.deferred = false;
+      void this.turnEnd();
+    } else if (raised) void this.show("idle");
+  }
+  /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped. */
+  executionStarted(): void {
+    this.deferred = false;
+  }
+  /** A submitted prompt was abandoned before it started, its turns already released: a deferred end
+   *  goes out now if no send holds it. */
+  submissionAbandoned(): void {
+    if (!this.deferred || this.gone || this.inFlight() > 0) return;
+    this.deferred = false;
+    void this.turnEnd();
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
@@ -142,6 +167,23 @@ export class IdleGate {
     const deferred = this.deferred;
     this.deferred = this.raised = false;
     return deferred ? this.turnEnd() : Promise.resolve();
+  }
+}
+
+/** Deletions seen while the seat has bound no session, so the root it then adopts is known to be
+ *  gone. Bounded, and cleared at adoption. */
+export class UnboundDeletions {
+  private readonly ids: string[] = [];
+  seen(id: string): void {
+    if (this.ids.includes(id)) return;
+    this.ids.push(id);
+    if (this.ids.length > 16) this.ids.shift();
+  }
+  /** The seat adopted `id`: whether it was deleted before. The record is cleared either way. */
+  adopted(id: string): boolean {
+    const gone = this.ids.includes(id);
+    this.ids.length = 0;
+    return gone;
   }
 }
 

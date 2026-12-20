@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS } from "./session-steer2.js";
+import { IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, UnboundDeletions } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -405,20 +405,19 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
     hook: () => {
       activeNativeHooks++;
-      // Only a running execution owns presence; a submitted prompt has published nothing yet.
-      idleGate.acquired(execution === "running");
+      idleGate.acquired(execution);
       let held = true;
       return () => {
         if (!held) return;
         held = false;
         activeNativeHooks--;
-        // The same owner rule as acquire: a submitted prompt that has not started publishes nothing.
-        idleGate.settled(execution === "running");
+        idleGate.settled(execution);
       };
     },
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
     deleted: () => idleGate.sessionGone(),
   });
+  const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
   const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"),
     (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()));
@@ -619,6 +618,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         // An execution that started meanwhile still holds the session: only our submission is released.
         if (execution === "submitted") execution = undefined;
         batch.abandon();
+        idleGate.submissionAbandoned();
         check?.restore();
         log(`drive failed: ${(e as Error).message}`);
       } finally {
@@ -646,12 +646,14 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
             if (execution !== "submitted" || submission !== mine) return;
             execution = undefined;
             batch.abandon();
+            idleGate.submissionAbandoned();
             void drive();
           }, COMMAND_TURN_START_MS);
           return;
         }
         if (execution === "submitted") execution = undefined;
         batch.abandon();
+        idleGate.submissionAbandoned();
       } finally {
         submitting = undefined;
       }
@@ -812,6 +814,11 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       createdDirectory = session.directory;
       agent.setContextId(sessionID);
       sessionSteer.changed();
+      // A deletion of this root that arrived while nothing was bound still counts.
+      if (unboundDeletions.adopted(sessionID)) {
+        sessionSteer.event({ type: "session.deleted", data: { sessionID } } as OpenCode2Event);
+        void safeStatus("offline");
+      }
     },
     sessionReady: () => persona ? createdSession : sessionID,
     statePath: sessionStatePath,
@@ -832,7 +839,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   // events to presence and turn-end/ack the same way plugin.ts's own event switch does, trimmed to
   // this adapter's single-session scope (no swap, no `/new` reset), and wakes the event plane.
   const loopSeat = {
-    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn, sessionSteer,
+    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn, sessionSteer, idleGate, unboundDeletions,
     ack: () => batch.ack(), abandon: () => batch.abandon(),
     state: {
       get sessionID() { return sessionID; }, set sessionID(v) { sessionID = v; },
@@ -988,6 +995,8 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   modes?: { event(type: string, data: Record<string, unknown>): void };
   native: { event(ev: OpenCode2Event): void };
   sessionSteer: { event(ev: OpenCode2Event): void };
+  idleGate?: Pick<IdleGate, "executionStarted">;
+  unboundDeletions?: Pick<UnboundDeletions, "seen" | "adopted">;
   plane?: { stream: { event(ev: OpenCode2Event): void }; compaction: { event(ev: OpenCode2Event): void } };
   asks: { event(type: string, data: Record<string, unknown>): void };
   events?: { path?: string; flush(id: string): void };
@@ -1024,6 +1033,8 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
 /** One 2.x event: adopt a session, track an execution, or report presence. Exported for its smoke. */
 export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, unknown>, seat: {
   agent: MeshAgent;
+  idleGate?: Pick<IdleGate, "executionStarted">;
+  unboundDeletions?: Pick<UnboundDeletions, "seen" | "adopted">;
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
   ack(): void;
@@ -1036,6 +1047,7 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       if (id && !state.sessionID) {
         state.sessionID = id;
         seat.agent.setContextId(id);
+        seat.unboundDeletions?.adopted(id);
       }
       break;
     }
@@ -1043,6 +1055,7 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       if (data.sessionID !== state.sessionID || replayed(ev, state.ended) || replayed(ev, state.started)) break;
       seat.agent.noteActivity();
       state.execution = "running";
+      seat.idleGate?.executionStarted();
       state.started = ev.durable;
       state.workAt = ev.durable;
       await seat.safeStatus("working");
@@ -1078,6 +1091,8 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       // Only the session this seat has bound; with none bound, a deletion is another session's.
       const id = (data as { sessionID?: string }).sessionID;
       // The steer's handler ran first and queued any turn end it had deferred, so `offline` is last.
+      // With none bound, the id is kept: the root adopted next may be the one deleted.
+      if (id && !state.sessionID) seat.unboundDeletions?.seen(id);
       if (id && state.sessionID && id === state.sessionID) await seat.safeStatus("offline");
       break;
     }
