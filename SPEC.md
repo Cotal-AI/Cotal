@@ -8196,7 +8196,7 @@ characters, and the agent cuts a longer one.
 | `cancelled` | A caller cancelled the command before the agent took it. It did not start. |
 | `refused`, `not-found` | The harness has no command or skill by that name. It did not start. |
 | `refused`, `failed-precondition` | The harness refused the command. It did not start. |
-| `refused`, `unavailable` | The agent stopped while the command was queued. It did not start. |
+| `refused`, `unavailable` | The agent stopped while the command was queued, or its connector closed the command lane while the agent stayed connected. It did not start. |
 | `unknown`, `internal` | The harness failed in a way that does not say whether the command started. |
 
 A command is `queued` when `command` accepts it. What else moves it, from the state it is in:
@@ -8206,9 +8206,13 @@ A command is `queued` when `command` accepts it. What else moves it, from the st
 | The agent takes it on an idle turn | `taken` | (already taken) |
 | `command-cancel` | `cancelled` | no change |
 | The agent stops serving | `refused`, `unavailable` | no change |
+| The agent's connector closes its command lane | `refused`, `unavailable` | no change |
 | The harness accepts it | (not asked yet) | `started` |
 | The harness refuses it, and nothing started | (not asked yet) | `refused`, `not-found` or `failed-precondition` |
 | The harness fails in any other way | (not asked yet) | `unknown`, `internal` |
+
+A connector closes its command lane when its harness will run nothing more while the agent stays
+connected. The lane stays closed until the agent stops.
 
 `started`, `cancelled`, `refused` and `unknown` are final, and nothing moves a final state. A command
 that is `taken` when the agent stops stays `taken`: its start may still finish while the process
@@ -8218,7 +8222,7 @@ stops, and its outcome leaves with the process.
 | --- | --- | --- |
 | `command` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
 | `command` | The agent's connector runs no commands, or none of this `target` | `unimplemented`, `not-executed` |
-| `command` | The agent is stopping | `unavailable`, `not-executed` |
+| `command` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `command` | 8 commands are `queued` | `resource-exhausted`, `not-executed` |
 | `command` | Otherwise | `ok`, with `{ id }`, at once. The command is `queued`. |
 | `command-cancel` | `id` is not known to the agent, or forgotten | `not-found`, `not-executed` |
@@ -8229,7 +8233,7 @@ stops, and its outcome leaves with the process.
 | `command-state` | Otherwise | `ok`, with `{ state }` |
 | `interrupt` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
 | `interrupt` | The agent's connector cannot interrupt a turn, or cannot now | `unimplemented`, `not-executed` |
-| `interrupt` | The agent is stopping | `unavailable`, `not-executed` |
+| `interrupt` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `interrupt` | The harness failed | `internal`, `unknown`: the turn may have stopped |
 | `interrupt` | No turn was running | `ok`, with `{ state: "idle" }`. Nothing changes. |
 | `interrupt` | Otherwise | `ok`, with `{ state: "interrupted" }`: the turn stopped |
@@ -8243,7 +8247,7 @@ stops, and its outcome leaves with the process.
 | `turn` | The agent's connector takes no turn from its owner, or none now | `unimplemented`, `not-executed` |
 | `turn` | `images` is present and the agent's harness takes no images | `unimplemented`, `not-executed` |
 | `turn` | `text` is empty and `images` is absent | `bad-request`, `not-executed` |
-| `turn` | The agent is stopping | `unavailable`, `not-executed` |
+| `turn` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `turn` | 8 commands and turns are `queued` | `resource-exhausted`, `not-executed` |
 | `turn` | Otherwise | `ok`, with `{ id }`, at once. The turn is `queued`. |
 | `usage` | The agent's connector reports no usage, or none now | `ok`, with `{ supported: false }` |
@@ -8297,7 +8301,7 @@ stops, and its outcome leaves with the process.
 | `turn-now` | `images` is given and the harness takes none | `unimplemented`, `not-executed` |
 | `turn-now` | `text` is empty and no image is given | `bad-request`, `not-executed` |
 | `turn-now` | `id` is given with `text` or `images` | `bad-request`, `not-executed` |
-| `turn-now` | The agent is stopping | `unavailable`, `not-executed` |
+| `turn-now` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `turn-now` | Under 11 s of the request's time is left | `unavailable`, `not-executed` |
 | `turn-now` | `key` names other words or another item, or was used with the other input form | `bad-request`, `not-executed`, with one `turn-now-key-conflict` detail `{ kind, heldId }` |
 | `turn-now` | `key` names the same words or item using the same form, or the request is a second delivery of the same envelope `id` | the first request's answer; no queue change or stop |
@@ -8311,7 +8315,7 @@ stops, and its outcome leaves with the process.
 | `queue-move` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
 | `queue-move` | The mesh does not authenticate the owner | `unimplemented`, `not-executed` |
 | `queue-move` | `before` is `id` | `bad-request`, `not-executed` |
-| `queue-move` | The agent is stopping | `unavailable`, `not-executed` |
+| `queue-move` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `queue-move` | The envelope `id`, from the same caller, is still bound, and the request's fingerprint and `key` both equal those bound | the first answer; no queue change |
 | `queue-move` | The envelope `id`, from the same caller, is still bound, and the fingerprint or `key` differs | `bad-request`, `not-executed`; no queue change, and the binding stands |
 | `queue-move` | `key` names the same fingerprint | the first answer; no queue change |
