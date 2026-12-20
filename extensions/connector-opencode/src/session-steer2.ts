@@ -11,7 +11,7 @@
  * Served only on a published stable release inside the range read, the version of the binary the
  * launch started, and only once the owned session is attached.
  */
-import { SessionSteerRefused, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
+import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { ownerMessageId } from "./sent-runs.js";
@@ -48,9 +48,10 @@ export function admittedChanged(item: AdmittedItem, text: string): boolean {
 
 /** A refusal OpenCode answers before its prompt hooks run: the session is closed, or the request
  *  body failed validation. Anything else may follow an effect: a hook's own refusal, and a session
- *  not found, which OpenCode can answer after it stored the words. */
+ *  not found, which OpenCode can answer after its prompt hooks ran and a staged revert was committed. */
 export function refusedBeforeHooks(e: unknown): boolean {
   if (!(e instanceof OpenCodeHttpError)) return false;
+  // Matched on OpenCode's message text. If that text changes, the refusal reads as unknown, which is safe.
   if (e.status === 409 && e.tag === "ConflictError" && e.message.includes("Session is closed and read-only")) return true;
   return e.status === 400 && e.tag === "InvalidRequestError" && (e.kind === "Payload" || e.field === "sessionID");
 }
@@ -72,8 +73,11 @@ export interface SessionSteer2Deps {
   readonly passThrough: Set<string>;
   /** Why the seat takes no new work now: stopping, quiescing or asleep. */
   asleep(): string | undefined;
-  /** A send in flight counts as a native hook from just before its `POST` until the `POST` settles. */
+  /** A send in flight counts as a native hook from just before its `POST` until OpenCode answers it,
+   *  or, when the `POST`'s own time limit passes unanswered, until OpenCode reports the session idle. */
   hook(): () => void;
+  /** Whether OpenCode reports `session` idle now. */
+  idle(session: string): Promise<boolean>;
 }
 
 export interface SessionSteer2 {
@@ -82,11 +86,40 @@ export interface SessionSteer2 {
   event(ev: OpenCode2Event): void;
   /** The owned session may have attached or gone. */
   changed(): void;
+  /** How many sends hold the seat busy now. */
+  inFlight(): number;
+  /** Resolves true once no send holds the seat busy, or false when `ms` passes first. */
+  settled(ms: number): Promise<boolean>;
 }
+
+/** The seat's `idle` while session steers may be in flight: a turn's end publishes idle only when no
+ *  send is in flight, and one it held back goes out when the last send settles. */
+export class IdleGate {
+  private held = false;
+  constructor(private readonly inFlight: () => number, private readonly publish: () => Promise<void>) {}
+  /** A turn ended. */
+  async turnEnded(): Promise<void> {
+    if (this.inFlight() > 0) this.held = true;
+    else await this.publish();
+  }
+  /** A send settled. `running` says a turn runs again, which publishes its own status. */
+  settled(running: boolean): void {
+    if (!this.held || this.inFlight() > 0) return;
+    this.held = false;
+    if (!running) void this.publish();
+  }
+}
+
+/** How long OpenCode has to answer a session-steer `POST`. */
+export const SESSION_STEER_POST_MS = 10_000;
+/** How often an unanswered `POST` asks OpenCode whether the session is idle. */
+const IDLE_PROBE_MS = 2_000;
 
 export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
   const release = sessionSteerRelease(deps.version);
-  const waiting = new Map<string, { session: string; text: string; done(s: SessionSteerSignal): void }>();
+  const waiting: Waiting = new Map();
+  const held = new Set<{ release(): void }>();
+  const settledWaiters = new Set<() => void>();
   let notify = (): void => {};
   let deleted: string | undefined;
   const unsupported = (): string | undefined => {
@@ -101,40 +134,31 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     if (!w || session !== w.session || item?.type !== "user") return;
     w.done({ state: "queued", ...(admittedChanged(item, w.text) ? { changed: true } : {}) });
   };
-  const dispatcher: SessionSteerDispatcher = {
-    unsupported,
-    refuseNow: () => deps.asleep(),
-    reach: () => "next-request",
-    watch: (changed) => { notify = changed; },
-    send: ({ id, text }, _handedOver, signal) => new Promise<SessionSteerSignal>((resolve, reject) => {
-      const session = deps.session();
-      if (!session || unsupported() !== undefined) return reject(new SessionSteerRefused(unsupported() ?? "the OpenCode session is not attached"));
-      const messageId = ownerMessageId(id);
-      const end = (): void => { waiting.delete(messageId); deps.passThrough.delete(messageId); };
-      // Listen first, then write: the enqueue event can come before the reply.
-      waiting.set(messageId, { session, text, done: (s) => { end(); resolve(s); } });
-      deps.passThrough.add(messageId);
-      signal.addEventListener("abort", end, { once: true });
-      const released = deps.hook();
-      deps.api<{ data?: AdmittedItem & { id?: unknown; sessionID?: unknown } } | undefined>(
-        `/api/session/${encodeURIComponent(session)}/prompt`,
-        { method: "POST", body: JSON.stringify({ id: messageId, text, delivery: "steer" }), signal },
-        10_000,
-      ).then(
-        (reply) => { if (reply?.data?.id === messageId) admitted(messageId, reply.data.sessionID, reply.data); },
-        (e: unknown) => {
-          if (!waiting.has(messageId)) return;
-          end();
-          reject(refusedBeforeHooks(e) ? new SessionSteerRefused((e as Error).message) : e);
-        },
-      ).finally(released);
-    }),
+  /** Hold the seat busy for one `POST`. Released on OpenCode's answer, or on its idle report. */
+  const hold = (session: string): { release(): void; unanswered(): void } => {
+    const released = deps.hook();
+    let probe: ReturnType<typeof setTimeout> | undefined;
+    const entry = {
+      release: () => {
+        if (!held.delete(entry)) return;
+        clearTimeout(probe);
+        released();
+        if (held.size === 0) for (const w of [...settledWaiters]) w();
+      },
+    };
+    held.add(entry);
+    const ask = (): void => {
+      probe = setTimeout(() => void deps.idle(session).then((idle) => (idle ? entry.release() : ask()), ask), IDLE_PROBE_MS);
+      probe.unref?.();
+    };
+    return { release: entry.release, unanswered: ask };
   };
+  const dispatcher = sessionSteerDispatcher(deps, unsupported, waiting, admitted, hold, (f) => { notify = f; });
   return {
     dispatcher,
     event(ev) {
       if (ev.type === "session.deleted") {
-        const id = (ev.data as { info?: { id?: unknown } } | undefined)?.info?.id;
+        const id = (ev.data as { sessionID?: unknown } | undefined)?.sessionID;
         if (typeof id === "string" && id === deps.session()) { deleted = id; notify(); }
         return;
       }
@@ -143,5 +167,71 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
       if (typeof d.inboxID === "string") admitted(d.inboxID, d.sessionID, d.item as AdmittedItem | undefined);
     },
     changed: () => notify(),
+    inFlight: () => held.size,
+    settled: (ms) => {
+      if (held.size === 0) return Promise.resolve(true);
+      return new Promise<boolean>((resolve) => {
+        const done = (ok: boolean): void => { settledWaiters.delete(onSettled); clearTimeout(timer); resolve(ok); };
+        const onSettled = (): void => done(true);
+        settledWaiters.add(onSettled);
+        const timer = setTimeout(() => done(false), ms);
+        timer.unref?.();
+      });
+    },
   };
 }
+
+type Waiting = Map<string, { session: string; text: string; done(s: SessionSteerSignal): void }>;
+
+/** The dispatcher. The `POST` runs until OpenCode answers it or its own time limit passes: the lane's
+ *  abort detaches the waiter only. The message id stays passed through until the `POST` settles, so
+ *  Cotal's prompt hook lets it in whatever the order of reply and event. */
+function sessionSteerDispatcher(
+  deps: SessionSteer2Deps,
+  unsupported: () => string | undefined,
+  waiting: Waiting,
+  admitted: (messageId: string, session: unknown, item: AdmittedItem | undefined) => void,
+  hold: (session: string) => { release(): void; unanswered(): void },
+  watch: (f: () => void) => void,
+): SessionSteerDispatcher {
+  return {
+    unsupported,
+    refuseNow: () => deps.asleep(),
+    reach: () => "next-request",
+    as: () => "user",
+    watch,
+    send: ({ id, text }, _handedOver, signal) => new Promise<SessionSteerSignal>((resolve, reject) => {
+      const session = deps.session();
+      const cause = unsupported();
+      if (!session || cause !== undefined) return reject(new SessionSteerUnserved(cause ?? "the OpenCode session is not attached"));
+      const messageId = ownerMessageId(id);
+      const detach = (): void => { waiting.delete(messageId); };
+      // Listen first, then write: the enqueue event can come before the reply.
+      waiting.set(messageId, { session, text, done: (s) => { detach(); resolve(s); } });
+      deps.passThrough.add(messageId);
+      signal.addEventListener("abort", detach, { once: true });
+      const busy = hold(session);
+      deps.api<{ data?: AdmittedItem & { id?: unknown; sessionID?: unknown } } | undefined>(
+        `/api/session/${encodeURIComponent(session)}/prompt`,
+        { method: "POST", body: JSON.stringify({ id: messageId, text, delivery: "steer" }) },
+        SESSION_STEER_POST_MS,
+      ).then(
+        (reply) => {
+          busy.release();
+          if (reply?.data?.id === messageId) admitted(messageId, reply.data.sessionID, reply.data);
+        },
+        (e: unknown) => {
+          // A time limit passed with no answer: OpenCode may still admit the words.
+          if (isTimeout(e)) busy.unanswered();
+          else busy.release();
+          if (!waiting.has(messageId)) return;
+          detach();
+          reject(refusedBeforeHooks(e) ? new SessionSteerRefused((e as Error).message) : e);
+        },
+      ).finally(() => deps.passThrough.delete(messageId));
+    }),
+  };
+}
+
+/** The fetch time limit's own error, as `AbortSignal.timeout` raises it. */
+const isTimeout = (e: unknown): boolean => (e as { name?: unknown } | undefined)?.name === "TimeoutError";

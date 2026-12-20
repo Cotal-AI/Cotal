@@ -284,9 +284,10 @@ export interface Mesh {
   runNativeAction?(seat: SeatRef, runtimeId: string, args: NativeActionCall): Promise<NativeActionOutput>;
   /** Hand the owner's words once to the seat's harness session (SPEC 13.22 `session-steer`) at the
    *  process `runtimeId` names, for a new send and for a repeat alike, so a repeat never reaches a
-   *  process that replaced the one the first request went to. Gives the agent 15 s. Never retried
-   *  here. Rejects with {@link AgentCallFailed}; only `not-executed` proves nothing was sent. */
-  sessionSteer?(seat: SeatRef, runtimeId: string, args: { readonly text: string; readonly key: string }): Promise<SessionSteerOutput>;
+   *  process that replaced the one the first request went to. A repeat sets `lookup`, so it never
+   *  sends the words. Gives the agent 15 s. Never retried here. Rejects with {@link AgentCallFailed};
+   *  only `not-executed` proves nothing was sent. */
+  sessionSteer?(seat: SeatRef, runtimeId: string, args: { readonly text: string; readonly key: string; readonly lookup?: true }): Promise<SessionSteerOutput>;
   /** Read how far a native action got (SPEC 13.22 `native-action-state`) at the process that took it. */
   readNativeActionState?(seat: SeatRef, runtimeId: string, args: NativeActionStateCall): Promise<NativeActionOutput>;
   /** The saved sessions a harness keeps for `cwd` on one Manager's host, before any seat exists

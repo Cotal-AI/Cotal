@@ -458,9 +458,11 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   "Not sent" with the reason. "Not sent" comes only from a first request's `not-executed` refusal.
   Each request gives the agent 15 s. `sessionSteerRepeatable(key)` says whether an item may be
   repeated: only while its outcome is not known, and only within 15 minutes. Pass its `key` with the
-  same text: the repeat goes to the process the key first went to, and either gets the agent's
-  recorded answer or, when the first request never reached the agent, sends the words for the first
-  time. Either way they reach the agent at most once. A repeat's own refusal keeps the item's label.
+  same text: the repeat goes to the process the key first went to as a lookup, gets the agent's
+  recorded answer, and never sends the words. When the agent has no record, the item reads "Not known
+  if it arrived. The agent has no record of it." The person can then send again, which is a new key.
+  A repeat's own refusal keeps the item's label. It adds "The check could not reach the agent." only
+  when no reply came from the agent.
   A key the agent refused before sending is forgotten. The session never falls back to `steer` or
   `turn`.
 - A turn or command can appear in the read-back list before its reply arrives. The first

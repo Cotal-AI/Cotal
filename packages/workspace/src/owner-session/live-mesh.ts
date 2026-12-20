@@ -558,7 +558,7 @@ function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "o
     },
 
     async sessionSteer(seat, runtimeId, args) {
-      return (await pinned(seat, runtimeId, AGENT_CMD_SESSION_STEER, { text: args.text, key: args.key }, SESSION_STEER_CALL_MS)) as SessionSteerOutput;
+      return (await pinned(seat, runtimeId, AGENT_CMD_SESSION_STEER, { text: args.text, key: args.key, ...(args.lookup ? { lookup: true } : {}) }, SESSION_STEER_CALL_MS)) as SessionSteerOutput;
     },
 
     async readNativeActionState(seat, runtimeId, args) {

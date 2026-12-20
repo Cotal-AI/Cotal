@@ -5,14 +5,17 @@
  *
  * The agent dispatches a key at most once and keeps its answer at least 15 minutes, on the runtime
  * that took it. So the session repeats a key only for a send whose outcome is not known, only to that
- * same runtime, and only within {@link SESSION_STEER_REPEAT_MS} of the first request. A repeat either
- * gets the agent's recorded answer or, when the first request never reached the agent, sends the words
- * for the first time; either way they reach it at most once. It never sends the words under a new key
- * on its own and never falls back to `steer` or `turn`.
+ * same runtime, and only within {@link SESSION_STEER_REPEAT_MS} of the first request. A repeat is
+ * always a lookup: it gets the agent's recorded answer, or `not-found` when the agent has none, and
+ * never sends the words. It never sends the words under a new key on its own and never falls back to
+ * `steer` or `turn`.
  */
 import type { SessionSteerOutput } from "@cotal-ai/core/agent-contract";
 import { steerKey } from "./steer.js";
 import { CallRefused, type ProcessPin } from "./transport.js";
+
+/** The detail kind of a call no responder answered (SPEC 13.3). */
+const EP_UNANSWERED = "ai.cotal.ep.unanswered";
 
 /** How long after the first request the session may repeat its key. */
 export const SESSION_STEER_REPEAT_MS = 15 * 60_000;
@@ -33,8 +36,10 @@ export interface SessionSteerItem {
   readonly output?: SessionSteerOutput;
   /** Why it was not sent, or why its arrival is not known. */
   readonly reason?: string;
-  /** A repeat to check this send was itself refused, so the check could not reach the agent. */
+  /** A repeat to check this send got no reply from the agent at all. */
   readonly checkFailed?: true;
+  /** A repeat to check this send found that the agent holds no record of it. */
+  readonly noRecord?: true;
 }
 
 const monotonic = (): number => globalThis.performance.now();
@@ -44,7 +49,9 @@ export function sessionSteerLabel(item: SessionSteerItem): string {
   switch (item.shown) {
     case "sent": return item.output?.changed ? "Sent. The agent's harness changed the message before taking it." : "Sent";
     case "handed-over": return "Handed to the agent, not confirmed yet";
-    case "not-known": return item.checkFailed ? "Not known if it arrived. The check could not reach the agent." : "Not known if it arrived";
+    case "not-known":
+      return item.noRecord ? "Not known if it arrived. The agent has no record of it."
+        : item.checkFailed ? "Not known if it arrived. The check could not reach the agent." : "Not known if it arrived";
     default: return `Not sent: ${item.reason ?? "the agent refused it"}`;
   }
 }
@@ -57,6 +64,17 @@ export function shownOf(answer: { output: SessionSteerOutput } | { error: unknow
   const reason = e instanceof Error ? e.message : String(e);
   if (e instanceof CallRefused && e.outcome === "not-executed") return { shown: "not-sent", reason };
   return { shown: "not-known", reason };
+}
+
+/** Whether a refused lookup got no reply from the agent: no responder, a publish the broker refused,
+ *  or no reply within the request's time. A lookup never reaches the agent's stopping or busy checks,
+ *  so an `unavailable`, `not-executed` on one is the route's. A refusal the agent sent is not one. */
+export function unreached(e: unknown): boolean {
+  if (!(e instanceof CallRefused)) return true;
+  return e.details?.some((d) => d.kind === EP_UNANSWERED) === true
+    || e.code === "deadline-exceeded"
+    || (e.code === "unavailable" && e.outcome === "not-executed")
+    || (e.code === "permission-denied" && /refused by the broker/i.test(e.message));
 }
 
 /** The keys the session made, with where and when each first went. */
@@ -126,13 +144,15 @@ export async function sendSessionSteer(
   const k = key ?? keys.fresh(pin, text);
   let item: SessionSteerItem;
   try {
-    const output = (await call({ text, key: k }, pin)) as SessionSteerOutput;
+    const output = (await call(key === undefined ? { text, key: k } : { text, key: k, lookup: true }, pin)) as SessionSteerOutput;
     item = { key: k, text, pin, output, ...shownOf({ output }) };
   } catch (error) {
     const shown = shownOf({ error });
     if (key !== undefined) {
-      // A repeat's own refusal says nothing about the first request: it keeps its earlier label.
-      item = { key: k, text, pin, shown: "not-known", ...(shown.reason !== undefined ? { reason: shown.reason } : {}), checkFailed: true };
+      // A lookup's refusal says nothing about the first request: it keeps "not known", never "not sent".
+      const noRecord = error instanceof CallRefused && error.code === "not-found" && !unreached(error);
+      item = { key: k, text, pin, shown: "not-known", ...(shown.reason !== undefined ? { reason: shown.reason } : {}),
+        ...(noRecord ? { noRecord: true as const } : unreached(error) ? { checkFailed: true as const } : {}) };
     } else {
       if (shown.shown === "not-sent") keys.forget(k);
       item = { key: k, text, pin, ...shown };

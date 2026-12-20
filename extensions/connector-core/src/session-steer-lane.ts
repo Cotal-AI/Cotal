@@ -8,8 +8,9 @@
  * with one key the second always sees the first's record.
  *
  * Replay is by key only. A key binds at dispatch, to the caller principal, the addressed lifecycle,
- * the runtime and the text, and keeps the answer once it is given. A refusal before dispatch binds
- * and keeps nothing. A repeat whose answer is not given yet waits for it within its own request
+ * the runtime and the text, and keeps the answer once it is given. A bound key is answered from its
+ * record before anything else is checked about the agent. A lookup never dispatches: with no record it
+ * is `not-found`. A refusal before dispatch binds and keeps nothing. A repeat whose answer is not given yet waits for it within its own request
  * time, and never dispatches. A record is kept at least {@link SESSION_STEER_KEEP_MS} after its
  * answer; at {@link SESSION_STEER_KEYS_MAX} records the oldest past that is reclaimed, and with none
  * the request is refused. A reclaimed key is forgotten.
@@ -44,6 +45,11 @@ export class SessionSteerRefused extends Error {
   override readonly name = "SessionSteerRefused";
 }
 
+/** The connector found at the send that it does not serve `session-steer` now. It wrote nothing. */
+export class SessionSteerUnserved extends Error {
+  override readonly name = "SessionSteerUnserved";
+}
+
 /** What a connector provides to serve `session-steer`. */
 export interface SessionSteerDispatcher {
   /** Why the connector does not serve now, or undefined while it does: the version check passed and
@@ -59,6 +65,8 @@ export interface SessionSteerDispatcher {
   refuseNow?(): string | undefined;
   /** The earliest boundary where the harness can add the words, when the connector can say. */
   reach?(): "next-request" | "tool-boundary" | undefined;
+  /** How the words show in the harness's own record, when the connector can say. */
+  as?(): "user" | "note" | undefined;
   /** Called once when the endpoint opens; the connector calls `changed` whenever {@link unsupported}
    *  may have changed, so presence follows it. */
   watch?(changed: () => void): void;
@@ -78,6 +86,8 @@ export interface SessionSteerRequest {
   /** The request's deadline, and when it arrived, on the lane's clock. */
   readonly deadlineMs: number;
   readonly receivedAt: number;
+  /** Only read the key's record: never dispatch. */
+  readonly lookup?: boolean;
 }
 
 export type SessionSteerAnswer =
@@ -88,6 +98,7 @@ export type SessionSteerAnswer =
 export interface SessionSteerAttachment {
   served(): boolean;
   reach(): "next-request" | "tool-boundary" | undefined;
+  as(): "user" | "note" | undefined;
   send(req: SessionSteerRequest, signal?: AbortSignal): Promise<SessionSteerAnswer>;
   detach(): void;
 }
@@ -142,6 +153,7 @@ export class SessionSteerLane {
     return {
       served,
       reach: () => (served() ? dispatcher?.reach?.() : undefined),
+      as: () => (served() ? dispatcher?.as?.() : undefined),
       send: (req, signal) => this.send({ dispatcher, authed, open: () => open && signal?.aborted !== true }, req),
       detach: () => { open = false; },
     };
@@ -153,15 +165,17 @@ export class SessionSteerLane {
   get busy(): boolean { return this.slot !== undefined; }
 
   private send(a: { dispatcher: SessionSteerDispatcher | undefined; authed: boolean; open(): boolean }, req: SessionSteerRequest): Promise<SessionSteerAnswer> {
-    const cause = a.dispatcher?.unsupported();
     if (!a.authed) return Promise.resolve(refuse("unimplemented", "this mesh does not authenticate the owner caller, so this agent serves no session steer"));
-    if (!a.dispatcher || cause !== undefined)
-      return Promise.resolve(refuse("unimplemented", `this agent's connector serves no session steer${cause ? ` now: ${cause}` : ""}`));
     if (req.self) return Promise.resolve(refuse("permission-denied", "an agent never steers its own session"));
     if (!isWellFormedUnicode(req.text) || codePoints(req.text) > 16384)
       return Promise.resolve(refuse("bad-request", "the text must be 1 to 16,384 code points of well-formed Unicode"));
+    // A bound key answers from its record, even once the connector stops serving or the agent stops.
     const bound = this.keys.get(req.key);
     if (bound) return this.repeat(bound, req);
+    if (req.lookup) return Promise.resolve(refuse("not-found", "this agent has no record of that key; nothing was sent"));
+    const cause = a.dispatcher?.unsupported();
+    if (!a.dispatcher || cause !== undefined)
+      return Promise.resolve(refuse("unimplemented", `this agent's connector serves no session steer${cause ? ` now: ${cause}` : ""}`));
     return this.admit(a.dispatcher, a.open, req);
   }
 
@@ -233,6 +247,7 @@ export class SessionSteerLane {
     call.then(
       (s) => answer({ ok: true, output: { id: bound.id, state: s.state, ...(s.changed ? { changed: true as const } : {}) } }),
       (e: unknown) => {
+        if (e instanceof SessionSteerUnserved) return answer(refuse("unimplemented", `this agent's connector serves no session steer now: ${e.message}`));
         if (e instanceof SessionSteerRefused) return answer(refuse("failed-precondition", `the harness refused the words before taking them: ${e.message}`));
         this.opts.warn?.(`session steer ${bound.id}: ${String((e as Error)?.message ?? e)}`);
         answer(UNKNOWN("the harness answered with an error that does not show whether it took them"));

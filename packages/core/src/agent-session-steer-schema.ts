@@ -10,7 +10,8 @@ export const AGENT_SESSION_STEER_KEY_CONFLICT_DETAIL = "ai.cotal.agent.session-s
 
 /** What the agent proved about the words: the native signal it answered at. */
 export type SessionSteerState = "queued" | "inserted" | "turn-started" | "handed-over";
-export interface SessionSteerInput { text: string; key: string }
+/** `lookup: true` only reads the key's record: it never dispatches, and a key with no record is `not-found`. */
+export interface SessionSteerInput { text: string; key: string; lookup?: true }
 export interface SessionSteerOutput { id: string; state: SessionSteerState; changed?: true }
 /** `heldId` names the send the key is bound to. */
 export interface SessionSteerKeyConflictDetail { kind: typeof AGENT_SESSION_STEER_KEY_CONFLICT_DETAIL; heldId: string }
@@ -31,6 +32,7 @@ const closed = (required: string[], properties: Record<string, unknown>) =>
 export const AGENT_SESSION_STEER_INPUT_SCHEMA = freeze(closed(["text", "key"], {
   text: { type: "string", minLength: 1, maxLength: AGENT_SESSION_STEER_TEXT_MAX },
   key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
+  lookup: { const: true },
 }));
 export const AGENT_SESSION_STEER_OUTPUT_SCHEMA = freeze(closed(["id", "state"], {
   id: { type: "string", pattern: "^[a-z2-7]{26}$" },

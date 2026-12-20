@@ -174,8 +174,7 @@ export async function openAgentEndpoint(
       const nativeFlagsNow = native.flags();
       const sessionSteered = sessionSteer?.served() === true;
       const reach = sessionSteered ? sessionSteer?.reach() : steerFor.reach();
-      // The owner's words go to the session as the person's own message.
-      const steerAs = sessionSteered ? "user" : steerFor.as();
+      const steerAs = sessionSteered ? sessionSteer?.as() : steerFor.as();
       ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(opts.dispatcher?.sessionSteer ? { sessionSteer: sessionSteered } : {}),
         ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
         nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
