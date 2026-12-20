@@ -114,6 +114,8 @@
  *      U's invocation id), the administrator unit refuses `refused unresolved` at check: nothing fetched or installed, no record
  *      changed;
  *  W78 control: with U, a dpkg hold on cotal stops the administrator unit as `refused held`, nothing fetched, no record changed;
+ *  W82 control: with U, an APT pin that keeps cotal at its installed version (APT's candidate under the pins is the installed
+ *      version while a newer signed one exists, as in W56) stops the administrator unit the same way;
  *  W79 RED: with U and the install lock held by another process (flock on the state folder's lock for 20 s), the administrator
  *      unit refuses `refused unresolved` at check rather than waiting for the lock: nothing fetched or installed, no record changed;
  *  W80 RED: a run that ended installed whose last-installed pointer still names the run before it (only a pointer proves an
@@ -141,7 +143,8 @@
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
- * Needs docker and the debian:12 image. Run: tsx bin/smoke/linux-package-worker.smoke.ts
+ * Needs docker and the debian:12 image. Run: tsx bin/smoke/linux-package-worker.smoke.ts. With --image it prints that image
+ * reference and exits, which is how desktop.yml's package-update-worker job pulls it.
  */
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -150,14 +153,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
+const IMAGE = "debian:12";
+// The workflow pulls the image this suite runs by asking for it here, so the reference is written once.
+if (process.argv.includes("--image")) { console.log(IMAGE); process.exit(0); }
 if (process.platform !== "linux") skipSuite("the package worker is Linux only");
 if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).status !== 0) skipSuite("docker is not available");
 
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
-const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 85;
+const EXPECTED_CELLS = 86;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -453,6 +458,7 @@ const names = {
   w79: "with an unresolved earlier install and the install lock held, the administrator unit refuses instead of waiting",
   w80: "a run that ended installed but whose last-installed pointer lags is unresolved: a plain install refuses",
   w81: "a run stopped before the install command, with both pointers on the proven install, does not trip the gate",
+  w82: "with an unresolved earlier install, an APT pin keeping the installed version still stops the administrator unit as held",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -1024,6 +1030,8 @@ try {
   };
   adminPaused(names.w77, "unresolved_admin_unit_active", u => ({ STANDIN_UNIT_STATE: "activating", STANDIN_UNIT_INVOCATION: u }), "refused", "unresolved");
   adminPaused(names.w78, "unresolved_admin_held", () => STANDIN_HOLD("cotal"), "refused", "held");
+  // After U the stand-in reports U's candidate, 0.208.0, as installed; the pin keeps APT's candidate there while 0.209.0 is signed.
+  adminPaused(names.w82, "unresolved_admin_pinned", () => ({ STANDIN_NEWEST: "0.209.0", STANDIN_CANDIDATE: "0.208.0" }), "refused", "held");
   adminPaused(names.w79, "unresolved_admin_lock_held", () => ({}), "refused", "unresolved",
     box => shell(box, `(flock ${STATE}/lock sleep 20 &) ; for i in $(seq 1 50); do flock -n ${STATE}/lock true || exit 0; sleep 0.1; done; exit 1`).status === 0);
   inBoxWhy(names.w80, box => {
