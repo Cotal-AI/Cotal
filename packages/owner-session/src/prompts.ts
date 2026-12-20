@@ -234,11 +234,11 @@ export class PromptList {
   private readonly tombstones = new Map<string, { state: PromptState; after: number }>();
   /** Prompts that were open or sent when the list on hand was dropped, by id. */
   private readonly away = new Map<string, UnreachablePrompt>();
-  /** Prompts whose outcome the reader knows, by id, oldest first: what a reader is shown. */
-  private readonly closedRows = new Map<string, ClosedPrompt>();
-  /** Every known closed state, by id, kept past a dropped list and past a shown row's eviction, so a
-   *  later list or reply always ranks against it and a closed prompt never shows open again. */
-  private readonly outcomes = new Map<string, PromptState>();
+  /** Every known closed state, by id, oldest learned first, with what a shown row needs. It is rank
+   *  memory, kept past a dropped list, so a later list or reply always ranks against it and a closed
+   *  prompt never shows open again. What is shown is derived from it and the current list by
+   *  {@link closed}; nothing is evicted from view by the order outcomes were learned in. */
+  private readonly outcomes = new Map<string, { state: PromptState; title: string; runtime: string }>();
 
   /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
    *  reader has seen, else the list's. */
@@ -315,21 +315,17 @@ export class PromptList {
       this.away.set(id, { ...row, why: "replaced", label: PROMPT_REPLACED_LABEL });
   }
 
-  /** Keep a known outcome, so a reader can show it. A row is inserted only when the prompt's kept
-   *  state changes to closed: a closed state is final, so a list or reply that names a prompt already
-   *  known closed leaves the rows alone, also when its shown row was evicted earlier. Re-reading a list
-   *  therefore never evicts a newer outcome. */
+  /** Remember a known outcome for ranking. A closed state is final, so an outcome already known is
+   *  left as it is, in its place. */
   private closedSeen(id: string, title: string, runtime: string, state: PromptState): void {
-    if (state.kind !== "closed" || this.outcomes.get(id)?.kind === "closed") return;
-    this.outcomes.set(id, state);
+    if (state.kind !== "closed" || this.outcomes.has(id)) return;
+    this.outcomes.set(id, { state, title, runtime });
     while (this.outcomes.size > OUTCOMES_KEPT_MAX) this.outcomes.delete(this.outcomes.keys().next().value!);
-    this.closedRows.set(id, { id, title, runtime, state, label: promptOutcomeLabel(state)! });
-    while (this.closedRows.size > CLOSED_PROMPTS_MAX) this.closedRows.delete(this.closedRows.keys().next().value!);
   }
 
   /** `state` ranked with the outcome known for `id`, if any. */
   private withKnown(id: string, state: PromptState | undefined): PromptState | undefined {
-    const known = this.outcomes.get(id);
+    const known = this.outcomes.get(id)?.state;
     return known === undefined ? state : laterState(state, known);
   }
 
@@ -488,7 +484,7 @@ export class PromptList {
    *  outcome is known is never among them. */
   open(): { id: string; digest: string; title: string; state: PromptState }[] {
     return (this.list?.open ?? [])
-      .filter((s) => this.outcomes.get(s.id)?.kind !== "closed")
+      .filter((s) => !this.outcomes.has(s.id))
       .map((s) => ({ id: s.id, digest: s.digest, title: s.title, state: this.states.get(s.id) ?? s.state }))
       .filter((s) => s.state.kind !== "closed");
   }
@@ -499,11 +495,34 @@ export class PromptList {
     return [...this.away.values()];
   }
 
-  /** The prompts whose outcome the reader knows, oldest first, each with its outcome words: those a
-   *  list named closed, those a list still names open whose kept state closed, and kept prompts that
-   *  had closed by the time their runtime listed them again. At most {@link CLOSED_PROMPTS_MAX}. */
+  /** The prompts whose outcome the reader knows, each with its outcome words, derived each time and
+   *  at most {@link CLOSED_PROMPTS_MAX}. First the closed prompts the current list names, in the list's
+   *  order (the seat lists them oldest closed first), each ranked with what is known, followed by those
+   *  it still names open whose outcome a reply has since made known, which closed after that list; when
+   *  these exceed the bound, the oldest go. Then, while room is left, the known outcomes for prompts the
+   *  current list does not name (a replaced runtime's kept prompt, a reply that closed a prompt), newest
+   *  first. `outcomes` decides only ranks, never which row a list's own rows lose to: re-reading an
+   *  unchanged list gives the same rows. */
   closed(): ClosedPrompt[] {
-    return [...this.closedRows.values()];
+    const fromList: ClosedPrompt[] = [];
+    const named = new Set<string>();
+    const row = (id: string, title: string, runtime: string, state: PromptState): ClosedPrompt =>
+      ({ id, title, runtime, state, label: promptOutcomeLabel(state)! });
+    const list = this.list;
+    if (list) {
+      for (const s of [...list.closed, ...list.open]) named.add(s.id);
+      for (const s of list.closed) fromList.push(row(s.id, s.title, list.runtime.id, this.withKnown(s.id, laterState(this.states.get(s.id), s.state))!));
+      for (const s of list.open) {
+        const known = this.outcomes.get(s.id);
+        if (known) fromList.push(row(s.id, s.title, list.runtime.id, known.state));
+      }
+    }
+    const rows = fromList.slice(-CLOSED_PROMPTS_MAX);
+    for (const [id, known] of [...this.outcomes].reverse()) {
+      if (rows.length >= CLOSED_PROMPTS_MAX) break;
+      if (!named.has(id)) rows.push(row(id, known.title, known.runtime, known.state));
+    }
+    return rows;
   }
 
   /** The runtime the list belongs to. */
