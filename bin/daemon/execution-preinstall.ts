@@ -6,6 +6,7 @@ import { pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, preflightInstalledDaemon } from "./install.js";
 import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
+import { whileWorkerSwitches } from "./update-switch-wait.js";
 import { processBirth } from "./lifetime.js";
 import { withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { linuxUpdateStopConsent, usesHostedGenerationWatcher, waitForHostedHandoff, waitForLegacySeats } from "./update-watcher-admission.js";
@@ -52,7 +53,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces, occupied: 0, admission };
       }
-      const workflow = active.length ? await pendingHostedWorkflow(daemonPaths()) : undefined;
+      const workflow = active.length ? await whileWorkerSwitches(daemonPaths(), () => pendingHostedWorkflow(daemonPaths())) : undefined;
       if (workflow) {
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces: active.map(manager => manager.space), occupied: 0, admission: { ...deferred(workflow), hostedSpaces: active.map(manager => manager.space) } };
