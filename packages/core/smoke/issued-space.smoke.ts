@@ -176,6 +176,62 @@ cell("S4", "any other starter makes the admission unreadable", 22, (ok) => {
   }
 });
 
+const ownRecord = () => ({ kind: "agent", id: goodAgent });
+const notRecord = "admission starter must be a plain record";
+const badKindMessage = "admission starter kind must be agent or person";
+const badAgentId = "admission starter agent id is malformed";
+const notData = (key: string) => `admission starter ${key} must be an own enumerable data property`;
+const nullPrototypeRecord = (): Record<string, string> => {
+  const record: Record<string, string> = Object.create(null);
+  record.kind = "agent";
+  record.id = goodAgent;
+  return record;
+};
+
+cell("S5", "an inherited kind or id is not a starter field", 5, (ok) => {
+  ok(() => readsStarter(ownRecord()));
+  ok(() => assert.equal(canonicalJson(admissionSnapshot(withStarter(nullPrototypeRecord())).starter), canonicalJson(ownRecord())));
+  ok(() => refuses(Object.create(ownRecord()), badKindMessage));
+  ok(() => refuses(Object.assign(Object.create({ id: goodAgent }), { kind: "agent" }), badAgentId));
+  ok(() => refuses(Object.assign(Object.create({ kind: "agent" }), { id: goodAgent }), badKindMessage));
+});
+
+cell("S6", "a class instance or a record with another prototype is not a starter", 3, (ok) => {
+  class Entity { kind = "agent"; id = goodAgent; }
+  ok(() => readsStarter(ownRecord()));
+  ok(() => refuses(new Entity(), notRecord));
+  ok(() => refuses(Object.assign(Object.create({}), ownRecord()), notRecord));
+});
+
+cell("S7", "a non-enumerable member is not a starter field", 4, (ok) => {
+  const hidden = (key: string): object => Object.defineProperty(ownRecord(), key, { value: 1, enumerable: false });
+  const concealed = (key: "kind" | "id"): object => {
+    const record = ownRecord();
+    return Object.defineProperty(record, key, { value: record[key], enumerable: false });
+  };
+  ok(() => readsStarter(ownRecord()));
+  ok(() => refuses(hidden("hidden"), "admission starter carries an unsupported field hidden"));
+  ok(() => refuses(concealed("kind"), notData("kind")));
+  ok(() => refuses(concealed("id"), notData("id")));
+});
+
+cell("S8", "a symbol member is not a starter field", 3, (ok) => {
+  const tag = Symbol("extra");
+  const message = "admission starter carries an unsupported field Symbol(extra)";
+  ok(() => readsStarter(ownRecord()));
+  ok(() => refuses({ ...ownRecord(), [tag]: 1 }, message));
+  ok(() => refuses(Object.defineProperty(ownRecord(), tag, { value: 1, enumerable: false }), message));
+});
+
+cell("S9", "an accessor is not a starter field and is never called", 4, (ok) => {
+  let calls = 0;
+  const read = (value: string) => { calls++; return value; };
+  ok(() => readsStarter(ownRecord()));
+  ok(() => refuses({ kind: "agent", get id() { return read(goodAgent); } }, notData("id")));
+  ok(() => refuses({ get kind() { return read("agent"); }, id: goodAgent }, notData("kind")));
+  ok(() => assert.equal(calls, 0));
+});
+
 console.log(`ISSUED SPACE SMOKE (${passed} passed, ${failed} failed)`);
 emitSentinel({ passed, failed });
 if (failed) process.exitCode = 1;

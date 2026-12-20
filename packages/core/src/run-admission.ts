@@ -159,11 +159,27 @@ function isStarterId(kind: "agent" | "person", id: unknown): id is string {
   try { parseAgentUid(id); return true; } catch { return false; }
 }
 
+function isPlainRecord(value: unknown): value is object {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function starterField(raw: object, key: "kind" | "id"): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(raw, key);
+  if (descriptor === undefined) return undefined;
+  if (!descriptor.enumerable || !("value" in descriptor)) throw new Error(`admission starter ${key} must be an own enumerable data property`);
+  return descriptor.value;
+}
+
+/** Reads the starter from its own property descriptors only, so nothing inherited, hidden or
+ *  computed can stand in for `kind` or `id`, and no getter runs. */
 function starterSnapshot(value: unknown): RunStarter {
-  const raw = closed(value, ["kind", "id"], "admission starter");
-  const kind = raw.kind;
+  if (!isPlainRecord(value)) throw new Error("admission starter must be a plain record");
+  for (const key of Reflect.ownKeys(value)) if (key !== "kind" && key !== "id") throw new Error(`admission starter carries an unsupported field ${String(key)}`);
+  const kind = starterField(value, "kind");
+  const id = starterField(value, "id");
   if (kind !== "agent" && kind !== "person") throw new Error("admission starter kind must be agent or person");
-  const id = raw.id;
   if (!isStarterId(kind, id)) throw new Error(`admission starter ${kind} id is malformed`);
   const starter: RunStarter = kind === "agent" ? { kind: "agent", id } : { kind: "person", id };
   return Object.freeze(starter);
