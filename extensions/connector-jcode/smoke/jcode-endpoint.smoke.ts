@@ -43,7 +43,7 @@ const PNG = "iVBORw0KGgo=";
 
 type Answer = "ack" | "refuse" | "silent";
 type Frame = Record<string, unknown>;
-interface Sent { content: string; images: ImageAttachment[]; end(): void; finish(): void; fail(code: string, message: string): void }
+interface Sent { content: string; images: ImageAttachment[]; end(): void; finish(): void; fail(code: string, message: string): void; turnDone(): void }
 
 /** Answers each host turn's send as told: acknowledged then held until ended, refused before any
  *  acknowledgement, or never acknowledged and held until ended. `finish` and `fail` end the turn as
@@ -132,6 +132,12 @@ class FakeClient extends EventEmitter {
       if (wake) { const w = wake; wake = undefined; w({ value: undefined, done: true }); }
       return Promise.resolve({ value: undefined, done: true });
     };
+    // The connection's end: frames already read are still taken, in order, before the stream ends.
+    const end = (): void => {
+      done = true;
+      this.off("event", onEvent);
+      if (wake && !queue.length) { const w = wake; wake = undefined; w({ value: undefined, done: true }); }
+    };
     const next = (): Promise<IteratorResult<Frame>> => {
       const frame = queue.shift();
       if (frame) return Promise.resolve({ value: frame, done: false });
@@ -139,7 +145,7 @@ class FakeClient extends EventEmitter {
       return new Promise<IteratorResult<Frame>>((resolve) => { wake = resolve; });
     };
     this.on("event", onEvent);
-    this.lastStop = () => void stop();
+    this.lastStop = end;
     return { [Symbol.asyncIterator]() { return this; }, next, return: stop, throw: stop };
   }
   /** A host turn's send. Acknowledged, refused, or never acknowledged, as `answer` says. `finish` and
@@ -152,7 +158,7 @@ class FakeClient extends EventEmitter {
       this.emit("harness_error", { ev: "error", session_id: sessionId, code, message });
       done();
     };
-    this.sent.push({ content, images, end, finish, fail });
+    this.sent.push({ content, images, end, finish, fail, turnDone: done });
     if (this.answer === "refuse") throw new HarnessError("invalid_request", "the model takes no images");
     if (this.answer === "ack") setTimeout(() => this.emit("message_accepted", { ev: "message_accepted", session_id: sessionId }), 5);
   }
@@ -1564,11 +1570,33 @@ console.log("a reply to a request never ends a host run (AG1)");
   await tick();
   check("control: the timed-out handover holds P", !s.named("P") && !s.releasedKeys.includes("P"), s.releasedKeys);
   s.client.lateReply({ ev: "error", code: "invalid_request", message: "late refusal" });
-  s.client.sent[0]?.finish();
+  await tick();
+  check("with the read held open, a late refusal alone leaves the run pending",
+    !s.acked.includes("run-q") && s.closes.length === 0, { acked: s.acked, closes: s.closes });
+  // The terminal only, with the read still open: the reader itself must take it.
+  s.client.sent[0]?.turnDone();
   await tick();
   check("a late refusal ahead of a clean turn_done: the run ends clean and its batch is acked",
     s.acked.includes("run-q") && JSON.stringify(s.closes) === '["finished"]', { acked: s.acked, closes: s.closes });
   check("and the refused handover is released, unacked", s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+}
+{
+  // The late refusal and the clean turn_done in one read, with the read held open after them.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("run-q");
+  void s.drive();
+  await tick();
+  s.dm("P");
+  s.client.steerTimesOut = true;
+  await s.steer();
+  await tick();
+  s.client.lateReply({ ev: "error", code: "invalid_request", message: "late refusal" });
+  s.client.sent[0]?.turnDone();
+  await tick();
+  check("a late refusal and turn_done in one read: the reader takes the terminal, the run ends clean and acks",
+    s.acked.includes("run-q") && JSON.stringify(s.closes) === '["finished"]', { acked: s.acked, closes: s.closes });
   s.stop();
 }
 {
