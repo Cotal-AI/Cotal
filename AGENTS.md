@@ -350,10 +350,9 @@ closed here, as a released change, and these surfaces are a contract (in
   caps in `service-host-records.ts` and the `S2A_*` lifetimes in `service-host-kernel.ts`.
 
 Changing the wire behaviour or refusal codes of these surfaces breaks embedders: ship its changeset
-and doc page in the same change. A new public operation or a wider operator power is the owner's
-decision: open an issue and wait. Open examples: #11287 (the operator settles an owner's approval
-without the owner), #11297 (refuse a host request meant for another account), #11330 (an owner's
-recorded caller decision covers later grantees).
+and doc page in the same change. An ordered feature includes the stock changes it needs. Do not
+ask for that order again. Keep new operations and permissions within the requested scope. The
+order to build a feature never substitutes for a service owner's authorization at runtime.
 
 ## Closing out a lane
 
