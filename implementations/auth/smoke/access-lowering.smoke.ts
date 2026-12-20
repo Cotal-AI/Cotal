@@ -22,6 +22,8 @@
  *  G2  an observer and an admin minted with no governed input are the stock credential
  *  H1, F3-F6, D1, H4, G1, P4  the history, delivery-bind and governed rows (_access-history-cells.ts)
  *  H3  a governed observer's stream reads, refused by the broker (_access-history-live.ts)
+ *  C1, C2, C3  the call forbid lowering: rows and the broker's refusals (_access-call-cells.ts)
+ *  X1  every signed credential that carries an endpoint request row is minted through permissionsFor or is on a named list (_access-call-census.ts)
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
@@ -41,6 +43,8 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, te
 import { PROFILE_MINTS, SWEEP_SPACE } from "../../../packages/core/smoke/_profile-permissions.js";
 import { historyRowCells } from "./_access-history-cells.js";
 import { historyLiveCells } from "./_access-history-live.js";
+import { callLiveCells, callRowCells } from "./_access-call-cells.js";
+import { censusCell } from "./_access-call-census.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
   NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
@@ -266,6 +270,7 @@ try {
   });
 
   await historyLiveCells({ auth, space: brokerSpace, servers: SERVERS, open, cell });
+  await callLiveCells({ auth, space: brokerSpace, servers: SERVERS, open, cell });
 } finally {
   for (const nc of conns) await nc.close().catch(() => {});
   await killAndAwaitExit(srv);
@@ -755,5 +760,7 @@ await cell("G2 an observer and an admin with no governed input are the stock cre
 });
 
 await historyRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
+await callRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
+await censusCell(cell);
 
 finish();

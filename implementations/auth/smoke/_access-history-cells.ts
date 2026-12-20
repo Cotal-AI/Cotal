@@ -4,9 +4,9 @@
  * present, and how many fixpoints one compile runs.
  *
  *  H1  a pinned single-filter history create is kept only if no name under it is forbidden
- *  F3  a read forbid on secret.> leaves no history create that overlaps it
- *  F4  a read forbid on the exact name exact.denied leaves no history create that overlaps it
- *  F5  a read forbid reached through a start chain on chain.> leaves no history create that overlaps it
+ *  F3  a read forbid on secret.> leaves no history create that overlaps it, and one for the allowed name beside it
+ *  F4  a read forbid on the exact name exact.denied leaves no history create that overlaps it, and one for the allowed name beside it
+ *  F5  a read forbid reached through a start chain on chain.> leaves no history create that overlaps it, and one for the allowed name beside it
  *  F6  a read forbid on a name that a tag condition matches leaves no history create that overlaps it
  *  D1  the delivery bind follows the reads a credential keeps, not the rows it was configured with
  *  H4  a governed observer and admin hold their own readers and per-channel creates, and no wide read
@@ -72,12 +72,16 @@ function h1(env: RowCellsEnv): Promise<void> {
   });
 }
 
-type Closed = { readonly label: string; readonly subject: string; readonly pattern: string; readonly deny: string; readonly trusted: readonly string[] };
+type Closed = {
+  readonly label: string; readonly subject: string; readonly pattern: string; readonly deny: string; readonly trusted: readonly string[];
+  /** A concrete read name that no deny overlaps, whose history create must stay. */
+  readonly open?: string;
+};
 
 const FORBIDS: readonly (readonly [cell: string, text: string, closed: Closed])[] = [
-  ["F3", "a read forbid on secret.> leaves no history create that overlaps it", { label: "x2", subject: "x2", pattern: ">", deny: "secret.>", trusted: [">"] }],
-  ["F4", "a read forbid on the exact name exact.denied leaves no history create that overlaps it", { label: "x2", subject: "x2", pattern: ">", deny: "exact.denied", trusted: [">"] }],
-  ["F5", "a read forbid reached through a start chain on chain.> leaves no history create that overlaps it", { label: "c1", subject: "c1", pattern: ">", deny: "chain.>", trusted: [">"] }],
+  ["F3", "a read forbid on secret.> leaves no history create that overlaps it", { label: "x2", subject: "x2", pattern: ">", deny: "secret.>", trusted: [">"], open: "open.docs" }],
+  ["F4", "a read forbid on the exact name exact.denied leaves no history create that overlaps it", { label: "x2", subject: "x2", pattern: ">", deny: "exact.denied", trusted: [">"], open: "open.docs" }],
+  ["F5", "a read forbid reached through a start chain on chain.> leaves no history create that overlaps it", { label: "c1", subject: "c1", pattern: ">", deny: "chain.>", trusted: [">"], open: "open.docs" }],
   ["F6", "a read forbid on a name a tag condition matches leaves no history create that overlaps it", { label: "x1", subject: "x1", pattern: "work.>", deny: "work.secret", trusted: ["work.>"] }],
 ];
 
@@ -88,9 +92,15 @@ function closedCell(env: RowCellsEnv, [id, text, closed]: (typeof FORBIDS)[numbe
     if (who === undefined) throw new Error(`the fixture has no subject ${closed.subject}`);
     const rows = compileChannelRows(compileInput(f), agent(who.agentUid));
     ck.ok(`${closed.label}: the compiled read holds ${closed.pattern} and denies ${closed.deny}`, rows.read.patterns.includes(closed.pattern) && rows.read.deny.includes(closed.deny));
-    const permissions = env.rowsOf(permissionsFor("agent", env.space, env.principal, { ...env.optsFor(rows), lifecycleUid: env.uid }));
+    const opts = env.optsFor(rows);
+    const permissions = env.rowsOf(permissionsFor("agent", env.space, env.principal, { ...opts, ...(closed.open === undefined ? {} : { allowSubscribe: [...(opts.allowSubscribe ?? []), closed.open] }), lifecycleUid: env.uid }));
     const creates = historyCreates(env, permissions.pub.allow);
     ck.eq(`${closed.label}: no history create overlaps ${closed.deny}`, creates.filter(filter => subjectsOverlap(filter, live(env, closed.deny))), []);
+    if (closed.open !== undefined) {
+      const { open } = closed;
+      ck.ok(`control: ${closed.label}: the history create for ${open} is present`, creates.includes(live(env, open)));
+      ck.ok(`${closed.label}: the printed count is not zero`, creates.length > 0);
+    }
     ck.ok(`${closed.label}: the live row ${closed.pattern} and the deny ${closed.deny} stay`,
       permissions.sub.allow.includes(live(env, closed.pattern)) && permissions.sub.deny.includes(live(env, closed.deny)));
     ck.eq(`${closed.label}: the names for the trusted reader`, rows.trustedReaderNames, closed.trusted);

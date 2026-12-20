@@ -14,6 +14,8 @@ import {
   evaluateAccess,
   type AccessAction,
   type AccessAssignment,
+  type AccessCall,
+  type AccessInstance,
   type AccessBaseGrant,
   type AccessDecision,
   type AccessInput,
@@ -57,9 +59,10 @@ type Space = {
   grants: AccessBaseGrant[];
   checks: Check[];
   plugin: boolean;
+  instances: AccessInstance[];
 };
 
-const space = (): Space => ({ rules: [], assignments: [], people: [], agents: [], grants: [], checks: [], plugin: false });
+const space = (): Space => ({ rules: [], assignments: [], people: [], agents: [], grants: [], checks: [], plugin: false, instances: [] });
 const asPerson = (id: string): AccessPrincipal => ({ kind: "person", id });
 const asAgent = (agentUid: string): AccessPrincipal => ({ kind: "agent", agentUid });
 const channel = (id: string): AccessObject => ({ kind: "channel", id });
@@ -136,7 +139,7 @@ function inputOf(s: Space): AccessInput {
   return loose({
     rules: s.rules, assignments: s.assignments, people: s.people, agents: [], grants: s.grants, queries: s.checks.map(c => c.query),
     pluginChannelsEnabled: s.plugin,
-  }, { agents: s.agents });
+  }, { agents: s.agents, ...(s.instances.length > 0 ? { instances: s.instances } : {}) });
 }
 
 /** A record with fields its type does not allow, so a malformed one can be fed to the evaluator without a cast. */
@@ -179,9 +182,10 @@ function sub<T>(label: string, body: () => T): T {
 
 function queryText(query: AccessQuery): string {
   const { subject, object } = query;
+  const action = typeof query.action === "string" ? query.action : `call ${query.action.call.join(",")} on ${short(query.action.instanceId)}`;
   const who = subject.kind === "person" ? `person ${short(subject.id)}` : `agent ${short(subject.agentUid)}`;
   const target = object.kind === "channel" ? object.id : `${object.kind} ${typeof object.id === "string" ? short(object.id) : JSON.stringify(object.id)}`;
-  return `${who} ${query.action} ${target}`;
+  return `${who} ${action} ${target}`;
 }
 
 /** Evaluate the space, pin every decision and the count, and return the count checked. */
@@ -1843,7 +1847,101 @@ pair("R6-15", "the same retired record carrying its chain lets the child be deri
 cell("E33 the queries are read once: a getter that answers differently the second time changes nothing", e33Cell);
 pair("E33", "the same getter whose first read is no array is refused on that read", e33Pair);
 
-const CELLS = 118;
+type Endpoint = readonly [name: string, owner: string];
+
+const instanceToken = (): string => nextToken("i");
+const endpointObject = (id: Endpoint): AccessObject => ({ kind: "endpoint", id });
+const callOf = (endpoint: Endpoint, instanceId: string, ...call: string[]): AccessCall => ({ call, endpoint, instanceId });
+
+/** A call rule over one endpoint instance, written by `author` for the agent `who`. */
+function callRule(s: Space, who: string, author: string, endpoint: Endpoint, instanceId: string, commands: readonly string[], effect: "may" | "may-not"): void {
+  rule(s, { who: { kind: "agent", id: who }, action: callOf(endpoint, instanceId, ...commands), which: { kind: "endpoint", id: endpoint }, effect, author: asPerson(author), authorOwner: author });
+}
+
+function askCall(s: Space, uid: string, endpoint: Endpoint, instanceId: string, command: string, reason: AccessReason): void {
+  want(s, asAgent(uid), callOf(endpoint, instanceId, command), endpointObject(endpoint), reason);
+}
+
+/** A forbid on one command of one instance, a grant over two commands of it, a grant on another instance, and an endpoint nobody registered. */
+function e34Forbid(forbid = true): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob], other: Endpoint = ["acme.other", bob];
+  const f = instanceToken(), g = instanceToken(), o = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run", "list"] }, { endpoint: jobs, instanceId: g, commands: ["run"] }, { endpoint: other, instanceId: o, commands: ["run"] });
+  callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+  callRule(s, ag, bob, jobs, g, ["run"], "may");
+  if (forbid) callRule(s, ag, bob, jobs, f, ["run"], "may-not");
+  askCall(s, ag, jobs, f, "run", forbid ? "forbidden" : "granted");
+  askCall(s, ag, jobs, f, "list", "granted");
+  askCall(s, ag, jobs, g, "run", "granted");
+  askCall(s, ag, jobs, f, "stat", "ungranted");
+  askCall(s, ag, other, o, "run", "ungranted");
+  return s;
+}
+
+/** A grant holds only for a registered instance whose current contract lists the command; a forbid stands for an instance nobody registered. */
+function e35Registered(wide = false): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken(), u = instanceToken(), v = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: wide ? ["run", "list"] : ["run"] });
+  if (wide) s.instances.push({ endpoint: jobs, instanceId: v, commands: ["run"] });
+  callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+  callRule(s, ag, bob, jobs, u, ["run"], "may");
+  callRule(s, ag, bob, jobs, u, ["run"], "may-not");
+  callRule(s, ag, bob, jobs, v, ["run"], "may");
+  askCall(s, ag, jobs, f, "run", "granted");
+  askCall(s, ag, jobs, f, "list", wide ? "granted" : "ungranted");
+  askCall(s, ag, jobs, u, "run", "forbidden");
+  askCall(s, ag, jobs, v, "run", wide ? "granted" : "ungranted");
+  return s;
+}
+
+/** The same rules with no registered instance at all: no grant holds, and the forbid still stands. */
+function e35Absent(): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken(), u = instanceToken();
+  callRule(s, ag, bob, jobs, f, ["run"], "may");
+  callRule(s, ag, bob, jobs, u, ["run"], "may-not");
+  askCall(s, ag, jobs, f, "run", "ungranted");
+  askCall(s, ag, jobs, u, "run", "forbidden");
+  return s;
+}
+
+/** A call grant needs the writer to own the service; a forbid needs no ownership. `carolOwns` makes the author of the fourth rule the owner of its endpoint. */
+function e36Owner(carolOwns = false): Space {
+  const s = space();
+  const bob = member(s), carol = member(s);
+  const agB = agent(s, bob), agC = agent(s, carol), agD = agent(s, carol);
+  const jobs: Endpoint = ["acme.jobs", bob], mine: Endpoint = ["acme.mine", carolOwns ? carol : bob];
+  const f = instanceToken(), m = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] }, { endpoint: mine, instanceId: m, commands: ["run"] });
+  callRule(s, agB, bob, jobs, f, ["run"], "may");
+  callRule(s, agC, carol, jobs, f, ["run"], "may");
+  callRule(s, agD, carol, jobs, f, ["run"], "may-not");
+  callRule(s, agC, carol, mine, m, ["run"], "may");
+  askCall(s, agB, jobs, f, "run", "granted");
+  askCall(s, agC, jobs, f, "run", "ungranted");
+  askCall(s, agD, jobs, f, "run", "forbidden");
+  askCall(s, agC, mine, m, "run", carolOwns ? "granted" : "ungranted");
+  return s;
+}
+
+cell("E34 a call forbid refuses its command on its instance and nothing else", () => settle(e34Forbid(), 5));
+pair("E34a", "the same input without the forbid grants the command", () => nearMiss(e34Forbid(), e34Forbid(false), 5, [0]));
+cell("E35 a call grant needs a registered instance whose contract lists the command, and a forbid does not", () => settle(e35Registered(), 4) + settle(e35Absent(), 2));
+pair("E35a", "the instances registered with the command listed grant it", () => nearMiss(e35Registered(), e35Registered(true), 4, [1, 3]));
+cell("E36 a call grant needs the service owner as its writer, and a forbid needs no ownership", () => settle(e36Owner(), 4));
+pair("E36a", "the same grant on a service its writer owns holds", () => nearMiss(e36Owner(), e36Owner(true), 4, [3]));
+
+const CELLS = 124;
 const PER_LINE = 4;
 const MAX_LINE = 300;
 
