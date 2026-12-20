@@ -9,8 +9,12 @@ prerequisite 2 is not met. The `manager-managed-agent-tool-result-serving` reque
 stock `dispatchManagerAuthorityRequest` does not serve it; the serving handlers and browser
 caller remain absent. On 26 October 2026, after 0.103.4, main gained a bounded connector-side
 journal, `extensions/connector-core/src/tool-result-journal.ts` (#4838), and `queueFrontier` /
-`eligibleAt` in the emitter (#4839). These supply storage and consent-frontier placement,
-but no capture consumer connects them and no component serves private tool results. Acceptance does not enable it: every owner in section 9 must land
+`eligibleAt` in the emitter (#4839). These supply storage and consent-frontier placement. The
+emitter now records the results of `cotal_describe` and `cotal_invoke` into that journal
+(`extensions/connector-core/src/tool-result-recorder.ts`), from the frontier a consent is placed at.
+Recording is off unless a host switches it on, and the Claude Code transcript path and the OpenCode
+1.x and 2.x paths switch it on. Nothing reads an entry back, and no component serves private tool
+results. Acceptance does not enable it: every owner in section 9 must land
 and qualify their part, and section 11's activation gates remain binding.
 [Embedding](../embedding-reference.mdx#private-tool-results) lists the shipped exports.
 
