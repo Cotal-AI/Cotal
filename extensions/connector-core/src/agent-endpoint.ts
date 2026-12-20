@@ -208,11 +208,11 @@ export async function openAgentEndpoint(
     if (closing || !store.serves) return;
     ep.setSentPresence(store.presence()).catch((e) => warn(`presence does not show the read-back store: ${(e as Error).message}`));
   };
+  lane.onClosed(showServed);
   showServed();
   showSent();
   opts.dispatcher?.watch?.(showServed);
   opts.dispatcher?.sessionSteer?.watch?.(showServed);
-  lane.onClosed(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     hold.stop();
     ep.off("transport", onTransport);
