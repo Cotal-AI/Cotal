@@ -1,6 +1,7 @@
 /** The node-free call path of the §13.5 verbs (`epCall`, `epCast`, the instance probe), shared by
  *  `endpoint-verbs` and the browser entry. Moved unchanged from `endpoint-verbs.ts`. */
-import { sealedCommand } from "./endpoint-sealed.js";
+import { protectedConnection } from "./broker-protected.js";
+import { sealedCommand, sealedFailure } from "./endpoint-sealed.js";
 import { base64url } from "./base64url.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import { PermissionViolationError } from "@nats-io/nats-core";
@@ -703,8 +704,41 @@ export async function epPrincipalCall(
 ): Promise<EndpointReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
-  const req = buildPrincipalRequest(space, to, op, { deadlineMs });
+  const seal = sealedCommand(op.endpoint, op.command);
+  // A sealed body moves only over a live connection that is protected now, checked here because every
+  // caller passes through this function.
+  if (seal && !protectedConnection(nc)) throw sealedFailure(seal, "failed-precondition", "transport");
+  let req: ReturnType<typeof buildPrincipalRequest>;
+  try {
+    req = buildPrincipalRequest(space, to, op, { deadlineMs });
+  } catch (e) {
+    if (seal) throw sealedFailure(seal, e instanceof EpEnvelopeError ? e.code : "bad-request", "schema");
+    throw e;
+  }
+  if (seal && req.body.byteLength > seal.maxBytes) throw sealedFailure(seal, "resource-exhausted", "envelope");
+  if (seal) {
+    try {
+      assertPrincipalRequestFits(nc, op, req.body);
+      return await epPrincipalExchange(nc, space, to, op, req, deadlineMs, opts.signal);
+    } catch (e) {
+      throw e instanceof EpEnvelopeError ? sealedFailure(seal, e.code, "internal", e.outcome) : sealedFailure(seal, "internal", "internal", "unknown");
+    }
+  }
   assertPrincipalRequestFits(nc, op, req.body);
+  return epPrincipalExchange(nc, space, to, op, req, deadlineMs, opts.signal);
+}
+
+/** The exchange and reply checks of {@link epPrincipalCall}, after the request is built. */
+async function epPrincipalExchange(
+  nc: NatsConnection,
+  space: string,
+  to: { principal: EpPrincipal; authority: PrincipalAuthority },
+  op: EpVerbOp,
+  req: ReturnType<typeof buildPrincipalRequest>,
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+): Promise<EndpointReply> {
+  const opts = { signal };
   const expected = epPrincipalReplySubject(space, { endpoint: op.endpoint, principal: to.principal, caller: op.caller, nonce: req.n });
   const msg = await exchange(nc, {
     subject: req.subject, body: req.body, requestId: req.requestId, deadlineMs, signal: opts.signal,

@@ -3,8 +3,6 @@
 // `prompts` presence field and its `seq`, and calling a principal. Moved verbatim from endpoint.ts. The
 // component owns the `prompts` presence field; the endpoint keeps the shared fields and a servePrincipal
 // forwarder, which a smoke replaces on an instance, and forwards to these. Not re-exported by the index.
-import { protectedBroker } from "./broker-protected.js";
-import { sealedCommand, sealedError } from "./endpoint-sealed.js";
 import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
@@ -458,11 +456,6 @@ export class EndpointPrincipalServe {
     if (contract === undefined)
       throw new EpEnvelopeError("bad-request", `no contract is built in for ${call.endpoint}.${call.command}; pass one`, undefined, "not-executed");
     const caller: EpCaller = { owner: this.identity.owner, actor: this.identity.actor, uid: this.requireLifecycleUid("callPrincipal") };
-    // A sealed command carries secrets in its body, so the caller's own hop to the broker must be
-    // protected too: TLS or loopback only. Otherwise nothing is sent.
-    const seal = sealedCommand(call.endpoint, call.command);
-    if (seal && !protectedBroker(this.identity.servers, this.identity.tls))
-      return { v: 1, id: "local", ok: false, error: sealedError(seal, "failed-precondition", "transport", "not-executed") };
     return epPrincipalCall(nc, this.identity.space, { principal: call.principal, authority: call.authority }, {
       endpoint: call.endpoint, command: call.command, contract, caller, name: this.identity.card.name,
       ...(call.args !== undefined ? { args: call.args } : {}),

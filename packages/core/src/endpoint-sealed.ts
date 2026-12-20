@@ -8,7 +8,7 @@
  */
 import { AGENT_CMD_MCP_CHANGE, AGENT_MCP_CHANGE_DETAIL, AGENT_MCP_CHANGE_MAX_BYTES, AGENT_MCP_CHANGE_REASONS } from "./agent-mcp-schema.js";
 import type { EndpointReply } from "./endpoint-envelope.js";
-import type { EpEffectOutcome, EpError } from "./endpoint-error.js";
+import { EpEnvelopeError, type EpEffectOutcome, type EpError, type EpErrorCode } from "./endpoint-error.js";
 
 interface Sealed { readonly detail: string; readonly maxBytes: number; readonly reasons: readonly string[] }
 const SEALED: ReadonlyMap<string, Sealed> = new Map([
@@ -24,6 +24,12 @@ export function sealedCommand(endpoint: string, command: string): Sealed | undef
 export function sealedError(seal: Sealed, code: string, reason: string, outcome: EpEffectOutcome | undefined): EpError {
   const r = seal.reasons.includes(reason) ? reason : "internal";
   return { code, message: `refused (${r})`, details: [{ kind: seal.detail, reason: r }], ...(outcome !== undefined ? { outcome } : {}) };
+}
+
+/** A caller-side refusal of a sealed command: fixed text and the seal's one detail, nothing else. */
+export function sealedFailure(seal: Sealed, code: string, reason: string, outcome: EpEffectOutcome = "not-executed"): EpEnvelopeError {
+  const e = sealedError(seal, code, reason, outcome);
+  return new EpEnvelopeError(e.code as EpErrorCode, e.message, e.details, e.outcome);
 }
 
 /** Why the raw body may not be parsed at all, or undefined. */
