@@ -1,4 +1,4 @@
-import { activationSummary, renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, linuxRequestMessage, linuxScheduleDescription, linuxNeedsCheckAgain, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "./app-update";
+import { activationSummary, renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, linuxRequestMessage, linuxResolveAction, linuxScheduleDescription, linuxNeedsCheckAgain, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { runningAgentNamesInSpaces, shownAgentName, applicationName } from "./agents";
 import { pendingAdds, removalPending, spaceItem, spaceSummary } from "./space-list";
@@ -443,6 +443,24 @@ async function retryAppUpdate(): Promise<void> {
   if (appUpdate?.phase === "failed" && !await checkBeforeRetry()) return;
   await applyAppUpdate(true, false, true);
 }
+/** Ask the system updater for the administrator install that ends a paused update. The system asks for an administrator. */
+async function resolvePausedUpdate(): Promise<void> {
+  if (appApplyRunning || !appUpdate || !linuxResolveAction(appUpdate)) return;
+  appApplyRunning = true;
+  text("settings-message", "");
+  renderSettings();
+  try {
+    const after = acceptAppUpdate(await invoke<unknown>("app_update_resolve"));
+    if (after) linuxRequestUnconfirmed = false;
+  } catch (error) {
+    linuxRequestUnconfirmed = true;
+    text("settings-message", linuxRequestMessage(error, "install"));
+  } finally {
+    appApplyRunning = false;
+    renderSettings();
+  }
+}
+
 async function chooseAppUpdate(): Promise<void> {
   if (linuxManagedUpdater()) {
     if (appUpdate?.phase === "available") await applyAppUpdate(true, false, true);
@@ -690,6 +708,9 @@ function renderSettings(skipPortraitLoad = false): void {
   const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
   const canUpdate = !moveRequired && Boolean(appUpdate?.version) && (linuxManaged ? appUpdate!.phase === "available" : selfUpdating && ["available", "ready", "failed", "download-failed"].includes(appUpdate!.phase));
   el("restart-update").hidden = !canUpdate || repairInRow;
+  // The pause's one way out: an administrator's install, through its own request, never the Update button's apply.
+  const resolve = linuxManaged && appUpdate ? linuxResolveAction(appUpdate) : undefined;
+  el("resolve-update").hidden = !resolve || appApplyRunning;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = linuxManaged ? "Update" : downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
   for (const id of ["restart-update", "update-restart"]) text(id, pressedLabel ?? restartLabel);
@@ -2715,6 +2736,7 @@ async function moveForUpdate(button: string): Promise<void> {
   finally { endProgress(); appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
 el("restart-update").addEventListener("click", () => void chooseAppUpdate());
+el("resolve-update").addEventListener("click", () => void resolvePausedUpdate());
 el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => {
   if (el<HTMLButtonElement>("applied-update-retry").disabled) return;

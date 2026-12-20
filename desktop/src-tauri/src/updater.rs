@@ -63,6 +63,22 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
     Ok(after)
 }
 
+/// The one way out of paused Linux installs: ask the system updater for the administrator install, which always asks for an
+/// administrator. It takes nothing from the window, so no other mode can be named through it.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn app_update_resolve(app: tauri::AppHandle) -> Result<UpdateView, String> {
+    let result = crate::linux_update::request("admin-install").await;
+    let after = crate::linux_update::snapshot(&app.package_info().version.to_string())?;
+    if after.phase != "failed" { result?; }
+    Ok(after)
+}
+
+/// Only the Linux package's system updater can pause; elsewhere there is nothing to resolve.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub fn app_update_resolve() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
+
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub fn app_update_receipt() -> Result<Option<crate::update_receipt::Receipt>, String> {
