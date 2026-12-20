@@ -8,9 +8,10 @@
  * The file is private to the computer account, not to Cotal. Other processes of that account can
  * change it, so every read checks it again: each folder from `seat-stores` down is a real folder this
  * user owns that no group or other user can write, the seat's own folder is 0700, and the file is a
- * regular file this user owns, 0600, with one link, at most 256 KiB. Anything else is refused, never repaired. The one writer is the locked
- * write below: an exclusive temporary file, flushed, renamed over the file when the file is still the
- * one it read, then the folder flushed. Saved changes are not offered on Windows.
+ * regular file this user owns, 0600, with one link, at most 256 KiB and 256 entries. Anything else
+ * is refused, never repaired. The one writer is the locked write below: compact JSON in an exclusive
+ * temporary file, flushed, renamed over the file when the file is still the one it read, then the
+ * folder flushed. Saved changes are not offered on Windows.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync } from "node:fs";
@@ -21,6 +22,9 @@ import { seatStoreDir } from "@cotal-ai/core/seat-store";
 
 /** The seat file is at most this many bytes, checked before a write as well as at each read. */
 export const SEAT_MCP_FILE_MAX_BYTES = 256 * 1024;
+/** The seat file holds at most this many entries, checked like the size: at each read, and before a
+ *  write that would add one. */
+export const SEAT_MCP_FILE_MAX_ENTRIES = 256;
 const FILE_NAME = "claude-mcp.json";
 /** Fixed text for a store or file Cotal will not use. */
 export const SEAT_MCP_UNSAFE = "This seat's saved MCP file or its folder is not private, or the file cannot be read; on the agent's computer, remove the file or make its folders private to that user";
@@ -120,6 +124,7 @@ function serverMap(bytes: Buffer): SeatMcpSnapshot["servers"] {
   try { parsed = JSON.parse(bytes.toString("utf8")); } catch { throw new SeatMcpUnsafe(); }
   const servers = (parsed as { mcpServers?: unknown } | null)?.mcpServers;
   if (typeof servers !== "object" || servers === null || Array.isArray(servers)) throw new SeatMcpUnsafe();
+  if (Object.keys(servers).length > SEAT_MCP_FILE_MAX_ENTRIES) throw new SeatMcpUnsafe();
   const out = Object.create(null) as SeatMcpSnapshot["servers"];
   for (const [name, entry] of Object.entries(servers)) out[name] = entry;
   return out;
@@ -197,8 +202,9 @@ export function writeSeatMcp(path: string, name: string, entry: Record<string, u
     const servers = Object.assign(Object.create(null), before.servers) as SeatMcpSnapshot["servers"];
     if (entry === undefined) delete servers[name];
     else servers[name] = entry;
-    const body = Buffer.from(`${JSON.stringify({ mcpServers: servers }, null, 2)}\n`);
-    if (body.length > SEAT_MCP_FILE_MAX_BYTES) throw hooks.full();
+    // Compact, so a write never grows the file by reformatting what it already holds.
+    const body = Buffer.from(JSON.stringify({ mcpServers: servers }));
+    if (body.length > SEAT_MCP_FILE_MAX_BYTES || Object.keys(servers).length > SEAT_MCP_FILE_MAX_ENTRIES) throw hooks.full();
     const temp = join(dir, `.${FILE_NAME}.${randomBytes(8).toString("hex")}.tmp`);
     createPrivateRecord(temp, body);
     let renamed = false;
