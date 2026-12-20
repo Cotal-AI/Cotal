@@ -31,7 +31,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   eventChannel, EpEnvelopeError, parseToolResultEnvelope, TOOL_RESULT_MAX_CONTENT_BYTES,
-  TOOL_RESULT_MAX_ENTRIES, type Part, type ToolResultAnswer, type ToolResultEnvelope,
+  TOOL_RESULT_MAX_ENTRIES, TOOL_RESULT_MAX_RETENTION_MS, type Part, type ToolResultAnswer, type ToolResultEnvelope,
 } from "@cotal-ai/core";
 import { memorySubjectFrontier, type MemorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import {
@@ -1009,7 +1009,7 @@ try {
      * reads a KEPT call that the same code recorded in the same way, so a recorder that stored
      * nothing at all, or a reader that answered `missing` to everything, fails it.
      */
-    const ends = (reason: ToolResultDropReason, r: ToolResultRecorder, id: string, kept: ToolResultAnswer, reopens = false): void => {
+    const ends = (reason: ToolResultDropReason, r: ToolResultRecorder, id: string, kept: ToolResultAnswer): void => {
       const after = insider(r, id);
       const out = outsider(r, id);
       c(`6 ${reason}: the audience reads missing after the drop`, after.state === "missing", after);
@@ -1020,8 +1020,7 @@ try {
       c(`6 ${reason}: a RESULT arriving after the drop stores nothing`, late === "missing", late);
       r.observe([start(id)], `cursor-again-${id}`, () => [CONSENT]);
       const again = insider(r, id).state;
-      if (reopens) c(`6 ${reason}: a repeated START opens a new entry, because the journal's own bounds took the first one and left no marker to refuse it`, again === "pending", again);
-      else c(`6 ${reason}: a repeated START opens nothing`, again === "missing", again);
+      c(`6 ${reason}: a repeated START opens nothing`, again === "missing", again);
       c(`6 ${reason}: the reason is counted once`, r.drops[reason] === 1, r.drops);
       c(`6 ${reason}: and no other reason is counted`, otherDrops(r, reason) === 0, r.drops);
       const verdict = { dropped: after.state, outsider: out.state, late, again, kept: kept.state, keptResult: envelopeOf(kept)?.result, counts: r.drops };
@@ -1030,7 +1029,7 @@ try {
         after.state === "missing" &&
           out.state === "missing" &&
           late === "missing" &&
-          again === (reopens ? "pending" : "missing") &&
+          again === "missing" &&
           kept.state === "available" &&
           envelopeOf(kept)?.result === "kept" &&
           r.drops[reason] === 1 &&
@@ -1099,7 +1098,7 @@ try {
       r.observe([start("t-66")], "cursor-65b", () => [CONSENT]);
       c("6 capture-refused: the journal's own bound takes the entry before the result arrives", insider(r, "t-65").state === "missing", insider(r, "t-65").state);
       r.observe([toolCallArgs({ toolCallId: "t-65", delta: COORDINATES, timestamp: 3 }), result("t-65")], "cursor-65c", () => [CONSENT]);
-      ends("capture-refused", r, "t-65", keptCall("t-65k"), true);
+      ends("capture-refused", r, "t-65", keptCall("t-65k"));
     }
 
     // CONTROL: a call nothing drops runs pending -> available for its audience, and stays
@@ -1115,6 +1114,148 @@ try {
       const out = outsider(r, "t-67");
       c("6 CONTROL a reader outside the audience still reads not-shared", out.state === "not-shared", out);
       c("6 CONTROL no drop is counted for it", TOOL_RESULT_DROP_REASONS.every((reason) => r.drops[reason] === 0), r.drops);
+    }
+  }
+
+  // ── 7 A CALL THIS RECORDER ENDED CANNOT BE OPENED AGAIN FOR A WIDER AUDIENCE ──────────────────
+  // A drop usually leaves a spent marker in the journal, and `start` refuses a key it holds. Where
+  // the journal's own bounds had already taken the entry there is nothing to mark, so the recorder
+  // remembers the id instead: an id and a time, held to the journal's own two bounds. Without it a
+  // repeat of that call's START would fix a NEW audience, and a consent placed since the first
+  // START would read a result the first START did not admit it to (§13.19.3).
+  {
+    const insider = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [CONSENT] });
+    const later = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [OUTSIDER] });
+    const start = (id: string) => toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 });
+    const result = (id: string) => toolCallResult({ messageId: `${id}#m`, toolCallId: id, content: MARK_RESULT, timestamp: 5 });
+    /** Both consents, as a frontier placed AFTER the first START would answer. */
+    const widened = () => [CONSENT, OUTSIDER];
+
+    /** End `id` the way a journal that lost the entry ends it: START it, push it out of a
+     *  one-entry journal, then deliver its result, so the capture is refused with nothing to
+     *  mark. */
+    const endWithNoEntry = (r: ToolResultRecorder, id: string, tag: string): void => {
+      r.observe([start(id)], `${tag}-a`, () => [CONSENT]);
+      r.observe([start(`${id}-push`)], `${tag}-b`, () => [CONSENT]);
+      r.observe([toolCallArgs({ toolCallId: id, delta: COORDINATES, timestamp: 3 }), result(id)], `${tag}-c`, () => [CONSENT]);
+    };
+
+    /** The whole claim for one ended call, in one cell with its control: the repeat is refused,
+     *  both readers get `missing`, a repeated result never reaches the later consent, and a fresh
+     *  id in the same recorder still opens and reads `pending` for the consent eligible for it. */
+    const refusesRepeat = (what: string, r: ToolResultRecorder, id: string, fresh: string, tag: string): void => {
+      r.observe([start(id)], `${tag}-again`, widened);
+      const toFirst = insider(r, id).state;
+      const toLater = later(r, id).state;
+      r.observe([toolCallArgs({ toolCallId: id, delta: COORDINATES, timestamp: 3 }), result(id)], `${tag}-redo`, widened);
+      const afterResult = later(r, id);
+      r.observe([start(fresh)], `${tag}-fresh`, widened);
+      const control = later(r, fresh).state;
+      c(
+        `7 ${what}: a repeated START after a second consent's frontier opens nothing, the call reads missing to both, a repeated result never reaches the later consent, and a fresh call in the same recorder still opens`,
+        toFirst === "missing" && toLater === "missing" && afterResult.state === "missing" && !JSON.stringify(afterResult).includes(MARK_RESULT) && control === "pending",
+        { toFirst, toLater, afterResult: afterResult.state, control },
+      );
+    };
+
+    // The capture the journal refused: its entry was gone before the result arrived.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1 }) });
+      endWithNoEntry(r, "e-71", "e71");
+      c("7 capture-refused: the drop is counted and the entry it would mark is already gone", r.drops["capture-refused"] === 1, r.drops);
+      refusesRepeat("capture-refused", r, "e-71", "e-71-fresh", "e71");
+    }
+
+    // The pending eviction that found no entry to abandon: more calls open at once than the
+    // recorder tracks, over a journal whose own bound took the oldest entry long before.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1 }) });
+      r.observe([start("e-72")], "e72-first", () => [CONSENT]);
+      for (let i = 0; i <= TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-72-${i}`)], `e72-${i}`, () => [CONSENT]);
+      c("7 evicted with no entry: the eviction is counted and the entry it would mark is already gone", r.drops["pending-evicted"] >= 1, r.drops);
+      refusesRepeat("evicted with no entry", r, "e-72", "e-72-fresh", "e72");
+    }
+
+    // THE MEMORY'S OWN BOUNDS. Both are the journal's, by name, and past either one the recorder
+    // has forgotten the id exactly as the journal has forgotten the call, so a START opens a fresh
+    // entry. That is what happens to any call whose entry the journal's bounds have taken.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1 }) });
+      endWithNoEntry(r, "e-73", "e73");
+      r.observe([start("e-73")], "e73-inside", widened);
+      const inside = insider(r, "e-73").state;
+      for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) endWithNoEntry(r, `e-73-${i}`, `e73-fill-${i}`);
+      r.observe([start("e-73")], "e73-outside", widened);
+      const outside = insider(r, "e-73").state;
+      c(
+        `7 the id memory holds at most the journal's ${TOOL_RESULT_MAX_ENTRIES} entries: inside the bound the repeat is refused, and past it the id is forgotten and a START opens a fresh entry`,
+        inside === "missing" && outside === "pending",
+        { inside, outside },
+      );
+    }
+    {
+      let clock = 1_000_000;
+      const now = () => clock;
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }), now });
+      endWithNoEntry(r, "e-74", "e74");
+      r.observe([start("e-74")], "e74-inside", widened);
+      const inside = insider(r, "e-74").state;
+      clock += TOOL_RESULT_MAX_RETENTION_MS + 1;
+      r.observe([start("e-74")], "e74-outside", widened);
+      const outside = insider(r, "e-74").state;
+      c(
+        "7 the id memory holds at most the journal's retention: inside the hour the repeat is refused, and past it the id is forgotten and a START opens a fresh entry",
+        inside === "missing" && outside === "pending",
+        { inside, outside },
+      );
+    }
+  }
+
+  // ── 8 RETENTION IS CHECKED BEFORE ANYTHING ELSE DECIDES A READ ────────────────────────────────
+  // A read is the only operation that reaches an entry without purging first, so a retention check
+  // placed after any other branch is a bound an entry outlives by never being looked at from
+  // another method. The clock is rewound after the reads, so what `size` then counts is what the
+  // READS removed and not what a later purge would remove.
+  {
+    const span = TOOL_RESULT_MAX_RETENTION_MS + 1;
+    {
+      let clock = 1_000_000;
+      const journal = new ToolResultJournal({ now: () => clock });
+      journal.start({ threadId: THREAD, toolCallId: "r-81", consentIds: [CONSENT] });
+      journal.start({ threadId: THREAD, toolCallId: "r-82", consentIds: [CONSENT] });
+      journal.start({ threadId: THREAD, toolCallId: "r-83", consentIds: [CONSENT] });
+      c("8 the marker is made while the entry is live", journal.abandon({ threadId: THREAD, toolCallId: "r-81" }));
+      clock += span;
+      const marker = journal.read({ threadId: THREAD, toolCallId: "r-81", consentIds: [CONSENT] });
+      const ordinary = journal.read({ threadId: THREAD, toolCallId: "r-82", consentIds: [CONSENT] });
+      clock -= span;
+      c(
+        "8 past retention the first read answers missing for a spent marker and expired for an ordinary entry, and removes both, while an entry nobody read is still held",
+        marker.state === "missing" && ordinary.state === "expired" && journal.size() === 1,
+        { marker, ordinary, held: journal.size() },
+      );
+      c("8 and the marker's missing carries nothing an ordinary missing does not", Object.keys(marker).join(",") === "state", Object.keys(marker));
+    }
+    {
+      let clock = 1_000_000;
+      const journal = new ToolResultJournal({ now: () => clock });
+      journal.start({ threadId: THREAD, toolCallId: "r-84", consentIds: [CONSENT] });
+      clock += span;
+      const marked = journal.abandon({ threadId: THREAD, toolCallId: "r-84" });
+      clock -= span;
+      c(
+        "8 an abandon past retention marks nothing and leaves nothing behind",
+        marked === false && journal.size() === 0 && journal.read({ threadId: THREAD, toolCallId: "r-84", consentIds: [CONSENT] }).state === "missing",
+        { marked, held: journal.size() },
+      );
+      // CONTROL: the same abandon inside retention does mark, and the marker is held and read.
+      journal.start({ threadId: THREAD, toolCallId: "r-85", consentIds: [CONSENT] });
+      const inTime = journal.abandon({ threadId: THREAD, toolCallId: "r-85" });
+      c(
+        "8 CONTROL an abandon inside retention marks, and the marker is held and reads missing",
+        inTime === true && journal.size() === 1 && journal.read({ threadId: THREAD, toolCallId: "r-85", consentIds: [CONSENT] }).state === "missing",
+        { inTime, held: journal.size() },
+      );
     }
   }
 

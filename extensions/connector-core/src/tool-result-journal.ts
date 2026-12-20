@@ -156,13 +156,19 @@ export class ToolResultJournal {
    * The key stays behind as a spent marker, and marking rather than deleting is what makes the
    * abandonment final: {@link start} refuses a call this map already holds a key for, so an
    * abandoned call cannot be opened a second time and given a fresh audience, and {@link capture}
-   * refuses a result for it. The marker carries no audience and no result, and it is bounded and
-   * retained exactly like the entry it replaces, so it costs no bound of its own.
+   * refuses a result for it. The marker carries no audience and no result, and it costs no bound
+   * of its own: it is evicted at `maxEntries` with the entries and dropped at retention with them,
+   * and a read that finds it past retention deletes it and answers `missing`, where an ordinary
+   * entry answers `expired`.
+   *
+   * Retention is applied BEFORE the mark, so a call whose entry is already past it is not marked
+   * at all: the entry goes, and the call is one the journal holds nothing for.
    *
    * One thread and one call, and no general delete: these entries are a consented holder's only
    * record of these results, so the caller that may end one is the caller that opened it.
    */
   abandon(o: { threadId: string; toolCallId: string }): boolean {
+    this.#purge();
     const entry = this.#entries.get(key(o.threadId, o.toolCallId));
     if (entry === undefined || entry.abandoned) return false;
     entry.abandoned = true;
@@ -214,14 +220,19 @@ export class ToolResultJournal {
     const k = key(o.threadId, o.toolCallId);
     const entry = this.#entries.get(k);
     if (entry === undefined) return { state: "missing" };
+    // Retention is checked FIRST, before anything about the entry decides the answer. A read is
+    // the only operation that reaches an entry without purging, so a check placed after any other
+    // branch is a bound the entry can outlive by never being looked at from another method.
+    if (this.#expired(entry)) {
+      this.#entries.delete(k);
+      // A spent marker that expires answers `missing`, not `expired`: `expired` would tell a reader
+      // the call id existed, and the marker's whole purpose is that it holds nothing to tell.
+      return entry.abandoned ? { state: "missing" } : { state: "expired" };
+    }
     // An abandoned entry holds nothing, so it answers `missing` like any other call the journal has
     // no record of. It is answered before the audience is consulted, because its audience is empty
     // and `not-shared` would tell a reader outside it that this call exists.
     if (entry.abandoned) return { state: "missing" };
-    if (this.#expired(entry)) {
-      this.#entries.delete(k);
-      return { state: "expired" };
-    }
     if (!o.consentIds.some((id) => entry.consentIds.has(id))) return { state: "not-shared" };
     const result = entry.result;
     if (result === undefined) return { state: "pending", threadId: entry.threadId, toolCallId: entry.toolCallId };
