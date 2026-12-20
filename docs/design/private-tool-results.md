@@ -16,16 +16,17 @@ Recording is off unless a host switches it on, and the Claude Code transcript pa
 1.x and 2.x paths switch it on. It reads a call's endpoint, instance and operation out of the
 arguments under the same bounds the tool's own schema puts on them, and a call it cannot record
 leaves the journal holding nothing for that call, so every reader of it gets `missing` rather than
-`pending`. A repeated start for a call the journal still holds, or for one whose entry its entry
-count evicted while the call was running, opens nothing and the call stays `missing`. The journal
-keeps those evicted calls as a set of ids and start times beside its entries. Such an id holds no
-result, no audience and no content, so it is not one of the entries the 256 limit counts; the set
-has its own equal bound of 256 and ages by the journal's retention, from the start its entry
-recorded. Past either bound, and for any call the journal has expired, a repeated start opens a
-fresh entry. Nothing reads an
-entry back, and no component serves private tool
-results. Acceptance does not enable it: every owner in section 9 must land
-and qualify their part, and section 11's activation gates remain binding.
+`pending`. A repeated start opens nothing for a call the journal still holds, including one marked
+spent, and for a call whose entry the journal removed before retention let it go. Two things remove
+an entry that early: the entry count, and a revocation that empties an audience. Both leave the
+call's id and its entry's start time in a set beside the entries. Such an id holds no result, no
+audience and no content, so it is not one of the entries the 256 limit counts; the set has its own
+equal bound of 256 and ages by the journal's retention, from the start its entry recorded. A read
+of any of these answers `missing`, to the revoked consent and to an outsider alike. Past either
+bound, and for any call the journal has expired, a repeated start opens a fresh entry. Nothing
+reads an entry back, and no component serves private tool results. Acceptance does not enable it:
+every owner in section 9 must land and qualify their part, and section 11's activation gates
+remain binding.
 [Embedding](../embedding-reference.mdx#private-tool-results) lists the shipped exports.
 
 Source references are to `c28c9ab16532d72f5b53521b808e8a0a93dddb2e`. Line numbers have moved since.

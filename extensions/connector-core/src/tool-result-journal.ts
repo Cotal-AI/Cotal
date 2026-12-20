@@ -90,15 +90,16 @@ function cutToBytes(content: string, max: number): { kept: string; truncated: bo
 
 export class ToolResultJournal {
   readonly #entries = new Map<string, Entry>();
-  /**
-   * Calls whose entry this journal EVICTED while the call was still inside retention, each under
-   * that entry's own START.
+   /**
+   * Calls whose entry this journal removed BEFORE retention let it go, each under that entry's own
+   * START. Two things remove an entry early: the `maxEntries` count, and a revocation that empties
+   * its audience (§13.19.4).
    *
-   * It exists because `maxEntries` can take an entry out from under a call that is still running.
-   * The audience of that call was fixed at its START (§13.19.3), so a repeat of that START must not
-   * open a second entry and fix a wider one; {@link start} refuses a key held here. An entry this
-   * journal EXPIRED leaves nothing here: past retention the call is one the journal has let go, and
-   * a repeat of its START is a new call.
+   * It exists because either of those can take an entry out from under a call that is still
+   * running. The audience of that call was fixed at its START (§13.19.3), so a repeat of that START
+   * must not open a second entry and fix a wider one; {@link start} refuses a key held here. An
+   * entry this journal EXPIRED leaves nothing here: past retention the call is one the journal has
+   * let go, and a repeat of its START is a new call.
    *
    * A shadow is an id and a time. It has no audience, no result and no content, {@link read}
    * answers `missing` for it like any call the journal holds nothing for, and nothing can capture
@@ -160,15 +161,36 @@ export class ToolResultJournal {
     while (this.#entries.size > this.#maxEntries) {
       const oldest = this.#entries.keys().next();
       if (oldest.done === true) break;
-      const evicted = this.#entries.get(oldest.value)!;
-      this.#entries.delete(oldest.value);
-      // The shadow carries the entry's OWN start, the one sample this journal took for that call.
-      this.#shadow(oldest.value, evicted.startedAt);
+      this.#retire(oldest.value, this.#entries.get(oldest.value)!);
     }
     return true;
   }
 
-  /** Hold an evicted call's id under its entry's start, to this journal's own count bound. */
+  /**
+   * Remove an entry BEFORE retention has let it go, and leave the shadow that refuses a repeat of
+   * its START.
+   *
+   * Every pre-retention removal goes through here, and the two happen in one statement, so a
+   * removal cannot be written that forgets the shadow. The reason they belong together is that
+   * each such removal takes away the only thing refusing a second START for that call: the entry
+   * itself. The call's audience was fixed at its first START (§13.19.3), and a second one would
+   * fix a new one, so the id outlives the entry even though nothing readable does.
+   *
+   * Expiry is NOT one of these. It is the bound itself, and past it the call is one this journal
+   * has let go; {@link #expire} removes those and leaves nothing.
+   */
+  #retire(k: string, entry: Entry): void {
+    this.#entries.delete(k);
+    this.#shadow(k, entry.startedAt);
+  }
+
+  /** Remove an entry retention has let go. It leaves nothing: past retention a repeat of the
+   *  call's START is a new call, and the SPEC's own bound is what says so. */
+  #expire(k: string): void {
+    this.#entries.delete(k);
+  }
+
+  /** Hold a retired call's id under its entry's start, to this journal's own count bound. */
   #shadow(k: string, startedAt: number): void {
     this.#evicted.set(k, startedAt);
     while (this.#evicted.size > this.#maxEntries) {
@@ -223,16 +245,22 @@ export class ToolResultJournal {
   }
 
   /**
-   * Drop `consentId` from every entry, deleting any entry it empties. Answers how many entries
-   * were deleted, which is what a caller reports; the count of entries merely narrowed is not
-   * interesting, because narrowing changes no reader's answer except that holder's.
+   * Drop `consentId` from every entry, deleting any entry it empties (§13.19.4). Answers how many
+   * entries were deleted, which is what a caller reports; the count of entries merely narrowed is
+   * not interesting, because narrowing changes no reader's answer except that holder's.
+   *
+   * The entry and its result go, and the call's id stays as a shadow: revocation removes what a
+   * holder could read, not the fact that this call's audience was already fixed. Without it the
+   * call would be openable again, by a START after a later consent's frontier, into an entry that
+   * consent could read. The shadow changes no reader's answer, because a deleted entry and a
+   * shadowed one both read `missing`.
    */
   revoke(consentId: string): number {
     let deleted = 0;
     for (const [k, entry] of this.#entries) {
       if (!entry.consentIds.delete(consentId)) continue;
       if (entry.consentIds.size === 0) {
-        this.#entries.delete(k);
+        this.#retire(k, entry);
         deleted++;
       }
     }
@@ -257,7 +285,7 @@ export class ToolResultJournal {
     // the only operation that reaches an entry without purging, so a check placed after any other
     // branch is a bound the entry can outlive by never being looked at from another method.
     if (this.#expired(entry)) {
-      this.#entries.delete(k);
+      this.#expire(k);
       // A spent marker that expires answers `missing`, not `expired`: `expired` would tell a reader
       // the call id existed, and the marker's whole purpose is that it holds nothing to tell.
       return entry.abandoned ? { state: "missing" } : { state: "expired" };
@@ -293,7 +321,7 @@ export class ToolResultJournal {
   }
 
   #purge(): void {
-    for (const [k, entry] of this.#entries) if (this.#expired(entry)) this.#entries.delete(k);
+    for (const [k, entry] of this.#entries) if (this.#expired(entry)) this.#expire(k);
     for (const [k, startedAt] of this.#evicted) if (this.#pastRetention(startedAt)) this.#evicted.delete(k);
   }
 }

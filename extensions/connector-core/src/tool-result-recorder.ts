@@ -297,10 +297,10 @@ export class ToolResultRecorder {
       const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
       if (operation === undefined) return;
       // An entry the journal refused has no audience, so there is nothing to carry arguments for.
-      // It refuses a call it still holds a key for, a call it marked spent, and a call it evicted
-      // while that call was inside its retention, so a repeat of a START never opens a second entry
-      // for the same call and never fixes a wider audience for it (§13.19.3). The journal decides
-      // that on its own recorded start and its own bounds; this type asks and does not second-guess.
+      // Whether a repeat of a START opens anything is the journal's decision, taken on its own
+      // recorded start and its own bounds; this type asks and takes the answer. What it does NOT
+      // do is treat a `true` here as a fresh call: the journal answers `true` only where it holds
+      // nothing for that id, which past its bounds is a call it has let go.
       if (!this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() })) return;
       this.#pending.set(event.toolCallId, { operation, args: "", argBytes: 0 });
       while (this.#pending.size > TOOL_RESULT_MAX_ENTRIES) {
