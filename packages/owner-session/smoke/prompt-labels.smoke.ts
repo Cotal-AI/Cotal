@@ -21,7 +21,8 @@
  *  - `promptsClosed` is derived from the current list and the known outcomes, so a delayed list with
  *    32 older closures cannot hide a newer outcome a single read reported (through the desk's real
  *    `failed-precondition` refusal), also once presence drops that list: outcomes outside a list are
- *    ordered by when they closed, and the rank memory keeps the most recently closed outcomes.
+ *    ordered by when they closed; the rank memory never forgets an outcome for a prompt the last list
+ *    taken names, and keeps the 256 most recently closed of the others.
  *
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
@@ -391,34 +392,57 @@ for (const olderCount of [32, 31]) {
   check(`${tag}: a second gap gives the same rows as the first`, JSON.stringify(s.state().promptsClosed) === gapRows, s.state().promptsClosed?.map((c) => c.id));
   s.close();
 }
-for (const scenario of ["older learned later", "control: in close order"] as const) {
-  // O2: the rank memory keeps the most recently closed outcomes. After a newer outcome, 256 outcomes
-  // that closed earlier are learned later (in 8 lists of 32): the older ones are evicted, and the newer
-  // one stays and shows during a presence gap. Control: 257 outcomes learned in close order evict the
-  // first one.
+{
+  // K1j (outcome memory), the review's own sequence: 256 outcomes with later close times are already known (from earlier
+  // lists; the seat's clock stepped back). The current list names X open; a reply closes X with an
+  // earlier `at`. X's outcome is never forgotten while the last list taken names X: its closed row stays
+  // in both views (shown closed, not open), and after a presence gap a pre-close list at the highest
+  // sequence already taken does not reopen it. Without a list on hand, X is the earliest closed and
+  // may fall below the 32 shown rows; it is still remembered.
   const l = new PromptList();
   const at = (n: number) => new Date(Date.UTC(2026, 11, 1) + n * 1000).toISOString();
   const closedAt = (n: number): PromptState => ({ kind: "closed", at: at(n), outcome: { kind: "expired" } } as PromptState);
-  const newer = summary(9000, scenario === "older learned later" ? closedAt(100_000) : closedAt(0));
-  let seq = 1;
-  l.presence({ runtime: "r1", seq });
-  l.take(list("r1", seq, [], [newer]));
-  const batch = (k: number) => Array.from({ length: 32 }, (_, i) => summary(10_000 + k * 32 + i, closedAt(scenario === "older learned later" ? k * 32 + i : 1 + k * 32 + i)));
-  for (let k = 0; k < 8; k++) { l.presence({ runtime: "r1", seq: ++seq }); l.take(list("r1", seq, [], batch(k))); }
-  l.presence(undefined);
-  const shown = l.closed().map((c) => c.id);
-  if (scenario === "older learned later") {
-    check(`O2: after a newer outcome, ${OUTCOMES_KEPT_MAX} older-closed outcomes learned later: the newer one stays and shows first during a gap`,
-      shown[0] === newer.id, shown.slice(0, 3));
+  let seq = 0;
+  for (let k = 0; k < 8; k++) {
     l.presence({ runtime: "r1", seq: ++seq });
-    l.take(list("r1", seq, [summary(9000, { kind: "open" })]));
-    check("O2: ... and it is still known: a later list naming it open does not reopen it", !l.open().some((x) => x.id === newer.id), l.open());
-  } else {
-    l.presence({ runtime: "r1", seq: ++seq });
-    l.take(list("r1", seq, [summary(9000, { kind: "open" })]));
-    check(`O2 control: ${OUTCOMES_KEPT_MAX + 1} outcomes learned in close order evict the first: a later list naming it open shows it open again`,
-      l.open().some((x) => x.id === newer.id), l.open());
+    l.take(list("r1", seq, [], Array.from({ length: 32 }, (_, i) => summary(10_000 + k * 32 + i, closedAt(1000 + k * 32 + i)))));
   }
+  const x = summary(9000, { kind: "open" });
+  l.presence({ runtime: "r1", seq: ++seq });
+  l.take(list("r1", seq, [x]));
+  const highest = seq;
+  l.observe(x.id, closedAt(0), "r1");
+  check(`K1j: a listed prompt closed by a reply, with ${OUTCOMES_KEPT_MAX} later-dated outcomes known: its closed row shows, and it is not open`,
+    l.closed().some((c) => c.id === x.id) && !l.open().some((p) => p.id === x.id), { open: l.open().map((p) => p.id), closed: l.closed().slice(0, 3).map((c) => c.id) });
+  l.presence(undefined);
+  l.presence({ runtime: "r1", seq: highest });
+  const taken = l.take(list("r1", highest, [x]));
+  check("K1j: ... and after a presence gap, a pre-close list at the highest sequence already taken is taken but does not reopen it: shown closed, not open",
+    taken && !l.open().some((p) => p.id === x.id) && l.closed().some((c) => c.id === x.id), { taken, open: l.open().map((p) => p.id) });
+}
+for (const unnamed of [OUTCOMES_KEPT_MAX + 1, OUTCOMES_KEPT_MAX]) {
+  // K1j control: the bound still holds for outcomes the last list does not name. E closed earliest and is
+  // learned first, then outcomes with later close times, then a list that names none of them. At
+  // 257 unnamed outcomes E is forgotten (a later list naming E open shows it open); at 256 it is kept.
+  const l = new PromptList();
+  const at = (n: number) => new Date(Date.UTC(2026, 11, 1) + n * 1000).toISOString();
+  const closedAt = (n: number): PromptState => ({ kind: "closed", at: at(n), outcome: { kind: "expired" } } as PromptState);
+  const e = summary(9500, closedAt(0));
+  let seq = 0;
+  l.presence({ runtime: "r1", seq: ++seq });
+  l.take(list("r1", seq, [], [e]));
+  for (let n = 1; n < unnamed; n += 32) {
+    l.presence({ runtime: "r1", seq: ++seq });
+    l.take(list("r1", seq, [], Array.from({ length: Math.min(32, unnamed - n) }, (_, i) => summary(20_000 + n + i, closedAt(n + i)))));
+  }
+  l.presence({ runtime: "r1", seq: ++seq });
+  l.take(list("r1", seq, [summary(9600, { kind: "open" })]));
+  l.presence({ runtime: "r1", seq: ++seq });
+  l.take(list("r1", seq, [summary(9500, { kind: "open" })]));
+  if (unnamed > OUTCOMES_KEPT_MAX) check(`K1j control: with ${unnamed} outcomes the last list does not name, the earliest-closed one is forgotten: a later list naming it open shows it open`,
+    l.open().some((p) => p.id === e.id), l.open().map((p) => p.id));
+  else check(`K1j control: with ${unnamed} outcomes the last list does not name, none is forgotten: a later list naming the earliest open does not reopen it`,
+    !l.open().some((p) => p.id === e.id), l.open().map((p) => p.id));
 }
 {
   const l = new PromptList();

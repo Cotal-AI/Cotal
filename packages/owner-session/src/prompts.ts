@@ -180,10 +180,10 @@ export interface ClosedPrompt {
 /** At most this many closed prompts are kept, the oldest dropped first: the number of closed prompts
  *  a seat keeps in its own lists (SPEC 13.22). */
 export const CLOSED_PROMPTS_MAX = 32;
-/** At most this many known outcomes are remembered: enough for every prompt a few lists name (32 open
- *  and 32 closed each), so a list never reopens a prompt known closed. Past it, the outcome that closed
- *  earliest (by `at`, learning order breaking a tie) is forgotten, so the memory keeps the most
- *  recently closed ones. */
+/** At most this many known outcomes are remembered for prompts the last list taken does not name.
+ *  An outcome for a prompt that list names is always kept, so the memory holds at most this many plus
+ *  one list. Past the bound, the outcome that closed earliest (by `at`, learning order breaking a tie)
+ *  is forgotten first. */
 export const OUTCOMES_KEPT_MAX = 256;
 
 /** At most this many unreachable prompts are kept, the oldest dropped first. */
@@ -238,10 +238,13 @@ export class PromptList {
   private readonly away = new Map<string, UnreachablePrompt>();
   /** Every known closed state, by id, oldest learned first, with what a shown row needs. It is rank
    *  memory, kept past a dropped list, so a later list or reply always ranks against it and a closed
-   *  prompt never shows open again. It holds the {@link OUTCOMES_KEPT_MAX} most recently closed
-   *  outcomes the reader has seen. What is shown is derived from it and the current list by
-   *  {@link closed}. */
+   *  prompt never shows open again. An outcome for a prompt the last list taken names is always kept;
+   *  of the others, the {@link OUTCOMES_KEPT_MAX} most recently closed. What is shown is derived from it
+   *  and the current list by {@link closed}. */
   private readonly outcomes = new Map<string, { state: PromptState; title: string; runtime: string }>();
+  /** The ids the last list taken named, open or closed. It survives a presence gap, and only the next
+   *  list taken replaces it: an outcome for one of these is never forgotten. */
+  private lastNamed = new Set<string>();
 
   /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
    *  reader has seen, else the list's. */
@@ -323,15 +326,24 @@ export class PromptList {
   private closedSeen(id: string, title: string, runtime: string, state: PromptState): void {
     if (state.kind !== "closed" || this.outcomes.has(id)) return;
     this.outcomes.set(id, { state, title, runtime });
-    // Past the bound, forget the outcome that closed earliest, the earliest learned among equals, so
-    // learning older outcomes later never pushes out a newer one.
-    while (this.outcomes.size > OUTCOMES_KEPT_MAX) {
+    this.boundOutcomes();
+  }
+
+  /** Apply the bound to the outcomes the last list taken does not name: past it, forget the one that
+   *  closed earliest, the earliest learned among equals. An outcome the last list names is never
+   *  forgotten, so a prompt that list still shows can never reopen. */
+  private boundOutcomes(): void {
+    let unnamed = 0;
+    for (const id of this.outcomes.keys()) if (!this.lastNamed.has(id)) unnamed++;
+    while (unnamed > OUTCOMES_KEPT_MAX) {
       let first: string | undefined, firstAt = "";
       for (const [key, known] of this.outcomes) {
+        if (this.lastNamed.has(key)) continue;
         const at = known.state.kind === "closed" ? known.state.at : "";
         if (first === undefined || at < firstAt) { first = key; firstAt = at; }
       }
       this.outcomes.delete(first!);
+      unnamed--;
     }
   }
 
@@ -416,6 +428,9 @@ export class PromptList {
     // States are kept for the prompts this list names. A prompt the list does not name has left the
     // seat's lists, and its state is not needed to rank a later snapshot of it.
     const named = new Set([...reply.open, ...reply.closed].map((s) => s.id));
+    // The ids this list names replace the last list's: an outcome for one of them is never forgotten,
+    // and the bound applies to the rest, here and whenever an outcome is learned.
+    this.lastNamed = named;
     for (const [id, state] of [...this.states]) if (!named.has(id)) {
       this.states.delete(id);
       // A read of it started before now may still bring an older snapshot of it.
@@ -437,6 +452,7 @@ export class PromptList {
       this.closedSeen(s.id, s.title, reply.runtime.id, kept);
     }
     this.list = reply;
+    this.boundOutcomes();
     return true;
   }
 
