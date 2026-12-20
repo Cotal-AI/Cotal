@@ -323,7 +323,12 @@ when `soft_interrupt_injected` names that id in the session at `point: "turn_sta
 it names it at `B`, `C` or `D`, and `handed-over` when only the bridge's reply came within 10 s. The
 connector waits the full 10 s: the SDK's own request timeout is not an answer. Only a reply of kind
 `error` with code `unknown_session` is a refusal; every other error, and any other reply that is not
-`ok`, is unknown. A seat that is stopping refuses before it writes.
+`ok`, is unknown. A seat that is stopping refuses before it writes. The request runs until the
+bridge answers it, even after the 10 s answer, and until then the seat counts as busy and its
+presence does not show `idle`. When the SDK's own request time passes unanswered, the seat stays busy
+until Jcode reports the session idle or the connection closes. Shutdown waits up to 12 s for
+requests already written. A repeat under a key is a lookup and sends nothing. The words show in
+Jcode's record as the owner's own message.
 
 Words still queued when a turn ends wait for the next turn and do not start one. Before 1.9.0, a
 queued message that is not urgent joins after all of a turn's tool calls, just before the next model
