@@ -1043,7 +1043,10 @@ try {
     if (!address || typeof address === "string") throw new Error("resume probe listener has no TCP address");
     const intake = await openTelemetryIntake();
     const childRun = (args: string[], measure = false): Promise<{ status: number | null; out: string; stdout: string; stderr: string }> => new Promise((resolve) => {
-      const env = { ...subEnv, CLAUDE_CONFIG_DIR: transcriptRoot, ...(measure ? { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : {}) };
+      // Telemetry uses the OS home, not COTAL_HOME. Its .cotal would capture the implicit
+      // caller when RUNNER_TEMP is under the runner's home, and write outside the fixture.
+      const env = { ...subEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, CLAUDE_CONFIG_DIR: transcriptRoot,
+        ...(measure ? { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : {}) };
       const child = spawnProc(TSX, [join(import.meta.dirname, "..", "cotal.ts"), ...args], {
         cwd: callerRoot, env, stdio: ["ignore", "pipe", "pipe"],
       });
@@ -1081,6 +1084,9 @@ try {
           events[0].errorCode === "USAGE_INVALID" && events[0].errorMessage === null && events[0].errorStack === null &&
           !JSON.stringify(events).includes(shortId) && !JSON.stringify(events).includes(title));
       }
+      const settings = join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json");
+      ok("resume telemetry stays in the disposable OS home", statSync(settings).isFile());
+      assertScratchHeld(callerRoot, "resume probe caller after telemetry");
       for (const [label, id, explicit, expected] of [
         ["held implicit", heldId, false, 2],
         ["unheld implicit", unheldId, false, 2],
