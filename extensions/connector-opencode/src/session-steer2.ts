@@ -147,7 +147,7 @@ export class IdleGate {
     }
     if (this.deferred && execution === undefined) {
       this.deferred = false;
-      void this.turnEnd();
+      void this.end();
     } else if (raised) void this.show("idle");
   }
   /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped. */
@@ -155,11 +155,21 @@ export class IdleGate {
     this.deferred = false;
   }
   /** A submitted prompt was abandoned before it started, its turns already released: a deferred end
-   *  goes out now if no send holds it. */
-  submissionAbandoned(): void {
-    if (!this.deferred || this.gone || this.inFlight() > 0) return;
+   *  goes out now if no send holds it. Returns that write, which {@link released} also gives. */
+  submissionAbandoned(): Promise<void> {
+    if (!this.deferred || this.gone || this.inFlight() > 0) return Promise.resolve();
     this.deferred = false;
-    void this.turnEnd();
+    return this.end();
+  }
+  /** The turn end this gate last let out. A next prompt is posted only once it is written, so the
+   *  boundary it writes cannot take that prompt's goals. */
+  released(): Promise<void> {
+    return this.ending;
+  }
+  private ending: Promise<void> = Promise.resolve();
+  private end(): Promise<void> {
+    this.ending = this.turnEnd();
+    return this.ending;
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
@@ -168,7 +178,7 @@ export class IdleGate {
     this.gone = true;
     const deferred = this.deferred;
     this.deferred = this.raised = false;
-    return deferred ? this.turnEnd() : Promise.resolve();
+    return deferred ? this.end() : Promise.resolve();
   }
 }
 
@@ -220,38 +230,63 @@ export function applyRootStatus(
   offline();
 }
 
-/** The seat's own prompt from the moment it is posted until its execution starts or it is
- *  abandoned: the inbox id it was sent under, the session, and the run turns it carries, so an
- *  abandonment can name them. OpenCode admits a prompt under the request's `id` and reports a
- *  cancelled one as `session.inbox.cancelled` with that id as `inboxID`, in every release served. */
+/** The seat's own prompt from the moment it is posted until OpenCode delivers it or it is
+ *  abandoned. OpenCode admits a prompt under the request's `id`, and reports that item as
+ *  `session.inbox.delivered` or `session.inbox.cancelled` with the id as `inboxID`, in every release
+ *  served (2.1.2 to 2.6.5). Only the delivery commits the prompt's turns and makes it running: an
+ *  answered `POST` means only that the item was admitted, and an execution's start is session-wide.
+ *  A cancellation or deletion before delivery abandons it. */
 export class SubmittedPrompt {
-  private current: { session: string; inboxId: string; turnIds: string[]; restore(): void } | undefined;
-  /** A prompt is posted. Replaces any earlier record. */
-  posted(session: string, inboxId: string, turnIds: string[], restore: () => void): object {
-    this.current = { session, inboxId, turnIds, restore };
+  private current: Posted | undefined;
+  /** A prompt is posted. `commit` surfaces its turns once it is delivered. Replaces any earlier record. */
+  posted(session: string, inboxId: string, turnIds: string[], restore: () => void, commit: () => void): Posted {
+    this.current = { session, inboxId, turnIds, restore, commit, state: "pending" };
     return this.current;
   }
-  /** Whether `mark` is still the prompt held here, not abandoned or replaced meanwhile. */
-  holds(mark: object): boolean {
-    return this.current === mark;
+  /** Whether a posted prompt still waits for its delivery. */
+  pending(): boolean {
+    return this.current !== undefined;
   }
-  /** The prompt started, failed to post, or another submission replaced it. */
+  /** OpenCode delivered `inboxId` in `session`. For the held prompt its turns are committed, once,
+   *  and true is returned; for any other item, false. */
+  delivered(session: unknown, inboxId: unknown): boolean {
+    const c = this.current;
+    if (!c || session !== c.session || inboxId !== c.inboxId) return false;
+    this.current = undefined;
+    c.state = "delivered";
+    c.commit();
+    return true;
+  }
+  /** The prompt failed to post, or another submission replaced it. */
   clear(): void {
+    if (this.current) this.current.state = "abandoned";
     this.current = undefined;
   }
   /** Abandon the held prompt, which will not run: any, or only the one `session` cancelled as
    *  `inboxId`. As a failed POST, its turns are released and never yield `done`; `after` then clears
-   *  the execution, abandons the batch and lets a turn end that waited for it go out. Whether one was. */
-  abandon(agent: Pick<MeshAgent, "releaseTurns" | "unsurfaceTurns">, after: () => void, match?: { session: unknown; inboxId: unknown }): boolean {
+   *  the execution, abandons the batch and lets a turn end that waited for it go out. Returns that
+   *  turn end's write, or undefined when nothing was abandoned. */
+  abandon(agent: Pick<MeshAgent, "releaseTurns" | "unsurfaceTurns">, after: () => Promise<void>, match?: { session: unknown; inboxId: unknown }): Promise<void> | undefined {
     const c = this.current;
-    if (!c || (match && (match.session !== c.session || match.inboxId !== c.inboxId))) return false;
+    if (!c || (match && (match.session !== c.session || match.inboxId !== c.inboxId))) return undefined;
     this.current = undefined;
+    c.state = "abandoned";
     agent.releaseTurns(c.turnIds);
     agent.unsurfaceTurns(c.turnIds);
-    after();
+    const ended = after();
     c.restore();
-    return true;
+    return ended;
   }
+}
+
+/** One posted prompt, as {@link SubmittedPrompt} holds it. */
+export interface Posted {
+  session: string;
+  inboxId: string;
+  turnIds: string[];
+  restore(): void;
+  commit(): void;
+  state: "pending" | "delivered" | "abandoned";
 }
 
 /** How long a stop waits for session-steer posts already sent: a graceful stop is killed after the
