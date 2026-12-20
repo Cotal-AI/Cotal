@@ -384,7 +384,7 @@ sends no busy status. The owner's next turn stays queued and cancellable while t
 This holds after the seat's own turn ends, while the seat still waits on a steer's reply. Jcode can
 forward a terminal prompt after that prompt's turn has already ended, and the forwarded prompt names
 no turn. If no provider request, status or turn end follows within 1.5 s, the seat asks Jcode's
-`info`, which Jcode answers only while no turn holds the session. A busy answer keeps the seat
+`info`, which Jcode refuses as busy while a turn holds the session. A busy answer keeps the seat
 `working` and asks again later; any other answer frees it, and so does a bridge that runs no runtime
 commands.
 

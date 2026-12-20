@@ -7,9 +7,19 @@
  * counts that as newer activity (translate.rs:1440-1449), and so drops the History's own status
  * (translate.rs:2262-2263). So a provider phase or a status confirms the inference, a terminal ends
  * it, and otherwise Jcode is asked after {@link INFERRED_BUSY_CHECK_MS}. Its `info` command takes the
- * session's agent with try_lock (server/client_lifecycle.rs:2407), which a running turn holds for its
- * whole run (server/turn_failover.rs:330): a busy refusal keeps the state and asks again later, and
- * any other outcome clears it.
+ * session's agent with try_lock (server/client_lifecycle.rs:2407-2408). A message's turn takes that
+ * lock when it starts (server/client_processing.rs:231) and its spawned run holds it for the whole
+ * run (server/client_processing.rs:395-401, server/turn_failover.rs:330): a busy refusal keeps the
+ * state and asks again later, and any other outcome clears it. `RuntimeCommand::Info` only builds
+ * JSON from the agent's getters (server/runtime_commands.rs:131-143), so the probe changes nothing.
+ * Its guard can delay a native message's start, which waits on `agent.lock()`
+ * (server/client_processing.rs:231), but cannot refuse that message or change its turn: the refusal
+ * at server/client_processing.rs:220 checks the sending connection's own `client_is_processing`
+ * (server/client_lifecycle.rs:279). While it holds the guard, another caller that takes the session's
+ * agent with try_lock (an owner runtime command such as `fast`, a native-controls read, usage's own
+ * `info`, or a terminal's no-reply context message) is refused as busy for that moment; nothing of
+ * that call ran, and usage's `info` at a turn's end already behaves this way
+ * (server/client_processing.rs:143; server/client_lifecycle.rs:980, 2333, 2370, 2407).
  */
 import type { JcodeClient } from "@1jehuang/jcode-sdk";
 import type { HostPrompt, HostTurnDeps, HostTurnState } from "./host-turns.js";
