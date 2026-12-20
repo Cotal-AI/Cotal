@@ -93,6 +93,12 @@ async function assertRestartIdle(live: Iterable<Live>, generationCall: ReturnTyp
   }
 }
 
+async function generationSeats(live: Map<string, Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"]): Promise<{ space: string; seats: number }[]> {
+  const rows = await observeGenerationWork(live.values(), generationCall);
+  assertNoHostedWorkflows(rows);
+  return rows.map(({ l, work }) => ({ space: l.view.space, seats: work.seats }));
+}
+
 const connectors = (data: unknown): HostedManager["connectors"] => (data as { connectors?: HostedManager["connectors"] } | undefined)?.connectors;
 
 async function awaitRestartReadiness(l: Live, child: ManagerChild, deadline: number, probe: (l: Live, instance: string) => Promise<{ ok: boolean; data?: unknown; error?: string }>, closed: () => boolean, command: (text: string) => string): Promise<void> {
@@ -1253,11 +1259,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     agents: (cachedOnly = false) => hostedAgentInventory(cachedOnly, attachingUnits, live, blockedUnits),
     preparedGenerationEvidence: () => preparedEvidence(() => generationPrepared, live, generationCall, generationAttempts),
-    async generationSeats(): Promise<{ space: string; seats: number }[]> {
-      const rows = await observeGenerationWork(live.values(), generationCall);
-      assertNoHostedWorkflows(rows);
-      return rows.map(({ l, work }) => ({ space: l.view.space, seats: work.seats }));
-    },
+    generationSeats: () => generationSeats(live, generationCall),
     holdServiceAdmission(owner: string): Promise<void> {
       generationPending = true;
       generationAcquisitions++;
