@@ -11,7 +11,7 @@
  * Run: tsx extensions/connector-opencode/smoke/session-steer2.smoke.ts
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { OpenCodeHttpError, type OpenCodeApi } from "../src/opencode2-http.js";
+import { OpenCodeBodyError, OpenCodeHttpError, type OpenCodeApi } from "../src/opencode2-http.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { admittedChanged, IdleGate, opencodeSessionSteer, SESSION_STEER_STOP_MS, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
@@ -328,7 +328,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   let inFlight = 0;
   const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
   inFlight = 1;
-  gate.acquired();
+  gate.acquired(false);
   await flush();
   check("an idle seat that writes a steer publishes working", JSON.stringify(published) === '["working"]', published);
   // OpenCode answers 409 and no turn starts: the last release shows idle again (Q4).
@@ -341,13 +341,84 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   const published: string[] = [];
   let inFlight = 1;
   const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
-  gate.acquired();
+  gate.acquired(false);
   inFlight = 0;
   gate.settled(true);
   await flush();
   check("control: a steer whose turn starts publishes no idle when it settles", JSON.stringify(published) === '["working"]', published);
   await gate.turnEnded();
   check("control: that turn's end publishes idle", JSON.stringify(published) === '["working","idle"]', published);
+}
+
+// ── a steer changes presence only on an idle seat, and always puts it back (T1) ──
+{
+  // A send while a turn runs, a prompt open, leaves `waiting` in place.
+  const published: string[] = ["waiting"];
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
+  gate.acquired(true);
+  await flush();
+  check("a send while a prompt is open leaves waiting in place", JSON.stringify(published) === '["waiting"]', published);
+  // The prompt's reply publishes working as now (the event loop's own path); the turn's end, after
+  // the steer settled, publishes idle.
+  published.push("working");
+  inFlight = 0;
+  gate.settled(true);
+  await gate.turnEnded();
+  check("control: the prompt's reply publishes working, and the turn end idle, as now", JSON.stringify(published) === '["waiting","working","idle"]', published);
+}
+{
+  // A transport failure on an idle seat, then a positive idle probe, publishes idle: the real
+  // dispatcher wired to the gate as plugin2 wires it.
+  const published: string[] = [];
+  let gate!: IdleGate;
+  const passThrough = new Set<string>();
+  let idle = false;
+  const s2 = opencodeSessionSteer({
+    api: (async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } }); }) as unknown as OpenCodeApi,
+    version: "opencode v2.6.5", session: () => "ses_1", passThrough, asleep: () => undefined,
+    hook: () => { gate.acquired(false); let held = true; return () => { if (held) { held = false; queueMicrotask(() => gate.settled(false)); } }; },
+    idle: async () => idle,
+  });
+  gate = new IdleGate(() => s2.inFlight(), async () => { published.push("idle"); }, async () => { published.push("working"); });
+  await s2.dispatcher.send({ id: "abcdefghijklmnopqrstuvwxyz", text: "hi" }, () => {}, new AbortController().signal).catch(() => undefined);
+  await flush();
+  check("a transport failure on an idle seat publishes working and holds", JSON.stringify(published) === '["working"]' && s2.inFlight() === 1, published);
+  idle = true;
+  const alive = setTimeout(() => {}, 3_000);
+  await new Promise((res) => setTimeout(res, 2_100));
+  clearTimeout(alive);
+  await flush();
+  check("then a positive idle probe releases it and publishes idle", JSON.stringify(published) === '["working","idle"]' && s2.inFlight() === 0, published);
+}
+
+// ── a received status is an answer, and a deleted session ends its holds (T2) ──
+{
+  const r = rig();
+  r.attach("ses_1");
+  r.setReply(async () => { throw new OpenCodeBodyError(200, "OpenCode HTTP 200 for /api/session/ses_1/prompt: the body could not be read: terminated"); });
+  const ctl = send(r);
+  await flush();
+  const id = r.posts.at(-1)!.body.id;
+  check("a 200 whose body is cut short releases the hold at once, and the send still waits", r.seat.hooks === 0 && r.s.inFlight() === 0);
+  r.s.event({ type: "session.inbox.enqueued", data: { sessionID: "ses_1", inboxID: id, item: { type: "user", delivery: "steer", payload: { text: "hi" } } } });
+  const got = await ctl.p;
+  check("a later matching admission event still acknowledges it as queued", got.state === "queued", got);
+}
+{
+  const r = rig();
+  r.attach("ses_1");
+  r.setReply(async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } }); });
+  await send(r).p.catch(() => undefined);
+  await flush();
+  const id = r.posts.at(-1)!.body.id;
+  check("control: a transport failure with no deletion holds", r.seat.hooks === 1 && r.passThrough.has(id));
+  r.s.event({ type: "session.deleted", data: { sessionID: "ses_1" } });
+  const asks = r.seat.idleAsks;
+  const alive = setTimeout(() => {}, 3_000);
+  await new Promise((res) => setTimeout(res, 2_300));
+  clearTimeout(alive);
+  check("the session's deletion releases the hold, the pass-through id and the probe", r.seat.hooks === 0 && !r.passThrough.has(id) && r.s.inFlight() === 0 && r.seat.idleAsks === asks, { hooks: r.seat.hooks, asks: r.seat.idleAsks });
 }
 
 // ── no idle publish while a POST is in flight (E2) ──
