@@ -2,7 +2,30 @@ import { progressCopy } from "./action-progress";
 import { agentInventory } from "./agents";
 import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
-export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "download-failed" | "ready" | "preparing" | "failed" | "installing";
+export type LinuxUpdatePolicy = "on" | "off" | "unknown";
+export type LinuxUpdateSchedule = "scheduled" | "not-scheduled" | "unread";
+export interface LinuxUpdatePolicyResult {
+  policy: LinuxUpdatePolicy;
+  schedule: LinuxUpdateSchedule;
+  notify?: boolean;
+}
+
+export type AppUpdatePhase =
+  | "unconfigured"
+  | "idle"
+  | "checking"
+  | "current"
+  | "available"
+  | "downloading"
+  | "download-failed"
+  | "ready"
+  | "preparing"
+  | "failed"
+  | "installing"
+  | "unsupported"
+  | "unconfirmed"
+  | "setup-incomplete"
+  | "setup-unreadable";
 export interface AppUpdate {
   phase: AppUpdatePhase;
   version?: string;
@@ -12,6 +35,159 @@ export interface AppUpdate {
   reason?: string;
   reasonCode?: "status-timeout" | "agents-running";
   moveRequired?: boolean;
+  policy?: LinuxUpdatePolicy;
+}
+
+const LINUX_PHASES = new Set<string>([
+  "unconfigured",
+  "unsupported",
+  "idle",
+  "current",
+  "available",
+  "installing",
+  "ready",
+  "failed",
+  "unconfirmed",
+  "setup-incomplete",
+  "setup-unreadable",
+]);
+const NON_LINUX_PHASES = new Set<string>([
+  "unconfigured",
+  "idle",
+  "checking",
+  "current",
+  "available",
+  "downloading",
+  "download-failed",
+  "ready",
+  "preparing",
+  "failed",
+  "installing",
+]);
+const LINUX_UNSUPPORTED_REASONS = new Set<string>([
+  "image-based",
+  "no-systemd",
+  "no-polkit",
+  "no-apt",
+  "no-dnf",
+  "unknown-format",
+]);
+const LINUX_FAILURE_REASONS = new Set<string>([
+  "signature",
+  "network",
+  "metadata",
+  "install",
+  "unsupported",
+  "locked",
+  "interrupted",
+  "unreadable-result",
+]);
+const LINUX_POLICIES = new Set<string>(["on", "off", "unknown"]);
+const LINUX_SCHEDULES = new Set<string>(["scheduled", "not-scheduled", "unread"]);
+
+const LINUX_UNSUPPORTED_SENTENCE = "Automatic updates aren’t available on this Linux system.";
+const LINUX_UNPACKAGED_SENTENCE = "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer.";
+const LINUX_UNCONFIRMED_FINISH = "Cotal couldn’t confirm whether the update finished.";
+const LINUX_OFF_PRECLICK = "Updating now requires administrator approval. Automatic updates will stay off.";
+const LINUX_FAILURE_SENTENCES: Record<string, string> = {
+  signature: "Cotal couldn’t verify the update.",
+  network: "Cotal couldn’t reach the update service.",
+  metadata: "Cotal couldn’t read the update information.",
+  install: "Cotal couldn’t install the update.",
+  unsupported: "The update didn’t start.",
+  locked: LINUX_UNCONFIRMED_FINISH,
+  interrupted: LINUX_UNCONFIRMED_FINISH,
+  "unreadable-result": "Cotal couldn’t check the updater.",
+};
+const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> = {
+  install: "Cotal couldn’t confirm whether the update started.",
+  switch: "Cotal couldn’t confirm whether automatic updates are on.",
+  check: "Cotal couldn’t check for updates.",
+};
+const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
+  scheduled: "Cotal checks for updates automatically.",
+  "not-scheduled": "Automatic update checks aren’t scheduled.",
+  unread: "Cotal couldn’t check the update schedule.",
+};
+
+/** Validates a native update view at the ingest boundary before any consumer reads it. */
+export function parseAppUpdate(value: unknown, platform: string): AppUpdate | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { phase, version, reason, checkedAt, downloaded, total, moveRequired, policy, reasonCode } = value as Record<string, unknown>;
+  if (typeof phase !== "string") return undefined;
+  if (version !== undefined && typeof version !== "string") return undefined;
+  if (reason !== undefined && typeof reason !== "string") return undefined;
+  if (checkedAt !== undefined && (typeof checkedAt !== "number" || !Number.isFinite(checkedAt))) return undefined;
+  if (downloaded !== undefined && (typeof downloaded !== "number" || !Number.isFinite(downloaded) || downloaded < 0)) return undefined;
+  if (total !== undefined && (typeof total !== "number" || !Number.isFinite(total) || total < 0)) return undefined;
+  if (moveRequired !== undefined && typeof moveRequired !== "boolean") return undefined;
+
+  if (platform === "linux") {
+    if (!LINUX_PHASES.has(phase)) return undefined;
+    if (policy !== undefined && (typeof policy !== "string" || !LINUX_POLICIES.has(policy))) return undefined;
+    if ((phase === "available" || phase === "ready") && !version) return undefined;
+    // The package worker can be running before the check has selected a candidate.
+    if (phase === "installing" && version === "") return undefined;
+    if (phase === "unsupported" && (typeof reason !== "string" || !LINUX_UNSUPPORTED_REASONS.has(reason))) return undefined;
+    if (phase === "failed" && (typeof reason !== "string" || !LINUX_FAILURE_REASONS.has(reason))) return undefined;
+    const parsed: AppUpdate = { phase: phase as AppUpdatePhase };
+    if (version !== undefined) parsed.version = version;
+    if (checkedAt !== undefined) parsed.checkedAt = checkedAt;
+    if (downloaded !== undefined) parsed.downloaded = downloaded;
+    if (total !== undefined) parsed.total = total;
+    if (reason !== undefined) parsed.reason = reason;
+    if (moveRequired !== undefined) parsed.moveRequired = moveRequired;
+    if (policy !== undefined) parsed.policy = policy as LinuxUpdatePolicy;
+    return parsed;
+  }
+
+  if (!NON_LINUX_PHASES.has(phase)) return undefined;
+  if (reasonCode !== undefined && reasonCode !== "status-timeout" && reasonCode !== "agents-running") return undefined;
+  const parsed: AppUpdate = { phase: phase as AppUpdatePhase };
+  if (version !== undefined) parsed.version = version;
+  if (checkedAt !== undefined) parsed.checkedAt = checkedAt;
+  if (downloaded !== undefined) parsed.downloaded = downloaded;
+  if (total !== undefined) parsed.total = total;
+  if (reason !== undefined) parsed.reason = reason;
+  if (reasonCode !== undefined) parsed.reasonCode = reasonCode;
+  if (moveRequired !== undefined) parsed.moveRequired = moveRequired;
+  return parsed;
+}
+
+/** Validates the packaged Linux update-policy result without requiring the legacy boolean auto field. */
+export function parseLinuxUpdatePolicy(value: unknown): LinuxUpdatePolicyResult | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { policy, schedule, notify } = value as Record<string, unknown>;
+  if (typeof policy !== "string" || !LINUX_POLICIES.has(policy)) return undefined;
+  if (typeof schedule !== "string" || !LINUX_SCHEDULES.has(schedule)) return undefined;
+  if (notify !== undefined && typeof notify !== "boolean") return undefined;
+  const parsed: LinuxUpdatePolicyResult = {
+    policy: policy as LinuxUpdatePolicy,
+    schedule: schedule as LinuxUpdateSchedule,
+  };
+  if (notify !== undefined) parsed.notify = notify;
+  return parsed;
+}
+
+/** Maps a closed Linux request error word to its sentence by initiating action. Unmapped words read as unconfirmed. */
+export function linuxRequestMessage(word: unknown, action: "install" | "switch" | "check"): string {
+  const value = typeof word === "string" ? word : word instanceof Error ? word.message : "";
+  if (value === "unsupported:unpackaged") return LINUX_UNPACKAGED_SENTENCE;
+  if (value.startsWith("unsupported:") && LINUX_UNSUPPORTED_REASONS.has(value.slice("unsupported:".length))) {
+    return LINUX_UNSUPPORTED_SENTENCE;
+  }
+  return LINUX_REQUEST_UNCONFIRMED[action];
+}
+
+export function linuxScheduleDescription(schedule: LinuxUpdateSchedule | undefined): string {
+  return LINUX_SCHEDULE_SENTENCES[schedule ?? "unread"];
+}
+
+export function linuxNeedsCheckAgain(state: AppUpdate | undefined, policy: LinuxUpdatePolicy | undefined, requestUnconfirmed: boolean): boolean {
+  if (requestUnconfirmed || policy === "unknown") return true;
+  if (!state) return false;
+  if (state.phase === "setup-unreadable" || state.phase === "unconfirmed") return true;
+  return state.phase === "failed" && (state.reason === "unreadable-result" || state.reason === "interrupted" || state.reason === "locked");
 }
 
 export interface AppUpdateReceipt {
@@ -121,7 +297,7 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
 }
 
 /** Installed app bytes alone do not prove that the service has activated the target. */
-export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead = true): string | undefined {
+export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead = true, platform?: string): string | undefined {
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
@@ -134,7 +310,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   }
   if (receipt.phase === "failed") return `Cotal ${receipt.target} couldn't finish installing.`;
   if (receipt.phase === "installing") return `Installing Cotal ${receipt.target}…`;
-  if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
+  if (appVersion !== receipt.target) return platform === "linux" ? `Cotal ${receipt.target} is installed.` : `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
   const loss = continuityLoss(receipt);
   if (loss) return loss;
   return restartWaitProgress(receipt, status, undefined, statusRead)?.text ?? `Updated to Cotal ${receipt.target}.`;
@@ -221,15 +397,40 @@ export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, statu
 
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
 
+function linuxPhaseSummary(state: AppUpdate): string {
+  switch (state.phase) {
+    case "unconfigured": return state.reason ?? "This build cannot update itself. Use the installer to update Cotal.";
+    case "idle": return "Updates have not been checked yet.";
+    case "current": return "You are up to date.";
+    case "available": {
+      const base = `Cotal ${state.version} is available.`;
+      return state.policy === "off" ? `${base} ${LINUX_OFF_PRECLICK}` : base;
+    }
+    case "installing": return state.version === undefined ? "Checking for updates…" : `Installing Cotal ${state.version}…`;
+    case "ready": return `Cotal ${state.version} is installed.`;
+    case "unsupported": return LINUX_UNSUPPORTED_SENTENCE;
+    case "unconfirmed": return LINUX_UNCONFIRMED_FINISH;
+    case "setup-incomplete": return "Cotal’s updater isn’t set up.";
+    case "setup-unreadable": return "Cotal couldn’t check the updater.";
+    case "failed": return (state.reason && LINUX_FAILURE_SENTENCES[state.reason]) || "Cotal couldn’t check the updater.";
+    default: return "Cotal couldn’t check the updater.";
+  }
+}
+
 /** Only native manifest results supply a candidate. Registry availability cannot authorize installation. */
-export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
+export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, platform?: string): string {
+  if (platform === "linux") return linuxPhaseSummary(state);
   const summary = appUpdateResult(state, automatic);
   return automatic === "unreadable" && !["checking", "downloading", "download-failed", "installing", "unconfigured"].includes(state.phase)
     ? `${summary} Could not read the automatic update preference.`
     : summary;
 }
 
-export function homeAppUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, action: string): string | undefined {
+export function homeAppUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, action: string, platform?: string): string | undefined {
+  if (platform === "linux") {
+    if (state.phase !== "available" || action !== "Update") return;
+    return appUpdateSummary(state, automatic, "linux");
+  }
   if (state.moveRequired || (state.phase !== "available" && state.phase !== "ready")) return;
   const expectedAction = state.phase === "available" ? "Download update" : "Restart to update";
   if (action !== expectedAction) return;
@@ -270,6 +471,10 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
     case "download-failed": return state.reason ?? "The download was interrupted.";
     case "ready": return `Cotal ${state.version} is downloaded and verified.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : " Choose Restart to update."}`;
     case "preparing": return "The newest release is still being prepared.";
+    case "unsupported": return LINUX_UNSUPPORTED_SENTENCE;
+    case "unconfirmed": return LINUX_UNCONFIRMED_FINISH;
+    case "setup-incomplete": return "Cotal’s updater isn’t set up.";
+    case "setup-unreadable": return "Cotal couldn’t check the updater.";
     case "failed": {
       const retry = state.reasonCode === "status-timeout" ? "It will retry in about ten minutes." : "It will retry at the next check.";
       return `${appUpdateFailure(state.reason ?? "Unknown failure")} ${retry}`;
@@ -278,12 +483,15 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
 }
 
 /** A publication gap retains the previous candidate without adding a new main-view notice. */
-export function appUpdateNotice(state: AppUpdate, dismissed?: string): string | undefined {
+export function appUpdateNotice(state: AppUpdate, dismissed?: string, platform?: string): string | undefined {
+  if (platform === "linux") {
+    return state.phase === "available" && state.version && state.version !== dismissed ? state.version : undefined;
+  }
   return state.version && state.version !== dismissed && ["available", "downloading", "download-failed", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
 }
 
-export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying = false): void {
-  const message = retrying ? "Trying the update again…" : appUpdateSummary(state, automatic);
+export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying = false, platform?: string): void {
+  const message = retrying ? "Trying the update again…" : appUpdateSummary(state, automatic, platform);
   if (node.textContent !== message) node.textContent = message;
   node.dataset.updateState = retrying ? "retrying" : state.phase;
 }

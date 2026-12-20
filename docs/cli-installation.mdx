@@ -353,8 +353,13 @@ If npm is interrupted during connector seeding on Linux, rerun `cotal ext seed -
 `cotal update --self`. Wait for any remaining npm processes in the reported group to exit first.
 
 A runtime bundled with the desktop app does not run npm updates. On macOS and Windows, `update --self` asks the app to run its own update,
-joins one that is already running, and reports its result. The Linux app packages have no updater, so `update --self` refuses there and
-names the package manager. See [update the desktop app](upgrade-cotal.mdx#windows-desktop-installation).
+joins one that is already running, and reports its result. See [update the desktop app](upgrade-cotal.mdx#windows-desktop-installation).
+
+On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
+left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
+asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is already
+running is joined. A run the command cannot confirm exits 3. A Linux app runtime without that updater still refuses `update --self`
+and names the package manager.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not

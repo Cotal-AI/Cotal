@@ -15,7 +15,7 @@ pub fn compiled_config() -> serde_json::Value {
     serde_json::json!({"schema":1,"endpoints":[ENDPOINT],"test":cfg!(feature = "updater-e2e")})
 }
 
-#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_check() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
@@ -23,11 +23,11 @@ pub async fn app_update_check() -> Result<UpdateView, String> { Ok(UpdateView::d
 #[tauri::command]
 pub async fn app_update_download() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
-#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_apply() -> Result<UpdateView, String> { Ok(UpdateView::disabled()) }
 
-#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[cfg(all(not(cotal_updater), not(target_os = "linux")))]
 #[tauri::command]
 pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(None) }
 
@@ -35,7 +35,117 @@ pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(No
 #[tauri::command]
 pub fn app_update_service_record() -> Result<Option<serde_json::Value>, String> { Ok(None) }
 
-#[cfg(all(test, any(not(cotal_updater), target_os = "linux")))]
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn app_update_check(app: tauri::AppHandle, manual: bool) -> Result<UpdateView, String> {
+    use crate::linux_update::{check_result, check_skips, receipt_revision, request, snapshot};
+    let version = app.package_info().version.to_string();
+    let before = snapshot(&version)?;
+    if !manual || check_skips(before.phase) { return Ok(before); }
+    let revision = receipt_revision();
+    let result = request("check").await;
+    let after = snapshot(&version)?;
+    check_result(result, after, revision, receipt_revision())
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<UpdateView, String> {
+    use crate::linux_update::{apply_request, policy, request, snapshot};
+    let version = app.package_info().version.to_string();
+    let before = snapshot(&version)?;
+    if !explicit { return Ok(before); }
+    // An unread policy sends nothing; the view carries it, and the window says it couldn't confirm the switch.
+    let Some(mode) = apply_request(before.phase, policy()) else { return Ok(before) };
+    let result = request(mode).await;
+    let after = snapshot(&version)?;
+    if after.phase != "failed" { result?; }
+    Ok(after)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn app_update_receipt() -> Result<Option<crate::update_receipt::Receipt>, String> {
+    crate::linux_update::applied()
+}
+
+// The Linux receipt command and Tauri's conversion of its result into the invoke response, on a disposable machine
+// prepared for one case at a time. Each test is ignored, reads only, and runs only when the environment names its
+// case; the command reads the fixed paths it reads in production. They do not exercise the invoke handler or the
+// webview transport.
+#[cfg(all(test, feature = "desktop", target_os = "linux"))]
+mod linux_receipt_response_tests {
+    use tauri::ipc::{InvokeError, InvokeResponse, InvokeResponseBody};
+
+    /// The disposable machine names the one case it was prepared for. Nothing is read before this holds.
+    fn prepared_for(case: &str) {
+        let named = std::env::var("COTAL_DISPOSABLE_LINUX_RECEIPT_CASE").unwrap_or_default();
+        assert_eq!(named, case, "not a disposable machine prepared for this case; nothing was read");
+    }
+
+    fn response() -> InvokeResponse {
+        super::app_update_receipt().map_err(InvokeError::from).into()
+    }
+
+    fn json(response: InvokeResponse) -> serde_json::Value {
+        match response {
+            InvokeResponse::Ok(InvokeResponseBody::Json(text)) => serde_json::from_str(&text).expect("the response body is JSON"),
+            other => panic!("expected a JSON response, got {other:?}"),
+        }
+    }
+
+    fn rejection(response: InvokeResponse) -> serde_json::Value {
+        match response {
+            InvokeResponse::Err(InvokeError(value)) => value,
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "disposable Linux machine only"]
+    fn packaged_valid_installed_receipt_resolves_to_the_bare_receipt() {
+        prepared_for("packaged-valid");
+        assert!(crate::linux_update::packaged(), "this case runs as the packaged app");
+        assert_eq!(json(response()), serde_json::json!({
+            "schema": 1, "from": "0.206.0", "target": "0.207.0", "phase": "installed", "reopen": false,
+            "relaunchPending": false, "reason": null,
+        }));
+    }
+
+    #[test]
+    #[ignore = "disposable Linux machine only"]
+    fn packaged_absent_receipt_resolves_to_null() {
+        prepared_for("packaged-absent");
+        assert!(crate::linux_update::packaged(), "this case runs as the packaged app");
+        assert_eq!(json(response()), serde_json::Value::Null);
+    }
+
+    #[test]
+    #[ignore = "disposable Linux machine only"]
+    fn packaged_malformed_receipt_rejects_as_invalid() {
+        prepared_for("packaged-malformed");
+        assert!(crate::linux_update::packaged(), "this case runs as the packaged app");
+        assert_eq!(rejection(response()), serde_json::json!("Desktop update result is invalid."));
+    }
+
+    #[test]
+    #[ignore = "disposable Linux machine only"]
+    fn packaged_oversized_receipt_rejects_as_too_large() {
+        prepared_for("packaged-oversized");
+        assert!(crate::linux_update::packaged(), "this case runs as the packaged app");
+        assert_eq!(rejection(response()), serde_json::json!("Desktop update result is too large."));
+    }
+
+    #[test]
+    #[ignore = "disposable Linux machine only"]
+    fn unadmitted_process_with_a_valid_receipt_resolves_to_null() {
+        prepared_for("unadmitted-valid");
+        assert!(!crate::linux_update::packaged(), "this case runs as a process the package gate refuses");
+        assert_eq!(json(response()), serde_json::Value::Null);
+    }
+}
+
+#[cfg(all(test, not(cotal_updater), not(target_os = "linux")))]
 mod disabled_tests {
     #[test]
     fn no_key_commands_cannot_produce_a_candidate_or_download() {

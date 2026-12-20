@@ -1,0 +1,516 @@
+// Grades the Linux package update proof's receipt from fixed words only. The three parts are graded
+// apart and never folded into one pass: who started the install, which versions run, and whether the
+// seat and its conversation carried across.
+
+const liveMoveReason = 'the seat is a stand-in the live mover does not move';
+const invocation = /^[0-9a-f]{32}$/;
+const count = value => Number.isSafeInteger(value) && value >= 0;
+
+/** Who started the worker for this route, as one closed word. Only the system timer is unattended. */
+export function authorityWord({ route, timerFired = false, jobStartedUnit = false, userCall, rootCall }) {
+  if (route === 'timer') return jobStartedUnit ? 'runner-started-unit' : timerFired ? 'system-timer' : 'not-reached';
+  if (route === 'app' || route === 'cli') {
+    if (userCall === 'started') return 'polkit-user';
+    return userCall === 'refused' && rootCall === 'started' ? 'root-stand-in-for-button' : 'not-reached';
+  }
+  return 'not-reached';
+}
+
+// The units systemd's format_timespan writes, largest first (time-util.c v255 :531-541, time-util.h v255 :47-63), and how
+// many fraction digits it gives the one dotted part, which only a value under a minute has (:584-607).
+const timespanUnits = [
+  ['y', 31557600000000n], ['month', 2629800000000n], ['w', 604800000000n], ['d', 86400000000n], ['h', 3600000000n],
+  ['min', 60000000n], ['s', 1000000n, 6], ['ms', 1000n, 3], ['us', 1n],
+];
+
+/** A microsecond value as systemctl show prints it: plain digits, or a timespan such as "1month 10h 58min 18.541361s". */
+export function systemdMicroseconds(text) {
+  if (typeof text !== 'string') return undefined;
+  if (/^\d+$/.test(text)) return BigInt(text);
+  const parts = text.split(' ');
+  let total = 0n, next = 0;
+  for (const [index, part] of parts.entries()) {
+    const match = /^(\d+)(?:\.(\d+))?([a-z]+)$/.exec(part);
+    const unit = match && timespanUnits.findIndex(([suffix], at) => at >= next && suffix === match[3]);
+    if (!match || unit < 0) return undefined;
+    const [, size, digits] = timespanUnits[unit];
+    if (match[2] !== undefined && (match[2].length !== digits || index !== parts.length - 1)) return undefined;
+    total += BigInt(match[1]) * size + (match[2] === undefined ? 0n : BigInt(match[2]) * size / 10n ** BigInt(digits));
+    next = unit + 1;
+  }
+  return total;
+}
+
+/** Whether the timer itself started the scheduled unit: two complete reads, a new job, a later trigger and the job ended. */
+export function timerFired(before, after) {
+  if (before?.complete !== true || after?.complete !== true) return false;
+  if (!(before.InvocationID === '' || invocation.test(before.InvocationID ?? '')) || !invocation.test(after.InvocationID ?? '')) return false;
+  if (after.InvocationID === before.InvocationID) return false;
+  // systemctl prints this trigger as a timespan: its name holds "USec" and is not a timestamp (bus-print-properties.c v255 :107-113).
+  const [was, now] = [systemdMicroseconds(before.LastTriggerUSecMonotonic), systemdMicroseconds(after.LastTriggerUSecMonotonic)];
+  if (was === undefined || now === undefined || now <= was) return false;
+  return ['inactive', 'failed'].includes(after.ActiveState);
+}
+
+/** What one status reading says about the seat, naming which part of the status was missing. */
+export function seatWord(status, { space, name, lifecycle }) {
+  if (!status || typeof status !== 'object') return 'unread';
+  if (!Array.isArray(status.agents)) return 'no-agents-field';
+  const row = status.agents.find(item => item?.space === space);
+  if (!row) return 'no-space-row';
+  if (row.state !== 'read' || !Array.isArray(row.agents)) return 'unreadable';
+  const seat = row.agents.find(item => item?.name === name);
+  if (!seat) return 'absent';
+  return seat.lifecycleUid === lifecycle ? 'same' : 'changed';
+}
+
+const waitingWords = [
+  [text => text === 'preparing activation', 'preparing'],
+  [text => text === 'Daemon worker verified retained Managers', 'verifying'],
+  [text => text === 'worker exited; waiting for systemd to restart it', 'worker-exited'],
+  [text => text.startsWith('activation failed:'), 'failed'],
+];
+
+/** The generation the service reports it is waiting on, as a closed word matched against the owner's fixed texts. */
+export function generationWord(status) {
+  const text = status?.generation?.waiting;
+  if (typeof text !== 'string') return 'none';
+  return waitingWords.find(([matches]) => matches(text))?.[1] ?? 'other';
+}
+
+const pair = value => value && typeof value === 'object' && count(value.queued) && count(value.later);
+
+/** The seat's own record of what it received and sent. A missing file is missing and a short or broken one is partial. */
+export function seatEvents(raw) {
+  if (raw === undefined) return { state: 'missing' };
+  let record;
+  try { record = JSON.parse(raw); } catch { return { state: 'partial' }; }
+  if (!pair(record?.received) || !pair(record.replied) || !pair(record.publishing) || !count(record.publishFailed)) return { state: 'partial' };
+  const take = ({ queued, later }) => ({ queued, later });
+  return { state: 'read', received: take(record.received), replied: take(record.replied), publishing: take(record.publishing), publishFailed: record.publishFailed };
+}
+
+/**
+ * How the stand-in seat ended, from its launcher's record (hosted-consent-diagnostics.mjs writeHostedSeatRecorder), as fixed
+ * words only. Its error text, command and paths are never read into the receipt.
+ */
+export function seatExitWord(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return 'unread'; }
+  if (record?.state === 'running') return 'still running';
+  if (record?.state === 'spawn-error') return 'spawn error';
+  if (record?.state !== 'exited') return 'unread';
+  const code = Number.isInteger(record.exit) && record.exit >= 0 && record.exit <= 255 ? String(record.exit) : record.exit === null ? 'none' : undefined;
+  const signal = typeof record.signal === 'string' && /^SIG[A-Z0-9]{1,10}$/.test(record.signal) ? record.signal : record.signal === null ? 'none' : undefined;
+  if (code === undefined || signal === undefined || (code === 'none' && signal === 'none')) return 'unread';
+  return `code ${code} / signal ${signal}`;
+}
+
+// The error classes the stand-in's endpoint can raise: Node's own, @nats-io/nats-core and jetstream 3.4.0's, and core's named
+// errors. Anything else is "other"; no message is read.
+const seatErrorNames = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'AggregateError', 'AbortError',
+  'AuthorizationError', 'UserAuthenticationExpiredError', 'PermissionViolationError', 'ClosedConnectionError', 'DrainingConnectionError',
+  'ConnectionError', 'ProtocolError', 'RequestError', 'TimeoutError', 'NoResponders', 'InvalidSubjectError', 'InvalidArgumentError',
+  'InvalidOperationError', 'JetStreamError', 'JetStreamApiError', 'JetStreamStatusError', 'JetStreamNotEnabled', 'ConsumerNotFoundError',
+  'StreamNotFoundError', 'ServiceAccessNotYetValidError', 'ServiceAuthorityTransportError', 'PresenceWriteStuckError', 'DmBindRefusedError',
+  'DmDurableMissingError', 'EpEnvelopeError', 'TlsMaterialError', 'RegistryDiscoveryError', 'ReconnectBusyError',
+]);
+const seatErrorCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOENT', 'EACCES', 'EPERM', 'ENOTFOUND', 'EAI_AGAIN', 'ERR_UNHANDLED_ERROR',
+  'ERR_UNHANDLED_REJECTION', 'ERR_ASSERTION', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_STATE']);
+const seatCrashOrigins = new Set(['uncaughtException', 'unhandledRejection']);
+// The bearer command's own failures, by the fixed text core writes for them (packages/core/src/auth-provider.ts bearerCommandFailure).
+export const bearerFailures = [['timeout', 'the bearer command timed out after '], ['killed', 'the bearer command was killed by '], ['exit', 'the bearer command exited with code ']];
+const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
+
+// The files @cotal-ai/core's dist and the @nats-io packages ship, the only places a crash frame is named. A cell checks these
+// lists against the installed packages, so a new or removed file fails there rather than reading as "other" unnoticed.
+export const seatFrameFiles = {
+  core: new Set([
+    'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
+    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agui-kind.js',
+    'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-store.js', 'artifact.js',
+    'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
+    'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-floor.js', 'broker-identity.js',
+    'broker-tls.js', 'browser-control.js', 'browser-validators-build.js', 'canonical-json.js', 'canonical.js',
+    'channel-grants.js', 'channel-policy.js', 'channels.js', 'checkpoint-answer.js', 'cleanup.js', 'command.js',
+    'connection-cleanup.js', 'connector-config.js', 'connector-setup.js', 'connector.js', 'contract-manifest.js',
+    'contract-validator.js', 'control-exchange.js', 'conversation-approval.js', 'conversation-selection.js',
+    'creds-authenticator.js', 'deadline.js', 'delegated-recovery.js', 'deprovision.js', 'digest-id.js',
+    'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-kv.js',
+    'display-label-record.js', 'display-label-reply.js', 'dm-address-fence.js', 'endpoint-action.js', 'endpoint-anycast.js',
+    'endpoint-auth-digest.js', 'endpoint-binding.js', 'endpoint-boot-memberships.js', 'endpoint-call.js', 'endpoint-caller.js',
+    'endpoint-capability-policy.js', 'endpoint-channel-discovery.js', 'endpoint-channel-registry-state.js',
+    'endpoint-channel-route.js', 'endpoint-checkpoint.js', 'endpoint-cluster.js', 'endpoint-connection-state.js',
+    'endpoint-connection.js', 'endpoint-consumers.js', 'endpoint-contract-store.js', 'endpoint-control-plane.js',
+    'endpoint-coverage.js', 'endpoint-credential-state.js', 'endpoint-credentials.js', 'endpoint-delivery-frame.js',
+    'endpoint-delivery-lease.js', 'endpoint-delivery-plane.js', 'endpoint-delivery-state.js', 'endpoint-deregister.js',
+    'endpoint-describe-observation.js', 'endpoint-dial.js', 'endpoint-discovery.js', 'endpoint-durable-backstop.js',
+    'endpoint-durable.js', 'endpoint-effects.js', 'endpoint-envelope.js', 'endpoint-epname.js', 'endpoint-error.js',
+    'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
+    'endpoint-history.js', 'endpoint-identity.js', 'endpoint-inbound.js', 'endpoint-invoke.js', 'endpoint-journal.js',
+    'endpoint-lifecycle-state.js', 'endpoint-liveness.js', 'endpoint-messages.js', 'endpoint-messaging.js',
+    'endpoint-options.js', 'endpoint-parts.js', 'endpoint-presence.js', 'endpoint-principal-serve.js', 'endpoint-provenance.js',
+    'endpoint-provisioning.js', 'endpoint-publish-denial.js', 'endpoint-receipt.js', 'endpoint-reconcile.js',
+    'endpoint-reconnect.js', 'endpoint-records.js', 'endpoint-reply-waits.js', 'endpoint-schema-diff.js', 'endpoint-serve-kv.js',
+    'endpoint-serve.js', 'endpoint-service-grant.js', 'endpoint-service-replies.js', 'endpoint-service-spec.js',
+    'endpoint-service.js', 'endpoint-session-rail.js', 'endpoint-session.js', 'endpoint-signing.js', 'endpoint-subjects.js',
+    'endpoint-subscriptions.js', 'endpoint-supervisor.js', 'endpoint-traits.js', 'endpoint-verbs.js', 'endpoint-virtual.js',
+    'endpoint-work.js', 'endpoint.js', 'environment-manager-grants.js', 'environment.js', 'event-channel.js',
+    'event-payloads.js', 'event-state.js', 'evict.js', 'fixed-options.js', 'fs-safe.js', 'goal-result-fact.js', 'grant-bound.js',
+    'identity.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
+    'jetstream-missing.js', 'kv-read-view.js', 'kv-scan.js', 'launch-artifacts.js', 'launch-choice.js', 'launch-material.js',
+    'launch.js', 'lease.js', 'lifecycle-saga.js', 'lifecycle-state.js', 'link.js', 'liveness.js', 'local-consumer-custody.js',
+    'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'members.js', 'membership-feed.js',
+    'native-connection.js', 'native-uid-custody.js', 'nkey-signer.js', 'one-line.js', 'parts.js', 'peer-label.js',
+    'permission-denied.js', 'persona-endpoints.js', 'plugin-channel-projection.js', 'plugin-channel-route.js',
+    'plugin-channel-space-state.js', 'presence-ages.js', 'presence-heartbeat.js', 'presence-text.js', 'private-tool-results.js',
+    'process-runtime.js', 'provision-jwt.js', 'provision-observer-permissions.js', 'provision-permission-builders.js',
+    'provision-permissions.js', 'provision-resources.js', 'provision-server-config.js', 'provision-service-permissions.js',
+    'provision.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
+    'registry.js', 'remote-endpoint-deregister.js', 'remote-manager-authority.js', 'remote-service-authority.js',
+    'renewal-overlap.js', 'renewal.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
+    'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
+    'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
+    'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',
+    'service-authority-limits.js', 'service-gate.js', 'session-browser.js', 'session-terminal-frames.js', 'settled-adds.js',
+    'signing-key-rotation.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
+    'space-initialization-observation.js', 'space-quiescence-resources.js', 'space-resource-creation.js',
+    'space-resource-definitions.js', 'space-schema-diff.js', 'space-schema-observation.js', 'spaces.js', 'standalone-connect.js',
+    'startup-confirm.js', 'stream-read-config.js', 'stream-read.js', 'stream-schema-diff.js', 'streams.js', 'subject-grammar.js',
+    'subjects.js', 'text-encoding.js', 'tool-view.js', 'transfer.js', 'turn-contract.js', 'types.js', 'wait-budget.js',
+    'websocket-dial.js',
+  ]),
+  'nats-core': new Set([
+    'authenticator.js', 'bench.js', 'codec.js', 'core.js', 'databuffer.js', 'denobuffer.js', 'encoders.js', 'errors.js',
+    'headers.js', 'heartbeats.js', 'idleheartbeat_monitor.js', 'internal_mod.js', 'ipparser.js', 'mod.js', 'msg.js',
+    'muxsubscription.js', 'nats.js', 'nkeys.js', 'nuid.js', 'options.js', 'parser.js', 'protocol.js', 'queued_iterator.js',
+    'request.js', 'semver.js', 'servers.js', 'transport.js', 'types.js', 'util.js', 'version.js', 'ws_transport.js',
+  ]),
+  'jetstream': new Set([
+    'consumer.js', 'internal_mod.js', 'jsapi_types.js', 'jsbaseclient_api.js', 'jsclient.js', 'jserrors.js', 'jslister.js',
+    'jsm_direct.js', 'jsmconsumer_api.js', 'jsmsg.js', 'jsmstream_api.js', 'jsutil.js', 'mod.js', 'pushconsumer.js', 'types.js',
+  ]),
+  'kv': new Set([
+    'internal_mod.js', 'kv.js', 'mod.js', 'types.js',
+  ]),
+  'transport-node': new Set([
+    'connect.js', 'mod.js', 'nats-base-client.js', 'node_transport.js', 'version.js',
+  ]),
+};
+
+// Where each package's files sit in a stack: core's dist under packages/core/dist or @cotal-ai/core/dist, and an @nats-io
+// package under node_modules/@nats-io/<name>/lib, by any link or store path.
+const framePlaces = [['core', /[\\/](?:packages[\\/]core|@cotal-ai[\\/]core)[\\/]dist[\\/]([^\\/:]+\.js):(\d+):\d+\)?$/],
+  ...['nats-core', 'jetstream', 'kv', 'transport-node'].map(pkg => [pkg, new RegExp(`[\\\\/]@nats-io[\\\\/]${pkg}[\\\\/]lib[\\\\/]([^\\\\/:]+\\.js):(\\d+):\\d+\\)?$`)])];
+
+/**
+ * The first stack frame inside core or an @nats-io package, as { pkg, file, line }, or null. The message line is never read.
+ * Self-contained, with its places as an argument, so the stand-in seat runs this same function on its own stack.
+ */
+export function seatCrashFrame(stack, places = framePlaces) {
+  if (typeof stack !== 'string') return null;
+  for (const row of stack.split('\n').slice(1)) {
+    for (const [pkg, place] of places) {
+      const match = place.exec(row.trim());
+      if (match) return { pkg, file: match[1], line: Number(match[2]) };
+    }
+  }
+  return null;
+}
+
+// Who called: core's dist, or the stand-in's own seat script, whose generated name is fixed.
+const callerPlaces = [framePlaces[0], ['seat', /[\\/]connector[\\/](seat\.mjs):(\d+):\d+\)?$/]];
+const callerFiles = { core: seatFrameFiles.core, seat: new Set(['seat.mjs']) };
+
+/** The first frame in core's dist or the seat script: the code that asked for what failed, or null when the stack holds none. */
+export function seatCallerFrame(stack) {
+  return seatCrashFrame(stack, callerPlaces);
+}
+
+const placesSource = places => `[${places.map(([pkg, place]) => `[${JSON.stringify(pkg)},${place}]`).join(',')}]`;
+/** framePlaces and callerPlaces as source the seat script can embed. */
+export const framePlacesSource = placesSource(framePlaces);
+export const callerPlacesSource = placesSource(callerPlaces);
+
+function frameWord(frame, allowed = seatFrameFiles) {
+  if (frame === null || frame === undefined) return 'none';
+  const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
+  return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}` : 'other';
+}
+
+/** What crashed the stand-in and which errors its endpoint emitted, as closed words from its own record. */
+export function seatFaults(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
+  if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
+  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted) };
+}
+
+function crashWord(crash) {
+  if (crash === undefined || crash === null) return 'none';
+  if (typeof crash !== 'object' || !seatCrashOrigins.has(crash.origin)) return 'unread';
+  const name = seatErrorNames.has(crash.name) ? crash.name : 'other';
+  const code = crash.code === null || crash.code === undefined ? 'none' : seatErrorCodes.has(crash.code) ? crash.code : 'other';
+  const bearer = crash.bearer === null || crash.bearer === undefined ? '' : ` / bearer ${seatBearerWords.has(crash.bearer) ? crash.bearer : 'other'}`;
+  // A record from before the cause and frame were kept has neither field, and reads as it did.
+  const cause = !('cause' in crash) ? '' : ` / cause ${crash.cause === null ? 'none' : seatErrorNames.has(crash.cause) ? crash.cause : 'other'}`;
+  const at = !('frame' in crash) ? '' : ` / at ${frameWord(crash.frame)}`;
+  const caller = !('caller' in crash) ? '' : ` / caller ${frameWord(crash.caller, callerFiles)}`;
+  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}`;
+}
+
+function emittedWord(emitted) {
+  if (emitted === undefined) return 'none';
+  if (!emitted || typeof emitted !== 'object' || !Object.values(emitted).every(count)) return 'unread';
+  const totals = new Map();
+  for (const [name, total] of Object.entries(emitted)) {
+    const word = seatErrorNames.has(name) ? name : 'other';
+    totals.set(word, (totals.get(word) ?? 0) + total);
+  }
+  const named = [...totals].filter(([word, total]) => word !== 'other' && total > 0).sort(([a], [b]) => a.localeCompare(b));
+  const other = totals.get('other') ?? 0;
+  const parts = [...named.map(([word, total]) => `${word} ${total}`), ...(other > 0 ? [`other ${other}`] : [])];
+  return parts.length ? parts.join(', ') : 'none';
+}
+
+/**
+ * The cause sentences a "seat reaped" line can carry, by their key (implementations/manager/src/seat-stop.ts FREE_SLOT_CAUSE_TEXT and
+ * stopCauseText). A sentence with a requester, parent or reason is matched by its fixed text before that part.
+ */
+export const reapCauseSentences = [
+  ['process-exit', 'its own process exited and this manager did not stop it'],
+  ['pi-crash-loop', 'this manager retired it after a Pi crash loop'],
+  ['pi-recovery-failed', 'this manager retired it after Pi session recovery failed'],
+  ['supervise-crash-loop', 'this manager retired it after its supervise restart budget was spent'],
+  ['supervise-recovery-failed', 'this manager retired it after a supervised restart failed'],
+  ['session-bind-failed', 'this manager stopped it: its host session could not be bound at launch'],
+  ['resume-session-rebind-failed', 'this manager stopped it: its host session could not be rebound on resume'],
+  ['carried-fork-refused', 'this manager stopped it: it recorded no fork of the carried transcript'],
+  ['resume-custody-unrecorded', 'this manager stopped it: its custody reference could not be recorded on resume'],
+  ['supervise-record-failed', 'this manager stopped it: its supervise policy could not be recorded for a manager restart'],
+  ['inline-snapshot-changed', 'this manager retired it instead of restarting it: its inline persona snapshot changed after launch'],
+  ['stopped-requested', 'this manager stopped it at ${cause.requester}'],
+  ['stopped-self', 'it stopped itself (self-stop)'],
+  ['stopped-reap', 'this manager stopped it because its parent ${cause.parent}'],
+  ['stopped-shutdown', 'this manager stopped it on manager shutdown'],
+  ['stopped-once', 'this manager stopped it: its once task ended ('],
+];
+const causeMatchers = reapCauseSentences.map(([key, text]) => [key, text.split('${')[0]]).sort(([, a], [, b]) => b.length - a.length);
+
+/**
+ * The exit the Manager saw (seat-stop.ts logSeatReaped), as fixed words: "exit code N[, signal S]" or "exit unread". Its signal is a
+ * name or a number, and 0 means none. The diagnostic after it is never read.
+ */
+function reapExitWord(tail) {
+  const match = /; exit code (\d{1,3}|unknown)(?:, signal (SIG[A-Z0-9]{1,10}|\d{1,2}))?(?:;|$)/.exec(tail);
+  if (!match) return 'exit unread';
+  const signal = match[2] === undefined || match[2] === '0' ? '' : `, signal ${match[2]}`;
+  return `exit code ${match[1]}${signal}`;
+}
+
+/** The causes of every "seat reaped" line in the Manager's current and rotated logs, counted by key and exit. */
+export function managerReapCauses({ current, rotated }) {
+  if (typeof current !== 'string' || rotated === undefined) return 'unread';
+  const totals = new Map();
+  for (const row of [...(rotated ?? '').split('\n'), ...current.split('\n')]) {
+    if (!managerLogPatterns['seat reaped'].test(row)) continue;
+    const at = row.indexOf(') - ');
+    const tail = at < 0 ? '' : row.slice(at + 4);
+    const key = causeMatchers.find(([, prefix]) => tail.startsWith(prefix))?.[0] ?? 'other';
+    const word = `${key} (${reapExitWord(tail)})`;
+    totals.set(word, (totals.get(word) ?? 0) + 1);
+  }
+  return totals.size ? [...totals].map(([word, total]) => `${word} ${total}`).join(', ') : 'none';
+}
+
+/** Where the later turn stopped: by the replies the participant saw, then by the seat's own record. */
+export function laterTurnWord(record, seen) {
+  if (seen === 1) return 'answered';
+  if (seen > 1) return 'answered-twice-or-more';
+  if (record?.state === 'missing') return 'record-missing';
+  if (record?.state !== 'read') return 'record-partial';
+  if (record.received.later === 0) return 'not-received';
+  if (record.publishing.later > 0) return 'inconclusive';
+  return record.replied.later === 0 ? 'not-sent' : 'sent-not-seen';
+}
+
+/** The install as the run record and the last-installed pointer show it. The legacy receipt files are not read here. */
+function installFailure(install) {
+  if (install?.packageAfter !== 'N+1') return `package after: ${install?.packageAfter ?? 'unread'}`;
+  if (install.runOutcome !== 'installed') return `run outcome: ${install.runOutcome ?? 'unread'}`;
+  if (install.runBefore !== 'N') return `run before: ${install.runBefore ?? 'unread'}`;
+  if (install.runAfter !== 'N+1') return `run after: ${install.runAfter ?? 'unread'}`;
+  if (install.lastInstalled !== 'this-run') return `last installed: ${install.lastInstalled ?? 'unread'}`;
+  return undefined;
+}
+
+const onTarget = row => row.service === 'new' && row.manager === 'new';
+
+function rowFailure(row, verb) {
+  if (row.service !== 'new') return `service ${verb} the target at ${row.at} s`;
+  return row.manager === 'new' ? undefined : `Manager not on the target at ${row.at} s`;
+}
+
+function versionsLine(install, rows) {
+  const first = rows.findIndex(onTarget);
+  const final = rows.at(-1);
+  const head = `(b) service and Manager on N+1 at every sampled read from first reached (${first < 0 ? 'never' : `${rows[first].at} s`}) `
+    + `to final (${final ? `${final.at} s` : 'none'})`;
+  const failed = installFailure(install);
+  if (failed) return `${head}: FAIL (${failed})`;
+  if (!final) return `${head}: FAIL (no reading)`;
+  if (first < 0) return `${head}: FAIL (${rowFailure(final, 'not on') ?? 'never on the target'})`;
+  for (const row of rows.slice(first + 1)) {
+    const reason = rowFailure(row, 'left');
+    if (reason) return `${head}: FAIL (${reason})`;
+  }
+  return first === rows.length - 1 ? `${head}: NOT PROVEN (one target reading only, at ${final.at} s)` : `${head}: PASS`;
+}
+
+function queuedFailure(queued) {
+  if (!queued) return 'queued message unread';
+  if (queued.beforeInstall !== 0) return `queued reply before install: ${queued.beforeInstall}`;
+  if (queued.releasedAfterTarget !== true) return 'released before both reached the target';
+  if (queued.replies !== 1) return `queued replies: ${queued.replies}`;
+  if (queued.lifecycle !== 'same') return `queued lifecycle: ${queued.lifecycle}`;
+  if (queued.seatProcessAtReply !== 'alive') return `seat process ${queued.seatProcessAtReply ?? 'unread'} at the reply; seat exit: ${queued.seatExit ?? 'unread'}`;
+  return queued.later === 'answered' ? undefined : `later turn: ${queued.later}`;
+}
+
+/** The seat's process pin (pid and start ticks) at a reading against the first reading's: same, changed (or gone), or unread. */
+export function seatPinWord(first, now) {
+  if (!first || now === undefined) return 'unread';
+  return now !== null && now.pid === first.pid && now.startTicks === first.startTicks ? 'same' : 'changed';
+}
+
+const gapWord = 'no-agents-field';
+
+/**
+ * Continuity over the sampled readings. A reading with no agents field says nothing about the lifecycle: it is bridged only when
+ * its process pin is the first reading's and the nearest readable readings before and after it are the same lifecycle. Returns
+ * a failure, a reason it is not proven, and how many readings were bridged.
+ */
+function continuity(rows, queued) {
+  let bridged = 0, unproven;
+  for (const [index, row] of rows.entries()) {
+    if (row.seatAlive !== 'yes') return { failed: `seat not alive at ${row.at} s`, bridged };
+    if (row.seatLifecycle !== gapWord) {
+      if (row.seatLifecycle !== 'same') return { failed: `seat lifecycle ${row.seatLifecycle} at ${row.at} s`, bridged };
+      continue;
+    }
+    if (row.seatPin === 'changed') return { failed: `seat process pin changed at ${row.at} s`, bridged };
+    const before = rows.slice(0, index).findLast(item => item.seatLifecycle !== gapWord);
+    const after = rows.slice(index + 1).find(item => item.seatLifecycle !== gapWord);
+    if (row.seatPin !== 'same') unproven ??= `no agents field at ${row.at} s, and the seat process pin was not read`;
+    else if (!before) unproven ??= `no agents field at ${row.at} s, with no readable seat reading before it`;
+    else if (!after) unproven ??= `no agents field at ${row.at} s, with no readable seat reading after it`;
+    // A neighbour that is not the same lifecycle fails on its own turn in this loop.
+    else if (before.seatLifecycle === 'same' && after.seatLifecycle === 'same') bridged++;
+  }
+  // Each gap's nearest readable neighbours were checked; the later one fails above if it is not the same lifecycle.
+  return { failed: queuedFailure(queued), unproven, bridged };
+}
+
+function managerLine(row) {
+  const word = row?.manager === 'new' ? 'target' : row?.manager ?? 'unread';
+  const parts = [row?.managerProcess && `process ${row.managerProcess}`, row?.managerInstance && `instance ${row.managerInstance}`].filter(Boolean);
+  return `manager at final: ${[word, ...parts].join(', ')}`;
+}
+
+function seatReadings(rows) {
+  const counts = new Map();
+  for (const row of rows) counts.set(row.seatLifecycle, (counts.get(row.seatLifecycle) ?? 0) + 1);
+  return `seat readings: ${[...counts].map(([word, total]) => `${word} ${total}`).join(', ')}`;
+}
+
+// A reading the service answered while it prepared or verified the new worker.
+const duringSwitch = row => row.generation === 'preparing' || row.generation === 'verifying';
+
+function noAgentLines({ adminInstall, packageAfter, disable, automaticOff }) {
+  const install = adminInstall !== 'refused' ? adminInstall : packageAfter !== 'N' ? `package after: ${packageAfter}` : undefined;
+  const setting = disable !== 'refused' ? disable : automaticOff !== 'unchanged' ? 'setting changed' : undefined;
+  return [
+    `(a2) administrator install with no polkit agent: refused, installs 0: ${install ? `FAIL (${install})` : 'PASS'}`,
+    `(a3) turning automatic updates off with no polkit agent: refused, setting unchanged: ${setting ? `FAIL (${setting})` : 'PASS'}`,
+  ];
+}
+
+/**
+ * The hosted Manager's own seat lines, as it writes them to <space>/manager/manager.log (never the journal): the name, the
+ * Manager source file under implementations/manager/src, and the fixed text it writes there once.
+ */
+export const managerLogSources = [
+  ['adopted', 'seat-custody.ts', 'adopted the seat its previous manager left ('],
+  ['seat reaped', 'seat-stop.ts', '`seat reaped: ${'],
+  ['released seat refused', 'preservation.ts', "the released seat's lifecycle was refused ("],
+  ['late join', 'preserved-resume.ts', ': joined after its readiness window, but '],
+];
+// Each line as it lands in the log: after the Manager's timestamp, a seat line names the seat first ("! <name>: ...").
+const managerLogPatterns = {
+  adopted: /^(?:\S+ )?! [^:\s]+: adopted the seat its previous manager left \(/,
+  'seat reaped': /^(?:\S+ )?seat reaped: \S/,
+  'released seat refused': /^(?:\S+ )?! [^:\s]+: the released seat's lifecycle was refused \(/,
+  'late join': /^(?:\S+ )?! [^:\s]+: joined after its readiness window, but /,
+};
+
+/** Counts of the Manager's seat lines from its current and rotated logs. A log that exists but cannot be read is unread. */
+export function managerLogCounts({ current, rotated }) {
+  if (typeof current !== 'string' || rotated === undefined) return 'unread';
+  const rows = [...(rotated ?? '').split('\n'), ...current.split('\n')];
+  return Object.fromEntries(managerLogSources.map(([name]) => [name, rows.filter(row => managerLogPatterns[name].test(row)).length]));
+}
+
+function managerLogLine(counts) {
+  return `manager log (not graded): ${counts === 'unread' ? 'unread' : Object.entries(counts).map(([name, total]) => `${name} ${total}`).join(', ')}`;
+}
+
+function journalLine(journal) {
+  return `log evidence (not graded): ${Object.entries(journal).map(([name, total]) => `${name} ${total}${total === 0 ? ' (absent)' : ''}`).join(', ')}`;
+}
+
+/**
+ * Whether the receipt fails its job: a graded claim, one of (a) to (c) or a numbered claim such as (a2), whose verdict is FAIL or
+ * NOT PROVEN. NOT CLAIMED, NOT GRADED and "(not graded)" evidence lines never fail it.
+ */
+export function receiptFails(lines) {
+  return lines.some(text => /^\([a-z]\d*\) .*: (?:FAIL|NOT PROVEN)(?: \(.*\))?$/.test(text));
+}
+
+/** The receipt's lines, in order: (a) and its scope, (b) with its Manager and connector lines, then (c). */
+export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog, seatFaults: faults, reapCauses }) {
+  const lines = [];
+  if (route === 'timer') {
+    lines.push('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised');
+    lines.push('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised');
+  }
+  lines.push(authority === 'system-timer' ? '(a) unattended first hop: PASS (system-timer)' : `(a) unattended first hop: NOT CLAIMED (${authority})`);
+  if (noAgent) lines.push(...noAgentLines(noAgent));
+  lines.push(versionsLine(install, rows));
+  lines.push(managerLine(rows.at(-1)));
+  lines.push(`connector: NOT CLAIMED (${liveMoveReason})`);
+  if (journal) lines.push(journalLine(journal));
+  if (managerLog) lines.push(managerLogLine(managerLog));
+  if (reapCauses) lines.push(`seat reaped causes (not graded): ${reapCauses}`);
+  if (faults) lines.push(`seat crash (not graded): ${faults.crash}`, `seat emitted errors (not graded): ${faults.emitted}`);
+  if (route !== 'timer') {
+    lines.push('(c) continuity: NOT GRADED (no seat on this route)');
+    return lines;
+  }
+  lines.push(seatReadings(rows));
+  const switched = rows.filter(duringSwitch).length;
+  lines.push(`readings during the switch: ${switched}`);
+  lines.push(`readings whose status had no agents field: ${rows.filter(row => row.seatLifecycle === 'no-agents-field').length}`);
+  const kept = continuity(rows, queued);
+  lines.push(`bridged by process pin: ${kept.bridged}`);
+  lines.push('reply source: stand-in reply, native conversation not exercised');
+  if (queued) {
+    lines.push(`queued message: released ${queued.releasedAfterTarget === true ? 'after' : 'before'} both reached the target; duplicates counted for ${queued.windowSeconds} s`);
+    lines.push(`seat exit: ${queued.seatExit ?? 'unread'}`);
+  }
+  if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
+  const verdict = kept.failed ? `FAIL (${kept.failed})` : kept.unproven ? `NOT PROVEN (${kept.unproven})`
+    : switched === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
+  lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${verdict}`);
+  return lines;
+}

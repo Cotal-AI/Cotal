@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, appUpdateSummary, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, appUpdateSummary, homeAppUpdateSummary, linuxNeedsCheckAgain, renderAppUpdate, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 import { STUCK_SERVICE_REASON } from "./render/stuck-service-reason.mjs";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
@@ -268,4 +269,407 @@ test("partial inventory with no running agent read cannot confirm activation", (
     { space: "other-team", state: "unreadable" },
   ]));
   assert.deepEqual(progress, { text: "Cotal couldn't confirm the new version is running." });
+});
+
+interface ResultWordTable {
+  linuxPhases: string[];
+  unsupportedReasons: string[];
+  failureReasons: string[];
+  requestWords: string[];
+  installMode: { policy: string; mode: string | null }[];
+  sentences: Record<string, string>;
+  failureSentences: Record<string, string | null>;
+}
+const resultWords = JSON.parse(readFileSync(new URL("../src-tauri/installers/linux-update/test/result-cases.json", import.meta.url), "utf8")) as ResultWordTable;
+function resultSentence(key: string): string {
+  const value = resultWords.sentences[key];
+  if (typeof value !== "string") assert.fail(`result-cases.json holds the sentence for ${key}`);
+  return value;
+}
+function resultFailureSentence(word: string): string {
+  const value = resultWords.failureSentences[word];
+  if (typeof value !== "string") assert.fail(`result-cases.json holds the failure sentence for ${word}`);
+  return value;
+}
+type RenderWithPlatform = (node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying?: boolean, platform?: string) => void;
+type SummaryWithPlatform = (state: AppUpdate, automatic: AutomaticUpdatePreference, platform?: string) => string;
+type AppliedSummaryWithPlatform = (receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead?: boolean, platform?: string) => string | undefined;
+const renderWithPlatform = renderAppUpdate as unknown as RenderWithPlatform;
+const summaryWithPlatform = appUpdateSummary as unknown as SummaryWithPlatform;
+const appliedSummaryWithPlatform = appliedUpdateSummary as unknown as AppliedSummaryWithPlatform;
+function renderLinux(state: unknown, automatic: AutomaticUpdatePreference = true): { text: string; state: string | undefined } {
+  const dom = new JSDOM('<p aria-live="polite"></p>');
+  try {
+    const node = dom.window.document.querySelector("p")!;
+    renderWithPlatform(node, state as AppUpdate, automatic, false, "linux");
+    return { text: node.textContent ?? "", state: node.dataset.updateState };
+  } finally { dom.window.close(); }
+}
+async function appUpdateModule(): Promise<Record<string, unknown>> {
+  return await import("../src/app-update") as Record<string, unknown>;
+}
+async function linuxBoundary(): Promise<(value: unknown, platform: string) => AppUpdate | undefined> {
+  const module = await appUpdateModule();
+  assert.equal(typeof module.parseAppUpdate, "function", "the update boundary exports parseAppUpdate(value, platform)");
+  return module.parseAppUpdate as (value: unknown, platform: string) => AppUpdate | undefined;
+}
+async function linuxRequestMapper(): Promise<(word: unknown, action: "install" | "switch" | "check") => string> {
+  const module = await appUpdateModule();
+  assert.equal(typeof module.linuxRequestMessage, "function", "app-update exports linuxRequestMessage(word, action)");
+  return module.linuxRequestMessage as (word: unknown, action: "install" | "switch" | "check") => string;
+}
+async function linuxPolicyParser(): Promise<(value: unknown) => { policy: "on" | "off" | "unknown"; schedule: "scheduled" | "not-scheduled" | "unread"; notify?: boolean } | undefined> {
+  const module = await appUpdateModule();
+  assert.equal(typeof module.parseLinuxUpdatePolicy, "function", "app-update exports parseLinuxUpdatePolicy(value)");
+  return module.parseLinuxUpdatePolicy as (value: unknown) => { policy: "on" | "off" | "unknown"; schedule: "scheduled" | "not-scheduled" | "unread"; notify?: boolean } | undefined;
+}
+
+test("Linux unsupported renders the lead's one sentence for each closed unsupported reason word", () => {
+  const expected = resultSentence("unsupported");
+  assert.ok(resultWords.unsupportedReasons.length > 0);
+  for (const word of resultWords.unsupportedReasons) {
+    const view = renderLinux({ phase: "unsupported", reason: word });
+    assert.equal(view.text, expected, word);
+    assert.equal(view.state, "unsupported", word);
+    assert.equal(view.text.includes(word), false, `raw word ${word} is not painted`);
+    assert.doesNotMatch(view.text, /undefined|image-based|no-systemd|no-polkit|no-apt|no-dnf|unknown-format/);
+  }
+});
+
+test("Linux failed renders each reason word's sentence with no retry suffix and no raw reason", () => {
+  for (const word of ["signature", "network", "metadata", "install"]) {
+    assert.ok(resultWords.failureReasons.includes(word), `${word} is in failureReasons`);
+    const view = renderLinux({ phase: "failed", reason: word });
+    const expected = resultFailureSentence(word);
+    assert.equal(view.text, expected, word);
+    assert.equal(view.state, "failed", word);
+    assert.doesNotMatch(view.text, /It will retry|next check|Desktop update failed|Restart to update|Download update|Install again|Close the window/i);
+    assert.equal(view.text.replace(expected, "").trim(), "", `${word}: the reason word adds nothing else`);
+  }
+});
+
+test("Linux failed unsupported is the proven pre-start sentence with no retry suffix", () => {
+  const view = renderLinux({ phase: "failed", reason: "unsupported" });
+  assert.equal(view.text, resultFailureSentence("unsupported"));
+  assert.equal(view.state, "failed");
+  assert.doesNotMatch(view.text, /retry|next check|Desktop update failed|Restart to update|Download update/i);
+});
+
+test("Linux failed interrupted is the unconfirmed-install reading with no retry suffix", () => {
+  const view = renderLinux({ phase: "failed", reason: "interrupted" });
+  assert.equal(view.text, resultSentence("unconfirmed"));
+  assert.equal(view.state, "failed");
+  assert.doesNotMatch(view.text, /retry|next check|Desktop update failed|Restart to update|Download update/i);
+});
+
+test("Linux failed locked never shows a locked or busy reason and is unconfirmed unless proven pre-start", () => {
+  const view = renderLinux({ phase: "failed", reason: "locked" });
+  assert.equal(view.text, resultSentence("unconfirmed"));
+  assert.equal(view.state, "failed");
+  assert.doesNotMatch(view.text, /locked|busy|retry|next check|Desktop update failed/i);
+});
+
+test("Linux setup-incomplete reads as the updater not set up, with no inferred incomplete installation", () => {
+  const view = renderLinux({ phase: "setup-incomplete" });
+  assert.equal(view.text, resultSentence("setup-incomplete"));
+  assert.equal(view.state, "setup-incomplete");
+  assert.doesNotMatch(view.text, /incomplete|Repair|installer|Download update|retry/i);
+});
+
+test("Linux setup-unreadable reads as the check error, distinct from the update view's reason", () => {
+  const view = renderLinux({ phase: "setup-unreadable" });
+  assert.equal(view.text, resultSentence("setup-unreadable"));
+  assert.equal(view.state, "setup-unreadable");
+  assert.doesNotMatch(view.text, /undefined|install|Repair|retry/i);
+});
+
+test("Linux current always reads up to date, with the automatic preference in its own control", () => {
+  const expected = resultSentence("current");
+  for (const automatic of [true, false, "unreadable", undefined] as const) {
+    const view = renderLinux({ phase: "current" }, automatic);
+    assert.equal(view.text, expected, String(automatic));
+    assert.equal(view.state, "current", String(automatic));
+    assert.doesNotMatch(view.text, /Automatic updates are off|Could not read|Download update/i);
+  }
+});
+
+test("Linux idle reads updates have not been checked yet", () => {
+  const expected = resultSentence("idle");
+  for (const automatic of [true, false, "unreadable", undefined] as const) {
+    const view = renderLinux({ phase: "idle" }, automatic);
+    assert.equal(view.text, expected, String(automatic));
+    assert.equal(view.state, "idle", String(automatic));
+    assert.doesNotMatch(view.text, /Download update|Restart to update|Automatic updates are off|Could not read/i);
+  }
+});
+
+const OFF_PRECLICK = "Updating now requires administrator approval. Automatic updates will stay off.";
+
+test("Linux available shows one sentence under on/unknown and adds the Off pre-click line only under known off", () => {
+  const expected = resultSentence("available").replace("{version}", "0.161.0");
+  for (const [label, state, automatic] of [
+    ["policy on", { phase: "available", version: "0.161.0", policy: "on" }, true],
+    ["policy unknown", { phase: "available", version: "0.161.0", policy: "unknown" }, "unreadable"],
+    ["omitted policy with auto true", { phase: "available", version: "0.161.0" }, true],
+    ["omitted policy with unreadable", { phase: "available", version: "0.161.0" }, "unreadable"],
+    ["omitted policy with undefined", { phase: "available", version: "0.161.0" }, undefined],
+  ] as const) {
+    const view = renderLinux(state, automatic);
+    assert.equal(view.text, expected, label);
+    assert.equal(view.state, "available", label);
+    assert.doesNotMatch(view.text, /Download update|Restart to update|close the window|Automatic updates are off|Could not read|installer|administrator approval/i, label);
+  }
+  const offExpected = `${expected} ${OFF_PRECLICK}`;
+  for (const [label, state, automatic] of [
+    ["policy off with auto false", { phase: "available", version: "0.161.0", policy: "off" }, false],
+    ["policy off overrides undefined automatic", { phase: "available", version: "0.161.0", policy: "off" }, undefined],
+  ] as const) {
+    const view = renderLinux(state, automatic);
+    assert.equal(view.text, offExpected, label);
+    assert.equal(view.state, "available", label);
+    assert.doesNotMatch(view.text, /Download update|Restart to update|close the window|Automatic updates are off|Could not read|installer/i, label);
+  }
+});
+
+test("Linux installing says installing with no restart or relaunch wording", () => {
+  const expected = resultSentence("installing").replace("{version}", "0.161.0");
+  const view = renderLinux({ phase: "installing", version: "0.161.0" });
+  assert.equal(view.text, expected);
+  assert.equal(view.state, "installing");
+  assert.doesNotMatch(view.text, /restart|relaunch|Download update|close the window/i);
+});
+
+test("Linux ready says the version is installed on disk, with no restart or relaunch wording", () => {
+  const expected = resultSentence("ready").replace("{version}", "0.161.0");
+  const view = renderLinux({ phase: "ready", version: "0.161.0" });
+  assert.equal(view.text, expected);
+  assert.equal(view.state, "ready");
+  assert.doesNotMatch(view.text, /Restart to update|downloaded and verified|restarting|close the window|\bUpdated\b/i);
+});
+
+test("Linux unconfigured preserves the existing non-package behavior and reason", () => {
+  assert.equal(resultWords.sentences.unconfigured, "existing");
+  const dom = new JSDOM('<p aria-live="polite"></p>');
+  try {
+    const node = dom.window.document.querySelector("p")!;
+    renderWithPlatform(node, { phase: "unconfigured" }, true, false, "linux");
+    const plainDom = new JSDOM('<p aria-live="polite"></p>');
+    try {
+      const plain = plainDom.window.document.querySelector("p")!;
+      renderAppUpdate(plain, { phase: "unconfigured" }, true);
+      assert.equal(node.textContent, plain.textContent);
+      assert.equal(node.textContent, "This build cannot update itself. Use the installer to update Cotal.");
+      assert.equal(node.dataset.updateState, "unconfigured");
+    } finally { plainDom.window.close(); }
+  } finally { dom.window.close(); }
+  const reason = "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer.";
+  assert.equal(renderLinux({ phase: "unconfigured", reason }).text, reason);
+});
+
+test("Linux failed unreadable-result reads as the check error, distinct from setup-unreadable", () => {
+  const expected = resultFailureSentence("unreadable-result");
+  const view = renderLinux({ phase: "failed", reason: "unreadable-result" });
+  assert.equal(view.text, expected);
+  assert.equal(view.state, "failed");
+  assert.doesNotMatch(view.text, /undefined|retry|next check|Download update|Restart to update|Install again|confirm whether/i);
+  assert.notEqual(view.state, renderLinux({ phase: "setup-unreadable" }).state);
+});
+
+test("Linux boundary accepts the closed result contract, policy word, and each required version", async () => {
+  const parse = await linuxBoundary();
+  for (const reason of resultWords.unsupportedReasons) {
+    const view = { phase: "unsupported", reason };
+    assert.deepEqual(parse(view, "linux"), view, reason);
+  }
+  for (const reason of resultWords.failureReasons) {
+    const view = { phase: "failed", reason };
+    assert.deepEqual(parse(view, "linux"), view, reason);
+  }
+  for (const phase of ["unconfigured", "idle", "current", "setup-incomplete", "setup-unreadable"]) {
+    const view = { phase };
+    assert.deepEqual(parse(view, "linux"), view, phase);
+  }
+  for (const phase of ["available", "installing", "ready"]) {
+    const view = { phase, version: "0.207.0" };
+    assert.deepEqual(parse(view, "linux"), view, phase);
+  }
+  for (const policy of resultWords.installMode.map(row => row.policy)) {
+    const view = { phase: "available", version: "0.207.0", policy };
+    assert.deepEqual(parse(view, "linux"), view, `policy ${policy}`);
+  }
+  const shaped = { phase: "failed", reason: "network", checkedAt: 5, downloaded: 0, total: 1, moveRequired: false, policy: "off" };
+  assert.deepEqual(parse(shaped, "linux"), shaped);
+  assert.deepEqual(parse({ phase: "unconfigured", reason: "This Linux build cannot update itself." }, "linux"), { phase: "unconfigured", reason: "This Linux build cannot update itself." });
+});
+
+test("Linux keeps a running check visible before it knows the version", async () => {
+  const parse = await linuxBoundary();
+  const checking = parse({ phase: "installing", policy: "on" }, "linux");
+  assert.ok(checking);
+  assert.deepEqual(renderLinux(checking), { text: "Checking for updates…", state: "installing" });
+  assert.equal(homeAppUpdateSummary(checking, true, "Update", "linux"), undefined);
+});
+
+test("Linux offers another check when the package result is unconfirmed", async () => {
+  const parse = await linuxBoundary();
+  const view = { phase: "unconfirmed", policy: "on" };
+  const pending = parse(view, "linux");
+  assert.ok(pending);
+  assert.deepEqual(renderLinux(pending), { text: resultSentence("unconfirmed"), state: "unconfirmed" });
+  assert.equal(linuxNeedsCheckAgain(pending, "on", false), true);
+  assert.equal(homeAppUpdateSummary(pending, true, "Update", "linux"), undefined);
+  assert.equal(parse(view, "darwin"), undefined);
+  assert.equal(parse(view, "windows"), undefined);
+});
+
+test("Linux boundary rejects malformed, unknown, bad-policy and raw-reason results before rendering", async () => {
+  const parse = await linuxBoundary();
+  const invalid: [string, unknown][] = [
+    ["null", null],
+    ["undefined", undefined],
+    ["array", []],
+    ["string", "failed"],
+    ["number", 1],
+    ["missing phase", {}],
+    ["non-string phase", { phase: 7 }],
+    ["empty phase", { phase: "" }],
+    ["unexpected checking", { phase: "checking" }],
+    ["unexpected downloading", { phase: "downloading", version: "0.207.0", downloaded: 1, total: 2 }],
+    ["unexpected download-failed", { phase: "download-failed", version: "0.207.0", reason: "The download was interrupted." }],
+    ["unexpected preparing", { phase: "preparing", version: "0.207.0" }],
+    ["unexpected paused", { phase: "paused", version: "0.207.0" }],
+    ["available without version", { phase: "available" }],
+    ["available non-string version", { phase: "available", version: 207 }],
+    ["available empty version", { phase: "available", version: "" }],
+    ["available null version", { phase: "available", version: null }],
+    ["installing null version", { phase: "installing", version: null }],
+    ["installing non-string version", { phase: "installing", version: { v: 1 } }],
+    ["installing empty version", { phase: "installing", version: "" }],
+    ["ready without version", { phase: "ready" }],
+    ["ready non-string version", { phase: "ready", version: ["0.207.0"] }],
+    ["ready empty version", { phase: "ready", version: "" }],
+    ["unsupported without reason", { phase: "unsupported" }],
+    ["unsupported raw sentence", { phase: "unsupported", reason: "Automatic updates aren't available on this Linux system." }],
+    ["unsupported unknown word", { phase: "unsupported", reason: "offline" }],
+    ["unsupported non-string reason", { phase: "unsupported", reason: 7 }],
+    ["failed without reason", { phase: "failed" }],
+    ["failed raw sentence", { phase: "failed", reason: "The update signature could not be verified. No update was installed." }],
+    ["failed unknown word", { phase: "failed", reason: "offline" }],
+    ["failed non-string reason", { phase: "failed", reason: 7 }],
+    ["checkedAt wrong type", { phase: "current", checkedAt: "now" }],
+    ["checkedAt not finite", { phase: "current", checkedAt: Number.POSITIVE_INFINITY }],
+    ["downloaded wrong type", { phase: "failed", reason: "network", downloaded: "1" }],
+    ["total negative", { phase: "failed", reason: "network", total: -1 }],
+    ["moveRequired wrong type", { phase: "available", version: "0.207.0", moveRequired: "yes" }],
+    ["version wrong type on current", { phase: "current", version: 207 }],
+    ["reason wrong type on idle", { phase: "idle", reason: 7 }],
+    ["policy unknown word", { phase: "available", version: "0.207.0", policy: "auto" }],
+    ["policy boolean", { phase: "available", version: "0.207.0", policy: true }],
+    ["policy empty string", { phase: "current", policy: "" }],
+  ];
+  for (const [label, value] of invalid) assert.equal(parse(value, "linux"), undefined, label);
+});
+
+test("macOS and Windows keep their own native shape while Linux rejects English reason strings", async () => {
+  const parse = await linuxBoundary();
+  const views: AppUpdate[] = [
+    { phase: "unconfigured" },
+    { phase: "idle" },
+    { phase: "checking" },
+    { phase: "current" },
+    { phase: "available", version: "0.161.0" },
+    { phase: "downloading", version: "0.161.0", downloaded: 25, total: 100 },
+    { phase: "download-failed", version: "0.161.0", reason: "The download was interrupted." },
+    { phase: "ready", version: "0.161.0" },
+    { phase: "preparing" },
+    { phase: "failed", version: "0.161.0", reason: "Signature verification failed" },
+    { phase: "failed", version: "0.161.0", reason: "error sending request for url (http://127.0.0.1/latest.json)", reasonCode: "status-timeout" },
+    { phase: "installing", version: "0.161.0" },
+  ];
+  for (const platform of ["darwin", "win32"]) for (const view of views) {
+    assert.deepEqual(parse(view, platform), view, `${platform} ${view.phase}`);
+  }
+  for (const view of views.filter(view => view.phase === "failed" || view.phase === "download-failed")) {
+    assert.equal(parse(view, "linux"), undefined, `Linux rejects ${view.phase} English reason`);
+  }
+  assert.equal(summaryWithPlatform({ phase: "current" }, true, "linux"), resultSentence("current"));
+});
+
+test("Linux closed request words map by initiating action with no raw word or English matching", async () => {
+  const mapRequest = await linuxRequestMapper();
+  assert.ok(resultWords.requestWords.includes("request-unconfirmed"));
+  assert.ok(resultWords.requestWords.includes("unsupported:unpackaged"));
+  const expectedUnsupported = resultSentence("unsupported");
+  for (const reason of resultWords.unsupportedReasons) {
+    const word = `unsupported:${reason}`;
+    assert.ok(resultWords.requestWords.includes(word), `${word} is in requestWords`);
+    for (const action of ["install", "switch", "check"] as const) {
+      const text = mapRequest(word, action);
+      assert.equal(text, expectedUnsupported, `${word} (${action})`);
+      assert.equal(text.includes(word), false);
+    }
+  }
+  for (const action of ["install", "switch", "check"] as const) {
+    const text = mapRequest("unsupported:unpackaged", action);
+    assert.equal(text.includes("unsupported:unpackaged"), false);
+    assert.match(text, /cannot update itself/i);
+  }
+  assert.equal(mapRequest("request-unconfirmed", "install"), "Cotal couldn’t confirm whether the update started.");
+  assert.notEqual(mapRequest("request-unconfirmed", "install"), resultSentence("unconfirmed"), "unknown start stays distinct from unknown finish");
+  assert.equal(mapRequest("request-unconfirmed", "switch"), "Cotal couldn’t confirm whether automatic updates are on.");
+  assert.equal(mapRequest("request-unconfirmed", "check"), "Cotal couldn’t check for updates.");
+  for (const unmapped of ["denied", "Permission denied", "Authentication failed", "", null, undefined, new Error("polkit denied")]) {
+    const installText = mapRequest(unmapped, "install");
+    assert.equal(installText, "Cotal couldn’t confirm whether the update started.", String(unmapped));
+    assert.doesNotMatch(installText, /Administrator approval is required|Permission denied|Authentication failed|polkit/i);
+    assert.equal(mapRequest(unmapped, "switch"), "Cotal couldn’t confirm whether automatic updates are on.", String(unmapped));
+    assert.equal(mapRequest(unmapped, "check"), "Cotal couldn’t check for updates.", String(unmapped));
+  }
+});
+
+test("Linux update-policy parser accepts policy and schedule words without auto and keeps schedule apart from switch position", async () => {
+  const parsePolicy = await linuxPolicyParser();
+  const policies = ["on", "off", "unknown"] as const;
+  const schedules = ["scheduled", "not-scheduled", "unread"] as const;
+  for (const policy of policies) for (const schedule of schedules) {
+    const parsed = parsePolicy({ v: 1, policy, schedule, notify: true });
+    assert.deepEqual(parsed, { policy, schedule, notify: true }, `${policy} / ${schedule}`);
+  }
+  assert.equal(parsePolicy({ v: 1, policy: "on", schedule: "not-scheduled", notify: true })?.policy, "on");
+  assert.equal(parsePolicy({ v: 1, policy: "off", schedule: "scheduled", notify: true })?.policy, "off");
+  assert.equal(parsePolicy({ v: 1, policy: "unknown", schedule: "scheduled", notify: true })?.policy, "unknown");
+  for (const invalid of [null, undefined, {}, { v: 1, auto: true, notify: true }, { v: 1, policy: "enabled", schedule: "scheduled" }, { v: 1, policy: true, schedule: "scheduled" }, { v: 1, policy: "on", schedule: "active" }]) {
+    assert.equal(parsePolicy(invalid), undefined, JSON.stringify(invalid) ?? String(invalid));
+  }
+});
+
+test("Linux Off pre-click sentence appears only on available with policy off and never on unknown or other phases", () => {
+  const offAvailable = renderLinux({ phase: "available", version: "0.161.0", policy: "off" }, false);
+  assert.equal(offAvailable.text, `${resultSentence("available").replace("{version}", "0.161.0")} ${OFF_PRECLICK}`);
+  for (const [label, state, automatic] of [
+    ["available with policy on", { phase: "available", version: "0.161.0", policy: "on" }, true],
+    ["available with policy unknown even if automatic false", { phase: "available", version: "0.161.0", policy: "unknown" }, false],
+    ["current with policy off", { phase: "current", policy: "off" }, false],
+    ["idle with policy off", { phase: "idle", policy: "off" }, false],
+    ["installing with policy off", { phase: "installing", version: "0.161.0", policy: "off" }, false],
+    ["ready with policy off", { phase: "ready", version: "0.161.0", policy: "off" }, false],
+    ["failed network with policy off", { phase: "failed", reason: "network", policy: "off" }, false],
+    ["unsupported with policy off", { phase: "unsupported", reason: "no-polkit", policy: "off" }, false],
+    ["setup-incomplete with policy off", { phase: "setup-incomplete", policy: "off" }, false],
+    ["setup-unreadable with policy off", { phase: "setup-unreadable", policy: "off" }, false],
+  ] as const) {
+    assert.doesNotMatch(renderLinux(state, automatic).text, /Updating now requires administrator approval|Automatic updates will stay off/, label);
+  }
+});
+
+test("Linux applied receipt installed on disk while older window runs is history, not an unconfirmed-installer failure", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.156.0", target: "0.160.0", phase: "installed", reopen: false, reason: "" };
+  const olderService = { state: "ready", version: "0.156.0", agents: [], managers: [] };
+  const linuxSummary = appliedSummaryWithPlatform(receipt, "0.156.0", olderService, false, true, "linux");
+  assert.equal(linuxSummary, resultSentence("ready").replace("{version}", "0.160.0"));
+  assert.doesNotMatch(linuxSummary ?? "", /has not been confirmed|Download the installer|couldn't|failed/i);
+  for (const platform of ["darwin", "win32", undefined] as const) {
+    const other = appliedSummaryWithPlatform(receipt, "0.156.0", olderService, false, true, platform);
+    assert.equal(other, "Cotal 0.160.0 has not been confirmed. Download the installer to finish updating.", String(platform));
+  }
 });
