@@ -73,9 +73,37 @@ prune_runs() {
   done < <(printf '%s\n' "${ended[@]}" | LC_ALL=C sort -r | tail -n +33)
 }
 
+# Installs pause while last-install names an install that last-installed does not: only a pointer proves an install, so
+# nothing says whether it finished. A pointer that does not read is unresolved too. Only an administrator's verified install,
+# which writes both pointers, resolves it; nothing is repaired from history.
+unresolved() {
+  local install installed
+  install=$(pointed_run last-install.json) || return 0
+  installed=$(pointed_run last-installed.json) || return 0
+  [[ -n $install && $install != "$installed" ]]
+}
+# Whether a run of the package worker other than this one could still be live, by systemd's own answer for each unit that
+# installs. An answer that does not read is live.
+another_live() {
+  local unit out
+  for unit in scheduled install admin-install; do
+    out=$(timeout -k 5 10 systemctl show --property=ActiveState --property=InvocationID "cotal-package-update@$unit.service" 2>/dev/null) || return 0
+    [[ $out =~ ActiveState=(active|activating|deactivating|reloading) && $out != *"InvocationID=$run_id"* ]] && return 0
+  done
+  return 1
+}
+
 case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state/runs"; record waiting '' '' no ;; esac
+# The administrator's install passes the pause, but never while the earlier run could still be live: it refuses rather than
+# waits when the lock is held, and checks the units once it holds the lock.
+paused_admin=no
+[[ $mode == admin-install ]] && unresolved && paused_admin=yes
 exec 9> "$state/lock"
-flock -w 600 9
+if [[ $paused_admin == yes ]]; then
+  flock -n 9 || { stage=check; record ended refused unresolved no; exit 0; }
+else
+  flock -w 600 9
+fi
 can_run || exit 0
 case $mode in
   enable) rm -f -- "$state/automatic-off"; exit 0 ;;
@@ -83,6 +111,10 @@ case $mode in
 esac
 at_stage check
 prune_runs
+if [[ $paused_admin == yes ]] && another_live; then
+  record ended refused unresolved no
+  exit 0
+fi
 # Automatic installs are off: the plain install unit refuses under the lock, before anything is read or fetched. The administrator
 # unit, the timer's run and a check do not stop here.
 if [[ $mode == install && -e $state/automatic-off ]]; then
@@ -130,8 +162,12 @@ deb_selection() {
   printf '%s' "${BASH_REMATCH[1]}"
 }
 
+# The installed version read again just before the install: one that drifted from the one read at check, or that cannot be
+# read, ends the run before anything changes.
 before_install() {
-  can_run && [[ $(installed_version 2>/dev/null) == "$from" ]] && can_run || exit 0
+  can_run || exit 0
+  [[ $(installed_version 2>/dev/null) == "$from" ]] || fail metadata
+  can_run || exit 0
 }
 
 run() {
@@ -334,6 +370,10 @@ fi
 if [[ $mode == check || ( $mode == scheduled && -e $state/automatic-off ) ]]; then
   receipt installing available
   record ended newer-available '' no
+  exit 0
+fi
+if [[ $mode == install || $mode == scheduled ]] && unresolved; then
+  record ended refused unresolved no
   exit 0
 fi
 # A Debian hold set for cotal refuses every installing run before anything is fetched; a selection that cannot be read exactly is

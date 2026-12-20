@@ -361,6 +361,12 @@ asks for the system's approval. When the setting cannot be read, nothing starts 
 running is joined. A run the command cannot confirm exits 3. A Linux app runtime without that updater still refuses `update --self`
 and names the package manager.
 
+When the updater cannot confirm whether its last install finished, it pauses: the plain install and the scheduled run refuse
+`unresolved` (exit 2) and change nothing. A check still reports a newer version. Only the administrator install continues, and only
+while no earlier run is still active and the install lock is free; a hold or a pin still stops it. Its verified install ends the
+pause. An install proves itself only through the updater's last-installed record, so a run that ended installed without it is
+unconfirmed. The app says the updates are paused and offers Install as administrator.
+
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
 fail `update --self` or replace the CLI. A manual run can still reconcile out-of-date extensions locally.

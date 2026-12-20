@@ -124,9 +124,20 @@ function runNames(): string[] | undefined {
 /** One run file's text, or undefined unless it is a regular file of at most 4096 bytes that reads. Opened non-blocking, so a FIFO or
  *  other special entry is never waited on, and without following a link; its type is read from the open descriptor. */
 function runText(name: string): string | undefined {
+  return boundedText(join(RUNS, name));
+}
+
+const POINTER = /^\{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"([0-9a-f]{32})"\}\n?$/;
+/** The run last-installed.json names, read as the worker writes it; nothing when it is absent or does not read as one pointer. */
+function lastInstalled(): string | undefined {
+  const text = boundedText(join(STATE, "last-installed.json"));
+  return text === undefined ? undefined : POINTER.exec(text)?.[1];
+}
+
+function boundedText(path: string): string | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(join(RUNS, name), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     if (!fstatSync(fd).isFile()) return undefined;
     const buffer = Buffer.alloc(MAX_BYTES + 1);
     const length = readSync(fd, buffer, 0, buffer.length, 0);
@@ -210,7 +221,8 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
   const { reading, file } = attributed(mode, { names, unit }, startExit);
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  report(presentation, mode, reading, resultOf(reading, file));
+  const proven = lastInstalled();
+  report(presentation, mode, reading, resultOf(reading, file, proven === undefined ? {} : { lastInstalled: proven }));
 }
 
 /**

@@ -41,7 +41,7 @@ pub(crate) struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal { Unreadable, Unrecognized }
 
-const CODES: [&str; 7] = ["opted-out", "held", "unsupported", "network", "metadata", "signature", "install"];
+const CODES: [&str; 8] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install"];
 
 impl Run {
     /// The file's own fields, each in its closed set (v8 §3).
@@ -72,7 +72,7 @@ impl Run {
         // 4: a code iff refused or failed. 5: opted-out and held only with refused, and refused only with them. 6: each code
         // only at its stage.
         let at_stage = code.map_or(true, |code| match code {
-            "opted-out" | "held" | "unsupported" => stage == "check",
+            "opted-out" | "held" | "unresolved" | "unsupported" => stage == "check",
             "network" => one_of(stage, &["check", "download"]),
             "metadata" => one_of(stage, &["check", "download", "verify"]),
             "signature" => one_of(stage, &["check", "verify"]),
@@ -81,9 +81,9 @@ impl Run {
         let by_outcome = match self.outcome.as_deref() {
             None => code.is_none(),
             // 5 and 9.
-            Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held"]) && stage == "check" && changed == "no",
+            Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held", "unresolved"]) && stage == "check" && changed == "no",
             // 4, 5 and 7.
-            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held"]))
+            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"]))
                 && changed == (if stage == "install" { "maybe" } else { "no" }),
             // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
             Some("installed") => code.is_none() && stage == "install" && changed == "yes" && self.mode != "check"

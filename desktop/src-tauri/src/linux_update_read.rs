@@ -112,10 +112,14 @@ fn record_view(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswe
     let Ok(runs) = read_runs(state) else { return unreadable() };
     let Ok(latest) = latest(&runs) else { return unreadable() };
     if let Some(run) = pending {
-        return match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
+        let mut view = match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
             Some(latest) => unended_view(latest, unit),
             None => phase_view("unconfirmed", None, None),
         };
+        // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one,
+        // even when its run ended installed), so installs pause until an administrator's verified install.
+        if view.phase == "unconfirmed" { view.unresolved = Some(true); }
+        return view;
     }
     let Some(latest) = latest else { return phase_view("idle", None, None) };
     let mut view = latest_view(latest, current, unit);
