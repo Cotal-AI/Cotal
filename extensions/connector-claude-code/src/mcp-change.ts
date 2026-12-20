@@ -98,7 +98,7 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
   const availability = (): McpTemplate["availability"] => offers().length ? "enabled"
     : { locked: o.exclusive ? EXCLUSIVE : state.stale ? STALE : o.noSaved ?? "This Claude Code has no seat file for saved servers" };
   const template = (transport: McpTemplate["transport"]): McpTemplate => ({ transport, persistence: offers(),
-    fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: offers().some((p) => p.value === "saved") && (o.saved?.refs.size ?? 0) > 0 },
+    fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: offers().some((p) => p.value === "saved") && (o.saved?.refs.size ?? 0) > 0 ? ["saved"] : [] },
     availability: availability() });
   const toggle = (op: "enable" | "disable"): McpChangeCell => ({ op, persistence: [], availability: { locked: NO_TOGGLE } });
   const inventory = async (): Promise<readonly LiveServer[]> => {

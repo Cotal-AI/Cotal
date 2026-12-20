@@ -176,7 +176,7 @@ console.log("\nclaude cells");
   const { d } = seat();
   const cells = d.cells();
   check("templates offer session now only, with no reference and no cwd",
-    cells.templates.every((t) => t.availability === "enabled" && t.persistence.map((p) => `${p.value}:${p.effect}`).join() === "session:now" && !t.fields.ref && !t.fields.cwd));
+    cells.templates.every((t) => t.availability === "enabled" && t.persistence.map((p) => `${p.value}:${p.effect}`).join() === "session:now" && t.fields.ref.length === 0 && !t.fields.cwd));
   check("enable and disable are locked with the per-project reason; remove is offered",
     cells.changes.filter((c) => c.op !== "remove").every((c) => typeof c.availability === "object" && /per project/.test(c.availability.locked))
     && cells.changes.find((c) => c.op === "remove")?.availability === "enabled");
@@ -229,7 +229,7 @@ const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "r
     && refused === "field-unsupported" && !("other" in readSeatMcp(path).servers), refused);
   const none = fileSeat([], []);
   check("a seat with no approved names offers no reference; a seat with one does",
-    none.d.cells().templates.every((t) => !t.fields.ref) && d.cells().templates.some((t) => t.fields.ref));
+    none.d.cells().templates.every((t) => t.fields.ref.length === 0) && d.cells().templates.some((t) => t.fields.ref.join() === "saved"));
   check("a COTAL_ name is never an approved reference", !fileSeat([], ["COTAL_HOME", "MY_TOKEN"]).saved.refs.has("COTAL_HOME"));
 }
 {

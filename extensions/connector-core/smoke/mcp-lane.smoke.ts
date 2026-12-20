@@ -71,8 +71,8 @@ function fake(): Fake {
     calls: [],
     cells: () => ({
       templates: [
-        { transport: "stdio", persistence: [{ value: "session", effect: "now" }], fields: { cwd: false, env: true, headers: false, ref: true }, availability: "enabled" },
-        { transport: "http", persistence: [{ value: "session", effect: "now" }, { value: "saved", effect: "next-start" }], fields: { cwd: false, env: false, headers: true, ref: true }, availability: "enabled" },
+        { transport: "stdio", persistence: [{ value: "session", effect: "now" }], fields: { cwd: false, env: true, headers: false, ref: ["session"] }, availability: "enabled" },
+        { transport: "http", persistence: [{ value: "session", effect: "now" }, { value: "saved", effect: "next-start" }], fields: { cwd: false, env: false, headers: true, ref: ["saved"] }, availability: "enabled" },
       ],
       changes: [
         { op: "enable", persistence: [{ value: "session", effect: "now" }], availability: "enabled" },
@@ -140,6 +140,11 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   const r2 = await l.change(create(t.revision, 11), budget(), same);
   const other = await l.change(create(t.revision, 11, { definition: defn({ name: "other" }) }), budget(), caller());
   check("a replay answers the record; the same key with another body is bad-request", verdict(r1 as never) === "applied" && verdict(r2 as never) === "applied" && d.calls.length === 4 && verdict(other as never) === "bad-request/schema");
+  const refHttp = (persistence: "session" | "saved", k: number) => create(t.revision, k, { persistence,
+    definition: defn({ name: `r${k}`, server: { transport: "http", url: "https://a.test", headers: { Authorization: { ref: "MY_TOKEN" } } } }) });
+  check("fields.ref lists the persistence values that take a reference: an http session create with a ref is field-unsupported where ref is [saved]; control: the saved one applies",
+    verdict(await l.change(refHttp("session", 43), budget(), caller()) as never) === "failed-precondition/field-unsupported"
+    && verdict(await l.change(refHttp("saved", 44), budget(), caller()) as never) === "applied");
   check("a create named cotal or cotal-x is refused locked, not definition; control: docs is created",
     verdict(await l.change(create(t.revision, 40, { definition: defn({ name: "cotal" }) }), budget(), caller()) as never) === "failed-precondition/locked"
     && verdict(await l.change(create(t.revision, 41, { definition: defn({ name: "cotal-x" }) }), budget(), caller()) as never) === "failed-precondition/locked"

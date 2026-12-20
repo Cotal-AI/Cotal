@@ -41,7 +41,7 @@ export interface McpApplyRequest {
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
 export class McpRefused extends Error {
   override readonly name = "McpRefused";
-  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked" | "shared-account" | "stopping" | "busy">) {
+  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked" | "shared-account" | "stopping" | "busy" | "full">) {
     super(`refused (${reason})`);
   }
 }
@@ -201,7 +201,7 @@ export class McpLane {
     if (input.op === "create") {
       if (/^cotal(?:-|$)/.test(input.definition.name)) return fail("failed-precondition", "locked");
       if (mcpDefinitionDefect(input.definition)) return fail("bad-request", "definition");
-      if (!fieldsFit(input.definition, (cell as McpTemplate).fields)) return fail("failed-precondition", "field-unsupported");
+      if (!fieldsFit(input.definition, (cell as McpTemplate).fields, input.persistence)) return fail("failed-precondition", "field-unsupported");
     }
     if (this.busy) return fail("unavailable", "busy");
     if (this.remaining(budget) < NATIVE_HARNESS_MS + NATIVE_REPLY_RESERVE_MS) return fail("unavailable", "busy");
@@ -293,10 +293,10 @@ function evidenceOf(v: unknown): McpEvidence | undefined {
 }
 
 /** Whether a definition uses only the fields its cell carries. */
-function fieldsFit(d: McpDefinition, f: McpTemplate["fields"]): boolean {
+function fieldsFit(d: McpDefinition, f: McpTemplate["fields"], persistence: McpPersistence): boolean {
   const s = d.server;
   const slots = s.transport === "stdio" ? Object.values(s.env ?? {}) : Object.values(s.headers ?? {});
-  if (!f.ref && slots.some((slot) => "ref" in slot)) return false;
+  if (!f.ref.includes(persistence) && slots.some((slot) => "ref" in slot)) return false;
   if (s.transport === "stdio") return (f.cwd || s.cwd === undefined) && (f.env || s.env === undefined);
   return f.headers || s.headers === undefined;
 }

@@ -8766,8 +8766,9 @@ change lasts for the running session (`session`) or is saved for this agent on t
 for this agent; never into a project's files or the person's own settings.
 
 `mcp-templates` says what this runtime offers now: for each transport, which persistence it takes,
-whether it applies `now` or at `next-start`, which fields it carries (`cwd`, `env`, `headers`, `ref`),
-and whether it is `enabled` or `{ locked: reason }`; the same for `enable`, `disable` and `remove`.
+whether it applies `now` or at `next-start`, which fields it carries (`cwd`, `env` and `headers` as
+true or false, and `ref` as the list of persistence values whose change may carry a reference, empty
+for none), and whether it is `enabled` or `{ locked: reason }`; the same for `enable`, `disable` and `remove`.
 A runtime offers only what its harness can do. Its `revision` changes when any of that changes, and
 `mcp-change` names it in `templates`. A runtime whose connector carries out no MCP change answers all
 three commands `unimplemented`.
@@ -8839,14 +8840,14 @@ the `native-action` MCP actions and `mcp-change` share one writer, which holds u
 and `live: proved` means a row of that name is at the agent's location after the write; OpenCode does
 not report which definition a row runs, and a plugin or policy can change it. A Claude Code seat
 whose last change ended without a readable answer refuses further session changes until it restarts.
-`mcp-change-state` answers only `mcp-change` keys. The same key, caller and envelope answer the
-record; the same key with another body is `bad-request`. The refusals, in order: the agent itself
-(`self`), another runtime (`runtime`), nothing served (`transport`), stopping (`stopping`), 64 records
+`mcp-change-state` answers only `mcp-change` keys. The same key, caller and envelope answer the record;
+the same key with another body is `bad-request`. The refusals, in order: the agent itself (`self`),
+another runtime (`runtime`), nothing served (`transport`), stopping (`stopping`), 64 records
 (`records`), a stale `templates` or row revision (`stale`), a gone row (`not-found`), a gone `replace`
 row (`stale-replace`), the account (`shared-account`), a locked cell, persistence or reserved name
-(`locked`), a bad definition (`definition`), a field the cell does not carry (`field-unsupported`),
-and another change with the harness (`busy`). The account, the stop and the time left are read again
-immediately before the native write.
+(`locked`), a bad definition (`definition`), a field the cell does not carry (`field-unsupported`), a
+saved store the change would take past its size cap (`full`), and another change with the harness
+(`busy`). The account, the stop and the time left are read again immediately before the native write.
 
 **What the agent serves now.** The agent's presence `agentEndpoint` field (§6) says which of
 `interrupt`, `turn`, images with a turn, `usage`, `set-model` and `sent` it serves at the moment, and
