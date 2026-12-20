@@ -11,7 +11,7 @@ const body = source.slice(source.indexOf('\nconst [mode, rawRoot, targetVersion]
 const ROOT = 'C:\\Users\\a\\AppData\\Local\\Cotal';
 const SEATS = 'hosted Manager for work holds 2 active seat(s): alpha, beta';
 
-type Answer = { ok: true; result?: Record<string, unknown> } | { ok: false; code: string; message: string } | 'close' | 'silent' | 'stray';
+type Answer = { ok: true; result?: Record<string, unknown> } | { ok: false; code: string; message: string } | { socketError: string } | 'close' | 'silent' | 'stray';
 type Script = Record<string, Answer | Answer[]>;
 
 /** One prepare run. Each request op takes its next scripted answer; requests and task actions are recorded. */
@@ -31,6 +31,12 @@ async function prepare(script: Script) {
     requests.push({ op: frame.op, commit: frame.commit === true });
     const answers = queue.get(frame.op) ?? [];
     const answer = answers.length > 1 ? answers.shift()! : answers[0] ?? { ok: true };
+    if (typeof answer === 'object' && 'socketError' in answer) {
+      // The pipe broke after the request was written, as it does when the service closes with it open.
+      dead = true;
+      queueMicrotask(() => socket.emit('error', Object.assign(new Error(`write ${answer.socketError}`), { code: answer.socketError })));
+      return true;
+    }
     // A commit the service accepts ends it: its process is gone and its endpoint answers no more.
     if (frame.commit === true && answer !== 'close' && answer !== 'silent' && (answer === 'stray' || answer.ok)) dead = true;
     queueMicrotask(() => {
@@ -87,6 +93,9 @@ async function prepare(script: Script) {
       client: { openVerified: async () => {
         if (dead) throw new EndpointRefusal('NOT_RUNNING', 'no daemon answers');
         return socket;
+      }, queryDaemon: async () => {
+        tasks.push('ready-read');
+        return { ok: true, result: { version: '1.0.0', state: 'ready' } };
       } },
     }),
   });
@@ -139,6 +148,20 @@ test('s7b HANDOFF_NOT_HELD on the commit re-enables the task and is 20/agents-no
   notKept(run);
   assert.ok(run.tasks.includes('enable'), 'the paused task is enabled again');
 });
+
+for (const code of ['ECONNRESET', 'EPIPE']) {
+  test(`s11 a ${code} after the retaining commit is written stays on the committed path`, async () => {
+    const run = await prepare({ 'managers-prepare-restart': seats, 'daemon-retain-stop': [{ ok: true }, { socketError: code }] });
+    assert.equal(run.exitCode, 22);
+    assert.equal(run.result?.code, 22);
+    assert.notEqual(run.result?.outcome, 'agents-not-kept');
+    assert.doesNotMatch(String(run.result?.message), /Nothing was changed/);
+    // waitDead read the stopped task, then finish(true) restored and restarted the previous service. Its own
+    // enable is the only one: the catch never re-enabled the task as if nothing had stopped.
+    const commit = run.tasks.indexOf('disable');
+    assert.deepEqual(run.tasks.slice(commit + 1), ['inspect', 'inspect', 'enable', 'start', 'ready-read']);
+  });
+}
 
 test('s9: with no live seats, the request sequence is unchanged', async () => {
   const run = await prepare({});
