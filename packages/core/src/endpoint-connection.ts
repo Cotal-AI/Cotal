@@ -1087,16 +1087,22 @@ export class EndpointConnection {
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    if (!publishOffline) {
-      await Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close()));
-    } else {
+    // A handoff stop, and the stop of an on-demand holder, return their unsettled copies below, so the
+    // pulls are closed first to let their unsubscribes reach the broker before any -NAK does.
+    const onDemand = this.parts.consumers.claimsOnDemand;
+    const release = !publishOffline || onDemand;
+    if (!release) {
       for (const msgs of this.delivery.streamMsgs) {
-        try {
-          msgs.stop();
-        } catch {
-          /* already closed */
-        }
+        try { msgs.stop(); } catch { /* already closed */ }
       }
+    } else if (onDemand) {
+      await withDeadline(Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close())), 2_000, () => new Error("pull close")).catch(() => {
+        for (const msgs of this.delivery.streamMsgs) {
+          try { msgs.stop(); } catch { /* already closed */ }
+        }
+      });
+    } else {
+      await Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close()));
     }
     this.parts.presence.retireWatch();
     if (this.conn.channelWatchIter) this.retireKvWatch(this.conn.channelWatchIter);
@@ -1119,15 +1125,21 @@ export class EndpointConnection {
       dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
-    if (!publishOffline && this.conn.nc && !this.conn.nc.isClosed()) {
+    // A handoff stop returns every unsettled copy to its queue. A normal stop of an on-demand holder returns
+    // only the role copies it claimed and did not take, never a direct message or a channel copy. A
+    // continuous holder that stops for good keeps its copies until the ack wait runs out.
+    const nc = this.conn.nc;
+    if (release && nc && !nc.isClosed()) {
       // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
-      await this.conn.nc.flush().catch(() => {});
-      const naks = [...this.conn.pendingDurableNaks];
-      this.conn.pendingDurableNaks.clear();
-      for (const nak of naks) {
+      const flush = () => (onDemand ? withDeadline(nc.flush(), 2_000, () => new Error("flush")) : nc.flush()).catch(() => {});
+      await flush();
+      await this.parts.consumers.pullsSettled(2_000);
+      this.parts.consumers.releaseUntakenRoles();
+      if (!publishOffline) for (const nak of [...this.conn.pendingDurableNaks]) {
         try { nak(); } catch { /* closing */ }
       }
-      if (naks.length > 0) await this.conn.nc.flush().catch(() => {});
+      this.conn.pendingDurableNaks.clear();
+      await flush();
     } else {
       this.conn.pendingDurableNaks.clear();
     }

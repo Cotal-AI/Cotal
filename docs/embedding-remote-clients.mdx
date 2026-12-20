@@ -182,6 +182,10 @@ gets something that would end a `cotal_wait` while no wait or inbox read holds i
 arrives during a wait or a read and is still unread when it returns is signalled once then. A true
 result means a reader heard the signal, not that it received complete message content. The preview
 never consumes mail.
+`wake.ready(connection)`, optional, says whether a reader is attached to the connection right now. A
+connection that holds a role looks at its role queue to wake the reader only while `ready` is true, or
+when the embedder gives no `ready`. A role request waits on the queue until the conversation reads, so
+an embedder that can tell its reader is gone should return false and avoid the look.
 `cotal_connect` adds `wake.listening(connection)` to its reply. An embedder delivering full content
 can return false from `wake.inboxNotice(connection)` to omit competing inbox-read advice from other
 tool results. Notification-only clients retain that advice.
@@ -196,6 +200,41 @@ or unknown admission releases the hold without committing. Never settle successf
 socket write or queued native call. Start with `GATEWAY_CONNECTING` for the shared guidance.
 Append your own delivery instructions for a client with automatic delivery, or use
 `GATEWAY_LISTENING` for a client that needs to call a tool to receive messages.
+
+### Holding a role [#holding-a-role]
+
+A conversation that holds a role claims a request from the role's queue only when it reads, or when
+`cotal_wait` is about to return it, so an idle conversation, or one with no reader, holds no copy that a
+worker of the same role could take. A read claims one request at a time and only while the reply has room
+to show it, and a claimed request the reply did not show goes back to the queue.
+
+Every connection your `GatewayHost` hands back from `open` or `find` with a role must already have
+`taskConsume: "on-demand"` in its `AgentConfig`. The field is required for a role holder, with no default
+and no switch afterwards: a connection without it holds a standing pull from the moment it starts, and
+that pull holds a copy of every request that nobody reads. The gateway checks it before any call runs. It
+refuses a role holder that is not on demand with an error that names `taskConsume`, stops the connection,
+which returns every copy it held, and calls `GatewayHost.close` for it. No tool runs on it and no request
+is claimed. A conversation that holds no role needs nothing. This is a breaking change for an embedder
+that built its `AgentConfig` without the field.
+
+A conversation that disconnects returns the requests it claimed and did not ask to take. A request it
+asked to take stays with it, whether the delivery daemon answered busy or its answer was lost, because the
+daemon may have recorded the take, and however its later asks ended. A later read asks again, until the
+copy's ack wait runs out. A request whose return could not be sent, as while the connection is down, stays
+with it too. A take the daemon answered as cancelled, gone or taken ends the copy: the conversation does
+not count it as held. A `cotal_wait` that ends while its claim is still running waits for the claim: a
+request that woke the wait is read by it, and a copy that arrives after the wait ran out of time or was
+aborted goes back to the queue. A wait or a read whose caller is gone claims and takes nothing more. A wake
+that finds its request cancelled keeps waiting for the rest of the time.
+
+While the conversation is not reading, the gateway looks at the role queue to wake the reader. The look
+claims nothing, so a reader that cannot be woken holds no copy. It looks every second while something
+waits, and backs off while nothing does, doubling the wait after each empty look up to 10 seconds. A wait
+that is already under way ends at its own time, so a request that arrives right after a read or a wait
+began can be seen up to 10 seconds later, or at once by the next `cotal_wait` or `cotal_inbox`. A look
+never overlaps itself. When a read finds that the count belonged to another holder's unacked copy, the
+reader does not hear about that copy again for the consumer's own ack wait. A request nobody was
+delivered, or one that arrives meanwhile, wakes it at once.
 
 ## Private tool results [#private-tool-results]
 

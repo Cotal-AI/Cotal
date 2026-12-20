@@ -235,7 +235,7 @@
   "cli:app-identity--selection": "internal:plumbing the Claude app connector's local server runs per conversation",
   "cli:app-identity--session": "internal:plumbing the Claude app connector's local server runs per conversation",
   "cli:app-identity--space": "internal:plumbing the Claude app connector's local server runs per conversation",
-  "cli:app-identity--suggest": "internal:plumbing the native connectors' local servers run to ask the approval page to tick spawn and run",
+  "cli:app-identity--suggest": "internal:plumbing the native connectors' local servers run to ask the approval page to tick spawn, run and the default role",
   "cli:app-identity--watch-approval": "internal:observes an approval without claiming issued material",
   "cli:artifacts": [
    "current:artifacts store",

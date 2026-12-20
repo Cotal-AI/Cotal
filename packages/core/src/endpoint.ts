@@ -1903,15 +1903,14 @@ export class CotalEndpoint extends EventEmitter {
   /** The status of one of this endpoint's own anycast requests, from the delivery daemon's record
    *  or, with no record, from the queue (SPEC §8.1). `id` narrows the answer to that request. Throws
    *  on an open mesh, which runs no delivery daemon. */
-  anycastStatus(seq: number, id?: string): Promise<AnycastStatus> {
-    return this.anycastRail.anycastStatus(seq, id);
-  }
+  anycastStatus(seq: number, id?: string): Promise<AnycastStatus> { return this.anycastRail.anycastStatus(seq, id); }
 
   /** Cancel one of this endpoint's own anycast requests while it waits. A request a holder already
    *  took is refused, and the returned status names the taker. */
-  cancelAnycast(seq: number, id?: string): Promise<AnycastStatus> {
-    return this.anycastRail.cancelAnycast(seq, id);
-  }
+  cancelAnycast(seq: number, id?: string): Promise<AnycastStatus> { return this.anycastRail.cancelAnycast(seq, id); }
+
+  /** The role queue of an on-demand holder, see {@link EndpointOptions.taskConsume}. */
+  get roleQueue(): Pick<EndpointConsumers, "pullRole" | "taskPending"> { return this.consumers; }
 
   /** The boot durable self-join and its reconcile, and the membership read the leave path uses, of
    *  this endpoint. Every dependency is read when it is used, and every endpoint method is looked up

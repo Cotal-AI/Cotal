@@ -109,6 +109,7 @@ export async function serveCodexPersonal(): Promise<void> {
     tools: TOOLS,
     instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${LISTENING}`,
     wake: {
+      ready: (c) => host.threadFor(c.id) !== undefined,
       signal(c) {
         const thread = host.threadFor(c.id);
         if (!thread) return false;

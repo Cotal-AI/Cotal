@@ -49,8 +49,9 @@ export interface DeliveryRef {
 export type ReceiptKind = "surfaced" | "working" | "nak";
 
 /** `waiting`: the acknowledgement could not go out because a reconnect has the endpoint unbound, and
- *  the owner makes it once the bind is back; {@link LogicPort.onSettled} reports the outcome. */
-export type ReceiptResult = "done" | "waiting";
+ *  the owner makes it once the bind is back; {@link LogicPort.onSettled} reports the outcome. `kept`: a
+ *  `nak` the endpoint did not send, because the copy is a role request this reader asked to take. */
+export type ReceiptResult = "done" | "waiting" | "kept";
 
 /** A message the owner hands to the logic. */
 export interface Inbound {
@@ -121,9 +122,13 @@ export interface LogicPort {
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */
     maxPayload(): number;
+    /** Requests waiting unclaimed on this holder's role queue, or undefined when it claims none on demand. */
+    rolePending(): Promise<number | undefined>;
   };
 
   readonly call: {
+    /** Claim up to `max` waiting role requests, which then arrive like any delivery. Returns how many came. */
+    pullRole(max?: number): Promise<number>;
     readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined>;
     joinChannel(channel: string): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }>;
     leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }>;
@@ -162,7 +167,7 @@ export function receiptDelivery(port: LogicPort, ref: DeliveryRef): Delivery {
   const once = (kind: ReceiptKind): ReceiptResult | void => {
     if (answered) return;
     const result = port.receipt(ref, kind);
-    answered = true;
+    answered = result !== "kept";
     return result;
   };
   const redelivery = ref.ackWaitMs === undefined ? undefined
@@ -170,7 +175,7 @@ export function receiptDelivery(port: LogicPort, ref: DeliveryRef): Delivery {
   return {
     durable: ref.durable,
     ack: () => once("surfaced"),
-    nak: () => { once("nak"); },
+    nak: () => once("nak") === "kept" ? "kept" : undefined,
     ...(redelivery ? { redelivery } : {}),
     ...(ref.takeable ? { take: () => port.take(ref) } : {}),
   };

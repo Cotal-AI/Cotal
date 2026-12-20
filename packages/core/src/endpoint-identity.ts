@@ -62,6 +62,7 @@ export interface EndpointIdentity {
   doConsume: boolean;
   dmOnly?: DmOnlyOptions;
   ackWaitMs: number;
+  taskConsume: "continuous" | "on-demand";
   inactiveThresholdMs: number;
   onConnection?: (nc: NatsConnection) => void;
   overlapOnConnectionRenewal: boolean;

@@ -72,6 +72,7 @@ export function createMcpHost(space?: string): GatewayHost & { closeAll(): Promi
       const config = configFromEnv(env);
       config.connector = "mcp";
       config.turnRelay = false;
+      config.taskConsume = "on-demand";
       const agent = new MeshAgent(config, env, personalAgentOptions());
       const connection = { id: randomUUID(), agent, config };
       held.connection = connection;

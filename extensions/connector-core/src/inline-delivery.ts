@@ -1,6 +1,7 @@
 import type { InboxItem, MeshAgent } from "./agent.js";
 import { formatInjection } from "./control.js";
 import { fmtDeliveryItem } from "./framing.js";
+import { queuedRole } from "./role-queue.js";
 
 /** Whole messages for a host that can confirm native admission. No receive keys cross the host API. */
 export interface InlineDeliveryPayload {
@@ -35,7 +36,7 @@ export function prepareInlineDelivery(agent: Source, options: {
   if (!Number.isInteger(maxItem) || maxItem < 1 || !Number.isInteger(maxItems) || maxItems < 1)
     throw new Error("inline delivery limits must be positive whole numbers");
   const pending = agent.peekInbox("automatic");
-  const queued = agent.inboxCount("automatic");
+  const queued = agent.inboxCount("automatic") + queuedRole(agent);
   const selected: InboxItem[] = [];
   const render = (items: InboxItem[]): InlineDeliveryPayload => {
     const remaining = queued - items.length;

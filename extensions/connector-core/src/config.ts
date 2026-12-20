@@ -146,6 +146,9 @@ export interface AgentConfig {
    *  deliberately NOT parsed from env by `configFromEnv` — a test shortens it to observe redelivery /
    *  ack-commit in seconds; normal launches should not tune durability from connector config. */
   ackWaitMs?: number;
+  /** How the agent reads its role queue: see `EndpointOptions.taskConsume`. A gateway conversation sets
+   *  `on-demand`, so an idle or reader-less holder keeps no request from the role's other holders. */
+  taskConsume?: "continuous" | "on-demand";
 }
 
 /**

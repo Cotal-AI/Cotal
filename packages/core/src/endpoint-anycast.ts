@@ -217,7 +217,7 @@ export class EndpointAnycast {
    *  not decide is reported as held, with what the operator has to do when that is anything. */
   async takeAnycast(role: string, seq: number, id: string, count: number, epoch: string, nak: () => void): Promise<AnycastTakeOutcome> {
     const nc = this.conn.nc;
-    if (!nc) return { taken: false, drop: false, reason: "daemon-down", detail: this.notLiveMsg() };
+    if (!nc) return { taken: false, drop: false, reason: "daemon-down", detail: this.notLiveMsg(), notExecuted: true };
     const held = (reason: "daemon-busy" | "daemon-down" | "daemon-outdated" | "credential-outdated", detail: string): AnycastTakeOutcome =>
       ({ taken: false, drop: false, reason, detail });
     const subject = takeSubject(this.identity.space, role, this.identity.owner, this.identity.actor);
@@ -249,7 +249,7 @@ export class EndpointAnycast {
   /** No responder on the take rail: an older daemon answers the probe op as unsupported, and a
    *  stopped one does not answer at all. */
   private async takeResponderMissing(): Promise<AnycastTakeOutcome> {
-    const held = (reason: "daemon-down" | "daemon-outdated", detail: string): AnycastTakeOutcome => ({ taken: false, drop: false, reason, detail });
+    const held = (reason: "daemon-down" | "daemon-outdated", detail: string): AnycastTakeOutcome => ({ taken: false, drop: false, reason, detail, notExecuted: true });
     let reply: ControlReply;
     try {
       reply = await this.parts.controlPlane.requestDelivery(ANYCAST_TAKES_OP, {}, ANYCAST_TAKE_TIMEOUT_MS);

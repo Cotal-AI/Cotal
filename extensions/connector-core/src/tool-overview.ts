@@ -2,6 +2,7 @@ import type { PresenceStatus } from "@cotal-ai/core";
 import { z } from "zod";
 import type { MeshAgent } from "./agent.js";
 import { presenceLiveness } from "./orientation.js";
+import { queuedRole } from "./role-queue.js";
 import { err, ok, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
 export const OVERVIEW = "cotal_overview";
@@ -59,7 +60,7 @@ function inboxLines(agent: MeshAgent): { counts: string[]; previews: string[] } 
   const focus = agent.attention === "focus";
   const dms = items.filter((item) => item.kind === "dm" && !item.notice);
   const mentions = focus ? [] : items.filter((item) => item.kind === "channel" && item.mentionsMe && !item.historical);
-  const roles = heldRoles + items.filter((item) => item.kind === "anycast").length;
+  const roles = heldRoles + items.filter((item) => item.kind === "anycast").length + queuedRole(agent);
   const counts = [`Buffered unread: ${dms.length} ${dms.length === 1 ? "DM" : "DMs"}${focus ? "." : `, ${mentions.length} ${mentions.length === 1 ? "mention" : "mentions"}.`}`];
   if (!agent.connected || !agent.transportConnected) counts.push("Mesh connection not ready. New arrivals may be missing.");
   if (focus) counts.push("Channel posts not counted in focus mode.");

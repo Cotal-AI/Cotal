@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { AgentCard, ChannelMode, CotalMessage, Delivery, MessageMeta } from "./types.js";
 import type { ClusterDocument } from "./endpoint-cluster.js";
+import type { CotalEndpoint } from "./endpoint.js";
 import type { EpPrincipalCommandDef, EpPrincipalServeHandle } from "./endpoint-serve.js";
 import type { EpPrincipal } from "./endpoint-subjects.js";
 import { DELIVERY_LIMIT_HEADER, PLANE3_MAX_MSGS_PER_SUBJECT } from "./backup-config.js";
@@ -201,6 +202,11 @@ export interface EndpointOptions {
   channelModes?: Record<string, ChannelMode>;
   /** How long an unacked (un-surfaced) message waits before redelivery (ms). */
   ackWaitMs?: number;
+  /** How a role holder reads its role queue. `continuous` (default) keeps a standing pull open, so the
+   *  endpoint holds a copy of every request as it arrives. `on-demand` binds the role consumer and
+   *  opens no pull: the host claims a request with {@link CotalEndpoint.roleQueue} when its reader is
+   *  about to read, so an idle or reader-less holder never holds a copy another holder could take. */
+  taskConsume?: "continuous" | "on-demand";
   /** Retire this instance's durable consumers after it's been gone this long (ms). */
   inactiveThresholdMs?: number;
 }
@@ -368,6 +374,9 @@ export function resolveEndpointSettings(opts: EndpointOptions, identity: Endpoin
     identity.dmOnly = opts.dmOnly;
   }
   identity.ackWaitMs = opts.ackWaitMs ?? 60_000;
+  if (opts.taskConsume !== undefined && opts.taskConsume !== "continuous" && opts.taskConsume !== "on-demand")
+    throw new Error('EndpointOptions.taskConsume must be "continuous" or "on-demand"');
+  identity.taskConsume = opts.taskConsume ?? "continuous";
   identity.inactiveThresholdMs = opts.inactiveThresholdMs ?? DEFAULT_OPEN_DM_INACTIVE_MS;
 }
 

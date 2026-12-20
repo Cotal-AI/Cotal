@@ -91,6 +91,7 @@ const agent = new MeshAgent({
   id: "otto",
   kind: "agent",
   role: "generalist",
+  taskConsume: "on-demand",
   connector: "claude",
   servers,
   subscribe: ["team"],

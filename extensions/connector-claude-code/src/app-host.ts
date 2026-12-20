@@ -374,7 +374,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       config.connector = "claude";
       // No run turn is addressed to a conversation. Its own bearer command exchanges its own
       // secret for a manager-call view, so manager calls carry only what its grant holds.
-      config.turnRelay = false;
+      config.turnRelay = false; config.taskConsume = "on-demand";
       if (eventPlaneArmed(config, env) && !binding) throw new Error("this mesh requires a bound native event source");
       let hooks: ClaudeHooks | undefined;
       // This process cannot give Claude Code a file to read, so a turn's images stay here and the

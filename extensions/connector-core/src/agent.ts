@@ -206,7 +206,7 @@ export class MeshAgent extends EventEmitter {
       bearer: userAuth ? (userAuth.bearer ?? (() => this.execBearerCmd(userAuth.bearerCmd!))) : undefined,
       sentinelCreds: config.userAuth?.sentinelCreds,
       tls: config.tls,
-      ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
+      ackWaitMs: config.ackWaitMs, taskConsume: config.taskConsume, // undefined → endpoint defaults (60s; continuous); ackWaitMs is shortened in tests to observe redelivery
       readChannelRoutingProjection: true,
       channels: config.subscribe, // the endpoint's live filter = the active read set
       allowSubscribe: config.allowSubscribe, // the complete ACL decides whether a DLV durable exists
@@ -898,9 +898,7 @@ export class MeshAgent extends EventEmitter {
 
   /** Receive keys of the pending messages in scope, role requests held for their take included,
    *  for bookkeeping that shows no body. */
-  inboxKeys(scope: InboxScope = "all"): string[] {
-    return this.inboxState.inboxKeys(scope);
-  }
+  inboxKeys(scope: InboxScope = "all"): string[] { return this.inboxState.inboxKeys(scope); }
 
   /** The pending messages in scope, role requests held for their take included, for a notice that
    *  counts them and shows no body. A held request is shown only through {@link takeChosen}. */
@@ -908,6 +906,8 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.inboxPending(scope);
   }
 
+  releaseHeldRoles(): void { this.inboxState.releaseHeld(); }
+  mayAskTakes(): boolean { return this.inboxState.mayAskTakes(); }
   /** Pending messages in scope, counting role requests still held for their take. */
   inboxCount(scope: InboxScope = "all"): number {
     return this.inboxState.inboxCount(scope);

@@ -13,6 +13,8 @@ export interface ConversationAuthority {
   approval: boolean;
   /** The authority advertises conversation suggestions v1, so a creation request may carry `suggested`. */
   suggestions: boolean;
+  /** The authority advertises role suggestions v1, so `suggested` may also carry `role:default`. */
+  roleSuggestion: boolean;
   resume?: boolean;
 }
 
@@ -41,7 +43,8 @@ export async function discoverConversationAuthority(target: Pick<MeshTarget, "sp
   if (authority.origin !== url.origin || authority.pathname !== `/api/spaces/${encodeURIComponent(target.space)}/conversation-identities` || authority.search)
     throw new Error("conversation identity authority does not name the selected origin and space");
   return { url: authority.href, bundle, selection: capabilities?.conversationIdentitySelection?.version === 1,
-    approval: capabilities?.connectionApproval?.version === 1, suggestions: capabilities?.conversationIdentitySuggestions?.version === 1, resume: capabilities?.conversationResume?.version === 1 };
+    approval: capabilities?.connectionApproval?.version === 1, suggestions: capabilities?.conversationIdentitySuggestions?.version === 1,
+    roleSuggestion: capabilities?.conversationIdentityRoleSuggestion?.version === 1, resume: capabilities?.conversationResume?.version === 1 };
 }
 
 /** A signed-in space with the hosted connector its discovery document advertises, read the way

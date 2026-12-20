@@ -293,10 +293,13 @@ capabilities or ordinary channel reads.
 
 When a native Code, Codex or OpenCode 2.x conversation calls `cotal_connect` and leaves `capabilities`
 out, the plugin also sends `suggested: ["run", "spawn"]` with a new request, if the mesh advertises
-`conversationIdentitySuggestions` version 1. It is advice for the approval page, which can show
-each item already ticked when the person holds it. The person can untick either, and the issued
+`conversationIdentitySuggestions` version 1. If the mesh also advertises
+`conversationIdentityRoleSuggestion` version 1 and the call named no role, the list also holds
+`role:default`. It is advice for the approval page, which can show
+each item already ticked when the person holds it. The default role means the conversation receives
+work that any member of the space sends to that role. The person can untick any item, and the issued
 grant is what they approved. On a signed-in mesh, an empty `capabilities` list with no channels and
-no role asks for neither: the request has no selection and no suggestion. A conversation that has any
+no role asks for none of them: the request has no selection and no suggestion. A conversation that has any
 saved approval, issued or not, with a resume proof or without, is refused an empty list by the CLI,
 whether or not the plugin could read that approval. So is a local mesh, where it would otherwise
 become the default persona's grant. A resume or a request for a saved approval's replacement sends no suggestion.

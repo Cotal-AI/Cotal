@@ -130,6 +130,7 @@ export function createOpenCodePersonalHost(d: PersonalDeps): CodexPersonalHost {
 function wakeOf(host: CodexPersonalHost, session: OpenCode2SessionCalls): GatewayWake {
   let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};
   return {
+    ready: (c) => host.threadFor(c.id) !== undefined,
     signal(c) {
       const id = host.threadFor(c.id);
       if (!id) return false;

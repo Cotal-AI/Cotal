@@ -777,7 +777,7 @@ export class AgentInbox {
 
   /** Whether a held role request may be asked about now: the link is up, and no take nobody could
    *  decide is being waited out ({@link heldTake}). */
-  private mayAskTakes(): boolean {
+  mayAskTakes(): boolean {
     return this._transportConnected && this.deps.connected() && (!this.heldTake || Date.now() >= this.heldTake.retryAt);
   }
 
@@ -852,6 +852,8 @@ export class AgentInbox {
     if (first && outcome.reason !== "daemon-busy") this.handleEndpointWarning(new Error(outcome.detail));
   }
 
+  /** Return held role requests with no take in flight and none recorded to the queue; one the endpoint keeps stays. */
+  releaseHeld(): void { for (const p of this.gated.filter((h) => h.taking === undefined && !h.takenOnce)) { try { if (p.nak?.() === "kept") continue; } catch { /* redelivered after the ack wait */ } this.dropGated(p); } }
   /** Forget a role request whose take was refused or whose copy ran out. It is never acked: a
    *  cancelled one is gone already, and one another holder took must stay with that holder. */
   private dropGated(p: Pending): void {
@@ -1089,10 +1091,7 @@ export class AgentInbox {
 
   /** Receive keys of the pending messages in scope, role requests held for their take included,
    *  for bookkeeping that shows no body. */
-  inboxKeys(scope: InboxScope = "all"): string[] {
-    const held = scope === "pull-only" ? [] : this.gated;
-    return [...this.inbox.filter((p) => this.inScope(p, scope)), ...held].map((p) => p.item.recvKey);
-  }
+  inboxKeys(scope: InboxScope = "all"): string[] { return this.inboxPending(scope).map((i) => i.recvKey); }
 
   /** The pending messages in scope, role requests held for their take included, for a notice that
    *  counts them and shows no body. A held request is shown only through {@link takeChosen}. */

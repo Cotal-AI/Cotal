@@ -318,7 +318,7 @@ try {
   const r5a = await takeAs(x.ep, "reviewer", s5.ack.seq, s5.msg.id);
   check("5a a reviewer naming a quick request under its own role is refused", !r5a.taken && r5a.drop && r5a.reason === "mismatch", r5a);
   const r5b = await takeAs(x.ep, "quick", s5.ack.seq, s5.msg.id);
-  check("5b a reviewer cannot publish a quick take: the broker denies the role", !r5b.taken && !r5b.drop && r5b.reason === "credential-outdated", r5b);
+  check("5b a reviewer cannot publish a quick take: the broker denies the role, as a refused reply subscription that does not prove the publish never went out, so it is held and not marked notExecuted", !r5b.taken && !r5b.drop && r5b.reason === "credential-outdated" && r5b.notExecuted === undefined, r5b);
   const g5 = await nextRequest(q2, seen, s5.msg.id);
   mark(g5!);
   const r5c = await takeAs(q2.ep, "quick", s5.ack.seq, randomUUID(), g5!.delivery.redelivery!.deliveryCount);

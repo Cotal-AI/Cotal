@@ -5,7 +5,8 @@ import { z } from "zod";
 import { afterRecallMark, AUTOMATIC_QUEUE_STALL_MS, type MeshAgent, type InboxItem, type InboxScope } from "./agent.js";
 import { attributionSafe, fmtDeliveryItem, fmtFrom } from "./framing.js";
 import type { AgentConfig } from "./config.js";
-import { ok, type CotalToolSpecDecl, type ToolCall, type ToolResult } from "./tool-specs-shared.js";
+import { abandonRoleRead, claimRole, endRoleRead, peekRoleNote } from "./role-queue.js";
+import type { CotalToolSpecDecl, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** A notice that does not take, hold, or acknowledge any queued delivery. */
 export function stalledInboxNotice(agent: MeshAgent): string | undefined {
@@ -233,15 +234,26 @@ export const READ_TAKE_ROUNDS = 8;
  * shows only what the first chose, so a reply never takes a request it does not show. It renders a
  * subset of the first pass's items in the same order, so it fits wherever the first did. `extra`
  * rides after the buffer and needs no take, such as focus recall. `warning` is read at each render,
- * so the reply reports what the takes left held. A read whose caller is gone takes nothing.
+ * so the reply reports what the takes left held. A read whose caller is gone takes nothing. A holder
+ * that claims its role on demand asks the queue for one request on each round that has room for it, so
+ * a request refused ahead of another is followed by a claim of the next.
  */
-async function takeForReply(
+async function takeRounds(
   agent: MeshAgent,
   scope: InboxScope,
   opts: Omit<Parameters<typeof renderInbox>[0], "items" | "only" | "warning"> & { warning: () => string; signal?: AbortSignal },
   extra: readonly InboxItem[] = [],
 ): Promise<TakenReply> {
-  const { warning, signal, ...render } = opts;
+  const { warning: warn, signal, ...render } = opts;
+  const claimErrors: string[] = [];
+  const warning = (): string => [warn(), ...claimErrors].filter(Boolean).join("\n");
+  // The room a request claimed from the role queue may have: the window less the mail already here. Mail
+  // already here that only goes out in parts leaves none, since its next part is what the reply carries.
+  const room = (): number => {
+    const own = renderInbox({ ...render, warning: warning(), items: agent.peekInbox(scope).filter((i) => i.kind !== "channel") });
+    return !own.shown.length && own.stuck.size ? 0 : (render.budget ?? INBOX_WINDOW_CHARS) - own.text.length;
+  };
+  const claimed = new Set<string>();
   let pending: Set<string> | undefined;
   let preview: InboxItem[] = [];
   let chosen = new Set<string>();
@@ -251,10 +263,19 @@ async function takeForReply(
   let showable: Set<string> | undefined;
   const undecided = new Set<string>();
   for (let round = 0; round < READ_TAKE_ROUNDS && !signal?.aborted; round++) {
+    // A holder that claims its role on demand asks the queue for one request now, only if this reply can
+    // show it, and again after a request it claimed is refused.
+    if (!opts.peek && !showable) {
+      const claim = await claimRole(agent, scope, room);
+      for (const k of claim.keys) claimed.add(k);
+      if (claim.error) claimErrors.push(claim.error);
+      if (signal?.aborted) break;
+    }
     const got = await agent.takeChosen(scope, (p) => {
       // A read carries only what was pending when it began, so mail arriving meanwhile cannot push
       // out a request an earlier round took.
       pending ??= new Set(p.map((i) => i.recvKey));
+      for (const k of claimed) pending.add(k);
       preview = p.filter((i) => pending!.has(i.recvKey));
       const candidates = showable ? preview.filter((i) => showable!.has(i.recvKey)) : preview;
       const first = renderInbox({ ...render, warning: warning(), items: [...candidates, ...extra] });
@@ -275,8 +296,9 @@ async function takeForReply(
     if (undecided.size) showable = new Set(agent.peekInbox(scope).map((i) => i.recvKey));
   }
   // A chosen request whose take was refused or is still undecided leaves this reply entirely. A reply
-  // chosen again from what needs no take offers only that, so a request never asked is not named.
-  const live = new Set(agent.inboxKeys(scope));
+  // chosen again from what needs no take offers only that, so a request never asked is not named. A
+  // request held for its take is not in this set, so a copy claimed and not chosen is named nowhere.
+  const live = new Set(agent.peekInbox(scope).map((i) => i.recvKey));
   const offered = preview.filter((i) => live.has(i.recvKey) && !undecided.has(i.recvKey) && (!chosen.has(i.recvKey) || taken.has(i.recvKey)) && (!showable || showable.has(i.recvKey)));
   return {
     reply: renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown }),
@@ -284,6 +306,17 @@ async function takeForReply(
     buffered: agent.peekInbox(scope),
     part: part && taken.has(part.recvKey) ? part : undefined,
   };
+}
+
+/** {@link takeRounds}. A read that ends in an error gives back the role requests it claimed and did not take
+ *  at once. One that returns leaves them to its reply, which says first what was left held. */
+async function takeForReply(...args: Parameters<typeof takeRounds>): Promise<TakenReply> {
+  try {
+    return await takeRounds(...args);
+  } catch (e) {
+    await abandonRoleRead(args[0]);
+    throw e;
+  }
 }
 
 /** How much the held-note is allowed to say, in the order it gives ground when the window is tight:
@@ -558,11 +591,11 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // reply exists and its caller is still there. A recall that throws or a caller that goes keeps it.
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
-        const lossNotes = [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : ""].filter(Boolean).join("\n");
-        const reply = (text: string): ToolResult => {
+        const lossNotes = [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : "", peek === true ? await peekRoleNote(agent) : ""].filter(Boolean).join("\n");
+        const reply = async (text: string, empty = false): Promise<ToolResult> => {
           if (storedSeen && !keeps()) agent.clearStoredCopiesFull(storedSeen);
           if (omittedSeen && !keeps()) agent.clearOmittedChannelPosts(omittedSeen);
-          return ok(text);
+          return endRoleRead(agent, text, { peek: peek === true, empty });
         };
         if (agent.attention !== "focus") {
           // A peek shows bodies too, so a peek takes what it shows like any read.
@@ -585,8 +618,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
                 ? `No pull-only messages.${automaticPending ? ` ${automaticPending} connector-managed automatic message${automaticPending === 1 ? " is" : "s are"} still queued; peek to read ${automaticPending === 1 ? "it" : "them"} now.` : ""}`
                 // A hook receipt never masks an unavailable connection, even with a live transport.
                 : connectionWarning ? "Local inbox buffer is empty."
-                  : (agent.connectionState === "ready" ? emptyInboxNote?.() : undefined) ?? "Inbox empty, no new messages."].filter(Boolean).join("\n\n"),
-            );
+                  : (agent.connectionState === "ready" ? emptyInboxNote?.() : undefined) ?? "Inbox empty, no new messages."].filter(Boolean).join("\n\n"), !pulls && !warning);
           }
           if (!shown.length) {
             const part = partReply({
@@ -693,8 +725,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
           return reply(
             [connectionWarning, lossNotes, pulls
               ? `No pull-only messages and no normal focus recall.${automaticPending ? ` ${automaticPending} connector-managed automatic message${automaticPending === 1 ? " is" : "s are"} still queued; peek to read ${automaticPending === 1 ? "it" : "them"} now.` : ""}`
-              : connectionWarning ? "Local inbox buffer and available focus recall are empty." : "Inbox empty, no new messages, and no channel chatter since you entered focus."].filter(Boolean).join("\n\n"),
-          );
+              : connectionWarning ? "Local inbox buffer and available focus recall are empty." : "Inbox empty, no new messages, and no channel chatter since you entered focus."].filter(Boolean).join("\n\n"), !pulls && !connectionWarning && !lossNotes);
         if (!all.length) {
           // A recalled message goes out in parts too, and its last part moves what a whole one would
           // have: the mark for the ordered lane, whose first item is the only one it may take, or the

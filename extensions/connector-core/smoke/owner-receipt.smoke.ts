@@ -45,7 +45,7 @@ function setup(opts: { bound?: boolean } = {}) {
     const acks: string[] = [];
     const delivery: Delivery = {
       ack: () => { if (!ack.works) throw new Error("no open connection"); acks.push(id); },
-      nak: () => acks.push(`nak:${id}`),
+      nak: () => { acks.push(`nak:${id}`); },
       durable,
       ...(durable ? { redelivery: { deliveryCount: 1, ackWaitMs: 60_000, working: () => acks.push(`wpi:${id}`) } } : {}),
     };
