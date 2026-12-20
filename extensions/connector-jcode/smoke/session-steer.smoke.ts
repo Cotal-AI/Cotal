@@ -9,7 +9,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
@@ -17,7 +17,7 @@ import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } fr
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { jcodeDaemonCheck, type DaemonPeerProbe } from "../src/daemon-peer.js";
 import { captureProcessIdentity, launchIdentityEnv } from "../src/private-lifecycle.js";
-import { injectedState, jcodeSessionSteer, jcodeSteerReach, refusedByBridge, replyState, type JcodeSessionSteerHost } from "../src/session-steer.js";
+import { injectedState, jcodeSessionSteer, jcodeSteerReach, refusedByBridge, replyState, steerSettleMs, type JcodeSessionSteerHost } from "../src/session-steer.js";
 
 const { check, finish } = createSuite();
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
@@ -52,13 +52,25 @@ class FakeClient extends EventEmitter {
   readonly requests: Record<string, unknown>[] = [];
   reply: (r: Record<string, unknown>) => Promise<unknown> = () => new Promise(() => {});
   request(r: Record<string, unknown>): Promise<unknown> { this.requests.push(r); return this.reply(r); }
+  /** The late-reply observer of the last request, as `withLateReply` holds it after an SDK timeout. */
+  late: ((reply: ServerFrame) => void) | undefined;
+  disposed = 0;
 }
+/** Stands in for `withLateReply`: the fake client has no SDK transport to correlate ids on. */
+const fakeLateReply = ((client: FakeClient, write: () => Promise<unknown>, settle: (reply: ServerFrame) => void) => {
+  let disposed = false;
+  const request = write().catch((e: unknown) => {
+    if (!disposed && e instanceof HarnessError && e.code === "timeout") client.late = settle;
+    throw e;
+  });
+  return { request, dispose: () => { disposed = true; client.late = undefined; client.disposed++; } };
+}) as unknown as Parameters<typeof jcodeSessionSteer>[2];
 function rig(own: string | undefined = undefined) {
   const client = new FakeClient();
   const host: JcodeSessionSteerHost = { client: client as unknown as JcodeClient, sessionId: "s1", reconnecting: false, stopping: false, jcodeRelease: "1.11.8" };
   let daemon = own;
   let release: string | undefined = "1.11.8";
-  const s = jcodeSessionSteer(host, { reason: () => daemon, release: () => (daemon === undefined ? release : undefined) });
+  const s = jcodeSessionSteer(host, { reason: () => daemon, release: () => (daemon === undefined ? release : undefined) }, fakeLateReply);
   return { client, host, s, setDaemon: (v: string | undefined) => { daemon = v; }, setRelease: (v: string | undefined) => { release = v; } };
 }
 function send(r: ReturnType<typeof rig>, id = "k1") {
@@ -220,7 +232,73 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   n.client.reply = () => new Promise(() => {});
   send(n);
   await flush();
-  check("settled gives up at its bound when the bridge never answers", (await n.s.settled(30)) === false && n.s.inFlight() === 1);
+  // `settled` unrefs its timer, so a referenced one keeps this process alive across the await.
+  const alive = setTimeout(() => {}, 1_000);
+  const gaveUp = await n.s.settled(30);
+  clearTimeout(alive);
+  check("settled gives up at its bound when the bridge never answers", gaveUp === false && n.s.inFlight() === 1);
+}
+
+// ── a correlated reply after the SDK's timeout settles the request (J3) ──
+{
+  const r = rig();
+  r.client.reply = () => Promise.reject(new HarnessError("timeout", "no reply to soft_interrupt within 2000ms"));
+  const a = send(r);
+  await flush();
+  check("after an SDK timeout the request still holds the seat, and its late reply is observed", r.s.inFlight() === 1 && r.client.late !== undefined && a.answer() === undefined);
+  r.client.late!({ v: 1, ev: "ok", reply_to: 7 } as unknown as ServerFrame);
+  await flush();
+  check("a late correlated ok hands over and releases the hold", a.handed() && r.s.inFlight() === 0 && a.answer() === undefined && r.client.disposed === 1);
+  r.client.emit("event", ev("D"));
+  await flush();
+  check("control: a later injection still answers inserted", (a.answer() as SessionSteerSignal)?.state === "inserted");
+}
+{
+  const r = rig();
+  r.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  const a = send(r);
+  await flush();
+  r.client.late!({ v: 1, ev: "error", code: "unknown_session", message: "not attached", reply_to: 7 } as unknown as ServerFrame);
+  await flush();
+  check("a late unknown_session releases the hold and refuses", r.s.inFlight() === 0 && a.answer() instanceof SessionSteerRefused);
+  const o = rig();
+  o.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  send(o);
+  await flush();
+  o.client.emit("event", { v: 1, ev: "ok", reply_to: 99 });
+  await flush();
+  check("control: a reply frame the observer was not given changes nothing", o.s.inFlight() === 1);
+}
+
+// ── writing a steer shows the seat busy (J2) ──
+{
+  const r = rig();
+  let changes = 0;
+  r.s.onChange(() => changes++);
+  let ack!: (v: unknown) => void;
+  r.client.reply = () => new Promise((res) => { ack = res; });
+  send(r);
+  await flush();
+  check("a steer written tells presence at once", changes === 1 && r.s.inFlight() === 1);
+  ack({ v: 1, ev: "ok" });
+  await flush();
+  check("control: its settlement tells presence again", changes === 2 && r.s.inFlight() === 0);
+}
+
+// ── a signal-driven stop waits at most 1 s (J4) ──
+{
+  check("a signal-driven stop waits at most 1 s for in-flight steers; a stop no signal drives keeps 12 s",
+    steerSettleMs("SIGTERM") === 1_000 && steerSettleMs(undefined) === 12_000);
+  const r = rig();
+  r.client.reply = () => new Promise(() => {});
+  send(r);
+  await flush();
+  const alive = setTimeout(() => {}, 3_000);
+  const began = performance.now();
+  const ok = await r.s.settled(steerSettleMs("SIGTERM"));
+  clearTimeout(alive);
+  const took = performance.now() - began;
+  check("a SIGTERM stop with a steer that never answers goes on within 1.5 s", ok === false && took < 1_500, took);
 }
 
 // ── a stopping seat (D4) ──
@@ -235,11 +313,15 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
 if (process.platform === "linux") {
   const home = mkdtempSync(join(tmpdir(), "jcss-"));
   const spawned: ChildProcess[] = [];
-  const child = (env: Record<string, string>, socket?: string): ChildProcess => {
+  const child = (env: Record<string, string>, socket?: string, share = false): ChildProcess => {
     const at = JSON.stringify(socket);
-    // A killed listener leaves its socket file behind, so a new one removes it first.
-    const code = socket ? `require("node:fs").rmSync(${at}, { force: true }); require("node:net").createServer().listen(${at}); setInterval(() => {}, 1000)` : "setInterval(() => {}, 1000)";
-    const c = spawn(process.execPath, ["-e", code], { env: { ...process.env, ...env }, stdio: "ignore" });
+    // A killed listener leaves its socket file behind, so a new one removes it first. With `share`,
+    // the listener starts a child in its own process group that inherits the listening fd.
+    const handOn = share
+      ? `.on("listening", function () { require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "ignore", "ignore", this._handle.fd] }); })`
+      : "";
+    const code = socket ? `require("node:fs").rmSync(${at}, { force: true }); require("node:net").createServer().listen(${at})${handOn}; setInterval(() => {}, 1000)` : "setInterval(() => {}, 1000)";
+    const c = spawn(process.execPath, ["-e", code], { env: { ...process.env, ...env }, stdio: "ignore", detached: share });
     spawned.push(c);
     return c;
   };
@@ -250,7 +332,12 @@ if (process.platform === "linux") {
     }
   };
   const inode = (socket: string) => { try { return statSync(socket).ino; } catch { return 0; } };
-  const stop = async (c: ChildProcess) => { c.kill("SIGKILL"); if (c.exitCode === null && c.signalCode === null) await new Promise((r) => c.once("exit", r)); };
+  const stop = async (c: ChildProcess) => {
+    // A shared listener leads its own group, so its fd-holding child goes with it.
+    try { process.kill(-c.pid!, "SIGKILL"); } catch { /* not a group leader */ }
+    c.kill("SIGKILL");
+    if (c.exitCode === null && c.signalCode === null) await new Promise((r) => c.once("exit", r));
+  };
   try {
     const bound = launchIdentityEnv();
     const socket = join(home, "jcode.sock");
@@ -297,11 +384,22 @@ if (process.platform === "linux") {
     check("a foreign peer on the bridge's socket refuses, though a token-bearing entry for another socket exists",
       fc.reason() === `the Jcode daemon ${foreign.pid} on the bridge's socket was not started by this launch`, fc.reason());
     await stop(foreign);
+
+    // J1 control: two processes holding one listening socket refuse as more than one holder. The
+    // listener hands its listening fd to a child it starts, so both hold the same socket.
+    const left = inode(socket);
+    const shared = child({ [bound.key]: bound.value }, socket, true);
+    await listening(socket, left);
+    await new Promise((r) => setTimeout(r, 300));
+    const twice = check1();
+    check("a second process holding the same listening socket refuses as more than one holder",
+      twice.reason()?.startsWith("more than one process holds the Jcode daemon socket") === true, twice.reason());
+    await stop(shared);
     check("nothing listening on the socket refuses", check1().reason() === "nothing listens on the Jcode daemon socket the bridge connects to", check1().reason());
     await stop(bridge);
     check("a bridge that is gone turns it off", check1().reason() === "the Jcode bridge this launch started is gone");
   } finally {
-    for (const c of spawned) c.kill("SIGKILL");
+    for (const c of spawned) { try { process.kill(-c.pid!, "SIGKILL"); } catch { /* not a group leader */ } c.kill("SIGKILL"); }
     rmSync(home, { recursive: true, force: true });
   }
 } else {

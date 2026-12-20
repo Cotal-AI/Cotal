@@ -159,7 +159,7 @@ function seat(eventsOn = false) {
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => {},
-    sessionBusy: () => hostState.driving || hostState.turnActive,
+    sessionBusy: () => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0,
     publishInboundHealth: () => activity.push(hostState.driving || hostState.turnActive), finishHostIdleTurn: async () => {},
   } as unknown as HostTurnDeps;
   const turns = createHostTurns(hostState, deps);
@@ -499,6 +499,47 @@ for (const eventsOn of [false, true]) {
   check("once Jcode answers it, the inbox waiting behind it goes in one turn", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("peer asks during the compact"),
     s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+
+console.log("a session steer the bridge has not answered holds queued work (J2)");
+{
+  const s = seat();
+  let held = 1;
+  s.hostState.sessionSteerHold = { inFlight: () => held, settled: async () => true, idle: () => {}, onChange: () => {} };
+  s.queue({ target: "command", name: "compact", args: "" });
+  await s.drive();
+  await tick();
+  check("a queued command waits while a session steer is in flight", s.client.compacts.length === 0 && !s.hostState.driving);
+  held = 0;
+  await s.drive();
+  await tick();
+  check("it runs once the steer settles", s.client.compacts.length === 1);
+  s.client.compacts[0]!();
+  await tick();
+  s.stop();
+}
+{
+  const s = seat(true);
+  let held = 0;
+  s.hostState.sessionSteerHold = { inFlight: () => held, settled: async () => true, idle: () => {}, onChange: () => {} };
+  s.queue({ target: "command", name: "compact", args: "" });
+  const driving = s.drive();
+  held = 1;
+  await driving;
+  await tick();
+  check("a steer written while the drive awaited its events stops the command too", s.client.compacts.length === 0 && !s.hostState.driving);
+  s.stop();
+}
+{
+  const s = seat();
+  s.hostState.sessionSteerHold = { inFlight: () => 0, settled: async () => true, idle: () => {}, onChange: () => {} };
+  s.queue({ target: "command", name: "compact", args: "" });
+  await s.drive();
+  await tick();
+  check("control: with no steer in flight, the queued command runs at once", s.client.compacts.length === 1);
+  s.client.compacts[0]!();
   await tick();
   s.stop();
 }
