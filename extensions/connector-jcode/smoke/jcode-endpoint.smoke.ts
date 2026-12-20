@@ -673,7 +673,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.hostState.reconnecting = true;
   open();
   await tick();
-  check("a send waiting at the gate while recovery starts writes nothing on the old client, and keeps its kickoff",
+  check("control (W5): a lost reply, with the recovery unused, still gives a waiting send back: nothing on the old client, kickoff kept",
     s.client.sent.length === 0 && s.hostState.pendingKickoff === "KICKOFF");
   // The replacement: a new client, the suspicion cleared, and recovery's own redrive.
   const fresh = new (s.client.constructor as new () => typeof s.client)();
@@ -686,6 +686,20 @@ console.log("the gate writes only on the current, trusted client and never into 
     { old: s.client.sent.length, fresh: fresh.sent.length });
   void old;
   fresh.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // W5: the queued tier marks the client suspect before it requests a replacement. A host turn still
+  // dispatches once, unattributed, and no give-back loop runs.
+  const s = seat();
+  s.hostState.acceptanceSuspectUntilBridgeReplaced = true;
+  s.hostState.pendingKickoff = "KICKOFF";
+  void s.drive();
+  await tick(80);
+  check("with the queued tier's suspect flag set and no recovery yet, a host turn is dispatched once, with no give-back loop",
+    s.client.sent.length === 1 && s.client.sent[0]!.content.includes("KICKOFF") && s.hostState.pendingKickoff === undefined, s.client.sent.length);
+  s.client.sent[0]?.finish();
   await tick();
   s.stop();
 }
@@ -751,6 +765,31 @@ console.log("the gate writes only on the current, trusted client and never into 
   const text = s.client.sent[0]?.content ?? "";
   check("sent later, its text carries the briefing once", s.client.sent.length === 1 && text.split("BRIEFING").length === 2, text);
   s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // W6: a first owner turn carrying the briefing is given back, then runs; a later automatic prompt
+  // carries no second briefing.
+  const { s, hold, open } = gatedSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  hold.held = 1;
+  open();
+  await tick();
+  check("a parked owner turn keeps its briefing given", s.client.sent.length === 0 && s.hostState.briefed === true && s.hostState.parkedPrompt !== undefined);
+  hold.held = 0;
+  void s.drive();
+  await tick(60);
+  s.client.sent[0]?.finish();
+  await tick();
+  s.dm("after the owner turn");
+  void s.drive();
+  await tick(60);
+  const texts = s.client.sent.map((x) => x.content);
+  check("the briefing appears once, in the owner turn", texts.length === 2 && texts[0]!.startsWith("BRIEFING") && !texts[1]!.includes("BRIEFING"), texts);
+  s.client.sent[1]?.finish();
   await tick();
   s.stop();
 }

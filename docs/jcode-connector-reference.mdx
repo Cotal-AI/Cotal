@@ -333,8 +333,8 @@ request the idle report released with no reply retires its API connection: the s
 same bridge and session before its next send, so that reply cannot reach a later turn. That uses the
 seat's one connection recovery; once it is spent, a lost reply ends the seat, as a second bridge close
 does. A send that waited at the dispatch gate writes nothing while the connection is being replaced or
-is suspect, or while a native turn runs, and runs once the seat is free; a first prompt sent back keeps
-the channel briefing owed. When the seat stops, an owner turn still waiting there is refused with
+a native turn runs, and runs once the seat is free; a first automatic prompt sent back keeps the
+channel briefing owed, and an owner turn sent back keeps the briefing it carries. When the seat stops, an owner turn still waiting there is refused with
 nothing sent. Queued work,
 and inbox messages that would otherwise be steered in, wait while a request is unanswered; only a
 running native turn takes the automatic steer. A send that meets a request at the dispatch gate

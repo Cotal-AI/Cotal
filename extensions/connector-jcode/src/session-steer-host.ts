@@ -63,10 +63,10 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
   const held = (): boolean => (host.sessionSteerHold?.inFlight() ?? 0) > 0;
   return {
     /** Whether a send that waited at the dispatch gate must go back unsent now: a steer holds the
-     *  seat, the connection is being replaced or is suspect, the client is not `client`, or a native
-     *  turn runs. The recovery's or the turn end's own redrive runs it later. */
-    blocked: (client: unknown): boolean => held() || host.reconnecting || host.client !== client
-      || host.acceptanceSuspectUntilBridgeReplaced || host.nativeTurn === true,
+     *  seat, the connection is being replaced, the client is not `client`, or a native turn runs. Each
+     *  of these `drive` also refuses at its head, so the redrive that follows waits for its own wake.
+     *  A suspect client is not one: a host run keeps its `attributable` handling for that. */
+    blocked: (client: unknown): boolean => held() || host.reconnecting || host.client !== client || host.nativeTurn === true,
     /** Called by `drive` once it holds `driving`: true when it must stop here. A hold ends the drive;
      *  an owner turn a hold gave back unsent runs now, as it was selected, and the drive waits for it. */
     async yieldDrive(): Promise<boolean> {
@@ -101,8 +101,10 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
       gaveBack.add(prompt);
       agent.releaseInFlight(prompt.ids);
       host.surfacedIds = [];
-      if (prompt.briefing) host.briefed = false;
+      // A parked owner turn keeps its composed text, briefing included; only a prompt that will be
+      // composed again leaves the briefing owed.
       if (prompt.accepted) host.parkedPrompt = prompt;
+      else if (prompt.briefing) host.briefed = false;
       host.turnActive = host.nativeTurn === true;
       host.driving = false;
       // The hold may have ended between the gate's answer and here, when its own redrive saw this
