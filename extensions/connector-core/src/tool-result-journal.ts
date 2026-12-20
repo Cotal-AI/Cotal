@@ -90,7 +90,7 @@ function cutToBytes(content: string, max: number): { kept: string; truncated: bo
 
 export class ToolResultJournal {
   readonly #entries = new Map<string, Entry>();
-   /**
+  /**
    * Calls whose entry this journal removed BEFORE retention let it go, each under that entry's own
    * START. Two things remove an entry early: the `maxEntries` count, and a revocation that empties
    * its audience (§13.19.4).
@@ -108,7 +108,7 @@ export class ToolResultJournal {
    * the entry itself recorded. Counting shadows against the entry bound would let a shadow evict a
    * stored result, which is the one thing these bounds exist to protect.
    */
-  readonly #evicted = new Map<string, number>();
+  readonly #retired = new Map<string, number>();
   readonly #now: () => number;
   readonly #maxEntries: number;
   readonly #maxContentBytes: number;
@@ -144,7 +144,8 @@ export class ToolResultJournal {
    * Open an entry for a call the frontier admitted. A second START for the same call does NOT
    * reopen or re-audience it: the set is fixed at the first one, and a repeat is the connector
    * saying the same thing twice rather than a new decision. That holds for a call whose entry this
-   * journal still holds and for one whose entry it evicted while the call was inside retention; a
+   * journal still holds and for one whose entry it removed before retention let it go, by the
+   * entry count or by a revocation; a
    * call it has expired is past its bounds and opens again.
    */
   start(o: ToolResultStart): boolean {
@@ -153,7 +154,7 @@ export class ToolResultJournal {
     // An empty eligible set is the deleted state (§13.19.3), so it is never the created state.
     if (ids.size === 0) return false;
     const k = key(o.threadId, o.toolCallId);
-    if (this.#entries.has(k) || this.#evicted.has(k)) return false;
+    if (this.#entries.has(k) || this.#retired.has(k)) return false;
     this.#entries.set(k, { threadId: o.threadId, toolCallId: o.toolCallId, consentIds: ids, startedAt: this.#now(), abandoned: false });
     // Oldest-first eviction. Map preserves insertion order, and entries are inserted at START, so
     // the first key is the oldest START. Bounding by START rather than by capture keeps a long-
@@ -192,11 +193,11 @@ export class ToolResultJournal {
 
   /** Hold a retired call's id under its entry's start, to this journal's own count bound. */
   #shadow(k: string, startedAt: number): void {
-    this.#evicted.set(k, startedAt);
-    while (this.#evicted.size > this.#maxEntries) {
-      const oldest = this.#evicted.keys().next();
+    this.#retired.set(k, startedAt);
+    while (this.#retired.size > this.#maxEntries) {
+      const oldest = this.#retired.keys().next();
       if (oldest.done === true) break;
-      this.#evicted.delete(oldest.value);
+      this.#retired.delete(oldest.value);
     }
   }
 
@@ -314,7 +315,7 @@ export class ToolResultJournal {
     return this.#pastRetention(entry.startedAt);
   }
 
-  /** The one retention comparison in this type. Entries and evicted shadows both age by it, from
+  /** The one retention comparison in this type. Entries and retired shadows both age by it, from
    *  the same recorded start, so they are let go at the same instant. */
   #pastRetention(startedAt: number): boolean {
     return this.#now() - startedAt > this.#retentionMs;
@@ -322,6 +323,6 @@ export class ToolResultJournal {
 
   #purge(): void {
     for (const [k, entry] of this.#entries) if (this.#expired(entry)) this.#expire(k);
-    for (const [k, startedAt] of this.#evicted) if (this.#pastRetention(startedAt)) this.#evicted.delete(k);
+    for (const [k, startedAt] of this.#retired) if (this.#pastRetention(startedAt)) this.#retired.delete(k);
   }
 }
