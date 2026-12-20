@@ -549,7 +549,7 @@ test('the receipt prints the reader-name word on the crash line, and the seat ke
   assert.doesNotMatch(crash({ operation: 'publish', family: 'jetstream api' }), /reader name/, 'an older record reads as before');
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream,taskStream},e.COTAL_SPACE),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:\'worker\'})'));
+  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream,taskStream},e.COTAL_SPACE),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:e.COTAL_ROLE||undefined})'));
 });
 
 // The consumer name sits at a different token for each JetStream consumer op, so the op is read first, as a closed word, and the
@@ -689,7 +689,7 @@ test('the refused name reads as the role\'s task durable, by core\'s exported ta
     'other', 'no role given: no task-durable word');
 });
 
-test('the seat passes taskStream, taskDurable and its own role \'worker\', and the crash line carries the new words', async () => {
+test('the seat passes taskStream, taskDurable and the role its spawn was granted, and the crash line carries the new words', async () => {
   const { seatFaults } = await grade();
   const crash = refusal => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'PermissionViolationError',
     frame: null, caller: null, message: 'from cause', refusal } })).crash;
@@ -698,8 +698,8 @@ test('the seat passes taskStream, taskDurable and its own role \'worker\', and t
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
   assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream,taskStream},e.COTAL_SPACE)'));
-  assert.ok(proof.includes('{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:\'worker\'})'));
-  assert.ok(proof.includes("role:'worker',kind:'agent'"), 'the role passed is the one the stand-in announces');
+  assert.ok(proof.includes('{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:e.COTAL_ROLE||undefined})'));
+  assert.ok(!proof.includes("role:'worker'"), 'no constant role');
 });
 
 // The run counted "error 1, other 1". The "other" events are now named by nats-core 3.4.0's own status types (heartbeats.js :53,
@@ -759,6 +759,38 @@ test('the receipt prints the types and the order without grading them, and the s
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
   assert.ok(proof.includes('const count=(${seatStatusCounter.toString()})(record.connection,record.connectionTypes,record.connectionOrder);'));
   assert.ok(proof.includes('connectionTypes:{ping:0,staleConnection:0,ldm:0,update:0,slowConsumer:0,forceReconnect:0,close:0,other:0},connectionOrder:{before:{},refusal:{},after:{}}'));
+});
+
+// The stand-in's card role is the role its spawn was granted, not a constant. The Manager hands the granted role to the
+// connector as LaunchOpts.role (seat-start.ts :971, the same `role` it provisions at :848), and every product connector
+// exports it as COTAL_ROLE (connector-opencode extension.ts :382, read back by connector-core config.ts :418). The fixture
+// connector does the same, and the seat reads it.
+test('the fixture connector passes the spawn\'s granted role as COTAL_ROLE, the way product connectors do, and nothing when it has none', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  const launch = proof.slice(proof.indexOf('buildLaunch: o =>'), proof.indexOf('} }),', proof.indexOf('buildLaunch: o =>')));
+  assert.ok(launch.includes('...(o.role ? { COTAL_ROLE: o.role } : {}),'));
+  assert.ok(!/COTAL_ROLE: '/.test(launch), 'never a constant');
+});
+
+test('the seat announces the role from its spawn, or none, and records which as a closed word', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes("card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,...(e.COTAL_ROLE?{role:e.COTAL_ROLE}:{}),kind:'agent'}"));
+  assert.ok(proof.includes("cardRole:e.COTAL_ROLE?'from the spawn':'none'"));
+});
+
+test('the receipt prints the seat card role as from the spawn, none or unread, never the role itself', async () => {
+  const { seatFaults, seatCardRoleWord } = await grade();
+  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'from the spawn' })), 'from the spawn');
+  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'none' })), 'none');
+  assert.equal(seatCardRoleWord(seatRecord({})), 'unread', 'an older record');
+  assert.equal(seatCardRoleWord(seatRecord({ cardRole: 'worker' })), 'unread', 'a role name is never printed');
+  assert.equal(seatCardRoleWord('{'), 'unread');
+  const lines = gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'from the spawn' })) }));
+  assert.ok(lines.includes('seat card role: from the spawn'));
+  assert.ok(gradeReceipt(timer({ seatFaults: seatFaults(seatRecord({ cardRole: 'u_secret' })) })).includes('seat card role: unread'));
+  assert.match(line(lines, 'c'), /: PASS$/);
 });
 
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
