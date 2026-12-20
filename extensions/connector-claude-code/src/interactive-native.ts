@@ -148,8 +148,10 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     if (!f || f.unsupported() !== undefined) throw new Error("no command mod serves this session now");
     return f;
   };
-  /** Learn whether the mod serves the engine's values, and move the view when that changed. Only the
-   *  probe at each reader's hello learns: a change during a read would fence that read off. */
+  /** Learn from one successful policy read: whether the mod serves the engine's values, and whether its
+   *  server list is complete. Every successful read goes through here, so the catalog and completeness
+   *  come from the same reply. It tells the lane only when the catalog or the actions changed, so a read
+   *  that changes neither fences nothing off. */
   const learn = (policy: Policy): void => {
     complete = policy.serversComplete === true;
     // A seat with a seat file always offers the MCP view: its saved rows come from the file.
@@ -191,7 +193,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     if (f && f.unsupported() === undefined) {
       try {
         const policy = await readPolicy(f);
-        complete = policy.serversComplete === true;
+        learn(policy);
         if (policy.servers) live = rows("mcp", policy, salt, next);
       } catch { complete = false; }
     } else complete = false;
@@ -210,7 +212,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       if (!f || f.unsupported() !== undefined) { complete = false; return undefined; }
       let policy: Policy;
       try { policy = await readPolicy(f); } catch { complete = false; return undefined; }
-      complete = policy.serversComplete === true;
+      learn(policy);
       // A list the mod cut or filtered could hide a server of the same name.
       if (!policy.servers || !complete) return undefined;
       return policy.servers.map((s) => ({ name: s.name, scope: s.scope, status: s.state }));
@@ -249,7 +251,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       let policy: Policy;
       // Every policy read says whether the live list is complete, a failed one included.
       try { policy = await readPolicy(f); } catch (e) { complete = false; throw e; }
-      complete = policy.serversComplete === true;
+      learn(policy);
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
       return nativePage(query, rows(query.kind, policy, salt));
     },
