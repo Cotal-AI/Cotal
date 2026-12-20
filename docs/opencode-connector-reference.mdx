@@ -590,10 +590,11 @@ other hooks did, by text, delivery, files, agents and skills. A closed session a
 rejects are refusals. Any other error is unknown. That includes a session not found, since OpenCode
 can answer it after its prompt hooks ran and a staged revert was committed. A seat that is stopping
 or asleep refuses before it posts. The post runs until OpenCode answers it, even after the 10 s
-answer. Until then the seat counts as busy and its presence does not show `idle`. When the post's own
-10 s limit passes unanswered, the seat stays busy until OpenCode reports the session idle. Sleep
-waits up to 12 s for posts already sent, and a post still unanswered then keeps the seat from
-sleeping. A stop waits at most 1 s, inside the runtime's grace, then goes on with its teardown. A send commits a revert the person has staged in that session, as any prompt they type
+answer. From the moment it is written the seat shows `working`, counts as busy, and its presence
+does not show `idle`. When the post fails without an HTTP answer, by its own 10 s limit or a closed
+connection, the seat stays busy until OpenCode reports the session idle. Sleep refuses at once while
+a post is unanswered. Cotal's prompt hook lets a posted steer in even while a sleep is being refused.
+A stop waits at most 1 s, inside the runtime's grace, then goes on with its teardown. A send commits a revert the person has staged in that session, as any prompt they type
 does. A person's own connected OpenCode chat does not serve it yet.
 On 2.x the connector reads the session it launched
 through OpenCode's message list, `GET /api/session/:id/message`, from its first record, and publishes

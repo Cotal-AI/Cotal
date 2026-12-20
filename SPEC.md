@@ -8589,8 +8589,8 @@ the prompt reply or the enqueue event naming a fresh message id: OpenCode admitt
 session's pending queue. Whether the running turn or the next one takes them is up to OpenCode. There
 is no `handed-over`. A session not found is unknown: OpenCode can answer it after its prompt hooks ran
 and a staged revert was committed. A seat that is stopping or asleep refuses before it writes. A send
-keeps the seat busy, and its presence off `idle`, until OpenCode answers the write or reports the
-session idle, and the seat waits for that, within a bound, before it sleeps or stops. Cotal's own
+keeps the seat busy and shows it working until OpenCode answers the write or reports the session
+idle. The seat refuses to sleep meanwhile, and a stop waits for it within a short bound. Cotal's own
 prompt hook passes the words through, so `changed` reports other hooks only. A send commits a revert
 the person has staged in that session, as any prompt they type does. A person's own connected
 OpenCode chat is not served yet.
