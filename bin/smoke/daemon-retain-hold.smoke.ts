@@ -13,7 +13,8 @@ import { createHostedManagers, type Live } from "../daemon/manager.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { openVerified, readLine } from "../daemon/client.js";
-import type { DaemonStatus } from "../daemon/protocol.js";
+import type { DaemonResponse, DaemonStatus } from "../daemon/protocol.js";
+import { createRetainStop } from "../daemon/retain-stop.js";
 import { serveDaemon, type DaemonRequestWorker } from "../daemon/server.js";
 import { parentGenerationHandler } from "../../implementations/manager/src/parent-generation.js";
 import { Manager } from "../../implementations/manager/src/manager.js";
@@ -333,7 +334,7 @@ type SeatCallbacks = { holdHandoffSeats?: () => Promise<void>; releaseHandoffSea
 
 /** A live service over a recording worker with the given seat callbacks; `drive` asks it over one connection. */
 async function retainHarness(label: string, seats: (calls: string[]) => SeatCallbacks,
-  drive: (ask: (frame: Record<string, unknown>) => Promise<Reply>, close: () => void, calls: string[]) => Promise<void>) {
+  drive: (ask: (frame: Record<string, unknown>) => Promise<Reply>) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), `retain-hold-${label}-`));
   for (const dir of ["home", "cotal"]) mkdirSync(join(root, dir), { mode: 0o700 });
   const paths = daemonPathsFor(join(root, "cotal"), { XDG_RUNTIME_DIR: mkdtempSync("/tmp/retain-hold-rt-") });
@@ -358,7 +359,7 @@ async function retainHarness(label: string, seats: (calls: string[]) => SeatCall
     socket.write(`${JSON.stringify({ v: 1, ...frame })}\n`);
     return JSON.parse(await readLine(socket, 10_000)) as Reply;
   };
-  try { await drive(ask, () => socket.destroy(), calls); }
+  try { await drive(ask); }
   finally { socket.destroy(); await daemon.close().catch(() => {}); }
   return calls;
 }
@@ -388,19 +389,7 @@ if (process.platform === "linux") {
   check("m15 control: a service with both seat callbacks holds the handoff and the seats",
     outcomes.both?.probe?.ok === true && outcomes.both.calls.includes("prepare") && outcomes.both.calls.includes("hold-seats"), outcomes.both);
 
-  // m4: a verified commit keeps the seat holds. Its control, on the same harness, is a probe whose connection closes
-  // with no commit: that gives the seats back once, and only after the close. "answered" and "closed" mark the
-  // boundaries in the same record. The give-back runs in the background, so the control waits for its frame; the
-  // ceiling only ends the suite if it never comes.
-  const givenBack = await retainHarness("m4-closed", recording(), async (ask, close, calls) => {
-    await ask({ id: "probe", op: "daemon-retain-stop" });
-    calls.push("answered");
-    // A pause before the close, so a give-back that wrongly follows the probe itself lands before "closed".
-    await settle();
-    calls.push("closed");
-    close();
-    for (let i = 0; i < 300 && !calls.slice(calls.indexOf("closed")).includes("release-seats"); i++) await new Promise(resolve => setTimeout(resolve, 50));
-  });
+  // m4: a verified commit keeps the seat holds.
   let probe: Reply | undefined, commit: Reply | undefined;
   const committed = await retainHarness("m4-placed", recording(), async ask => {
     probe = await ask({ id: "probe", op: "daemon-retain-stop" });
@@ -410,10 +399,39 @@ if (process.platform === "linux") {
   check("m4: the probe holds the seats after the handoff, and a verified commit keeps that hold: no release, no abort, a retaining close",
     probe?.ok === true && commit?.ok === true && committed.indexOf("prepare") < committed.indexOf("hold-seats")
       && !committed.includes("release-seats") && !committed.includes("abort") && committed.includes("close:true"), committed);
-  const after = (call: string) => givenBack.indexOf(call) > givenBack.indexOf("closed");
-  check("m4 control: a probe whose connection closes with no commit gives the seats back once, after the close and not before",
-    givenBack.filter(call => call === "release-seats").length === 1 && givenBack.filter(call => call === "abort").length === 1
-      && after("release-seats") && after("abort") && !givenBack.slice(givenBack.indexOf("answered"), givenBack.indexOf("closed")).includes("release-seats"), givenBack);
+
+  // m4's control: the close itself gives the seats back. The op is driven directly, so the close is a call this cell
+  // makes, and what it causes is read around that call: the abort during it, the queued release in the microtasks
+  // right after it, and nothing more once a timer turn has passed. A give-back the op scheduled on its own runs on
+  // none of these, so it cannot pass for one the close caused.
+  const closeCalls: string[] = [];
+  const op = createRetainStop({
+    prepare: async () => { closeCalls.push("prepare"); return true; },
+    verify: async () => { closeCalls.push("verify"); return true; },
+    holdSeats: async () => { closeCalls.push("hold-seats"); },
+    releaseSeats: async () => { closeCalls.push("release-seats"); },
+    abort: () => { closeCalls.push("abort"); },
+    close: async () => { closeCalls.push("close"); },
+    status: () => ({ state: "ready", protocol: 1, pid: process.pid, version: "0.0.0-hold", startedAt: "2026-12-20T00:00:00.000Z", uptimeMs: 0 }),
+    refused: () => {}, log: () => {}, platform: "win32",
+  });
+  let held: DaemonResponse | undefined;
+  const connection = op.connection({}, async () => ({ state: "owned" as const }), () => false, async frame => { held = frame; });
+  connection.handle({ id: "probe" });
+  for (let i = 0; i < 200 && held === undefined; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const count = (call: string) => closeCalls.filter(entry => entry === call).length;
+  const beforeClose = { release: count("release-seats"), abort: count("abort") };
+  connection.closed();
+  const duringClose = { abort: count("abort") - beforeClose.abort };
+  await Promise.resolve();
+  await Promise.resolve();
+  const afterMicrotasks = { release: count("release-seats") };
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const afterTimer = { release: count("release-seats"), abort: count("abort") };
+  check("m4 control: closing the connection gives the seats back, from the close itself",
+    held?.ok === true && beforeClose.release === 0 && beforeClose.abort === 0 && duringClose.abort === 1
+      && afterMicrotasks.release === 1 && afterTimer.release === 1 && afterTimer.abort === 1,
+    { held, beforeClose, duringClose, afterMicrotasks, afterTimer, calls: closeCalls });
 
   let refused: Reply | undefined;
   const refusedCalls = await retainHarness("m3s", recording(async () => { throw new Error("a hosted Manager in beta could not hold its seats: effect-in-flight"); }),
