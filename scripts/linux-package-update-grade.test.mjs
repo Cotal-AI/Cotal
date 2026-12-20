@@ -397,6 +397,17 @@ test('the receipt names the nats-core maker a word set points to', async () => {
   assert.equal(requestMaker({ message: 'other', cause: 'none', at: 'none' }), 'unknown');
 });
 
+// A message the closed set does not know never borrows a known maker, even with resetOutbound's own cause and frame.
+test('an unseen message with no cause and no frame is an unknown maker, never resetOutbound', async () => {
+  const { seatFaults, requestMaker } = await grade();
+  assert.equal(requestMaker({ message: 'other', cause: 'none', at: 'none' }), 'unknown');
+  for (const message of ['empty', 'from cause', 'not a request error'])
+    assert.equal(requestMaker({ message, cause: 'none', at: 'none' }), 'unknown', message);
+  const unseen = seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: null, frame: null, caller: null, message: 'connection dropped' } }));
+  assert.equal(unseen.maker, 'unknown');
+  assert.match(unseen.crash, / \/ message other$/);
+});
+
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
