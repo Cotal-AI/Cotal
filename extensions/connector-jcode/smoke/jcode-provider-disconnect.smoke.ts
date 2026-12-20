@@ -298,28 +298,48 @@ try {
     });
     let receiptStderr = "";
     receiptChild.stderr?.on("data", (chunk: Buffer) => (receiptStderr += chunk.toString()));
-    await waitFor("receipt peer joins", () => receiptPeerId);
-    await waitFor("receipt peer has an external busy turn", () =>
-      entriesOf(receiptLog).find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
-    await operator.unicast(receiptPeerId!, "STEER-RECEIPT-BEFORE-KICKOFF");
-    await waitFor("the steer's receipt is held", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_receipt_held"));
-    writeFileSync(receiptIdle, "idle");
-    for (let attempt = 0; attempt < 100 && !receiptStderr.includes("startup kickoff waiting for in-flight steering"); attempt++) {
-      await operator.unicast(receiptPeerId!, "WAKE-KICKOFF-WHILE-RECEIPT-PENDING");
-      await sleep(100);
+    const receiptCell = "a startup kickoff refused while a steer's pickup turn runs survives and runs once that turn ends";
+    try {
+      await waitFor("receipt peer joins", () => receiptPeerId);
+      await waitFor("receipt peer has an external busy turn", () =>
+        entriesOf(receiptLog).find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
+      await operator.unicast(receiptPeerId!, "STEER-RECEIPT-BEFORE-KICKOFF");
+      await waitFor("the steer's receipt is held", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_receipt_held"));
+      writeFileSync(receiptIdle, "idle");
+      for (let attempt = 0; attempt < 100 && !receiptStderr.includes("startup kickoff waiting for in-flight steering"); attempt++) {
+        await operator.unicast(receiptPeerId!, "WAKE-KICKOFF-WHILE-RECEIPT-PENDING");
+        await sleep(100);
+      }
+      softCheck("control: startup waits on the steer whose reply is held", receiptStderr.includes("startup kickoff waiting for in-flight steering"), receiptStderr);
+      const kickoffRuns = () => entriesOf(receiptLog).filter((entry) => entry.ev === "turn_run" && String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT"));
+      writeFileSync(receiptAck, "ack");
+      await waitFor("the steer's pickup turn starts", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_injected" && entry.point === "turn_start"));
+      await sleep(500);
+      writeFileSync(receiptPickupEnd, "done");
+      await waitFor("the pickup turn ends", () => entriesOf(receiptLog).find((entry) => entry.ev === "pickup_turn_done"));
+      const receiptKickoffs = await waitFor("kickoff runs after the steer's pickup turn", () => kickoffRuns().length ? kickoffRuns() : undefined).catch(() => []);
+      softCheck(receiptCell, receiptKickoffs.length === 1,
+        { receiptKickoffs, refused: entriesOf(receiptLog).filter((entry) => entry.ev === "busy_message_refused"), stderr: receiptStderr });
+    } catch (error) {
+      softCheck(receiptCell, false, { error: (error as Error).message, stderr: receiptStderr });
+    } finally {
+      // Whatever the cell's outcome, nothing it started outlives it: the host, each fake bridge it
+      // launched, its control socket and its knob files. Its log stays for the KEEP archive.
+      if (receiptChild.exitCode === null) {
+        receiptChild.kill("SIGTERM");
+        await Promise.race([once(receiptChild, "exit"), sleep(15_000)]);
+      }
+      if (receiptChild.exitCode === null && receiptChild.signalCode === null) receiptChild.kill("SIGKILL");
+      for (const entry of entriesOf(receiptLog)) {
+        if (entry.ev !== "listening" || typeof entry.pid !== "number") continue;
+        try {
+          process.kill(entry.pid, "SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+      for (const path of [receiptIdle, receiptAck, receiptPickupEnd, join(sockRoot, "receipt-control.sock")]) rmSync(path, { force: true });
     }
-    check("control: startup waits on the steer whose reply is held", receiptStderr.includes("startup kickoff waiting for in-flight steering"), receiptStderr);
-    const kickoffRuns = () => entriesOf(receiptLog).filter((entry) => entry.ev === "turn_run" && String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT"));
-    writeFileSync(receiptAck, "ack");
-    await waitFor("the steer's pickup turn starts", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_injected" && entry.point === "turn_start"));
-    await sleep(500);
-    writeFileSync(receiptPickupEnd, "done");
-    await waitFor("the pickup turn ends", () => entriesOf(receiptLog).find((entry) => entry.ev === "pickup_turn_done"));
-    const receiptKickoffs = await waitFor("kickoff runs after the steer's pickup turn", () => kickoffRuns().length ? kickoffRuns() : undefined).catch(() => []);
-    softCheck("a startup kickoff refused while a steer's pickup turn runs survives and runs once that turn ends",
-      receiptKickoffs.length === 1, { receiptKickoffs, refused: entriesOf(receiptLog).filter((entry) => entry.ev === "busy_message_refused"), stderr: receiptStderr });
-    receiptChild.kill("SIGTERM");
-    await Promise.race([once(receiptChild, "exit"), sleep(15_000)]);
 
     // Once run() has emitted its request, acceptance is unknowable across a close. Recovery may restore
     // the seat, but it must not invent a second kickoff attempt or claim that the first executed.
