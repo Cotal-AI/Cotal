@@ -11,9 +11,12 @@
  *
  * One selector, {@link followUpSubmit}, decides both when the suite stops waiting and what it judges:
  * the main-session `UserPromptSubmit` whose prompt, trimmed, is exactly the text the suite sent. A
- * prompt that only quotes it, and a subagent's, are neither. The follow-up turn's end is the first
- * main-session `Stop` the hub numbered after that submit ({@link followUpStop}): Claude runs it only
- * after the submit hook answered, so a roster that still shows the earlier turn idle cannot pass for it.
+ * prompt that only quotes it, and a subagent's, are neither. Claude Code can fire a prompt's
+ * `UserPromptSubmit` when the prompt is queued, before the running turn's `Stop`. So the suite first
+ * waits for the denied turn's own `Stop` ({@link deniedTurnStop}: the first main-session `Stop` the hub
+ * numbered after the plan hook), then sends the follow-up. The follow-up turn's end
+ * ({@link followUpStop}) is the first main-session `Stop` numbered after both that `Stop` and the
+ * follow-up's submit, so the earlier turn's `Stop` can never pass for it.
  */
 
 /** One hook input as the live suite records it: the hub's arrival number, and the event Claude sent. */
@@ -35,11 +38,23 @@ export function followUpSubmit(records: readonly HookRecord[], sent: string): Ho
     && typeof r.event.prompt === "string" && r.event.prompt.trim() === sent.trim());
 }
 
-/** The first main-session `Stop` the hub numbered after the follow-up's submit, or undefined. */
-export function followUpStop(records: readonly HookRecord[], sent: string): HookRecord | undefined {
+const mainStop = (r: HookRecord): boolean => r.event.hook_event_name === "Stop" && mainSession(r);
+
+/** The denied turn's own `Stop`: the first main-session `Stop` the hub numbered after the plan hook's
+ *  run, `planSeq`, or undefined. */
+export function deniedTurnStop(records: readonly HookRecord[], planSeq: number): HookRecord | undefined {
+  return records.find((r) => mainStop(r) && r.seq > planSeq);
+}
+
+/** The follow-up turn's own `Stop`: the first main-session `Stop` numbered after both the denied turn's
+ *  `Stop` and the follow-up's submit, or undefined. A submit that fired while the denied turn was still
+ *  running (a queued prompt) therefore never takes that turn's `Stop`. */
+export function followUpStop(records: readonly HookRecord[], sent: string, planSeq: number): HookRecord | undefined {
   const submit = followUpSubmit(records, sent);
-  if (!submit) return undefined;
-  return records.find((r) => r.event.hook_event_name === "Stop" && mainSession(r) && r.seq > submit.seq);
+  const denied = deniedTurnStop(records, planSeq);
+  if (!submit || !denied) return undefined;
+  const after = Math.max(submit.seq, denied.seq);
+  return records.find((r) => mainStop(r) && r.seq > after);
 }
 
 /** Whether the records prove Claude stayed in plan mode: the follow-up's submit names

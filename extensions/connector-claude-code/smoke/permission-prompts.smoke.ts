@@ -30,7 +30,7 @@ import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/sr
 import { createClaudeHandle } from "../src/hooks.js";
 import { createClaudePrompts, launchedSessionHooks, type HookConsumer } from "../src/prompts.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
-import { followUpStop, followUpSubmit, planKept, type HookRecord } from "./_plan-evidence.js";
+import { deniedTurnStop, followUpStop, followUpSubmit, planKept, type HookRecord } from "./_plan-evidence.js";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const { check, finish } = createSuite();
@@ -612,13 +612,29 @@ console.log("\nthe keep-planning evidence predicate");
   check("followUpSubmit: a subagent's submit of the sent prompt does not end the wait", followUpSubmit(sub, sent) === undefined, sub);
   const both = [...sub, rec("UserPromptSubmit", "plan", sent)];
   check("followUpSubmit: control: the main-session submit that follows it does", followUpSubmit(both, sent)?.seq === 2, followUpSubmit(both, sent));
-  // The follow-up turn's end is its own main-session Stop, numbered after its submit.
+  // The follow-up turn's end is its own main-session Stop, numbered after both the denied turn's Stop and
+  // the follow-up's submit. The plan hook's run is seq 1 in each trace.
   n = 0;
-  const pending = [rec("Stop"), rec("UserPromptSubmit", "plan", sent), rec("PermissionRequest"), rec("SubagentStop", undefined, undefined, "agent-1")];
-  check("followUpStop: with the submit captured, an earlier Stop and a subagent's stop do not end the follow-up turn", followUpStop(pending, sent) === undefined, pending);
+  const plan = rec("PermissionRequest");
+  const pending = [plan, rec("Stop"), rec("UserPromptSubmit", "plan", sent), rec("PermissionRequest"), rec("SubagentStop", undefined, undefined, "agent-1")];
+  check("followUpStop: in order, with the submit captured, the denied turn's Stop and a subagent's stop do not end the follow-up turn",
+    deniedTurnStop(pending, plan.seq)?.seq === 2 && followUpStop(pending, sent, plan.seq) === undefined, pending);
   const done = [...pending, rec("Stop")];
-  check("followUpStop: control: the main-session Stop numbered after the submit ends it, and the request before it is still among the records",
-    followUpStop(done, sent)?.seq === 5 && done.some((r) => r.event.hook_event_name === "PermissionRequest" && r.seq < 5), followUpStop(done, sent));
+  check("followUpStop: control, in order: the main-session Stop numbered after the submit ends it, and the request before it is still among the records",
+    followUpStop(done, sent, plan.seq)?.seq === 6 && done.some((r) => r.event.hook_event_name === "PermissionRequest" && r.seq > 1 && r.seq < 6), followUpStop(done, sent, plan.seq));
+  // The queued order: the follow-up's submit fires while the denied turn still runs, so the denied turn's
+  // Stop is the first one after the submit. It must not end the follow-up turn.
+  n = 0;
+  const plan2 = rec("PermissionRequest");
+  const queued = [plan2, rec("UserPromptSubmit", "plan", sent), rec("Stop")];
+  check("followUpStop: queued order (submit, then the denied turn's Stop): that Stop does not end the follow-up turn",
+    deniedTurnStop(queued, plan2.seq)?.seq === 3 && followUpStop(queued, sent, plan2.seq) === undefined, queued);
+  const queuedDone = [...queued, rec("Stop")];
+  check("followUpStop: queued order: the follow-up's own Stop, the last one, ends it", followUpStop(queuedDone, sent, plan2.seq)?.seq === 4, followUpStop(queuedDone, sent, plan2.seq));
+  n = 0;
+  const earlier = [rec("Stop"), rec("PermissionRequest")];
+  check("deniedTurnStop: control: a Stop numbered before the plan hook is not the denied turn's Stop, so the follow-up is not sent yet",
+    deniedTurnStop(earlier, earlier[1]!.seq) === undefined, earlier);
 }
 
 // ---- what stays with the terminal ---------------------------------------------------------------

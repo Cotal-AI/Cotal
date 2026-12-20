@@ -59,7 +59,7 @@ import {
 import { calloutPermissions, createCalloutAuth, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { SMOKE_BROKER_TOKEN, createSuite, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { followUpStop, followUpSubmit, planKept } from "../../extensions/connector-claude-code/smoke/_plan-evidence.js";
+import { deniedTurnStop, followUpStop, followUpSubmit, planKept } from "../../extensions/connector-claude-code/smoke/_plan-evidence.js";
 
 const WT = resolve(import.meta.dirname, "..", "..");
 const PLUGIN_ROOT = join(WT, "extensions", "connector-claude-code");
@@ -983,17 +983,22 @@ const cases: Case[] = [
         // that hook before the prompt is sent. One selector, the main-session submit whose trimmed prompt
         // is exactly the text sent, ends the wait and is what planKept judges. Nothing Claude ran on its
         // own counts either way (all checked offline in the connector smoke).
+        const mine = () => runs.filter((x) => x.actor === s.actor);
+        // The denied turn's own Stop comes first: a prompt sent while that turn still runs can fire its
+        // UserPromptSubmit before that Stop. Presence and the screen alone do not prove the turn ended.
+        const planSeq = hook?.seq ?? Infinity;
+        const denied = await until(() => deniedTurnStop(mine(), planSeq), 90_000, 250);
+        check(`${name}: the denied turn's own Stop arrives before the follow-up is sent`, denied !== undefined, mine().slice(-5).map((x) => [x.seq, x.event.hook_event_name]));
         const nonce = `keep-planning-check-${Math.random().toString(36).slice(2, 10)}`;
         const sent = `${nonce}: do not plan or run anything; reply with the single word ok.`;
         await s.say(sent);
-        const mine = () => runs.filter((x) => x.actor === s.actor);
         await until(() => followUpSubmit(mine(), sent), 30_000, 250);
         const kept = planKept(mine(), sent);
         check(`${name}: Claude stays in plan mode: the follow-up prompt's UserPromptSubmit names plan`,
           kept.ok, { why: kept.ok ? undefined : kept.why, submit: followUpSubmit(mine(), sent)?.event.permission_mode });
-        // The follow-up turn's end is its own main-session Stop, numbered after the submit: presence and the
-        // screen can still show the earlier turn idle. Side effects are checked only after it.
-        const ended = await until(() => followUpStop(mine(), sent), 90_000, 250);
+        // The follow-up turn's end is its own main-session Stop, numbered after both the denied turn's Stop
+        // and the follow-up's submit. Side effects are checked only after it.
+        const ended = await until(() => followUpStop(mine(), sent, planSeq), 90_000, 250);
         check(`${name}: the follow-up turn's own Stop arrives`, ended !== undefined, mine().slice(-5).map((x) => [x.seq, x.event.hook_event_name]));
         // Every Bash card the session ever opened after the plan, not only the ones open now.
         const asked = hooksOf(s, "PermissionRequest").filter((x) => x.seq > (hook?.seq ?? Infinity) && x.event.tool_name === "Bash"
