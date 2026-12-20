@@ -414,22 +414,23 @@ try {
   const field = otherPre?.ok !== true || !minePre.ok ? undefined : bytesOf(minePre) - bytesOf(otherPre);
   const ceiling = Math.min(1_048_576, nc?.info?.max_payload ?? 0);
   const smallestRow = basis === undefined ? 0 : Math.min(...basis.journal.map((row) => bytesOf(row)));
-  if (otherPre === undefined || field === undefined || basis === undefined)
-    console.log("  cell i is not reached: no reader of another owner could be minted here");
+  const recorded = basis?.status;
+  if (otherPre === undefined || field === undefined || basis === undefined || recorded === undefined)
+    console.log("  cell i is not reached: no reader of another owner could be minted here, or this run records no status");
   else if (basis.journal.length < 2 || field <= 0 || smallestRow < field - Math.floor(field / 2) || ceiling <= bytesOf(otherPre))
     console.log(`  cell i is not reached: ${JSON.stringify({ rows: basis.journal.length, field, smallestRow, ceiling, replyBytes: bytesOf(otherPre) })}`);
   else {
     const pad = ceiling - Math.floor(field / 2) - bytesOf(otherPre);
+    // Written through this run's own driver row, as the program records above are, and written
+    // whole rather than read back first: that row may write its records, not read the store.
     const driverCreds = await core.mintCreds(auth, core.newIdentity(), "run-driver", {
-      runDriver: { endpoint: "manager", runId: sleepRun, takeoverId: core.newTakeoverId(), instanceId: service.responder.instanceId, epoch: basis.status?.epoch ?? 0 },
+      runDriver: { endpoint: "manager", runId: sleepRun, takeoverId: core.newTakeoverId(), instanceId: service.responder.instanceId, epoch: recorded.epoch },
     });
     const dnc = await connect({ servers, ...core.standaloneConnectOpts({ creds: driverCreds, tls: false }), maxReconnectAttempts: 0 });
     try {
       const kv = await core.openRecordsBucket(dnc, space);
-      const record = await core.readRunRecord(kv, "manager", sleepRun);
-      if (record?.status === undefined) throw new Error(`run ${sleepRun} has no status record to pad`);
-      const { v: _v, ...rest } = record.status.value;
-      await core.writeRunStatus(kv, "manager", sleepRun, { ...rest, holder: `${rest.holder}${"p".repeat(pad)}` }, record.status.revision);
+      const key = core.recordStatusKey(core.RECORD_KINDS.run, ["manager", sleepRun]);
+      await kv.put(key, new TextEncoder().encode(JSON.stringify({ ...recorded, holder: `${recorded.holder}${"p".repeat(pad)}` })));
     } finally { await dnc.close(); }
     const minePage = await journalPageOf(call);
     const otherPage = await journalPageOf(otherCall!);
