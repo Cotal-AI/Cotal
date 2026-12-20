@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, bearerFailures, callerPlacesSource, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, framePlacesSource, managerReapCauses, receiptFails, seatCrashFrame, seatEvents, seatExitWord, seatFaults, seatPinWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, bearerFailures, callerPlacesSource, cotalRouteFamiliesSource, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, framePlacesSource, managerReapCauses, consumerOpWord, consumerStreamWord, readerNameWord, receiptFails, refusalWords, requestMessageWord, seatStatusCounter, seatCrashFrame, seatEvents, seatExitWord, seatFaults, seatPinWord, switchWatch, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -107,7 +107,7 @@ function installSeatConnector(root, env, sourceVersion) {
   const bearerMatch = `(${JSON.stringify(bearerFailures)}.find(([,prefix])=>text.startsWith(prefix))?.[0]??null)`;
   // Main's hosted consent seat, which also records, as counts only, each request it took and each reply it finished
   // sending. The record is replaced whole, so a reader never sees half of it.
-  writeFileSync(seat, `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {existsSync,readFileSync,renameSync,writeFileSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;const record={received:{queued:0,later:0},replied:{queued:0,later:0},publishing:{queued:0,later:0},publishFailed:0};const save=()=>{writeFileSync(${JSON.stringify(`${events}.new`)},JSON.stringify(record),{mode:0o600});renameSync(${JSON.stringify(`${events}.new`)},${JSON.stringify(events)});};save();process.on('uncaughtExceptionMonitor',(error,origin)=>{const text=String(error?.message??'');record.crash={origin,name:typeof error?.name==='string'?error.name:null,code:typeof error?.code==='string'?error.code:null,bearer:${bearerMatch},cause:typeof error?.cause?.name==='string'?error.cause.name:null,frame:(${seatCrashFrame.toString()})(error?.stack,${framePlacesSource}),caller:(${seatCrashFrame.toString()})(error?.stack,${callerPlacesSource})};try{save();}catch{}});writeFileSync(${JSON.stringify(join(root, `${firstSeat}.pid`))},String(process.pid),{mode:0o600});while(!existsSync(${JSON.stringify(release)}))await delay(500);const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,role:'worker',kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true});ep.on('error',console.error);ep.on('error',error=>{const name=typeof error?.name==='string'?error.name:'other';record.emitted??={};record.emitted[name]=(record.emitted[name]??0)+1;save();});ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')&&!text.startsWith('update-proof:')){delivery.ack();return;}const kind=text.startsWith(${JSON.stringify(queuedText)})?'queued':text.startsWith(${JSON.stringify(laterText)})?'later':undefined;if(kind){record.received[kind]++;record.publishing[kind]++;save();}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>{if(kind){record.publishing[kind]--;record.replied[kind]++;save();}delivery.ack();},()=>{if(kind){record.publishing[kind]--;record.publishFailed++;save();}});});await ep.start();setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`, { mode: 0o600 });
+  writeFileSync(seat, `import {CotalEndpoint,partsToText,historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,dmStream,dlvStream,chatStream,taskStream,taskDurable} from ${JSON.stringify(core)};import {existsSync,readFileSync,renameSync,writeFileSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';const e=process.env;const loaded=JSON.parse(readFileSync(new URL('../package.json',${JSON.stringify(core)}),'utf8')).version;const record={received:{queued:0,later:0},replied:{queued:0,later:0},publishing:{queued:0,later:0},publishFailed:0,connection:{connections:0,disconnect:0,reconnect:0,reconnecting:0,error:0,other:0},connectionTypes:{ping:0,staleConnection:0,ldm:0,update:0,slowConsumer:0,forceReconnect:0,close:0,other:0},connectionOrder:{before:{},refusal:{},after:{}}};const readerConnections=[];const save=()=>{writeFileSync(${JSON.stringify(`${events}.new`)},JSON.stringify(record),{mode:0o600});renameSync(${JSON.stringify(`${events}.new`)},${JSON.stringify(events)});};save();process.on('uncaughtExceptionMonitor',(error,origin)=>{const text=String(error?.message??'');record.crash={origin,name:typeof error?.name==='string'?error.name:null,code:typeof error?.code==='string'?error.code:null,bearer:${bearerMatch},cause:typeof error?.cause?.name==='string'?error.cause.name:null,frame:(${seatCrashFrame.toString()})(error?.stack,${framePlacesSource}),caller:(${seatCrashFrame.toString()})(error?.stack,${callerPlacesSource}),message:(${requestMessageWord.toString()})(error),refusal:(()=>{const refusal=(${refusalWords.toString()})(error?.cause,${cotalRouteFamiliesSource});return refusal&&{...refusal,op:(${consumerOpWord.toString()})(error?.cause?.subject),stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream,taskStream},e.COTAL_SPACE),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:e.COTAL_ROLE||undefined})};})()};try{save();}catch{}});writeFileSync(${JSON.stringify(join(root, `${firstSeat}.pid`))},String(process.pid),{mode:0o600});while(!existsSync(${JSON.stringify(release)}))await delay(500);const cmd=JSON.parse(e.COTAL_BEARER_CMD);const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(error,stdout)=>error?reject(error):resolve(stdout.trim())));const ep=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,...(e.COTAL_ROLE?{role:e.COTAL_ROLE}:{}),kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true,registerPresence:true,onConnection:nc=>{record.connection.connections++;save();void (async()=>{for(let i=0;i<200&&!nc.info;i++)await delay(50);if(nc.info)readerConnections.push({server_id:nc.info.server_id,client_id:nc.info.client_id});})().catch(()=>{});void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection,record.connectionTypes,record.connectionOrder);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}});record.cardRole=e.COTAL_ROLE?(ep.card.role===e.COTAL_ROLE?"card role matches the spawn's":'mismatch'):(ep.card.role?'mismatch':'no role (bind skipped)');save();ep.on('error',console.error);ep.on('error',error=>{const name=typeof error?.name==='string'?error.name:'other';record.emitted??={};record.emitted[name]=(record.emitted[name]??0)+1;save();});ep.on('message',(message,delivery)=>{const text=partsToText(message.parts);if(!text.startsWith('upgrade-proof:')&&!text.startsWith('update-proof:')){delivery.ack();return;}const kind=text.startsWith(${JSON.stringify(queuedText)})?'queued':text.startsWith(${JSON.stringify(laterText)})?'later':undefined;if(kind){record.received[kind]++;record.publishing[kind]++;save();}void ep.unicast(message.from.id,text+':'+e.COTAL_LIFECYCLE_UID+':'+loaded,{replyTo:message.id}).then(()=>{if(kind){record.publishing[kind]--;record.replied[kind]++;save();}delivery.ack();},()=>{if(kind){record.publishing[kind]--;record.publishFailed++;save();}});});await ep.start().then(()=>{record.start='started';save();},error=>{record.start='start refused';try{save();}catch{}throw error;});setInterval(()=>{},1000);for(const s of ['SIGINT','SIGTERM'])process.on(s,()=>ep.stop().finally(()=>process.exit(0)));`, { mode: 0o600 });
   const recorder = writeHostedSeatRecorder(fixture, seat);
   writeFileSync(join(fixture, 'index.js'), `import {registry} from '@cotal-ai/core';
 registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, requires: ['node'],
@@ -117,6 +117,8 @@ registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, require
     COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers), COTAL_OWNER: o.userAuth.owner, COTAL_ACTOR: o.userAuth.actor,
     COTAL_SENTINEL_CREDS: o.userAuth.sentinelCredsPath, COTAL_BEARER_CMD: JSON.stringify(o.userAuth.bearerCmd),
     COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid),
+    // The role the spawn was granted, as product connectors pass it (connector-opencode extension.ts :382).
+    ...(o.role ? { COTAL_ROLE: o.role } : {}),
   } }),
 });
 `);
@@ -157,6 +159,41 @@ function words(versions, before, now, withSeat) {
     seatPin: !withSeat ? 'none' : seatPinWord(before.seat, before.seat ? processIdentity(before.seat.pid) : undefined),
     daemonPath: now.workerUnits > 0 ? 'worker' : 'plain',
   };
+}
+
+// One status-watch over the switch (switchWatch in the grade module). Each push is the service's own cached snapshot, mapped to
+// the same words as a fixed reading; its seat pin is read when the push lands. Resolves once the first push arrived, so the
+// move starts only with the watch open; a watch that never answers leaves the word unread.
+async function openSwitchWatch(socket, { space, lifecycle, before, versions, movedAt }) {
+  const watch = switchWatch(() => (movedAt() ?? Date.now()) / 1000);
+  const client = createConnection(socket);
+  const id = randomUUID().replaceAll('-', '');
+  let buffer = '', first;
+  const opened = new Promise(resolve => { first = resolve; });
+  const word = value => ({ source: 'old', target: 'new', other: 'other', unread: 'absent' })[versionWord(value, versions)];
+  const take = status => {
+    const alive = processStillPresent(before.seat);
+    watch.push({ at: Date.now() / 1000, service: word(version(status?.version)), generation: generationWord(status),
+      seatLifecycle: seatWord(status, { space, name: firstSeat, lifecycle }), seatAlive: alive === true ? 'yes' : alive === false ? 'no' : 'unknown',
+      seatPin: seatPinWord(before.seat, before.seat ? processIdentity(before.seat.pid) : undefined) });
+  };
+  client.once('connect', () => client.write(`${JSON.stringify({ v: 1, id, op: 'status-watch' })}\n`));
+  client.setEncoding('utf8').on('data', chunk => {
+    buffer += chunk;
+    for (let end = buffer.indexOf('\n'); end !== -1; end = buffer.indexOf('\n')) {
+      const reply = parseJson(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (reply?.id !== id || !reply.ok || reply.event !== 'status') continue;
+      take(reply.result);
+      first();
+    }
+    if (buffer.length > 4 * 1024 * 1024) client.destroy();
+  });
+  client.once('error', () => {});
+  client.once('close', () => { watch.closed(); first(); });
+  setTimeout(first, 30_000).unref();
+  await opened;
+  return { result: watch.result, stop: () => { watch.stop(); client.destroy(); } };
 }
 
 const line = (label, w) => `${label}: service ${w.service}, restarted ${w.serviceRestarted}; manager ${w.manager}, process ${w.managerProcess}, `
@@ -459,12 +496,15 @@ async function prove(context) {
     const before = await reading(call, socket, space, lifecycle);
     before.seat = withSeat ? processIdentity(readPid(join(context.root, `${firstSeat}.pid`))) ?? null : null;
     assertRehearsal(before.serviceVersion === versions.source && before.service.pid && before.managerPresent, 'the service or Manager baseline is unavailable');
+    // Opened before the move, so the timer cannot fire before the watch is listening.
+    let movedAt;
+    const switchSeen = await openSwitchWatch(socket, { space, lifecycle, before, versions, movedAt: () => movedAt });
     setStage(`move N to N+1 by the ${route} route`);
     const since = Date.now();
     const moved = {};
     const authority = await move(route, call, say, Object.assign(moved, { versions }));
     say(`first-hop authority: ${authority}`);
-    const movedAt = Date.now();
+    movedAt = Date.now();
     const install = await readInstall(call, versions, say, moved.ownRun);
     setStage('read after the move');
     const config = join(env.XDG_CONFIG_HOME, 'cotal');
@@ -482,6 +522,8 @@ async function prove(context) {
       rows.push({ at: seconds, ...w });
       say(line(`at ${seconds} s`, w));
     }
+    // The fixed grid ends at 300 s, past the switch; the watch's held word needs its last push on N+1 with nothing waiting.
+    switchSeen.stop();
     let queued = null;
     if (withSeat) {
       setStage('release the seat and count the queued message');
@@ -495,7 +537,7 @@ async function prove(context) {
     // Read after the later turn, so a crash at any point up to now is in the seat's record.
     const faults = withSeat ? seatFaults(readOwned(connector.events)) : undefined;
     say('branch 2 (activation blocked): not observable from the log');
-    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults } : {}), ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
+    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults, watch: switchSeen.result() } : {}), ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
     for (const text of graded) say(text);
     if (receiptFails(graded)) process.exitCode = 1;
   } finally {
