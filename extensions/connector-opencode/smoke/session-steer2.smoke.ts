@@ -18,7 +18,7 @@ import { AgentPresence } from "../../connector-core/src/agent-presence.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { dispatchOpencode2Event } from "../src/plugin2.js";
 import type { OpenCode2Event } from "../src/opencode2-types.js";
-import { admittedChanged, IdleGate, opencodeSessionSteer, ownsPresence, SESSION_STEER_STOP_MS, UnboundDeletions, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
+import { admittedChanged, IdleGate, opencodeSessionSteer, applyRootStatus, ownsPresence, SESSION_STEER_STOP_MS, UnboundDeletions, type RootStatus, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 const { check, finish } = createSuite();
@@ -621,23 +621,63 @@ const settleAll = async () => { for (let i = 0; i < 8; i++) await flush(); };
   check("the same with B's submission failing before start: A's goal yields done once, B's none", JSON.stringify(b.yielded) === '["goal-A:done"]', b.yielded);
 }
 
-// ── a deletion of the root that arrives while nothing is bound still counts (U9) ──
-{
-  const d = new UnboundDeletions();
-  const seat = { agent: {} as never, safeStatus: async () => {}, completeTurn: async () => {}, ack: () => {}, abandon: () => {}, unboundDeletions: d };
-  await dispatchOpencode2Event({ type: "session.deleted", data: { sessionID: "ses_root" } } as OpenCode2Event, { sessionID: "ses_root" }, seat as never, {} as never);
-  check("lookup, deletion of that root, then adoption: the adopted root is known to be gone", d.adopted("ses_root"));
-  check("and the record is cleared at adoption", !d.adopted("ses_root"));
-  await dispatchOpencode2Event({ type: "session.deleted", data: { sessionID: "ses_other" } } as OpenCode2Event, { sessionID: "ses_other" }, seat as never, {} as never);
-  check("control: a foreign deletion in the same window, then adoption of the root: not gone", !d.adopted("ses_root"));
-  // The steer treats the adopted root as gone when told, as plugin2's adopt does.
-  let gone = 0;
+// ── a deletion of the root before managed adoption counts, whatever is provisionally bound (U9, U11) ──
+/** The deletion record over the shipped event dispatch, with the provisional binding `state` as the
+ *  event path keeps it. */
+function adoptionSeat() {
+  const record = new UnboundDeletions();
+  const state: { sessionID?: string } = {};
+  const seat = { agent: { setContextId: () => {} } as never, safeStatus: async () => {}, completeTurn: async () => {}, ack: () => {}, abandon: () => {}, unboundDeletions: record };
+  const ev = (type: string, sessionID: string) => dispatchOpencode2Event({ type, data: { sessionID } } as OpenCode2Event, { sessionID }, seat as never, state as never);
+  return { record, state, ev };
+}
+/** A steer told what adoption learned, through the same `applyRootStatus` plugin2's adopt calls. */
+const adoptionLog: string[] = [];
+let wentOffline = 0;
+function adoptedSteer(root: RootStatus) {
   const s2 = opencodeSessionSteer({
-    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_root",
-    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false, deleted: async () => { gone++; },
+    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_R",
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false, deleted: async () => {},
   });
-  s2.event({ type: "session.deleted", data: { sessionID: "ses_root" } });
-  check("the steer then reports the session gone", gone === 1 && s2.dispatcher.unsupported()?.includes("deleted") === true);
+  applyRootStatus(root, "ses_R", s2, () => { wentOffline++; }, (m) => adoptionLog.push(m));
+  return s2.dispatcher.unsupported();
+}
+{
+  const a = adoptionSeat();
+  await a.ev("session.created", "ses_R");
+  await a.ev("session.deleted", "ses_R");
+  const root = a.record.adopted("ses_R");
+  check("session.created(R), session.deleted(R), then adoption of R: known gone", root === "deleted" && a.state.sessionID === "ses_R", root);
+  check("and the steer refuses with the deleted reason", adoptedSteer(root) === "the OpenCode session was deleted");
+  await a.ev("session.deleted", "ses_R");
+  check("after adoption, a later deletion is not recorded", a.record.adopted("ses_R") === "alive");
+}
+{
+  const a = adoptionSeat();
+  await a.ev("session.deleted", "ses_R");
+  await a.ev("session.created", "ses_S");
+  check("session.deleted(R), session.created(S), then adoption of R: still gone", a.record.adopted("ses_R") === "deleted");
+}
+{
+  const a = adoptionSeat();
+  await a.ev("session.created", "ses_R");
+  await a.ev("session.deleted", "ses_other");
+  const root = a.record.adopted("ses_R");
+  check("control: session.created(R), a deletion of another root, then adoption of R: not gone", root === "alive" && adoptedSteer(root) === undefined, root);
+}
+{
+  // Amendments 1 and 2: the bound overflows, and adoption fails closed with its own reason.
+  const a = adoptionSeat();
+  await a.ev("session.deleted", "ses_R");
+  for (let i = 0; i < 16; i++) await a.ev("session.deleted", `ses_f${i}`);
+  const root = a.record.adopted("ses_R");
+  check("the root deleted, then 16 foreign deletions, then adoption: not provably alive", root === "unverified", root);
+  const offlineBefore = wentOffline;
+  check("the steer refuses with the unverified reason", adoptedSteer(root) === "the OpenCode session's status could not be verified");
+  check("the seat still goes offline, and the overflow is logged", wentOffline === offlineBefore + 1 && adoptionLog.some((m) => m.includes("overflowed before adoption")), adoptionLog);
+  const b = adoptionSeat();
+  for (let i = 0; i < 16; i++) await b.ev("session.deleted", `ses_f${i}`);
+  check("control: 16 foreign deletions and no deletion of the root: alive", b.record.adopted("ses_R") === "alive");
 }
 
 // ── a submitted prompt doesn't hide the steer's working (U3) ──
