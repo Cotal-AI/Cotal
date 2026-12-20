@@ -382,6 +382,35 @@ test('the stand-in seat observes a crash without handling it', async () => {
   assert.ok(!/process\.on\('(uncaughtException|unhandledRejection)',/.test(proof), 'the seat installs no handler that would recover');
 });
 
+// The proof job's exit is decided from the receipt by receiptFails, which the proof calls. A graded claim that failed or was
+// not proven fails the job. NOT CLAIMED, NOT GRADED and "(not graded)" lines never do.
+test('a receipt with a claim not proven fails the job, as a failed claim does', async () => {
+  const { receiptFails } = await grade();
+  assert.equal(receiptFails(gradeReceipt(timer({ rows: steady.map(item => ({ ...item, generation: 'none' })) }))), true, 'NOT PROVEN (c): no reading during the switch');
+  assert.equal(receiptFails(gradeReceipt(timer({ rows: [...steady.slice(0, 6).map(item => ({ ...item, service: 'old' })), row(300)] }))), true, 'NOT PROVEN (b): one target reading only');
+  assert.equal(receiptFails(gradeReceipt(timer({ rows: steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item) }))), true, 'NOT PROVEN (c): an unbracketed gap');
+  assert.equal(receiptFails(gradeReceipt(timer({ queued: { ...queued, seatProcessAtReply: 'gone' } }))), true, 'FAIL (c)');
+  assert.equal(receiptFails(gradeReceipt(app({ noAgent: { ...app().noAgent, disable: 'started' } }))), true, 'FAIL (a3)');
+});
+
+test('the passing receipts, with their claims not made, pass the job', async () => {
+  const { receiptFails } = await grade();
+  const appLines = gradeReceipt(app());
+  assert.ok(appLines.some(text => /^\(a\) .*: NOT CLAIMED/.test(text)) && appLines.includes('(c) continuity: NOT GRADED (no seat on this route)'));
+  assert.equal(receiptFails(appLines), false, 'app: (a) NOT CLAIMED, (c) NOT GRADED');
+  assert.equal(receiptFails(gradeReceipt(app({ route: 'cli' }))), false, 'cli');
+  const timerLines = gradeReceipt(timer({ managerLog: 'unread', seatFaults: { crash: 'unread', emitted: 'unread' }, reapCauses: 'unread' }));
+  assert.ok(timerLines.some(text => text.startsWith('connector: NOT CLAIMED')));
+  assert.equal(receiptFails(timerLines), false, 'timer all PASS, with the not-graded lines unread');
+});
+
+test('the proof decides its exit with receiptFails', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('if (receiptFails(graded)) process.exitCode = 1;'));
+  assert.ok(!proof.includes('/: FAIL/.test('), 'no second copy of the decision');
+});
+
 test('the daemon log lines are printed as evidence and never decide a grade', () => {
   const journal = { 'generation changed': 1, 'activated worker': 0 };
   const lines = gradeReceipt(timer({ journal }));
