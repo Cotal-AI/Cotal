@@ -225,9 +225,37 @@ test('turning automatic updates off with no polkit agent is refused and leaves t
 test('the queued message counts only when it is released after both reached the target, to a seat still running', () => {
   assert.ok(gradeReceipt(timer()).includes('queued message: released after both reached the target; duplicates counted for 10 s'));
   for (const [change, reason] of [[{ releasedAfterTarget: false }, 'released before both reached the target'],
-    [{ seatProcessAtReply: 'gone' }, 'seat process gone at the reply']]) {
+    [{ seatProcessAtReply: 'gone' }, 'seat process gone at the reply; seat exit: unread']]) {
     assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
   }
+});
+
+// The stand-in's launcher records how the seat ended (hosted-consent-diagnostics.mjs writeHostedSeatRecorder). The receipt names
+// it in fixed words only: an exit code, a signal name, or that the record could not be read.
+test('how the seat ended reads as fixed words from its launcher record', async () => {
+  const { seatExitWord } = await grade();
+  const record = extra => JSON.stringify({ startedAt: 't', pid: 1, command: 'node', args: ['seat.mjs'], cwd: '/x', ...extra });
+  for (const [label, raw, word] of [
+    ['a clean exit', record({ state: 'exited', exit: 0, signal: null }), 'code 0 / signal none'],
+    ['a crash', record({ state: 'exited', exit: 3, signal: null }), 'code 3 / signal none'],
+    ['a kill', record({ state: 'exited', exit: null, signal: 'SIGKILL' }), 'code none / signal SIGKILL'],
+    ['still running', record({ state: 'running' }), 'still running'],
+    ['never started', record({ state: 'spawn-error', error: 'ENOENT at /secret/path', code: 'ENOENT' }), 'spawn error'],
+    ['no record', undefined, 'unread'],
+    ['a partial record', '{"state":"exi', 'unread'],
+    ['a code out of range', record({ state: 'exited', exit: 300, signal: null }), 'unread'],
+    ['a signal that is not a name', record({ state: 'exited', exit: null, signal: 'kill me; rm -rf' }), 'unread'],
+    ['neither code nor signal', record({ state: 'exited', exit: null, signal: null }), 'unread'],
+  ]) assert.equal(seatExitWord(raw), word, label);
+});
+
+test('a seat gone at the reply names how it ended, in (c) and on its own line', () => {
+  const gone = timer({ queued: { ...queued, seatProcessAtReply: 'gone', seatExit: 'code 0 / signal none' } });
+  const lines = gradeReceipt(gone);
+  assert.ok(lines.includes('seat exit: code 0 / signal none'));
+  assert.match(line(lines, 'c'), failing('seat process gone at the reply; seat exit: code 0 / signal none'));
+  assert.ok(gradeReceipt(timer({ queued: { ...queued, seatExit: 'still running' } })).includes('seat exit: still running'));
+  assert.ok(gradeReceipt(timer({ queued: { ...queued, seatProcessAtReply: 'gone' } })).includes('seat exit: unread'), 'an older record reads unread');
 });
 
 test('the daemon log lines are printed as evidence and never decide a grade', () => {
