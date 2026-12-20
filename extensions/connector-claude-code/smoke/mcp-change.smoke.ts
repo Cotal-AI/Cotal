@@ -730,6 +730,27 @@ console.log("\nclaude stored entries, scopes and views");
       first.ok && offers(first) === "" && second.ok && offers(second) === "session-rename", { first: offers(first), second: offers(second) });
   }
   {
+    // P27: the loss case. After a probe published rename, a read whose own reply no longer says
+    // renamable offers nothing, and the probe it asks for withdraws rename from the published actions.
+    let renamable = true;
+    const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
+      request: async (a: { op: string; id?: string }) => policyOf(a, renamable ? { renamable: true } : {}) };
+    const native = interactiveNative(() => feed as never, async () => true, s.saved);
+    const lane = new NativeLane({ warn: () => {} });
+    lane.bindRuntime({ id: "rt-p27", startedAt: 1 });
+    lane.attach(native, true);
+    await new Promise((r) => setTimeout(r, 20));
+    const who = { ...reader, runtimeId: "rt-p27" };
+    const published = native.actions?.has("session-rename") === true;
+    renamable = false;
+    const lost = await lane.read({ runtimeId: "rt-p27", kind: "sessions" } as never, budget(), who);
+    await new Promise((r) => setTimeout(r, 20));
+    const offersOf = (pg: typeof lost) => (pg.ok && "items" in pg.data ? (pg.data.items as { actions: { action: string }[] }[])[0]?.actions.map((x) => x.action).join() : "page refused");
+    check("after a probe published rename, a read whose reply no longer says renamable offers nothing and is ok, and its probe withdraws rename (control: rename was published before)",
+      published && lost.ok && offersOf(lost) === "" && native.actions?.has("session-rename") === false,
+      { published, offers: offersOf(lost), after: [...(native.actions ?? [])] });
+  }
+  {
     // P22: a reader that disconnects during a running probe ends at mcp alone, and the lane hears it.
     let connected = true;
     let watcher: (() => void) | undefined;
