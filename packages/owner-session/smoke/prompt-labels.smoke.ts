@@ -21,14 +21,14 @@
  *  - `promptsClosed` is derived from the current list and the known outcomes, so a delayed list with
  *    32 older closures cannot hide a newer outcome a single read reported (through the desk's real
  *    `failed-precondition` refusal), also once presence drops that list: outcomes outside a list are
- *    ordered by when they closed.
+ *    ordered by when they closed, and the rank memory keeps the most recently closed outcomes.
  *
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
 import { AGENT_PROMPT_STATE_DETAIL, agentPromptDigestAsync, type AgentPrompt, type PromptContent, type PromptState, type PromptSummary, type PromptsOutput } from "@cotal-ai/core/agent-contract";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import type { SessionFrame } from "../src/frames.js";
-import { PROMPT_REPLACED_LABEL, PROMPT_UNREACHABLE_LABEL, PromptList, UNREACHABLE_PROMPTS_MAX, promptOutcomeLabel } from "../src/prompts.js";
+import { OUTCOMES_KEPT_MAX, PROMPT_REPLACED_LABEL, PROMPT_UNREACHABLE_LABEL, PromptList, UNREACHABLE_PROMPTS_MAX, promptOutcomeLabel } from "../src/prompts.js";
 import { openSession } from "../src/session.js";
 import { CallRefused, type CallAnswer, type ProcessPin, type RailRead, type SeatPresence, type SessionTransport } from "../src/transport.js";
 
@@ -390,6 +390,35 @@ for (const olderCount of [32, 31]) {
   await settle();
   check(`${tag}: a second gap gives the same rows as the first`, JSON.stringify(s.state().promptsClosed) === gapRows, s.state().promptsClosed?.map((c) => c.id));
   s.close();
+}
+for (const scenario of ["older learned later", "control: in close order"] as const) {
+  // O2: the rank memory keeps the most recently closed outcomes. After a newer outcome, 256 outcomes
+  // that closed earlier are learned later (in 8 lists of 32): the older ones are evicted, and the newer
+  // one stays and shows during a presence gap. Control: 257 outcomes learned in close order evict the
+  // first one.
+  const l = new PromptList();
+  const at = (n: number) => new Date(Date.UTC(2026, 11, 1) + n * 1000).toISOString();
+  const closedAt = (n: number): PromptState => ({ kind: "closed", at: at(n), outcome: { kind: "expired" } } as PromptState);
+  const newer = summary(9000, scenario === "older learned later" ? closedAt(100_000) : closedAt(0));
+  let seq = 1;
+  l.presence({ runtime: "r1", seq });
+  l.take(list("r1", seq, [], [newer]));
+  const batch = (k: number) => Array.from({ length: 32 }, (_, i) => summary(10_000 + k * 32 + i, closedAt(scenario === "older learned later" ? k * 32 + i : 1 + k * 32 + i)));
+  for (let k = 0; k < 8; k++) { l.presence({ runtime: "r1", seq: ++seq }); l.take(list("r1", seq, [], batch(k))); }
+  l.presence(undefined);
+  const shown = l.closed().map((c) => c.id);
+  if (scenario === "older learned later") {
+    check(`O2: after a newer outcome, ${OUTCOMES_KEPT_MAX} older-closed outcomes learned later: the newer one stays and shows first during a gap`,
+      shown[0] === newer.id, shown.slice(0, 3));
+    l.presence({ runtime: "r1", seq: ++seq });
+    l.take(list("r1", seq, [summary(9000, { kind: "open" })]));
+    check("O2: ... and it is still known: a later list naming it open does not reopen it", !l.open().some((x) => x.id === newer.id), l.open());
+  } else {
+    l.presence({ runtime: "r1", seq: ++seq });
+    l.take(list("r1", seq, [summary(9000, { kind: "open" })]));
+    check(`O2 control: ${OUTCOMES_KEPT_MAX + 1} outcomes learned in close order evict the first: a later list naming it open shows it open again`,
+      l.open().some((x) => x.id === newer.id), l.open());
+  }
 }
 {
   const l = new PromptList();

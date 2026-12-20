@@ -180,9 +180,11 @@ export interface ClosedPrompt {
 /** At most this many closed prompts are kept, the oldest dropped first: the number of closed prompts
  *  a seat keeps in its own lists (SPEC 13.22). */
 export const CLOSED_PROMPTS_MAX = 32;
-/** At most this many known outcomes are remembered for ranking, oldest first: enough for every prompt
- *  a few lists name (32 open and 32 closed each), so a list never reopens a prompt known closed. */
-const OUTCOMES_KEPT_MAX = 256;
+/** At most this many known outcomes are remembered: enough for every prompt a few lists name (32 open
+ *  and 32 closed each), so a list never reopens a prompt known closed. Past it, the outcome that closed
+ *  earliest (by `at`, learning order breaking a tie) is forgotten, so the memory keeps the most
+ *  recently closed ones. */
+export const OUTCOMES_KEPT_MAX = 256;
 
 /** At most this many unreachable prompts are kept, the oldest dropped first. */
 export const UNREACHABLE_PROMPTS_MAX = 32;
@@ -236,8 +238,9 @@ export class PromptList {
   private readonly away = new Map<string, UnreachablePrompt>();
   /** Every known closed state, by id, oldest learned first, with what a shown row needs. It is rank
    *  memory, kept past a dropped list, so a later list or reply always ranks against it and a closed
-   *  prompt never shows open again. What is shown is derived from it and the current list by
-   *  {@link closed}; nothing is evicted from view by the order outcomes were learned in. */
+   *  prompt never shows open again. It holds the {@link OUTCOMES_KEPT_MAX} most recently closed
+   *  outcomes the reader has seen. What is shown is derived from it and the current list by
+   *  {@link closed}. */
   private readonly outcomes = new Map<string, { state: PromptState; title: string; runtime: string }>();
 
   /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
@@ -320,7 +323,16 @@ export class PromptList {
   private closedSeen(id: string, title: string, runtime: string, state: PromptState): void {
     if (state.kind !== "closed" || this.outcomes.has(id)) return;
     this.outcomes.set(id, { state, title, runtime });
-    while (this.outcomes.size > OUTCOMES_KEPT_MAX) this.outcomes.delete(this.outcomes.keys().next().value!);
+    // Past the bound, forget the outcome that closed earliest, the earliest learned among equals, so
+    // learning older outcomes later never pushes out a newer one.
+    while (this.outcomes.size > OUTCOMES_KEPT_MAX) {
+      let first: string | undefined, firstAt = "";
+      for (const [key, known] of this.outcomes) {
+        const at = known.state.kind === "closed" ? known.state.at : "";
+        if (first === undefined || at < firstAt) { first = key; firstAt = at; }
+      }
+      this.outcomes.delete(first!);
+    }
   }
 
   /** `state` ranked with the outcome known for `id`, if any. */
