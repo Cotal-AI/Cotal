@@ -367,7 +367,7 @@ test('each seat reaped cause is still the sentence the Manager writes', async ()
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../implementations/manager/src/seat-stop.ts', import.meta.url), 'utf8');
   const keys = [...source.slice(source.indexOf('const FREE_SLOT_CAUSE_TEXT'), source.indexOf('};', source.indexOf('const FREE_SLOT_CAUSE_TEXT'))).matchAll(/^\s+"([a-z-]+)":/gm)].map(m => m[1]);
-  const stops = [...source.matchAll(/case "(stopped-[a-z]+)": return `/g)].map(m => m[1]);
+  const stops = [...source.matchAll(/case "(stopped-[a-z]+)":/g)].map(m => m[1]);
   assert.deepEqual(reapCauseSentences.map(([key]) => key).sort(), [...keys, ...new Set(stops)].sort(), 'every cause the Manager names has a key here');
   for (const [key, text] of reapCauseSentences) assert.equal(source.split(text).length - 1, 1, `${key}: seat-stop.ts writes "${text}" exactly once`);
 });
