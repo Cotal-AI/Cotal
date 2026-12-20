@@ -15,7 +15,9 @@
  *    runtime (an answer, a full read), an answer from a replaced runtime never fills `current`, and a
  *    known outcome shows in `promptsClosed` with its words, never in `prompts` and never gone, also
  *    when a delayed older list still names the prompt open, and at once when a reply from a replaced
- *    runtime closes a kept prompt (that runtime never lists it again).
+ *    runtime closes a kept prompt (that runtime never lists it again);
+ *  - a known closed prompt never shows open again, also after a gap and a delayed list that names it
+ *    open, and re-reading a list never evicts a newer outcome from `promptsClosed`.
  *
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
@@ -270,6 +272,67 @@ for (const [reply, closes] of [[closedState, true], [sentState, false]] as const
   const st = s.state();
   check("control: a prompt open before the gap and still open after shows in prompts, not in promptsClosed",
     st.prompts.some((p) => p.id === P1 && p.state.kind === "open") && !st.promptsClosed?.some((c) => c.id === P1), { prompts: st.prompts, closed: st.promptsClosed });
+  s.close();
+}
+for (const closes of [true, false]) {
+  // K1: a prompt closes on r1 while listed, presence drops the prompts, then a delayed list at the old
+  // counter still names it open. Control: a prompt never closed shows open from that list.
+  const { seat, s } = await onR1();
+  if (closes) {
+    seat.answers.set("prompt-answer", () => ({ state: closedState }));
+    await s.answer(await fullOf(), "allow");
+    await settle();
+    check("K1 setup: the answered prompt is known closed and not open", s.state().promptsClosed?.some((c) => c.id === P1) === true && !s.state().prompts.some((p) => p.id === P1));
+  }
+  seat.setPresence(at("r1"));
+  await settle();
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 1, [summary(1, { kind: "open" })]));
+  seat.setPresence(at("r1", 1));
+  await settle();
+  const st = s.state();
+  if (closes) {
+    check("K1: after a gap, a delayed list that still names the closed prompt open leaves it only in promptsClosed",
+      !st.prompts.some((p) => p.id === P1) && st.promptsClosed?.some((c) => c.id === P1 && c.state.kind === "closed") === true && !st.promptsUnreachable?.some((r) => r.id === P1),
+      { prompts: st.prompts, closed: st.promptsClosed });
+    seat.answers.set("prompt", async () => ({ prompt: await fullOf({ kind: "open" }) }));
+    const read = await s.prompt(P1).catch((e: unknown) => e);
+    check("K1: ... and a later full read that says open ranks it closed", !(read instanceof Error) && (read as AgentPrompt).state.kind === "closed", read);
+  } else check("K1 control: a prompt never closed shows open from the same list", st.prompts.some((p) => p.id === P1 && p.state.kind === "open") && !st.promptsClosed?.some((c) => c.id === P1), st.prompts);
+  s.close();
+}
+{
+  // K2: with 32 closed rows held, a newly closed prompt survives two re-reads of the same list, and a
+  // genuinely newer outcome still enters and evicts the oldest.
+  const seat = new FakeSeat();
+  const old = Array.from({ length: 32 }, (_, i) => summary(100 + i, closedState));
+  const fresh = summary(200, { kind: "open" });
+  const newer = summary(201, { kind: "open" });
+  seat.presenceNow = at("r1", 1);
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 1, [fresh, newer], old));
+  const s = openSession(seat);
+  await settle();
+  check("K2 setup: 32 closed rows held", s.state().promptsClosed?.length === 32, s.state().promptsClosed?.length);
+  // The fresh prompt closes: the oldest row goes, and the fresh one is newest.
+  const freshContent: PromptContent = { kind: "permission", title: "Allow 200?", options: [{ id: "allow", label: "Allow", effect: "proceed" }] };
+  const freshFull = async (state: PromptState = { kind: "open" }) => ({ id: fresh.id, digest: await agentPromptDigestAsync(freshContent), openedAt: TS, expiresAt: TS, state, content: freshContent } as AgentPrompt);
+  seat.answers.set("prompt-answer", () => ({ state: closedState }));
+  await s.answer(await freshFull(), "allow");
+  await settle();
+  const has = (pid: string) => s.state().promptsClosed?.some((c) => c.id === pid) === true;
+  check("K2: the newly closed prompt is shown and the oldest row was evicted", has(fresh.id) && !has(old[0]!.id) && s.state().promptsClosed?.length === 32);
+  for (const n of [2, 3]) {
+    seat.answers.set("prompts", (pin) => list(pin!.runtimeId, n, [fresh, newer], old));
+    seat.setPresence(at("r1", n));
+    await settle();
+  }
+  check("K2: two re-reads of the same list keep the newly closed prompt shown, and do not bring the evicted row back",
+    has(fresh.id) && !has(old[0]!.id) && s.state().promptsClosed?.length === 32, s.state().promptsClosed?.map((c) => c.id));
+  // Control: a genuinely newer outcome still enters and evicts the oldest remaining row.
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 4, [fresh], [...old, summary(201, closedState)]));
+  seat.setPresence(at("r1", 4));
+  await settle();
+  check("K2 control: a newer outcome enters and evicts the oldest remaining row, and the newly closed prompt stays",
+    has(newer.id) && has(fresh.id) && !has(old[1]!.id) && s.state().promptsClosed?.length === 32, s.state().promptsClosed?.map((c) => c.id));
   s.close();
 }
 {

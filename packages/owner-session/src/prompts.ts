@@ -180,6 +180,9 @@ export interface ClosedPrompt {
 /** At most this many closed prompts are kept, the oldest dropped first: the number of closed prompts
  *  a seat keeps in its own lists (SPEC 13.22). */
 export const CLOSED_PROMPTS_MAX = 32;
+/** At most this many known outcomes are remembered for ranking, oldest first: enough for every prompt
+ *  a few lists name (32 open and 32 closed each), so a list never reopens a prompt known closed. */
+const OUTCOMES_KEPT_MAX = 256;
 
 /** At most this many unreachable prompts are kept, the oldest dropped first. */
 export const UNREACHABLE_PROMPTS_MAX = 32;
@@ -231,8 +234,11 @@ export class PromptList {
   private readonly tombstones = new Map<string, { state: PromptState; after: number }>();
   /** Prompts that were open or sent when the list on hand was dropped, by id. */
   private readonly away = new Map<string, UnreachablePrompt>();
-  /** Prompts whose outcome the reader knows, by id, oldest first. */
+  /** Prompts whose outcome the reader knows, by id, oldest first: what a reader is shown. */
   private readonly closedRows = new Map<string, ClosedPrompt>();
+  /** Every known closed state, by id, kept past a dropped list and past a shown row's eviction, so a
+   *  later list or reply always ranks against it and a closed prompt never shows open again. */
+  private readonly outcomes = new Map<string, PromptState>();
 
   /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
    *  reader has seen, else the list's. */
@@ -309,13 +315,22 @@ export class PromptList {
       this.away.set(id, { ...row, why: "replaced", label: PROMPT_REPLACED_LABEL });
   }
 
-  /** Keep a known outcome, so a reader can show it. A prompt already kept keeps its place. */
+  /** Keep a known outcome, so a reader can show it. A row is inserted only when the prompt's kept
+   *  state changes to closed: a closed state is final, so a list or reply that names a prompt already
+   *  known closed leaves the rows alone, also when its shown row was evicted earlier. Re-reading a list
+   *  therefore never evicts a newer outcome. */
   private closedSeen(id: string, title: string, runtime: string, state: PromptState): void {
-    if (state.kind !== "closed") return;
-    const held = this.closedRows.get(id);
-    const kept = laterState(held?.state, state);
-    this.closedRows.set(id, { id, title, runtime, state: kept, label: promptOutcomeLabel(kept)! });
+    if (state.kind !== "closed" || this.outcomes.get(id)?.kind === "closed") return;
+    this.outcomes.set(id, state);
+    while (this.outcomes.size > OUTCOMES_KEPT_MAX) this.outcomes.delete(this.outcomes.keys().next().value!);
+    this.closedRows.set(id, { id, title, runtime, state, label: promptOutcomeLabel(state)! });
     while (this.closedRows.size > CLOSED_PROMPTS_MAX) this.closedRows.delete(this.closedRows.keys().next().value!);
+  }
+
+  /** `state` ranked with the outcome known for `id`, if any. */
+  private withKnown(id: string, state: PromptState | undefined): PromptState | undefined {
+    const known = this.outcomes.get(id);
+    return known === undefined ? state : laterState(state, known);
   }
 
   /** Drop the list on hand. The rank of a prompt with a read of it still out is kept as a tombstone,
@@ -406,14 +421,12 @@ export class PromptList {
       this.away.delete(id);
       this.closedSeen(id, row.title, row.runtime, this.states.get(id)!);
     }
-    // An outcome already known for a prompt this runtime lists again outranks any older snapshot.
+    // An outcome already known for a listed prompt outranks any older snapshot, also after a dropped
+    // list cleared the ranks.
     for (const s of [...reply.open, ...reply.closed]) {
-      const known = this.closedRows.get(s.id);
-      if (known?.runtime === reply.runtime.id) this.states.set(s.id, laterState(this.states.get(s.id), known.state));
-    }
-    for (const s of [...reply.open, ...reply.closed]) {
-      this.states.set(s.id, laterState(this.states.get(s.id), s.state));
-      this.closedSeen(s.id, s.title, reply.runtime.id, this.states.get(s.id)!);
+      const kept = this.withKnown(s.id, laterState(this.states.get(s.id), s.state))!;
+      this.states.set(s.id, kept);
+      this.closedSeen(s.id, s.title, reply.runtime.id, kept);
     }
     this.list = reply;
     return true;
@@ -458,22 +471,24 @@ export class PromptList {
     if (!this.states.has(id) && tomb && read !== undefined && read <= tomb.after) {
       // The prompt left the lists while this read was out: its reply ranks against the state it had
       // then, the rank is kept for the next read still out, and the prompt is not listed again.
-      tomb.state = laterState(tomb.state, state as PromptState);
+      tomb.state = this.withKnown(id, laterState(tomb.state, state as PromptState))!;
       return tomb.state;
     }
     // A kept row of this same runtime, not listed again yet, holds the rank this reply meets.
     const row = this.away.get(id);
     const base = row?.runtime === this.current && row !== undefined ? laterState(this.states.get(id), row.state) : this.states.get(id);
-    const kept = laterState(base, state as PromptState);
+    const kept = this.withKnown(id, laterState(base, state as PromptState))!;
     this.states.set(id, kept);
     const listed = [...(this.list?.open ?? []), ...(this.list?.closed ?? [])].find((s) => s.id === id);
     if (listed && this.list) this.closedSeen(id, listed.title, this.list.runtime.id, kept);
     return kept;
   }
 
-  /** The prompts the last reply listed as open whose kept state is still open or sent. */
+  /** The prompts the last reply listed as open whose kept state is still open or sent. A prompt whose
+   *  outcome is known is never among them. */
   open(): { id: string; digest: string; title: string; state: PromptState }[] {
     return (this.list?.open ?? [])
+      .filter((s) => this.outcomes.get(s.id)?.kind !== "closed")
       .map((s) => ({ id: s.id, digest: s.digest, title: s.title, state: this.states.get(s.id) ?? s.state }))
       .filter((s) => s.state.kind !== "closed");
   }
