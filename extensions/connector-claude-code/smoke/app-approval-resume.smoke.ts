@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CONVERSATION_BASELINE, conversationSelection } from "@cotal-ai/core";
 import { ApprovalRequired } from "@cotal-ai/connector-core";
 import { createAppHost, type ApprovalNotice } from "../src/app-host.js";
 
@@ -266,5 +267,52 @@ await cell("an approved but unclaimed request is retired before asking for a dif
   } finally { await s.close(); }
 });
 
-assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/15:\n${failures.join("\n")}`);
-console.log("APP APPROVAL RESUME TESTS PASSED (15/15)");
+const TEAM = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
+await cell("approval_id resumes only the request whose suggestion is unchanged; without it the pending request is replaced", async () => {
+  const s = scenario([pending()]);
+  try {
+    await s.bind();
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    assert.ok(asked.includes("--suggest") && asked.includes("--selection"), "the pending request carries the suggestion");
+    const before = s.provisions().length;
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, ID, undefined, false), /approval_id resumes only the unchanged request/);
+    assert.equal(s.provisions().length, before, "a call whose suggestion differs is refused before any CLI call");
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, ID, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked, "the unchanged request resumes as it was made");
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, false), (error: unknown) => error instanceof ApprovalRequired);
+    assert.ok(!s.provisions().at(-1)!.includes("--suggest"), "without approval_id the changed request replaces the pending one");
+  } finally { await s.close(); }
+});
+
+await cell("a resume that names no selection keeps the suggestion the watched request was made with", async () => {
+  const s = scenario([pending()]);
+  try {
+    await s.bind();
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, TEAM, undefined, undefined, true), (error: unknown) => error instanceof ApprovalRequired);
+    const asked = s.provisions().at(-1)!;
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, undefined, ID, undefined, false), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(s.provisions().at(-1), asked);
+  } finally { await s.close(); }
+});
+
+await cell("an empty capabilities request on a conversation among several bound sessions reaches the CLI, whose refusal is reported with no watcher", async () => {
+  const refusal = "an explicit empty selection selects no permissions, and this conversation has a saved approval that it would not resume. Nothing was requested";
+  const s = scenario([{ ok: false, error: refusal }]);
+  try {
+    await s.bind();
+    await s.host.nativeEvent({ session_id: "native-other-session", hook_event_name: "SessionStart", transcript_path: join(tmpdir(), "native-other-session.jsonl") });
+    await assert.rejects(s.host.open("local", "approval_probe", SESSION, CONVERSATION_BASELINE), (error: unknown) => error instanceof Error && error.message === refusal);
+    const asked = s.provisions();
+    assert.equal(asked.length, 1, "the request went to the CLI once, which owns the refusal");
+    assert.equal(asked[0]![asked[0]!.indexOf("--session") + 1], SESSION);
+    assert.equal(asked[0]![asked[0]!.indexOf("--selection") + 1], JSON.stringify(CONVERSATION_BASELINE));
+    assert.ok(!asked[0]!.includes("--suggest"));
+    await new Promise((resolve) => setTimeout(resolve, WATCH.pollMs * 4));
+    assert.equal(s.provisions().length, 1, "a refusal starts no replay");
+    assert.equal(s.retirements().length, 0);
+  } finally { await s.close(); }
+});
+
+assert.deepEqual(failures, [], `AGENT-305 approval resume cells red=${failures.length}/18:\n${failures.join("\n")}`);
+console.log("APP APPROVAL RESUME TESTS PASSED (18/18)");

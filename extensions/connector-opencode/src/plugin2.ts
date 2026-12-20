@@ -38,7 +38,7 @@ import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
 import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
-import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
+import { OwnerMessages, ownerMessageId, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
 import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { applyRootStatus, IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, UnboundDeletions } from "./session-steer2.js";
+import { applyRootStatus, IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, SubmittedPrompt, UnboundDeletions } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -415,7 +415,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       };
     },
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
-    deleted: () => idleGate.sessionGone(),
+    // A prompt only submitted never runs: abandoned first, an earlier deferred end cannot yield it.
+    deleted: () => (abandonSubmitted(), idleGate.sessionGone()),
   });
   const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
@@ -492,6 +493,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   // ingest, so this is all that carries it until a turn end delivers it (#3859).
   let pendingMention = false;
   let submitting: Promise<void> | undefined; // the prompt POST in flight; what it carries settles when it answers
+  const submitted = new SubmittedPrompt(); // our prompt until it starts: deleted or cancelled, it is abandoned
+  const abandonSubmitted = (match?: { session: unknown; inboxId: unknown }): boolean => execution === "submitted" &&
+    submitted.abandon(agent, () => { execution = undefined; batch.abandon(); idleGate.submissionAbandoned(); }, match);
   let lastTurnWasCommand = false;
   const replyCheck = new ReplyCheck();
   let turnEnd: Promise<void> | undefined; // the last out-of-band close, whose position read must answer before a next turn
@@ -585,6 +589,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     if (check) parts.unshift(check.text);
     if (boot === undefined && override === undefined && ids.length === 0 && turnIds.length === 0 && !check) { batch.abandon(); return nothingToSend(); }
     const text = parts.join("\n\n");
+    const inboxId = ownerMessageId(randomUUID());
+    const mine = submitted.posted(id, inboxId, turnIds, () => check?.restore());
+    let cancelledInFlight = false;
     replyCheck.submitted(carried);
     execution = "submitted";
     submission++;
@@ -600,9 +607,12 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       try {
         await opencodeApi(
           `/api/session/${encodeURIComponent(id)}/prompt`,
-          { method: "POST", body: JSON.stringify({ text }) },
+          { method: "POST", body: JSON.stringify({ id: inboxId, text }) },
           10_000,
         );
+        // Abandoned while the POST was answering: its turns are already released, and the drive
+        // its cancellation asked for declined while this POST was in flight.
+        if (!submitted.holds(mine)) return void (cancelledInFlight = true);
         // An end recorded since the send is newer than the last turn's, because `ended` moves only
         // forward, and an end with no log position cannot be ordered at all. That turn may be the
         // once task's own, already over, or one the host ran meanwhile, and nothing here tells which.
@@ -612,6 +622,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         if (boot !== undefined) bootPrompt = undefined;
         else if (override !== undefined) pendingMention = false;
       } catch (e) {
+        if (!submitted.holds(mine)) return void (cancelledInFlight = true);
+        submitted.clear();
         // A once task in a submission that failed after it may have reached the server is sealed and
         // reported, never sent again.
         agent.releaseTurns(turnIds);
@@ -626,6 +638,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       }
     })();
     await submitting;
+    if (cancelledInFlight) void drive();
   }
 
   /** The batch opens empty, so neither the inbox nor the prompt hook's prefix rides the command's
@@ -634,6 +647,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
    *  {@link COMMAND_TURN_START_MS} after the answer. */
   async function driveCommand(): Promise<void> {
     if (!batch.surface([])) return;
+    submitted.clear();
     execution = "submitted";
     replyCheck.submitted([]);
     const mine = ++submission;
@@ -838,6 +852,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   const loopSeat = {
     agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn, sessionSteer, idleGate, unboundDeletions,
     ack: () => batch.ack(), abandon: () => batch.abandon(),
+    inboxCancelled: (session: unknown, inboxId: unknown) => { if (abandonSubmitted({ session, inboxId })) void drive(); },
     state: {
       get sessionID() { return sessionID; }, set sessionID(v) { sessionID = v; },
       get execution() { return execution; }, set execution(v) { execution = v; },
@@ -1001,6 +1016,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
   ack(): void;
   abandon(): void;
+  inboxCancelled?(session: unknown, inboxId: unknown): void;
   state: Opencode2LoopState;
 }, gate: LoopGate): Promise<void> {
   const { state } = seat;
@@ -1036,8 +1052,13 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
   ack(): void;
   abandon(): void;
+  inboxCancelled?(session: unknown, inboxId: unknown): void;
 }, state: Opencode2LoopState): Promise<void> {
   switch (ev.type) {
+    case "session.inbox.cancelled":
+      // OpenCode cancelled a pending inbox item; the seat's own submitted prompt is matched by id.
+      seat.inboxCancelled?.(data.sessionID, data.inboxID);
+      break;
     case "session.created": {
       if (data.parentID) break;
       const id = data.sessionID as string | undefined;

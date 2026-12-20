@@ -4,6 +4,7 @@ import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CONVERSATION_BASELINE } from "@cotal-ai/core";
 import { ApprovalRequired } from "@cotal-ai/connector-core";
 import { setupCotal } from "../src/plugin2.js";
 import { approvalNotice, createOpenCodePersonalHost, NOTICE, openCodeSessionOf, personalModeOn, setupPersonal, wakeNotice } from "../src/personal2.js";
@@ -81,6 +82,13 @@ try {
   const asked = await connect!.execute({ name: "oc_chat" }, { sessionID: B });
   const last = calls().at(-1)!;
   check("a call in a session connects that session only", asked.content.includes(ID) && last[last.indexOf("--session") + 1] === B);
+  const provisions = (): string[][] => calls().filter((c) => c[1] === "provision");
+  const plain = provisions().at(-1)!;
+  check("a plain connect in a personal OpenCode chat asks the authority to suggest spawn and run", plain.includes("--suggest") && !plain.includes("--selection"));
+  await connect!.execute({ name: "oc_chat", capabilities: [] }, { sessionID: B });
+  const baseline = provisions().at(-1)!;
+  check("an empty capabilities list alone asks for neither: the baseline request and no suggestion",
+    !baseline.includes("--suggest") && baseline[baseline.indexOf("--selection") + 1] === JSON.stringify(CONVERSATION_BASELINE));
   await stop();
 
   const wake = wakeNotice("conn-1");

@@ -18,7 +18,7 @@ import { AgentPresence } from "../../connector-core/src/agent-presence.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { dispatchOpencode2Event } from "../src/plugin2.js";
 import type { OpenCode2Event } from "../src/opencode2-types.js";
-import { admittedChanged, IdleGate, opencodeSessionSteer, applyRootStatus, ownsPresence, SESSION_STEER_STOP_MS, UnboundDeletions, type RootStatus, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
+import { admittedChanged, IdleGate, opencodeSessionSteer, applyRootStatus, ownsPresence, SESSION_STEER_STOP_MS, SubmittedPrompt, UnboundDeletions, type RootStatus, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 const { check, finish } = createSuite();
@@ -619,6 +619,66 @@ const settleAll = async () => { for (let i = 0; i < 8; i++) await flush(); };
   b.gate.submissionAbandoned();
   await settleAll();
   check("the same with B's submission failing before start: A's goal yields done once, B's none", JSON.stringify(b.yielded) === '["goal-A:done"]', b.yielded);
+}
+
+// ── a prompt only submitted is abandoned, never yielded done, at deletion or cancellation (U12, U13) ──
+/** The deferred-end seat above, with B submitted through the shipped `SubmittedPrompt`, and its
+ *  abandonment wired as plugin2 wires it: the turns released and unsurfaced, the execution cleared,
+ *  the gate told. Execution A has ended during a steer, and B's POST was answered. */
+async function submittedSeat() {
+  const b = boundarySeat();
+  await b.presence.setStatus("working");
+  await b.gate.turnEnded();
+  let execution: "submitted" | "running" | undefined = "submitted";
+  const released: string[] = [];
+  const submitted = new SubmittedPrompt();
+  submitted.posted("ses_R", "msg_B", ["goal-B"], () => {});
+  b.turns.set("goal-B", { goalId: "goal-B", surfaced: true });
+  b.settle();
+  b.gate.settled("submitted");
+  await settleAll();
+  const agent = {
+    releaseTurns: (ids: readonly string[]) => { released.push(...ids); },
+    unsurfaceTurns: (ids: readonly string[]) => { for (const id of ids) { const t = b.turns.get(id); if (t) t.surfaced = false; } },
+  };
+  let drives = 0;
+  const abandon = (match?: { session: unknown; inboxId: unknown }) => execution === "submitted" &&
+    submitted.abandon(agent, () => { execution = undefined; b.gate.submissionAbandoned(); }, match);
+  const seat = {
+    agent: {} as never, safeStatus: async () => {}, completeTurn: async () => {}, ack: () => {}, abandon: () => {},
+    inboxCancelled: (session: unknown, inboxId: unknown) => { if (abandon({ session, inboxId })) drives++; },
+  };
+  const cancel = (sessionID: string, inboxID: string) =>
+    dispatchOpencode2Event({ type: "session.inbox.cancelled", data: { sessionID, inboxID } } as OpenCode2Event, { sessionID, inboxID }, seat as never, { sessionID: "ses_R" } as never);
+  return { ...b, released, abandon, cancel, execution: () => execution, drives: () => drives };
+}
+{
+  // U12: the root is deleted while B is only submitted. plugin2's `deleted` abandons B, then the gate's sessionGone.
+  const b = await submittedSeat();
+  b.abandon();
+  await b.gate.sessionGone();
+  // plugin2's session.deleted handler publishes offline after this.
+  const yieldedBeforeOffline = [...b.yielded];
+  await settleAll();
+  check("A ends during a steer, B is submitted and answered, the root is deleted: A yields done once, B nothing",
+    JSON.stringify(b.yielded) === '["goal-A:done"]' && b.released.includes("goal-B") && b.execution() === undefined, { yielded: b.yielded, released: b.released });
+  check("A's end went out before offline", JSON.stringify(yieldedBeforeOffline) === '["goal-A:done"]', yieldedBeforeOffline);
+}
+{
+  // U13: OpenCode cancels B's inbox item before any start.
+  const b = await submittedSeat();
+  await b.cancel("ses_R", "msg_B");
+  await settleAll();
+  check("session.inbox.cancelled for B's id before any start: A yields done once, B nothing, execution cleared, the seat drives again",
+    JSON.stringify(b.yielded) === '["goal-A:done"]' && b.released.includes("goal-B") && b.execution() === undefined && b.drives() === 1, { yielded: b.yielded, drives: b.drives() });
+}
+{
+  const b = await submittedSeat();
+  await b.cancel("ses_R", "msg_other");
+  await b.cancel("ses_other", "msg_B");
+  await settleAll();
+  check("control: a cancellation for another inbox id or another session changes nothing",
+    b.yielded.length === 0 && b.released.length === 0 && b.execution() === "submitted" && b.drives() === 0, { yielded: b.yielded, drives: b.drives() });
 }
 
 // ── a deletion of the root before managed adoption counts, whatever is provisionally bound (U9, U11) ──
