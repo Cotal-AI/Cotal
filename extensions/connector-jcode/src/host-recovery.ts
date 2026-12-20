@@ -16,18 +16,20 @@ export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_R
   watchClient: (connected: JcodeClient) => void;
 };
 
+/** A connector line that ends the seat, naming the last turn error while no turn has succeeded
+ *  since it. Put that error before the recovery error so it remains visible if the manager cuts
+ *  the end of the line. */
+const endingLineOf = (lastTurnError: string | undefined, reason: string, recoveryError?: string): string =>
+  lastTurnError === undefined
+    ? `[cotal-jcode] ${reason}${recoveryError === undefined ? "" : `: ${recoveryError}`}\n`
+    : `[cotal-jcode] ${reason}; last turn error: ${lastTurnError}` +
+      `${recoveryError === undefined ? "" : `; recovery error: ${recoveryError}`}\n`;
+
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
   const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
 
-  /** A connector line that ends the seat, naming the last turn error while no turn has succeeded
-   *  since it. Put that error before the recovery error so it remains visible if the manager cuts
-   *  the end of the line. */
-  const endingLine = (reason: string, recoveryError?: string): string =>
-    hostState.lastTurnError === undefined
-      ? `[cotal-jcode] ${reason}${recoveryError === undefined ? "" : `: ${recoveryError}`}\n`
-      : `[cotal-jcode] ${reason}; last turn error: ${hostState.lastTurnError}` +
-        `${recoveryError === undefined ? "" : `; recovery error: ${recoveryError}`}\n`;
+  const endingLine = (reason: string, recoveryError?: string): string => endingLineOf(hostState.lastTurnError, reason, recoveryError);
 
   /**
    * A provider stall can take down Jcode's bridge while leaving the private session and its inbox
