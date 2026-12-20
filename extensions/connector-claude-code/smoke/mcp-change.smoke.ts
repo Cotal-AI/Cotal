@@ -18,8 +18,8 @@ const defn = (name = "docs", over: Record<string, unknown> = {}) => ({
 });
 const open = () => {};
 const create = (name = "docs", replace?: string, fence = open) =>
-  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, ...(replace ? { replace } : {}) });
-const remove = (resourceId: string) => ({ key: key(2), op: "remove" as const, persistence: "session" as const, resourceId, fence: open });
+  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, expired: () => false, ...(replace ? { replace } : {}) });
+const remove = (resourceId: string) => ({ key: key(2), op: "remove" as const, persistence: "session" as const, resourceId, fence: open, expired: () => false });
 const refusal = async (p: Promise<unknown>) => p.then(() => "ok", (e: unknown) => e instanceof McpRefused ? e.reason : "unknown");
 
 /** A fake Claude Code: a static set of loaded servers plus the dynamic set `mcp_set_servers` holds. */

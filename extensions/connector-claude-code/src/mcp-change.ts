@@ -156,6 +156,8 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
       changes: [toggle("enable"), toggle("disable"), { op: "remove", persistence: [SESSION], availability: "enabled" }],
     }),
     async apply(r: McpApplyRequest): Promise<McpEvidence> {
+      // The lane gave this change up before it was handed over: no native call at all.
+      if (r.expired()) throw new McpRefused("busy");
       if (r.persistence !== "session" || r.op === "enable" || r.op === "disable" || stale) throw new McpRefused("locked");
       if (o.exclusive && r.op === "create") throw new McpRefused("locked");
       return r.op === "create" ? create(r) : remove(r);

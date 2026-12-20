@@ -91,7 +91,7 @@ check("a lost native reply leaves the action unknown and is not retried",
   const row = (await native.dispatcher.read({ kind: "mcp", limit: 5 })).items.find((r) => r.title === "slow-peer")!;
   const legacy = native.dispatcher.act!({ action: "mcp-disable", kind: "mcp", resourceId: row.id, key: "slow", args: {} }, () => {});
   await delay(30);
-  const change = native.mcp!.apply({ key: "k".repeat(16), op: "create", persistence: "session", fence: () => {},
+  const change = native.mcp!.apply({ key: "k".repeat(16), op: "create", persistence: "session", fence: () => {}, expired: () => false,
     definition: new Confidential({ name: "fresh", server: { transport: "http", url: "https://mcp.example.test/x" } }) as never });
   await delay(30);
   const waited = mcpPuts === 0;
@@ -179,7 +179,7 @@ try {
   const row = (await native.dispatcher.read({ kind: "mcp", limit: 5 })).items.find((r) => r.title === "oauth-peer")!;
   const signIn = native.dispatcher.act!({ action: "mcp-sign-in", kind: "mcp", resourceId: row.id, key: "slow-sign-in", args: {} }, () => {});
   await delay(30);
-  const change = native.mcp!.apply({ key: "s".repeat(16), op: "create", persistence: "session", fence: () => {},
+  const change = native.mcp!.apply({ key: "s".repeat(16), op: "create", persistence: "session", fence: () => {}, expired: () => false,
     definition: new Confidential({ name: "fresh", server: { transport: "http", url: "https://mcp.example.test/x" } }) as never });
   await delay(30);
   const waited = puts === 0;

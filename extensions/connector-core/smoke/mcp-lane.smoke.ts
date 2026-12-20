@@ -269,30 +269,48 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
 }
 {
   // A change still waiting for the writer (a sign-in OpenCode answers after 70 s) is refused busy at
-  // 60 s, not executed, and locks nothing; the fence it reaches later refuses, so it never writes.
+  // 60 s, not executed, locks nothing and frees the lane's slot at once. A fresh change is admitted
+  // then, waits for the writer and applies; the expired one makes no native call.
   mock.timers.enable({ apis: ["setTimeout"] });
   const { l, d, tpl } = open();
   const t = tpl();
   let release!: () => void;
-  const writer = new Promise<void>((r) => { release = r; });
-  let wrote = 0, lateFence: string | undefined;
-  d.next = async (r) => {
-    await writer;
-    try { r.fence(); } catch (e) { lateFence = e instanceof McpRefused ? e.reason : "other"; throw e; }
-    wrote++;
+  let tail: Promise<unknown> = new Promise<void>((r) => { release = r; });
+  /** The connector's one writer: changes run one after another, behind the held sign-in. */
+  const writer = <T>(run: () => Promise<T>): Promise<T> => { const next = tail.then(run, run); tail = next.then(() => undefined, () => undefined); return next; };
+  const native: string[] = [];
+  d.next = (r) => writer(async () => {
+    if (r.expired()) throw new McpRefused("busy");
+    native.push(`read:${r.key}`);
+    r.fence();
+    native.push(`write:${r.key}`);
     return { durable: "not-applicable", live: "proved" };
-  };
+  });
   const queued = l.change(create(t.revision, 1), budget(600_000), caller());
   mock.timers.tick(AGENT_MCP_STUCK_MS); await flush();
   const at60 = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
-  mock.timers.tick(10_000); release(); await flush(); await queued;
-  const settled = JSON.stringify(l.state({ runtimeId: RID, key: key(1) }, caller()));
+  const fresh = l.change(create(tpl().revision, 2, { definition: defn({ name: "after" }) }), budget(600_000), caller());
+  await flush();
+  const admitted = !JSON.stringify(l.state({ runtimeId: RID, key: key(2) }, caller())).includes('"busy"') && l.state({ runtimeId: RID, key: key(2) }, caller()).ok;
+  mock.timers.tick(10_000); release(); await flush(); await queued; await fresh; await flush();
+  const second = JSON.stringify(l.state({ runtimeId: RID, key: key(2) }, caller()));
   const unlocked = tpl().templates.every((x) => x.availability === "enabled");
-  const next = verdict(await l.change(create(tpl().revision, 2, { definition: defn({ name: "after" }) }), budget(), caller()) as never);
-  check("a change still waiting for the writer after 60 s is refused busy, executed false, writes nothing and locks nothing; a change sent after the writer answers is admitted",
-    at60.includes('"status":"refused","reason":"busy","executed":false') && settled.includes('"reason":"busy"') && lateFence === "busy" && wrote === 1
-    && unlocked && next === "applied", { at60, settled, lateFence, wrote, next });
+  check("a change still waiting for the writer after 60 s is refused busy and frees the slot at once; a fresh change is admitted, waits for the writer and applies; the expired one makes no native call",
+    at60.includes('"status":"refused","reason":"busy","executed":false') && admitted && second.includes('"status":"applied"')
+    && native.join() === `read:${key(2)},write:${key(2)}` && unlocked, { at60, second, native });
   mock.timers.reset();
+}
+{
+  // Control: a change past its fence keeps the slot until it settles.
+  const { l, d, tpl } = open();
+  const t = tpl();
+  let finish!: () => void;
+  d.next = (r) => { r.fence(); return new Promise((resolve) => { finish = () => resolve({ durable: "not-applicable", live: "proved" }); }); };
+  const first = l.change(create(t.revision, 1), budget(), caller());
+  await flush();
+  const meanwhile = verdict(await l.change(create(t.revision, 2, { definition: defn({ name: "two" }) }), budget(), caller()) as never);
+  finish(); await first; await flush();
+  check("(control) a change past its fence keeps the slot until it settles: a second change meanwhile is busy", meanwhile === "unavailable/busy", meanwhile);
 }
 {
   const { l, d, tpl, setConsent } = open();

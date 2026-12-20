@@ -8839,7 +8839,7 @@ change waits for neither, and neither waits for it. One change is with the harne
 agent's own native call returns or fails without proof, the change settles as
 `{ status: "unknown", final: true }`: check the server. When that call has not returned after 60 s,
 the change settles the same way and every cell is locked until the runtime restarts. A change still waiting for the writer
-after 60 s is refused `busy`, is not executed, and locks nothing. On OpenCode the `native-action` MCP
+after 60 s is refused `busy`, is not executed, locks nothing, and frees the slot at once. On OpenCode the `native-action` MCP
 actions, sign-in included, and `mcp-change` share one writer, which holds until OpenCode answers, and
 `live: proved` means a row of that name is at the agent's location after the write; OpenCode does not
 report which definition a row runs, and a plugin or policy can change it. A Claude Code seat whose last
