@@ -271,10 +271,13 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
     },
     async sessions(query) {
       const read = sessionRows(await ask("native", { kind: "sessions" }));
-      if (query.position === undefined) sessions = read;
-      else for (const [k, v] of read) sessions.set(k, v);
       const rows = [...read.values()].map((s) => s.row);
-      return page(query, digest(["sessions", rows]), rows);
+      // The lookup changes only once the lane admits this page.
+      const commit = (): void => {
+        if (query.position === undefined) sessions = read;
+        else for (const [k, v] of read) sessions.set(k, v);
+      };
+      return { ...page(query, digest(["sessions", rows]), rows), commit };
     },
     async history(query) {
       const owned = query.resourceId === undefined ? undefined : sessions.get(query.resourceId);
