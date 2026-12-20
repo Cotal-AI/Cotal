@@ -374,6 +374,7 @@ if (process.platform === "linux") {
   for (const [label, seats] of [
     ["both", recording()],
     ["hold-only", (calls: string[]): SeatCallbacks => ({ async holdHandoffSeats() { calls.push("hold-seats"); } })],
+    ["release-only", (calls: string[]): SeatCallbacks => ({ async releaseHandoffSeats() { calls.push("release-seats"); } })],
     ["neither", (): SeatCallbacks => ({})],
   ] as const) {
     let probe: Reply | undefined;
@@ -382,17 +383,23 @@ if (process.platform === "linux") {
   }
   const refusedBeforeCheck = (label: string) => outcomes[label]?.probe?.ok === false && outcomes[label]?.probe?.error?.code === "HANDOFF_UNAVAILABLE"
     && !outcomes[label]!.calls.includes("prepare");
-  check("m15: a service with only the seat hold, or with neither seat callback, refuses the probe HANDOFF_UNAVAILABLE before any check",
-    refusedBeforeCheck("hold-only") && refusedBeforeCheck("neither"), outcomes);
+  check("m15: a service with only the seat hold, only the seat release, or neither, refuses the probe HANDOFF_UNAVAILABLE before any check",
+    refusedBeforeCheck("hold-only") && refusedBeforeCheck("release-only") && refusedBeforeCheck("neither"), outcomes);
   check("m15 control: a service with both seat callbacks holds the handoff and the seats",
     outcomes.both?.probe?.ok === true && outcomes.both.calls.includes("prepare") && outcomes.both.calls.includes("hold-seats"), outcomes.both);
 
   // m4: a verified commit keeps the seat holds. Its control, on the same harness, is a probe whose connection closes
-  // with no commit: that gives the seats back once.
-  const givenBack = await retainHarness("m4-closed", recording(), async (ask, close) => {
+  // with no commit: that gives the seats back once, and only after the close. "answered" and "closed" mark the
+  // boundaries in the same record. The give-back runs in the background, so the control waits for its frame; the
+  // ceiling only ends the suite if it never comes.
+  const givenBack = await retainHarness("m4-closed", recording(), async (ask, close, calls) => {
     await ask({ id: "probe", op: "daemon-retain-stop" });
-    close();
+    calls.push("answered");
+    // A pause before the close, so a give-back that wrongly follows the probe itself lands before "closed".
     await settle();
+    calls.push("closed");
+    close();
+    for (let i = 0; i < 300 && !calls.slice(calls.indexOf("closed")).includes("release-seats"); i++) await new Promise(resolve => setTimeout(resolve, 50));
   });
   let probe: Reply | undefined, commit: Reply | undefined;
   const committed = await retainHarness("m4-placed", recording(), async ask => {
@@ -403,8 +410,10 @@ if (process.platform === "linux") {
   check("m4: the probe holds the seats after the handoff, and a verified commit keeps that hold: no release, no abort, a retaining close",
     probe?.ok === true && commit?.ok === true && committed.indexOf("prepare") < committed.indexOf("hold-seats")
       && !committed.includes("release-seats") && !committed.includes("abort") && committed.includes("close:true"), committed);
-  check("m4 control: a probe whose connection closes with no commit gives the seats back once",
-    givenBack.filter(call => call === "release-seats").length === 1 && givenBack.filter(call => call === "abort").length === 1, givenBack);
+  const after = (call: string) => givenBack.indexOf(call) > givenBack.indexOf("closed");
+  check("m4 control: a probe whose connection closes with no commit gives the seats back once, after the close and not before",
+    givenBack.filter(call => call === "release-seats").length === 1 && givenBack.filter(call => call === "abort").length === 1
+      && after("release-seats") && after("abort") && !givenBack.slice(givenBack.indexOf("answered"), givenBack.indexOf("closed")).includes("release-seats"), givenBack);
 
   let refused: Reply | undefined;
   const refusedCalls = await retainHarness("m3s", recording(async () => { throw new Error("a hosted Manager in beta could not hold its seats: effect-in-flight"); }),
