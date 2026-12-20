@@ -8,6 +8,7 @@ import { connectSteerClient } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { BRIDGE_RECOVERY_WINDOW_MS, permanentBridgeRecoveryFailure } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
+import { settleNative } from "./turn-ledgers.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
 export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
@@ -63,9 +64,9 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.nativeTreePreserved = preserveInstance;
     releaseUnansweredSteers();
     if (!preserveInstance) {
-      agent.releaseInFlight([...hostState.surfacedIds, ...hostState.nativeIds]);
+      agent.releaseInFlight(hostState.surfacedIds);
       hostState.surfacedIds = []; // a new tree redrives the durable batch, unlike a client-only replacement
-      hostState.nativeIds = [];
+      settleNative(hostState, agent, "release");
     }
     // Same reasoning: the replacement redrives the durable batch, so reservations held against the
     // lost bridge must not keep those items unselectable on the new one.

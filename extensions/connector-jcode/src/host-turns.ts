@@ -32,7 +32,7 @@ import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
 import { retireOnLostReply, steerGate, stoppedBeforeTurn } from "./session-steer-host.js";
-import { acceptedKey, settleNative } from "./turn-ledgers.js";
+import { acceptedKey, type NativeLedger } from "./turn-ledgers.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -58,7 +58,7 @@ export interface HostTurnState {
   /** What the host run carries and what the session accepts while that run is dispatched. */
   surfacedIds: string[];
   /** What the session accepts while no host run is dispatched: the native turn's, settled by its end. */
-  nativeIds: string[];
+  native: NativeLedger;
   plainSends: number;
   nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
@@ -136,7 +136,7 @@ export interface HostTurnDeps {
   onceAccepted: (on: JcodeClient, session: string, withinMs: number) => Promise<void>;
   heldReservations: Set<Set<string>>;
   releaseUnheldReservations: () => void;
-  promoteToSurfaced: (keys: string[]) => void;
+  promoteToSurfaced: (keys: string[], into?: NativeLedger) => void;
   reserveForHandover: (keys: string[]) => (() => void) | undefined;
   stopPrivateJcode: (opts?: { skipClientClose?: boolean }) => Promise<void>;
   launchPrivateJcode: (deadline?: number) => Promise<JcodeClient>;
@@ -186,7 +186,6 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  accepted outside a host-owned turn is committed. */
   const closeTurnBoundary = (): void => {
     releaseUnansweredSteers();
-    settleNative(hostState, agent, true); // its turn is over, and a failed one already released it
     if (hostState.surfacedIds.length) {
       const committed = hostState.surfacedIds;
       hostState.surfacedIds = [];
@@ -519,6 +518,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         const injection = formatInjection(items);
         if (!injection) return;
         const current: JcodeClient = hostState.client;
+        // The native turn this steer is written into settles it, even if it is accepted after that end.
+        const into = hostState.native;
         // Reserve BEFORE the write, and reserve in the RESERVATION set rather than the accepted
         // ledger. `surfacedIds` is what the turn boundary acks. Resolving `sendMessage`/`softInterrupt`
         // does not by itself prove the session took the text (the SDK's acceptance wait RESOLVES on
@@ -544,7 +545,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
           // The SDK emits a correlated reply as an event after its waiter times out. Only this
           // still-owned request's positive reply promotes it; the normal turn boundary still acks.
           if (!unansweredSteers.has(release) || hostState.client !== current) return;
-          if (accepted) promoteToSurfaced(keys);
+          if (accepted) promoteToSurfaced(keys, into);
           release();
         });
         dispose = pending.dispose;
@@ -567,13 +568,14 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.softInterruptFailed = false;
         // If the turn closed or the client was replaced while acceptance was in flight, retain the
         // inbox copy. Jcode may also have queued it, so this deliberately chooses at-least-once.
-        if (!turnBusy() || hostState.client !== current) {
+        if (hostState.client !== current || (!turnBusy() && !into.outcome)) {
           release();
           return;
         }
-        // Accepted by the live session: promote the reservation into the accepted ledger, which the
-        // containing turn's clean boundary will ack. Promotion and release are exclusive.
-        promoteToSurfaced(keys);
+        // Accepted by the live session: promote the reservation into the ledger of the turn it was
+        // written into, which that turn's end settles, now if it already ended. Promotion and
+        // release are exclusive.
+        promoteToSurfaced(keys, into);
         release();
       }
     } catch (error) {
