@@ -111,6 +111,12 @@ const RUN_ROW_SCHEMA = {
       properties: { by: { type: "string" }, reason: { type: "string" } },
     },
     revocationUnreadable: { type: "string" },
+    // The admission record's `caller` and nothing else of it: closed here so no other admitted
+    // member can ride out on a read.
+    startedBy: {
+      type: "object", additionalProperties: false, required: ["owner", "actor", "uid"],
+      properties: { owner: { type: "string" }, actor: { type: "string" }, uid: { type: "string" }, generation: { type: "string" } },
+    },
   },
 } as const;
 const RUN_PAGE_STATUS_SCHEMA = {
@@ -164,6 +170,7 @@ export const RUN_STATUS_OUTPUT_SCHEMA = {
     revocationUnreadable: RUN_ROW_SCHEMA.properties.revocationUnreadable,
     programHash: RUN_ROW_SCHEMA.properties.programHash,
     programUnreadable: { type: "string" },
+    startedBy: RUN_ROW_SCHEMA.properties.startedBy,
     // The language's own outline rows, opaque here as the record halves below are.
     outline: { type: "array", items: { type: "object" } },
     outlineUnreadable: { type: "string" },

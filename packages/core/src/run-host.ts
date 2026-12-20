@@ -15,7 +15,7 @@ import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import type { Extension } from "./registry.js";
 import type { RunSpecValue, RunStatusValue } from "./run-record.js";
-import type { RunAdmissionView } from "./run-admission.js";
+import type { RunAdmissionView, RunStartedBy } from "./run-admission.js";
 
 /** The kind every run host registers under. */
 export const RUN_HOST_KIND = "run-host";
@@ -186,6 +186,10 @@ export interface RunListRow {
   /** Why the host could not read the run's revocation marker. The row is then not known to be
    *  unrevoked, and a renderer must not print the record's state as if it were. */
   readonly revocationUnreadable?: string;
+  /** Who started the run, the admission record's `caller` (SPEC 14.8). A serving host adds it only
+   *  for a reader whose own attested owner is that caller's owner, and a run whose admission it
+   *  cannot read or parse carries none, so an absent field names nothing. */
+  readonly startedBy?: RunStartedBy;
 }
 
 /** Opt-in diagnostic inventory. A cursor is continuation data, not authority or absence proof. */
@@ -322,6 +326,8 @@ export interface RunStatusView {
   /** On a paged read, the journal's row count; `journal` then holds the rows from the requested
    *  offset that fit in one reply. */
   readonly journalTotal?: number;
+  /** Who started the run, as the run list carries it for that run (SPEC 14.8). */
+  readonly startedBy?: RunStartedBy;
 }
 
 /** A paged journal read: the rows from `offset` that fit in one reply. */

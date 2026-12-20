@@ -91,6 +91,12 @@ export interface RunAdmission {
   readonly delegation?: RunDelegation;
 }
 
+/** Who a run was started by, as its admission record names them: the admitted caller's principal
+ *  triple plus the generation the broker pinned on the versioned rail (SPEC 14.8). It is the
+ *  record's `caller` value itself, so a run answer that carries it carries no other admitted
+ *  member. A local admission records no generation. */
+export type RunStartedBy = EpCaller & { readonly generation?: string };
+
 export interface RunRevocation {
   readonly version: 1;
   readonly runId: string;

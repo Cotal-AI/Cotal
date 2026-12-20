@@ -1188,9 +1188,13 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
  *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
  *
- *  66 = `agent-apps` reads installed application versions from the owning service. */
+ *  66 = `agent-apps` reads installed application versions from the owning service.
+ *
+ *  67 = a `run-ps` row and the `run-status` view carry `startedBy`, the run admission's `caller`,
+ *  for a reader of that caller's own owner. Both output schemas are closed, so a revision-66
+ *  contract rejects a reply that carries it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

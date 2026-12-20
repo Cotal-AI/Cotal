@@ -48,6 +48,7 @@ import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRec
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
 import { startedBy } from "./run-resume-caller.js";
+import { listStartedBy, statusStartedBy } from "./run-started-by.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -844,8 +845,10 @@ export class RunHosting {
     const endpoint = args.endpoint ?? this.ctx.endpoint;
     if (args.journal !== undefined && ctx?.replyFits === undefined) throw new EpEnvelopeError("failed-precondition", "this serving path cannot measure a journal page");
     const context = ctx?.replyFits === undefined ? undefined : { replyFits: ctx.replyFits };
-    const view = await this.withOperator({ endpoint, runId: args.runId }, (planes, _kv, takeoverId) =>
-      host.status(planes, { endpoint, runId: args.runId, takeoverId, ...(args.journal !== undefined ? { journal: args.journal } : {}), ...(args.outline === true ? { outline: true } : {}) }, context));
+    const view = await this.withOperator({ endpoint, runId: args.runId }, async (planes, _kv, takeoverId) => {
+      const read = await host.status(planes, { endpoint, runId: args.runId, takeoverId, ...(args.journal !== undefined ? { journal: args.journal } : {}), ...(args.outline === true ? { outline: true } : {}) }, context);
+      return read === undefined ? undefined : await statusStartedBy(planes, endpoint, args.runId, ctx?.subject.caller, read);
+    });
     if (view === undefined) throw new EpEnvelopeError("not-found", `run ${args.runId}: no record on endpoint ${endpoint}`);
     return view;
   }
@@ -857,7 +860,7 @@ export class RunHosting {
     const host = this.host();
     const scope = args.endpoint !== undefined ? { endpoint: args.endpoint } : {};
     if (args.page === undefined)
-      return await this.withOperator(scope, (planes) => host.list(planes, scope));
+      return await this.withOperator(scope, async (planes) => listStartedBy(planes, ctx?.subject.caller, await host.list(planes, scope)));
     if (host.listPage === undefined || ctx?.replyFits === undefined)
       throw new EpEnvelopeError("failed-precondition", "this host does not support diagnostic inventory pages");
     const page = args.page;
