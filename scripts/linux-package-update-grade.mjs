@@ -342,8 +342,9 @@ export function consumerLayout(subject) {
 /**
  * The refused consumer's stream, as a closed word, compared only with the stream core's exported builders (passed in as `builders`)
  * name for the seat's own space: its DM stream (dmStream), its Plane-3 delivery stream (dlvStream), or the chat stream its
- * chat-history reader reads (chatStream; provision-permissions.ts :466, :494). Anything else is other. Core exports no builder for
- * the presence bucket's stream (provision-permissions.ts :468 builds it inline from presenceBucket), so that word is not offered.
+ * chat-history reader reads (chatStream; provision-permissions.ts :466, :494), or the space's task stream (taskStream,
+ * subjects.ts :999). Anything else is other. Core exports no stream builder for the presence or channel-registry KV buckets, only
+ * presenceBucket and channelBucket (provision-permissions.ts :468-469 build the streams inline), so those words are not offered.
  * Self-contained, so the seat runs it.
  */
 export function consumerStreamWord(subject, builders, space) {
@@ -354,12 +355,13 @@ export function consumerStreamWord(subject, builders, space) {
   if (!two && t[3] !== 'INFO' && t[3] !== 'CREATE' && t[3] !== 'DELETE') return 'stream not read for this op';
   const stream = t[two ? 5 : 4];
   for (const [build, word] of [[builders.dmStream, 'the seat\'s DM stream'], [builders.dlvStream, 'the seat\'s delivery stream'],
-    [builders.chatStream, 'the seat\'s chat-history stream']]) {
+    [builders.chatStream, 'the seat\'s chat-history stream'], [builders.taskStream, 'the space\'s task stream']]) {
     try { if (stream === build(space)) return word; } catch { /* no builder answer is not a match */ }
   }
   return 'other';
 }
-const consumerStreamWords = new Set(['the seat\'s DM stream', 'the seat\'s delivery stream', 'the seat\'s chat-history stream', 'other',
+const consumerStreamWords = new Set(['the seat\'s DM stream', 'the seat\'s delivery stream', 'the seat\'s chat-history stream',
+  'the space\'s task stream', 'other',
   'stream not read for this op', 'not a consumer subject']);
 
 /**
@@ -399,6 +401,8 @@ export function readerNameWord(refusal, connections, builders, seat) {
     catch { return []; }
   })();
   if (own.includes(name)) return 'the seat\'s own consumer';
+  // The role's task durable, for the role the seat announces, by core's taskDurable (subjects.ts :1135).
+  try { if (seat?.role !== undefined && name === builders.taskDurable(seat.role)) return 'the role\'s task durable'; } catch { /* no builder answer is not a match */ }
   const namesOf = info => {
     try {
       const id = builders.calloutReaderId(info.server_id, info.client_id);
@@ -421,7 +425,7 @@ export function readerNameWord(refusal, connections, builders, seat) {
   return readerShaped ? 'a history-reader name for another reader id' : 'other';
 }
 const readerNameWords = new Set(['current connection', 'an earlier connection', 'a history-reader name for another reader id',
-  'the seat\'s own consumer', 'other', 'name not read for this op', 'not a consumer subject', 'unread']);
+  'the seat\'s own consumer', 'the role\'s task durable', 'other', 'name not read for this op', 'not a consumer subject', 'unread']);
 const consumerOpWords = new Set(['INFO', 'CREATE', 'DURABLE.CREATE', 'DELETE', 'MSG.NEXT', 'other', 'not a consumer subject']);
 
 function frameWord(frame, allowed = seatFrameFiles) {
