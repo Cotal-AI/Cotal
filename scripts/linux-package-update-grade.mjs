@@ -123,6 +123,111 @@ const seatCrashOrigins = new Set(['uncaughtException', 'unhandledRejection']);
 export const bearerFailures = [['timeout', 'the bearer command timed out after '], ['killed', 'the bearer command was killed by '], ['exit', 'the bearer command exited with code ']];
 const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
 
+// The files @cotal-ai/core's dist and the @nats-io packages ship, the only places a crash frame is named. A cell checks these
+// lists against the installed packages, so a new or removed file fails there rather than reading as "other" unnoticed.
+export const seatFrameFiles = {
+  core: new Set([
+    'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
+    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agui-kind.js',
+    'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-store.js', 'artifact.js',
+    'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
+    'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-floor.js', 'broker-identity.js',
+    'broker-tls.js', 'browser-control.js', 'browser-validators-build.js', 'canonical-json.js', 'canonical.js',
+    'channel-grants.js', 'channel-policy.js', 'channels.js', 'checkpoint-answer.js', 'cleanup.js', 'command.js',
+    'connection-cleanup.js', 'connector-config.js', 'connector-setup.js', 'connector.js', 'contract-manifest.js',
+    'contract-validator.js', 'control-exchange.js', 'conversation-approval.js', 'conversation-selection.js',
+    'creds-authenticator.js', 'deadline.js', 'delegated-recovery.js', 'deprovision.js', 'digest-id.js',
+    'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-kv.js',
+    'display-label-record.js', 'display-label-reply.js', 'dm-address-fence.js', 'endpoint-action.js', 'endpoint-anycast.js',
+    'endpoint-auth-digest.js', 'endpoint-binding.js', 'endpoint-boot-memberships.js', 'endpoint-call.js', 'endpoint-caller.js',
+    'endpoint-capability-policy.js', 'endpoint-channel-discovery.js', 'endpoint-channel-registry-state.js',
+    'endpoint-channel-route.js', 'endpoint-checkpoint.js', 'endpoint-cluster.js', 'endpoint-connection-state.js',
+    'endpoint-connection.js', 'endpoint-consumers.js', 'endpoint-contract-store.js', 'endpoint-control-plane.js',
+    'endpoint-coverage.js', 'endpoint-credential-state.js', 'endpoint-credentials.js', 'endpoint-delivery-frame.js',
+    'endpoint-delivery-lease.js', 'endpoint-delivery-plane.js', 'endpoint-delivery-state.js', 'endpoint-deregister.js',
+    'endpoint-describe-observation.js', 'endpoint-dial.js', 'endpoint-discovery.js', 'endpoint-durable-backstop.js',
+    'endpoint-durable.js', 'endpoint-effects.js', 'endpoint-envelope.js', 'endpoint-epname.js', 'endpoint-error.js',
+    'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
+    'endpoint-history.js', 'endpoint-identity.js', 'endpoint-inbound.js', 'endpoint-invoke.js', 'endpoint-journal.js',
+    'endpoint-lifecycle-state.js', 'endpoint-liveness.js', 'endpoint-messages.js', 'endpoint-messaging.js',
+    'endpoint-options.js', 'endpoint-parts.js', 'endpoint-presence.js', 'endpoint-principal-serve.js', 'endpoint-provenance.js',
+    'endpoint-provisioning.js', 'endpoint-publish-denial.js', 'endpoint-receipt.js', 'endpoint-reconcile.js',
+    'endpoint-reconnect.js', 'endpoint-records.js', 'endpoint-reply-waits.js', 'endpoint-schema-diff.js', 'endpoint-serve-kv.js',
+    'endpoint-serve.js', 'endpoint-service-grant.js', 'endpoint-service-replies.js', 'endpoint-service-spec.js',
+    'endpoint-service.js', 'endpoint-session-rail.js', 'endpoint-session.js', 'endpoint-signing.js', 'endpoint-subjects.js',
+    'endpoint-subscriptions.js', 'endpoint-supervisor.js', 'endpoint-traits.js', 'endpoint-verbs.js', 'endpoint-virtual.js',
+    'endpoint-work.js', 'endpoint.js', 'environment-manager-grants.js', 'environment.js', 'event-channel.js',
+    'event-payloads.js', 'event-state.js', 'evict.js', 'fixed-options.js', 'fs-safe.js', 'goal-result-fact.js', 'grant-bound.js',
+    'identity.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
+    'jetstream-missing.js', 'kv-read-view.js', 'kv-scan.js', 'launch-artifacts.js', 'launch-choice.js', 'launch-material.js',
+    'launch.js', 'lease.js', 'lifecycle-saga.js', 'lifecycle-state.js', 'link.js', 'liveness.js', 'local-consumer-custody.js',
+    'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'members.js', 'membership-feed.js',
+    'native-connection.js', 'native-uid-custody.js', 'nkey-signer.js', 'one-line.js', 'parts.js', 'peer-label.js',
+    'permission-denied.js', 'persona-endpoints.js', 'plugin-channel-projection.js', 'plugin-channel-route.js',
+    'plugin-channel-space-state.js', 'presence-ages.js', 'presence-heartbeat.js', 'presence-text.js', 'private-tool-results.js',
+    'process-runtime.js', 'provision-jwt.js', 'provision-observer-permissions.js', 'provision-permission-builders.js',
+    'provision-permissions.js', 'provision-resources.js', 'provision-server-config.js', 'provision-service-permissions.js',
+    'provision.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
+    'registry.js', 'remote-endpoint-deregister.js', 'remote-manager-authority.js', 'remote-service-authority.js',
+    'renewal-overlap.js', 'renewal.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
+    'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
+    'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
+    'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',
+    'service-authority-limits.js', 'service-gate.js', 'session-browser.js', 'session-terminal-frames.js', 'settled-adds.js',
+    'signing-key-rotation.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
+    'space-initialization-observation.js', 'space-quiescence-resources.js', 'space-resource-creation.js',
+    'space-resource-definitions.js', 'space-schema-diff.js', 'space-schema-observation.js', 'spaces.js', 'standalone-connect.js',
+    'startup-confirm.js', 'stream-read-config.js', 'stream-read.js', 'stream-schema-diff.js', 'streams.js', 'subject-grammar.js',
+    'subjects.js', 'text-encoding.js', 'tool-view.js', 'transfer.js', 'turn-contract.js', 'types.js', 'wait-budget.js',
+    'websocket-dial.js',
+  ]),
+  'nats-core': new Set([
+    'authenticator.js', 'bench.js', 'codec.js', 'core.js', 'databuffer.js', 'denobuffer.js', 'encoders.js', 'errors.js',
+    'headers.js', 'heartbeats.js', 'idleheartbeat_monitor.js', 'internal_mod.js', 'ipparser.js', 'mod.js', 'msg.js',
+    'muxsubscription.js', 'nats.js', 'nkeys.js', 'nuid.js', 'options.js', 'parser.js', 'protocol.js', 'queued_iterator.js',
+    'request.js', 'semver.js', 'servers.js', 'transport.js', 'types.js', 'util.js', 'version.js', 'ws_transport.js',
+  ]),
+  'jetstream': new Set([
+    'consumer.js', 'internal_mod.js', 'jsapi_types.js', 'jsbaseclient_api.js', 'jsclient.js', 'jserrors.js', 'jslister.js',
+    'jsm_direct.js', 'jsmconsumer_api.js', 'jsmsg.js', 'jsmstream_api.js', 'jsutil.js', 'mod.js', 'pushconsumer.js', 'types.js',
+  ]),
+  'kv': new Set([
+    'internal_mod.js', 'kv.js', 'mod.js', 'types.js',
+  ]),
+  'transport-node': new Set([
+    'connect.js', 'mod.js', 'nats-base-client.js', 'node_transport.js', 'version.js',
+  ]),
+};
+
+// Where each package's files sit in a stack: core's dist under packages/core/dist or @cotal-ai/core/dist, and an @nats-io
+// package under node_modules/@nats-io/<name>/lib, by any link or store path.
+const framePlaces = [['core', /[\\/](?:packages[\\/]core|@cotal-ai[\\/]core)[\\/]dist[\\/]([^\\/:]+\.js):(\d+):\d+\)?$/],
+  ...['nats-core', 'jetstream', 'kv', 'transport-node'].map(pkg => [pkg, new RegExp(`[\\\\/]@nats-io[\\\\/]${pkg}[\\\\/]lib[\\\\/]([^\\\\/:]+\\.js):(\\d+):\\d+\\)?$`)])];
+
+/**
+ * The first stack frame inside core or an @nats-io package, as { pkg, file, line }, or null. The message line is never read.
+ * Self-contained, with its places as an argument, so the stand-in seat runs this same function on its own stack.
+ */
+export function seatCrashFrame(stack, places = framePlaces) {
+  if (typeof stack !== 'string') return null;
+  for (const row of stack.split('\n').slice(1)) {
+    for (const [pkg, place] of places) {
+      const match = place.exec(row.trim());
+      if (match) return { pkg, file: match[1], line: Number(match[2]) };
+    }
+  }
+  return null;
+}
+
+/** framePlaces as source the seat script can embed. */
+export const framePlacesSource = `[${framePlaces.map(([pkg, place]) => `[${JSON.stringify(pkg)},${place}]`).join(',')}]`;
+
+function frameWord(frame) {
+  if (frame === null || frame === undefined) return 'none';
+  const files = seatFrameFiles[frame?.pkg];
+  return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}` : 'other';
+}
+
 /** What crashed the stand-in and which errors its endpoint emitted, as closed words from its own record. */
 export function seatFaults(raw) {
   let record;
@@ -137,7 +242,10 @@ function crashWord(crash) {
   const name = seatErrorNames.has(crash.name) ? crash.name : 'other';
   const code = crash.code === null || crash.code === undefined ? 'none' : seatErrorCodes.has(crash.code) ? crash.code : 'other';
   const bearer = crash.bearer === null || crash.bearer === undefined ? '' : ` / bearer ${seatBearerWords.has(crash.bearer) ? crash.bearer : 'other'}`;
-  return `${crash.origin} ${name} / code ${code}${bearer}`;
+  // A record from before the cause and frame were kept has neither field, and reads as it did.
+  const cause = !('cause' in crash) ? '' : ` / cause ${crash.cause === null ? 'none' : seatErrorNames.has(crash.cause) ? crash.cause : 'other'}`;
+  const at = !('frame' in crash) ? '' : ` / at ${frameWord(crash.frame)}`;
+  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}`;
 }
 
 function emittedWord(emitted) {
