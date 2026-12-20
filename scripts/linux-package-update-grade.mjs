@@ -731,6 +731,8 @@ function watchNotes(watch) {
   if (watch.word === 'watch held')
     return ['(c) note: the watch reports one push per generation state change; a seat replaced and restored within a single state would not be observed'];
   if (watch.word === 'watch dropped') return [`(c) note: the watch dropped after ${watch.rows.length} switch push(es); nothing after the drop was observed`];
+  if (watch.word === 'unread')
+    return ['(c) note: the watch never confirmed it reached the final state (service on N+1, nothing waiting); nothing after its last push was observed'];
   return [];
 }
 
