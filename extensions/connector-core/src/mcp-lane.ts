@@ -33,8 +33,9 @@ export interface McpApplyRequest {
   readonly resourceId?: string;
   readonly replace?: string;
   /** Call immediately before the native write, after the adapter's own reads. It reads the account
-   *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails. */
-  readonly fence: () => void;
+   *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails.
+   *  `runs` says this write runs a server even when the op does not (a set that restarts others). */
+  readonly fence: (o?: { runs?: boolean }) => void;
 }
 
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
@@ -231,8 +232,8 @@ export class McpLane {
       this.warn("mcp-change: a native call did not return; MCP changes are locked until restart");
     }, AGENT_MCP_STUCK_MS);
     stuck.unref?.();
-    const fence = (): void => {
-      if (RUN_OPS.has(input.op) && !mayRun(this.account())) throw new McpRefused("shared-account");
+    const fence = (o?: { runs?: boolean }): void => {
+      if ((RUN_OPS.has(input.op) || o?.runs === true) && !mayRun(this.account())) throw new McpRefused("shared-account");
       if (this.attached === 0) throw new McpRefused("stopping");
       if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
     };

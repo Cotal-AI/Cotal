@@ -35,14 +35,17 @@ function count(value: unknown): value is number {
 }
 
 /** The MCP servers a `mcp_status` reply lists, with their native scope, or undefined when the reply
- *  carries no inventory. A missing inventory is never read as an empty one. */
+ *  carries no inventory or any entry is malformed. A missing or damaged inventory is never read as one
+ *  that lacks a server. */
 export function mcpInventory(reply: Record<string, unknown>): LiveServer[] | undefined {
   if (!Array.isArray(reply.mcpServers) || reply.mcpServers.length > MAX_ROWS) return undefined;
-  return reply.mcpServers.flatMap((v): LiveServer[] => {
+  const out: LiveServer[] = [];
+  for (const v of reply.mcpServers) {
     const row = record(v);
-    if (!row || typeof row.name !== "string") return [];
-    return [{ name: row.name, scope: scopeKey(row), status: typeof row.status === "string" ? row.status : "unknown" }];
-  });
+    if (!row || typeof row.name !== "string") return undefined;
+    out.push({ name: row.name, scope: scopeKey(row), status: typeof row.status === "string" ? row.status : "unknown" });
+  }
+  return out;
 }
 
 /** The native scope of an inventory row: its `source`, else its `scope`. */
@@ -56,9 +59,11 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer, names?: Map<strin
   const seen = new Set<string>();
   return servers.flatMap((value): NativeRow[] => {
     const row = record(value);
-    if (!row || typeof row.name !== "string" || !DISPLAY_NAME.test(row.name) || seen.has(row.name)) return [];
-    seen.add(row.name);
+    if (!row || typeof row.name !== "string" || !DISPLAY_NAME.test(row.name)) return [];
     const scope = scopeKey(row);
+    // Rows are keyed by name and scope, so a same-name server in another scope is its own row.
+    if (seen.has(`${scope}\0${row.name}`)) return [];
+    seen.add(`${scope}\0${row.name}`);
     // The row id binds the native scope, so a same-name server in another scope is another row.
     const id = rowId(salt, "mcp", `${scope}\0${row.name}`);
     names?.set(id, { name: row.name, scope, status: typeof row.status === "string" ? row.status : "unknown" });
@@ -131,7 +136,7 @@ export function nativePage(query: NativeReadQuery, items: readonly NativeRow[]):
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
   extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void; mcpRow(id: string): LiveServer | undefined } {
   const salt = randomBytes(32);
-  const mcpIds = new Map<string, LiveServer>();
+  let mcpIds = new Map<string, LiveServer>();
   let notify: (() => void) | undefined;
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
@@ -153,7 +158,14 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
-      case "mcp": mcpIds.clear(); items = mcpRows(await ask({ subtype: "mcp_status" }), salt, mcpIds); break;
+      case "mcp": {
+        // The id map is built from this read and swapped in whole after it, so a read in flight
+        // never leaves the map empty or half-filled for a change that looks a row up.
+        const next = new Map<string, LiveServer>();
+        items = mcpRows(await ask({ subtype: "mcp_status" }), salt, next);
+        mcpIds = next;
+        break;
+      }
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
       case "rules": items = claudeRuleRows(await ask({ subtype: "list_permission_rules" }), (key) => rowId(salt, "rules", key)); break;
       case "hooks": items = claudeHookRows(await ask({ subtype: "get_hooks_listing" }), (key) => rowId(salt, "hooks", key)); break;
