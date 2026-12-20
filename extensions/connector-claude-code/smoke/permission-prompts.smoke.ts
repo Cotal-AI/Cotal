@@ -576,30 +576,40 @@ for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }]
 // The live suite runs only with a real Claude; its predicate is checked here on synthetic hook records.
 console.log("\nthe keep-planning evidence predicate");
 {
-  const rec = (seq: number, hook_event_name: string, permission_mode?: string, agent_id?: string): HookRecord =>
-    ({ seq, event: { hook_event_name, ...(permission_mode !== undefined ? { permission_mode } : {}), ...(agent_id !== undefined ? { agent_id } : {}) } });
-  const answered = 10;
+  // Each record carries the monotonic clock its hook process read at start; the cutoff is the clock the
+  // plan hook read just before writing its decision. `seq`, the hub's numbering, decides nothing. Unless
+  // a case says otherwise, a record's start stamp equals its seq.
+  const rec = (seq: number, hook_event_name: string, permission_mode?: string, agent_id?: string, startedAt = BigInt(seq)): HookRecord =>
+    ({ seq, startedAt, event: { hook_event_name, ...(permission_mode !== undefined ? { permission_mode } : {}), ...(agent_id !== undefined ? { agent_id } : {}) } });
+  const decided = 10n;
   const cases: [string, HookRecord[], boolean][] = [
-    ["a plan-mode Notification before the answer, and nothing after it, fails", [rec(5, "PermissionRequest", "plan"), rec(8, "Notification", "plan")], false],
-    ["a plan-mode Notification before the answer, and a Stop after it with no mode, fails", [rec(8, "Notification", "plan"), rec(12, "Stop")], false],
-    ["a Stop after the answer that names plan passes", [rec(8, "Notification", "default"), rec(12, "Stop", "plan")], true],
+    ["a plan-mode Notification before the decision, and nothing after it, fails", [rec(5, "PermissionRequest", "plan"), rec(8, "Notification", "plan")], false],
+    ["a plan-mode Notification before the decision, and a Stop after it with no mode, fails", [rec(8, "Notification", "plan"), rec(12, "Stop")], false],
+    ["a Stop after the decision that names plan passes", [rec(8, "Notification", "default"), rec(12, "Stop", "plan")], true],
     ["a later main-session UserPromptSubmit that names plan passes", [rec(14, "UserPromptSubmit", "plan")], true],
-    ["a post-answer plan only from a subagent fails", [rec(12, "SubagentStop", "plan", "agent-1")], false],
-    ["any post-answer non-plan mode fails, even beside a plan Stop", [rec(12, "Stop", "plan"), rec(13, "PreToolUse", "acceptEdits")], false],
-    ["a pre-answer non-plan mode does not count against a post-answer plan Stop", [rec(9, "Notification", "default"), rec(12, "Stop", "plan")], true],
+    ["a post-decision plan only from a subagent fails", [rec(12, "SubagentStop", "plan", "agent-1")], false],
+    ["any post-decision non-plan mode fails, even beside a plan Stop", [rec(12, "Stop", "plan"), rec(13, "PreToolUse", "acceptEdits")], false],
+    ["a pre-decision non-plan mode does not count against a post-decision plan Stop", [rec(9, "Notification", "default"), rec(12, "Stop", "plan")], true],
+    // The order is the processes' own clock, not the hub's numbering.
+    ["a plan Stop that started after the decision passes, although the hub numbered it before the plan hook's end",
+      [rec(3, "Stop", "plan", undefined, 15n)], true],
+    ["a plan Notification the hub numbered late, but that started before the decision, is no evidence",
+      [rec(40, "Notification", "plan", undefined, 9n), rec(41, "Stop", undefined, undefined, 20n)], false],
+    ["a non-plan input the hub numbered early, but that started after the decision, still fails a plan Stop",
+      [rec(2, "PreToolUse", "default", undefined, 11n), rec(30, "Stop", "plan", undefined, 12n)], false],
   ];
-  // The cutoff is the plan hook's end. A plan Notification logged after the answer was dispatched but
-  // before the hook ended (the dialog still up) is before the cutoff, so with a mode-less Stop it fails.
-  const dispatched = 7, hookEnded = 10;
-  const inFlight = [rec(8, "Notification", "plan"), rec(12, "Stop")];
-  check("planKept: a plan Notification between the answer's dispatch and the hook's end, then a Stop with no mode, fails at the hook's end",
-    !planKept(inFlight, hookEnded).ok, planKept(inFlight, hookEnded));
-  check("planKept: control: the same records judged from the dispatch would pass, which is why the cutoff is the hook's end",
-    planKept(inFlight, dispatched).ok, planKept(inFlight, dispatched));
   for (const [label, records, ok] of cases) {
-    const got = planKept(records, answered);
+    const got = planKept(records, decided);
     check(`planKept: ${label}`, got.ok === ok, got);
   }
+  // A plan Notification that started after the answer was dispatched but before the hook wrote its
+  // decision (the dialog still up) is before the cutoff, so with a mode-less Stop it fails.
+  const dispatched = 7n;
+  const inFlight = [rec(8, "Notification", "plan"), rec(12, "Stop")];
+  check("planKept: a plan Notification between the answer's dispatch and the decision, then a Stop with no mode, fails at the decision",
+    !planKept(inFlight, decided).ok, planKept(inFlight, decided));
+  check("planKept: control: the same records judged from the dispatch would pass, which is why the cutoff is the decision",
+    planKept(inFlight, dispatched).ok, planKept(inFlight, dispatched));
 }
 
 // ---- what stays with the terminal ---------------------------------------------------------------
