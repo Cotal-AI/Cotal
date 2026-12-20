@@ -20,6 +20,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, canonicalJson, contractArtifactCanonicalBytes, epAuthBucket, contractDigest, contractStoreContext, endpointRegistrationBarrier, epgateKey, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
 import { openAuthorityClient, serviceHostEffectGrants, serviceHostEffectLabel, type ServiceHostEffectReads } from "./authority-client.js";
 import { findInteractiveActor } from "./ledger.js";
+import { currentServiceAppointment } from "./service-appointment.js";
 import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { activatedServiceGateRow, serviceGateRows, type ServiceAssignmentBinding, type ServiceGateRows } from "./native-service-gate.js";
 import { nativeServiceNameAuthority, serviceNameKey, serviceNameRowBytes } from "./native-service-name.js";
@@ -1084,7 +1085,11 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     // operation coordinate, with no deny-new claim because no gate was read; a read never binds.
     const binds = req.operation === "decide" || req.operation === "revoke" || req.operation === "name-bind" || req.operation === "caller-grant" || req.operation === "caller-revoke";
     if (tripped !== undefined || closed) return out(binds ? unread(req.requestId, "readiness", "open", req.operation === "revoke" ? req.input.expectedAssignmentDigest : undefined) : denied("unavailable"));
-    const authorized = req.granter.kind === "operator" || interactive(req.granter.owner);
+    // Check the live appointment before opening the operation gate, even for a replay of a terminal grant.
+    const g = req.granter;
+    const authorized = g.kind === "operator" || (g.delegate === undefined ? interactive(g.owner) :
+      currentServiceAppointment({ dir: opts.ledgerDir, space, accountPublicKey }, g,
+        req.operation === "caller-grant" ? req.input.grantee.owner : undefined));
     switch (req.operation) {
       case "decide": return out(await decide(req, authorized));
       case "revoke": return out(await revoke(req, authorized));

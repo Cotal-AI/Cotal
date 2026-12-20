@@ -14,7 +14,10 @@ export interface ServiceEndpointOptions {
   allowOperatorTargets?: boolean;
 }
 
-export type ServiceHostGranter = { kind: "owner"; owner: string } | { kind: "operator"; auditId: string };
+export type ServiceHostGranter =
+  | { kind: "owner"; owner: string; delegate?: never; appointment?: never }
+  | { kind: "owner"; owner: string; delegate: string; appointment: string }
+  | { kind: "operator"; auditId: string };
 export type ServiceSelector = { endpoint: string; instanceId: string };
 export type ServiceGrantRef = { granteeUid: string; grantId: string };
 export type ServiceParentRef = { principal: ServicePrincipal; grants: ServiceGrantRef[] };
@@ -284,7 +287,17 @@ export function parseServiceHostRequest(raw: unknown): ServiceHostRequest {
   if (o.v !== 1 || o.kind !== "service-endpoint-host") bad("unknown version or kind");
   id(o.requestId, "requestId");
   const g = o.granter as Record<string, unknown> | null;
-  if (g?.kind === "owner") { object(g, ["kind", "owner"]); if (typeof g.owner !== "string") bad("invalid owner"); assertDerivedOwnerToken(g.owner as string); }
+  if (g?.kind === "owner") {
+    if (Object.hasOwn(g, "delegate")) {
+      object(g, ["kind", "owner", "delegate", "appointment"]);
+      if (typeof g.delegate !== "string" || g.delegate === g.owner || typeof g.appointment !== "string" || !/^[a-f0-9]{32}$/.test(g.appointment)) bad("invalid service appointment");
+      assertDerivedOwnerToken(g.delegate);
+      if (!["instance-read", "instance-list", "proposal-read", "caller-policy-read", "caller-policy-list", "caller-grant", "caller-revoke"].includes(String(o.operation)))
+        bad("operation outside service appointment");
+    } else object(g, ["kind", "owner"]);
+    if (typeof g.owner !== "string") bad("invalid owner");
+    assertDerivedOwnerToken(g.owner);
+  }
   else if (g?.kind === "operator") { object(g, ["kind", "auditId"]); bounded(g.auditId, "auditId"); }
   else bad("invalid host granter");
   let input: Record<string, unknown>;

@@ -1,0 +1,51 @@
+/** A service owner's grant-management decision. Like the interactive actor rows, this is local
+ * to the space's auth ledger. The embedding separately checks its current membership on every call. */
+import { join } from "node:path";
+import { assertDerivedOwnerToken, assertLifecycleToken, canonicalJson } from "@cotal-ai/core";
+import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
+import { findInteractiveActor } from "./ledger.js";
+import { readStoreFile } from "./store-file.js";
+
+export type ServiceAppointment = { owner: string; delegate: string; appointment: string };
+type Ledger = { dir: string; space: string; accountPublicKey: string };
+type Decision = ServiceAppointment & { ver: 1; space: string; accountPublicKey: string; ownerUid: string; delegateUid: string; allowSelf: boolean };
+
+function pathFor(ctx: Ledger, a: ServiceAppointment) {
+  assertDerivedOwnerToken(a.owner);
+  assertDerivedOwnerToken(a.delegate);
+  if (a.owner === a.delegate || !/^[a-f0-9]{32}$/.test(a.appointment)) throw new Error("invalid appointment");
+  const dir = join(ctx.dir, "service-appointments", a.owner, a.delegate);
+  return { dir, path: join(dir, `${a.appointment}.json`) };
+}
+
+function decision(ctx: Ledger, a: ServiceAppointment, allowSelf: boolean): Decision {
+  const uid = (person: string) => {
+    const row = findInteractiveActor(ctx.dir, person, "cli") ?? findInteractiveActor(ctx.dir, person, "web");
+    if (!row?.lifecycleUid || row.parent) throw new Error("inactive principal");
+    return assertLifecycleToken(row.lifecycleUid);
+  };
+  return { ver: 1, space: ctx.space, accountPublicKey: ctx.accountPublicKey, owner: a.owner, delegate: a.delegate,
+    appointment: a.appointment, ownerUid: uid(a.owner), delegateUid: uid(a.delegate), allowSelf };
+}
+
+/** Never overwrite a revocation with a delayed create. Reappointment needs a new id. */
+export function recordServiceAppointment(ctx: Ledger, a: ServiceAppointment, action: { allowSelf: boolean } | "revoke"): void {
+  const { dir, path } = pathFor(ctx, a);
+  mkSecretDir(dir);
+  if (action === "revoke") {
+    writeSecretFileAtomic(path, JSON.stringify({ ver: 1, revoked: true }));
+    return;
+  }
+  const expected = decision(ctx, a, action.allowSelf);
+  const stored = readStoreFile<Decision>(path, "service appointment");
+  if (stored === undefined) writeSecretFileCreateOnly(path, JSON.stringify(expected));
+  else if (canonicalJson(stored) !== canonicalJson(expected)) throw new Error("appointment changed");
+}
+
+export function currentServiceAppointment(ctx: Ledger, a: ServiceAppointment, recipient?: string): boolean {
+  try {
+    const stored = readStoreFile<Decision>(pathFor(ctx, a).path, "service appointment");
+    if (!stored || typeof stored.allowSelf !== "boolean" || (recipient === a.delegate && !stored.allowSelf)) return false;
+    return canonicalJson(stored) === canonicalJson(decision(ctx, a, stored.allowSelf));
+  } catch { return false; }
+}

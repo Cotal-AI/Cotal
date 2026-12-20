@@ -174,7 +174,14 @@ function account(raw: unknown): Account {
 
 function granter(raw: unknown): ServiceHostGranter {
   const o = raw as Rec;
-  if (o?.kind === "owner") { closed(raw, ["kind", "owner"]); return { kind: "owner", owner: owner(o.owner) }; }
+  if (o?.kind === "owner") {
+    if (Object.hasOwn(o, "delegate")) {
+      closed(raw, ["kind", "owner", "delegate", "appointment"]);
+      return { kind: "owner", owner: owner(o.owner), delegate: owner(o.delegate), appointment: hexN(o.appointment, 32) };
+    }
+    closed(raw, ["kind", "owner"]);
+    return { kind: "owner", owner: owner(o.owner) };
+  }
   closed(raw, ["kind", "auditId"]); pick(o.kind, ["operator"]);
   return { kind: "operator", auditId: word(o.auditId, 128) };
 }

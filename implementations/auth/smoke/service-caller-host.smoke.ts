@@ -15,6 +15,7 @@ import { findInteractiveActor, grantActor } from "../src/ledger.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR, SERVICE_CALLER_PAYLOAD_OVERHEAD } from "../src/service-caller-payload.js";
 import { parseServiceHostResult } from "../src/service-host-contract.js";
 import { openServiceHostOperations, serviceMarkerCeilSeconds, type ServiceHostOperations } from "../src/service-host-ops.js";
+import { recordServiceAppointment } from "../src/service-appointment.js";
 import { serviceHostOperationId } from "../src/service-host-kernel.js";
 import { bytesOf, checks, openFixture, type Fixture } from "./_service-custody-fixture.js";
 
@@ -137,6 +138,39 @@ const revisionOf = async (f: Fixture, key: string) => (await f.auth.get(key))?.r
     const rd = await handle(e, readReq(g, null, ownerOf(other)));
     c.check("P1-1 policy reads stay available while the precondition fails", rd.state === "absent", rd);
     for (const [label, r] of [["P1-1", a1], ["P1-3", a2], ["P1-1 read", rd]] as const) parsesClosed(label, r);
+  } finally { await f.close(); }
+}
+
+// Delegation never changes the service owner, even when the recipient is the delegate.
+{
+  const f = await fixture("s3a-appointment", 4 * 1024 * 1024);
+  try {
+    const dir = ledger(f.owner, other, third), e = await engine(f, dir), svc = await approved(f, e);
+    await assertPrecondition(f);
+    const ctx = { dir, space: f.space, accountPublicKey: f.accountPublicKey };
+    const a = { owner: f.owner, delegate: third, appointment: "a".repeat(32) };
+    const asAdmin = { kind: "owner", ...a };
+    const recipient = principal(dir, other), self = principal(dir, third);
+    const grant = grantReq(svc.service, recipient, [pin(svc.selector, "lookup")], 0, asAdmin);
+    const denied = async (req: object) => (await handle(e, req)).reason === "permission-denied";
+    c.check("appointment: a claimed delegate alone is not authority", await denied(grant));
+    recordServiceAppointment(ctx, a, { allowSelf: false });
+    c.check("appointment: grant to delegate needs explicit scope", await denied(grantReq(svc.service, self, [pin(svc.selector, "lookup")], 0, asAdmin)));
+    const result = await handle(e, grant);
+    c.check("appointment: third-party grant retains the actual service owner", result.state === "granted" && result.grant?.source.owner === f.owner, result);
+    const op = await opRecord(f, grant.requestId);
+    c.check("appointment: terminal operation attributes the delegate", (op?.granter as typeof asAdmin)?.delegate === third);
+    const revoke = revokeReq(recipient, result.grant?.grantId ?? "", result.revision ?? 0, asAdmin);
+    recordServiceAppointment(ctx, a, "revoke");
+    c.check("appointment: revoke fences terminal replay and new writes", await denied(grant) && await denied(revoke));
+    let refused = false;
+    try { recordServiceAppointment(ctx, a, { allowSelf: false }); } catch { refused = true; }
+    c.check("appointment: late creation cannot restore a revoked appointment", refused && await denied(grant));
+    const next = { ...a, appointment: "b".repeat(32) };
+    recordServiceAppointment(ctx, next, { allowSelf: true });
+    const own = await handle(e, grantReq(svc.service, self, [pin(svc.selector, "lookup")], 0, { kind: "owner", ...next }));
+    c.check("appointment: explicit self scope permits an ordinary caller grant", own.state === "granted", own);
+    c.check("appointment: reappointment does not revive an old request", await denied(grant));
   } finally { await f.close(); }
 }
 
