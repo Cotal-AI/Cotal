@@ -90,6 +90,22 @@ export function seatEvents(raw) {
   return { state: 'read', received: take(record.received), replied: take(record.replied), publishing: take(record.publishing), publishFailed: record.publishFailed };
 }
 
+/**
+ * How the stand-in seat ended, from its launcher's record (hosted-consent-diagnostics.mjs writeHostedSeatRecorder), as fixed
+ * words only. Its error text, command and paths are never read into the receipt.
+ */
+export function seatExitWord(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return 'unread'; }
+  if (record?.state === 'running') return 'still running';
+  if (record?.state === 'spawn-error') return 'spawn error';
+  if (record?.state !== 'exited') return 'unread';
+  const code = Number.isInteger(record.exit) && record.exit >= 0 && record.exit <= 255 ? String(record.exit) : record.exit === null ? 'none' : undefined;
+  const signal = typeof record.signal === 'string' && /^SIG[A-Z0-9]{1,10}$/.test(record.signal) ? record.signal : record.signal === null ? 'none' : undefined;
+  if (code === undefined || signal === undefined || (code === 'none' && signal === 'none')) return 'unread';
+  return `code ${code} / signal ${signal}`;
+}
+
 /** Where the later turn stopped: by the replies the participant saw, then by the seat's own record. */
 export function laterTurnWord(record, seen) {
   if (seen === 1) return 'answered';
@@ -140,7 +156,7 @@ function queuedFailure(queued) {
   if (queued.releasedAfterTarget !== true) return 'released before both reached the target';
   if (queued.replies !== 1) return `queued replies: ${queued.replies}`;
   if (queued.lifecycle !== 'same') return `queued lifecycle: ${queued.lifecycle}`;
-  if (queued.seatProcessAtReply !== 'alive') return `seat process ${queued.seatProcessAtReply ?? 'unread'} at the reply`;
+  if (queued.seatProcessAtReply !== 'alive') return `seat process ${queued.seatProcessAtReply ?? 'unread'} at the reply; seat exit: ${queued.seatExit ?? 'unread'}`;
   return queued.later === 'answered' ? undefined : `later turn: ${queued.later}`;
 }
 
@@ -204,6 +220,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   lines.push('reply source: stand-in reply, native conversation not exercised');
   if (queued) {
     lines.push(`queued message: released ${queued.releasedAfterTarget === true ? 'after' : 'before'} both reached the target; duplicates counted for ${queued.windowSeconds} s`);
+    lines.push(`seat exit: ${queued.seatExit ?? 'unread'}`);
   }
   if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
   const failed = continuityFailure(rows, queued);

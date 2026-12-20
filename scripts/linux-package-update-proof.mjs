@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, generationWord, gradeReceipt, laterTurnWord, seatEvents, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, generationWord, gradeReceipt, laterTurnWord, seatEvents, seatExitWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -118,7 +118,7 @@ registry.register({ kind: 'connector', name: ${JSON.stringify(harness)}, require
   } }),
 });
 `);
-  return { fixture, release, events };
+  return { fixture, release, events, exit: recorder.paths.exit };
 }
 
 async function reading(call, socket, space, lifecycle) {
@@ -303,6 +303,10 @@ async function queueMessage(peer, seat, say) {
   return { listener, id, beforeInstall };
 }
 
+function readOwned(file) {
+  try { return readFileSync(file, 'utf8'); } catch { return undefined; }
+}
+
 function readEvents(file) {
   try { return seatEvents(readFileSync(file, 'utf8')); } catch (error) { return error.code === 'ENOENT' ? seatEvents(undefined) : { state: 'partial' }; }
 }
@@ -314,15 +318,17 @@ async function receiveQueued({ peer, seat, sent, connector, releasedAfterTarget,
   if ((await waitFor(mine, texts => texts.length > 0, 60_000)).length > 0) await delay(replyWindowSeconds * 1000);
   const texts = mine();
   const seatProcessAtReply = seatProcess();
+  // How the seat ended, by its launcher's record: only the fixed word, never the record's text.
+  const seatExit = seatExitWord(readOwned(connector.exit));
   // One participant listener at a time: the queued count is taken before the later turn listens.
   sent.listener.stop();
   const answer = turnAnswer(texts, queuedText, seat.lifecycleUid);
   const later = await askSeat(peer, seat.id, laterText);
   const events = readEvents(connector.events);
   const laterWord = later.length === 1 ? (turnAnswer(later, laterText, seat.lifecycleUid).word === 'answered' ? 'answered' : 'other-lifecycle') : laterTurnWord(events, later.length);
-  const queued = { beforeInstall: sent.beforeInstall, replies: texts.length, releasedAfterTarget, seatProcessAtReply, windowSeconds: replyWindowSeconds,
+  const queued = { beforeInstall: sent.beforeInstall, replies: texts.length, releasedAfterTarget, seatProcessAtReply, seatExit, windowSeconds: replyWindowSeconds,
     lifecycle: answer.word === 'answered' ? 'same' : answer.word === 'other-lifecycle' ? 'other' : texts.length === 0 ? 'none' : 'unread', later: laterWord };
-  say(`queued message: replies ${queued.replies}, lifecycle ${queued.lifecycle}, seat process ${seatProcessAtReply}; a later turn: ${queued.later}, replies seen ${later.length}`);
+  say(`queued message: replies ${queued.replies}, lifecycle ${queued.lifecycle}, seat process ${seatProcessAtReply}, seat exit ${seatExit}; a later turn: ${queued.later}, replies seen ${later.length}`);
   say(events.state === 'read'
     ? `seat record: received queued ${events.received.queued}, later ${events.received.later}; replied queued ${events.replied.queued}, later ${events.replied.later}; `
       + `publishing queued ${events.publishing.queued}, later ${events.publishing.later}; publish failed ${events.publishFailed}`
