@@ -35,10 +35,11 @@ interface Deps {
   prepare(): Promise<boolean>;
   /** Re-verifies an already held handoff, or is absent when this worker cannot. */
   verify: (() => Promise<boolean>) | undefined;
-  /** Holds every hosted Manager's new seats for the update, after the check; gives back what it placed if it throws. */
-  holdSeats?: () => Promise<void>;
+  /** Holds every hosted Manager's new seats for the update, after the check; gives back what it placed if it throws.
+   *  Absent, with `releaseSeats`, when this worker cannot, and the probe is refused. */
+  holdSeats: (() => Promise<void>) | undefined;
   /** Gives back the seat holds; a hold a Manager does not confirm ending is asked again by the service. */
-  releaseSeats?: () => Promise<void>;
+  releaseSeats: (() => Promise<void>) | undefined;
   abort(): void;
   /** Closes the service with the hosted Managers retained. */
   close(): Promise<void>;
@@ -76,8 +77,10 @@ export function createRetainStop(deps: Deps) {
   let committed = false;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   // The seat holds are asked to end in the background; one a Manager does not confirm is asked again by the service.
+  // Reached only for seats the probe held, which it does only with both seat callbacks.
   const giveBack = () => {
-    void Promise.resolve().then(() => deps.releaseSeats?.()).catch(error => deps.log(`daemon: retaining stop could not release a seat hold: ${String(error)}`));
+    const releaseSeats = deps.releaseSeats;
+    if (releaseSeats) void Promise.resolve().then(releaseSeats).catch(error => deps.log(`daemon: retaining stop could not release a seat hold: ${String(error)}`));
     deps.abort();
   };
   const release = () => {
@@ -108,6 +111,8 @@ export function createRetainStop(deps: Deps) {
               ? "the daemon native launch provenance is still unknown; it was not stopped"
               : "the daemon has no verified native launch provenance; it was not stopped"];
           if (!deps.verify) return ["HANDOFF_UNAVAILABLE", "this service cannot re-verify a held handoff; it was not stopped"];
+          const holdSeats = deps.holdSeats;
+          if (!holdSeats || !deps.releaseSeats) return ["HANDOFF_UNAVAILABLE", "this service cannot hold its hosted Managers' new seats; it was not stopped"];
           if (probing) return ["HANDOFF_UNAVAILABLE", "an earlier check has not finished; it was not stopped"];
           if (committed || holder) return ["HANDOFF_UNAVAILABLE", "another request holds this service's handoff; it was not stopped"];
           probing = true;
@@ -121,7 +126,7 @@ export function createRetainStop(deps: Deps) {
           // A late or orphaned `true` is given back here, once, by the check that took the fence.
           if (held && (answered || gone())) { probing = false; deps.abort(); return undefined; }
           if (!held) { probing = false; return ["HANDOFF_UNAVAILABLE", "this service cannot keep all of its hosted Managers running; it was not stopped"]; }
-          try { await deps.holdSeats?.(); }
+          try { await holdSeats(); }
           catch (error) {
             probing = false;
             deps.abort();
