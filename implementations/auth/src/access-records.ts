@@ -1,6 +1,7 @@
-import { assertValidChannel, classifyChannel, endpointToken, isConcreteChannel, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
+import { assertLifecycleToken, assertValidChannel, classifyChannel, endpointToken, isConcreteChannel, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
+import { isCall, sameEndpoint, type AccessCall } from "./access-call.js";
 import type {
-  AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessObject, AccessPerson, AccessPrincipal, AccessQuery, AccessRule,
+  AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInstance, AccessObject, AccessPerson, AccessPrincipal, AccessQuery, AccessRule,
   AccessSelector,
 } from "./access-evaluator.js";
 import { neitherKind, objectKey, type Records } from "./access-match.js";
@@ -11,6 +12,7 @@ const COMPONENT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TAG = /^[a-z0-9][a-z0-9_-]{0,63}(:[a-z0-9][a-z0-9_-]{0,63})?$/;
 const CONDITION = /^[a-z0-9][a-z0-9_-]{0,63}(:([a-z0-9][a-z0-9_-]{0,63}|\*|[a-z0-9][a-z0-9_-]{0,62}\*))?$/;
 const RULE_ID = /^[0-9a-f]{32}$/;
+const COMMAND = /^[a-z0-9-]{1,32}$/;
 
 function exact(raw: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object");
@@ -104,7 +106,24 @@ function selector(raw: unknown, side: "who" | "which"): AccessSelector {
   return { kind };
 }
 
+/** A call action as the records spell it: 1 to 16 distinct command names, an endpoint ID and one exact instance. */
+function parseCall(raw: object): AccessCall {
+  const o = exact(raw, ["call", "endpoint", "instanceId"]);
+  const call = strings(o.call, 1, 16, COMMAND, "call");
+  if (typeof o.instanceId !== "string") throw new Error("instanceId: expected an instance ID");
+  try { assertLifecycleToken(o.instanceId, "instanceId"); }
+  catch (cause) { throw new Error("invalid instance ID", { cause }); }
+  return { call, endpoint: endpointId(o.endpoint), instanceId: o.instanceId };
+}
+
+function parseAction(raw: unknown): AccessAction {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? parseCall(raw) : pick(raw, ACTIONS, "action");
+}
+
+const actionName = (action: AccessAction): string => (isCall(action) ? "call" : action);
+
 function targetFits(action: AccessAction, which: { readonly kind: AccessObject["kind"] }): boolean {
+  if (isCall(action)) return which.kind === "endpoint";
   if (action === "read" || action === "post") return which.kind === "channel";
   if (action === "access") return which.kind === "person" || which.kind === "agent";
   return true;
@@ -115,7 +134,7 @@ export function parseRule(raw: unknown): AccessRule {
   if (o.v !== 1) throw new Error("expected v 1");
   if (typeof o.id !== "string" || !RULE_ID.test(o.id)) throw new Error("id: expected 32 lowercase hexadecimal characters");
   if (typeof o.spaceOwnerTags !== "boolean") throw new Error("spaceOwnerTags: expected a boolean");
-  const action = pick(o.action, ACTIONS, "action");
+  const action = parseAction(o.action);
   const effect = pick(o.effect, ["may", "may-not"], "effect");
   const reach = pick(o.reach, ["space", "owner"], "reach");
   const authorOwner = personKey(o.authorOwner, "authorOwner");
@@ -124,8 +143,10 @@ export function parseRule(raw: unknown): AccessRule {
   const which = selector(o.which, "which");
   const same = "same" in o ? { same: strings(o.same, 1, 4, COMPONENT, "same") } : {};
   if (author.kind === "person" && author.id !== authorOwner) throw new Error("a person author is its own authorOwner");
-  if (!targetFits(action, which)) throw new Error(`which: a ${which.kind} selector does not fit the ${action} action`);
+  if (!targetFits(action, which)) throw new Error(`which: a ${which.kind} selector does not fit the ${actionName(action)} action`);
   if (effect === "may" && (action === "tags" || action === "access")) throw new Error(`a may rule cannot carry the ${action} action`);
+  if (isCall(action) && "id" in which && (typeof which.id === "string" || !sameEndpoint(which.id, action.endpoint))) throw new Error("which: a call rule names the endpoint it calls");
+  if (isCall(action) && o.spaceOwnerTags) throw new Error("a call rule carries no space owner tags");
   if (o.spaceOwnerTags && (reach !== "space" || author.kind === "agent")) throw new Error("spaceOwnerTags needs a space-reach person author");
   if (author.kind === "agent" && reach === "space") throw new Error("an agent author has owner reach only");
   return { v: 1, id: o.id, who, action, which, ...same, effect, author, authorOwner, reach, spaceOwnerTags: o.spaceOwnerTags, createdAt: positive(o.createdAt, "createdAt") };
@@ -148,11 +169,19 @@ function parseGrant(raw: unknown): AccessBaseGrant {
   const source = pick(o.source, ["standing", "launch"], "source");
   const who = principal(o.principal);
   if (source === "launch" && who.kind === "person") throw new Error("a launch grant belongs to an agent");
-  const action = pick(o.action, ACTIONS, "action");
+  const action = parseAction(o.action);
   const which = selector(o.which, "which");
   if ("tags" in which) throw new Error("which: a grant names no tags");
-  if (!targetFits(action, which)) throw new Error(`which: a ${which.kind} selector does not fit the ${action} action`);
+  if (!targetFits(action, which)) throw new Error(`which: a ${which.kind} selector does not fit the ${actionName(action)} action`);
   return { source, principal: who, action, which };
+}
+
+function parseInstance(raw: unknown): AccessInstance {
+  const o = exact(raw, ["endpoint", "instanceId", "commands"]);
+  if (typeof o.instanceId !== "string") throw new Error("instanceId: expected an instance ID");
+  try { assertLifecycleToken(o.instanceId, "instanceId"); }
+  catch (cause) { throw new Error("invalid instance ID", { cause }); }
+  return { endpoint: endpointId(o.endpoint), instanceId: o.instanceId, commands: strings(o.commands, 0, 256, COMMAND, "commands") };
 }
 
 function parseEntry(raw: unknown): AccessEntry {
@@ -338,18 +367,18 @@ function checkAgents(agents: ReadonlyMap<string, AccessAgent>, people: ReadonlyM
 const INPUT_LISTS = ["rules", "assignments", "people", "agents", "grants", "queries"] as const;
 type InputList = (typeof INPUT_LISTS)[number];
 
-type InputSnapshot = Record<InputList, readonly unknown[]> & { pluginChannelsEnabled: unknown };
+type InputSnapshot = Record<InputList, readonly unknown[]> & { pluginChannelsEnabled: unknown; instances: readonly unknown[] };
 
-/** The input is a closed object whose six lists are arrays. The flag is optional here only so that a missing one gets its own refusal. */
+/** The input is a closed object whose six lists are arrays, and whose registered instances are an array when present. The flag is optional here only so that a missing one gets its own refusal. */
 export function readInput(raw: unknown): InputSnapshot {
   try {
-    const o = exact(raw, INPUT_LISTS, ["pluginChannelsEnabled"]);
-    const list = (name: InputList): readonly unknown[] => {
+    const o = exact(raw, INPUT_LISTS, ["pluginChannelsEnabled", "instances"]);
+    const list = (name: InputList | "instances"): readonly unknown[] => {
       const value = o[name];
       if (!Array.isArray(value)) throw new Error(`${name}: expected an array`);
       return value;
     };
-    return { rules: list("rules"), assignments: list("assignments"), people: list("people"), agents: list("agents"), grants: list("grants"), queries: list("queries"), pluginChannelsEnabled: o.pluginChannelsEnabled };
+    return { rules: list("rules"), assignments: list("assignments"), people: list("people"), agents: list("agents"), grants: list("grants"), queries: list("queries"), pluginChannelsEnabled: o.pluginChannelsEnabled, instances: o.instances === undefined ? [] : list("instances") };
   } catch (cause) {
     throw new Error(`unreadable-input: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
   }
@@ -365,12 +394,13 @@ export function readRecords(input: InputSnapshot): Records {
   checkAgents(agents, people, listed.length);
   const grants = readAll("grant", input.grants, parseGrant);
   const { pluginChannelsEnabled } = input;
+  const instances = readAll("instance", input.instances, parseInstance);
   const rules = readAll("rule", input.rules, parseRule);
   const assignments = readAll("assignment", input.assignments, parseAssignment);
   checkRules({ people, agents, pluginChannelsEnabled }, rules);
   checkAssignments({ people, agents, pluginChannelsEnabled }, assignments);
   checkGrants({ people, agents, pluginChannelsEnabled }, grants);
-  return { rules, assignments: indexAssignments(assignments), people, agents, grants, pluginChannelsEnabled };
+  return { rules, assignments: indexAssignments(assignments), people, agents, grants, instances, pluginChannelsEnabled };
 }
 
 /** The queries of the snapshot readInput took, each read in turn, an empty slot included. */
@@ -384,9 +414,10 @@ function readQuery(records: Records, raw: unknown): AccessQuery {
     const q = exact(raw, ["subject", "action", "object"]);
     const subject = principal(q.subject);
     mustBeRecorded(records, subject, "subject");
-    const action = pick(q.action, ACTIONS, "action");
+    const action = parseAction(q.action);
     const object = parseObject(q.object);
-    if (!targetFits(action, { kind: object.kind })) throw new Error(`a ${object.kind} object does not fit the ${action} action`);
+    if (!targetFits(action, { kind: object.kind })) throw new Error(`a ${object.kind} object does not fit the ${actionName(action)} action`);
+    if (isCall(action) && !(object.kind === "endpoint" && sameEndpoint(object.id, action.endpoint))) throw new Error("a call query names the endpoint it calls");
     if (object.kind === "person" || object.kind === "agent") mustBeRecorded(records, principalOf(object), "object");
     const dead = deadChannel(records, objectChannels(object));
     if (dead !== undefined) throw new Error(dead);

@@ -1,4 +1,5 @@
 import { patternCovers } from "@cotal-ai/core";
+import { actionCovers, actionKey, isCall, isRegistered } from "./access-call.js";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
   forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
@@ -36,17 +37,23 @@ export function supplyingGrants(records: Records, holds: Holds, who: AccessPrinc
   if (!isLive(records, who)) return [];
   const key = principalKey(who);
   return records.grants.filter(grant =>
-    grant.action === action && principalKey(grant.principal) === key
+    actionCovers(grant.action, action) && principalKey(grant.principal) === key
     && (grant.source === "standing" || (ownerIsMember(records, who) && spawnerHolds(records, holds, who))));
+}
+
+/** A `call` grant on the author's own service: proved ownership of the instance stands for holding the call access, and the person the subject acts for needs none (SPEC 15.3). */
+function ownsService(rule: AccessRule): boolean {
+  return isCall(rule.action) && rule.action.endpoint[1] === rule.authorOwner;
 }
 
 /** The rules that give `who` the action wherever their `which` and `same` reach: the author, the owner and each tag writer must hold it, and the author must not be forbidden `access` over `who`. */
 export function supplyingRules(records: Records, holds: Holds, who: AccessPrincipal, action: AccessAction, tagHolds: Holds = holds): Supplier[] {
   if (!isLive(records, who)) return [];
   const ownerHeld = who.kind === "person" || holds({ kind: "person", id: ownerOf(records, who) });
-  if (!ownerHeld) return [];
   return records.rules.flatMap((rule): Supplier[] => {
-    if (rule.effect !== "may" || rule.action !== action || !holds(rule.author)) return [];
+    if (rule.effect !== "may" || !actionCovers(rule.action, action)) return [];
+    const own = ownsService(rule);
+    if (!own && !(ownerHeld && holds(rule.author))) return [];
     if (forbids(records, rule.author, "access", principalObject(who))) return [];
     const readable = readableBy(records, rule);
     const eligible: Eligible = assignment => readable(assignment) && tagHolds(assignment.addedBy);
@@ -95,9 +102,14 @@ const found = new WeakMap<Records, Map<string, ReadonlySet<string>>>();
 export function holders(records: Records, action: AccessAction, object: AccessObject): ReadonlySet<string> {
   const memo = found.get(records) ?? new Map<string, ReadonlySet<string>>();
   found.set(records, memo);
-  const key = `${action} ${objectKey(object)}`;
+  const key = `${actionKey(action)} ${objectKey(object)}`;
   const known = memo.get(key);
   if (known !== undefined) return known;
+  if (isCall(action) && !isRegistered(records.instances, action)) {
+    const none: ReadonlySet<string> = new Set();
+    memo.set(key, none);
+    return none;
+  }
   const candidates = everyone(records).filter(who => !forbids(records, who, action, object));
   const held = fixpoint(candidates, (who, holds) => baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object),
     () => records.observe?.("holders", action, object));

@@ -7,6 +7,7 @@
 
 import { patternsOverlap } from "@cotal-ai/core";
 import { holders } from "./access-grants.js";
+import type { AccessCall, AccessInstance } from "./access-call.js";
 import { channelNames, forbids, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
 import { rowsFor } from "./access-rows.js";
@@ -23,7 +24,9 @@ export type AccessObject =
   | { readonly kind: "agent"; readonly id: string }
   | { readonly kind: "endpoint"; readonly id: readonly [name: string, owner: PersonKey] };
 
-export type AccessAction = "read" | "post" | "tags" | "access";
+export type { AccessCall, AccessInstance };
+
+export type AccessAction = "read" | "post" | "tags" | "access" | AccessCall;
 
 export type AccessAssignment = {
   readonly v: 1;
@@ -101,6 +104,8 @@ export type AccessInput = {
   readonly queries: readonly AccessQuery[];
   /** Whether the space routes plugin channels (SPEC 7.1). Required: an input whose flag is not a boolean is refused. */
   readonly pluginChannelsEnabled: boolean;
+  /** The endpoint instances the registry holds, each with the commands its current contract lists. A `call` grant holds only for a listed one, so an input without the list grants no call. A forbid never reads it. */
+  readonly instances?: readonly AccessInstance[];
 };
 
 export type AccessReason = "granted" | "forbidden" | "ungranted";
