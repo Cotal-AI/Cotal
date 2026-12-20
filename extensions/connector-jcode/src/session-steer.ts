@@ -1,5 +1,5 @@
 /**
- * `session-steer` on a Jcode seat (SPEC 13.22, revision 17): the owner's words handed once to the
+ * `session-steer` on a Jcode seat (SPEC 13.22, revision 18): the owner's words handed once to the
  * seat's session as an id-bearing `soft_interrupt`, answered at the injection event that names the id.
  *
  * The states use disjoint signals, each for the bound session with the id in `client_ids`:
