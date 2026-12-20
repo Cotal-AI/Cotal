@@ -327,7 +327,7 @@ export function seatConnectionWord(raw) {
  * `CONSUMER.DURABLE.CREATE.<stream>.<name>`) uses: the seat's current connection, an earlier one, none of the connections it
  * saw in onConnection, or not a consumer subject. Reader names are built with core's own builders (`builders`: core's
  * historyReaderConsumer, calloutReaderId and HISTORY_READERS; packages/core/src/subjects.ts :1104, :1118, :1096) from each
- * connection's server INFO, the way core's history reader does (endpoint-history.ts :726-729). Self-contained, so the seat
+ * connection's server INFO, the way core's history reader does (endpoint-history.ts :726-730). Self-contained, so the seat
  * runs it; only the word is kept.
  */
 export function readerNameWord(refusal, connections, builders) {
