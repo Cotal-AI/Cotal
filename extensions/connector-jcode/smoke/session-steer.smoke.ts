@@ -281,9 +281,11 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   await flush();
   r.s.idle();
   check("idle while the SDK still waits keeps the hold: its reply may still come", r.s.inFlight() === 1);
+  let lost: unknown;
+  r.host.replyLost = (c) => { lost = c; };
   r.timeOut!();
   await flush();
-  check("then the SDK timeout releases it at once", r.s.inFlight() === 0);
+  check("then the SDK timeout releases it at once, and its connection is marked for replacement (Y2)", r.s.inFlight() === 0 && lost === r.client);
   const o = rig();
   o.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
   send(o);
@@ -291,9 +293,16 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   check("control: a timeout with no idle report holds", o.s.inFlight() === 1);
   o.s.idle();
   check("control: the idle report that comes then releases it", o.s.inFlight() === 0);
+  const k = rig();
+  let kept = true;
+  k.host.replyLost = () => { kept = false; };
+  k.client.reply = async () => ({ v: 1, ev: "ok" });
+  send(k);
+  await flush();
+  check("control: a request answered normally keeps its connection (Y2)", kept && k.s.inFlight() === 0);
 }
 
-// ── the reply observer lives until the lane ends (V3) ──
+// ── the reply observer lives while the lane or the hold needs it (V3, Y1) ──
 {
   const r = rig();
   r.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
@@ -301,13 +310,32 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   await flush();
   const late = r.client.late;
   r.s.idle();
-  check("timeout, then idle: the hold ends and the observer stays", r.s.inFlight() === 0 && r.client.late === late && late !== undefined && r.client.disposed === 0);
+  check("timeout, then idle: the hold ends and the observer stays while the lane waits", r.s.inFlight() === 0 && r.client.late === late && late !== undefined && r.client.disposed === 0);
   r.client.emit("event", { v: 1, ev: "ok", reply_to: 99 });
   await flush();
   check("control: a reply with another reply_to changes nothing", !a.handed());
   late!({ v: 1, ev: "ok", reply_to: 7 } as unknown as ServerFrame);
   await flush();
   check("a correlated ok inside the deadline then hands over", a.handed());
+}
+{
+  // Y1: the lane expires first, then the SDK times out; the hold still needs the observer.
+  const r = rig();
+  let timeOut!: () => void;
+  r.client.reply = () => new Promise((_, rej) => { timeOut = () => rej(new HarnessError("timeout", "x")); });
+  const a = send(r);
+  await flush();
+  a.ctrl.abort();
+  await flush();
+  check("the lane expired: the request still holds the seat and no observer was disposed", r.s.inFlight() === 1 && r.client.disposed === 0);
+  timeOut();
+  await flush();
+  check("then the SDK timeout registers the late observer", r.client.late !== undefined);
+  r.client.emit("event", { v: 1, ev: "ok", reply_to: 99 });
+  check("control: a reply with another reply_to changes nothing", r.s.inFlight() === 1);
+  r.client.late!({ v: 1, ev: "ok", reply_to: 7 } as unknown as ServerFrame);
+  await flush();
+  check("a correlated ok then releases the hold, without handing over to an ended lane", r.s.inFlight() === 0 && !a.handed() && r.client.disposed === 1);
 }
 
 // ── a steer never keeps a hold it cannot release (V5) ──

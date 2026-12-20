@@ -20,6 +20,7 @@ import { CommandRefused, type AgentCommand, type AgentTurn, type InboxItem, type
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
 import { createHostTurns, type HostTurnDeps, type HostTurnState } from "../src/host-turns.js";
+import { retireOnLostReply, steerGate } from "../src/session-steer-host.js";
 import { JcodeDeltaStream } from "../src/stream-deltas.js";
 
 let passed = 0;
@@ -560,11 +561,9 @@ console.log("a session steer the bridge has not answered holds queued work (J2)"
   s.stop();
 }
 
-console.log("a steer hold alone never opens the automatic steer, and a gated send rechecks it (V2)");
-{
-  let held = 0;
-  const waiters: Array<() => void> = [];
-  // The dispatch gate is busy with another send; a steer takes the hold while this one waits there.
+console.log("a send that meets a steer's hold at the gate is given back unsent (Y3), and only a native turn takes the automatic steer (Y4)");
+/** A seat whose dispatch gate is busy with another send until `open()`, and whose steer hold is `held`. */
+function gatedSeat() {
   let open!: () => void;
   let busyGate = true;
   const gate = async (operation: () => Promise<unknown>) => {
@@ -572,34 +571,106 @@ console.log("a steer hold alone never opens the automatic steer, and a gated sen
     return operation();
   };
   const s = seat(false, gate);
-  s.hostState.sessionSteerHold = {
-    inFlight: () => held, idle: () => {}, onChange: () => {},
-    settled: async (ms: number) => held === 0 || new Promise<boolean>((res) => { waiters.push(() => res(true)); setTimeout(() => res(false), ms); }),
-  };
+  const hold = { held: 0 };
+  s.hostState.sessionSteerHold = { inFlight: () => hold.held, idle: () => {}, onChange: () => {}, settled: async () => hold.held === 0 };
+  return { s, hold, open: () => open() };
+}
+{
+  const { s, hold, open } = gatedSeat();
   s.queue({ text: "owner words", images: [] });
   const driving = s.drive();
   await tick();
-  held = 1;
+  hold.held = 1;
   open();
   await tick();
-  check("a selected owner turn that met a steer's hold at the gate sends nothing", s.client.sent.length === 0);
-  held = 0;
-  for (const w of waiters.splice(0)) w();
+  check("a selected owner turn that met a steer's hold at the gate sends nothing, and goes back unsent",
+    s.client.sent.length === 0 && s.hostState.parkedPrompt !== undefined && !s.hostState.driving && !s.hostState.hostRun);
+  hold.held = 0;
+  void s.drive();
   await tick(60);
-  check("it runs once the steer settles", s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words"), s.client.sent.map((x) => x.content));
+  check("control: a steer that starts no turn lets the owner turn run once it settles", s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words"), s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
   await driving.catch(() => undefined);
   await tick();
   s.stop();
 }
 {
+  const { s, hold, open } = gatedSeat();
+  s.hostState.pendingKickoff = "KICKOFF";
+  void s.drive();
+  await tick();
+  hold.held = 1;
+  open();
+  await tick();
+  check("a kickoff that met a hold at the gate stays pending, so a reconnect redrives it", s.client.sent.length === 0 && s.hostState.pendingKickoff === "KICKOFF");
+  hold.held = 0;
+  void s.drive();
+  await tick(60);
+  check("it runs once the hold ends", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("KICKOFF"), s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  const { s, hold, open } = gatedSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  hold.held = 1;
+  open();
+  await tick();
+  // The steer starts a native turn, which fails and ends while the owner turn is parked.
+  s.frame("session_status", { status: "busy" });
+  hold.held = 0;
+  void s.drive();
+  await tick(60);
+  check("while the steer's native turn runs, the owner turn is not sent", s.client.sent.length === 0 && s.hostState.turnActive);
+  s.frame("error", { code: "internal", message: "steer turn failed" });
+  s.frame("turn_done");
+  check("that native turn reports its own error and end", s.closes.some((c) => /steer turn failed$/.test(c)), s.closes);
+  void s.drive();
+  await tick(60);
+  check("the owner turn runs only after that turn's turn_done", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
   const s = seat();
   s.hostState.sessionSteerHold = { inFlight: () => 1, settled: async () => true, idle: () => {}, onChange: () => {} };
-  check("with only a hold, the automatic steer stays closed", !s.turnBusy());
+  s.hostState.driving = true;
+  check("a directed DM during inbox selection, with only a hold, is not soft-interrupted", !s.turnBusy());
+  s.hostState.driving = false;
   s.frame("session_status", { status: "busy" });
-  check("control: during a native turn it is open, so a directed DM is still steered in", s.turnBusy());
+  check("control: during a native turn, a directed DM is still steered in", s.turnBusy());
   s.frame("turn_done");
   s.stop();
+}
+
+{
+  // The fallback's message waits at the gate while a steer takes the hold: the check it makes once
+  // it has the gate writes nothing.
+  let held = 0;
+  const host = {
+    unsettledLapsedDispatches: 0, acceptanceSuspectUntilBridgeReplaced: false, nativeTurn: false, hostRun: false,
+    sessionSteerHold: { inFlight: () => held, idle: () => {}, onChange: () => {}, settled: async () => true },
+  } as unknown as HostTurnState;
+  const gate = steerGate(host, { releaseInFlight: () => {} } as never, () => async () => {});
+  check("control: with no hold, a fallback message at the gate may write", gate.mayWrite());
+  held = 1;
+  check("a fallback message waiting at the gate while a steer takes the hold writes nothing", !gate.mayWrite());
+}
+
+{
+  // Y2: a request released with no reply retires its connection before the next host turn.
+  const host = { client: { id: "old" }, acceptanceSuspectUntilBridgeReplaced: false } as unknown as HostTurnState;
+  const recovered: unknown[] = [];
+  retireOnLostReply(host, async (lost, preserve) => { recovered.push([lost, preserve]); });
+  host.replyLost!({ id: "other" } as never);
+  check("control: a reply lost on a client already replaced changes nothing", recovered.length === 0 && !host.acceptanceSuspectUntilBridgeReplaced);
+  host.replyLost!(host.client!);
+  check("a reply lost on the current client marks it suspect and replaces only the API connection",
+    host.acceptanceSuspectUntilBridgeReplaced && recovered.length === 1 && (recovered[0] as unknown[])[1] === true);
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);

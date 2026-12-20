@@ -328,8 +328,12 @@ bridge answers it, even after the 10 s answer, and until then the seat counts as
 presence does not show `idle`. When the SDK's own request time passes unanswered, the seat stays busy
 until the correlated reply comes, Jcode reports the session idle after the write, or the connection
 closes. An idle report ends the hold only; it says nothing about whether the words arrived, and a
-correlated reply inside the 10 s answer still hands over. Queued work, and inbox messages that would
-otherwise be steered in, wait while a request is unanswered and no turn runs. A stop waits at most 1 s for requests already written, so the
+correlated reply inside the 10 s answer still hands over, and a later one still ends the hold. A
+request the idle report released with no reply retires its API connection: the seat reconnects to the
+same bridge and session before its next send, so that reply cannot reach a later turn. Queued work,
+and inbox messages that would otherwise be steered in, wait while a request is unanswered; only a
+running native turn takes the automatic steer. A send that meets a request at the dispatch gate
+writes nothing and goes back to the queue, its kickoff included, and runs once the seat is free. A stop waits at most 1 s for requests already written, so the
 ordered teardown fits the runtime's grace. A repeat under a key is a lookup and sends nothing. The words show in
 Jcode's record as the owner's own message.
 
