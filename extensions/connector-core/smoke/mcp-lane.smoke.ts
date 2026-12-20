@@ -200,9 +200,14 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   check("a replay answers the record; the same key with another body is bad-request", verdict(r1 as never) === "applied" && verdict(r2 as never) === "applied" && d.calls.length === 4 && verdict(other as never) === "bad-request/schema");
   const refHttp = (persistence: "session" | "saved", k: number) => create(t.revision, k, { persistence,
     definition: defn({ name: `r${k}`, server: { transport: "http", url: "https://a.test", headers: { Authorization: { ref: "MY_TOKEN" } } } }) });
+  // A saved change is proved by its saved write, so the fake answers the saved control as a connector
+  // with a saved store would.
+  d.next = async (r) => { r.fence(); return r.persistence === "saved" ? { durable: "proved", live: "next-start" } : { durable: "not-applicable", live: "proved" }; };
+  const refSession = verdict(await l.change(refHttp("session", 43), budget(), caller()) as never);
+  const refSaved = verdict(await l.change(refHttp("saved", 44), budget(), caller()) as never);
+  d.next = undefined;
   check("fields.ref lists the persistence values that take a reference: an http session create with a ref is field-unsupported where ref is [saved]; control: the saved one applies",
-    verdict(await l.change(refHttp("session", 43), budget(), caller()) as never) === "failed-precondition/field-unsupported"
-    && verdict(await l.change(refHttp("saved", 44), budget(), caller()) as never) === "applied");
+    refSession === "failed-precondition/field-unsupported" && refSaved === "applied", { refSession, refSaved });
   check("a create named cotal or cotal-x is refused locked, not definition; control: docs is created",
     verdict(await l.change(create(t.revision, 40, { definition: defn({ name: "cotal" }) }), budget(), caller()) as never) === "failed-precondition/locked"
     && verdict(await l.change(create(t.revision, 41, { definition: defn({ name: "cotal-x" }) }), budget(), caller()) as never) === "failed-precondition/locked"
