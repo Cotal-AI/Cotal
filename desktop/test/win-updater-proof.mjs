@@ -353,7 +353,6 @@ async function proveResumeService() {
 }
 const idleManagerProof = process.env.WIN_UPDATER_IDLE_MANAGER === '1';
 const automaticAgentRetryProof = process.env.WIN_UPDATER_AUTOMATIC_AGENT_RETRY === '1';
-const keepAgentsProof = process.env.WIN_UPDATER_KEEP_AGENTS === '1';
 /** A copy of the installed node.exe outside the installation, for a seat with no program under it. */
 function outsideNode() {
   const copy = join(process.env.RUNNER_TEMP, 'outside-installation', 'node.exe');
@@ -371,30 +370,17 @@ async function seatAnswers(label, pid) {
   const peer = await fixture.openPeer();
   assert.equal(await peer.exchangeMessage(agent.id, `hosted-update:${label}`), `${pid}:hosted-update:${label}`, `${label}: the seat answers a request`);
 }
-/** w1b: a seat with no program under the installation, which is not today's Claude Code seat, is kept through the update. */
-async function proveKeptSeatUpdate(processBirth) {
-  const started = await seat.spawn(manager.instanceId);
-  seatStarted = true;
-  const seatBirth = await processBirth(started.pid);
-  assert.ok(seatBirth, 'Actual PTY child birth must be readable');
-  await seatAnswers('kept-before', started.pid);
-  record('a seat with no program under the installation, before update', { pid: started.pid, birth: seatBirth, manager: manager.instanceId, node: outsideNode() });
-  await ui('settings');
-  await ui('click', 'check-updates');
-  await until('kept seat candidate', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9'));
-  await submitUpdate('kept seat');
-  const setup = await until('kept seat setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && typeof value.code === 'number');
-  record('a seat with no program under the installation, setup result', { setup });
-  assert.equal(setup.code, 0, `A seat with no program under the installation must be kept: ${JSON.stringify(setup)}`);
-  assert.equal(setup.outcome, 'updated');
-  assert.equal(installed(), '0.164.9');
-  assert.equal(await processBirth(started.pid), seatBirth, 'The kept seat is the same process');
-  const ready = await until('N1 service adopts the same Manager instance', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready'
-    && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === manager.instanceId));
-  assert.equal(await managerTaskCount(), 1, 'Exactly one cotal-manager task');
-  await seatAnswers('kept-after', started.pid);
-  record('a seat with no program under the installation, kept through the update', { service: ready.result.pid, seat: started.pid });
-  writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, keptSeat: { setup, seat: started.pid, manager: manager.instanceId } }, null, 2));
+/** The two seat cases run in one dispatch. Each prints its start and end line with the expected and observed setup
+ *  code, and a failure in one never stops the other; the proof fails at the end if either did. */
+const seatCases = [];
+async function seatCase(name, expected, body) {
+  console.log(`CASE ${name} start: expected setup code ${expected}`);
+  const entry = { name, expected, observed: null, passed: false };
+  seatCases.push(entry);
+  try { await body(code => { entry.observed = code; }); entry.passed = true; }
+  catch (error) { entry.error = error.message; record(`${name} failed`, { message: error.message, stack: error.stack, setup: readSetupResult() }); }
+  console.log(`CASE ${name} end: expected setup code ${expected}, observed ${entry.observed ?? 'none'}, ${entry.passed ? 'passed' : `FAILED: ${entry.error}`}`);
+  writeFileSync(join(out, 'seat-cases.json'), JSON.stringify(seatCases, null, 2));
 }
 async function managerTaskProcesses() {
   const prefix = `${installDir}\\daemon\\mr\\`.replaceAll("'", "''");
@@ -583,7 +569,7 @@ proof: try {
   const { installFixtureSeat } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')).href);
   fixture = await createFixtureSpace({ root: join(root, 'occupied'), machineHome: workspace.homeCotalDir(), runtime, node, env });
   // A seat that echoes can show it still answers after the update; the automatic retry case never asks it.
-  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node: keepAgentsProof ? outsideNode() : node, env, cwd: fixture.participant, space: fixture.space, echo: !automaticAgentRetryProof });
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: !automaticAgentRetryProof });
   const startManagerScript = `
     import { pathToFileURL } from 'node:url';
     const { openVerified, readLine } = await import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon/client.js'))}).href);
@@ -618,10 +604,6 @@ proof: try {
     const idle = status.result.managers.find(item => item.space === fixture.space);
     assert.ok(idle?.pid && idle.instanceId);
     await proveIdleManagerUpdate(idle, processBirth);
-    break proof;
-  }
-  if (keepAgentsProof) {
-    await proveKeptSeatUpdate(processBirth);
     break proof;
   }
 
@@ -809,34 +791,40 @@ proof: try {
   assert.equal(existsSync(serviceReleased), false, 'The service portrait must still be held at the Restart press');
 
   // w1a (changed): the fixture seat runs the installed node.exe, so the agents can't be kept and setup changes nothing.
-  const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20, agents not kept', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && typeof value.code === 'number');
-  assert.equal(occupiedSetup.code, 20, JSON.stringify(occupiedSetup));
-  assert.equal(occupiedSetup.outcome, 'agents-not-kept', JSON.stringify(occupiedSetup));
-  assert.ok(existsSync(readJobsExited), 'read jobs were confirmed empty before installer handoff');
-  assert.equal(occupiedSetup.activeAgents, 1);
-  const postOccupiedApp = await until('N app relaunched visible after occupied setup refusal', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid && value.birth !== preOccupiedApp.birth);
-  assert.equal(installed(), '0.164.8');
-  const postOccupiedDaemon = (await call('daemon', 'status')).result;
-  assert.equal(postOccupiedDaemon.pid, occupiedDaemon.pid, 'Service N PID must survive occupied setup refusal');
-  assert.equal(await processBirth(started.pid), seatBirth, 'Occupied seat process must survive setup refusal');
-  await seatAnswers('not-kept-after', started.pid);
-  const occupiedReceipt = { schema: 1, from: occupiedSetup.fromVersion ?? '0.164.8', target: occupiedSetup.toVersion, phase: 'failed', reopen: true, code: occupiedSetup.code, outcome: occupiedSetup.outcome, blocking: occupiedSetup.blocking, continuity: occupiedSetup.continuity };
-  const expectedOccupied = appliedUpdateSummary(occupiedReceipt, installed(), postOccupiedDaemon, true);
-  assert.ok(expectedOccupied, 'The shipped update summary must describe the refused receipt');
-  await until('main view shows occupied update refusal', () => ui('text', 'applied-update'), text => text === expectedOccupied);
-  assertReceiptStarts('occupied refusal receipt startup', beforeOccupied);
-  await ui('settings');
-  await until('Settings shows occupied update refusal', () => ui('text', 'settings-update-summary'), text => text === expectedOccupied);
-  const postOccupiedDump = await ui('dump');
-  record('occupied seat refusal verified in Settings', {
-    app: postOccupiedApp,
-    setup: occupiedSetup,
-    daemonPid: postOccupiedDaemon.pid,
-    seatPid: started.pid,
-    settingsMessage: postOccupiedDump.nodes.find(item => item.id === 'settings-message')?.text ?? '',
-    restartButtonVisible: postOccupiedDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen),
-    preferenceNode: postOccupiedDump.nodes.find(item => item.id === 'update-preference') ?? null,
+  // The app is read again below, so the proof carries on to w1b after a failure here.
+  let postOccupiedApp;
+  await seatCase('w1a seat with a program under the installation', 20, async observe => {
+    const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20, agents not kept', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && typeof value.code === 'number');
+    observe(occupiedSetup.code);
+    assert.equal(occupiedSetup.code, 20, JSON.stringify(occupiedSetup));
+    assert.equal(occupiedSetup.outcome, 'agents-not-kept', JSON.stringify(occupiedSetup));
+    assert.ok(existsSync(readJobsExited), 'read jobs were confirmed empty before installer handoff');
+    assert.equal(occupiedSetup.activeAgents, 1);
+    postOccupiedApp = await until('N app relaunched visible after occupied setup refusal', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid && value.birth !== preOccupiedApp.birth);
+    assert.equal(installed(), '0.164.8');
+    const postOccupiedDaemon = (await call('daemon', 'status')).result;
+    assert.equal(postOccupiedDaemon.pid, occupiedDaemon.pid, 'Service N PID must survive occupied setup refusal');
+    assert.equal(await processBirth(started.pid), seatBirth, 'Occupied seat process must survive setup refusal');
+    await seatAnswers('not-kept-after', started.pid);
+    const occupiedReceipt = { schema: 1, from: occupiedSetup.fromVersion ?? '0.164.8', target: occupiedSetup.toVersion, phase: 'failed', reopen: true, code: occupiedSetup.code, outcome: occupiedSetup.outcome, blocking: occupiedSetup.blocking, continuity: occupiedSetup.continuity };
+    const expectedOccupied = appliedUpdateSummary(occupiedReceipt, installed(), postOccupiedDaemon, true);
+    assert.ok(expectedOccupied, 'The shipped update summary must describe the refused receipt');
+    await until('main view shows occupied update refusal', () => ui('text', 'applied-update'), text => text === expectedOccupied);
+    assertReceiptStarts('occupied refusal receipt startup', beforeOccupied);
+    await ui('settings');
+    await until('Settings shows occupied update refusal', () => ui('text', 'settings-update-summary'), text => text === expectedOccupied);
+    const postOccupiedDump = await ui('dump');
+    record('occupied seat refusal verified in Settings', {
+      app: postOccupiedApp,
+      setup: occupiedSetup,
+      daemonPid: postOccupiedDaemon.pid,
+      seatPid: started.pid,
+      settingsMessage: postOccupiedDump.nodes.find(item => item.id === 'settings-message')?.text ?? '',
+      restartButtonVisible: postOccupiedDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen),
+      preferenceNode: postOccupiedDump.nodes.find(item => item.id === 'update-preference') ?? null,
+    });
   });
+  postOccupiedApp ??= await until('N app visible after the w1a case', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid);
 
   await seat.stop(manager.instanceId);
   seatStarted = false;
@@ -872,14 +860,43 @@ proof: try {
   targetHop = 'N2';
   mode = 'valid';
   assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
+  // w1b (new): a seat with no program under the installation, which is not today's Claude Code seat, is kept through
+  // Hop 2's explicit install. Its node is a copy outside the installation, so setup finds nothing of the installation running.
+  const hop1Manager = hop1Service.result.managers.find(item => item.space === fixture.space);
+  const outsideSeat = await installFixtureSeat({ root: join(root, 'outside'), runtime, node: outsideNode(), env, cwd: fixture.participant, space: fixture.space, echo: true });
+  // Cleanup stops the current seat on the current Manager.
+  seat = outsideSeat;
+  manager = hop1Manager;
+  const kept = await outsideSeat.spawn(hop1Manager.instanceId);
+  seatStarted = true;
+  const keptBirth = await processBirth(kept.pid);
+  assert.ok(keptBirth, 'Actual PTY child birth must be readable');
+  await seatAnswers('kept-before', kept.pid);
+  record('w1b seat with no program under the installation, before Hop 2', { pid: kept.pid, birth: keptBirth, manager: hop1Manager.instanceId, node: outsideNode() });
   await ui('settings');
   await ui('click', 'check-updates');
   await until('Hop 2 N2 candidate with automatic updates off', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.10') && text.includes('Automatic updates are off. Choose Download update.'));
   await ui('click', 'restart-update');
   await until('verified N2 before restart', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
   await ui('click', 'restart-update');
-  await until('Hop 2 N2 installed on disk', async () => installed(), version => version === '0.164.10');
-  const hop2Setup = await until('Hop 2 setup result updated to 0.164.10', async () => readSetupResult(), value => value && value.toVersion === '0.164.10' && value.outcome === 'updated' && value.code === 0);
+  const hop2Returned = await until('Hop 2 setup returned', async () => readSetupResult(), value => value && value.toVersion === '0.164.10' && typeof value.code === 'number');
+  await seatCase('w1b seat with no program under the installation', 0, async observe => {
+    observe(hop2Returned.code);
+    assert.equal(hop2Returned.code, 0, JSON.stringify(hop2Returned));
+    assert.equal(hop2Returned.outcome, 'updated');
+    assert.equal(installed(), '0.164.10');
+    assert.equal(await processBirth(kept.pid), keptBirth, 'The kept seat is the same process');
+    await until('N2 service adopts the same Manager instance', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.10' && reply.result.state === 'ready'
+      && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === hop1Manager.instanceId));
+    assert.equal(await managerTaskCount(), 1, 'Exactly one cotal-manager task');
+    await seatAnswers('kept-after', kept.pid);
+  });
+  // The rest of Hop 2 needs N2 installed; without it the proof stops here and reports both cases.
+  if (!seatCases.at(-1).passed) throw new Error(`Seat cases failed: ${seatCases.filter(item => !item.passed).map(item => item.name).join('; ')}`);
+  await outsideSeat.stop(hop1Manager.instanceId);
+  seatStarted = false;
+  await until('w1b seat cleared after Hop 2', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
+  const hop2Setup = hop2Returned;
   assert.equal(hop2Setup.fromVersion, '0.164.9');
   const hop2VisibleApp = await until('Hop 2 relaunched 0.164.10 app opens visible automatically', () => ui('describe'), value => value.pid !== secondN1App.pid && value.birth !== secondN1App.birth && value.visible === true);
   const hop2Service = await until('Hop 2 service and Manager ready on 0.164.10', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.10' && reply.result.state === 'ready' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
@@ -907,10 +924,13 @@ proof: try {
   assert.ok(Object.values(connectorVersions).every(version => version === '0.164.10'));
   record('target bundled graph', { version: installed(), connectorVersions, checkedRuntimeFiles: inventory.files.length });
 
+  const failedCases = seatCases.filter(item => !item.passed);
+  if (failedCases.length) throw new Error(`Seat cases failed: ${failedCases.map(item => item.name).join('; ')}`);
   writeFileSync(join(out, 'result.json'), JSON.stringify({
     schema: 1,
     source: build.source,
     passed: true,
+    seatCases,
     debug: true,
     realScheduledTask: true,
     realFixturePty: true,
@@ -926,7 +946,8 @@ proof: try {
       'interrupted-download',
       'install-error',
       'occupied-seat-automatic-waits',
-      'occupied-seat-code-20',
+      'occupied-seat-agents-not-kept',
+      'seat-outside-installation-kept-hop2',
       'hidden-automatic-hop1',
       'second-start-result-retired',
       'explicit-restart-hop2',
