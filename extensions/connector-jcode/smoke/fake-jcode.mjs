@@ -171,8 +171,9 @@ const injectQueuedSteers = (event, sessionId, point) => {
     .filter(([, s]) => !steerMatches("FAKE_JCODE_STEER_STAY_QUEUED", s.content) && !steerMatches("FAKE_JCODE_STEER_DROPPED", s.content))
     .map(([id]) => id);
   if (!ids.length) return;
+  const contents = ids.map((id) => String(queuedSteers.get(id).content));
   for (const id of ids) queuedSteers.delete(id);
-  log({ ev: "steer_injected", point, client_ids: ids });
+  log({ ev: "steer_injected", point, client_ids: ids, contents });
   event({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: ids, point });
 };
 /** FAKE_JCODE_BUSY_TURN_DONE=1 ends a busy window the fixture opened as the daemon ends a turn: it
@@ -279,7 +280,7 @@ function recordSteer(frame, event) {
   queuedSteers.set(frame.client_id, { content: frame.content });
   if (turnBusy || steerMatches("FAKE_JCODE_STEER_STAY_QUEUED", frame.content) || steerMatches("FAKE_JCODE_STEER_DROPPED", frame.content)) return;
   queuedSteers.delete(frame.client_id);
-  log({ ev: "steer_injected", point: "turn_start", client_ids: [frame.client_id] });
+  log({ ev: "steer_injected", point: "turn_start", client_ids: [frame.client_id], contents: [String(frame.content)] });
   event({ ev: "soft_interrupt_injected", session_id: frame.session_id, client_ids: [frame.client_id], point: "turn_start" });
   event({ ev: "turn_done", session_id: frame.session_id });
 }
@@ -405,11 +406,16 @@ function runTurn(frame, socket) {
           // A TUI-owned turn: the session is busy without a host send_message. The host only
           // learns this from session_status. Delay past mesh join so the incoming handler is
           // armed before the seat looks busy.
+          // The daemon is busy for the window, so a soft interrupt then waits for this turn and is
+          // named at D before its turn_done, rather than starting a turn of its own.
           setTimeout(() => {
             log({ ev: "external_turn", status: "working", session_id: frame.session_id });
+            turnBusy = true;
             event({ ev: "session_status", session_id: frame.session_id, status: "working" });
             setTimeout(() => {
               log({ ev: "external_turn", status: "idle", session_id: frame.session_id });
+              injectQueuedSteers(event, frame.session_id, "D");
+              turnBusy = false;
               event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
               event({ ev: "turn_done", session_id: frame.session_id });
             }, externalMs);
