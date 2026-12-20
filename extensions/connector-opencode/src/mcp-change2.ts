@@ -142,6 +142,8 @@ export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
   return {
     cells: () => ({ templates: [cell("stdio"), cell("http"), cell("sse")], changes: [change("enable"), change("disable"), change("remove")] }),
     apply: (r: McpApplyRequest): Promise<McpEvidence> => deps.mutex.run(async () => {
+      // The lane gave this change up while it waited for the writer: no native call at all.
+      if (r.expired()) throw new McpRefused("busy");
       if (deps.sharedHost) throw new McpRefused("locked");
       const directory = deps.directory();
       if (!directory) throw new McpRefused("locked");

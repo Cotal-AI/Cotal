@@ -30,8 +30,8 @@ const defn = (name = "docs", over: Record<string, unknown> = {}) => ({
 });
 const open = () => {};
 const create = (name = "docs", replace?: string, fence = open) =>
-  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, ...(replace ? { replace } : {}) });
-const remove = (resourceId: string) => ({ key: key(2), op: "remove" as const, persistence: "session" as const, resourceId, fence: open });
+  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, expired: () => false, ...(replace ? { replace } : {}) });
+const remove = (resourceId: string) => ({ key: key(2), op: "remove" as const, persistence: "session" as const, resourceId, fence: open, expired: () => false });
 const refusal = async (p: Promise<unknown>) => p.then(() => "ok", (e: unknown) => e instanceof McpRefused ? e.reason : "unknown");
 
 /** A fake Claude Code: a static set of loaded servers plus the dynamic set `mcp_set_servers` holds. */
@@ -224,8 +224,8 @@ function fileSeat(o: { loaded?: LiveServer[]; envAllow?: string[]; session?: boo
   return { root, path: saved.path, saved, live, d, f, rowOf, launch, launched, artifacts };
 }
 const savedCreate = (name = "docs", replace?: string, fence: (o?: { runs?: boolean }) => void = open, server?: unknown) =>
-  ({ key: key(3), op: "create" as const, persistence: "saved" as const, definition: new Confidential({ ...defn(name), ...(server ? { server } : {}) } as never), fence, ...(replace ? { replace } : {}) });
-const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "remove" as const, persistence: "saved" as const, resourceId, fence });
+  ({ key: key(3), op: "create" as const, persistence: "saved" as const, definition: new Confidential({ ...defn(name), ...(server ? { server } : {}) } as never), fence, expired: () => false, ...(replace ? { replace } : {}) });
+const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "remove" as const, persistence: "saved" as const, resourceId, fence, expired: () => false });
 const held = (path: string) => readSeatMcp(path).servers;
 {
   const s = fileSeat();

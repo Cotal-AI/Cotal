@@ -36,6 +36,10 @@ export interface McpApplyRequest {
    *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails.
    *  `runs` says this write runs a server even when the op does not (a set that restarts others). */
   readonly fence: (o?: { runs?: boolean }) => void;
+  /** True once the lane gave this change up while it waited for the connector's writer: its record is
+   *  refused `busy` and its slot is free. Check it first once the writer is held, before any native
+   *  call, and return without one; {@link fence} refuses it too. */
+  readonly expired: () => boolean;
 }
 
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
@@ -227,15 +231,18 @@ export class McpLane {
     record.state = { status: "applying" };
     // The watchdog is armed before the dispatch, so a dispatcher that never returns still ends its
     // record. Until the change passes its fence it is only waiting for the connector's writer: then
-    // the watchdog refuses it `busy`, not executed, and locks nothing, and the fence it reaches later
-    // refuses. Once past the fence the change's own write is timed from there, and one that does not
-    // return settles a final unknown and locks every cell. `busy` stays held until the call settles.
-    let written = false, abandoned = false;
+    // the watchdog refuses it `busy`, not executed, locks nothing and frees the slot at once, and
+    // `expired()` and the fence tell the connector to do no native work for it. Once past the fence
+    // the change's own write is timed from there, and one that does not return settles a final
+    // unknown and locks every cell. Past the fence, `busy` stays held until the call settles.
+    let written = false, abandoned = false, freed = false;
+    const free = (): void => { if (!freed) { freed = true; this.busy = false; } };
     const arm = (): ReturnType<typeof setTimeout> => {
       const t = setTimeout(() => {
         if (!written) {
           abandoned = true;
           if (record.state.status === "applying" || record.state.status === "pending") record.state = { status: "refused", reason: "busy", executed: false };
+          free();
           return;
         }
         this.stuck = true;
@@ -257,9 +264,9 @@ export class McpLane {
         stuck = arm();
       }
     };
-    const call = this.call(input, fence);
+    const call = this.call(input, fence, () => abandoned);
     const ended = call.then((evidence) => this.ended(record, input.persistence, evidence), (e: unknown) => this.ended(record, input.persistence, e))
-      .finally(() => { clearTimeout(stuck); this.busy = false; });
+      .finally(() => { clearTimeout(stuck); free(); });
     const bound = Math.min(NATIVE_HARNESS_MS, this.remaining(budget) - NATIVE_REPLY_RESERVE_MS);
     return new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ ok: true, data: this.out(input.key, record) }), Math.max(0, bound));
@@ -268,9 +275,9 @@ export class McpLane {
     });
   }
 
-  private call(input: McpChangeInput, fence: () => void): Promise<McpEvidence> {
+  private call(input: McpChangeInput, fence: () => void, expired: () => boolean): Promise<McpEvidence> {
     const request: McpApplyRequest = Object.freeze({
-      key: input.key, op: input.op, persistence: input.persistence, fence,
+      key: input.key, op: input.op, persistence: input.persistence, fence, expired,
       ...(input.op === "create"
         ? { definition: new Confidential(structuredClone(input.definition)), ...(input.replace ? { replace: input.replace.resourceId } : {}) }
         : { resourceId: input.resourceId }),

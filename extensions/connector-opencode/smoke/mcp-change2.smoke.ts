@@ -17,7 +17,7 @@ const DIR = "/work/seat";
 const defn = (name = "docs") => ({ name, server: { transport: "http", url: "https://mcp.example.test/x", headers: { Authorization: { value: `Bearer ${CANARY}` } } } });
 const open = () => {};
 const create = (name = "docs", replace?: string, fence = open) =>
-  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, ...(replace ? { replace } : {}) });
+  ({ key: key(1), op: "create" as const, persistence: "session" as const, definition: new Confidential(defn(name) as never), fence, expired: () => false, ...(replace ? { replace } : {}) });
 const rowOf = (name: string) => `row-${name}`.padEnd(16, "0");
 const refusal = async (p: Promise<unknown>) => p.then(() => "ok", (e: unknown) => e instanceof McpRefused ? e.reason : "unknown");
 
@@ -60,8 +60,8 @@ console.log("\nopencode");
   check("the same name without replace is refused exists and sends no second PUT", exists === "exists" && f.calls.filter((c) => c.method === "PUT").length === 1);
   const replaced = await d.apply(create("docs", rowOf("docs")));
   check("with replace naming its row, it is replaced", replaced.live === "proved" && f.calls.filter((c) => c.method === "PUT").length === 2);
-  const off = await d.apply({ key: key(4), op: "disable", persistence: "session", resourceId: rowOf("docs"), fence: open });
-  const gone = await d.apply({ key: key(5), op: "remove", persistence: "session", resourceId: rowOf("docs"), fence: open });
+  const off = await d.apply({ key: key(4), op: "disable", persistence: "session", resourceId: rowOf("docs"), fence: open, expired: () => false });
+  const gone = await d.apply({ key: key(5), op: "remove", persistence: "session", resourceId: rowOf("docs"), fence: open, expired: () => false });
   check("disable proves disabled and remove proves absent", off.live === "proved" && off.connection === "disabled" && gone.live === "proved" && !f.rows.some((r) => r.name === "docs"));
 }
 {
@@ -85,17 +85,17 @@ console.log("\nopencode");
 {
   const { f, d } = seat();
   f.rows = [{ name: "dup", status: "connected" }, { name: "dup", status: "connected" }];
-  const r = await refusal(d.apply({ key: key(6), op: "disable", persistence: "session", resourceId: rowOf("dup"), fence: open }));
+  const r = await refusal(d.apply({ key: key(6), op: "disable", persistence: "session", resourceId: rowOf("dup"), fence: open, expired: () => false }));
   f.rows = [{ name: "dup", status: "connected" }];
-  const control = await d.apply({ key: key(7), op: "disable", persistence: "session", resourceId: rowOf("dup"), fence: open });
+  const control = await d.apply({ key: key(7), op: "disable", persistence: "session", resourceId: rowOf("dup"), fence: open, expired: () => false });
   check("two matching rows prove nothing (not-found, nothing sent); one row disables", r === "not-found" && control.live === "proved", { r });
 }
 {
   const { f, d } = seat();
   f.rows = [{ name: "cotal", status: "connected" }, { name: "docs", status: "connected" }];
-  const reserved = await refusal(d.apply({ key: key(8), op: "remove", persistence: "session", resourceId: rowOf("cotal"), fence: open }));
+  const reserved = await refusal(d.apply({ key: key(8), op: "remove", persistence: "session", resourceId: rowOf("cotal"), fence: open, expired: () => false }));
   const reservedCreate = await refusal(d.apply(create("cotal-x", rowOf("cotal-x"))));
-  const plain = await d.apply({ key: key(9), op: "remove", persistence: "session", resourceId: rowOf("docs"), fence: open });
+  const plain = await d.apply({ key: key(9), op: "remove", persistence: "session", resourceId: rowOf("docs"), fence: open, expired: () => false });
   check("removing cotal and replacing a cotal- name are refused; removing docs is applied",
     reserved === "locked" && reservedCreate === "locked" && plain.live === "proved" && f.rows.some((r) => r.name === "cotal"), { reserved, reservedCreate });
 }

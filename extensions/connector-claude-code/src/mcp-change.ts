@@ -117,6 +117,8 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
       };
     },
     async apply(r: McpApplyRequest): Promise<McpEvidence> {
+      // The lane gave this change up before it was handed over: no native call at all.
+      if (r.expired()) throw new McpRefused("busy");
       if (r.op === "enable" || r.op === "disable" || o.exclusive) throw new McpRefused("locked");
       if (r.persistence === "session" && state.stale) throw new McpRefused("locked");
       if (r.persistence === "saved" && r.op === "create" && savedCreate().length === 0) throw new McpRefused("locked");
