@@ -425,11 +425,12 @@ test('the Manager adopting the seat is counted from its own unit, and its proces
 
 // A reading that did not read the seat is never same, and the receipt counts every reading by its word, so a FAIL for a
 // missing field is told apart from a FAIL for a changed seat.
-test('the receipt counts the seat readings by word, and a reading with no agents field keeps continuity at FAIL', () => {
+test('the receipt counts the seat readings by word, and a reading with no agents field and no process pin never passes', () => {
   const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
   const lines = gradeReceipt(timer({ rows }));
   assert.ok(lines.includes('seat readings: same 5, no-agents-field 2'));
-  assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
+  assert.doesNotMatch(line(lines, 'c'), /: PASS$/);
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no agents field at 5 s, and the seat process pin was not read\)$/);
   assert.ok(gradeReceipt(timer()).includes('seat readings: same 7'));
 });
 
@@ -449,7 +450,59 @@ test('the readings whose status had no agents field are counted on their own lin
   const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
   const lines = gradeReceipt(timer({ rows }));
   assert.ok(lines.includes('readings whose status had no agents field: 2'));
-  assert.match(line(lines, 'c'), /: FAIL \(seat lifecycle no-agents-field at 5 s\)$/);
+  assert.doesNotMatch(line(lines, 'c'), /: PASS$/);
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no agents field at 5 s, and the seat process pin was not read\)$/);
+});
+
+// A reading with no agents field says nothing about the lifecycle. It is bridged, and counts as unread rather than a failure, only
+// when the seat's process pin (pid and start ticks) at that reading equals the pin at the first reading, and the nearest readable
+// readings before and after it are both the same lifecycle. Anything less is not proven, never a pass.
+const gap = (indexes, extra = {}) => steady.map((item, index) => indexes.includes(index) ? { ...item, seatLifecycle: 'no-agents-field', seatPin: 'same', ...extra } : item);
+
+test('readings with no agents field, bracketed by the same lifecycle and the same process pin, are bridged', () => {
+  const lines = gradeReceipt(timer({ rows: gap([1, 2]) }));
+  assert.ok(lines.includes('readings whose status had no agents field: 2'));
+  assert.ok(lines.includes('bridged by process pin: 2'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+  assert.ok(gradeReceipt(timer()).includes('bridged by process pin: 0'));
+});
+
+test('a process pin that changed inside the gap fails continuity', () => {
+  const rows = gap([1, 2]).map((item, index) => index === 2 ? { ...item, seatPin: 'changed' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.match(line(lines, 'c'), /: FAIL \(seat process pin changed at 15 s\)$/);
+  assert.ok(lines.includes('bridged by process pin: 1'));
+});
+
+test('a gap at the end, or at the start, is not proven', () => {
+  assert.match(line(gradeReceipt(timer({ rows: gap([5, 6]) })), 'c'), /: NOT PROVEN \(no agents field at 120 s, with no readable seat reading after it\)$/);
+  assert.match(line(gradeReceipt(timer({ rows: gap([0, 1]) })), 'c'), /: NOT PROVEN \(no agents field at 0 s, with no readable seat reading before it\)$/);
+});
+
+test('a gap whose pin could not be read is not proven, and a neighbour that is not the same lifecycle still fails', () => {
+  assert.match(line(gradeReceipt(timer({ rows: gap([2], { seatPin: 'unread' }) })), 'c'), /: NOT PROVEN \(no agents field at 15 s, and the seat process pin was not read\)$/);
+  const changedAfter = gap([2]).map((item, index) => index === 3 ? { ...item, seatLifecycle: 'changed' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: changedAfter })), 'c'), /: FAIL \(seat lifecycle changed at 30 s\)$/);
+  const gone = gap([2], { seatAlive: 'no' });
+  assert.match(line(gradeReceipt(timer({ rows: gone })), 'c'), /: FAIL \(seat not alive at 15 s\)$/);
+});
+
+test('a bridged gap never hides a failure elsewhere', () => {
+  const lines = gradeReceipt(timer({ rows: gap([1, 2]), queued: { ...queued, seatProcessAtReply: 'gone' } }));
+  assert.match(line(lines, 'c'), /: FAIL \(seat process gone at the reply; seat exit: unread\)$/);
+  const absent = gap([1]).map((item, index) => index === 4 ? { ...item, seatLifecycle: 'absent' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: absent })), 'c'), /: FAIL \(seat lifecycle absent at 60 s\)$/);
+});
+
+// The proof reads the pin at each reading against the first reading's, as a closed word.
+test('the seat process pin reads as same, changed or unread against the first reading', async () => {
+  const { seatPinWord } = await grade();
+  const first = { pid: '7', startTicks: '100' };
+  assert.equal(seatPinWord(first, { pid: '7', startTicks: '100' }), 'same');
+  assert.equal(seatPinWord(first, { pid: '7', startTicks: '200' }), 'changed');
+  assert.equal(seatPinWord(first, null), 'changed', 'the process is gone');
+  assert.equal(seatPinWord(first, undefined), 'unread', 'its identity could not be read');
+  assert.equal(seatPinWord(null, { pid: '7', startTicks: '100' }), 'unread', 'no pin at the first reading');
 });
 
 // The run record is the one record of an install: the legacy receipt files may be absent or say something else.
