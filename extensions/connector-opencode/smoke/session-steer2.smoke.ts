@@ -15,7 +15,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { OpenCodeBodyError, OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "../src/opencode2-http.js";
 import { AgentPresence } from "../../connector-core/src/agent-presence.js";
-import { createCommandLane } from "../../connector-core/src/agent-commands.js";
+import { createCommandLane } from "../../connector-core/dist/agent-commands.js";
 import { opencode2Commands } from "../src/commands2.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { dispatchOpencode2Event } from "../src/plugin2.js";
