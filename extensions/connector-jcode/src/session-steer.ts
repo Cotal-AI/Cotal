@@ -131,8 +131,16 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       // `ok` hands over while the lane waits, and any correlated reply ends the hold. It goes once
       // both are over, or when the connection closes.
       let dispose = (): void => {};
+      let release = (): void => {};
       let holding = false;
-      const retire = (): void => { if (done && !holding) dispose(); };
+      // Once both the lane and the hold are over, nothing of this request stays on the connection.
+      const retire = (): void => {
+        if (!done || holding) return;
+        dispose();
+        client.off("close", onLost);
+      };
+      // A closed connection ends the hold, and with the lane over, the observer too.
+      const onLost = (): void => release();
       const end = (): void => {
         done = true;
         client.off("event", onEvent);
@@ -164,7 +172,6 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       client.on("event", onEvent);
       client.once("close", onClose);
       signal.addEventListener("abort", end, { once: true });
-      let release = (): void => {};
       let written: { request: Promise<unknown>; dispose: () => void };
       try {
         written = lateReply(client,
@@ -180,7 +187,7 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       holding = true;
       dispose = written.dispose;
       release = (): void => { settle(); holding = false; retire(); };
-      client.once("close", () => { holding = false; dispose(); });
+      client.once("close", onLost);
       written.request.then(
         (reply) => { release(); answered(reply); },
         (e: unknown) => {
@@ -192,7 +199,6 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
           // An idle report ends the hold with no reply. That reply can still arrive on this client,
           // where the next run would read it as its own, so the connection is retired first.
           requests.unanswered(settle, () => { host.replyLost?.(client); release(); });
-          client.once("close", release);
         },
       );
     }),

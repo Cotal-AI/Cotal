@@ -114,6 +114,8 @@ export interface HostPrompt {
   /** Told once whether Jcode took the prompt: with nothing at its acknowledgement or a clean end,
    *  with the error when the turn failed first or its acknowledgement lapsed. */
   accepted?: (error?: unknown) => void;
+  /** The prompt carries the channel briefing; given back unsent, the briefing is owed again. */
+  briefing?: true;
 }
 
 /** What the turn closures read from the host that owns them, bound before they are created. */
@@ -171,7 +173,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     sessionBusy,
     publishInboundHealth,
   } = deps;
-  const steers = steerGate(hostState, agent, () => runPrompt), { held: steerHeld, turnBusy } = steers;
+  const steers = steerGate(hostState, agent, () => runPrompt, () => void drive());
+  const { held: steerHeld, turnBusy } = steers;
   /** Counts the owner's turns started, so a drive that dispatched one knows the turn now owns `driving`. */
   let ownerTurnsStarted = 0;
 
@@ -187,13 +190,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
   };
 
-  /** The seat's first turn opens with its channel briefing. */
-  const brief = (parts: string[]): void => {
-    if (hostState.briefed) return;
-    hostState.briefed = true;
-    const briefing = agent.channelBriefing();
-    if (briefing) parts.unshift(briefing);
-  };
+  const brief = (parts: string[]) => steers.brief(parts, () => agent.channelBriefing());
 
   const drive = async (): Promise<void> => {
     if (hostState.stopping || hostState.reconnecting || !hostState.initialized || sessionBusy() || !hostState.client || !hostState.sessionId) return;
@@ -262,14 +259,14 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       turnIds = turnPeek.goalIds;
       parts.push(turnPeek.text);
     }
-    brief(parts);
+    const briefed = brief(parts);
     // The prompt is not dispatched unless every selected delivery can remain owned until its
     // containing turn settles. MeshAgent renews these holds with JetStream in-progress acks.
     if (!agent.holdInFlight(ids)) {
       hostState.driving = false;
       return;
     }
-    await runPrompt({ text: parts.join("\n\n"), images: [], ids, turnIds, mentionWake });
+    await runPrompt({ text: parts.join("\n\n"), images: [], ids, turnIds, mentionWake, ...briefed });
   };
 
   // The RUN's own acceptance window is gated, but not the run itself, and the distinction is
@@ -293,7 +290,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   // awaits the turn outside the gate.
   const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number } | { held: true }> => {
     const { turnIds } = prompt;
-    if (steerHeld()) return { held: true };
+    if (steers.blocked(turnClient)) return { held: true };
     // Read before this send exists: while a lapsed send is still open, an acknowledgement may
     // be that send's, and it cannot prove the Harness took these run turns.
     const attributable = hostState.unsettledLapsedDispatches === 0 && !hostState.acceptanceSuspectUntilBridgeReplaced;
@@ -439,7 +436,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       return Promise.reject(new CommandRefused("failed-precondition", "Jcode's session is not ready"));
     closeTurnBoundary();
     const parts = turn.text ? [turn.text] : [];
-    brief(parts);
+    const briefed = brief(parts);
     ownerTurnsStarted++;
     return new Promise<void>((resolve, reject) => {
       let told = false;
@@ -450,7 +447,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         else reject(error instanceof HarnessError ? new CommandRefused("failed-precondition", error.message) : error);
       };
       const images = turn.images.map(({ mimeType, data }): ImageAttachment => [mimeType, data]);
-      void runPrompt({ text: parts.join("\n\n"), images, ids: [], turnIds: [], accepted });
+      void runPrompt({ text: parts.join("\n\n"), images, ids: [], turnIds: [], accepted, ...briefed });
     });
   };
 
@@ -966,7 +963,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   };
 
   const { recoverBridge } = createBridgeRecovery(hostState, { ...deps, drive, unservedAutomatic, watchClient });
-  retireOnLostReply(hostState, recoverBridge);
+  retireOnLostReply(hostState, recoverBridge, () => deps.shutdown(1));
 
   return { drive, runOwnerTurn, steerPending, armQueueFallback, watchClient, turnBusy };
 }
