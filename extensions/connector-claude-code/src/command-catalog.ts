@@ -8,7 +8,7 @@
 import type { CommandCatalog, CommandEntry, CommandListOpts } from "@cotal-ai/core";
 import { refusal } from "../hooks/commands.js";
 import { claudeInitialize } from "./claude-initialize.js";
-import { CLAUDE_FLOOR, CLAUDE_FLOOR_TEXT } from "./claude-release.js";
+import { claudeReleaseRefusal } from "./claude-release.js";
 
 interface ClaudeCommand {
   name?: unknown;
@@ -35,17 +35,12 @@ function entries(rows: unknown): CommandEntry[] {
   }));
 }
 
-/** Why the catalog's `claude` is older than the command mod's floor, or undefined when it is not. The
- *  initialize reply's version may carry trailing words (`2.1.300 (Claude Code)`), so the catalog
- *  reads its leading release; the command feed and the plan card read an exact release only. */
+/** Why the catalog's `claude` is not a release at or above the command mod's floor, or undefined
+ *  when it is one. The initialize reply's version carries words after the release
+ *  (`2.1.330 (Claude Code)`), so the catalog reads its first space-separated word with the one exact
+ *  parser the command feed and the plan card use. */
 function catalogFloorRefusal(claude: string): string | undefined {
-  const release = /^(\d+)\.(\d+)\.(\d+)/.exec(claude);
-  if (!release) return `Claude Code reported version ${claude}, which does not start with a release number`;
-  for (const [i, floor] of CLAUDE_FLOOR.entries()) {
-    const part = Number(release[i + 1]);
-    if (part !== floor) return part < floor ? `Claude Code ${claude} is older than ${CLAUDE_FLOOR_TEXT}` : undefined;
-  }
-  return undefined;
+  return claudeReleaseRefusal(claude.split(" ", 1)[0]!);
 }
 
 /** `env` is the environment a seat's `claude` gets, so the list comes from the same configuration. */

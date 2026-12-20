@@ -58,6 +58,14 @@ function standIn(name: string, script: string, vars: Record<string, string>): { 
   writeFileSync(reply, JSON.stringify({ ...recorded, response: { ...recorded.response, response: { ...recorded.response.response, claude_code_version: "2.1.300 (Claude Code)" } } }));
   const old = await list(claude.bin);
   check("claude: a Claude Code older than the command mod's floor lists supported: false, naming its version", !old.supported && /2\.1\.300.*older than 2\.1\.330/.test(old.reason), old);
+  // The version's first word is read with the one exact parser the command feed and the plan card use.
+  for (const [version, supported] of [["2.1.330 (Claude Code)", true], ["2.1.330-rc.1 (Claude Code)", false], ["2.1.330.1 (Claude Code)", false]] as const) {
+    writeFileSync(reply, JSON.stringify({ ...recorded, response: { ...recorded.response, response: { ...recorded.response.response, claude_code_version: version } } }));
+    const got = await list(claude.bin);
+    if (supported) check(`claude: control: ${version} is an exact release at the floor, so its commands are listed`, got.supported, got);
+    else check(`claude: ${version} is not an exact release, so it lists supported: false, naming that version`,
+      !got.supported && got.reason.includes(version.split(" ")[0]!) && /not an exact release/.test(got.reason), got);
+  }
   writeFileSync(reply, JSON.stringify("exit"));
   const failed = await list(claude.bin).then(() => "listed", (e: Error) => e.message);
   check("claude: a claude that exits before answering is a failed read, never an empty list", /exited \(3\)/.test(failed), failed);
