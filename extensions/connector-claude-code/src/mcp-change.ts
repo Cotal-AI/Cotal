@@ -228,7 +228,9 @@ function savedChanges(file: SavedFile, live: ClaudeMcpOptions["live"], savedRow:
       if (!declared) throw new McpRefused("locked");
       if (declared.includes(d.name)) throw new McpRefused("exists");
       const entry = claudeServerConfig(d, file.refs);
-      const inventory = await live();
+      // A create that cannot read Claude Code's complete list writes nothing.
+      let inventory: readonly LiveServer[] | undefined;
+      try { inventory = await live(); } catch { inventory = undefined; }
       if (inventory === undefined) throw new McpRefused("locked");
       const target = r.replace === undefined ? undefined : savedRow(r.replace);
       if (r.replace !== undefined && (!target || target.name !== d.name)) throw new McpRefused("stale-replace");

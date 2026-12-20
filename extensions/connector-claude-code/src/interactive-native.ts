@@ -136,9 +136,10 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   let mcpIds = new Map<string, LiveServer>();
   let savedIds = new Map<string, SavedServer>();
   let complete = false;
-  // A seat with a seat file offers its saved rows in every state, with no mod and after a failed read.
-  const baseKinds = (): ReadonlySet<NativeKind> => new Set<NativeKind>([...(savedFile ? ["mcp" as const] : []), ...BASE_KINDS]);
-  let kinds: ReadonlySet<NativeKind> = baseKinds();
+  // With no mod served, only what can be read without one: a seat with a seat file offers its saved
+  // rows (`mcp`) alone, and the base kinds come with the mod.
+  const unservedKinds = (): ReadonlySet<NativeKind> => new Set<NativeKind>(savedFile ? ["mcp"] : BASE_KINDS);
+  let kinds: ReadonlySet<NativeKind> = unservedKinds();
   let actions: ReadonlySet<NativeActionName> = new Set();
   let notify: (() => void) | undefined;
   const points: Points = new Map();
@@ -162,7 +163,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   };
   const probe = (): void => {
     const f = feed();
-    if (!f || f.unsupported() !== undefined) { kinds = baseKinds(); actions = new Set(); complete = false; return; }
+    if (!f || f.unsupported() !== undefined) { kinds = unservedKinds(); actions = new Set(); complete = false; return; }
     void readPolicy(f).then(learn, () => { complete = false; });
   };
   /** Runs /rename, then reads the session's transcript for the title. `applied` only once it shows;
@@ -206,8 +207,9 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     mcpComplete: () => complete,
     async mcpLive() {
       const f = feed();
-      if (!f || f.unsupported() !== undefined) return undefined;
-      const policy = await readPolicy(f);
+      if (!f || f.unsupported() !== undefined) { complete = false; return undefined; }
+      let policy: Policy;
+      try { policy = await readPolicy(f); } catch { complete = false; return undefined; }
       complete = policy.serversComplete === true;
       // A list the mod cut or filtered could hide a server of the same name.
       if (!policy.servers || !complete) return undefined;
@@ -241,10 +243,12 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     },
     async read(query) {
       if (query.kind === "mcp" && savedFile) return mcpPage(query);
-      const f = served();
+      let f: CommandFeed;
+      try { f = served(); } catch (e) { complete = false; throw e; }
       if (query.kind === "checkpoints") return checkpointPage(f, salt, points, query);
-      const policy = await readPolicy(f);
-      // Every successful policy read says whether the live list is complete, this one included.
+      let policy: Policy;
+      // Every policy read says whether the live list is complete, a failed one included.
+      try { policy = await readPolicy(f); } catch (e) { complete = false; throw e; }
       complete = policy.serversComplete === true;
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
       return nativePage(query, rows(query.kind, policy, salt));
