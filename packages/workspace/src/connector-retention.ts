@@ -19,6 +19,7 @@ import { restoreManifestAccess } from "./manifest-access.js";
 import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./extensions.js";
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
+import { createConnectorHolderFile } from "./connector-holder-file.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
 import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
@@ -80,8 +81,7 @@ function recordSeatHolder(set: string, root: string | undefined, manager: string
   const directory = join(set, "holders");
   mkdirSync(directory, { mode: 0o700, recursive: true });
   ownedAncestors(directory);
-  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
-  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  const file = createConnectorHolderFile(directory, holder);
   return {
     active: true,
     launched(pid) {
@@ -1313,9 +1313,8 @@ function writeProcessHolder(set: string, root: string, custody: ConnectorHolder[
   const directory = join(set, "holders");
   mkdirSync(directory, { mode: 0o700, recursive: true });
   ownedAncestors(directory);
-  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
   const holder: ConnectorHolder = { v: 1, manager: "process", agent: String(process.pid), root, custody };
-  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  const file = createConnectorHolderFile(directory, holder);
   process.once("exit", () => { try { rmSync(file, { force: true }); } catch { /* A stale holder keeps the copy until proven dead. */ } });
   return file;
 }

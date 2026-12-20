@@ -43,10 +43,10 @@ console.log('PASS');`,
   "two homes": root => `${setup(root)}
 import {spawn} from 'node:child_process';
 const original=w.retainConnectorConfig();
-const write=fs.writeFileSync;
+const open=fs.openSync;
 let other;
-fs.writeFileSync=(path,...args)=>{
-  if(!other&&typeof path==='string'&&dirname(path)===join(dirname(original),'holders')){
+fs.openSync=(path,flags,...args)=>{
+  if(!other&&flags==='wx'&&typeof path==='string'&&dirname(path)===join(dirname(original),'holders')){
     const childEnv=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('COTAL_UPDATE_CLOSURE_')));
     childEnv.COTAL_HOME=join(root,'repair-home');
     // The other home runs a whole connector write (copy, publish, cleanup) concurrently, as a second process does.
@@ -61,11 +61,11 @@ fs.writeFileSync=(path,...args)=>{
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,4000);
     assert.ok(fs.existsSync(original),'the copy being pinned is still on disk while the other home writes');
   }
-  return write(path,...args);
+  return open(path,flags,...args);
 };
 syncBuiltinESMExports();
 let pinned;
-try{pinned=w.pinConnectorConfig();}finally{fs.writeFileSync=write;syncBuiltinESMExports();}
+try{pinned=w.pinConnectorConfig();}finally{fs.openSync=open;syncBuiltinESMExports();}
 assert.ok(other,'the other home wrote while this process was pinning');
 const code=await new Promise(done=>other.once('exit',done));
 assert.equal(code,0,other.stderrText);
